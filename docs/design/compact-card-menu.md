@@ -19,7 +19,7 @@ drawn as it was.
 | A column's ⋯ | variant 1 | the same |
 | A conversation's ⋯ | variant 1 | the same |
 | The board's ⋯ | variant 1 | `BarMenuSection` in `src/components/ProjectBar.tsx` |
-| Phone: the card's long-press sheet | variant 1 | `CardSheet` in `src/components/mobile/MobileKanban.tsx` |
+| Phone: the card's long-press sheet | variant 1 | the sheet in `src/components/mobile/MobileKanban.tsx`, over the desktop menu's own rows (`src/components/kanban/cardMenu.ts`) |
 | Phone: the task's ⋯ | variant 1 | `src/components/mobile/MobileTaskScreen.tsx` |
 | A pipeline's and a stage's menu | as they were | `compactLayout` returns `null` for them, held by a test |
 | The header's ⋯ | as it was | pending its own design (icons, grouping, names) |

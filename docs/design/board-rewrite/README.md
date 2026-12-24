@@ -1,8 +1,8 @@
 # The board as a stage chain
 
-The desktop board is drawn as one system: the task card, the column header, the
-spend, the card's ⋯ and the opened card all answer one question about a task.
-**Where is the work?** This file is the design record of what was chosen and
+The board is drawn as one system on the desktop and the phone: the task card,
+the column header, the spend, the card's menu and the opened card all answer one
+question about a task. **Where is the work?** This file is the design record of what was chosen and
 built, and of where each function of the older card went.
 
 ## The closed card
@@ -73,8 +73,32 @@ finished pipelines behind a count.
 
 Three groups: the pipeline, the task, and what takes the card away. "Retry or
 skip", "Look" and "Move" open in place. A row that cannot be chosen says why in
-its tooltip. The groups are plain data (`cardMenu.ts`), so the phone's sheet can
-draw the same ones.
+its tooltip. The groups are plain data (`cardMenu.ts`), and the phone's sheet
+draws the same ones.
+
+## The phone
+
+One column at a time, the same card stood up in it (`PhoneCard.tsx` over
+`cardFace.ts`, `StageChain.tsx` and `OpenedCard.tsx`).
+
+- **The tabs** carry the column's name, its count and the same 2 px bar as the
+  desktop's header; an empty column says so. The timeline is the tab after the
+  four columns, so the Overview, which has none, draws four.
+- **The closed card** folds the stages already passed into a count and keeps the
+  ones ahead in one line, with the place the lane stands at between them. A task
+  with several open pipelines draws one short chain for each, under its name.
+  The tokens share the state's first line where there is room and take a line of
+  their own where there is not. Pictures are one row that opens the album; the
+  picture is read only when the card comes near the screen.
+- **A tap** opens the card in place, one more closes it, and the opened card's
+  parts are mounted only while it is open. **A held finger** lifts the card to
+  another tab or, let go in place, opens the menu as a sheet. The sheet adds
+  "Open the whole task" and "Details"; the opened card has a ⋯ for the same
+  sheet.
+- **A conversation or a pipeline that no task holds** opens at once: its row has
+  nothing to unfold.
+- Every target is at least 44 px, some of it past the drawn box, and no control
+  stands beside a card.
 
 ## What left the card, and where it went
 
@@ -83,12 +107,12 @@ draw the same ones.
 | Rename by click on the title | Card menu, "Rename", or F2. A press on the title or the body opens the card in place. |
 | Pin a column | Column ⋯, "Keep wide" |
 | Widen a column | Column ⋯, "Widen column" |
-| "+ Agent" on the face | Dropped from the card. The large window's ⋯ has "Another agent on this task". |
+| "+ Agent" on the face | Dropped from the card. The large window's ⋯ has "Another agent on this task"; a task with no conversation yet has no window, so its card menu has "Start an agent". On the phone it is on the task's screen. |
 | Move status | Card menu, "Move", never in the first group. Dragging the card works as before. |
 | Colour and icon pickers | Card menu, "Look" |
 | Priority, waiting reason | Card menu, "Move"; both are written out in the technical details |
 | Dates on the face | Dropped. An overdue date is a few words in the state line and never colours the card; the creation date is in the technical details. |
-| Timeline | The bar's "Timeline". On the phone it stays on the task's screen. |
+| Timeline | The bar's "Timeline". On the phone it is the tab after the columns; one task's own timeline stays on that task's screen. |
 | Skip and retry a stage | Card menu, "Retry or skip" |
 | Close the pipeline | Last row of the card menu |
 | Past attempts, return counts, the graph | The large window, through "Open stages" |
@@ -100,7 +124,9 @@ draw the same ones.
 | Progress estimate | A small bar beside the stage the task stands at, or beside the state line; its number, age and author are in the dot's facts. A finished chain keeps them only there. |
 | Status pill | The dot, with its facts on hover or focus |
 | Collapse the card | A press on the title or the body |
-| ⋯ always on the face | Under the pointer or the focus, and on the opened card; the right button |
+| ⋯ always on the face | Under the pointer or the focus, and on the opened card; the right button; on the phone a held finger |
+| The phone card's own screen for a task | The sheet, "Open the whole task" |
+| The phone card's Dismiss and Undo | The sheet's last group |
 
 ## What the product cannot show as drawn
 
@@ -125,5 +151,12 @@ LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> LLV_EV
 They draw the board at 1440 and 1024 px, light and dark, in both languages, and
 fail on cut, covered or overlapping text, a menu or a flap that cuts a line, a
 second button in a column's header, and a stage that looks active without
-working. `-t "lane standing on the card"` holds the paused, queued and working
+working. The phone driver draws the same scenes at 390, 320 and 430 px:
+
+```
+LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> LLV_EVIDENCE_DIR=<dir> \
+  bash scripts/gate-slot.sh bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "stage chain board on the phone"
+```
+
+Back in the kanban driver, `-t "lane standing on the card"` holds the paused, queued and working
 lanes on the desktop and the phone, on a fresh page and on one already open.

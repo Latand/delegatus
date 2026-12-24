@@ -218,6 +218,13 @@ async function board(): Promise<HTMLElement> {
   expect(await waitFor(() => q(root, '[data-phone-card="task:t-data"]') !== null)).toBe(true);
   return root;
 }
+/** A held finger on the card opens its sheet, and «Open the whole task» there leads to the task's screen. */
+async function openTask(root: HTMLElement, id: string): Promise<void> {
+  flushSync(() => { q(root, `[data-phone-card="task:${id}"]`)!.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true, cancelable: true }) as unknown as Event); });
+  const row = () => dom.document.querySelector('[data-phone-card-menu] [data-menu-row="openTask"]') as unknown as HTMLElement | null;
+  expect(await waitFor(() => row() !== null)).toBe(true);
+  click(row());
+}
 async function back(root: HTMLElement): Promise<void> {
   click(q(root, "[data-mobile2-back]"));
   await settle();
@@ -228,8 +235,8 @@ test("a column card opens the task screen, and a card pinned by its pipeline's d
   /* The parked lane is its seat's: t-data stands in Assigned without a need,
      so nothing pins it any more; the test keeps its name so its history stays one record. */
   const parked = q(root, '[data-phone-card="task:t-data"]')!;
-  expect(parked.getAttribute("data-needs")).toBeNull();
-  click(parked);
+  expect(parked.getAttribute("data-attention")).toBeNull();
+  await openTask(root, "t-data");
   expect(await waitFor(() => onTask(root, "t-data"))).toBe(true);
   expect(top()).toEqual({ kind: "task", id: "t-data" });
   noOldEditor(root);
@@ -238,7 +245,7 @@ test("a column card opens the task screen, and a card pinned by its pipeline's d
   expect(await waitFor(() => q(root, "[data-phone-kanban]") !== null)).toBe(true);
 
   click(q(root, "[data-phone-kanban-tab=inbox]"));
-  click(q(root, '[data-phone-card="task:t-systemd"]'));
+  await openTask(root, "t-systemd");
   expect(await waitFor(() => onTask(root, "t-systemd"))).toBe(true);
   noOldEditor(root);
 });
@@ -280,7 +287,7 @@ test("a task link a conversation carries opens the task screen", async () => {
 
 test("from the task: the Stages line opens the pipeline screen, Open conversation and an agent row open their conversations full screen, and ‹ returns to the task", async () => {
   const root = await board();
-  click(q(root, '[data-phone-card="task:t-data"]'));
+  await openTask(root, "t-data");
   expect(await waitFor(() => onTask(root, "t-data"))).toBe(true);
 
   /* The lane's "Stages" line: the pipeline screen, which does not list this task again. */
@@ -313,7 +320,7 @@ test("from the task: the Stages line opens the pipeline screen, Open conversatio
 test("a conversation's pinned message opens the task screen above the conversation, and ‹ returns to it", async () => {
   const root = await board();
   /* The agent's conversation, opened from its task's screen. */
-  click(q(root, '[data-phone-card="task:t-data"]'));
+  await openTask(root, "t-data");
   expect(await waitFor(() => onTask(root, "t-data"))).toBe(true);
   click(q(root, `[data-phone-task-agent="${agentFile.path}"] [data-mobile2-row="conversation"]`));
   expect(await waitFor(() => top().kind === "chat")).toBe(true);

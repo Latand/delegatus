@@ -107,7 +107,7 @@ export function SpendTokens({ taskId, summary, flap, place }: {
   summary: TaskSpendSummary;
   flap: SpendFlapState;
   /** On a narrow card: beside the chain's first line, or on a line of its own. */
-  place: "chain" | "foot";
+  place: "chain" | "roomy" | "foot";
 }) {
   const { t, locale } = useLocale();
   return (

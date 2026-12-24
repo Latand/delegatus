@@ -83,8 +83,8 @@ reads this from the card; the projection's `live` flag no longer decides it.
   counts agents, as every green number of the kanban does: a task with two working
   agents adds 2, as it does on its card. With no search narrowing the board, the
   number equals the sum of the green counts of the «Вхідні», «У роботі» and
-  «Очікують» columns (`.live[data-count]` on desktop, `[data-phone-tab-working]` on
-  the phone). In the fixture, shaped like production, one live task sits in
+  «Очікують» columns (the `run` share of each column's bar,
+  `[data-share="run"]`, on both boards). In the fixture, shaped like production, one live task sits in
   «Очікують»: the chart says 8 and the tabs say ●7 and ●1. Done tasks never enter the
   chart, as today.
 - Each working card of this project gets a row even if the projection returned no row
@@ -600,7 +600,7 @@ Every frame is looked at by eye; the visual check judges them.
 - **A.** 8 task rows with `data-timeline-group="working"` above every group row; group
   rows `needs-you` 6, `still` 14 and nested `still-long` 8; the header's working
   number equals the sum of the rendered green counts of the inbox, assigned and
-  blocked columns (desktop `.live[data-count]`, phone `[data-phone-tab-working]`);
+  blocked columns (`[data-share="run"]` on both boards);
   order inside each group is due ascending; opening a group, reloading, and finding
   it open; groups closed on fresh storage.
 - **B.** With all groups open, each of the 28 task rows has exactly one

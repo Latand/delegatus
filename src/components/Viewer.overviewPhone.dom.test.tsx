@@ -276,7 +276,7 @@ async function openTaskScreen(host: HTMLElement, title: string): Promise<void> {
   await act(async () => {
     cardTitled(host, title)!.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true, cancelable: true }) as unknown as Event);
   });
-  await tap(dom.document.querySelector('[data-phone-card-menu] [data-menu-row="openTask"]'));
+  await tap(dom.document.querySelector('[data-phone-card-menu] [data-menu-row="openTask"]') as unknown as Element | null);
 }
 /** The full-screen conversation on top of the stack, for this transcript. */
 const conversationScreen = (host: HTMLElement, path: string) => {

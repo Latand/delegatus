@@ -23,8 +23,10 @@
  *             (`PROFILE_CPU`, default 4). Frames per second, long tasks and React
  *             commits per event are kept.
  *
- * - `open`  — on the desktop, twelve cards of the board opened and closed one at a
- *             time, each to the second frame after the press.
+ * - `open`  — cards of the board opened and closed one at a time, each to the
+ *             second frame after the press: twelve on the desktop, twenty on
+ *             the phone with the CPU throttled (`PROFILE_CPU`). A phone tree
+ *             whose card leads to a screen of its own is timed to that screen.
  *
  * Diagnostics, all opt-in so a timing run stays a timing run:
  * `PROFILE_RENDERS=1` names the components that re-rendered per event and the
@@ -412,13 +414,21 @@ try {
   };
   /* ── open: one card at a time, each measured from the press to the second
      frame after it, so its render, layout and paint are inside. ─────────── */
-  if (!phone) {
+  {
+    if (phone) await cdp.send("Emulation.setCPUThrottlingRate", { rate: cpuRate });
     await start();
-    const opened = await page.evaluate(async () => {
-      const buttons = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card :is(.fold, .title-trigger)[aria-expanded]")].slice(0, 12);
-      const press = async (button: HTMLElement) => {
+    const opened = await page.evaluate(async (phone) => {
+      const column = '[data-phone-kanban-column="assigned"] [data-phone-card^="task:"]';
+      const inPlace = !phone || Boolean(document.querySelector(`${column} [data-phone-card-title][aria-expanded]`));
+      const keys = phone && !inPlace ? [...document.querySelectorAll<HTMLElement>(column)].slice(0, 20).map((card) => card.dataset.phoneCard!) : [];
+      const buttons = phone
+        ? [...document.querySelectorAll<HTMLElement>(`${column} [data-phone-card-title]`)].slice(0, 20)
+        : [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .card :is(.fold, .title-trigger)[aria-expanded]")].slice(0, 12);
+      const press = async (button: HTMLElement, arrived: () => boolean = () => true) => {
         const begin = performance.now();
         button.click();
+        for (let frame = 0; frame < 120 && !arrived(); frame++) await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+        if (!arrived()) throw new Error("a press opened nothing");
         for (let frame = 0; frame < 2; frame++) await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
         const ms = performance.now() - begin;
         await new Promise((resolve) => setTimeout(resolve, 150));
@@ -426,16 +436,21 @@ try {
       };
       const openMs: number[] = [];
       const closeMs: number[] = [];
-      for (const button of buttons) {
+      if (inPlace) for (const button of buttons) {
         openMs.push(await press(button));
         closeMs.push(await press(button));
+      } else for (const key of keys) {
+        const screen = () => document.querySelector(`[data-phone-task-body="${key.slice(5)}"]`);
+        openMs.push(await press(document.querySelector<HTMLElement>(`[data-phone-card="${key}"]`)!, () => Boolean(screen())));
+        closeMs.push(await press(document.querySelector<HTMLElement>("[data-mobile2-back]")!, () => !screen()));
       }
-      return { openMs, closeMs };
-    });
+      return { openMs, closeMs, inPlace };
+    }, phone);
     const pressed = await stop();
+    if (phone) await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
     const median = (values: number[]) => Math.round([...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? -1);
     results.open = {
-      cards: opened.openMs.length, openMedianMs: median(opened.openMs), openMaxMs: Math.round(Math.max(...opened.openMs)),
+      inPlace: opened.inPlace, samples: opened.openMs.map(Math.round), cards: opened.openMs.length, openMedianMs: median(opened.openMs), openMaxMs: Math.round(Math.max(...opened.openMs)),
       closeMedianMs: median(opened.closeMs), closeMaxMs: Math.round(Math.max(...opened.closeMs)),
       longTasks: pressed.longTasks.length, longTaskMaxMs: Math.round(Math.max(0, ...pressed.longTasks.map((entry) => entry.ms))), commits: pressed.commits,
     };

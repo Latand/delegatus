@@ -7,12 +7,11 @@
       "width": 390,
       "height": 844
     },
-    "pipelinesRow": {
-      "before": "6 pipelines3 active · 2 needs you · 1 done",
-      "during": "7 pipelines4 active · 2 needs you · 1 done"
-    },
-    "drawnAfterMs": 128,
+    "before": 0,
+    "drawn": true,
+    "drawnAfterMs": 28,
     "listed": true,
+    "laneOnCard": true,
     "withdrawn": true,
     "attentionCalls": [
       {
@@ -34,12 +33,11 @@
       "width": 390,
       "height": 844
     },
-    "pipelinesRow": {
-      "before": "6 pipelines3 active · 2 needs you · 1 done",
-      "during": "7 pipelines4 active · 2 needs you · 1 done"
-    },
-    "drawnAfterMs": 108,
+    "before": 0,
+    "drawn": true,
+    "drawnAfterMs": 43,
     "listed": true,
+    "laneOnCard": true,
     "withdrawn": true,
     "attentionCalls": [
       {

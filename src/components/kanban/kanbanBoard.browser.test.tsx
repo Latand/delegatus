@@ -1,4 +1,4 @@
-import { captureAppConnectForms, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
+import { captureAppConnectForms, openPhoneTask, phonePrototypeButton, withAppConnectBrowserTemp, captureTaskDueFrames, captureTaskSummaryFrames, taskSummaryResponses } from "@/components/kanban/issue1695BrowserHarness";
 import type { FileEntry } from "@/lib/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { staleWorkingFixture, staleWorkingResponse } from "@/lib/agent/spawnProjection.fixture";
@@ -1770,8 +1770,9 @@ describe("board timeline hybrid", () => {
             const tag = `${mode}/${shape.name}/${start}/hold${hold}`;
             const expectedKind = { bar: "mark", label: "title", empty: "bare", strip: "strip" }[start];
             // The browser hands a touch to a button within about 13 px of it, and a phone task row draws its marks about 10 px above the next row's
-            // label button: there the page's event names that button while the finger is over the mark (under), and the report says so.
-            const retargeted = start === "bar" && touched?.kind === "other" && touched.element === "button.bt-disclosure" && touched.underKind === "mark";
+            // label button, and the blank strip starts right under the last row's: there the page's event names that button while the finger is over
+            // the mark or the strip (under), and the report says so.
+            const retargeted = (start === "bar" || start === "strip") && touched?.kind === "other" && touched.element === "button.bt-disclosure" && touched.underKind === expectedKind;
             (entry as Record<string, unknown>).retargetedToButton = retargeted;
             check(touched?.kind === expectedKind || retargeted, `${tag}: the touch started on ${touched ? `${touched.element} (${touched.kind}), the finger over ${touched.under[0]}` : "nothing, no touchstart reached the page"}, expected a ${expectedKind} at ${at.x},${at.y}`);
             check(recorded.writes.length === 0, `${tag}: ${recorded.writes.length} script writes to scrollTop, height or the curtain during the gesture`);
@@ -2226,9 +2227,9 @@ describe("board timeline manager view", () => {
             const frame = frameOf(page, pageErrors);
             const toggle = page.locator(phone ? '[data-phone-kanban-tab="timeline"]' : "[data-board-timeline-toggle]");
             await page.locator(phone ? '[data-phone-kanban-tab="timeline"]' : "[data-bar=\"project\"]").first().waitFor();
-            await page.locator(phone ? "[data-phone-tab-working]" : ".kb .live[data-count]").first().waitFor();
-            const green = await page.evaluate(isPhone => [...document.querySelectorAll<HTMLElement>(isPhone ? "[data-phone-tab-working]" : ".kb .live[data-count]")]
-              .reduce((sum, node) => sum + Number(isPhone ? node.getAttribute("data-phone-tab-working") : node.getAttribute("data-count")), 0), phone);
+            await page.locator(phone ? '[data-phone-kanban-tab] [data-share="run"]' : '.kb .column [data-share="run"]').first().waitFor();
+            const green = await page.evaluate(isPhone => [...document.querySelectorAll<HTMLElement>(isPhone ? '[data-phone-kanban-tab] [data-share="run"]' : '.kb .column [data-share="run"]')]
+              .reduce((sum, node) => sum + Number(node.getAttribute("data-count")), 0), phone);
             await frame("board", page.locator(phone ? "[data-phone-kanban-tabs]" : '[data-bar="project"]'), false);
             // The bar gives its Timeline toggle up on a narrow desktop; the chart opens from its stored view there.
             if (await toggle.isVisible()) await toggle.click();
@@ -7162,6 +7163,7 @@ describe("linked boards M3 remote agents", () => {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=linked-agents`, { width, height: 844 }, "light", locale, "reduce", width === 390);
         try {
           if (width === 390) await page.screenshot({ path: path.join(out, `${label}-initial.png`) });
+          if (width === 390) await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
           const bound = page.locator(width === 390 ? '[data-phone-kanban-column="assigned"] [data-remote-agents]' : `${card("t-search")} [data-remote-agents]`).first();
           await bound.waitFor();
           expect(await bound.locator("summary").textContent()).toContain("Machine B");
@@ -10861,22 +10863,16 @@ describe("#1938 a spent review budget ends visibly on the phone", () => {
       const phone = await openFixture(browser, base, { width: 390, height: 844 }, "light", undefined, "no-preference", true);
       try {
         const PHONE_CARD = '[data-phone-card="task:t-review-spent"]';
-        const ROW = `${PHONE_CARD} .pblock[data-pipeline="p-review-spent"]`;
+        const ROW = `${PHONE_CARD} [data-phone-card-lane="p-review-spent"]`;
         await phone.page.waitForSelector(ROW, { state: "attached", timeout: 20_000 });
         await phone.page.locator(ROW).first().evaluate((element) => element.scrollIntoView({ block: "center" }));
         await phone.page.waitForTimeout(500);
         const measured = await phone.page.evaluate(({ card, selector }) => {
           const row = document.querySelector<HTMLElement>(selector);
-          const badge = document.querySelector<HTMLElement>(`${card} [data-phone-card-badge]`);
-          const text = (node: Element | null | undefined) => node?.textContent?.trim() ?? "";
-          const meta = document.querySelector<HTMLElement>(`${card} [data-card-state-text]`);
           return {
-            state: row?.dataset.laneState ?? null,
-            needs: document.querySelector<HTMLElement>(card)?.dataset.needs ?? null,
-            badge: text(badge),
-            badgeState: badge?.dataset.pstate ?? null,
-            text: text(row),
-            meta: text(meta),
+            doing: document.querySelector<HTMLElement>(card)?.dataset.doing ?? null,
+            text: row?.innerText.replace(/\s+/g, " ").trim() ?? "",
+            line: row?.querySelector<HTMLElement>(".bc-say")?.innerText.replace(/\s+/g, " ").trim() ?? "",
             width: row?.getBoundingClientRect().width ?? null,
             overflows: row ? row.scrollWidth > row.clientWidth : null,
           };
@@ -10884,9 +10880,8 @@ describe("#1938 a spent review budget ends visibly on the phone", () => {
         await phone.page.locator(PHONE_CARD).first().screenshot({ path: path.join(OUT, "issue-1938-390.png") });
         await phone.page.screenshot({ path: path.join(OUT, "issue-1938-390-board.png"), fullPage: true });
         frames["390"] = measured;
-        if (measured.state !== "needs_review") failures.push(`390: the row's state is ${measured.state}`);
-        if (measured.needs !== "1" || measured.badgeState !== "needs_review" || !measured.badge.startsWith(en["needs.laneReview"])) failures.push(`390: the card has no review-budget badge: ${JSON.stringify(measured)}`);
-        if (!measured.meta.includes(en["cardState.why.unreviewed"])) failures.push(`390: the card's reason does not say the fix is unreviewed: ${JSON.stringify(measured.meta)}`);
+        if (!["ask", "fail", "fix", "wait"].includes(measured.doing ?? "")) failures.push(`390: the card's dot reads ${measured.doing}`);
+        if (!measured.line.toLowerCase().includes(en["cardState.why.unreviewed"].toLowerCase())) failures.push(`390: the card's line does not say the fix is unreviewed: ${JSON.stringify(measured.line)}`);
         if (/completed/i.test(measured.text)) failures.push(`390: the card says completed: ${JSON.stringify(measured.text)}`);
         if (measured.overflows) failures.push("390: the row overflows its width");
         if (phone.pageErrors.length) failures.push(`390: page errors ${phone.pageErrors.join(" | ")}`);
@@ -12326,13 +12321,13 @@ describe("#1836 the phone draws a lane the moment the server admits it", () => {
           if (!drawn) failures.push(`${label}: the admitted lane's task is not on the board`);
           const listed = drawn && ((await page.locator(admittedCard).textContent()) ?? "").includes(TITLE);
           if (!listed) failures.push(`${label}: the card does not name the admitted lane`);
-          const laneOnCard = drawn && (await page.locator(admittedCard).getAttribute("data-phone-card-pipeline")) === "p-admitted";
+          const laneOnCard = drawn && await page.locator(`${admittedCard} [data-phone-card-lane="p-admitted"]`).count() === 1;
           if (!laneOnCard) failures.push(`${label}: the card does not carry the admitted lane`);
 
           /* The server drops it: refused, or never materialized. */
           await page.evaluate(() => { (window as unknown as { evidence: LaneEvidence }).evidence.admitted = null; });
           await poll(page);
-          const gone = await page.waitForFunction((selector) => !document.querySelector(`${selector}[data-phone-card-pipeline="p-admitted"]`), admittedCard, { timeout: 5_000 }).then(() => true).catch(() => false);
+          const gone = await page.waitForFunction((selector) => !document.querySelector(`${selector} [data-phone-card-lane="p-admitted"]`), admittedCard, { timeout: 5_000 }).then(() => true).catch(() => false);
           await page.screenshot({ path: path.join(out, `${label}-withdrawn.png`) });
           if (!gone) failures.push(`${label}: the dropped lane stayed on its card`);
 
@@ -14011,10 +14006,10 @@ describe("#2072 one pipeline block on the phone", () => {
       }
       return out;
     };
-    /* A desktop lane row is its own scope; a phone card is the scope of the
-       block inside it, with its title and badge: a task card on the phone's
-       status columns (#2072), or a row of the pipelines list. */
-    const PHONE = "[data-mobile2-pipeline-row], [data-phone-card][data-phone-card-pipeline]";
+    /* A desktop lane row is its own scope; on the phone a row of the pipelines
+       list is the scope of the block inside it. The board's cards draw a chain,
+       which the stage chain board's own case reads. */
+    const PHONE = "[data-mobile2-pipeline-row]";
     const scopes = [...new Set([...document.querySelectorAll(PHONE)]
       .filter(el => el.getClientRects().length)
       .map(el => el.closest(PHONE) || el))];
@@ -14027,7 +14022,7 @@ describe("#2072 one pipeline block on the phone", () => {
       const ink = inkOf(scope);
       const hits = controlsOf(scope);
       texts += ink.length; controls += hits.length;
-      const where = scope.getAttribute("data-pipeline") || scope.getAttribute("data-mobile2-pipeline-row") || scope.getAttribute("data-phone-card-pipeline");
+      const where = scope.getAttribute("data-pipeline") || scope.getAttribute("data-mobile2-pipeline-row");
       for (const block of scope.querySelectorAll('.pblock[data-density="card"]')) {
         for (const entry of clippedOf(block, card)) clipped.push({ where, ...entry });
         /* Every fold the card settled on fits its box. */
@@ -14114,14 +14109,10 @@ describe("#2072 one pipeline block on the phone", () => {
           const label = `390-${lang}-${scheme}`;
           const { context, page, pageErrors } = await openFixture(browser, base, { width: 390, height: 844 }, scheme, lang, "no-preference", true);
           try {
-            /* The status columns carry each lane on its task's card (#2072);
-               the pipelines list is the ⋯ menu's row since the board's
-               «N pipelines» row went (§3.1). */
-            await page.waitForSelector('[data-phone-card][data-phone-card-pipeline] .pblock[data-density="card"]', { timeout: 30_000 });
+            /* The pipelines list is the ⋯ menu's row since the board's «N pipelines» row went (§3.1). */
+            await page.waitForSelector("[data-phone-card-lane]", { timeout: 30_000 });
             await page.waitForTimeout(600);
             const suffix = scheme === "dark" ? lang : `light-${lang}`;
-            await page.screenshot({ path: path.join(pngDir, `phone-board-390-${suffix}.png`) });
-            gate(`${label}-board`, await page.evaluate(measureBlocks) as Reading, { cards: 3 });
             await page.click('[data-mobile2-open="menu"]');
             await page.locator('[data-mobile2-menu-row="pipelines"]').first().evaluate((element) => (element as HTMLElement).click());
             await page.waitForSelector("[data-mobile2-pipelines] [data-mobile2-pipeline-row]", { timeout: 10_000 });
@@ -14880,14 +14871,14 @@ describe("board order: working cards first, then recently worked, then idle", ()
 
 describe("recent first: columns order by the newest work, and a recently worked hidden task is drawn", () => {
   /* The `recent-first` scenario (docs/design/kanban-recent-first.md). Assigned:
-     a stage running now, a lane finished five minutes ago whose transcript is
-     not loaded, a lane parked on the operator for two days, a lane paused for
-     three, a transcript from six days ago, and a task nobody worked on that
-     was edited a minute ago. Inbox: a low-priority task with an agent working,
-     a normal one whose lane moved yesterday, the hidden-flag task whose lane
+     a stage running now, a lane parked for two days on what its seat sees to, a
+     lane paused for three, a transcript from six days ago, and a task nobody
+     worked on that was edited a minute ago. Inbox: a low-priority task with an
+     agent working, a lane finished five minutes ago whose transcript is not
+     loaded, a normal one whose lane moved yesterday, the hidden-flag task whose lane
      moved two days ago, then high, normal and low untouched ones. Done: one
      finished ten minutes ago above one whose merge blocked yesterday. The
-     hidden tray holds the three tasks the board keeps off: never worked, an
+     phone keeps the desktop's order. The hidden tray holds the three tasks the board keeps off: never worked, an
      explicit choice, a hidden group. On the desktop at 1440×900 and the phone
      at 390×844, en and uk. Frames go to RECENT_FIRST_PNG_DIR, or
      `.artifacts/recent-first/`, never committed; the readings go to
@@ -14897,11 +14888,9 @@ describe("recent first: columns order by the newest work, and a recently worked 
 
        CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
          bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "recent first" */
-  const ASSIGNED = ["t-rf-running", "t-rf-finished", "t-rf-decision", "t-rf-paused", "t-rf-old", "t-rf-notes"];
-  const INBOX = ["t-rf-inbox-working", "t-rf-yesterday", "t-rf-hidden-recent", "t-rf-high", "t-rf-normal", "t-rf-low"];
+  const ASSIGNED = ["t-rf-running", "t-rf-decision", "t-rf-paused", "t-rf-old", "t-rf-notes"];
+  const INBOX = ["t-rf-inbox-working", "t-rf-finished", "t-rf-yesterday", "t-rf-hidden-recent", "t-rf-high", "t-rf-normal", "t-rf-low"];
   const DONE = ["t-rf-done-fresh", "t-rf-done-blocked"];
-  /* The phone leads each tab with what asks the operator, as its own contract says. */
-  const PHONE_ASSIGNED = ["t-rf-decision", "t-rf-running", "t-rf-finished", "t-rf-paused", "t-rf-old", "t-rf-notes"];
 
   browserTest("every column reads newest work first, the recent hidden task is a card", async () => {
     const pngDir = path.resolve(process.env.RECENT_FIRST_PNG_DIR ?? ".artifacts/recent-first");
@@ -14932,7 +14921,7 @@ describe("recent first: columns order by the newest work, and a recently worked 
                 assigned: order("assigned"), inbox: order("inbox"), done: order("done"),
                 hiddenCount: Number(bar?.getAttribute("data-hidden-count") ?? "-1"),
                 stateLines: Object.fromEntries(["t-rf-finished", "t-rf-decision", "t-rf-paused", "t-rf-old"].map((id) => [id,
-                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] :is(.bc-chain, .bc-plain)`)?.textContent ?? "").trim()])),
+                  (document.querySelector(`[data-kanban-board] .card[data-id="task:${id}"] :is(.bc-chain, .bc-full, .bc-plain)`)?.textContent ?? "").trim()])),
               };
             });
             readings[label] = read;
@@ -14963,14 +14952,10 @@ describe("recent first: columns order by the newest work, and a recently worked 
                 .map((element) => (element.getAttribute("data-phone-card") ?? "").replace(/^task:/, "")), tab);
             };
             const assigned = await readTab("assigned");
-            const edits = await page.evaluate(() => Object.fromEntries(["t-rf-notes", "t-rf-old"].map((id) => [id,
-              (document.querySelector(`[data-phone-card="task:${id}"] [data-phone-card-agents]`)?.textContent ?? "").trim()])));
             const inbox = await readTab("inbox");
             const overflowX = await page.evaluate(() => (document.scrollingElement ? document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth : 0));
-            readings[label] = { assigned, inbox, overflowX, edits };
-            const editedWord = lang === "en" ? /edited / : /змінено /;
-            if (!editedWord.test(edits["t-rf-notes"] ?? "") || editedWord.test(edits["t-rf-old"] ?? "")) failures.push(`${label}: phone age wording ${JSON.stringify(edits)}`);
-            if (JSON.stringify(assigned) !== JSON.stringify(PHONE_ASSIGNED)) failures.push(`${label}: Assigned reads ${JSON.stringify(assigned)}`);
+            readings[label] = { assigned, inbox, overflowX };
+            if (JSON.stringify(assigned) !== JSON.stringify(ASSIGNED)) failures.push(`${label}: Assigned reads ${JSON.stringify(assigned)}`);
             if (JSON.stringify(inbox) !== JSON.stringify(INBOX)) failures.push(`${label}: Inbox reads ${JSON.stringify(inbox)}`);
             /* Measured against the 390 px viewport passed in: the layout viewport widens to fit overflow. */
             if (overflowX > 0.5) failures.push(`${label}: overflows sideways by ${overflowX}px`);
@@ -15076,18 +15061,13 @@ describe("task priority: the Inbox takes high first and low last, the other colu
             await page.screenshot({ path: path.join(pngDir, `${label}-inbox.png`) });
             const read = await page.evaluate(() => ({
               inbox: [...document.querySelectorAll('[data-phone-kanban-column="inbox"] [data-phone-card^="task:"]')].map((element) => (element.getAttribute("data-phone-card") ?? "").replace(/^task:/, "")),
-              marks: Object.fromEntries([...document.querySelectorAll('[data-phone-kanban-column="inbox"] [data-phone-card]')].flatMap((element) => {
-                const mark = element.querySelector("[data-phone-card-priority]");
-                return mark ? [[(element.getAttribute("data-phone-card") ?? "").replace(/^task:/, ""), mark.getAttribute("data-phone-card-priority")]] : [];
-              })),
               overflowX: document.scrollingElement ? document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth : 0,
             }));
             readings[label] = read;
             if (JSON.stringify(read.inbox) !== JSON.stringify(INBOX)) failures.push(`${label}: Inbox reads ${JSON.stringify(read.inbox)}`);
-            for (const id of INBOX) if ((read.marks as Record<string, string>)[id] !== MARKS[id]) failures.push(`${label}: ${id} mark ${(read.marks as Record<string, string>)[id]}`);
             if (read.overflowX > 0.5) failures.push(`${label}: overflows sideways by ${read.overflowX}px`);
             /* The task sheet's Priority face. */
-            await page.locator('[data-phone-card="task:t-prio-notes"]').click();
+            await openPhoneTask(page, "t-prio-notes");
             await page.waitForSelector('[data-mobile2-open="menu"]', { timeout: 10_000 });
             await page.locator('[data-mobile2-open="menu"]').first().click();
             await page.locator('[data-phone-task-menu="priority"]').click();
@@ -19336,7 +19316,7 @@ describe("task API prices on paired Claude and Codex cards", () => {
               const badge = page.locator(`[data-spend="${id}"]`);
               if (touch) {
                 expect(await badge.getAttribute("role")).toBeNull();
-                await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+                await openPhoneTask(page, id);
               } else await badge.click();
               const details = page.locator(touch ? `[data-phone-task-spend="${id}"]` : `[data-spend-pop="${id}"]`);
               await details.waitFor({ timeout: 10_000 });
@@ -19438,7 +19418,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
           /* The task screen covers two providers, a lower bound and an unreported plan. */
           for (const [tab, id] of [["assigned", "t-search"], ["done", "t-interrupt"], ["assigned", "t-disk"], ["assigned", "t-links"]] as const) {
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-            await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+            await openPhoneTask(page, id);
             const section = page.locator(`[data-phone-task-spend="${id}"]`);
             await section.waitFor({ timeout: 10_000 });
             await section.scrollIntoViewIfNeeded();
@@ -19551,7 +19531,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
               await page.screenshot({ path: path.join(out, `${label}-mixed-models-flap.png`) });
             } else {
               await page.locator('[data-phone-kanban-tab="assigned"]').click();
-              await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
+              await openPhoneTask(page, "t-search");
               const section = page.locator('[data-phone-task-spend="t-search"]');
               await section.waitFor({ timeout: 10_000 });
               await section.scrollIntoViewIfNeeded();
@@ -19573,7 +19553,7 @@ describe("task limit spend: token totals on the card and API prices behind them"
           if (await page.locator('[data-phone-card="task:t-links"] .spend').count()) failures.push(`${label}: a task whose tokens are unknown draws marks on the phone`);
           for (const [tab, id] of [["assigned", "t-search"], ["assigned", "t-upload"], ["assigned", "t-export"], ["assigned", "t-disk"], ["done", "t-interrupt"]] as const) {
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).click();
-            await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+            await openPhoneTask(page, id);
             const section = page.locator(`[data-phone-task-spend="${id}"]`);
             await section.waitFor({ timeout: 10_000 });
             await section.scrollIntoViewIfNeeded();
@@ -20640,30 +20620,28 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             }) : [],
           };
         }, { scope, phone, titles: LANE_TITLES });
-        /* The project's board under the bar: a stopped lane's card waits in grey and asks nothing of the operator. */
-        const held = translate(lang, "cardState.waiting.stop", { why: "" }).trim();
-        const readBoard = () => page.evaluate(({ phone, owes, held }) => {
+        /* The project's board under the bar: a stopped lane's card stands on its stage and asks nothing of the operator. */
+        const readBoard = () => page.evaluate(({ phone, owes }) => {
           const board = document.querySelector<HTMLElement>(phone ? "[data-phone-kanban]" : "[data-kanban-board]");
           const all = (selector: string) => (board ? board.querySelectorAll<HTMLElement>(selector).length : 0);
           const text = board?.innerText ?? "";
           return {
             drawn: Boolean(board),
-            lit: all(phone ? '[data-phone-card][data-needs="1"], [data-phone-card-shell][data-attention="needs"]' : '.card[data-attention="needs"]'),
-            columnNeeds: all(phone ? "[data-phone-tab-needs]" : ".column .needs.num"),
+            lit: all(phone ? '[data-phone-card][data-attention="needs"]' : '.card[data-attention="needs"]'),
+            columnNeeds: all(phone ? '[data-phone-kanban-tab] [data-share="ask"]' : ".column .needs.num"),
             answers: all("[data-card-answer], [data-phone-card-answer]"),
-            badges: all("[data-phone-card-badge]"),
             owes: owes.filter((word) => text.includes(word)),
-            held: board ? [...board.querySelectorAll<HTMLElement>('[data-card-state="waiting"]')].filter((node) => (node.textContent ?? "").startsWith(held)).length : 0,
+            held: board ? [...board.querySelectorAll<HTMLElement>(phone ? "[data-phone-card]" : ".card")].filter((node) => ["fail", "fix", "wait"].includes(node.dataset.doing ?? "") && node.querySelector('[data-at="here"]')).length : 0,
           };
-        }, { phone, owes: [translate(lang, "cardState.you.plain")], held });
+        }, { phone, owes: [translate(lang, "cardState.you.plain")] });
         try {
           await settle();
           const board = await readBoard();
           readings[`${name}-board`] = board;
           if (!board.drawn) fail("the project's board is not drawn");
           else {
-            if (board.lit || board.columnNeeds || board.answers || board.badges || board.owes.length) fail(`a stopped lane waits on the operator on the board ${JSON.stringify(board)}`);
-            if (board.held < 1) fail(`no card tells its lane's stop in grey ${JSON.stringify(board)}`);
+            if (board.lit || board.columnNeeds || board.answers || board.owes.length) fail(`a stopped lane waits on the operator on the board ${JSON.stringify(board)}`);
+            if (board.held < 1) fail(`no card shows where its lane stopped ${JSON.stringify(board)}`);
           }
           await shot("0-board");
           if (scene === "one") {
@@ -22219,7 +22197,7 @@ describe("model glyphs in place of the stage dot", () => {
            stage row prints its state word, so it draws no badge. */
         for (const [task, name] of PHONE_TASKS) {
           step = `the task screen of ${task}`;
-          await page.locator(`[data-phone-card="task:${task}"]`).first().click();
+          await openPhoneTask(page, task);
           await page.waitForSelector("[data-phone-task-body] .pblock", { timeout: 10_000 });
           /* A lane folds its passed stages into one "✓N" row; open every fold
              so each settled model is drawn. */
@@ -22243,7 +22221,7 @@ describe("model glyphs in place of the stage dot", () => {
            from the task screen's own "stages" row. */
         for (const [lane, id] of [["waiting", WAIT], ["settled", SETTLED_LANE], ["settled-more", SETTLED_MORE]] as const) {
           step = `the pipeline screen of ${id}`;
-          await page.locator('[data-phone-card="task:t-glyphs"]').first().click();
+          await openPhoneTask(page, "t-glyphs");
           await page.waitForSelector(`[data-phone-task-body] ${laneOf(id)} [data-open-stages]`, { timeout: 10_000 });
           await page.locator(`[data-phone-task-body] ${laneOf(id)} [data-open-stages]`).first().evaluate((element) => (element as HTMLElement).click());
           await page.waitForSelector(`[data-mobile2-screen="pipeline"][data-mobile2-pipeline="${id}"] .pblock`, { timeout: 10_000 });
@@ -23137,8 +23115,11 @@ describe("linked board sync health", () => {
             phase = next;
             lastCall = next === "waiting" ? null : Date.now() - (next === "stale" ? 1_200_000 : next === "failing" ? 7_200_000 : 60_000);
             await page.reload();
-            if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-            const chip = page.locator(width === 390 ? '[data-phone-card-host]' : '.host-chip').first();
+            if (width === 390) {
+              await page.locator('[data-phone-kanban-tab="assigned"]').click();
+              await page.locator('[data-phone-card]:has([data-remote-line]) [data-phone-card-title]').first().click();
+            }
+            const chip = page.locator('.host-chip').first();
             await chip.waitFor();
             await chip.scrollIntoViewIfNeeded();
             if (next === "offline") {
@@ -24744,24 +24725,27 @@ describe("task motion and waiting reasons", () => {
             cases.push({ width, height: 844, locale, topbar, filter: "toggled", pageErrors });
             continue;
           }
-          /* The desktop card says its state on one line beside its dot; the phone's card keeps its motion line. */
-          const says = async (id: string, motion: string) => (await page.locator(phone ? `${selector(id)} [data-motion="${motion}"]` : `${selector(id)} [data-card-line] .bc-say`).textContent()) ?? "";
-          expect(await says("motion-stopped", "stopped")).toContain(translate(locale, "kanban.motion.stopped"));
-          expect(await page.locator(phone ? `${selector("motion-working")} [data-motion="working"]` : `${selector("motion-working")}[data-doing="run"]`).count()).toBe(1);
-          if (phone) expect(await page.locator(`${selector("motion-working")} [data-phone-card-agents]`).textContent()).not.toContain(translate(locale, "mobile2.kanban.working", { count: 1 }));
+          /* The card says its state on one line beside its dot, on both boards. */
+          const says = async (id: string) => (await page.locator(`${selector(id)} [data-card-line] .bc-say`).textContent()) ?? "";
+          expect(await says("motion-stopped")).toContain(translate(locale, "kanban.motion.stopped"));
+          expect(await page.locator(`${selector("motion-working")}[data-doing="run"]`).count()).toBe(1);
           expect(translate(locale, "attention.chip")).toBe(locale === "en" ? "Needs you" : "Потрібні ви");
           await page.screenshot({ path: path.join(out, `${width}-${locale}-progress.png`) });
           if (phone) await page.locator('[data-phone-kanban-tab="blocked"]').click();
-          expect(await says("motion-worker", "waiting")).toContain(translate(locale, "kanban.hold.worker"));
-          const operatorLine = await says("motion-operator", "needs-you");
+          expect(await says("motion-worker")).toContain(translate(locale, "kanban.hold.worker"));
+          const operatorLine = await says("motion-operator");
           expect(operatorLine).toContain(translate(locale, "kanban.hold.operator", { note: locale === "en" ? "Choose a release to publish" : "Оберіть реліз для публікації" }));
           if (locale === "en") expect(operatorLine).not.toContain("Waiting");
-          if (phone) expect(await page.locator(`${selector("motion-operator")} .motion-age`).textContent()).toMatch(/20/);
-          else expect(operatorLine).toMatch(/\d+(m|\u00a0хв)$/);
+          expect(operatorLine).toMatch(/\d+(m|\u00a0хв)$/);
+          /* The checklist stands on the opened card. */
+          if (phone) for (const id of ["motion-operator", "motion-checklist"]) {
+            await page.locator(`${selector(id)} [data-phone-card-title]`).evaluate((element) => (element as HTMLElement).click());
+            await page.locator(`${selector(id)} .bc-open`).waitFor({ state: "attached" });
+          }
           expect(await page.locator(`${selector("motion-operator")} [data-task-steps]`).textContent()).toContain(translate(locale, "kanban.steps.needsYou.one"));
           if (phone) {
-            expect(await page.locator(selector("motion-operator")).getAttribute("data-edge")).toBe("warning");
-            expect(await page.locator('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]').textContent()).toContain("1");
+            expect(await page.locator(selector("motion-operator")).getAttribute("data-doing")).toBe("ask");
+            expect(await page.locator('[data-phone-kanban-tab="blocked"] [data-share="ask"]').getAttribute("data-count")).toBe("1");
           }
           await page.locator(selector("motion-operator")).screenshot({ path: path.join(out, `${width}-${locale}-card-operator.png`) });
           if (!phone) {
@@ -24772,28 +24756,11 @@ describe("task motion and waiting reasons", () => {
             expect(await waitingColumn.locator('[data-share-bar] [data-share="ask"]').getAttribute("data-count")).toBe("1");
             expect(await waitingColumn.locator("[data-share-bar]").getAttribute("title")).toContain(translate(locale, "boardCard.share.ask", { count: 1 }));
           }
-          /* The phone's card cuts a long reason at two lines and its task says it whole; the desktop card says it whole itself. */
-          const longLine = page.locator(phone ? `${selector("motion-long")} [data-motion]` : `${selector("motion-long")} [data-card-line] .bc-say`);
-          const fullLongText = phone ? await longLine.getAttribute("title") : await longLine.textContent();
-          if (phone) expect(fullLongText!.split(" · ")[0]!.length).toBeGreaterThanOrEqual(200);
-          expect(fullLongText).toContain(locale === "en" ? "external audit team" : "зовнішня аудиторська команда");
-          const longLineHeight = await longLine.evaluate((el) => {
-            const style = getComputedStyle(el);
-            return { height: el.getBoundingClientRect().height, lineHeight: Number.parseFloat(style.lineHeight) };
-          });
-          if (phone) expect(longLineHeight.height).toBeLessThanOrEqual(longLineHeight.lineHeight * 2 + 1);
-          else expect(await longLine.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1)).toBeTrue();
+          /* The card says a long reason whole. */
+          const longLine = page.locator(`${selector("motion-long")} [data-card-line] .bc-say`);
+          expect(await longLine.textContent()).toContain(locale === "en" ? "external audit team" : "зовнішня аудиторська команда");
+          expect(await longLine.evaluate((el) => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1)).toBeTrue();
           await page.locator(selector("motion-long")).screenshot({ path: path.join(out, `${width}-${locale}-card-long.png`) });
-          if (phone) {
-            await page.locator(selector("motion-long")).click();
-            await page.locator('[data-phone-task-title]').waitFor();
-            const fullLine = page.locator('[data-phone-task-body="motion-long"] [data-motion-full]');
-            expect(await fullLine.textContent()).toContain(fullLongText!.split("\n")[0]!);
-            expect(await fullLine.evaluate(el => getComputedStyle(el).webkitLineClamp)).toBe("none");
-            await page.screenshot({ path: path.join(out, `${width}-${locale}-full-reason.png`) });
-            await page.locator("[data-mobile2-back]").click();
-            await page.locator(selector("motion-long")).waitFor();
-          }
           expect(await page.locator(selector("motion-hidden")).count()).toBe(0);
           const stepLine = page.locator(`${selector("motion-checklist")} [data-task-steps]`);
           await stepLine.waitFor();
@@ -24811,43 +24778,22 @@ describe("task motion and waiting reasons", () => {
           expect(stepBounds.bottom).toBeLessThanOrEqual(845);
           expect(stepBounds.scrollWidth).toBeLessThanOrEqual(stepBounds.clientWidth + 1);
           await page.screenshot({ path: path.join(out, `${width}-${locale}-checklist.png`) });
-          /* On the desktop the address a hold names is in the opened card's technical details. */
+          /* The address a hold names is in the opened card's technical details. */
           const technical = async (id: string) => {
+            if (phone) {
+              await page.locator(`${selector(id)} [data-phone-card-title]`).evaluate((element) => (element as HTMLElement).click());
+              await page.locator(`${selector(id)} .bc-open`).waitFor({ state: "attached" });
+            }
             const fold = page.locator(`${selector(id)} [data-technical-toggle]`);
             if (await fold.getAttribute("aria-expanded") === "false") await fold.click();
             return page.locator(`${selector(id)} .bc-technical-body`);
           };
-          const prHold = page.locator(`${selector("motion-pr")} [data-motion] a`);
-          if (phone) {
-            expect(await prHold.count()).toBe(0);
-            await page.locator(selector("motion-pr")).click();
-            await page.locator("[data-phone-task-title]").waitFor();
-            expect(await page.locator('[data-motion] a').getAttribute("href")).toBe("https://github.com/acme/atlas/pull/2190");
-            await page.locator("[data-mobile2-back]").click();
-            await page.locator('[data-phone-card="task:motion-issue"]').waitFor();
-            await page.locator(selector("motion-issue")).click();
-            await page.locator("[data-phone-task-title]").waitFor();
-            expect(await page.locator('[data-motion] a').getAttribute("href")).toBe("https://github.com/acme/atlas/issues/2044");
-            await page.locator("[data-mobile2-back]").click();
-            await page.locator('[data-phone-card="task:motion-taskref"]').waitFor();
-            await page.locator(selector("motion-taskref")).click();
-            await page.locator('[data-phone-task-title]').waitFor();
-            await page.locator('[data-motion] button').click();
-            await page.screenshot({ path: path.join(out, `${width}-${locale}-tasklink.png`) });
-            const linkedTaskTitle = page.locator('[data-phone-task-body="motion-bare"] [data-phone-task-title]');
-            await linkedTaskTitle.waitFor();
-            expect(await linkedTaskTitle.textContent()).toContain(locale === "en" ? "Review older work" : "Переглянути давнішу роботу");
-            await page.locator("[data-mobile2-back]").click();
-            await page.locator("[data-mobile2-back]").click();
-            await page.locator('[data-phone-card="task:motion-worker"]').waitFor();
-          } else {
-            expect(await (await technical("motion-pr")).locator('a[href*="/pull/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/pull/2190");
-            expect(await (await technical("motion-issue")).locator('a[href*="/issues/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/issues/2044");
-            const taskRefButton = (await technical("motion-taskref")).locator("[data-hold-target]");
-            await page.locator(selector("motion-taskref")).screenshot({ path: path.join(out, `${width}-${locale}-card-taskref.png`) });
-            await taskRefButton.click();
-            await page.waitForFunction(() => document.activeElement?.getAttribute("data-id") === "task:motion-bare");
-          }
+          expect(await (await technical("motion-pr")).locator('a[href*="/pull/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/pull/2190");
+          expect(await (await technical("motion-issue")).locator('a[href*="/issues/"]').first().getAttribute("href")).toBe("https://github.com/acme/atlas/issues/2044");
+          const taskRefButton = (await technical("motion-taskref")).locator("[data-hold-target]");
+          await page.locator(selector("motion-taskref")).screenshot({ path: path.join(out, `${width}-${locale}-card-taskref.png`) });
+          await taskRefButton.click();
+          await page.waitForFunction((phone) => (phone ? document.activeElement?.closest("[data-phone-card]")?.getAttribute("data-phone-card") : document.activeElement?.getAttribute("data-id")) === "task:motion-bare", phone);
           if (!phone) {
             /* What the column is made of is its bar, and no filter of the cards changes it. */
             const shares = () => page.locator('.column[data-status="blocked"] [data-share-bar]').getAttribute("title");
@@ -24867,7 +24813,8 @@ describe("task motion and waiting reasons", () => {
             expect(await page.locator(selector("motion-bare")).count()).toBe(1);
             await pickReason("no-reason");
           }
-          const motionLines = page.locator(phone ? '[data-phone-kanban-column="blocked"] [data-motion]' : '[data-kanban-board] .card[data-id^="task:"] [data-card-line] .bc-say');
+          if (phone) await page.locator('[data-phone-kanban-tab="blocked"]').click();
+          const motionLines = page.locator(phone ? '[data-phone-kanban-column="blocked"] [data-card-line] .bc-say' : '[data-kanban-board] .card[data-id^="task:"] [data-card-line] .bc-say');
           const lines: Array<{ motion: string | null; text: string | null; left: number; right: number; top: number; bottom: number; width: number; height: number; lineHeight: number; scrollWidth: number; clientWidth: number }> = [];
           for (let index = 0; index < await motionLines.count(); index += 1) {
             const line = motionLines.nth(index);
@@ -24879,19 +24826,14 @@ describe("task motion and waiting reasons", () => {
           }
           expect(lines.length).toBeGreaterThan(0);
           // Scrolling rounds to whole pixels while line rectangles retain fractions.
-          for (const line of lines) { expect(line.left).toBeGreaterThanOrEqual(0); expect(line.right).toBeLessThanOrEqual(width + 1); expect(line.top).toBeGreaterThanOrEqual(0); expect(line.bottom).toBeLessThanOrEqual(845); expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1); expect(line.height).toBeGreaterThan(0); if (phone) expect(line.height).toBeLessThanOrEqual(line.lineHeight * 2 + 1); }
+          for (const line of lines) { expect(line.left).toBeGreaterThanOrEqual(0); expect(line.right).toBeLessThanOrEqual(width + 1); expect(line.top).toBeGreaterThanOrEqual(0); expect(line.bottom).toBeLessThanOrEqual(845); expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1); expect(line.height).toBeGreaterThan(0); if (phone) expect(line.height).toBeLessThanOrEqual(line.lineHeight * 5 + 1); }
           await page.screenshot({ path: path.join(out, `${width}-${locale}-waiting.png`) });
-          // The same editor is reachable from the card's status menu on desktop
-          // and from its task screen's status sheet on the phone.
-          if (phone) {
-            await page.locator(selector("motion-worker")).click();
-            await page.locator('[data-phone-task-status-pill]').click();
-            await page.locator('[data-phone-task-hold]').click();
-          } else {
-            await page.locator(`${selector("motion-worker")} [data-menu]`).click();
-            await page.locator('[data-group-menu="card"] [data-menu-row="move"]').click();
-            await page.locator('[data-group-menu="card"] [data-menu-row="hold"]').click();
-          }
+          // The same editor is reachable from the card's menu on both boards.
+          if (phone) await page.locator(selector("motion-worker")).dispatchEvent("contextmenu");
+          else await page.locator(`${selector("motion-worker")} [data-menu]`).click();
+          const cardMenu = phone ? "[data-phone-card-menu]" : '[data-group-menu="card"]';
+          await page.locator(`${cardMenu} [data-menu-row="move"]`).click();
+          await page.locator(`${cardMenu} [data-menu-row="hold"]`).click();
           const editor = page.locator('[data-hold-editor]');
           await editor.waitFor();
           await editor.locator('select').selectOption("resource");
@@ -26474,60 +26416,49 @@ describe("closed-card agent open rendered evidence", () => {
     } finally { await browser.close(); server.stop(); }
   }, 180_000);
 
-  browserTest("390: a tap on a pill (and within 11 px of it) opens the agent, a tap on the card opens the task, as before", async () => {
+  browserTest("390: a tap on the card opens it in place, a stage's name (and 13 px around it) opens the agent, and the sheet opens the whole task", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const lang of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=drag-board`, { width: 390, height: 844 }, "light", lang, "no-preference", true, 2);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=drag-board`, { width: 390, height: 844 }, "light", lang, "reduce", true, 2);
         try {
-          await page.waitForSelector('[data-phone-kanban] [data-phone-card-pipeline] [data-stage-open]', { timeout: 20_000 });
+          const lane = page.locator('[data-phone-kanban-column="assigned"] [data-phone-card]:has([data-phone-card-lane])').filter({ has: page.locator('[data-stage="review"], [data-at="ahead"], [data-at="here"]') }).first();
+          await lane.waitFor({ timeout: 20_000 });
           await page.waitForTimeout(600);
-          const card = page.locator('[data-phone-kanban-column="assigned"] [data-phone-card-pipeline]:has([data-stage-open="review"])').first();
-          await card.scrollIntoViewIfNeeded();
-          await page.waitForTimeout(300);
-          const key = (await card.getAttribute("data-phone-card"))!;
-          const reach = async (): Promise<{ pill: { x: number; y: number; width: number; height: number }; faceBox: { x: number; y: number; width: number; height: number } }> => ({
-            pill: (await card.locator('[data-stage-open="review"]').boundingBox())!,
-            faceBox: (await card.boundingBox())!,
-          });
-          let { pill, faceBox } = await reach();
-          expect(pill.height, `${lang}: the pill is drawn as it was`).toBeLessThanOrEqual(24);
-          await shot(page, `phone-390-${lang}-card`, card);
+          const key = (await lane.getAttribute("data-phone-card"))!;
+          const target = page.locator(`[data-phone-card="${key}"]`);
           const screenOf = () => page.evaluate(() => document.querySelector("[data-mobile2-screen]")?.getAttribute("data-mobile2-screen") ?? "board");
           const back = async () => { await page.goBack().catch(() => {}); await page.waitForTimeout(500); };
-
-          /* 1. The pill itself. */
-          await page.touchscreen.tap(pill.x + pill.width / 2, pill.y + pill.height / 2);
+          /* 1. Between its words the closed card is one target: it opens in place. */
+          const box = (await target.boundingBox())!;
+          await page.touchscreen.tap(box.x + box.width / 2, box.y + 6);
+          await target.locator(".bc-open").waitFor();
+          expect(await screenOf(), `${lang}: the card opens where it stands`).toBe("board");
+          await shot(page, `phone-390-${lang}-card`, target);
+          /* 2. A stage that has run opens its agent, from its word and from 10 px under it. */
+          const stage = target.locator(".bc-full button.bc-name").first();
+          for (const [dy, where] of [[0, "the stage's name"], [16, "7 px under the stage's name"]] as const) {
+            await stage.evaluate((element) => element.scrollIntoView({ block: "center" }));
+            const word = (await stage.boundingBox())!;
+            await page.touchscreen.tap(word.x + word.width / 2, word.y + word.height / 2 + dy);
+            await page.waitForTimeout(500);
+            expect(await screenOf(), `${lang}: ${where} opens the agent's conversation`).toBe("chat");
+            if (!dy) await shot(page, `phone-390-${lang}-agent-open`);
+            await back();
+            expect(await screenOf()).toBe("board");
+            expect(await target.locator(".bc-open").count(), `${lang}: the card is still open`).toBe(1);
+          }
+          /* 3. The title folds the card; the held finger's sheet leads to the whole task. */
+          await target.locator("[data-phone-card-title]").evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await target.locator("[data-phone-card-title]").tap();
+          await target.locator(".bc-open").waitFor({ state: "detached" });
+          await openPhoneTask(page, key.replace(/^task:/, ""));
           await page.waitForTimeout(500);
-          expect(await screenOf(), `${lang}: the pill opens the agent's conversation`).toBe("chat");
-          await shot(page, `phone-390-${lang}-agent-open`);
-          await back();
-          expect(await screenOf()).toBe("board");
-
-          /* 2. 10 px under the pill: still its target, so a 22 px pill is a 44 px one. */
-          ({ pill, faceBox } = await reach());
-          await page.touchscreen.tap(pill.x + pill.width / 2, pill.y + pill.height + 9);
-          await page.waitForTimeout(500);
-          expect(await screenOf(), `${lang}: 9 px under the pill is the pill`).toBe("chat");
-          await back();
-
-          /* 3. The card's title: the task, as before. */
-          const title = (await card.locator("[data-phone-card-title]").boundingBox())!;
-          await page.touchscreen.tap(title.x + title.width / 2, title.y + title.height / 2);
-          await page.waitForTimeout(500);
-          expect(await screenOf(), `${lang}: the card opens the task`).toBe("task");
-          await back();
-
-          /* 4. Beyond reach (16 px above the pill, the state line): the task too. */
-          ({ pill, faceBox } = await reach());
-          await page.touchscreen.tap(pill.x + pill.width / 2, pill.y - 16);
-          await page.waitForTimeout(500);
-          expect(await screenOf(), `${lang}: 16 px above the pill is the card`).toBe("task");
+          expect(await screenOf(), `${lang}: the sheet opens the task`).toBe("task");
           await back();
           expect(await page.locator(`[data-phone-card="${key}"]`).count()).toBe(1);
-          expect(faceBox.width).toBeGreaterThan(0);
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
       }
@@ -31689,7 +31620,7 @@ describe("running stage runtime switch", () => {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts&runtime=structured&stage-switch`, { width, height: 900 }, "light", lang, "reduce", phone);
         try {
           if (phone) {
-            await page.locator('[data-phone-card-pipeline="p-search"]').click();
+            await openPhoneTask(page, "t-search");
             await page.locator('[data-phone-task-lane="p-search"] [data-open-stages="p-search"]').click();
             await page.locator('.pb-stage[data-stage="verify"] [data-open-conversation="verify"]').click();
           } else {
@@ -31861,7 +31792,7 @@ describe("running stage runtime switch", () => {
         const ordinary = await openFixture(browser, `${server.base}?scenario=accounts&runtime=structured`, { width, height: 900 }, "light", lang, "reduce", phone);
         try {
           if (phone) {
-            await ordinary.page.locator('[data-phone-card-pipeline="p-search"]').click();
+            await openPhoneTask(ordinary.page, "t-search");
             await ordinary.page.locator('[data-phone-task-lane="p-search"] [data-open-stages="p-search"]').click();
             await ordinary.page.locator('.pb-stage[data-stage="verify"] [data-open-conversation="verify"]').click();
           } else {
@@ -31999,7 +31930,7 @@ describe("conversation, board and phone menus: today and built", () => {
     const shown = (element: Element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden" && !element.closest(".cm-probe"); };
     const scrolls = [surface, ...surface.querySelectorAll<HTMLElement>("*")].some((element) => element.scrollHeight > element.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(element).overflowY));
     const controls = [...surface.querySelectorAll<HTMLElement>('button, a[href], [role^="menuitem"], [role="switch"]')].filter(shown);
-    const clipped = [...surface.querySelectorAll<HTMLElement>(".cm-cap, .cm-val, .cm-title, .cm-ends, .lbl, [data-bar-menu-head] > span, [data-phone-task-menu-cells] button > span:last-child, [data-phone-card-cells] button > span:last-child, [data-mobile2-chat-menu] button > span")].filter(shown)
+    const clipped = [...surface.querySelectorAll<HTMLElement>(".cm-cap, .cm-val, .cm-title, .cm-ends, .lbl, [data-bar-menu-head] > span, [data-phone-task-menu-cells] button > span:last-child, [data-phone-card-menu] .gm-row > span, [data-mobile2-chat-menu] button > span")].filter(shown)
       .filter((element) => element.scrollWidth > element.clientWidth + 1).map((element) => (element.textContent ?? "").trim().slice(0, 40));
     const label = (element: HTMLElement) => (element.querySelector(".lbl")?.firstChild?.textContent ?? element.getAttribute("aria-label") ?? element.textContent ?? "").trim();
     /* A row that opens a page carries the arrow to the right. A row that opens
@@ -32029,7 +31960,7 @@ describe("conversation, board and phone menus: today and built", () => {
       controls: controls.length,
       clipped,
       labels: [...surface.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([data-cm-section]):not([data-cm-back])')].filter(shown).map(label),
-      items: [...surface.querySelectorAll<HTMLElement>('[role^="menuitem"], .head, .swatches, [data-phone-card-action], [data-phone-task-menu], [data-mobile2-menu-row], [data-mobile2-menu-section], [data-bar-menu-head], [data-bar-menu-back]')].filter(shown)
+      items: [...surface.querySelectorAll<HTMLElement>('[role^="menuitem"], .head, .swatches, [data-phone-task-menu], [data-mobile2-menu-row], [data-mobile2-menu-section], [data-bar-menu-head], [data-bar-menu-back]')].filter(shown)
         .filter((element) => !element.closest(".swatches") || element.classList.contains("swatches"))
         .map((element): [string, number, number] => [element.classList.contains("swatches") ? "(swatches)" : label(element).slice(0, 60), round(element.getBoundingClientRect().width), round(element.getBoundingClientRect().height)]),
     };
@@ -32276,10 +32207,9 @@ describe("conversation, board and phone menus: today and built", () => {
           await page.locator('[data-phone-kanban-tab="assigned"]').first().click();
           await page.waitForTimeout(300);
           await page.evaluate(() => document.querySelector('[data-phone-card="task:t-links"]')?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
-          await page.waitForSelector("[data-phone-card-sheet]", { timeout: 10_000 });
+          await page.waitForSelector("[data-phone-card-menu]", { timeout: 10_000 });
           await page.waitForTimeout(300);
           await capture(page, where, SHEET, "phone-card", "rest");
-          if (BUILT) await cells(page, "[data-phone-card-cells]", "phone-card");
           await shut(page);
           /* The board menu, which this change leaves as it was. */
           await page.locator('[data-mobile2-open="menu"]').first().click();
@@ -32288,7 +32218,7 @@ describe("conversation, board and phone menus: today and built", () => {
           await capture(page, where, SHEET, "phone-board", "rest");
           await shut(page);
           /* The task's ⋯. */
-          await page.locator('[data-phone-card="task:t-links"]').click();
+          await openPhoneTask(page, "t-links");
           await page.waitForTimeout(500);
           await page.locator('[data-mobile2-open="menu"]').first().click();
           await page.waitForSelector("[data-phone-task-menu-sheet]", { timeout: 10_000 });
@@ -32376,8 +32306,8 @@ describe("conversation, board and phone menus: today and built", () => {
       reach[`${base.frame}-${base.scheme}-${base.lang} ${base.surface}`] = lost;
       if (lost.length) failures.push(`${base.frame}-${base.scheme}-${base.lang} ${base.surface}: no longer reachable ${JSON.stringify(lost)}`);
     }
-    /* On the desktop no state is taller than 360 px or scrolls; on the phone no state of the card's sheet, the task's menu or a conversation's menu is taller than the sheet was. What this change leaves alone measures as it did. */
-    const SHEET_WAS: Record<string, number> = { "phone-card": 445, "phone-task": 401, "phone-conversation": 706 };
+    /* On the desktop no state is taller than 360 px or scrolls; on the phone no state of the task's menu or a conversation's menu is taller than the sheet was, and the card's sheet, which holds every group of the desktop's menu, shows them all without a scroll. */
+    const SHEET_WAS: Record<string, number> = { "phone-task": 401, "phone-conversation": 706 };
     for (const entry of readings) {
       const at = `${entry.frame}-${entry.scheme}-${entry.lang} ${entry.surface} ${entry.state}`;
       if (["column", "conversation", "board"].includes(entry.surface)) {
@@ -32387,6 +32317,8 @@ describe("conversation, board and phone menus: today and built", () => {
         /* The sheet's own reading where this directory holds one; a run without it falls back to the recorded heights. */
         const height = was(entry)?.box[3] ?? SHEET_WAS[entry.surface]!;
         if (entry.box[3] > height + 0.5) failures.push(`${at}: ${entry.box[3]} px is taller than the ${height} it was`);
+        if (entry.scrolls) failures.push(`${at}: scrolls`);
+      } else if (entry.surface === "phone-card") {
         if (entry.scrolls) failures.push(`${at}: scrolls`);
       } else if (["header", "phone-board"].includes(entry.surface)) {
         const old = was(entry);
@@ -34308,7 +34240,7 @@ describe("Waiting status hint", () => {
           { width, height: 844 }, theme, locale, "reduce", true);
         try {
           await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          await page.locator('[data-phone-card="task:hold-editor-entry"]').click();
+          await openPhoneTask(page, "hold-editor-entry");
           await page.locator("[data-phone-task-status-pill]").click();
           await page.locator('[data-phone-task-status="blocked"]').click();
           const editor = page.locator("[data-hold-editor]");
@@ -34414,7 +34346,7 @@ describe("Waiting status hint", () => {
         try {
           if (phone) {
             await page.locator('[data-phone-kanban-tab="blocked"]').click();
-            await page.locator('[data-phone-card="task:hold-slot"]').click();
+            await openPhoneTask(page, "hold-slot");
             await page.locator("[data-phone-task-status-pill]").click();
           } else {
             const row = page.locator(card("hold-slot"));
@@ -35604,7 +35536,7 @@ describe("sidebar and board count working agents by one rule", () => {
               overview: text(rail.querySelector("[data-rail-overview] [data-rail-live]")),
               rows,
               header: text(document.querySelector("[data-bar-working]")),
-              column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
+              column: Number(document.querySelector("[data-kanban-board] [data-status='assigned'] [data-share='run']")?.getAttribute("data-count") ?? 0),
             };
           });
           header = count(read.header);
@@ -35614,9 +35546,9 @@ describe("sidebar and board count working agents by one rule", () => {
           expect(read.header).toBe(translate(lang, "kanban.summaryWorking", { count: header }));
           expect(read.rowTitle).toContain(translate(lang, "rail.rowWorking", { count: header }));
           expect(count(read.overview)).toBe(sum);
-          expect(count(read.column)).toBeLessThanOrEqual(header);
-          /* The column says its agents with the header's plural forms: «3 працюють». */
-          expect(read.column).toBe(translate(lang, "kanban.columnWorking", { count: count(read.column) }));
+          /* The column's bar counts its working cards, each with one agent or more. */
+          expect(read.column).toBeGreaterThan(0);
+          expect(read.column).toBeLessThanOrEqual(header);
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440.png`) });
           readings.push({ lang, width: 1440, ...read, sum });
 
@@ -35633,7 +35565,7 @@ describe("sidebar and board count working agents by one rule", () => {
               topLine: text(document.querySelector("h1")?.nextElementSibling),
               summary: text(document.querySelector(".bar[data-bar='overview'] .summary")),
               island: text(document.querySelector("[data-attention-island] [data-attention-count] .tabular-nums")),
-              column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
+              column: Number(document.querySelector("[data-kanban-board] [data-status='assigned'] [data-share='run']")?.getAttribute("data-count") ?? 0),
             };
           });
           const working = count(overview.railLive);
@@ -35643,7 +35575,7 @@ describe("sidebar and board count working agents by one rule", () => {
           expect(count(overview.island)).toBe(count(overview.railNeeds));
           expect(overview.summary).not.toContain(translate(lang, "kanban.overviewNeeds", { count: count(overview.railNeeds) }));
           expect(overview.summary).toBe(translate(lang, "kanban.overviewTasks", { count: count(overview.summary) }));
-          if (overview.column) expect(overview.column).toBe(translate(lang, "kanban.columnWorking", { count: count(overview.column) }));
+          expect(overview.column).toBeLessThanOrEqual(working);
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440-overview.png`) });
           expect(desk.pageErrors).toEqual([]);
           readings.push({ lang, width: 1440, surface: "overview", ...overview });
@@ -35755,11 +35687,11 @@ describe("prototype review: a decided round retires the earlier undecided rounds
             if (await tab.count()) await tab.first().click();
             await page.waitForTimeout(300);
           }
-          const button = page.locator(size.phone ? '[data-phone-card-prototype-button="t-export"]' : '[data-prototype-button="t-export"]');
+          const button = (size.phone ? await phonePrototypeButton(page, "t-export") : page.locator('[data-prototype-button="t-export"]'));
           await button.scrollIntoViewIfNeeded();
           const card = { state: await button.getAttribute("data-prototype-state"), text: (await button.textContent())?.trim() ?? null };
           record("card", card);
-          await page.locator(size.phone ? '[data-phone-card-frame="task:t-export"]' : '[data-kanban-board] .card[data-id="task:t-export"]').screenshot({ path: path.join(pngDir, `retired-${label}-card.png`) });
+          await page.locator(size.phone ? '[data-phone-card="task:t-export"]' : '[data-kanban-board] .card[data-id="task:t-export"]').screenshot({ path: path.join(pngDir, `retired-${label}-card.png`) });
           if (card.state !== "decided") failures.push(`${label}: export's review button reads ${JSON.stringify(card)}, expected decided`);
 
           /* The review: the decided round opens, the first round reads as superseded by it and nothing waits. */
@@ -36364,7 +36296,7 @@ describe("operator-selected needs-you rules", () => {
           await proto.page.waitForFunction(selector => Number((document.querySelector(selector)?.textContent ?? "").replace(/\D/g, "")) >= 3, counter);
           const before = await count();
           if (phone) await proto.page.locator('[data-phone-kanban-tab="assigned"]').click();
-          await proto.page.locator(phone ? '[data-phone-card-prototype-button="t-search"]' : '[data-prototype-button="t-search"]').click();
+          await (phone ? await phonePrototypeButton(proto.page, "t-search") : proto.page.locator('[data-prototype-button="t-search"]')).click();
           const hide = proto.page.locator("[data-prototype-hide]");
           await hide.waitFor();
           expect(await hide.innerText()).toBe("Сховати");
@@ -36416,6 +36348,7 @@ describe("linked seats and shared-project agent activity", () => {
       for (const width of [1440, 390]) {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=linked-agents`, { width, height: 844 }, "light", "en", "reduce", width === 390);
         try {
+          if (width === 390) await page.locator('[data-phone-card="task:t-search"] [data-phone-card-title]').click();
           const bound = page.locator(width === 390 ? '[data-phone-kanban-column="assigned"] [data-remote-agents]' : `${card("t-search")} [data-remote-agents]`).first();
           await bound.waitFor(); await bound.locator("summary").click();
           expect(await bound.textContent()).toContain("deployer agent");
@@ -38958,7 +38891,7 @@ describe("automatic conflict refresh", () => {
           if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
           const openTask = async (id: string) => {
             if (width === 390) {
-              await page.locator(`[data-phone-card="task:${id}"]`).click();
+              await openPhoneTask(page, id);
               await page.locator("[data-phone-task-body] .pblock").first().waitFor();
               return page.locator("[data-phone-task-body]");
             }
@@ -39268,9 +39201,10 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
    */
   const OUT = path.resolve(process.env.CALM_CARDS_PNG_DIR ?? ".artifacts/calm-cards");
   const EVIDENCE = path.resolve("evidence/calm-task-cards");
-  const OWNERS: Record<string, string> = {
-    "t-calm-commit": "seat", "t-calm-merge": "seat", "t-calm-form": "you", "t-calm-ask": "you", "t-calm-run": "working",
-    "t-calm-wait": "waiting", "t-calm-done": "done", "t-calm-long": "seat", "t-calm-cleared": "waiting",
+  /* What each card's dot says, which is who has it. */
+  const DOING: Record<string, string> = {
+    "t-calm-commit": "fail", "t-calm-merge": "fail", "t-calm-form": "ask", "t-calm-ask": "ask", "t-calm-run": "run",
+    "t-calm-wait": "queue", "t-calm-done": "done", "t-calm-long": "fix", "t-calm-cleared": "wait",
   };
   /* The answers each lane's own `pipelineAnswers` gives, split by where they live: on a lane the seat owns,
      Skip and Retry are the stop entry's links (`links`) and the ⋯ holds the rest (`actions`); the operator's
@@ -39306,108 +39240,51 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
     if (got.minHeight < minHeight) failures.push(`${label} ${id}: a stop link is ${got.minHeight}px tall`);
     if (got.menu) failures.push(`${label} ${id}: a seat-handled stop keeps its ⋯`);
   };
-  /* Every card asked of the closed board: who has it, its line, its dot, its «Answer», and whatever amber it draws. */
-  type CardReading = {
-    id: string; found: boolean; owner: string | null; subject: string | null; text: string; lines: number; dotOffset: number | null;
-    answer: { kind: string | null; height: number } | null; answerButtons: number; needs: boolean; attention: string | null;
-    warningInk: string[]; textCut: boolean; ampm: boolean;
-  };
-  const READ_CARDS = ({ ids, phone }: { ids: string[]; phone: boolean }) => {
+  /* Every card asked of the closed board: its dot, its line, its «Answer», and whatever amber it draws. */
+  type CardReading = { id: string; found: boolean; doing: string | null; text: string; lines: number; answer: { kind: string | null; height: number } | null; buttons: string[]; amber: string[]; textCut: boolean };
+  const READ_CARDS = (ids: string[]) => {
     const probe = document.createElement("span");
     probe.style.color = "var(--color-warning)";
     document.body.append(probe);
     const warning = getComputedStyle(probe).color;
     probe.remove();
     return ids.map((id): CardReading => {
-      const element = document.querySelector<HTMLElement>(phone ? `[data-phone-card="task:${id}"]` : `[data-kanban-board] .card[data-id="task:${id}"]`);
-      const frame = phone ? element?.closest<HTMLElement>("[data-phone-card-frame]") ?? element : element;
-      const out: CardReading = { id, found: Boolean(element), owner: null, subject: null, text: "", lines: 0, dotOffset: null, answer: null, answerButtons: 0, needs: false, attention: null, warningInk: [], textCut: false, ampm: false };
-      if (!element || !frame) return out;
-      const state = element.querySelector<HTMLElement>("[data-card-state]");
-      out.owner = state?.getAttribute("data-card-state") ?? null;
-      out.subject = state?.getAttribute("data-card-state-subject") ?? null;
-      const words = state?.querySelector<HTMLElement>("[data-card-state-text]");
-      out.text = (words?.textContent ?? "").replace(/\s+/g, " ").trim();
-      out.ampm = /\b(AM|PM)\b/.test(out.text);
+      const element = document.querySelector<HTMLElement>(`[data-phone-card="task:${id}"]`);
+      const out: CardReading = { id, found: Boolean(element), doing: element?.dataset.doing ?? null, text: "", lines: 0, answer: null, buttons: [], amber: [], textCut: false };
+      if (!element) return out;
+      const words = element.querySelector<HTMLElement>(".bc-say");
+      out.text = (words?.innerText ?? "").replace(/\s+/g, " ").trim();
       if (words) {
         const range = document.createRange();
         range.selectNodeContents(words);
         const rects = [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5);
-        const tops = [...new Set(rects.map((rect) => Math.round(rect.top)))];
-        out.lines = tops.length;
         const box = words.getBoundingClientRect();
+        out.lines = new Set(rects.map((rect) => Math.round(rect.top))).size;
         out.textCut = rects.some((rect) => rect.bottom > box.bottom + 1 || rect.right > box.right + 1 || rect.left < box.left - 1);
-        const dot = state!.querySelector<HTMLElement>(".card-state-dot")!.getBoundingClientRect();
-        const first = rects.filter((rect) => Math.round(rect.top) === Math.min(...tops));
-        if (first.length) out.dotOffset = Math.abs((dot.top + dot.bottom) / 2 - (Math.min(...first.map((r) => r.top)) + Math.max(...first.map((r) => r.bottom))) / 2);
       }
-      const answer = frame.querySelector<HTMLElement>(phone ? "[data-phone-card-answer]" : "[data-card-answer]");
-      out.answer = answer ? { kind: answer.getAttribute(phone ? "data-phone-card-answer" : "data-card-answer"), height: answer.getBoundingClientRect().height } : null;
-      out.answerButtons = frame.querySelectorAll("[data-answer-action]").length;
-      out.needs = Boolean(frame.querySelector('[data-needs="1"]')) || element.getAttribute("data-needs") === "1";
-      out.attention = element.getAttribute("data-attention");
-      /* The fail edge's own count («↺ 2/3») keeps its ink: it says a loop fired, not that anyone is asked. */
-      for (const ink of frame.querySelectorAll<HTMLElement>(".pb-pill, .card-state-dot, .pstate-word, .pb-answer .stage-report, .pb-merge, .pb-reason")) {
+      const answer = element.querySelector<HTMLElement>("[data-phone-card-answer]");
+      out.answer = answer ? { kind: answer.getAttribute("data-phone-card-answer"), height: answer.getBoundingClientRect().height } : null;
+      out.buttons = [...element.querySelectorAll<HTMLElement>("button")].filter((button) => !button.matches("[data-phone-card-title], [data-spend], [data-phone-card-pictures], [data-phone-card-answer]")).map((button) => button.innerText.trim());
+      for (const ink of element.querySelectorAll<HTMLElement>(".bc-face *")) {
         const style = getComputedStyle(ink);
-        if (style.color === warning || style.borderColor === warning || style.backgroundColor === warning) out.warningInk.push(ink.className.slice(0, 60));
+        if (style.color === warning || style.backgroundColor === warning) out.amber.push(ink.className.toString().slice(0, 60));
       }
       return out;
     });
   };
-  const checkCards = (label: string, readings: CardReading[], phone: boolean, failures: string[]) => {
+  const checkCards = (label: string, readings: CardReading[], failures: string[]) => {
     for (const got of readings) {
       const fail = (text: string) => failures.push(`${label} ${got.id}: ${text}`);
       if (!got.found) { fail("not drawn"); continue; }
-      if (got.owner !== OWNERS[got.id]) fail(`owner ${got.owner}, expected ${OWNERS[got.id]}`);
-      if (got.answerButtons) fail(`${got.answerButtons} answer buttons on the card`);
-      if (got.lines > 2) fail(`state line takes ${got.lines} lines: ${got.text}`);
-      if (got.textCut) fail(`state line cut: ${got.text}`);
-      if (got.dotOffset !== null && got.dotOffset > 2) fail(`dot ${got.dotOffset.toFixed(1)}px off its first line`);
-      if (got.ampm) fail(`AM/PM in ${got.text}`);
-      /* «Answer» on C3 and C4 only; on the phone C3's own review row is that answer. */
-      const wantsAnswer = got.id === "t-calm-ask" || (got.id === "t-calm-form" && !phone);
-      if (wantsAnswer !== Boolean(got.answer)) fail(`«Answer» ${got.answer ? "drawn" : "missing"}`);
-      if (phone && got.answer && got.answer.height < 44) fail(`«Answer» ${got.answer.height}px tall`);
-      if (!["t-calm-form", "t-calm-ask"].includes(got.id)) {
-        if (got.needs || got.attention === "needs") fail("draws the operator's amber");
-        if (got.warningInk.length) fail(`warning ink on ${got.warningInk.join(", ")}`);
-      }
-    }
-  };
-
-  /* The task's deadline and images on the card: the old Tasks panel's two facts, in its words. */
-  type MetaReading = { id: string; due: string | null; dueState: string | null; dueInk: string; danger: string; images: string | null; lines: number; cut: boolean };
-  const READ_META = ({ ids, phone }: { ids: string[]; phone: boolean }) => {
-    const probe = document.createElement("span");
-    probe.style.color = "var(--color-danger)";
-    document.body.append(probe);
-    const danger = getComputedStyle(probe).color;
-    probe.remove();
-    return ids.map((id): MetaReading => {
-      const element = document.querySelector<HTMLElement>(phone ? `[data-phone-card="task:${id}"]` : `[data-kanban-board] .card[data-id="task:${id}"]`);
-      const meta = element?.querySelector<HTMLElement>("[data-task-meta]");
-      const due = meta?.querySelector<HTMLElement>("[data-task-due]");
-      const box = meta?.getBoundingClientRect();
-      const range = document.createRange();
-      if (meta) range.selectNodeContents(meta);
-      const rects = meta ? [...range.getClientRects()].filter((rect) => rect.width > 0.5) : [];
-      return {
-        id, due: due?.textContent ?? null, dueState: due?.getAttribute("data-task-due") ?? null, dueInk: due ? getComputedStyle(due).color : "", danger,
-        images: meta?.querySelector("[data-task-images]")?.textContent ?? null,
-        lines: new Set(rects.map((rect) => Math.round(rect.top))).size,
-        cut: Boolean(box && rects.some((rect) => rect.right > box.right + 1 || rect.left < box.left - 1)),
-      };
-    });
-  };
-  const checkMeta = (label: string, readings: MetaReading[], failures: string[], overdueWord: string) => {
-    for (const got of readings) {
-      const fail = (text: string) => failures.push(`${label} ${got.id} meta: ${text}`);
-      if (!got.due?.startsWith("⏰ ") || /\b(AM|PM)\b/.test(got.due)) fail(`deadline ${JSON.stringify(got.due)}`);
-      if (got.cut || got.lines > 2) fail(`cut or on ${got.lines} lines`);
-      if (got.id === "t-calm-commit") {
-        if (got.dueState !== "due" || got.dueInk === got.danger) fail(`a deadline ahead drawn as ${got.dueState}`);
-        if (got.images !== "📎 2") fail(`images ${JSON.stringify(got.images)}`);
-      } else if (got.dueState !== "overdue" || got.dueInk !== got.danger || !got.due?.endsWith(` · ${overdueWord}`)) fail(`an overdue deadline drawn as ${got.dueState} in ${got.dueInk}: ${JSON.stringify(got.due)}`);
+      if (got.doing !== DOING[got.id]) fail(`its dot reads ${got.doing}, expected ${DOING[got.id]}`);
+      if (!got.text || got.textCut) fail(`its line is missing or cut: ${got.text}`);
+      if (got.lines > 3) fail(`its line takes ${got.lines} rows: ${got.text}`);
+      if (/\b(AM|PM)\b/.test(got.text)) fail(`AM/PM in ${got.text}`);
+      if (got.buttons.length) fail(`buttons on the closed card: ${got.buttons.join(", ")}`);
+      const asks = got.id === "t-calm-ask" || got.id === "t-calm-form";
+      if (asks !== Boolean(got.answer)) fail(`«Answer» ${got.answer ? "drawn" : "missing"}`);
+      if (got.answer && got.answer.height < 44) fail(`«Answer» ${got.answer.height}px tall`);
+      if (!asks && got.amber.length) fail(`the operator's amber on ${got.amber.join(", ")}`);
     }
   };
 
@@ -39425,22 +39302,16 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=calm-cards`, { width: 390, height: 844 }, scheme, lang, "reduce", true);
         try {
           await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          await page.waitForSelector('[data-phone-card="task:t-calm-commit"] [data-card-state]', { timeout: 30_000 });
+          await page.waitForSelector('[data-phone-card="task:t-calm-commit"] .bc-say', { timeout: 30_000 });
           await page.waitForTimeout(600);
           await page.screenshot({ path: path.join(OUT, `board-closed-${label}.png`), fullPage: false });
-          const ids = Object.keys(OWNERS).filter((id) => id !== "t-calm-done");
-          const closed = await page.evaluate(READ_CARDS, { ids, phone: true });
+          const ids = Object.keys(DOING).filter((id) => id !== "t-calm-done");
+          const closed = await page.evaluate(READ_CARDS, ids);
           await page.locator('[data-phone-kanban-tab="done"]').click();
           await page.waitForSelector('[data-phone-card="task:t-calm-done"]', { timeout: 10_000 });
-          closed.push(...await page.evaluate(READ_CARDS, { ids: ["t-calm-done"], phone: true }));
+          closed.push(...await page.evaluate(READ_CARDS, ["t-calm-done"]));
           await page.locator('[data-phone-kanban-tab="assigned"]').click();
-          checkCards(label, closed, true, failures);
-          const metas = await page.evaluate(READ_META, { ids: ["t-calm-commit", "t-calm-cleared"], phone: true });
-          checkMeta(label, metas, failures, t("cardState.overdue"));
-          await page.locator('[data-phone-card="task:t-calm-commit"]').scrollIntoViewIfNeeded();
-          await page.locator('[data-phone-card="task:t-calm-commit"]').screenshot({ path: path.join(OUT, `meta-closed-c1-${label}.png`) });
-          await page.locator('[data-phone-card="task:t-calm-cleared"]').scrollIntoViewIfNeeded();
-          await page.locator('[data-phone-card="task:t-calm-cleared"]').screenshot({ path: path.join(OUT, `meta-closed-c9-${label}.png`) });
+          checkCards(label, closed, failures);
           const sideways = await page.evaluate(() => {
             const scroller = document.scrollingElement!;
             scroller.scrollLeft = 200;
@@ -39449,10 +39320,10 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
             return moved + Math.max(0, document.documentElement.scrollWidth - 390);
           });
           if (sideways > 0) failures.push(`${label}: the page scrolls sideways by ${sideways}px`);
-          const reading: Record<string, unknown> = { closed, meta: metas };
+          const reading: Record<string, unknown> = { closed };
           if (scheme === "light") {
             /* C1's task screen: its timeline, and its stop's ⋯ opening the lane sheet with the answers. */
-            await page.locator('[data-phone-card="task:t-calm-commit"]').click();
+            await openPhoneTask(page, "t-calm-commit");
             const chronology = page.locator("[data-chronology]");
             await chronology.waitFor({ timeout: 15_000 });
             await chronology.scrollIntoViewIfNeeded();
@@ -39477,7 +39348,7 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
 
             /* C8's task screen: eight entries, the fold row and the pinned stop. */
             await page.locator('[data-phone-kanban-tab="assigned"]').click();
-            await page.locator('[data-phone-card="task:t-calm-long"]').click();
+            await openPhoneTask(page, "t-calm-long");
             await chronology.waitFor({ timeout: 15_000 });
             await chronology.scrollIntoViewIfNeeded();
             const timeline = await page.evaluate(() => {
@@ -39493,7 +39364,7 @@ describe("calm task cards: closed by default, a timeline when opened, answers in
 
             /* C3's task screen, the operator's decision form waiting. */
             await page.locator('[data-phone-kanban-tab="assigned"]').click();
-            await page.locator('[data-phone-card="task:t-calm-form"]').click();
+            await openPhoneTask(page, "t-calm-form");
             await chronology.waitFor({ timeout: 15_000 });
             await page.screenshot({ path: path.join(OUT, `task-c3-${label}.png`) });
           }
@@ -39537,8 +39408,8 @@ describe("prototype review: none fits and the tile gallery", () => {
         await page.route("**/api/operator/settings", route => route.fulfill({ json: { language: locale } }));
         await page.goto(`${server.base}?proto=1&duplicate-frames=1&lang=${locale}`);
         await page.evaluate(theme => { document.documentElement.setAttribute("data-theme", theme); localStorage.setItem("llv-theme", theme); }, theme);
-        await page.locator('[data-prototype-button="t-search"], [data-phone-card-prototype-button="t-search"]').first().waitFor();
-        await page.locator(size.phone ? '[data-phone-card-prototype-button="t-search"]' : '[data-prototype-button="t-search"]').click();
+        await page.locator('[data-prototype-button="t-search"], [data-phone-card="task:t-search"]').first().waitFor();
+        await (size.phone ? await phonePrototypeButton(page, "t-search") : page.locator('[data-prototype-button="t-search"]')).click();
         await page.locator('[data-prototype-gallery]').waitFor();
         const capture = async (state: string) => { await page.waitForFunction(() => [...document.querySelectorAll<HTMLImageElement>("[data-prototype-tile] img")].filter(img => { const box = img.getBoundingClientRect(); return box.bottom > 0 && box.top < innerHeight; }).every(img => img.complete && img.naturalWidth > 0)); await page.screenshot({ path: path.join(out, `${name}-${state}.png`) }); };
         const geometry = await page.evaluate(({ width, phone }) => {
@@ -39623,10 +39494,10 @@ describe("prototype review: none fits and the tile gallery", () => {
         expect(posted).toEqual({ taskId: "t-search", reviewId: "r-search", chosen: [], comment: corrections, reject: true });
         expect(await page.locator('[data-prototype-comment]').innerText()).toBe(corrections); await capture("rejected");
         await page.keyboard.press("Escape");
-        const cardButton = page.locator(size.phone ? '[data-phone-card-prototype-button="t-search"]' : '[data-prototype-button="t-search"]');
+        const cardButton = (size.phone ? await phonePrototypeButton(page, "t-search") : page.locator('[data-prototype-button="t-search"]'));
         expect(await cardButton.getAttribute("aria-label")).toContain(locale === "uk" ? "Прототип відхилено" : "Prototype rejected");
         if (size.phone) {
-          await page.locator('[data-phone-card="task:t-search"]').click();
+          await openPhoneTask(page, "t-search");
           const row = page.locator('[data-phone-task-prototype="t-search"]');
           await row.waitFor();
           expect(await row.innerText()).toContain(locale === "uk" ? "відхилено" : "rejected");
@@ -42133,8 +42004,8 @@ describe("finished work leaves In progress", () => {
           });
           expect(attention).toBe(before ? 4 : 1);
           const working = await page.evaluate(() => {
-            const phone = document.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-working]');
-            return Number(phone?.getAttribute("data-phone-tab-working") ?? document.querySelector('.column[data-status="assigned"] .live[data-count]')?.getAttribute("data-count") ?? 0);
+            const phone = document.querySelector('[data-phone-kanban-tab="assigned"]');
+            return Number(phone ? phone.querySelector('[data-share="run"]')?.getAttribute("data-count") ?? 0 : document.querySelector('.column[data-status="assigned"] [data-share="run"]')?.getAttribute("data-count") ?? 0);
           });
           expect(working).toBe(before ? 1 : 0);
           const assignedCards = await assigned.locator('[data-phone-card], .card[data-id^="task:"]').count();
@@ -47549,7 +47420,7 @@ describe("start a pipeline from a conversation", () => {
     const openTask = async () => {
       if (phone(combo)) {
         await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        await page.locator('[data-phone-card="task:t-csv-export"]').first().click();
+        await openPhoneTask(page, "t-csv-export");
         await page.locator('[data-phone-task-body="t-csv-export"]').waitFor();
       } else {
         await page.locator('.card[data-id="task:t-csv-export"]').waitFor();
@@ -48256,42 +48127,6 @@ describe("lane standing on the card", () => {
           if (wanted === "queue" && !/2.*7/.test(reading.line)) fail("the line gives neither the place nor the wait");
           if (!reading.line) fail("the place says nothing");
         };
-        const read = (page: Page) => page.locator(target).evaluate((element) => {
-          const text = (selector: string) => element.querySelector<HTMLElement>(selector)?.innerText.replace(/\s+/g, " ").trim() ?? null;
-          const build = element.querySelector<HTMLElement>('[data-stage="build"]');
-          const cut = [...element.querySelectorAll<HTMLElement>("[data-card-state-text], [data-cpu-queue], .pstate-word")].filter((node) => node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline").map((node) => node.innerText);
-          return {
-            owner: element.querySelector("[data-card-state]")?.getAttribute("data-card-state") ?? null,
-            motion: element.querySelector("[data-motion]")?.getAttribute("data-motion") ?? null,
-            line: text("[data-card-state-text]"),
-            build: build ? { classes: [...build.classList].filter((name) => /^(tone|st)-/.test(name)).join(" "), title: build.title, border: getComputedStyle(build).borderColor } : null,
-            queue: text("[data-cpu-queue]"),
-            word: text(".pstate-word"),
-            live: element.querySelectorAll('.pb-pill.tone-active, [data-motion="working"], [data-card-state="working"], [data-foot-working], [data-card-status="running"]').length,
-            cut,
-          };
-        });
-        const check = (name: string, reading: Awaited<ReturnType<typeof read>>) => {
-          const { expect: wanted } = states[name.split("/")[1]!]!;
-          const fail = (problem: string) => failures.push(`${surface}/${name}: ${problem} — ${JSON.stringify(reading)}`);
-          if (reading.cut.length) fail("cut text");
-          if (wanted === "working") {
-            if (reading.owner !== "working" || reading.motion !== "working") fail("the working card does not say it works");
-            if (reading.build?.classes !== "tone-active st-running") fail("Build is not active");
-            return;
-          }
-          if (reading.live) fail("a working mark remains");
-          if (reading.owner !== "waiting") fail(`the state dot reads ${reading.owner}`);
-          if (reading.line?.includes(t("kanban.motion.stopped"))) fail("the card says it stopped for no reason");
-          if (wanted === "paused") {
-            if (!reading.line?.startsWith(t("kanban.motion.paused"))) fail("the state line does not say the pause");
-            if (reading.queue !== null) fail("a paused lane says it queues");
-          }
-          if (wanted === "publishing" && !reading.line?.startsWith(t("kanban.motion.publishing"))) fail("the state line does not say the publication");
-          if (wanted === "queue" && !reading.line?.startsWith(t("kanban.motion.cpu-queue"))) fail("the state line does not say the queue");
-          if (wanted === "queue" && reading.queue !== t("kanban.progress.cpuQueue", { position: 2, ordinal: "2nd", minutes: 7, priority: t("kanban.priority.high") })) fail("the card does not say the queue");
-          if (wanted !== "queue" && reading.build && /active/.test(reading.build.classes)) fail("Build stays active");
-        };
         const visit = async (first: string) => {
           enter(first);
           const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme, reducedMotion: "reduce", timezoneId: "UTC", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
@@ -48306,8 +48141,9 @@ describe("lane standing on the card", () => {
           return { context, page, pageErrors };
         };
         const frame = async (page: Page, name: string) => {
-          if (phone) { const reading = await read(page); check(name, reading); readings[`${surface}/${name}`] = reading; }
-          else { const reading = await readCard(page); checkCard(name, reading); readings[`${surface}/${name}`] = reading; }
+          const reading = await readCard(page);
+          checkCard(name, reading);
+          readings[`${surface}/${name}`] = reading;
           await page.locator(target).screenshot({ path: path.join(out, `${surface}-${name.replace("/", "-")}.png`) });
         };
         for (const name of Object.keys(states)) {
@@ -48395,7 +48231,7 @@ describe("board summary attempt provenance", () => {
             await page.goto(`${server.base}?scenario=board-timeline&cards=open#p=atlas`);
             if (width === 390) {
               await page.locator('[data-phone-kanban-tab="assigned"]').click();
-              await page.locator('[data-phone-card="task:summary-task"]').click();
+              await openPhoneTask(page, "summary-task");
             }
             if (width === 390) await page.locator('[data-open-stages="summary-lane"]').first().evaluate(element => (element as HTMLElement).click());
             else await cardRow(page, card("summary-task"), "stages");

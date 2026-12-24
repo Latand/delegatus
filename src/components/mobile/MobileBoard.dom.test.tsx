@@ -309,11 +309,9 @@ const q = (root: HTMLElement, selector: string) => root.querySelector(selector) 
 const all = (root: HTMLElement, selector: string) => Array.from(root.querySelectorAll(selector)) as unknown as HTMLElement[];
 const click = (el: HTMLElement | null) => { expect(el).not.toBeNull(); flushSync(() => el!.click()); };
 const board = (root: HTMLElement) => q(root, "[data-phone-kanban]");
-/** The card of a conversation no task owns, found by the one it leads to. */
-const rowFor = (root: HTMLElement, path: string) => {
-  const title = [asking, running, finished, limited, backgroundTask].find((entry) => entry.path === path)!.title;
-  return all(root, '[data-phone-card-kind="conversation"]').find((card) => q(card, "[data-phone-card-title]")!.textContent === title) ?? null;
-};
+/** A row of the columns by the conversation it opens. */
+const rowFor = (root: HTMLElement, path: string) => q(root, `[data-phone-card-agent="${path}"]`);
+const rowPaths = (root: HTMLElement) => all(root, "[data-phone-card-agent]").map((el) => el.getAttribute("data-phone-card-agent"));
 const asksShare = (root: HTMLElement) => q(root, '[data-phone-kanban-tab=inbox] [data-share="ask"]');
 const inbox = (root: HTMLElement) => click(q(root, "[data-phone-kanban-tab=inbox]"));
 

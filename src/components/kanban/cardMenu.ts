@@ -1,5 +1,5 @@
 import {
-  ArrowRightLeft, BellOff, BellRing, CheckCheck, CircleX, EyeOff, GitMerge, Hourglass, Inbox, ListTree, MoveHorizontal, Palette, Pause, Pencil, Pin, Play, RotateCcw, Shapes, ShieldCheck, SkipForward, SquareX, Tag, Text, Timer, Workflow, ArrowDown, ArrowUp, Minus, Repeat2,
+  ArrowRightLeft, BellOff, BellRing, Bot, CheckCheck, CircleX, EyeOff, GitMerge, Hourglass, Inbox, ListTree, MoveHorizontal, Palette, Pause, Pencil, Pin, Play, RotateCcw, Shapes, ShieldCheck, SkipForward, SquareX, Tag, Text, Timer, Workflow, ArrowDown, ArrowUp, Minus, Repeat2,
   type LucideIcon,
 } from "lucide-react";
 
@@ -67,6 +67,8 @@ export interface CardMenuPorts {
   /** Stop flagging what the card asks, or flag it again. */
   flag(on: boolean): void;
   hide(): void;
+  /** Starts the task's first agent; absent where the board starts none. */
+  addAgent?(): void;
 }
 
 export interface CardMenuInput {
@@ -124,6 +126,8 @@ export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   const groups: MenuGroup[] = [{ id: "lane", ...(lead && open > 1 ? { title: pipelineTitle(t, lead) } : {}), rows: [...lane, ...(input.extra ?? [])] }];
   if (card.task) {
     groups.push({ id: "task", rows: [
+      /* A task with a conversation has the same thing in the large window's ⋯; without one there is no window to open. */
+      ...(ports.addAgent && !card.conversations ? [{ id: "addAgent", icon: Bot, label: t("boardMenu.startAgent"), keepFocus: true, onSelect: ports.addAgent }] : []),
       { id: "rename", icon: Pencil, label: t("kanban.rename"), keepFocus: true, onSelect: ports.rename },
       { id: "describe", icon: Text, label: t(card.description ? "kanban.editDescription" : "kanban.addDescription"), keepFocus: true, onSelect: ports.describe },
       { id: "look", icon: Palette, label: t("boardMenu.look"), inside: [

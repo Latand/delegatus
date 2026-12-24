@@ -129,6 +129,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       data-phone-card-shell=""
       data-phone-card={card.id}
       data-phone-card-kind={kind}
+      data-phone-card-agent={kind === "conversation" ? card.members[0]?.file.path : undefined}
       data-doing={face.doing}
       data-open={open ? "" : undefined}
       data-spending={flap.open ? "" : undefined}

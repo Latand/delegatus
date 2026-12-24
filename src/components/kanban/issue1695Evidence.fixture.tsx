@@ -3333,7 +3333,7 @@ async function orchestratorAct(acts: SeatAct | SeatAct[]): Promise<{ landed: boo
         { stageId: "build", state: "running", input: null, activatedBy: null },
         { srcConversationId: who === "seat" ? orchestrator.conversationId : null, createdAt: at }));
       touchedLanes = true;
-      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`[data-pipeline="${id}"]`) || !!document.querySelector(`[data-phone-card="task:${CSS.escape(act.taskId)}"][data-phone-card-pipeline="${id}"]`));
+      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`[data-pipeline="${id}"]`) || !!document.querySelector(`[data-phone-card="task:${CSS.escape(act.taskId)}"][data-phone-card-lane="${id}"]`));
     } else {
       /* The lane's running stage is launched again by hand: a new attempt that carries its launcher, as the engine writes it. */
       const position = pipelines.findIndex((entry) => entry.taskIds.includes(act.taskId) && entry.cursor);

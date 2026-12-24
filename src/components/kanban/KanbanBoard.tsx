@@ -1605,6 +1605,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
         priority: (priority) => setPriority(card, priority),
         flag: (on) => (on ? undoDismissCard(card) : dismissCard(card)),
         hide: () => hideCard(card),
+        ...(props.onAddAgent ? { addAgent: () => props.onAddAgent?.({ id: card.id, task: card.task, title: card.title }) } : {}),
       },
     });
     return groups.length ? { kind: "card", label: t("kanban.cardActions", { title }), groups } : null;

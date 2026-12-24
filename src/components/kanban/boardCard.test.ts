@@ -155,6 +155,17 @@ test("the card's menu holds everything that left the card, the pipeline first an
   expect(heard).toEqual(expect.arrayContaining(["stages", "rename", "describe", "icon", "move:blocked", "hold", "priority:high", "hide", "close"]));
 });
 
+test("a task with no conversation starts its first agent from the card's menu, and any other from the large window", () => {
+  const add = { ...ports, addAgent: () => { heard.push("addAgent"); } };
+  const rows = (of: KanbanCard, using: CardMenuPorts) => flat(cardMenuGroups({ t: en, card: of, lead: null, busy: null, ports: using }).flatMap((group) => group.rows));
+  const row = rows(card([], { conversations: 0 }), add).find((one) => one.id === "addAgent");
+  heard.length = 0;
+  row?.onSelect?.();
+  expect(heard).toEqual(["addAgent"]);
+  expect(rows(card([], { conversations: 2 }), add).some((one) => one.id === "addAgent")).toBe(false);
+  expect(rows(card([], { conversations: 0 }), ports).some((one) => one.id === "addAgent")).toBe(false);
+});
+
 test("a paused lane offers Resume, an ended one only its stages, and a card with no pipeline no lane group", () => {
   expect(menu(card([lane("paused", "running", "running")]))[0]!.rows[0]!.id).toBe("resume");
   expect(menu(card([lane("closed", "pending", "passed", { closedAt: iso(5) })]))[0]!.rows.map((row) => row.id)).toEqual(["stages"]);

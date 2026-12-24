@@ -974,6 +974,20 @@ export async function openFixture(
   return { context, page, pageErrors };
 }
 
+/** The phone's whole-task screen for a board card: a tap opens the card in place, so the way there is the held finger's sheet, "Open the whole task". */
+export async function openPhoneTask(page: Page, id: string, timeout = 20_000): Promise<void> {
+  await page.locator(`[data-phone-card="task:${id}"]`).first().dispatchEvent("contextmenu", undefined, { timeout });
+  await page.locator('[data-phone-card-menu] [data-menu-row="openTask"]').click({ timeout });
+}
+
+/** The review a task's prototype waits in, from the phone's opened card. */
+export async function phonePrototypeButton(page: Page, id: string, timeout = 30_000) {
+  const card = page.locator(`[data-phone-card="task:${id}"]`).first();
+  await card.waitFor({ timeout });
+  if (await card.getAttribute("data-open") === null) await card.locator("[data-phone-card-title]").click({ timeout });
+  return card.locator("[data-prototype-button]");
+}
+
 export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
   fs.mkdirSync(out, { recursive: true });
   const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-fixture-"));
