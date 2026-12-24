@@ -7,15 +7,16 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
-import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
+import { accessKeyWithheld, isHumanActor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { attachmentPath, attachmentWithinReach, sweepAttachments } from "@/lib/tasks/attachments";
 import { workLinksForBoard } from "@/lib/forge/resolve";
 import type { ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { projectTaskPipelineIds, type TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
-import { createTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
+import { createTask, patchTask, type CreateTaskInput, type CreateTaskResult } from "@/lib/tasks/commands";
 import { loadTasksByIds, loadTasksForList, mutateTasksFile } from "@/lib/tasks/store";
+import { withoutOperatorQuote } from "@/lib/tasks/operatorRequest";
 import type { BoardTask } from "@/lib/tasks/types";
 import { decodeTaskCursor, encodeTaskCursor, ISO_INSTANT, newerFirst, newerThan, TASK_ID_LIMIT, TASK_PAGE_DEFAULT, TASK_PAGE_MAX } from "@/lib/tasks/pageCursor";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
@@ -104,7 +105,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
        read themselves therefore answer here, once for both projections: the
        lane ids a task names and the links a lane carries to it. */
     const pipelines = filterWorkspaceRows(scope, loadPipelinesForList());
-    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines));
+    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, pipelines)).map(withoutOperatorQuote);
     /* A keyed or paged read opens tasks the board summary left out: their
        resolved PR and issue links travel with them, for exactly the tasks this
        caller's scope let through. */
@@ -133,10 +134,14 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     return NextResponse.json({ error: "invalid JSON" }, { status: 400 });
   }
 
+  /* The solo operator or the team's owner: only their assigned create is
+     stamped as the operator's own request. */
+  const owner = isHumanActor(actor) && !accessKeyWithheld(req);
+
   const result = mutateTasksFile<CreateTaskResult>((state) => {
     assertWorkspaceProject(req, typeof body.project === "string" ? body.project : null);
     const reach = limitedImageReach(req);
-    const outcome = createTask(state.tasks, body, state.recentCreates, {
+    let outcome = createTask(state.tasks, body, state.recentCreates, {
       /* An attachment ref only becomes task-owned once its bytes are actually
          in the store — a stale/forged ref is rejected loudly, never dangling.
          A teammate attaches the images of the tasks in their projects and
@@ -145,6 +150,15 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });
+    if (outcome.ok && !outcome.replay && !outcome.matched && outcome.task.status === "inbox" && owner && body.status === "assigned") {
+      /* A create answers Inbox; the owner's create in Assigned is the same
+         move into that column, made in the same write. A hold that parks
+         nothing travels with it: a status move alone would drop it. */
+      const assigned = patchTask(outcome.tasks, outcome.task.id,
+        { status: "assigned", ...(outcome.task.hold ? { hold: body.hold } : {}) }, outcome.task.createdAt,
+        { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, operatorRequestStamp: () => ({ via: "board" }) });
+      if (assigned.ok) outcome = { ...outcome, tasks: assigned.tasks, task: assigned.task };
+    }
     if (outcome.ok) assertWorkspaceProject(req, outcome.task.project);
     /* Persist only a fresh create; a validation failure or a replay (which left
        the list and receipts untouched) skips the rewrite. */

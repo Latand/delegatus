@@ -2488,3 +2488,23 @@ function wakeLimitWithReviews(text: string): number {
   const newLines = text.split("\n").filter(line => line.startsWith("Instructions to review:") || line.startsWith("Open decision forms: not read"));
   return 4_000 + newLines.reduce((size, line) => size + line.length + 2, 0);
 }
+
+test("an operator request row is neither repeated nor dropped by a restart between wakes", async () => {
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "operator-request-")), "seat-tick.json");
+  writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, ...OVERDUE }, stateFile);
+  const askedAt = new Date(NOW - 3 * 24 * 60 * MINUTE).toISOString();
+  const request = { id: "request-restart", project: PROJECT, status: "inbox", text: "Add the export button", placement: "unplaced", assignments: [],
+    createdAt: askedAt, updatedAt: askedAt, operatorRequest: { askedAt, via: "legatus", quote: null, markedBy: { kind: "operator" }, markedAt: askedAt } };
+  /* Each check is a new controller over the same durable row. */
+  const check = async (now: number) => {
+    const rig = harness({ stateFile, now });
+    rig.deps.sources!.tasks = () => [request] as never;
+    await runSeatTickCheck(PROJECT, rig.deps);
+    return rig.sent.map(message => message.text).join("\n");
+  };
+  const first = await check(NOW);
+  expect(first).toContain("Operator requests: 1 without movement over 48 h");
+  expect(first).toContain("- request-restart | asked");
+  expect(await check(NOW + 90 * MINUTE)).not.toContain("request-restart |");
+  expect(await check(NOW + 25 * 60 * MINUTE)).toContain("- request-restart | asked");
+});

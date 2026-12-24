@@ -2,6 +2,7 @@ import path from "node:path";
 
 import type { FileEntry } from "@/lib/types";
 
+import { activeOperatorRequest } from "./operatorRequest";
 import type { BoardTask, TaskAssignment } from "./types";
 
 const ANCESTRY_MAX_DEPTH = 15;
@@ -14,6 +15,9 @@ export interface ReconcileEnv {
   conversationIdForPath?: (pathname: string) => string | null;
   canonicalConversationId?: (conversationId: string) => string | null;
   pathForConversationId?: (conversationId: string) => string | null;
+  /** Whether a launch's first message is confirmed delivered. Only the writer
+      that persists this pass supplies it. */
+  launchConfirmed?: (launchId: string) => boolean;
   now?: () => string;
 }
 
@@ -128,6 +132,14 @@ function reconcileAssignment(
   return { assignment: current, dirty };
 }
 
+/** The row with its launch's start recorded, once the launch is confirmed. A
+    reserved membership row says nothing about whether anything ran. */
+function withLaunchStart(assignment: TaskAssignment, filesByPath: ReadonlyMap<string, FileEntry>, env: ReconcileEnv): TaskAssignment {
+  if (assignment.startedAt || assignment.state === "failed" || !assignment.launchId || !env.launchConfirmed?.(assignment.launchId)) return assignment;
+  const transcript = assignment.path ?? (assignment.conversationId ? env.pathForConversationId?.(assignment.conversationId) ?? null : null);
+  return { ...assignment, startedAt: (transcript ? filesByPath.get(transcript)?.sessionStartedAt : null) ?? assignment.at };
+}
+
 export function reconcileTasks<Tasks extends readonly BoardTask[]>(files: FileEntry[], tasks: Tasks, env: ReconcileEnv = {}): { tasks: Tasks | BoardTask[]; dirty: boolean } {
   let dirty = false;
   const filesByPath = new Map(files.map((file) => [file.path, file]));
@@ -136,14 +148,22 @@ export function reconcileTasks<Tasks extends readonly BoardTask[]>(files: FileEn
     : { ...env, successorForPath: (pathname) => successorFromIndex(pathname, filesByPath) };
   const reconciled = tasks.map((task) => {
     let taskDirty = false;
+    let started = false;
+    /* The seat's ageing is the one reader of a start, so only its tasks pay
+       for the lookup. */
+    const aged = task.status !== "done" && !!activeOperatorRequest(task);
     const assignments = task.assignments.map((assignment) => {
       const result = reconcileAssignment(assignment, files, filesByPath, indexedEnv);
       if (result.dirty) taskDirty = true;
-      return result.assignment;
+      if (!aged) return result.assignment;
+      const stamped = withLaunchStart(result.assignment, filesByPath, indexedEnv);
+      if (stamped !== result.assignment) started = true;
+      return stamped;
     });
-    if (!taskDirty) return task;
+    if (!taskDirty && !started) return task;
     dirty = true;
-    return { ...task, assignments, updatedAt: indexedEnv.now?.() ?? new Date().toISOString() };
+    /* Recording a start is no edit of the card: its age stays. */
+    return { ...task, assignments, ...(taskDirty ? { updatedAt: indexedEnv.now?.() ?? new Date().toISOString() } : {}) };
   });
   return { tasks: dirty ? reconciled : tasks, dirty };
 }

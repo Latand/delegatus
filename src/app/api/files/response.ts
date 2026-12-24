@@ -49,6 +49,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import { workLinksForBoard } from "@/lib/forge/resolve";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { projectSupersededTaskHandoffs } from "@/lib/tasks/supersedence";
+import { withoutOperatorQuote } from "@/lib/tasks/operatorRequest";
 import { reportRunIdFromAttemptId, TELEGRAM_REPORT_PROJECT } from "@/lib/telegram/reportLineage";
 import { projectRateLimitReadModel } from "@/lib/rateLimit";
 import { readAuthorshipEvidence } from "@/lib/reaperAuthorship";
@@ -1056,7 +1057,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   )];
   const publicPipelines = pipelines.map(publicProvisioningPipeline);
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
-  const responseTasks = agentRead ? withoutPrototypeReviews(boardTasks) : summarizedTasks;
+  const responseTasks = (agentRead ? withoutPrototypeReviews(boardTasks) : summarizedTasks).map(withoutOperatorQuote);
   const noticeRows = agentRead ? [] : withNoticeTimers(
     prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks,
   );

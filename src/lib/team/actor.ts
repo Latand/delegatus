@@ -42,6 +42,16 @@ export function telegramOwnerActor(userId: string): Extract<TeamActor, { kind: "
   return null;
 }
 
+/** Whether a member holds the install owner's role. An unreadable team store
+    proves nothing. */
+export function ownerMember(memberId: string): boolean {
+  try {
+    return existingTeamStore()?.member(memberId)?.role === "owner";
+  } catch {
+    return false;
+  }
+}
+
 /** Recheck durable authors before an automatic retry as well as a new send. */
 export function activeDeliveryActor(actor: TeamActor): boolean {
   if (actor.kind === "member") return existingTeamStore()?.member(actor.memberId)?.status === "active";

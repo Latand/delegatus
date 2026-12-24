@@ -307,7 +307,7 @@ async function reaperMaintenancePoll(registry: AgentRegistry): Promise<void> {
   await reconcileReaperRegistry(registry, Date.now());
 }
 
-async function reconcileControllerTasks(registry: AgentRegistry, files: ControllerScan["files"]): Promise<void> {
+export async function reconcileControllerTasks(registry: AgentRegistry, files: ControllerScan["files"]): Promise<void> {
   const reconcile = <Tasks extends readonly BoardTask[]>(tasks: Tasks) => reconcileTasks(files, tasks, {
     pathForPanePid: (panePid, entries) => pathForPanePid(entries, panePid, readPpid),
     panePidAlive: pidAlive,
@@ -316,6 +316,10 @@ async function reconcileControllerTasks(registry: AgentRegistry, files: Controll
       ? registry.canonicalConversationId(conversationId as `conversation_${string}`) : null,
     pathForConversationId: (conversationId) => conversationId.startsWith("conversation_")
       ? registry.conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.path ?? null : null,
+    launchConfirmed: (launchId) => {
+      const state = registry.spawnReceipt(launchId)?.state;
+      return state === "completed" || state === "prompt-delivered";
+    },
   });
   await waitForStateLock("controller.tasks", () => {
     if (!reconcile(loadTasksForList()).dirty) return;

@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
-import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
+import { accessKeyWithheld, isHumanActor, recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
 import { LINE_EDIT_KEYS } from "@/lib/lineEdits";
 import { deleteTask, patchTask, type PatchTaskInput } from "@/lib/tasks/commands";
 import { taskWorkLinkContext, taskWorkLinks } from "@/lib/forge/resolve";
@@ -64,13 +64,16 @@ async function workspacePATCH(
      Everything from here to the answer is synchronous, so one scope serves. */
   const scope = requestWorkspaceScope(req);
   const visibleLanes = () => filterWorkspaceRows(scope, loadPipelines());
+  /* The owner's move from Inbox to Assigned starts the work they asked for. */
+  const owner = isHumanActor(actor) && !accessKeyWithheld(req);
   const before: { status: string | null } = { status: null };
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(req, readMutationTask(tasks, id)?.project);
     before.status = readMutationTask(tasks, id)?.status ?? null;
     /* The dashboard is the operator; a group hide is refused for the task
        holding the project's orchestrator seat. */
-    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true });
+    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true,
+      ...(owner ? { operatorRequestStamp: () => ({ via: "board" as const }) } : {}) });
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
   /* The refusal's code and field travel with it, as they do over MCP, so a

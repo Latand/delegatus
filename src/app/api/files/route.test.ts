@@ -10,6 +10,7 @@ import { Database } from "bun:sqlite";
 import { StateDiskFullError, noteStateDiskFull, noteStateCommit, setStateFreeBytesProbeForTests, stateWriteHealth } from "@/lib/state/diskFull";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import type { BoardTask } from "@/lib/tasks/types";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
 import { agentRegistry, AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
@@ -5419,3 +5420,86 @@ setInterval(() => undefined, 1000);`);
     await expect(prepareBoardSummary(true)).rejects.toMatchObject({ name: "DeadlineExceededError" });
   });
 });
+
+test("the board feed carries an operator request's mark without the operator's words", async () => {
+  scannedFiles = [];
+  const at = "2026-10-01T00:00:00.000Z";
+  const quote = "words only get_task returns";
+  boardTasksStore = () => [{ id: "task-marked", project: "viewer", status: "inbox", text: "Marked request", placement: "unplaced", assignments: [],
+    createdAt: at, updatedAt: at, operatorRequest: { askedAt: at, via: "seat-chat", quote, markedBy: { kind: "operator" }, markedAt: at } }];
+  try {
+    /* The operator's board and a caller that presents a capability. */
+    for (const headers of [{}, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "fixture" }] as Record<string, string>[]) {
+      resetFilesProjectionCacheForTests();
+      const raw = await (await GET(new Request("http://127.0.0.1/api/files", { headers }))).text();
+      expect(raw).not.toContain(quote);
+      expect((JSON.parse(raw) as { tasks: BoardTask[] }).tasks[0]!.operatorRequest).toMatchObject({ askedAt: at, via: "seat-chat", quote: null });
+    }
+  } finally {
+    boardTasksStore = () => [];
+  }
+});
+
+test("the seat's form read says when its board body was kept from an earlier build", async () => {
+  const store = globalThis as typeof globalThis & {
+    __llvFilesProjectionCache?: Map<string, unknown>;
+    __llvFilesProjectionInflight?: Map<string, Promise<unknown>>;
+  };
+  setFilesResponseWorkerRuntimeForTests({
+    launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+    env: { ...process.env, LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off",
+      HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+    timeoutMs: 30_000,
+  });
+  try {
+    scannedFiles = [];
+    const { operatorSeatAgenda } = await import("./operatorProjection");
+    expect((await operatorSeatAgenda("project-a")).forms.stale).toBeUndefined();
+    /* The inputs move while a build that never finishes holds the scope. A
+       report moves a state store the body reads; a legacy file written after
+       its collection was imported moves nothing. */
+    recordManagerReport({ key: "kept-body-input", class: "status", at: new Date().toISOString(), body: "moved" });
+    for (const scope of store.__llvFilesProjectionCache!.keys()) store.__llvFilesProjectionInflight!.set(scope, new Promise(() => {}));
+    expect((await operatorSeatAgenda("project-a")).forms.stale).toBe(true);
+  } finally {
+    store.__llvFilesProjectionInflight?.clear();
+    setFilesResponseWorkerRuntimeForTests(null);
+    await stopTestWorker();
+  }
+}, 60_000);
+
+test("a cold form read that joins a build started for older inputs counts as unread", async () => {
+  const store = globalThis as typeof globalThis & {
+    __llvFilesProjectionInflight?: Map<string, Promise<unknown>>;
+    __llvFilesProjectionWorkerTail?: Promise<void>;
+  };
+  setFilesResponseWorkerRuntimeForTests({
+    launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") },
+    env: { ...process.env, LLV_STATE_DIR: stateDir, LLV_AGENT_REGISTRY_SQLITE: "off",
+      HOME: path.join(stateDir, "home"), XDG_CONFIG_HOME: path.join(stateDir, "config"), TMPDIR: stateDir },
+    timeoutMs: 30_000,
+  });
+  let release = () => {};
+  try {
+    scannedFiles = [];
+    const { operatorSeatAgenda } = await import("./operatorProjection");
+    /* The first build waits for its turn while the inputs move under it. */
+    store.__llvFilesProjectionWorkerTail = new Promise<void>((resolve) => { release = resolve; });
+    const first = operatorSeatAgenda("project-a");
+    for (let attempt = 0; attempt < 500 && !store.__llvFilesProjectionInflight?.size; attempt += 1) await Bun.sleep(2);
+    expect(store.__llvFilesProjectionInflight?.size).toBe(1);
+    const same = operatorSeatAgenda("project-a");
+    await Bun.sleep(50);
+    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    const moved = operatorSeatAgenda("project-a");
+    await Bun.sleep(50);
+    release();
+    expect((await first).forms.stale).toBeUndefined();
+    expect((await same).forms.stale).toBeUndefined();
+    expect((await moved).forms.stale).toBe(true);
+  } finally {
+    release();
+    setFilesResponseWorkerRuntimeForTests(null);
+    await stopTestWorker();
+  }
+}, 60_000);

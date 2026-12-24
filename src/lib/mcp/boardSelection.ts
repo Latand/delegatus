@@ -7,7 +7,7 @@ import { LIST_ANSWER_BYTES } from "./listAnswers";
 type Metadata = { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
 export type Source<T> = { filename: string; read: (id: string) => T | null; database?: Database | null };
 export type BoardScope = { project: string; ids: string[]; query: string; updatedSince: string; queryIds?: string[];
-  statuses?: string[]; states?: string[]; placement?: string; priorities?: string[]; openOnly?: boolean; includeClosed?: boolean };
+  statuses?: string[]; states?: string[]; placement?: string; priorities?: string[]; openOnly?: boolean; includeClosed?: boolean; operatorRequest?: boolean };
 export type ProjectSelection = { canonical: (project: string) => string; aliases: () => Record<string, string> };
 const defaultProjects: ProjectSelection = { canonical: canonicalProject, aliases: () => projectAliasSnapshot().aliases };
 const projections = new Map<string, BoardSelection>();
