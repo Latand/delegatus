@@ -40,7 +40,7 @@ import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leas
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
-import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
+import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { controllerSnapshotPorts } from "./controllerSnapshot";
 import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawalRefusal, idleStopReceiptMatches, markIdleStopDispatchSkipped, readIdleStop, readWithdrawal, recordWithdrawalRefusal, settleDeadWithdrawal, terminalIdleStopKey, terminalIdleStopOwner, withdrawalSettledDead, type IdleStopBinding, type WithdrawalBinding } from "./stageControlCustody";
@@ -7159,7 +7159,7 @@ function publicationRepairPreservesTree(pipeline: Pipeline, attempt: PipelineSta
 
 /** Only code-check refusals authorize another producer. Transport, privacy and
  * capacity failures retain their existing recovery paths. */
-function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {
+function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt, retryStage?: PipelineStage): string | null {
   const refused = settledPublicationRefusal(pipeline);
   if (publicationRepairPreservesTree(pipeline, attempt, refused)) return null;
   const repair = attempt.publicationRepair;
@@ -7168,8 +7168,22 @@ function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageA
   if (failure) {
     if (failure.step !== "publishing the pipeline branch" || failure.changedFiles === 0
       || failure.retryableApp403 || failure.retryableDeadline || refused && publicationNotLanded(refused)
-      || publicationRemoteRefusal(failure) || !/types?|lint|tests?/i.test(publicationFailurePhase(failure) ?? "")) return null;
-    return refused?.error ?? repair!.detail;
+      || publicationRemoteRefusal(failure)) return null;
+    const phase = publicationFailurePhase(failure);
+    const detail = refused?.error ?? repair!.detail;
+    if (/types?|lint|tests?/i.test(phase ?? "")) return detail;
+    // Concurrent checks can leave admission as the last marker even when
+    // the comparator reported a failing test. A marker alone proves nothing.
+    if (phase && phase !== "CPU admission for publication checks") return null;
+    if (failure.code !== 1 || publicationTransportLine(failure.outputTail)) return null;
+    if (/^(?:\(fail\) |NEW (?!.*<runner error>))/m.test(failure.outputTail)) return detail;
+    // A custom hook can omit check names. Only an explicit retry with new
+    // producer instructions can request another writer in that case.
+    if (retryStage && refused) {
+      const worker = publicationRepairWorker(pipeline, attempt) ?? { stage: retryStage, attempt };
+      if (worker.attempt.definition && worker.attempt.definition.prompt !== worker.stage.prompt
+        && pendingStageOverride(pipeline, worker.stage, worker.attempt)) return detail;
+    }
   }
   return null;
 }
@@ -7581,6 +7595,9 @@ async function settlePublicationRepairWithCustody(
     if (deadProducer && !producerGone(await readRepairProducerEvidence(pipeline, stage, attempt, ports, true))) {
       return fail("The publication repair producer changed before its repaired head was accepted; preserve its work.");
     }
+    if (result.sha === repair.sha && publicationCodeRepairDetail(pipeline, attempt)) {
+      return fail("The repair left the refused commit unchanged. Retry the producer in the lane worktree.");
+    }
     repair.committedSha = result.sha;
     repair.reviewRequired = diff.code === 1 && (worker.attempt !== attempt || attempt.effectiveRole.roleId === "reviewer");
     // This checkpoint consumes the commit before the accepted head is moved.
@@ -7956,6 +7973,10 @@ async function commitPassedStage(
     }
   }
   const unchangedHead = result.sha === pipeline.lastPassedCommit;
+  if (unchangedHead && attempt.publicationRepairFrom) {
+    await parkStage("The publication repair produced no new lane commit. Complete the repair in this worktree before publishing.");
+    return;
+  }
   try {
     await recordProactiveScopeReview(pipeline, stage.id, attempt.n, attempt.conversationId, "pass");
   } catch (error) {
@@ -20826,7 +20847,7 @@ async function applyPipelinePatch(
           const repairRefusal = publicationRepairProducerRefusal(pipeline, attempt, decisionProducerEvidence, ports);
           if (repairRefusal) return { error: repairRefusal, status: 409 };
         }
-        const codeRepair = publicationCodeRepairDetail(pipeline, attempt);
+        const codeRepair = publicationCodeRepairDetail(pipeline, attempt, stage);
         const metadataRepair = publicationMetadataRepairDetail(pipeline, attempt);
         if (codeRepair || metadataRepair) {
           if (!publicationProducerRepairReady(pipeline, attempt, decisionProducerEvidence, ports)) {
