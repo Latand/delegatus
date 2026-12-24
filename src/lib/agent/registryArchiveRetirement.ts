@@ -310,7 +310,7 @@ export function archiveRetirementReport(db: Database, databaseIdentity: string |
     const report = { predecessor: previous, category: "A", scope: "listed-versions", ranges, graceMs: RETIREMENT_GRACE_MS, batchSize, cycleBatches: RETIREMENT_CYCLE_BATCHES,
       collections, observed, retired: totals, B1, B2, catchUpDigest: catchUp.digest("hex"),
       pages: { pageSize: pragma("page_size"), allocated: pragma("page_count"), free: pragma("freelist_count") },
-      backup: "Hourly backup is a full VACUUM INTO; no incremental backup is implemented. Payload bytes are not backup write bytes." };
+      backup: "Each backup is a full VACUUM INTO; no incremental backup is implemented. Payload bytes are not backup write bytes." };
     return { ...report, digest: reportDigest(databaseIdentity,report) };
   })();
 }

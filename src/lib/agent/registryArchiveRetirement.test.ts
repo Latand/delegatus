@@ -448,8 +448,10 @@ test("observation and retirement preserve the snapshot without visiting retained
   expect(reader.readOnlySnapshot().file.receipts["retention-launch-10"]!.error).toBe("raw edit");
 },30_000);
 
-test("the usual hourly pass backs up committed retirement with the same logical revision", () => {
+test("the usual backup pass backs up committed retirement with the same logical revision", () => {
   const { root,filename,db,store } = fixture();
+  // The grace period and the pass share one step here.
+  fs.writeFileSync(path.join(root,"state-backup-settings.json"),JSON.stringify({ largeStoreIntervalHours: RETIREMENT_GRACE_MS/3_600_000 }));
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   const name = "agent-registry.sqlite";
   const revisions = new Map<string,string>();

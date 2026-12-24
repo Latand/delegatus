@@ -405,6 +405,16 @@ export function assertStateStartupMutation(
   throw new StateStartupMutationRefused(step, directory, env);
 }
 
+/**
+ * The copy a release switch waits for (`ensureFreshCopies`). It reads the
+ * databases and changes only `backups/sqlite`, so the deploy adapter and the
+ * checkout procedure, which switch a release from outside the Viewer, may take
+ * it as well. Every other owner is refused as for a startup step.
+ */
+export function assertDeploymentStateCopy(directory: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (stateOwner(env) !== "deploy-adapter") assertStateStartupMutation(directory, "state copy before a deployment", env);
+}
+
 /** The same question without the throw, for a step that may simply stand down
     and leave the work to the Viewer that owns it. */
 export function mayRunStateStartupMutation(

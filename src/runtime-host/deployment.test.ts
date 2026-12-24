@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 
-import type { ViewerDeploymentStatus, ViewerReleaseIdentity } from "@/lib/runtime/contracts";
+import { CandidateBuildRefusal, type ViewerDeploymentStatus, type ViewerReleaseIdentity } from "@/lib/runtime/contracts";
 import { runtimeHostClient, UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { initialAuto, readAuto, writeAuto } from "@/lib/selfUpdate/auto";
 import { initialCheck } from "@/lib/selfUpdate/checkState";
@@ -332,6 +332,47 @@ test("an unhealthy candidate leaves the serving release unchanged", async () => 
     previous: null,
     publications: [],
   });
+  store.close();
+});
+
+test("the state copies are made after the candidate passes and before anything of the switch", async () => {
+  const store = journal("copy-order");
+  const adapter = new FakeDeploymentAdapter();
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "copies" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  expect(await coordinator.waitForDeployment(receipt.deploymentId)).toMatchObject({ phase: "succeeded" });
+  const step = (prefix: string) => adapter.calls.findIndex((call) => call.startsWith(prefix));
+  expect(step("verify-candidate:")).toBeGreaterThan(-1);
+  expect(step("copy-state")).toBeGreaterThan(step("verify-candidate:"));
+  expect(step("promote:")).toBeGreaterThan(step("copy-state"));
+  expect(adapter.calls.filter((call) => call === "copy-state")).toHaveLength(1);
+  store.close();
+});
+
+test("a deployment whose state copies cannot be made stops before the switch with that reason", async () => {
+  const store = journal("copy-refused");
+  const reason = "No fresh local copy of the state databases could be made, so the release was not switched: 1 bytes are free";
+  const adapter = new FakeDeploymentAdapter();
+  const previous = adapter.current;
+  adapter.copyFailure = new CandidateBuildRefusal(reason, { reason: "candidate-rehearsal", after: "2026-12-01T00:30:00.000Z" });
+  const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid: 10, startIdentity: "10:1" });
+  const receipt = await coordinator.requestViewerDeployment({ idempotencyKey: "no-copies" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  const status = await coordinator.waitForDeployment(receipt.deploymentId);
+
+  expect(status).toMatchObject({ phase: "failed", terminal: true, error: reason, previous: null,
+    retryReason: "candidate-rehearsal", retryAfter: "2026-12-01T00:30:00.000Z" });
+  expect(adapter.current).toEqual(previous);
+  /* The serving release is never fenced: neither a promotion nor a rollback ran. */
+  expect(adapter.calls.filter((call) => /^(promote|rollback|stage-host-successor)/.test(call))).toEqual([]);
+  expect(adapter.calls).toContain(`retire:${status?.candidate?.container}`);
+
+  /* With room again the next deployment goes through. */
+  adapter.copyFailure = null;
+  const retry = await coordinator.requestViewerDeployment({ idempotencyKey: "copies-again" });
+  if (retry.state !== "accepted") throw new Error("deployment was not accepted");
+  expect(await coordinator.waitForDeployment(retry.deploymentId)).toMatchObject({ phase: "succeeded" });
   store.close();
 });
 
@@ -1203,6 +1244,74 @@ test("issue 518: restart recovery resumes a durable host-handoff phase", async (
     .toEqual([`stage-host-successor:${candidate.image}:${candidate.revision}`]);
   expect(handoffs).toEqual([receipt.deploymentId]);
   afterRestart.close();
+});
+
+/** A `promoting` row another runtime host left behind, and the successor that
+    recovers it. */
+function resumedPromotion(name: string) {
+  const filename = journalFile(name);
+  const seeded = new RuntimeJournal(filename, { now: () => 1_000 });
+  const revision = "c".repeat(40);
+  const receipt = seeded.admitViewerDeployment(
+    { idempotencyKey: name, requestedRevision: "origin/main", revision }, { pid: 91, startIdentity: "91:old" });
+  if (receipt.state !== "accepted") throw new Error("deployment was not accepted");
+  const previous = release("old", "old");
+  const runtime = { source: "managed" as const, revision, releaseId: `deploy-${receipt.deploymentId.replaceAll("_", "-")}`,
+    artifactDigest: "c".repeat(64), stagedAt: "2026-07-23T08:00:00.000Z" };
+  const candidate = { ...release(revision, receipt.deploymentId), mcpRuntime: runtime };
+  seeded.updateViewerDeployment(receipt.deploymentId, {
+    phase: "promoting", previous, candidate, health: [healthy(candidate.endpoint)],
+    mcpRuntime: { candidate: runtime, previous: { source: "legacy", revision: "8".repeat(40), releaseId: null, artifactDigest: "8".repeat(64), stagedAt: null }, publications: [], health: [] },
+  });
+  seeded.close();
+  const adapter = new FakeDeploymentAdapter();
+  adapter.current = previous;
+  let pid = 92;
+  const recover = async () => {
+    const store = new RuntimeJournal(filename, { now: () => 2_000 });
+    try {
+      const coordinator = new ViewerDeploymentCoordinator(store, adapter, { pid, startIdentity: `${pid++}:new` }, { ownerAlive: () => false });
+      await coordinator.recover();
+      return await coordinator.waitForDeployment(receipt.deploymentId);
+    } finally { store.close(); }
+  };
+  return { filename, deploymentId: receipt.deploymentId, previous, candidate, adapter, recover };
+}
+const COPY_REFUSAL = "No fresh local copy of the state databases could be made, so the release was not switched: 1 bytes are free";
+
+test("a promotion resumed by a new host asks for the state copies before it promotes", async () => {
+  const { adapter, candidate, recover } = resumedPromotion("resumed-copy");
+  expect(await recover()).toMatchObject({ phase: "succeeded", terminal: true });
+  expect(adapter.calls.filter((call) => /^(copy-state|promote)/.test(call)))
+    .toEqual([`copy-state:${candidate.container}`, `promote:${candidate.container}`]);
+});
+
+test("a resumed promotion whose copies are refused ends with the reason and never touches the serving release", async () => {
+  const { adapter, candidate, previous, recover } = resumedPromotion("resumed-copy-refused");
+  adapter.copyFailure = new CandidateBuildRefusal(COPY_REFUSAL, { reason: "candidate-rehearsal", after: "2026-12-01T00:30:00.000Z" });
+  expect(await recover()).toMatchObject({ phase: "failed", terminal: true, error: COPY_REFUSAL,
+    retryReason: "candidate-rehearsal", retryAfter: "2026-12-01T00:30:00.000Z" });
+  expect(adapter.current).toEqual(previous);
+  expect(adapter.calls.filter((call) => /^(promote|rollback)/.test(call))).toEqual([]);
+  expect(adapter.calls).toContain(`retire:${candidate.container}`);
+});
+
+test("a host that dies after recording the refused copy leaves only the cleanup to the next one", async () => {
+  const { adapter, candidate, deploymentId, filename, recover } = resumedPromotion("resumed-copy-crash");
+  const store = new RuntimeJournal(filename, { now: () => 1_500 });
+  store.updateViewerDeployment(deploymentId, { error: COPY_REFUSAL });
+  store.close();
+  expect(await recover()).toMatchObject({ phase: "failed", terminal: true, error: COPY_REFUSAL });
+  expect(adapter.calls.filter((call) => /^(copy-state|promote|rollback|stage-host-successor)/.test(call))).toEqual([]);
+  expect(adapter.calls).toContain(`retire:${candidate.container}`);
+});
+
+test("a resumed promotion that cannot tell whether the old release is fenced goes through the rollback", async () => {
+  const { adapter, candidate, previous, recover } = resumedPromotion("resumed-copy-unknown");
+  adapter.copyFailure = new Error("current release target is unreadable");
+  expect(await recover()).toMatchObject({ phase: "rolled-back", terminal: true, error: "current release target is unreadable" });
+  expect(adapter.current).toEqual(previous);
+  expect(adapter.calls.filter((call) => /^(promote|rollback)/.test(call))).toEqual([`rollback:${candidate.container}`]);
 });
 
 test("restart recovery finishes rollback from a journaled promotion phase", async () => {

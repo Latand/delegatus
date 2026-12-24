@@ -32,6 +32,7 @@ CHECKOUT_MERGER_CAPTURE = "checkout-mergers.json"
 CHECKOUT_MERGER_LIMIT = 200
 CHECKOUT_MERGER_MAX_BYTES = 512 * 1024
 SAMPLE_TIMEOUT = 180
+STATE_COPY_TIMEOUT = 20 * 60
 PROTECTED_READERS = 4
 
 
@@ -182,6 +183,28 @@ def protected_host_census(release, bun, state, target, timeout, cut_boundary=Non
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("census cleanup unconfirmed") from error
         child.stdout.close()
+
+
+def copy_state_before_switch(bun, state, timeout=STATE_COPY_TIMEOUT):
+    """The switch waits for a local copy of both large state databases. One
+    from the last hour counts. The helper ships beside this procedure, so an
+    older target needs nothing of its own."""
+    root = pathlib.Path(__file__).resolve().parent.parent
+    try:
+        child = subprocess.run([bun, "--no-env-file", str(root / "scripts/pre-deployment-copy.ts")], cwd=root,
+                               env=census_environment(state), stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SwitchRefused("state copy did not finish within its bound; the release was not switched") from None
+    try:
+        answer = json.loads(child.stdout) if child.returncode == 0 else {}
+    except ValueError:
+        answer = {}
+    if isinstance(answer, dict) and answer.get("copied") is True:
+        return
+    refused = answer.get("refused") if isinstance(answer, dict) else None
+    raise SwitchRefused(refused if isinstance(refused, str) and refused
+                        else "state copy unavailable; the release was not switched")
 
 
 class Clock:
@@ -1615,6 +1638,9 @@ class Checkout:
         finally:
             self.command = execute
             self._command_deadline = None
+
+    def copy_state(self):
+        copy_state_before_switch(self.plan["bun"], self.state)
 
     def census(self, timeout=30, cut_boundary=None):
         arguments = (self.release, self.plan["bun"], self.state, self.target, timeout)
@@ -3421,6 +3447,9 @@ def run_worker(adapter):
             raise
         try:
             write_json(status_file, {"phase": "running", "at": utc(), "pid": os.getpid()})
+            # Ahead of the preflight: its last read must stay the one right
+            # before publication, and the copies can take minutes.
+            adapter.copy_state()
             result = run_switch(adapter, adapter.target, prepare=adapter.apply_priority)
             write_json(status_file, {"phase": "finished", "at": utc(), "verdict": result["verdict"]})
             return {"pass": 0, "fail": 1, "needs_decision": 2}[result["verdict"]]

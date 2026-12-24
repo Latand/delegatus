@@ -7,6 +7,7 @@ import { resolveRegistryBackend } from "@/lib/agent/registryBackendIdentity";
 
 import {
   admitOperatorDirectory,
+  assertDeploymentStateCopy,
   assertStateStartupMutation,
   isOperatorOwnedDirectory,
   STATE_OWNER_ENV,
@@ -273,6 +274,13 @@ describe("the operator's state directory", () => {
 
     /* A sandbox is nobody's to fence: this is how every test drives an import. */
     expect(() => assertStateStartupMutation(path.join(temporary, "state"), "tasks import", env())).not.toThrow();
+  });
+
+  test("the copy before a deployment is open to the deploy adapter, which still owns no startup step", () => {
+    const as = (owner?: string) => env({ HOME: OPERATOR_HOME, ...(owner ? { [STATE_OWNER_ENV]: owner } : {}) });
+    for (const owner of ["viewer", "runtime-host", "deploy-adapter"]) expect(() => assertDeploymentStateCopy(STATE_DIRECTORY, as(owner))).not.toThrow();
+    for (const owner of [undefined, "launcher", "mcp", "tool"]) expect(() => assertDeploymentStateCopy(STATE_DIRECTORY, as(owner))).toThrow("state copy before a deployment");
+    expect(() => assertStateStartupMutation(STATE_DIRECTORY, "tasks import", as("deploy-adapter"))).toThrow("tasks import");
   });
 
   test("a directory the caller chose is admitted untouched", () => {

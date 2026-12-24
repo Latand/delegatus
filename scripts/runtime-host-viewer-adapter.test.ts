@@ -923,7 +923,7 @@ test("bounded promoted verification retains the real 503 startup phase and categ
 });
 
 async function runAction(options: {
-  action: "start-candidate" | "promote" | "retain-only" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log";
+  action: "start-candidate" | "promote" | "retain-only" | "rollback" | "complete-host-handoff" | "reconcile-mcp-runtime" | "verify-candidate" | "candidate-log" | "copy-state";
   input: unknown;
   dockerScript: string;
   snapshots?: string[];
@@ -2206,6 +2206,59 @@ esac
   expect(Number(/until=(\d+)s/.exec(prune!)![1])).toBeGreaterThanOrEqual(120);
   expect(prune).toEndWith("--max-used-space 1024");
 });
+
+test("copy-state copies both large stores once an hour and names what stopped it", async () => {
+  const large = ["state.sqlite", "agent-registry.sqlite"];
+  const copied = (sandbox: string) => {
+    const directory = path.join(sandbox, "state", "backups", "sqlite");
+    return fs.existsSync(directory) ? fs.readdirSync(directory).filter((name) => name.endsWith(".sqlite")).sort() : [];
+  };
+  const seed = (state: string) => {
+    for (const name of large) {
+      const db = new Database(path.join(state, name), { create: true });
+      try { db.exec("CREATE TABLE IF NOT EXISTS fixture(id)"); } finally { db.close(); }
+    }
+  };
+  const first = await runAction({ action: "copy-state", input: {}, dockerScript: "#!/bin/sh\nexit 1\n", setupState: seed, preserveSandbox: true });
+  try {
+    expectAdapterSuccess(first);
+    expect(JSON.parse(first.stdout)).toEqual({ copied: true });
+    expect(first.dockerCalls).toEqual([]);
+    const names = copied(first.sandbox);
+    expect(names).toHaveLength(2);
+    const again = await runAction({ action: "copy-state", input: {}, dockerScript: "#!/bin/sh\nexit 1\n", sandbox: first.sandbox, preserveSandbox: true });
+    expect(JSON.parse(again.stdout)).toEqual({ copied: true });
+    expect(copied(first.sandbox)).toEqual(names);
+
+    fs.rmSync(path.join(first.sandbox, "state", "backups"), { recursive: true });
+    fs.writeFileSync(path.join(first.sandbox, "state", large[1]!), Buffer.alloc(8192));
+    const refused = await runAction({ action: "copy-state", input: {}, dockerScript: "#!/bin/sh\nexit 1\n", sandbox: first.sandbox, preserveSandbox: true });
+    expect(refused.code, refused.stderr).toBe(0);
+    expect(JSON.parse(refused.stdout)).toEqual({ copyRefused: expect.stringContaining("the copy of agent-registry.sqlite failed"), retry: { reason: "candidate-rehearsal", after: expect.any(String) } });
+    expect(refused.authority).toBeNull();
+  } finally { fs.rmSync(first.sandbox, { recursive: true, force: true }); }
+}, 60_000);
+
+test.each(["serving", "fenced", "published"] as const)("copy-state for a resumed promotion whose old release is %s", async (stage) => {
+  const candidate = { ...release, container: "viewer-candidate", revision: "b".repeat(40) };
+  const result = await runAction({
+    action: "copy-state",
+    input: { candidate },
+    dockerScript: "#!/bin/sh\nexit 1\n",
+    setupState: (state) => {
+      const db = new Database(path.join(state, "state.sqlite"), { create: true });
+      try { db.exec("CREATE TABLE fixture(id)"); } finally { db.close(); }
+      fs.writeFileSync(path.join(state, "viewer-release.json"), JSON.stringify(stage === "published" ? candidate : release));
+      publishHotStateAuthority(state, stage === "fenced" ? "fencing" : "sqlite", stage === "published" ? candidate.revision : release.revision);
+    },
+    preserveSandbox: true,
+  });
+  try {
+    expectAdapterSuccess(result);
+    expect(JSON.parse(result.stdout)).toEqual(stage === "serving" ? { copied: true } : { switching: true });
+    expect(fs.existsSync(path.join(result.sandbox, "state", "backups"))).toBe(stage === "serving");
+  } finally { fs.rmSync(result.sandbox, { recursive: true, force: true }); }
+}, 60_000);
 
 test("a candidate that dies before readiness carries its container's own account into the evidence", async () => {
   const candidate = { ...release, container: "viewer-candidate" };

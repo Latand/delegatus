@@ -116,6 +116,9 @@ export interface ServiceDeps {
   describe(repo: string, revision: string): Promise<Revision>;
   createRunner(config: RunnerConfig, publish: (release: Release, assertReady?: () => void | Promise<void>) => void | Promise<void>, onChange: () => void): RunnerPort;
   requestRestart(record: LauncherRecord, role: LauncherRole): string;
+  /** The local copies of the state databases a release switch waits for.
+      `take` rejects with a plain reason when one cannot be made. */
+  stateCopies: { due(): boolean; take(): Promise<void> };
   processAlive(pid: number, startIdentity: string): boolean;
   /** The identity the runtime host reports for itself in its health answer,
       read for another PID. The launcher records bare start ticks and the host
@@ -188,6 +191,9 @@ const DEPLOY_BUSY_WAIT_MS = 1000;
 const DEPLOY_ADMISSION_WAIT_MS = 10_000;
 const LAUNCH_SETUP_WAIT_MS = 60_000;
 const LAUNCH_SETUP_CLEANUP_WAIT_MS = 1_000;
+/** An automatic update whose state copy failed asks for it again after this
+    long: each attempt can write gigabytes. */
+const STATE_COPY_RETRY_MS = 30 * 60_000;
 
 export function launchSetupRefusal(launchId: string, quiet?: Pick<QuietPorts, "launchSetupPipeline">): string {
   const detail = `Stage launch setup is still settling (launch ${launchId}`;
@@ -273,6 +279,8 @@ export class SelfUpdateService {
   /** The open turns and stages the admission that filed a relaunch request saw. */
   private admittedWork: { gateId: string; ids: Set<string> } | null = null;
   private autoBlockers: QuietBlockers | null = null;
+  private stateCopy: Promise<void> | null = null;
+  private stateCopyFailure: { at: number; reason: string } | null = null;
   private readonly greenReader: NonNullable<ServiceDeps["green"]>;
   private readonly protectedWork?: CheckoutWorkObserver;
   private observedWork: ObservedWork | null = null;
@@ -699,6 +707,10 @@ export class SelfUpdateService {
     }
     const quiet = this.deps.quiet;
     if (!quiet || !cohortQuiet) return;
+    // Only a switch about to happen asks for the copies: a cohort can wait
+    // for hours, and each round of copies is gigabytes. They are taken beside
+    // the tick, so the drain keeps being renewed; a later tick switches.
+    if (!this.stateCopiesReady()) return;
     const gateFile = restartGateFile(record.requestFile);
     const gateId = beginRestartGate(gateFile);
     if (!gateId) return;
@@ -781,6 +793,31 @@ export class SelfUpdateService {
     } finally {
       if (!requested) endRestartGate(gateFile, gateId);
     }
+  }
+
+  /** One pass at a time, shared by everything that switches a release. */
+  private takeStateCopies(): Promise<void> {
+    this.stateCopy ??= (this.deps.stateCopies.due() ? this.deps.stateCopies.take() : Promise.resolve())
+      .finally(() => { this.stateCopy = null; });
+    return this.stateCopy;
+  }
+
+  /** Whether an automatic switch has its copies. Starts them when they are
+      due, and names a failed attempt among the blockers until the next one. */
+  private stateCopiesReady(): boolean {
+    if (this.stateCopy) return false;
+    if (!this.deps.stateCopies.due()) { this.stateCopyFailure = null; return true; }
+    if (this.stateCopyFailure && this.deps.now() - this.stateCopyFailure.at < STATE_COPY_RETRY_MS) {
+      if (this.autoBlockers) this.autoBlockers = { ...this.autoBlockers, unreadable: this.stateCopyFailure.reason };
+      this.changes.emit();
+      return false;
+    }
+    this.takeStateCopies().then(() => { this.stateCopyFailure = null; }, (error: unknown) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.stateCopyFailure = { at: this.deps.now(), reason };
+      console.error(`[self-update] ${reason}`);
+    }).finally(() => { if (!this.stopped) void this.autoTick(); });
+    return false;
   }
 
   /** The revision automatic updates install: the newest the last check found
@@ -2021,6 +2058,14 @@ export class SelfUpdateService {
     if (this.slice.available?.sha === this.runner.state.target) this.slice = { ...this.slice, installed: this.slice.available, available: null,
       check: { ...this.slice.check, state: "up-to-date", relation: "equal", ahead: 0, behind: 0, delta: null } };
     this.saveNow();
+    // Normally still "building": the current release serves, new work is
+    // admitted, and a Viewer that stops here leaves an apply the next one
+    // settles as failed. An apply recovered as "ready" passes here too.
+    const waiting = { requestId: this.apply.current?.requestId, state: this.apply.current?.state };
+    await this.takeStateCopies();
+    if (this.stopped || this.apply.current?.requestId !== waiting.requestId || this.apply.current?.state !== waiting.state) {
+      throw new StaleApplyDispatch("Update custody changed while the state databases were copied");
+    }
     this.apply.patch({ state: "ready" });
     const applyIntent = this.apply.current!;
     const binding = JSON.stringify(applyIntent);
@@ -2223,6 +2268,7 @@ export class SelfUpdateService {
       }
       if (!intent || intent.state !== "ready") return refuse(409, "cannot-restart", "A launcher apply is already active");
       try {
+        await this.takeStateCopies();
         await this.waitForLaunchSetup(intent);
         if (intent.deploymentId) await this.protectedWork?.prepare(intent.deploymentId);
       }
@@ -2532,6 +2578,15 @@ export class SelfUpdateService {
       return refuse(409, "cannot-restart", "Upgrade the launcher using the install action first");
     const snapshot = await this.snapshot();
     if (snapshot.busy) return busy(snapshot.busy);
+    // A restarted process starts the published release. When that is another
+    // one than it serves now, the restart is a release switch.
+    const serving = role === "web" ? snapshot.serving.web : snapshot.serving.runtimeHost;
+    if (snapshot.installed.sha && serving?.sha !== snapshot.installed.sha && serving?.short !== snapshot.installed.short) {
+      try { await this.takeStateCopies(); }
+      catch (error) { return refuse(409, "cannot-restart", error instanceof Error ? error.message : String(error)); }
+      const fresh = await this.snapshot();
+      if (fresh.busy) return busy(fresh.busy);
+    }
     const occupied = this.reserve(decision.record, () => {
       const requestId = this.deps.requestRestart(decision.record!, role);
       this.pendingRestart = { role, requestId, at: this.deps.now(), from: role === "web" ? decision.record!.web.revision : decision.record!.runtimeHost.revision, target: snapshot.installed.sha };
