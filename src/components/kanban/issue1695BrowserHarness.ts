@@ -3371,6 +3371,36 @@ const mappingReturn = async (page: Page) => {
   if (ring.top < -0.5 || ring.bottom < -0.5 || ring.over) throw new Error(`the focus ring leaves its place: ${JSON.stringify(ring)}`);
   await noSidewaysScroll(page);
 };
+/* The open project's own rows: one written, one ended on a day, the machine's table untouched by either, and one cleared. */
+const mappingProject = async (page: Page) => {
+  await mappingAnswered(page);
+  const scope = (value: string) => page.locator("[data-mapping-scope] select").selectOption(value);
+  const model = (row: string) => page.locator(`[data-mapping-row='${row}'] select`).first();
+  const machine = await model("reviewer").inputValue();
+  await scope("project");
+  await page.locator("[data-mapping-scope='project']").waitFor();
+  await page.locator("[data-mapping-row='builder']").waitFor();
+  if (await page.locator("[data-mapping-own]").count()) throw new Error("a project with no row of its own shows one");
+  for (const row of ["reviewer", "builder"]) {
+    await page.locator(`[data-mapping-row='${row}'] :is([data-engine-segment='claude'], [data-engine-segment='codex'])[aria-checked='false']`).click();
+    await page.locator(`[data-mapping-own='${row}']`).waitFor();
+  }
+  const written = await model("reviewer").inputValue();
+  if (written === machine) throw new Error("the project's row did not change the model");
+  const day = "2099-01-31";
+  await page.locator("[data-mapping-until='reviewer']").fill(day);
+  await page.locator("[data-mapping-until='reviewer']").blur();
+  await scope("machine");
+  await page.locator("[data-mapping-scope='machine']").waitFor();
+  await page.locator("[data-mapping-row='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== machine || await page.locator("[data-mapping-own]").count()) throw new Error("the project's row reached the table for all projects");
+  await scope("project");
+  await page.locator("[data-mapping-own='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== written || await page.locator("[data-mapping-until='reviewer']").inputValue() !== day) throw new Error("the project's row is not what was written");
+  await page.locator("[data-mapping-clear='builder']").click();
+  await page.locator("[data-mapping-own='builder']").waitFor({ state: "detached" });
+  await noSidewaysScroll(page);
+};
 const MAPPING_FRAMES: SettingsFrame[] = [
   { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
   { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
@@ -3401,6 +3431,8 @@ const MAPPING_FRAMES: SettingsFrame[] = [
       if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
       await noSidewaysScroll(page);
     }, defining: "[data-mapping-agy-confirm]" },
+  /* A project's own row says so, names what all projects run, and carries its last day and the way back. */
+  { surface: "window", name: "agent-mapping-project", scene: "mapping-connected", section: "roles", absent: NOT_CONNECTED, steps: mappingProject, defining: "[data-mapping-own='reviewer']" },
   { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
     steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
     defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },

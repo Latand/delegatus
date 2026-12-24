@@ -9,6 +9,7 @@ import { projectTitle } from "@/lib/displayNames";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { seatRecoveryAlarmCardText, type SeatRecoveryAlarmView, type SeatUnconfirmedMessage, type SeatUnconfirmedMessagesView } from "@/lib/orchestrator/seatRecoveryAlarm";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { claudeArrival, type ClaudeArrival } from "@/lib/runtime/claudeTranscriptArrival";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { claudeTranscriptUserFromRecord, codexRolloutUserFromRecord } from "@/lib/runtime/transcriptUserRecords";
 import { normalizeSessionLine, type SessionReaderEngine } from "@/lib/session/reader";
@@ -62,9 +63,12 @@ type TranscriptScan = {
   tail: Buffer | null;
   /** The bytes before `after`; a file rewritten in place no longer holds them. */
   anchor: Buffer;
-  /** Every user message seen, by digest, with its latest time. */
-  messages: Map<string, number>;
+  /** Every user message seen: when it was recorded, and the engine's id for it. */
+  messages: TranscriptMessage[];
+  /** Claude records that name the exact input they are about. */
+  arrivals: ClaudeArrival[];
 };
+export type TranscriptMessage = { digest: string; at: number; uuid: string | null };
 const transcriptUsers = new Map<string, TranscriptScan>();
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -76,11 +80,11 @@ function transcriptUser(raw: Record<string, unknown>, engine: SessionReaderEngin
   if (engine === "codex") {
     const user = codexRolloutUserFromRecord(raw);
     if (!user || user.hasImages) return null;
-    return { text: decodeCodexStructuredUserText(user.text).text, timestamp: user.timestamp };
+    return { text: decodeCodexStructuredUserText(user.text).text, timestamp: user.timestamp, uuid: null };
   }
   // These engines store the user body as a single string.
   const user = normalizeSessionLine(engine, raw).find(({ record }) => record.kind === "message" && record.role === "user")?.record;
-  return user ? { text: user.text, timestamp: user.ts } : null;
+  return user ? { text: user.text, timestamp: user.ts, uuid: null } : null;
 }
 
 const textDigest = (text: string) => createHash("sha256").update(text).digest("base64");
@@ -96,9 +100,33 @@ async function readRange(handle: fs.promises.FileHandle, start: number, end: num
   return range;
 }
 
-/** When the transcript last recorded exactly this text as a user message, among the bytes scanned so far. */
-export function transcriptUserMessageAt(scan: Pick<TranscriptScan, "messages">, text: string): number {
-  return scan.messages.get(textDigest(text)) ?? -Infinity;
+/**
+ * Which of these sends the scanned bytes prove by text alone, for a recipient
+ * whose records name no input. A record proves one send, so two sends of the
+ * same words need two records. A send already known as delivered takes its
+ * record first; the others follow in admission order, each with the earliest
+ * free record written after its own hand-over. `claimed` holds the records an
+ * identity already gives to a particular send.
+ */
+export function transcriptTextProves(scan: Pick<TranscriptScan, "messages">,
+  sends: readonly { id: string; text: string; since: number; delivered: boolean }[], claimed: ReadonlySet<string>): Set<string> {
+  const free = new Map<string, number[]>();
+  const copies = new Set<string>();
+  for (const { digest, at, uuid } of scan.messages) {
+    if (uuid && (claimed.has(uuid) || copies.has(uuid))) continue;
+    if (uuid) copies.add(uuid);
+    free.set(digest, [...free.get(digest) ?? [], at]);
+  }
+  for (const times of free.values()) times.sort((left, right) => left - right);
+  const proven = new Set<string>();
+  for (const send of [...sends].sort((left, right) => Number(right.delivered) - Number(left.delivered))) {
+    const times = free.get(textDigest(send.text));
+    const index = times?.findIndex(at => at >= send.since) ?? -1;
+    if (index < 0) continue;
+    times!.splice(index, 1);
+    proven.add(send.id);
+  }
+  return proven;
 }
 
 /** Whether the scanned bytes are still in this file. Growth keeps them; a replaced, truncated or rewritten file does not. */
@@ -129,24 +157,26 @@ export async function transcriptUserMessages(path: string, engine: SessionReader
   };
   if (cached?.signature === signature && cached.before === 0 && cached.after === size) return keep(cached);
 
-  const messages = new Map<string, number>();
+  const messages: TranscriptMessage[] = [];
+  const arrivals: ClaudeArrival[] = [];
   const observe = (line: Buffer) => {
     if (line.length === 0 || line.length > MAX_TRANSCRIPT_RECORD_BYTES) return;
     try {
       const raw: unknown = JSON.parse(utf8.decode(line));
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const arrival = engine === "claude" ? claudeArrival(raw as Record<string, unknown>) : null;
+      if (arrival) arrivals.push(arrival);
       const user = transcriptUser(raw as Record<string, unknown>, engine, generationId);
       const at = Date.parse(user?.timestamp ?? "");
       if (!user || !Number.isFinite(at)) return;
-      const digest = textDigest(user.text);
-      messages.set(digest, Math.max(at, messages.get(digest) ?? -Infinity));
+      messages.push({ digest: textDigest(user.text), at, uuid: user.uuid });
     } catch { /* A malformed line carries no delivery evidence. */ }
   };
   /** Joins a split line, or gives it up once it is longer than any record this reads. */
   const joined = (left: Buffer, right: Buffer | null) => right !== null && left.length + right.length <= MAX_TRANSCRIPT_RECORD_BYTES
     ? Buffer.concat([left, right]) : null;
 
-  let scan: Omit<TranscriptScan, "identity" | "signature" | "messages">;
+  let scan: Omit<TranscriptScan, "identity" | "signature" | "messages" | "arrivals">;
   const handle = await fs.promises.open(path, "r");
   try {
     if (fileIdentity(await handle.stat({ bigint: true })) !== identity) return null;
@@ -156,7 +186,8 @@ export async function transcriptUserMessages(path: string, engine: SessionReader
       if (!held?.equals(previous.anchor)) previous = null;
     }
     if (previous) {
-      for (const [digest, at] of previous.messages) messages.set(digest, at);
+      for (const message of previous.messages) messages.push(message);
+      for (const arrival of previous.arrivals) arrivals.push(arrival);
       scan = { before: previous.before, suffix: previous.suffix, after: previous.after, tail: previous.tail, anchor: previous.anchor };
     } else {
       // Only a delimited record can prove delivery, so the first look splits
@@ -206,7 +237,7 @@ export async function transcriptUserMessages(path: string, engine: SessionReader
   } finally { await handle.close(); }
   const now = await fs.promises.stat(path, { bigint: true });
   if (fileIdentity(now) !== identity || Number(now.size) < size || transcriptUsers.get(key) !== cached) return null;
-  return keep({ ...scan, identity, signature, messages });
+  return keep({ ...scan, identity, signature, messages, arrivals });
 }
 
 /** The alarm's fields that need no registry read. */

@@ -5,6 +5,7 @@ import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
 import type { AgentScopeIdentity } from "./agentScope";
+import * as leftovers from "./agentScopeLeftovers";
 import { demoteSkippedStructuredRegistryHosts, stopTerminalStructuredOrphan } from "./registry";
 import { terminateStructuredHostTree, VERIFIED_SCOPE_STILL_LOADED } from "./structuredHostControl";
 
@@ -12,8 +13,8 @@ import { terminateStructuredHostTree, VERIFIED_SCOPE_STILL_LOADED } from "./stru
    started with `nohup … &`) and its engine can exit while that work runs. A
    recovery pass that later finds the dead root used to SIGKILL the whole
    cgroup, ending the run hours before it finished. Recovery now signals only
-   identities captured from the recorded tree and waits for systemd to collect
-   the scope; an explicit stop keeps ending the whole scope. */
+   identities captured from the recorded tree and releases the scope to the
+   work still in it; an explicit stop keeps ending the whole scope. */
 
 const sessionId = "recovery-scope-members";
 const key = { engine: "claude" as const, sessionId };
@@ -74,20 +75,23 @@ test("a startup demotion pass leaves a foreign runner in a dead host's loaded sc
   await demoteSkippedStructuredRegistryHosts(s.registry, () => false, undefined, {
     signal: observed.signal, stopScope: observed.stopScope,
     scopeLoadState: async scope => { reads.push(scope.unit); return "loaded"; },
+    scopeProcesses: async () => [s.runner.pid],
   });
   expect(reads).toEqual([s.scope.unit]);
   expect(observed.sent).toEqual([]);
   expect(processIdentityStatus(s.runner)).toBe("alive");
   const after = s.registry.readOnlySnapshot().entries[rowKey]!;
-  // The row keeps its custody, so no successor claims it beside the runner.
-  expect(after.structuredHost).toMatchObject({ process: s.root, scope: s.scope });
-  expect(s.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })).toBeNull();
+  // The row releases the scope, which stays on record, so a successor starts beside the runner.
+  expect(after.structuredHost?.scope ?? null).toBeNull();
+  expect((await leftovers.releasedAgentScopes(s.registry.filename)).map(record => [record.key, record.scope])).toEqual([[rowKey, s.scope]]);
+  expect(s.registry.claimStructuredHost(key, captureProcessIdentity(process.pid), { allowUnhosted: true })).not.toBeNull();
 }));
 
-test("terminal recovery waits for the scope's collection, then retires the row without a signal", async () => fixture(async s => {
+test("terminal recovery keeps a scope whose processes cannot be read until its collection, then retires the row without a signal", async () => fixture(async s => {
   const observed = effects();
   let state = "active";
-  const dependencies = { signal: observed.signal, stopScope: observed.stopScope, scopeLoadState: async () => state };
+  const dependencies = { signal: observed.signal, stopScope: observed.stopScope, scopeLoadState: async () => state,
+    scopeProcesses: async () => { throw new Error("agent scope control group is unavailable"); } };
   expect(await stopTerminalStructuredOrphan(s.registry, key, dependencies)).toBe(false);
   expect(processIdentityStatus(s.runner)).toBe("alive");
   expect(s.registry.readOnlySnapshot().entries[rowKey]?.structuredHost).toMatchObject({ process: s.root, scope: s.scope });
