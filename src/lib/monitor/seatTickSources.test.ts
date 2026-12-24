@@ -2895,23 +2895,28 @@ test("a deferred no-account warning survives another failure and is acknowledged
   expect(curationNoAccountWarning(f.project)?.episode).not.toBe(first.id);
 });
 
-test("the seat is woken once for a curator that failed twice and hears once that it works again", async () => {
-  const f = replayChildren("curator-trouble", []);
+/** Curator passes of one project and the seat wakes that deliver what they left. */
+async function curatorTicks(name: string, scopes: ("project" | "machine")[]) {
+  const f = replayChildren(name, []);
   const { leaveOperatorLessons } = await import("@/lib/memory/roleStore");
   const { claimPass, patchPass } = await import("@/lib/memory/curation/store");
   const { settle } = await import("@/lib/memory/curation/admission");
   const { readCuration } = await import("@/lib/memory/curation/read");
   const { defaultSeatTickSources } = await import("./seatTickSources");
   const { seatTickSignalVersion } = await import("./seatTick");
-  leaveOperatorLessons({ source: { origin: "operator", project: f.project, roleId: null, fixRound: false, conversationId: f.seatId },
-    lessons: [{ scope: "project", rule: "Preserve the undelivered curator notice.", why: "The seat must receive the cause." }],
+  for (const scope of scopes) leaveOperatorLessons({ source: { origin: "operator", project: f.project, roleId: null, fixRound: false, conversationId: f.seatId },
+    lessons: [{ scope, rule: `Preserve the undelivered ${scope} notice.`, why: "The seat must receive the cause." }],
     now: new Date(f.now).toISOString() });
-  const run = async (now: number, works = false) => {
+  /** `reads`: null reads nothing; a number answers the list and that many scopes. */
+  const run = async (minutes: number, reads: number | null) => {
+    const now = f.now + minutes * 60_000;
     const claimed = claimPass({ project: f.project, repoDir: f.cwd, now });
     if (!claimed) throw new Error("expected a curator pass");
     const pass = patchPass(claimed.id, { state: "running", conversationId: `conversation_${claimed.id}` })!;
-    if (works) for (const scope of (await readCuration(pass)).reviewScopes) await readCuration(pass, scope);
+    const read = reads === null ? [] : (await readCuration(pass)).reviewScopes.slice(0, reads);
+    for (const scope of read) await readCuration(pass, scope);
     settle(pass, { sources: { ...defaultSeatTickSources(), now: () => now + 1 }, archive: () => {} }, null);
+    return read;
   };
   let state: Awaited<ReturnType<typeof childGather>>["state"] | undefined;
   const wake = async () => {
@@ -2920,18 +2925,40 @@ test("the seat is woken once for a curator that failed twice and hears once that
     state = { ...gathered.state, itemsShown: [...(gathered.state.itemsShown ?? []), ...found.map(signal => seatTickSignalVersion(signal, gathered.seat))] };
     return found;
   };
-  const minute = 60_000;
-  await run(f.now);
+  return { run, wake };
+}
+
+test("the seat is woken once for a curator that failed twice and hears once that it works again", async () => {
+  const { run, wake } = await curatorTicks("curator-trouble", ["project"]);
+  await run(0, null);
   expect(await wake()).toEqual([]);
-  await run(f.now + 16 * minute);
+  await run(16, null);
   const [notice, ...more] = await wake();
   expect(more).toEqual([]);
   expect(notice).toMatchObject({ id: expect.stringContaining("curator-failing:"), actionable: true, label: expect.stringContaining("rules-unread") });
   expect(await wake()).toEqual([]);
-  await run(f.now + 47 * minute);
+  await run(47, null);
   expect(await wake()).toEqual([]);
-  await run(f.now + 480 * minute, true);
+  await run(480, 4);
   expect(await wake()).toMatchObject([{ id: expect.stringContaining("curator-recovered:") }]);
+  expect(await wake()).toEqual([]);
+});
+
+test("scopes that failed together and recover in different passes are each reported once", async () => {
+  const { run, wake } = await curatorTicks("curator-recoveries", ["project", "machine"]);
+  await run(0, 0);
+  await run(16, 0);
+  expect(await wake()).toMatchObject([{ id: expect.stringContaining("curator-failing:") }]);
+  expect(await wake()).toEqual([]);
+  const recovered: string[] = [];
+  for (const minutes of [47, 480]) {
+    const [scope, ...others] = await run(minutes, 1);
+    expect(others).toEqual([]);
+    recovered.push(scope!);
+    expect(await wake()).toMatchObject([{ id: expect.stringContaining("curator-recovered:"), label: expect.stringContaining(scope!) }]);
+    expect(await wake()).toEqual([]);
+  }
+  expect(new Set(recovered).size).toBe(2);
   expect(await wake()).toEqual([]);
 });
 

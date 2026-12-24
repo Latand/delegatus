@@ -20,15 +20,15 @@ Each pass records what its own tools did: the first answered read, the scopes it
 | --- | --- | --- |
 | `changed` | every assigned scope is finished and a call changed rules | `succeeded` |
 | `reviewed` | every assigned scope is finished and nothing changed | `succeeded` |
-| `unread` | the agent existed and no read was answered | `failed` |
-| `partial` | a read was answered and an assigned scope is still open | `partial` |
+| `unread` | the agent existed and no read was answered, or the list was answered, a read failed, and no rule was read or changed | `failed` |
+| `partial` | rules were read, or no read failed, and an assigned scope is still open | `partial` |
 | `not-started` | no agent existed | `failed` |
 
 An assigned scope is finished when this pass committed it, or read it to the end without a refused edit. A scope over its bound needs a commit. A small tidy scope that was read to the end is therefore a finished review. An early end (`timed-out`, `host-died`, `turn-error`, `abandoned`) after the last assigned scope leaves the pass finished, unless import, decision or archive work with its own accounting was still open.
 
-`unread` and `partial` passes run again 15 minutes after the first and 30 minutes after the second such end in a row. The third waits for the ordinary interval. A launch that fails during a retry spends that retry. The next pass takes over the checkpoint: scopes committed or read to the end at an unchanged revision are not assigned again.
+`unread` and `partial` passes run again 15 minutes after the first and 30 minutes after the second such end in a row. The third waits for the ordinary interval. A launch that fails during a retry spends that retry. The next pass takes over the checkpoint: scopes committed or read to the end at an unchanged revision are not assigned again. An `unread` or `partial` pass keeps the cause of its last failed read; the panel, the tool answer and the seat notice show it.
 
-Two different passes in a row that fail the same scope, or the project's passes as a whole, raise one `curator-failing` signal in that project's seat tick. When the same thing works again the seat gets one `curator-recovered` signal, provided the first one was delivered. A delivered wake acknowledges each. A missing account keeps its own notice, and a pass lost with its host opens none.
+Two different passes in a row that fail the same scope, or the project's passes as a whole, raise one `curator-failing` signal in that project's seat tick. When the same thing works again the seat gets one `curator-recovered` signal, provided the first one was delivered. A delivered wake acknowledges each, for that seat's project only. A scope that every project reads keeps the seat of the project whose pass opened the episode until its recovery is acknowledged, whichever project hosts the later passes. Scopes of one episode that recover in different passes are reported separately. A missing account keeps its own notice, and a pass lost with its host opens none.
 
 The service project cannot host a pass: it has no board for the hidden run task, and only the Legatus role may start there. Every other project's pass carries its scopes, as it carries `role:*:<role>`, and the finished pass is recorded as the service project's last pass too.
 

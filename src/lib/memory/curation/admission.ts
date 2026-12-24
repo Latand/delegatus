@@ -194,7 +194,7 @@ export function settle(pass: CuratorPass, ports: CurationAdmissionPorts, failure
   // Final state releases the machine claim even if archive placement is unavailable.
   const next = patchPass(pass.id, {
     ...verdict, endedAt: new Date(ports.sources.now()).toISOString(), ...(finalText ? { finalText } : {}), launchWait: null,
-    launchDetail: detail ?? (verdict.state === "failed" ? current.evidence?.readFailure ?? null : null),
+    launchDetail: detail ?? (verdict.state !== "succeeded" ? current.evidence?.readFailure ?? null : null),
   })!;
   const counts = readPass(next.id)?.counts ?? next.counts;
   const status = next.state === "partial" ? `partial, resumable (${next.failure ?? next.partialReason})` : "settled";

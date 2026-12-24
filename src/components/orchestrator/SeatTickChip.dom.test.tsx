@@ -1517,6 +1517,7 @@ test.each([
   ["unread", "failed", "rules-unread", "fixture read deadline", "Could not read the rules", "fixture read deadline"],
   ["unread", "failed", "timed-out", null, "Could not read the rules", "run timed out"],
   ["partial", "partial", "host-died", null, "Part of the work done", "the agent process stopped"],
+  ["partial", "partial", null, "fixture read deadline", "Part of the work done", "fixture read deadline"],
   ["not-started", "failed", "launch-refused", "fixture refusal", "Did not start", "launch refused: fixture refusal"],
 ] as const)("curation: the last run tells how it ended (%s, %s, %s)", async (outcome, state, failure, detail, headline, cause) => {
   getAnswer = curatorRecord({ lastRun: { id: "curate_outcome", state, outcome, claimedAt: ago(65), endedAt: ago(5), conversationId: null, failure, ...(detail ? { detail } : {}),

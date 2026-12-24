@@ -9,6 +9,8 @@ export interface CurationEvidence {
   /** Scopes the first list gave this pass, and those of them over their bound. */
   assigned?: string[];
   over?: string[];
+  /** A page of some scope's rules was answered. */
+  rulesRead?: true;
   /** Scopes read through to the end of review, with the revision read. */
   reviewed?: Record<string, number>;
   /** Scopes one of whose edits was refused. */
@@ -48,6 +50,11 @@ export function judgePass(pass: Pick<CuratorPass, "evidence" | "conversationId" 
   const unfinished = (evidence.assigned ?? []).filter(scope => !committed.has(scope)
     && (evidence.reviewed?.[scope] === undefined || !!evidence.over?.includes(scope) || !!evidence.refused?.includes(scope)));
   const left = unfinished.length ? { unfinished } : {};
+  // The list names the scopes and holds no rule: a pass whose every read of
+  // the rules failed is as unread as one without the list.
+  if (evidence.readFailures && !evidence.rulesRead && !counts.calls && !committed.size && evidence.assigned?.length !== 0) {
+    return { outcome: "unread", state: "failed", failure: failure ?? RULES_UNREAD, ...left };
+  }
   // A turn cut short after its last assigned scope left nothing behind, unless
   // it also carried work with its own accounting.
   const extra = !!pass.importBatch || (pass.decisionEvidence?.length ?? 0) > (pass.decisionReadIds?.length ?? 0)
@@ -72,7 +79,8 @@ export function curationRetryAt(pass: Pick<CuratorPass, "unsettled" | "endedAt" 
 
 /** One thing that keeps failing: a scope, or a project's passes as a whole. */
 export interface CurationTrouble {
-  /** The project whose seat learns it. */
+  /** The project whose seat learns it, fixed while an episode is open: the
+   * seat that hears of a trouble is the one that hears of its end. */
   project: string;
   /** The last two distinct passes that failed it. */
   passes: string[];
@@ -100,7 +108,8 @@ export function foldTroubles(held: CurationTroubles | undefined, pass: string,
     else delete next[key];
   }
   for (const { key, project, cause } of failing) {
-    const trouble: CurationTrouble = { ...next[key] ?? { passes: [] }, project, cause };
+    const known = next[key];
+    const trouble: CurationTrouble = { ...known ?? { passes: [] }, project: known?.episode ? known.project : project, cause };
     if (!trouble.passes.includes(pass)) trouble.passes = [...trouble.passes, pass].slice(-2);
     if (trouble.passes.length > 1) {
       // A recovery the seat never heard of is void once the trouble is back.
@@ -115,11 +124,12 @@ export function foldTroubles(held: CurationTroubles | undefined, pass: string,
   return entries.length ? Object.fromEntries(entries.slice(-TROUBLES_KEPT)) : undefined;
 }
 
-/** The seat was shown an episode, or its recovery. */
-export function acknowledgeTrouble(held: CurationTroubles, episode: string, recovered: boolean): CurationTroubles | undefined {
+/** The seat of these projects was shown an episode, or the recovery that
+ * the pass `recovered` brought. Other seats' notices stay open. */
+export function acknowledgeTrouble(held: CurationTroubles, projects: readonly string[], episode: string, recovered: string | null): CurationTroubles | undefined {
   const next: CurationTroubles = {};
   for (const [key, trouble] of Object.entries(held)) {
-    if (trouble.episode !== episode || recovered !== !!trouble.recovered) next[key] = trouble;
+    if (trouble.episode !== episode || recovered !== (trouble.recovered ?? null) || !projects.includes(trouble.project)) next[key] = trouble;
     else if (!recovered) next[key] = { ...trouble, told: true };
     // A failure after the recovery starts its own count.
     else if (trouble.passes.length) next[key] = { project: trouble.project, passes: trouble.passes, cause: trouble.cause };

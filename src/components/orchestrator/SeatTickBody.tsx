@@ -1080,9 +1080,9 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
     "launch-preparation": t("roleMemory.failure.launchPreparation"), "host-died": t("roleMemory.failure.hostDied"),
     "turn-error": t("roleMemory.failure.turnError"), "timed-out": t("roleMemory.failure.timedOut"),
   };
-  // The headline already says that the rules went unread; its cause is in the detail.
-  const failure = run?.failure === "rules-unread" ? run.detail ?? null
-    : run?.failure ? `${failures[run.failure] ?? run.failure}${run.detail ? `: ${run.detail}` : ""}` : null;
+  // The headline already says that the rules went unread, or that work is left; the cause is in the detail.
+  const failure = !run?.failure || run.failure === "rules-unread" ? run?.detail ?? null
+    : `${failures[run.failure] ?? run.failure}${run.detail ? `: ${run.detail}` : ""}`;
   const endedAt = run ? seatTickLocalTime(run.endedAt ?? run.claimedAt, now, locale) ?? t("seatTick.unknown") : null;
   const startedAt = running ? seatTickLocalTime(running.claimedAt, now, locale) : null;
   const nextAt = seatTickLocalTime(value.nextRunAt, now, locale);

@@ -88,14 +88,16 @@ test("the list reads no undo payload and no history where nothing depends on it"
   corrections(scope, "a");
   seed(quiet, [rule("r_quiet", quiet)], [agent(1, 1, { added: ["r_quiet"] })]);
   await drainRoleHistory({ minEntries: 1, graceMs: 0, newestBackupAt: () => Date.now() });
+  // The claim reads the history's change stamps; only the list is on trial.
+  const pass = claimPass({ project: PROJECT, repoDir: dir, now: NOW })!;
   const db = new Database(path.join(dir, "state.sqlite"));
-  // A payload this read must not open is emptied on purpose, and so is the
-  // whole history of the scope that asks nothing of it.
-  expect(db.run("UPDATE state_rows SET value_json='{}' WHERE collection=? AND row_key >= 'u:' AND row_key < 'u;'", [ROLE_HISTORY_COLLECTION]).changes).toBe(2);
+  // A payload this read must not open is made unreadable on purpose, and so
+  // is the whole history of the scope that asks nothing of it.
+  expect(db.run("UPDATE state_rows SET value_json='unreadable' WHERE collection=? AND row_key >= 'u:' AND row_key < 'u;'", [ROLE_HISTORY_COLLECTION]).changes).toBe(2);
   const token = (roleMemoryCollection()!.get(`s:${quiet}`) as RoleMemoryScopeRow).historyRows!.token;
-  expect(db.run("UPDATE state_rows SET value_json='{}' WHERE collection=? AND row_key LIKE ?", [ROLE_HISTORY_COLLECTION, `h:${token}:%`]).changes).toBe(1);
+  expect(db.run("UPDATE state_rows SET value_json='unreadable' WHERE collection=? AND row_key LIKE ?", [ROLE_HISTORY_COLLECTION, `h:${token}:%`]).changes).toBe(1);
   db.close();
-  const list = await readCuration(claimPass({ project: PROJECT, repoDir: dir, now: NOW })!, undefined, undefined, NOW);
+  const list = await readCuration(pass, undefined, undefined, NOW);
   expect(list.scopes.find(row => row.scope === scope)).toMatchObject({ corrections: 4 });
   expect(list.scopes.find(row => row.scope === quiet)).toMatchObject({ corrections: 0, active: 1 });
 });

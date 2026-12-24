@@ -825,29 +825,37 @@ function settledTroubles(held: CurationTroubles | undefined, pass: CuratorPass, 
   const excused = pass.failure === "no-account" || !!pass.failure?.startsWith("abandoned:");
   const keys = excused || !unread && !left ? [] : open.size ? [...open] : [own];
   if (!unread && !keys.includes(own)) working.push(own);
-  const cause = [pass.failure ?? pass.partialReason ?? "", ...(unread && pass.evidence?.readFailure ? [pass.evidence.readFailure] : [])].filter(Boolean).join(": ").slice(0, 300);
+  const cause = [pass.failure ?? pass.partialReason ?? "", ...(pass.evidence?.readFailure ? [pass.evidence.readFailure] : [])].filter(Boolean).join(": ").slice(0, 300);
   return foldTroubles(held, pass.id, keys.map(key => {
     const owner = key === own ? null : scopeProject(key);
     return { key, cause, project: canonicalProject(owner === null || isLegatusScope(key) ? pass.project : owner) };
   }), working);
 }
-/** What the seats of these projects still have to hear, one entry per episode. */
-export function curationTroubleNotices(projects: readonly string[]): { episode: string; recovered: boolean; scopes: string[]; cause: string }[] {
+export interface CurationTroubleNotice {
+  episode: string;
+  /** The pass that worked again; null while the trouble lasts. */
+  recovered: string | null;
+  scopes: string[];
+  cause: string;
+}
+/** What the seats of these projects still have to hear: one entry per episode,
+ * and one per pass that ended a part of it. */
+export function curationTroubleNotices(projects: readonly string[]): CurationTroubleNotice[] {
   const machine = curationCollection()?.get("machine");
-  const notices = new Map<string, { episode: string; recovered: boolean; scopes: string[]; cause: string }>();
+  const notices = new Map<string, CurationTroubleNotice>();
   if (machine?.kind === "machine") for (const [key, trouble] of Object.entries(machine.troubles ?? {})) {
     if (!trouble.episode || trouble.told && !trouble.recovered || !projects.includes(trouble.project)) continue;
-    const id = `${trouble.episode}:${!!trouble.recovered}`;
-    const notice = notices.get(id) ?? { episode: trouble.episode, recovered: !!trouble.recovered, scopes: [], cause: trouble.cause };
+    const recovered = trouble.recovered ?? null, id = `${trouble.episode}:${recovered}`;
+    const notice = notices.get(id) ?? { episode: trouble.episode, recovered, scopes: [], cause: trouble.cause };
     if (!key.startsWith("pass:")) notice.scopes.push(key);
     notices.set(id, notice);
   }
   return [...notices.values()];
 }
-export function acknowledgeCurationTrouble(episode: string, recovered: boolean): void {
+export function acknowledgeCurationTrouble(projects: readonly string[], { episode, recovered }: Pick<CurationTroubleNotice, "episode" | "recovered">): void {
   curationCollection()?.boundedPatch(2, tx => {
     const machine = tx.get("machine");
-    if (machine?.kind === "machine" && machine.troubles) tx.put({ ...machine, troubles: acknowledgeTrouble(machine.troubles, episode, recovered) });
+    if (machine?.kind === "machine" && machine.troubles) tx.put({ ...machine, troubles: acknowledgeTrouble(machine.troubles, projects, episode, recovered) });
   });
 }
 

@@ -41,8 +41,8 @@ function rule(scope: string, id: string, extra: Partial<RoleMemoryRule> = {}) {
   return id;
 }
 /** A pass whose agent exists, as production records it after the launch. */
-function started(now = NOW): CuratorPass {
-  const pass = claimPass({ project: PROJECT, repoDir: dir, now });
+function started(now = NOW, project = PROJECT): CuratorPass {
+  const pass = claimPass({ project, repoDir: dir, now });
   if (!pass) throw Error("expected a due pass");
   return patchPass(pass.id, { state: "running", launchedAt: iso(now), conversationId: `conversation_${pass.id}` })!;
 }
@@ -65,6 +65,41 @@ test("a turn that ends without one answered read has not succeeded", async () =>
   const held = end(pass, NOW + MINUTE);
   expect(held).toMatchObject({ state: "failed", outcome: "unread", failure: "rules-unread", launchDetail: "fixture read deadline", evidence: { readFailures: 1 } });
   expect(passReason(held, NOW)).toContain("fixture read deadline");
+});
+
+/** Answers the list, then fails every later read of a scope's rules. */
+const failingScopeReads = () => spyOn(viewSource, "roleScopeReadMetadata").mockImplementation(() => { throw Error("fixture scope deadline"); });
+
+const failRead = async (pass: CuratorPass, scope: string) => {
+  const broken = failingScopeReads();
+  try { await expect(readCuration(pass, scope)).rejects.toThrow("fixture scope deadline"); } finally { broken.mockRestore(); }
+};
+
+test("an answered list whose scope reads all fail is no read of the rules", async () => {
+  rule(BUILDER, "r_one");
+  for (const at of [NOW, NOW + 17 * MINUTE]) {
+    const pass = started(at);
+    await readCuration(pass);
+    await failRead(pass, BUILDER);
+    expect(end(pass, at + MINUTE)).toMatchObject({ state: "failed", outcome: "unread", failure: "rules-unread", launchDetail: "fixture scope deadline", unfinished: [BUILDER] });
+  }
+  // The scope is known, so the notice names it.
+  expect(curationTroubleNotices([PROJECT])).toMatchObject([{ scopes: [BUILDER], cause: "rules-unread: fixture scope deadline" }]);
+});
+
+test("a partial pass keeps the cause of its failed read, for the reader and for the seat", async () => {
+  rule(BUILDER, "r_one"); rule(OWN, "r_two"); rule("machine", "r_three");
+  for (const [at, read, left] of [[NOW, BUILDER, [OWN, "machine"]], [NOW + 17 * MINUTE, "machine", [OWN]]] as const) {
+    const pass = started(at);
+    await readCuration(pass);
+    await readCuration(pass, read);
+    await failRead(pass, OWN);
+    const held = end(pass, at + MINUTE);
+    expect(held).toMatchObject({ state: "partial", outcome: "partial", failure: null, partialReason: "incomplete", launchDetail: "fixture scope deadline" });
+    expect(held.unfinished!.toSorted()).toEqual([...left].toSorted());
+    expect(passReason(held, at)).toContain("fixture scope deadline");
+  }
+  expect(curationTroubleNotices([PROJECT])).toMatchObject([{ scopes: [OWN], cause: "incomplete: fixture scope deadline" }]);
 });
 
 test("a small tidy scope read to the end is a finished pass and earns no retry", async () => {
@@ -212,18 +247,73 @@ test("the seat hears once after two failures of one scope and once when it works
   await fail(NOW);
   expect(curationTroubleNotices([PROJECT])).toEqual([]);
   const second = await fail(NOW + 17 * MINUTE);
-  const notice = { episode: second.id, recovered: false, scopes: [OWN], cause: "incomplete" };
+  const notice = { episode: second.id, recovered: null, scopes: [OWN], cause: "incomplete" };
   expect(curationTroubleNotices([PROJECT])).toEqual([notice]);
   expect(curationTroubleNotices(["another-project"])).toEqual([]);
-  acknowledgeCurationTrouble(second.id, false);
+  acknowledgeCurationTrouble([PROJECT], notice);
   await fail(NOW + 48 * MINUTE);
   expect(curationTroubleNotices([PROJECT])).toEqual([]);
   const works = started(NOW + 60 * MINUTE + CURATION_INTERVAL_MS);
   await readCuration(works); await readCuration(works, OWN);
   expect(end(works, NOW + 61 * MINUTE + CURATION_INTERVAL_MS)).toMatchObject({ outcome: "reviewed" });
-  expect(curationTroubleNotices([PROJECT])).toEqual([{ ...notice, recovered: true }]);
-  acknowledgeCurationTrouble(second.id, true);
+  expect(curationTroubleNotices([PROJECT])).toEqual([{ ...notice, recovered: works.id }]);
+  acknowledgeCurationTrouble([PROJECT], { episode: second.id, recovered: works.id });
   expect(curationTroubleNotices([PROJECT])).toEqual([]);
+});
+
+const HOST_B = "outcome-host-b";
+test("a scope every project reads has one recipient, whichever project hosts the passes", async () => {
+  rule("machine", "r_shared");
+  const run = async (project: string, now: number, works = false) => {
+    const pass = started(now, project);
+    expect((await readCuration(pass)).reviewScopes).toEqual(["machine"]);
+    if (works) await readCuration(pass, "machine");
+    return end(pass, now + MINUTE);
+  };
+  await run(PROJECT, NOW);
+  const second = await run(PROJECT, NOW + 17 * MINUTE);
+  const failing = { episode: second.id, recovered: null, scopes: ["machine"], cause: "incomplete" };
+  // The other host fails it too, before and after the first seat was told.
+  await run(HOST_B, NOW + 20 * MINUTE);
+  expect(curationTroubleNotices([PROJECT])).toEqual([failing]);
+  expect(curationTroubleNotices([HOST_B])).toEqual([]);
+  acknowledgeCurationTrouble([PROJECT], failing);
+  await run(HOST_B, NOW + 37 * MINUTE);
+  expect(curationTroubleNotices([PROJECT, HOST_B])).toEqual([]);
+  const works = await run(HOST_B, NOW + 70 * MINUTE, true);
+  expect(works.outcome).toBe("reviewed");
+  expect(curationTroubleNotices([HOST_B])).toEqual([]);
+  expect(curationTroubleNotices([PROJECT])).toEqual([{ ...failing, recovered: works.id }]);
+  acknowledgeCurationTrouble([PROJECT], { episode: second.id, recovered: works.id });
+  expect(curationTroubleNotices([PROJECT, HOST_B])).toEqual([]);
+});
+
+test("one seat's acknowledgement leaves the other project's notice of the same pass", async () => {
+  const theirs = projectScope(HOST_B);
+  rule(OWN, "r_one"); rule(theirs, "r_theirs");
+  // An archive of the other project brings its scope into this pass.
+  roleMemoryCollection(true)!.boundedPatch(2, tx => {
+    const active = tx.get("r:r_theirs");
+    if (active?.kind === "rule") tx.put({ ...active, id: "r_archived", state: "archived", reason: "budget" });
+  });
+  const run = async (now: number, works = false) => {
+    const pass = started(now);
+    const list = await readCuration(pass);
+    expect(list.reviewScopes.toSorted()).toEqual([OWN, theirs].toSorted());
+    if (works) for (const scope of list.reviewScopes) await readCuration(pass, scope);
+    return end(pass, now + MINUTE);
+  };
+  const failingBoth = async (at: number) => { await run(at); return (await run(at + 17 * MINUTE)).id; };
+  const episode = await failingBoth(NOW);
+  const shows = (project: string) => curationTroubleNotices([project]).map(({ episode, recovered, scopes }) => ({ episode, recovered, scopes }));
+  acknowledgeCurationTrouble([PROJECT], { episode, recovered: null });
+  expect(shows(PROJECT)).toEqual([]);
+  expect(shows(HOST_B)).toEqual([{ episode, recovered: null, scopes: [theirs] }]);
+  acknowledgeCurationTrouble([HOST_B], { episode, recovered: null });
+  const recovered = (await run(NOW + 48 * MINUTE, true)).id;
+  acknowledgeCurationTrouble([PROJECT], { episode, recovered });
+  expect(shows(PROJECT)).toEqual([]);
+  expect(shows(HOST_B)).toEqual([{ episode, recovered, scopes: [theirs] }]);
 });
 
 test("a trouble nobody was told about ends silently, and a failure behind an unheard recovery starts a new count", () => {
@@ -232,9 +322,9 @@ test("a trouble nobody was told about ends silently, and a failure behind an unh
   expect(foldTroubles(one, "a", fail, [])!["pass:p"]!.episode).toBeUndefined();
   expect(two["pass:p"]).toMatchObject({ episode: "b", passes: ["a", "b"] });
   expect(foldTroubles(two, "c", [], ["pass:p"])).toBeUndefined();
-  const back = foldTroubles(foldTroubles(acknowledgeTrouble(two, "b", false), "c", [], ["pass:p"]), "d", fail, [])!;
+  const back = foldTroubles(foldTroubles(acknowledgeTrouble(two, ["p"], "b", null), "c", [], ["pass:p"]), "d", fail, [])!;
   expect(back["pass:p"]).toMatchObject({ recovered: "c", passes: ["d"] });
-  expect(acknowledgeTrouble(back, "b", true)).toEqual({ "pass:p": { project: "p", passes: ["d"], cause: "x" } });
+  expect(acknowledgeTrouble(back, ["p"], "b", "c")).toEqual({ "pass:p": { project: "p", passes: ["d"], cause: "x" } });
 });
 
 test.each([["abandoned: designated seat changed", 0], ["no-account", 0], ["launch-refused", 1]] as const)("two passes ended by %s raise %i notices", (failure, notices) => {
@@ -251,6 +341,13 @@ test("the judgement uses recorded facts only", () => {
   // Nothing was assigned: the list itself is the whole review.
   expect(judge({ readAt: iso(NOW), assigned: [] })).toBe("reviewed");
   expect(judge({}, "timed-out")).toBe("unread");
+  // A failed read counts against the pass only while no rule was seen and
+  // something was there to read.
+  const failedRead = { readAt: iso(NOW), readFailures: 1, readFailure: "fixture" };
+  expect(judge({ ...failedRead, assigned: [BUILDER] }, "timed-out")).toBe("unread");
+  expect(judge({ ...failedRead, assigned: [BUILDER], rulesRead: true })).toBe("partial");
+  expect(judge({ ...failedRead, assigned: [BUILDER, OWN] }, null, 1, [BUILDER])).toBe("partial");
+  expect(judge({ ...failedRead, assigned: [] })).toBe("reviewed");
   // The time limit after the last assigned scope takes nothing away.
   expect(judge({ readAt: iso(NOW), assigned: [BUILDER], reviewed: { [BUILDER]: 1 } }, "timed-out")).toBe("reviewed");
   expect(judge({ readAt: iso(NOW), assigned: [BUILDER, OWN], reviewed: { [BUILDER]: 1 } }, "timed-out")).toBe("partial");

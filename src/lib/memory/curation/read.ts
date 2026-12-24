@@ -79,8 +79,9 @@ export async function readCuration(pass: CuratorPass, scope?: string, cursor?: s
       const over = answer.scopes.filter(row => row.chars > row.bound && answer.reviewScopes.includes(row.scope)).map(row => row.scope);
       return { ...held, assigned: answer.reviewScopes, ...(over.length ? { over } : {}) };
     }
+    const seen: CurationEvidence = held.rulesRead ? held : { ...held, rulesRead: true };
     return answer.reviewComplete && held.reviewed?.[answer.scope] !== answer.revision
-      ? { ...held, reviewed: { ...held.reviewed, [answer.scope]: answer.revision } } : held;
+      ? { ...seen, reviewed: { ...held.reviewed, [answer.scope]: answer.revision } } : seen;
   }, assertCurrent, signal);
   return answer;
 }

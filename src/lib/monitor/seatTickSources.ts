@@ -1747,12 +1747,13 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       for (const notice of curationTroubleNotices(projectKeys)) {
         const about = notice.scopes.length ? `the rules of ${notice.scopes.join(", ")}` : "this project's rules";
         const signal = {
-          id: `${notice.recovered ? "curator-recovered" : "curator-failing"}:${notice.episode}`, episode: notice.episode,
+          // Scopes of one episode can recover in different passes, each its own notice.
+          id: notice.recovered ? `curator-recovered:${notice.episode}:${notice.recovered}` : `curator-failing:${notice.episode}`, episode: notice.episode,
           ...(notice.recovered ? {} : { actionable: true }),
           label: redactBounded(notice.recovered ? `The role memory curator works again on ${about}.`
             : `The role memory curator failed twice in a row on ${about}. Cause: ${notice.cause || "unknown"}. It keeps trying at its ordinary interval; you will hear once when it works again.`, 800),
         };
-        if (shown.includes(seatTickSignalVersion(signal, seat))) acknowledgeCurationTrouble(notice.episode, notice.recovered);
+        if (shown.includes(seatTickSignalVersion(signal, seat))) acknowledgeCurationTrouble(projectKeys, notice);
         else found.push(signal);
       }
     } catch { /* An unreadable curation store leaves other wake evidence available. */ }
