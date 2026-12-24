@@ -22,7 +22,11 @@ import { AsyncResource } from "node:async_hooks";
 import { z } from "zod";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
+import { currentLegatusExecution, LEGATUS_CHANGE_HEADER } from "@/lib/orchestrator/legatusExecution";
+import { taskState } from "@/lib/orchestrator/legatusSubjects";
 import { recordTeamEvent } from "@/lib/team/events";
+import { mcpSpawnAttemptId } from "./legatusTools";
+import { legatusChangesTool, manageAccountsTool, manageSettingsTool } from "./legatusToolBindings";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -482,6 +486,9 @@ async function waitForControlRetry(delayMs: number, signal?: AbortSignal, schedu
 function controlRequestHeaders(init: HeadersInit | undefined, token: string | null): Headers {
   const headers = new Headers(init);
   if (token && !headers.has("authorization")) headers.set("authorization", `Bearer ${token}`);
+  // A Legatus change travels as the row it was admitted under and its current token.
+  const change = currentLegatusExecution()?.change;
+  if (change && !headers.has(LEGATUS_CHANGE_HEADER)) headers.set(LEGATUS_CHANGE_HEADER, `${change.id}.${change.token}`);
   if (!headers.has(INTERNAL_SERVICE_HEADER)) {
     try {
       for (const [name, value] of Object.entries(existingInternalServiceHeaders("mcp"))) headers.set(name, value);
@@ -490,6 +497,15 @@ function controlRequestHeaders(init: HeadersInit | undefined, token: string | nu
     }
   }
   return headers;
+}
+
+/** The caller's checks once a request may have arrived: a grant that ended since proves nothing about what it did. */
+function assertCallerAfterSend(context: McpToolCallContext): void {
+  try { assertWorkspaceMcpCall(); context.assertCaller?.(); }
+  catch (error) {
+    if (currentLegatusExecution()) throw new McpDispatchUncertainError("Legatus's authority ended while the Viewer had the request; the request may have been received");
+    throw error;
+  }
 }
 
 async function requestViewerControl(
@@ -512,9 +528,9 @@ async function requestViewerControl(
   let lastFailure = "connection failed";
   let uncertainPriorPost = init.method === "POST" && context.priorAttemptUncertain === true;
   while (Date.now() < expiresAt) {
-    assertWorkspaceMcpCall();
+    if (uncertainPriorPost) assertCallerAfterSend(context); else assertWorkspaceMcpCall();
     if (context.signal?.aborted) throw context.signal.reason;
-    if (init.method === "POST") context.assertCaller?.();
+    if (init.method === "POST" && !uncertainPriorPost) context.assertCaller?.();
     attempts += 1;
     const remainingMs = Math.max(1, expiresAt - Date.now());
     const attempt = deadlineSignal(publication ? remainingMs : Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs), {
@@ -736,6 +752,11 @@ async function postViewerControl(
     if (pathname === "/api/forge/app-connect") throw new McpToolRefusal(message, {
       code: text(result.code) || "app_connection_unavailable", status: response.status, retryable: response.status >= 500,
     });
+    // The writer refused in its own words and wrote nothing. After a lost first answer that is not proof.
+    if ((pathname.startsWith("/api/legatus/changes/") || text(result.code).startsWith("legatus_")) && response.status >= 400 && response.status < 500) {
+      if (uncertainPriorPost) throw new McpDispatchUncertainError(message);
+      throw new McpToolRefusal(text(result.error) || message, { code: text(result.code) || "refused", status: response.status, retryable: false });
+    }
     const operationId = text(result.operationId);
     if (operationId) {
       throw new McpToolRefusal(message, {
@@ -851,7 +872,7 @@ async function dispatchViewerControl(
       // original packet can no longer execute. A completed response is read
       // back instead of dispatching another mutation.
       const evidence = await readControlEvidence(transportId, context, pinConfiguredEndpoint);
-      context.assertCaller?.();
+      assertCallerAfterSend(context);
       if (evidence?.state === "fenced") throw new McpDispatchNotExecutedError(
         "the Viewer fenced this request before route invocation; resend is safe",
         { evidence: "http-ingress-fence", requestId: transportId },
@@ -885,7 +906,7 @@ async function dispatchViewerControl(
       ...context,
       deadlineAt: Math.min(context.deadlineAt ?? expiresAt, expiresAt),
     }, pinConfiguredEndpoint);
-    context.assertCaller?.();
+    assertCallerAfterSend(context);
     if (evidence?.state === "seen" && typeof evidence.status === "number" && typeof evidence.outcome === "string") {
       response = new Response(evidence.outcome, { status: evidence.status, headers: { "content-type": "application/json" } });
       try {
@@ -909,6 +930,9 @@ async function dispatchViewerControl(
   }
   if (result.error || (!response.ok && result.state !== "busy")) {
     const message = controlFailureMessage(response.status, result.error);
+    if (text(result.code).startsWith("legatus_") && response.status === 403) {
+      throw new McpToolRefusal(text(result.error) || message, { code: text(result.code), status: response.status, retryable: false });
+    }
     const refusals = readTelegramBotRefusals(result.refusals);
     const operationId = text(result.operationId);
     const launchId = text(result.launchId);
@@ -2233,6 +2257,11 @@ function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolAr
   const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, ...evidence, retiredSeat });
   if (refusal) throw new McpToolRefusal(refusal.error, { code: refusal.code, field: refusal.field, status: 403 });
 }
+/** The card exactly as the locked write found and left it, for Legatus's change log. */
+function noteLegatusTask(before: BoardTask | null, after: BoardTask): void {
+  currentLegatusExecution()?.change?.note({ project: after.project, subject: { kind: "task", id: after.id }, before: before && taskState(before), after: taskState(after) });
+}
+
 function logMaintenanceWrite(caller: MaintainerCaller | null, tool: "create_task" | "update_task", before: BoardTask | undefined, after: BoardTask, fields: string[]): void {
   if (!caller?.run || fields.length === 0) return;
   try { recordMaintenanceChange(caller.run.runId, maintenanceChange(tool, before, after, fields)); }
@@ -2266,6 +2295,8 @@ function refuseCrossProjectFromSeat(
   dependencies: ViewerMcpDomainDependencies | undefined,
 ): void {
   if (!dependencies || text(args.crossProjectRequest)) return;
+  // Legatus stands over every project; its change is recorded and shown to that project's seat.
+  if (currentLegatusExecution()) return;
   let caller: CallerAttribution;
   try { caller = attributionOf(dependencies); } catch { return; }
   if (caller.kind !== "manager" || !caller.conversationId) return;
@@ -2711,6 +2742,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   }), { subject: "tasks" }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
+  noteLegatusTask(result.matched ? prior ?? null : null, result.task);
   if (!result.replay) recordActionTask("task.created", result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
   if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
@@ -2855,6 +2887,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new Refusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   }
   if (updated) {
+    if (prior) noteLegatusTask(prior, updated);
     recordActionTask("task.changed", updated);
     logMaintenanceWrite(maintainer, "update_task", prior, updated, changedFields);
     if (changedFields.includes("text") || changedFields.includes("details")) keepReportPicturesSoon([updated.text, updated.details]);
@@ -5472,7 +5505,7 @@ function resolveSeatRelayProject(named: string, dependencies: ViewerMcpDomainDep
 async function namedLaunchProject(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, field: "cwd" | "repoDir"): Promise<McpToolArgs> {
   if (!text(args.project)) return args;
   const directory = field === "cwd" ? spawnCwd(args) : path.resolve(required(args, field));
-  const project = await resolveOrchestratorToolProject(text(args.project), dependencies);
+  const project = await resolveOrchestratorToolProject(text(args.project), dependencies, !currentLegatusExecution());
   const canonical = projectForCwd(directory);
   if (project !== (canonical ? canonicalProject(canonical) : null)) throw new McpToolRefusal(`project contradicts the canonical project of ${field}; omit it or name the launch directory's own project`, {
     code: "invalid_request", status: 400, canonicalProject: canonical,
@@ -5489,7 +5522,7 @@ function launchRecoveryBinding(args: McpToolArgs, dependencies: ViewerMcpDomainD
   return {
     caller,
     target: { project: null, identity: directory },
-    downstreamKey: field === "cwd" ? `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}` : `create_pipeline:${requestId(args)}`,
+    downstreamKey: field === "cwd" ? mcpSpawnAttemptId(requestId(args)) : `create_pipeline:${requestId(args)}`,
   };
 }
 
@@ -5507,7 +5540,7 @@ function orchestratorProjectBinding(
     const requested = required(args, "project");
     const indexedBoard = allowIndexedBoardWithoutSeat && /^(repo|dir)-[a-f0-9]{32}$/i.test(requested)
       && [...projectKeyIndexSnapshot()].some(project => project.toLowerCase() === requested.toLowerCase());
-    return { ...args, project: await resolveOrchestratorToolProject(requested, dependencies, requireActiveSeat && !indexedBoard) };
+    return { ...args, project: await resolveOrchestratorToolProject(requested, dependencies, requireActiveSeat && !indexedBoard && !currentLegatusExecution()) };
   };
   return Object.assign(
     async (args: McpToolArgs, context?: McpToolCallContext) => {
@@ -5544,6 +5577,8 @@ function orchestratorProjectBinding(
 
 function cloudEnvironmentWriteAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): void {
   if (args.action !== "set") return;
+  const legatus = currentLegatusExecution();
+  if (legatus) return legatus.assert(required(args, "project"));
   const caller = authorityOf(dependencies);
   /* The operator, unless the call carries a member's workspace restriction. */
   if (caller.kind === "root" && !hasWorkspaceExecution()) return;
@@ -6216,7 +6251,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (!reason || reason.length > 300) throw new Error("worker limit reason is required (1 to 300 characters)");
     if (input.project !== undefined && !text(input.project)) throw new Error("project must be non-empty");
     const { own, counts } = workerContext();
-    const project = input.project === undefined ? null : await resolveOrchestratorToolProject(text(input.project), dependencies);
+    const project = input.project === undefined ? null : await resolveOrchestratorToolProject(text(input.project), dependencies, !currentLegatusExecution());
     const actor = { kind: attribution.kind as "manager" | "gateway", conversationId: attribution.via?.deputy ?? attribution.conversationId, project: own ? canonicalOrchestratorProject(own) : null, via: "tool" };
     const result = project === null
       ? setMachineWorkerLimit(input.value as number | null, actor, reason, text(args.clientRequestId) || null)
@@ -6360,6 +6395,10 @@ async function autoUpdatesTool(
   let writer: { kind: "operator" | "seat"; conversationId: string | null };
   if (attribution.kind === "gateway") {
     writer = { kind: "operator", conversationId: attribution.conversationId };
+  } else if (currentLegatusExecution()?.change) {
+    // Recorded as the seat that switched, the one agent writer the dialog's history knows.
+    currentLegatusExecution()!.installation();
+    writer = { kind: "seat", conversationId: attribution.conversationId };
   } else {
     const authority = viewerSeatAuthority(dependencies);
     if (!authority.ok) {
@@ -8883,6 +8922,14 @@ async function requestAttention(
   return answer(raised.request, raised.adopted ? null : raised);
 }
 
+/** The seat gate of a dismissal; Legatus clears a flag in any project it reaches, seated or not. */
+function permitDismissal(...[authority, seats, project]: Parameters<typeof permitAttentionDismissal>): ReturnType<typeof permitAttentionDismissal> {
+  const legatus = currentLegatusExecution();
+  if (!legatus) return permitAttentionDismissal(authority, seats, project);
+  legatus.assert(project ?? undefined);
+  return { allowed: true, via: "orchestrator" };
+}
+
 /** Round reads and receipt replays retain the same current project/seat fence. */
 function prototypeDismissalAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): (() => void) | void {
   if (!args.target || (args.target as { kind?: unknown }).kind !== "prototype") return;
@@ -8891,12 +8938,12 @@ function prototypeDismissalAuthority(args: McpToolArgs, dependencies: ViewerMcpD
   const assert = () => {
     const authority = authorityOf(dependencies);
     const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
-    const admission = permitAttentionDismissal(authority, seats, null);
+    const admission = permitDismissal(authority, seats, null);
     if (!admission.allowed) throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED" });
     const owner = target.taskId === null ? mcpPrototypeRound(null, target.reviewId)
       : dependencies.loadTasks().find(task => task.id === target.taskId);
     if (!owner) throw new McpToolRefusal("prototype review not found", { code: "REVIEW_NOT_FOUND" });
-    const verdict = permitAttentionDismissal(authority, seats, canonicalOrchestratorProject(owner.project));
+    const verdict = permitDismissal(authority, seats, canonicalOrchestratorProject(owner.project));
     if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED" });
   };
   assert();
@@ -8924,7 +8971,7 @@ async function dismissThroughService(
 ) {
   const authority = authorityOf(dependencies);
   const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
-  const admission = permitAttentionDismissal(authority, seats, null);
+  const admission = permitDismissal(authority, seats, null);
   if (!admission.allowed) {
     throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: admission.refusedAs });
   }
@@ -8976,7 +9023,7 @@ async function dismissThroughService(
     rawProject = await focusTargetProject(focus, "", dependencies, registryKnownTranscript);
   }
   const project = canonicalOrchestratorProject(rawProject);
-  const verdict = permitAttentionDismissal(authority, seats, project);
+  const verdict = permitDismissal(authority, seats, project);
   if (!verdict.allowed) {
     throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: verdict.refusedAs,
       ...(target.kind === "pipeline" ? { retryable: false } : {}) });
@@ -9162,7 +9209,7 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
       return await acknowledgePrototypeDelivery(target.taskId, round.id, hardenedRedact(evidence), round.decision?.delivery.clientMessageId, held => {
         context?.assertCaller?.();
         prototypeDismissalAuthority(args, dependencies);
-        const verdict = permitAttentionDismissal(authorityOf(dependencies), dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()), canonicalOrchestratorProject(held.project));
+        const verdict = permitDismissal(authorityOf(dependencies), dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()), canonicalOrchestratorProject(held.project));
         if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED" });
         const attribution = attributionOf(dependencies);
         return { kind: attribution.kind, conversationId: attribution.conversationId, role: attribution.role,
@@ -9181,12 +9228,14 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
     const caller = maintenanceCaller(dependencies);
     const maintainer = caller ? { ...caller, project: caller.project ? canonicalOrchestratorProject(caller.project) : null } : null;
     const normalizedSeats = seats.map(seat => ({ ...seat, project: seat.project ? canonicalOrchestratorProject(seat.project) : null }));
-    const admission = permitNeedsYouRead(authority, normalizedSeats, maintainer, null);
+    const legatus = currentLegatusExecution();
+    const admission = legatus ? { allowed: true as const } : permitNeedsYouRead(authority, normalizedSeats, maintainer, null);
     if (!admission.allowed) throw new McpToolRefusal(admission.error, { code: "NEEDS_YOU_READ_NOT_PERMITTED" });
     const ownProject = authority.kind !== "unidentified" ? normalizedSeats.find(s => s.conversationId === authority.conversationId)?.project ?? maintainer?.project : null;
     const project = canonicalOrchestratorProject(text(args.project) || ownProject || "");
     if (!project) throw new McpToolRefusal("name a project for the read", { code: "PROJECT_REQUIRED" });
-    const verdict = permitNeedsYouRead(authority, normalizedSeats, maintainer, project);
+    legatus?.assert(project);
+    const verdict = legatus ? { allowed: true as const } : permitNeedsYouRead(authority, normalizedSeats, maintainer, project);
     if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "NEEDS_YOU_READ_NOT_PERMITTED" });
     return redactPayload(await viewerControlForCall(control, context).post("/api/attention/needs-you", { project, kinds: args.kinds, full: args.full, cursor: args.cursor }, callerCapabilityHeaders()));
   }
@@ -9733,7 +9782,7 @@ async function bindSpawn(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
   return {
     caller,
     target: { project, identity: cwd },
-    downstreamKey: `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}`,
+    downstreamKey: mcpSpawnAttemptId(requestId(args)),
   };
 }
 
@@ -10588,6 +10637,9 @@ export function viewerMcpBindings(
     role_presets: async (args) => waitForStateLock("mcp.role-presets", () => rolePresetsTool(args, domainDependencies)),
     auto_updates: (args, context) => autoUpdatesTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
     voice_tools: (args, context) => voiceTools(args, viewerControlForCall(controlDependencies, context), attributionOf(domainDependencies).conversationId ?? null),
+    manage_accounts: async (args, context) => manageAccountsTool(args, viewerControlForCall(controlDependencies, context)),
+    manage_settings: async (args, context) => manageSettingsTool(args, viewerControlForCall(controlDependencies, context)),
+    legatus_changes: async (args, context) => legatusChangesTool(args, viewerControlForCall(controlDependencies, context)),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),
     send_message_to_orchestrator: async (args, context) => {

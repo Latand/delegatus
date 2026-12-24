@@ -40,6 +40,16 @@ test("the read admits the project's seat and maintenance run, and refuses other 
     expect(reads).toBe(allowed ? 1 : 0);
   }
 });
+test("the current Legatus reads the projects it reaches, seated or not, and no other", async () => {
+  const read: string[] = [];
+  const handler = needsYouHandler({
+    caller: () => ({ authority: { kind: "worker", conversationId: "legatus", role: null }, seats, maintainer: null, legatusReaches: project => project !== "project-b" }),
+    read: async project => { read.push(project); return { project, rows: [] } as unknown as NeedsYouAnswer; },
+  });
+  expect((await handler(request("project-without-seat"))).status).toBe(200);
+  expect((await handler(request("project-b"))).status).toBe(403);
+  expect(read).toEqual(["project-without-seat"]);
+});
 test("a cross-origin read reaches no authority or projection", async () => {
   const handler = needsYouHandler({ caller: () => { throw new Error("must not identify"); }, read: async () => { throw new Error("must not read"); } });
   expect((await handler(request("project-a", "http://foreign.example"))).status).toBe(403);

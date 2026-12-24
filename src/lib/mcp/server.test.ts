@@ -2122,6 +2122,9 @@ describe("MCP tool service", () => {
         "link_check_address",
         "link_propose",
         "link_share_project",
+        "manage_accounts",
+        "manage_settings",
+        "legatus_changes",
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
       const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_clones", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "read_secret_request", "agent_fleet", "link_check_address"]);

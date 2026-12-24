@@ -89,6 +89,7 @@ import {
 } from "@/lib/view/types";
 
 import { runWithMcpCallerResolution, runAsMcpHttpCaller, type McpHttpCaller } from "./callerContext";
+import { LEGATUS_MANAGED_TOOLS, LEGATUS_ONLY_TOOLS } from "./legatusTools";
 import type { McpToolPolicy } from "./toolAllowlist";
 import { MCP_TOOL_CATALOG_CAPABILITY } from "./toolCatalog";
 import { proposalSchema as voiceToolProposalSchema } from "@/lib/voiceTools/contracts";
@@ -206,6 +207,9 @@ export const MCP_TOOL_NAMES = [
   "link_check_address",
   "link_propose",
   "link_share_project",
+  "manage_accounts",
+  "manage_settings",
+  "legatus_changes",
 ] as const;
 
 export type McpToolName = typeof MCP_TOOL_NAMES[number];
@@ -309,6 +313,11 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
      project; both are held under the caller's key (docs/design/linked-installs.md M.14). */
   "link_propose",
   "link_share_project",
+  /* Legatus's own controls: a write is one recorded change, and a replayed
+     clientRequestId answers that change. */
+  "manage_accounts",
+  "manage_settings",
+  "legatus_changes",
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
@@ -384,6 +393,11 @@ const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolN
   // sharing a shared project changes nothing.
   "link_propose",
   "link_share_project",
+  /* Each write is keyed by its change record: a repeat takes that record over,
+     sets the same value again or hands the provider the same key. */
+  "manage_accounts",
+  "manage_settings",
+  "legatus_changes",
 ]);
 
 /**
@@ -404,6 +418,9 @@ const VIEWER_CLAIMED_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
   "telegram_bot_send",
   "telegram_bot_send_media",
   "telegram_bot_send_document",
+  "manage_accounts",
+  "manage_settings",
+  "legatus_changes",
 ]);
 
 /**
@@ -440,8 +457,11 @@ function boardReadFailure(tool: string, args: McpToolArgs, error: unknown): McpT
     error instanceof Error ? error.message : String(error), details ? details.retryable === true : true, false, details);
 }
 
+/** A refusal because Legatus's authority ended is the whole answer: nothing was done, and it tells the caller nothing else. */
+const endedLegatusRefusal = (result: McpToolResult): boolean => !result.ok && result.code === "legatus_authority_ended";
+
 function responseAuthorityResult(tool: string, args: McpToolArgs, authority: McpResponseAuthority | undefined, result: McpToolResult): McpToolResult {
-  if (isOriginalKeyLookupResult(result)) return result;
+  if (isOriginalKeyLookupResult(result) || endedLegatusRefusal(result)) return result;
   try { for (const check of authority?.checks ?? []) check(); return result; }
   catch (error) {
     if (BOARD_READ_TOOLS.has(tool)) return boardReadFailure(tool, args, error);
@@ -4282,6 +4302,7 @@ export function createMcpToolService(
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
               || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline", "record_operator_decision"].includes(typedTool)
+              || LEGATUS_ONLY_TOOLS.has(typedTool) || error.details.code.startsWith("legatus_")
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4379,6 +4400,7 @@ export function createMcpToolService(
         try {
           checkReceiptAccess?.();
         } catch {
+          if (endedLegatusRefusal(settled)) return settled;
           // The effect has already happened. Keep its durable receipt settled,
           // and give the changed caller only a bounded recovery instruction.
           return failure(typedTool, requestId, "outcome_unknown",
@@ -4686,6 +4708,17 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`enabled: true|false` writes, and answers the same view afterwards. Only the designated orchestrator seat of the Delegatus project and the operator's own session write; any other caller, a seat of another project and a seat's parallel self included, is refused with `auto_updates_write_refused` (with a `reason`) before anything changes. Turning them on where `availability` is not `available` is refused with `auto_updates_unavailable`.",
     "Every write is recorded with who made it and when, on the setting and in the Update dialog's history. Idempotent by clientRequestId.",
   ].join(" "),
+  manage_accounts: [
+    "Legatus only: the account controls of this installation. `list` reads every account with its use, credit permission and available resets.",
+    "`select` makes an account the engine's own (claude, codex or copilot); `remove-from-use` and `return-to-use` take a claude or codex account out of new work and back; `spend-credits` with `enabled` lets a codex account spend its purchased credits; `auto-switching` with `enabled` sets automatic codex switching; `reset-limit` spends one earned codex limit reset.",
+    "A write needs `managementReason` and no further permission. It is recorded with the value before it and answers `legatusChange: {id, undo}`; undo it through legatus_changes. A spent reset cannot be undone. When the outcome is unknown, repeat with the same clientRequestId: a second reset is never spent under one key. An account's allowed projects and its fallback place are set by account_project_binding. Signing in, adding or deleting an account stays with the operator.",
+  ].join(" "),
+  manage_settings: [
+    "Legatus only: settings that otherwise only the operator's screens write. `read` answers an area's current `values` and its `keys`; `set` changes the keys in `values` and nothing else.",
+    "Areas: installation (locale, timeZone, commitAttribution, diskCleaner), project (name, archived, agentMemoryMaxBytes, mergeOnReview, githubCiDecides, bridgeReports, pipelineStageRuntime), shared-memory, agent-nesting, dictation, speech, voice-calls. project and shared-memory need `project`. Worker limits and role runtimes are in role_presets, wakes in seat_tick_settings, updates in auto_updates.",
+    "A set needs `managementReason` and no further permission; it is recorded with the value before it and undone through legatus_changes.",
+  ].join(" "),
+  legatus_changes: "Legatus only: what Legatus wrote on its standing authority, newest first, each with its project, reason, the value before and after, and whether it can be undone. `undo` with `changeId` and `managementReason` puts the earlier value back; it refuses with changed_since when the value moved since. Narrow a list with `project`; continue with `cursor` from nextCursor.",
   account_limits: "Read each account's last observed usage: per account `engine`, `accountId`, `active`, `nextChosen` (the account the reset-aware selector would choose for unpinned work in the caller's project, when available), `fresh` (recent enough for launch selection to act on), `plan`, the `session` and `weekly` windows and every metered model tier as {usedPercent, resetsAt}, and `observedAt`. Narrow with `engine` and `accountId`; the next choice is computed before narrowing. A read of the durable observations the accounts panel shows; it never asks a provider.",
   issue_report: [
     "Prepare a Delegatus bug report through the dedicated issue-reporter. Any identified session can prepare a preview. Publication requires a saved decision on its exact text.",
@@ -5024,7 +5057,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).strict().refine(args => args.requestId === undefined || (args.state === undefined && args.limit === undefined), "requestId reads one request; omit state and limit"),
   spawn_agent: z.object({
     clientRequestId: clientRequestIdSchema,
-    cwd: z.string().min(1).describe("Existing working directory for the new agent."),
+    cwd: z.string().min(1).optional().describe("Existing working directory for the new agent. Required for every caller but Legatus, whose helper then runs in Legatus's own folder."),
     "prompt": z.string().describe("First instruction sent to the agent."),
     title: z.string().min(1).optional().describe("Semantic conversation title. When omitted, the server derives a short title from the prompt before launch admission."),
     /* Blank is refused HERE because nothing downstream refuses it: the spawn
@@ -5822,6 +5855,28 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     enabled: z.boolean().optional()
       .describe("true turns automatic updates on, false turns them off. Omit to read the state."),
   }).passthrough(),
+  manage_accounts: z.object({
+    clientRequestId: clientRequestIdSchema,
+    action: z.enum(["list", "select", "remove-from-use", "return-to-use", "spend-credits", "auto-switching", "reset-limit"]),
+    engine: z.enum(["claude", "codex", "copilot"]).optional().describe("Required for select, remove-from-use and return-to-use."),
+    accountId: z.string().trim().min(1).max(200).optional().describe("Required for every write except auto-switching."),
+    enabled: z.boolean().optional().describe("Required for spend-credits and auto-switching."),
+  }).strict(),
+  manage_settings: z.object({
+    clientRequestId: clientRequestIdSchema,
+    action: z.enum(["read", "set"]),
+    area: z.enum(["installation", "project", "shared-memory", "agent-nesting", "dictation", "speech", "voice-calls"]),
+    project: z.string().trim().min(1).optional().describe("Required for the project and shared-memory areas."),
+    values: z.record(z.string(), z.unknown()).optional().describe("Only the keys to change, with their new values."),
+  }).strict(),
+  legatus_changes: z.object({
+    clientRequestId: clientRequestIdSchema,
+    action: z.enum(["list", "undo"]),
+    changeId: z.string().regex(/^chg_[a-f0-9]{40}$/).optional().describe("The change to undo."),
+    project: z.string().trim().min(1).optional(),
+    cursor: z.string().regex(/^chg_[a-f0-9]{40}$/).optional().describe("nextCursor of the previous page."),
+    limit: z.number().int().min(1).max(50).optional(),
+  }).strict(),
   account_limits: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
     engine: z.enum(["claude", "codex", "copilot", "antigravity"]).optional().describe("Only this engine's accounts."),
@@ -5971,6 +6026,10 @@ function shortenSchemaDescriptions<T extends z.ZodType>(schema: T): T {
   if (description) output = output.meta({ ...output.meta(), description: shortenHashesInText(description) });
   return output as T;
 }
+
+// One field on every write the standing authority covers; every other caller omits it.
+for (const name of LEGATUS_MANAGED_TOOLS) TOOL_INPUT_SCHEMAS[name] = TOOL_INPUT_SCHEMAS[name].safeExtend({ managementReason: z.string().trim().min(1).max(1_000).optional()
+  .describe("Only for the current Legatus seat, on every write: one sentence saying why, kept with the change for the operator and the project's seat. Every other caller omits it.") }).meta(TOOL_INPUT_SCHEMAS[name].meta() ?? {});
 
 // The hook supplies this transport proof automatically. It is never part of
 // the logical arguments, their digest, downstream payload or durable answer.
