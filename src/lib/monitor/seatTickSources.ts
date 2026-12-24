@@ -1,6 +1,8 @@
 import { currentLegatusSeat, legatusTaskAuthority } from "@/lib/orchestrator/legatusSeat";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
+import { FeedBoardIndex, indexedFeedBoard } from "./seatFeedBoard";
+import { observeSeatFeed } from "./seatFeedShadow";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
@@ -3353,17 +3355,19 @@ function taskEvidenceFor(task: BoardTask, pipelineIds: readonly string[] = []): 
 type ProjectRow = { project: string };
 // Weak keys release old publications. Only the current alias generation is
 // retained per publication; mutable adapters never reuse a projection.
-const projectRowsCache = new WeakMap<readonly ProjectRow[], {
-  aliases: string; byProject: Map<string, readonly ProjectRow[]>; ready: Promise<void>; complete: boolean; taskLanes: Map<string, Pipeline[]>; openIds: Set<string>; order: Map<Pipeline, number>;
-}>();
-async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projectAliasSnapshot()): Promise<void> {
-  if (!Object.isFrozen(rows)) return;
+type ProjectRowsProjection = {
+  aliases: string; byProject: Map<string, readonly ProjectRow[]>; feed: Map<string, FeedBoardIndex>; ready: Promise<void>; complete: boolean;
+  taskLanes: Map<string, Pipeline[]>; openIds: Set<string>; order: Map<Pipeline, number>;
+};
+const projectRowsCache = new WeakMap<readonly ProjectRow[], ProjectRowsProjection>();
+export async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projectAliasSnapshot()) {
   const aliases = JSON.stringify(snapshot.aliases);
-  const held = projectRowsCache.get(rows);
-  if (held?.aliases === aliases) return held.ready;
+  const immutable = Object.isFrozen(rows);
+  const held = immutable ? projectRowsCache.get(rows) : undefined;
+  if (held?.aliases === aliases) { await held.ready; return held; }
   const canonical = projectAliasResolver(snapshot);
   const byProject = new Map<string, ProjectRow[]>();
-  const entry = { aliases, byProject, ready: Promise.resolve(), complete: false,
+  const entry = { aliases, byProject, feed: new Map<string, FeedBoardIndex>(), ready: Promise.resolve(), complete: false,
     taskLanes: new Map<string, Pipeline[]>(), openIds: new Set<string>(), order: new Map<Pipeline, number>() };
   let reusable = true;
   entry.ready = forEachSharedRow(rows, (row, index) => {
@@ -3372,12 +3376,18 @@ async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projec
     const group = byProject.get(project) ?? [];
     if (!byProject.has(project)) byProject.set(project, group);
     group.push(row);
+    let feed = entry.feed.get(project);
+    if (!feed) entry.feed.set(project, feed = new FeedBoardIndex());
+    if ("status" in row) feed.addTask(row as BoardTask);
     if ("taskIds" in row && Array.isArray(row.taskIds)) {
       const pipeline = row as Pipeline;
+      feed.addLane(pipeline);
       if (!Object.isFrozen(pipeline.taskIds)) reusable = false;
       entry.order.set(pipeline, index);
-      if (isOpen(pipeline)) entry.openIds.add(pipeline.id);
+      const open = isOpen(pipeline);
+      if (open) entry.openIds.add(pipeline.id);
       for (const id of new Set(pipeline.taskIds)) {
+        if (open) feed.addOpenLink(id);
         const lanes = entry.taskLanes.get(id) ?? [];
         if (!entry.taskLanes.has(id)) entry.taskLanes.set(id, lanes);
         lanes.push(pipeline);
@@ -3390,8 +3400,9 @@ async function prepareProjectRows(rows: readonly ProjectRow[], snapshot = projec
     if (projectRowsCache.get(rows) === entry) projectRowsCache.delete(rows);
     throw error;
   });
-  projectRowsCache.set(rows, entry);
+  if (immutable) projectRowsCache.set(rows, entry);
   await entry.ready;
+  return entry;
 }
 function projectRows<T extends ProjectRow>(rows: readonly T[], project: string): readonly T[] {
   const held = Object.isFrozen(rows) ? projectRowsCache.get(rows) : undefined;
@@ -3423,11 +3434,11 @@ async function prepareSeatTickProjection(
   project: string,
   pipelines: readonly Pipeline[] = sources.pipelines(),
   tasks: readonly BoardTask[] = sources.tasks(),
-): Promise<void> {
+) {
   const aliases = projectAliasSnapshot();
   const aliasesKey = JSON.stringify(aliases.aliases);
-  await prepareProjectRows(pipelines, aliases);
-  await prepareProjectRows(tasks, aliases);
+  const laneRows = await prepareProjectRows(pipelines, aliases);
+  const taskRows = await prepareProjectRows(tasks, aliases);
   // Warm rows often need only cache lookups. Keep the eight-millisecond slice
   // without spending hundreds of event-loop turns on an unchanged board.
   await forEachCooperatively(projectRows(pipelines, project), async pipeline => {
@@ -3440,6 +3451,7 @@ async function prepareSeatTickProjection(
   if (JSON.stringify(projectAliasSnapshot().aliases) !== aliasesKey) {
     throw new Error("seat project aliases changed while preparing the project projection");
   }
+  return { taskRows, laneRows };
 }
 
 /** The source read completed, but its evidence key moved again before the
@@ -3680,14 +3692,15 @@ async function gatherSeatTickInputWork(
   let canonicalProject = seatProjectResolver();
   const now = sources.now();
   const canonical = canonicalProject(project);
-  const settings = effectiveSeatTickSettings(sources.settings(canonical), now, SEAT_TICK_WAKE_INTERVAL_MS);
+  const storedSettings = sources.settings(canonical);
+  const settings = effectiveSeatTickSettings(storedSettings, now, SEAT_TICK_WAKE_INTERVAL_MS);
   const seat = await seatInput(canonical, policy, sources);
 
   const catchUp = !!seatTickCatchUp({ state, now, settings, seat });
   canonicalProject = seatProjectResolver();
   const hotLanes = performanceSpans.sync("seat-tick.project", sources.pipelines);
   const hotTasks = sources.tasks();
-  await prepareSeatTickProjection(sources, canonical, hotLanes, hotTasks);
+  const { taskRows, laneRows } = await prepareSeatTickProjection(sources, canonical, hotLanes, hotTasks);
   const { lanes: openLanes, tasks: openTasks } = performanceSpans.sync("seat-tick.project",
     () => openTickLanes(projectRows(hotLanes, canonical), canonical, canonicalProject), hotLanes.length);
   const evidence = performanceSpans.sync("seat-tick.project", () => openLanes.map(pipelineEvidence), openLanes.length);
@@ -3715,7 +3728,7 @@ async function gatherSeatTickInputWork(
   /* Pipeline membership is the read model the board itself uses, so "owned"
      means the same thing here as it does on the card. */
   canonicalProject = seatProjectResolver();
-  const sourceById = performanceSpans.sync("seat-tick.project", () => new Map(projectRows(hotTasks, canonical).map(task => [task.id, task] as const)), hotTasks.length);
+  const sourceById = performanceSpans.sync("seat-tick.project", () => taskRows.feed.get(canonical)?.tasks ?? new Map<string, BoardTask>(), hotTasks.length);
   const board = performanceSpans.sync("seat-tick.project", () => seatTaskPipelineIds(projectRows(hotTasks, canonical).filter(task => !taskMonitorRef(task)), hotLanes));
   const taskEvidence = performanceSpans.sync("seat-tick.project", () => board.map(task => taskEvidenceFor(sourceById.get(task.id) ?? task, task.pipelineIds)), board.length);
   const linked = board.some((task) => task.machine) ? linkedContext() : null;
@@ -3825,8 +3838,11 @@ async function gatherSeatTickInputWork(
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
+  const feed = seat && state.accounting ? await observeSeatFeed(state.accounting.filename,
+    () => indexedFeedBoard(taskRows.feed.get(canonical) ?? new FeedBoardIndex(), laneRows.feed.get(canonical) ?? new FeedBoardIndex(),
+      linked ?? linkedContext(), projectRowsAliasKey(hotTasks) !== null, projectRowsAliasKey(hotLanes) !== null), storedSettings, seat, now, state.shadowLanded) : undefined;
   const gathered: SeatTickCheckInput = {
-    project: canonical,
+    ...(feed ? { feed } : {}), project: canonical,
     now,
     seat,
     ...(machine ? { machine } : {}),

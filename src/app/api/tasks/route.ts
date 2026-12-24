@@ -144,6 +144,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
          their own uploads: any other answers as if it were not stored. */
       attachmentExists: (att) => fs.existsSync(attachmentPath(att)) && (!reach || attachmentWithinReach(att, reach, state.tasks)),
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
+      actor: actor.kind === "member" || actor.kind === "operator" ? "operator" : actor.kind === "agent" ? "agent" : undefined,
+      ...(actor.kind === "agent" ? { conversationId: actor.conversationId } : {}),
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });
     if (outcome.ok) assertWorkspaceProject(req, outcome.task.project);

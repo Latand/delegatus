@@ -103,6 +103,7 @@ test("PATCH dismisses a launch that never started: its row is kept as failed and
   expect(response.status).toBe(200);
   expect(tasks).toHaveLength(1);
   expect(tasks[0]!.status).toBe("done");
+  expect(tasks[0]!.fieldEdits?.status?.by).toBe("operator");
   expect(tasks[0]!.assignments).toEqual([expect.objectContaining({ launchId: "launch-ghost", state: "failed", error: "launch did not start (dismissed)" })]);
 });
 

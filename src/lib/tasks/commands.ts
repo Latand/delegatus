@@ -10,6 +10,7 @@ import { holdParks, validateTaskHoldInput, readTaskHold, storedTaskHold } from "
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { resolvedPrototypeSummary } from "@/lib/prototypeReview/read";
 import { isTaskAttachment } from "./attachments";
+import { recordTaskEdits } from "./fieldEdits";
 import { taskRevision } from "./revision";
 import { taskMutationView } from "./mutationView";
 import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
@@ -190,6 +191,8 @@ export type SeatHolding = "holds" | "free" | "unknown";
 export interface PatchTaskOptions {
   /** Service project proved by the transport from the active seat. */
   legatusProject?: string;
+  feedConversationId?: string;
+  seatEpoch?: number;
   /** Trusted transport attribution, never read from the request body. */
   noteAuthor?: TaskNoteAuthor;
   requirePlacementGuards?: boolean;
@@ -222,6 +225,8 @@ export interface TaskCommandDeps {
   legatusProject?: string;
   /** Server-derived receipt identity for a service task create. */
   createReceiptScope?: string;
+  feedConversationId?: string;
+  seatEpoch?: number;
   noteAuthor?: TaskNoteAuthor;
   actor?: "operator" | "agent";
   conversationId?: string;
@@ -637,6 +642,7 @@ export function createTask(
     if (!noted.ok) return noted;
     task = noted.task;
   }
+  recordTaskEdits(null, task, now, deps);
   const nextRecent = receipt(id);
   notes.push(...[icon, color, priority].flatMap((field) => field.kind === "clamped" ? [field.note] : []));
   return { ok: true, tasks: [...existing, task], task, recentCreates: nextRecent, replay: false, ...(key !== undefined ? { matched: false } : {}), ...(notes.length ? { notes } : {}) };
@@ -987,6 +993,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   if (Object.hasOwn(patch, "groupHidden") && patch.groupHidden === undefined) delete updated.groupHidden;
   if (Object.hasOwn(patch, "workLinks") && patch.workLinks === undefined) delete updated.workLinks;
   if (Object.hasOwn(patch, "chosen") && patch.chosen === undefined) delete updated.chosen;
+  recordTaskEdits(task, updated, now, options);
   const tasks = existing.slice();
   tasks[index] = updated;
   return { ok: true, tasks, task: updated, ...(notes.length ? { notes } : {}) };
@@ -1103,7 +1110,7 @@ export function removeAssignment(existing: BoardTask[], id: string, handle: stri
  * live on it and no pipeline is marked done: that is the whole of the ghost
  * card. A task somebody named or a container's task keeps its status.
  */
-export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: AssignmentRef, now = isoNow(), options: { linkedPipeline?: boolean } = {}): TaskCommandResult {
+export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: AssignmentRef, now = isoNow(), options: { linkedPipeline?: boolean; actor?: "operator" } = {}): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   if (ref.launchId == null && ref.conversationId == null) return { ok: false, error: "launchId or conversationId is required", status: 400 };
@@ -1120,6 +1127,7 @@ export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: A
   const placeholder = task.origin?.refinement === "pending" && (task.origin.kind === "launch" || task.origin.kind === "conversation");
   const settled = placeholder && !hasUndeliveredDecision(task) && !options.linkedPipeline && task.status !== "done" && assignments.every((assignment) => assignment.state === "failed");
   const updated: BoardTask = withTaskCompletion({ ...task, assignments, ...(settled ? { status: "done" as const } : {}), updatedAt: now }, task);
+  recordTaskEdits(task, updated, now, options);
   const tasks = existing.slice();
   tasks[index] = updated;
   return { ok: true, tasks, task: updated };

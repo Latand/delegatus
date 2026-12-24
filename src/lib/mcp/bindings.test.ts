@@ -3351,7 +3351,7 @@ function tickSettingsBindings(options: {
 } = {}) {
   const store = options.store ?? new Map<string, unknown>();
   const bindings = viewerMcpBindings(undefined, undefined, {
-    registrySnapshot: () => ({ conversations: {} }),
+    registrySnapshot: () => ({ entries: {}, receipts: {}, memberships: {}, lineageEdges: {}, conversationAliases: {}, conversations: {} }),
     completedFileScan: async () => ({ snapshot: { files: [], projectCatalog: [
       { project: "another-project", displayName: "Another project", smt: 1, conversations: 1 },
       { project: "fixture-unresolved-seat-instruction-author", displayName: "Unresolved seat fixture", smt: 1, conversations: 1 },
@@ -3701,6 +3701,9 @@ test("seat_tick_settings is callable by a session that holds no seat at all", as
 test("a designated seat keeps instruction authorship when its caller project and manager authority are unavailable", async () => {
   setSystemTime(new Date("2026-10-19T12:00:00.000Z"));
   const project = "fixture-unresolved-seat-instruction-author";
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "seat-authorship-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
   const conversationId = TICK_SEAT;
   const clientRequestId = "tick-unresolved-author-seat";
   beginOrchestratorSeatIntent({ project, mandate: "own the board", clientRequestId, mode: "existing", conversationId });
@@ -3713,8 +3716,14 @@ test("a designated seat keeps instruction authorship when its caller project and
     monitorPrompt: null, until: null, updatedAt: "2026-10-19T12:00:00.000Z", setBy: null,
   }]]);
   const { bindings } = tickSettingsBindings({ kind: "gateway", callerProject: null, store });
-  const result = await bindings.seat_tick_settings({ clientRequestId: "tick-unresolved-author-write", project, reason: "Seat note." });
+  const result = await bindings.seat_tick_settings({ clientRequestId: "tick-unresolved-author-write", project, reason: "Seat note.", monitorPrompt: "Local work" });
   const written = store.get(project) as { reason: string; instructionLines: Array<{ text: string; at: string; author: { kind: string; conversationId: string | null; project: string | null; seatEpoch: number | null } }> };
+  expect(written).toMatchObject({ fieldEdits: { monitorPrompt: { by: "agent", conversationId, seatEpoch } } });
+  const { saveTasks, loadTasks } = await import("@/lib/tasks/store");
+  const at = "2026-10-19T12:00:00.000Z";
+  saveTasks([{ id: "seat-card", project, text: "Review the card", status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }]);
+  await bindings.update_task({ clientRequestId: "root-seat-priority", taskId: "seat-card", priority: "high" });
+  expect(loadTasks()[0]?.fieldEdits?.priority).toMatchObject({ by: "agent", conversationId, seatEpoch });
   expect(written.reason).toBe("Operator instruction.\nSeat note.");
   expect(written.instructionLines[0]).toEqual({ text: "Operator instruction.", at: "2026-10-19T12:00:00.000Z", author: { kind: "gateway", conversationId: null, project: null, seatEpoch: null } });
   expect(written.instructionLines[1]?.author).toMatchObject({ kind: "manager", conversationId, seatEpoch });

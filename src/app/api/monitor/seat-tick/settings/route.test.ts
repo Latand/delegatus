@@ -424,12 +424,14 @@ test("a browser change records as the operator's own session, whatever the body 
     setBy: { kind: "gateway", conversationId: null, project: null, seatEpoch: null },
   });
   expect(body.changed).toBe(true);
-  expect(body.settings).toEqual(stored);
+  const { fieldEdits, ...publicSettings } = stored;
+  expect(fieldEdits?.wakeIntervalMinutes?.by).toBe("operator");
+  expect(body.settings).toEqual(publicSettings);
   expect(body.effective).toMatchObject({ wakeIntervalMinutes: 30, reason: "a busy afternoon", isDefault: false, configured: true });
   expect(body.actor).toEqual({ kind: "gateway", conversationId: null, project: null, seatEpoch: null });
   /* Read back, not echoed: a later GET answers the same record. */
   const read = await (await get(`?project=${PROJECT}`)).json() as SeatTickSettingsAnswer;
-  expect(read.settings).toEqual(stored);
+  expect(read.settings).toEqual(publicSettings);
   expect(read.changed).toBe(false);
 });
 
