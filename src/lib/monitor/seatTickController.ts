@@ -15,7 +15,8 @@ import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemain
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
-import type { SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickOrders, type SeatTickOrders } from "./seatTickOrders";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { pendingAutonomyReports, autonomyActive } from "./autonomy";
@@ -672,16 +673,18 @@ function wakeClientMessageId(
   project: string,
   seatEpoch: number,
   verdict: SeatTickVerdict,
-  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; releasedWake?: SeatTickProjectState["releasedWake"] },
+  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; orders?: readonly string[]; releasedWake?: SeatTickProjectState["releasedWake"] },
 ): string {
   const shape = verdict.kind === "wake"
     ? verdict.reasons.map((reason) => reason.kind).sort().join(",")
     : "proposal";
   // Fold instructions into the fixed-size board digest so edits change the
   // payload identity without lengthening a key already near the runtime bound.
-  const fingerprint = context.operatorInstructions
+  const instructed = context.operatorInstructions
     ? crypto.createHash("sha512").update(JSON.stringify([context.fingerprint, context.operatorInstructions, context.instructionLines, ...(context.instructionReview ? [context.instructionReview] : [])])).digest("hex").slice(0, context.fingerprint.length)
     : context.fingerprint;
+  const fingerprint = context.orders?.length
+    ? crypto.createHash("sha512").update(JSON.stringify([instructed, context.orders])).digest("hex").slice(0, context.fingerprint.length) : instructed;
   const agenda = verdict.kind === "wake" ? verdict.items.filter(item => item.kind === "agenda").map(item => item.itemVersion) : [];
   const agendaSignature = agenda.length ? ":" + crypto.createHash("sha256").update(JSON.stringify(agenda)).digest("hex").slice(0, 16) : "";
   return boundedWakeIdentity(`${seatMessageKeys.tick}${project}:${seatEpoch}:${context.lastWakeAt ?? "first"}:${shape}:${fingerprint}`
@@ -1805,7 +1808,7 @@ function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickW
     : { origin: delegatusMessageOrigin("seat-tick", project), policy: "context-or-queue" as const };
 }
 
-function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString()) {
+function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString(), orders?: SeatTickOrders) {
   const autonomyShown = autonomyActive(input.settings.autonomy, input.now) ? `${input.settings.autonomy!.startedAt}:${input.settings.autonomy!.updatedAt}` : undefined;
   const turboShown = turboShownRevision(input.settings.turbo, input.now);
   const noteShown = seatTickNoteRevision(input.settings.monitorPrompt);
@@ -1814,7 +1817,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}` }
+    ? { items: renderedVerdict.items, text: [`A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}`,
+      // What stands for every wake stands for this one: the seat acts on the message under the same orders.
+      ...seatTickInstructionSections({ reason: input.settings.reason, instructionLines: input.settings.instructionLines, orders: orders?.lines }).map(line => redactMonitorText(line))].join("\n") }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
@@ -1851,6 +1856,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
@@ -1869,6 +1875,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
@@ -1890,6 +1897,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     eventsThrough: urgent ? input.state.eventsThrough ?? 0 : input.events.at(-1)?.seq ?? input.state.eventsThrough ?? 0,
     terminalChildren,
     ...(urgent ? {} : { noteShown }),
+    ...(orders?.shown ? { ordersShown: orders.shown } : {}),
     ...(!urgent && autonomyShown ? { autonomyShown } : {}),
     ...(!urgent && turboShown ? { turboShown } : {}),
     ...(verdict.kind === "wake" && verdict.reasons.some(reason => reason.kind === "autonomy-ended") ? { autonomySummaryFor: pendingAutonomyReports(input.settings, input.now)[0]?.startedAt } : {}),
@@ -2833,7 +2841,7 @@ async function check(
       const verdict = seatTickDecision(input).verdict;
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
-      const { text, commit } = alarmPayload(input, verdict, issues);
+      const { text, commit } = alarmPayload(input, verdict, issues, undefined, seatTickOrders(sources, input.project, input.seat.conversationId, input.state.ordersShown));
       return { text, commit };
     },
     mayDispatch: async wake => {
@@ -3125,6 +3133,7 @@ async function check(
     /* The note is shown in full only when this seat's last landed wake did not
        already carry this exact text (#2030). The row is the epoch-scoped one,
        so a successor's first wake still carries it. */
+    const orders = seatTickOrders(sources, input.project, input.seat.conversationId, state.ordersShown);
     const clientMessageId = wakeClientMessageId(input.project, input.seat.seatEpoch, verdict, {
       fingerprint: input.changeFingerprint,
       lastWakeAt: input.state.lastWakeAt,
@@ -3135,11 +3144,12 @@ async function check(
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
     });
     state = { ...state, wakeDecidedSince: state.wakeDecidedSince ?? state.outstandingWake?.preparedAt ?? at };
     const payloadVerdict = verdict;
-    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString()));
+    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString(), orders));
     verdict = renderedVerdict;
 
     /* The prompt above came off the settings row this check read, not out of

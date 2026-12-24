@@ -45,6 +45,8 @@ export interface SeatTickChange {
   clearUnknownInstructions?: boolean;
   replaceOtherInstructions?: boolean;
   removeSeatNotes?: SeatNoteRemoval[];
+  /** Orders to end, by id (docs/design/operator-decisions-table.md §3.9). */
+  strikeOrders?: string[];
   untilMinutes?: number | null;
   /**
    * The board maintenance timer (#2162). `intervalHours` follows the same
