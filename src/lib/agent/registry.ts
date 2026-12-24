@@ -150,7 +150,7 @@ import {
 import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
-import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
+import { DELIVERY_REASON_LIMIT, normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
@@ -2879,7 +2879,7 @@ function terminalizeHeldDelivery(
   delivery.generationId = null;
   delivery.assignedAt = null;
   delivery.deliveredAt = null;
-  delivery.error = terminalReason.slice(0, 240);
+  delivery.error = terminalReason.slice(0, DELIVERY_REASON_LIMIT);
   failInitialSpawnReceiptForDelivery(file, delivery);
   syncDeliveryOperationOwnerState(file, delivery, uncertain ? "unverified" : "lost");
 }
@@ -15494,7 +15494,7 @@ export class AgentRegistry {
           && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX))) return clone(owner);
       owner.terminalState = state;
       owner.terminalDisposition = state === "delivered" ? "delivered" : disposition ?? null;
-      owner.terminalReason = error?.slice(0, 240) ?? null;
+      owner.terminalReason = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
       owner.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
       owner.settledAt = now();
       recordIncomingDeliveryOwner(file, owner);
@@ -15568,7 +15568,7 @@ export class AgentRegistry {
     const signature = conversation && !boundedHygiene ? migrationReadinessSignature(file, conversation.engine, paths) : "";
     delivery.state = state;
     delivery.deliveredAt = state === "delivered" ? now() : null;
-    delivery.error = error?.slice(0, 240) ?? null;
+    delivery.error = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
     delivery.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
     if (state === "delivered") delivery.text = "";
     if (state === "failed") failInitialSpawnReceiptForDelivery(file, delivery);
@@ -15711,7 +15711,7 @@ export class AgentRegistry {
         const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";
         delivery.state = outcome.state;
         delivery.deliveredAt = outcome.state === "delivered" ? now() : null;
-        delivery.error = outcome.error?.slice(0, 240) ?? null;
+        delivery.error = outcome.error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
         delivery.primaryFailure = outcome.state === "failed" ? normalizeRuntimeDeliveryFailure(outcome.primaryFailure) : undefined;
         if (discarded) {
           delivery.text = "";
