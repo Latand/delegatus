@@ -2,7 +2,7 @@ import type { NextRequest } from "next/server";
 import { keysJson, keysOwnerRequest } from "@/lib/keys/access";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { isHumanActor, teamActor } from "@/lib/team";
-import { LegatusDecisionNotFound, markLegatusDecisionMine } from "@/lib/prototypeReview/legatusDecisionMarks";
+import { LegatusDecisionNotFound, LegatusDecisionReplaced, markLegatusDecisionMine } from "@/lib/prototypeReview/legatusDecisionMarks";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,6 +27,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     if (error instanceof AdoptionForbidden) return forbidden();
     if (error instanceof LegatusDecisionNotFound) return keysJson({ error: error.message }, 404);
+    if (error instanceof LegatusDecisionReplaced) return keysJson({ error: error.message }, 409);
     throw error;
   }
 }

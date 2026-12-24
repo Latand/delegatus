@@ -143,8 +143,12 @@ export type PipelineStageInput = {
 };
 
 export type PipelineStage = PipelineStageInput & {
-  /** Immutable registry resolution captured when the pipeline is created. */
+  /** The resolved runtime, prompt text and access. What nobody named follows
+      the role table until the stage starts (`tableRuntime.ts`). */
   effectiveRole: EffectivePipelineRole;
+  /** Fields stated above that came from a default all the same: a cloud stage
+      must carry its model, and may have inherited the project's cloud runtime. */
+  tableDefaults?: ("runtime" | "model")[];
 };
 
 export type StageVerdictStatus = "pass" | "fail" | "needs_decision";
@@ -342,6 +346,8 @@ export type PipelineStageReport = {
   /** Shared with the pipeline's attributed journal entry for this call. */
   seq: number;
   at: string;
+  /** Native turn that owned this report when its transcript exposed one. */
+  turnStartedAt?: number | null;
   /** The calling conversation, resolved by the server from the call itself. */
   actor: PauseResumeActor;
   verdict: StageVerdict;
@@ -436,6 +442,9 @@ export type PipelineRuntimeSwitch = {
 export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
 
 export type PipelineStageAttempt = {
+  /** A fresh start that has not launched: it reads the role table until it does.
+      A recovery of work that already ran never carries it. */
+  readsRoleTable?: true;
   /** An explicit operator waiver admitted while this stage was a visual critic. */
   operatorCriticSkip?: true;
   accounting?: import("./accounting").AttemptAccounting;
@@ -884,7 +893,7 @@ export type PipelineStageAttempt = {
       replaces this one, is shown it. An accepted report clears it. `worktree`
       identifies the head and the uncommitted files it was filed over, null
       when they could not be read. */
-  refusedReport?: Pick<PipelineStageReport, "at" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
+  refusedReport?: Pick<PipelineStageReport, "at" | "turnStartedAt" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];
@@ -1153,6 +1162,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** Role memory stayed busy under another state writer through the
+      publisher's bounded wait, so the privacy gate's learned-rule values were
+      never read and nothing was sent. Retried like any other unfinished push. */
+  roleMemoryBusy?: true;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
@@ -1566,8 +1579,10 @@ export type PipelineMerge = {
   /** One entry per base update: an older runner's `update-branch`, or the
       runner's own merge of the base tip `base` into the chain tip, the exact
       `commit` it recorded before pushing. `head` stays null until the update's
-      commit is seen on the PR and admitted to the chain. */
-  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string }>;
+      commit is seen on the PR and admitted to the chain. `attempt` is the value
+      of `attempts` that issued it: a red check on its head is final only within
+      that attempt. Records from an older runner lack it until their next read. */
+  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string; attempt?: number }>;
   /** Every check name seen on any head of this PR, a union. */
   seenChecks: string[];
   /** Optional red checks on the last observed open head; retained after landing. */

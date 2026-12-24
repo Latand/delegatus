@@ -1,3 +1,6 @@
+import os from "node:os";
+import path from "node:path";
+
 import { effortScale } from "@/lib/agent/efforts";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -214,7 +217,8 @@ function resolveConfig(definition: RoleDefinition, params: RoleParamValues, expl
   return { ok: true, value: config };
 }
 
-export function resolveRole(role: string, params: unknown = {}, explicit: ExplicitRoleConfig = {}, definitions: RoleDefinition[] = loadRoleDefinitions(), project = ""): RoleResolution {
+export function resolveRole(role: string, params: unknown = {}, explicit: ExplicitRoleConfig = {}, definitions?: RoleDefinition[], project = ""): RoleResolution {
+  definitions ??= loadRoleDefinitions(project);
   const definition = definitions.find((candidate) => candidate.id === role);
   if (!definition) return { ok: false, error: `unknown role: ${role} (allowed: ${definitions.map((candidate) => candidate.id).join(", ")})` };
   const parsedParams = validateRoleParams(definition, params);
@@ -233,16 +237,23 @@ export function resolveRole(role: string, params: unknown = {}, explicit: Explic
   };
 }
 
-export function listRoles(): RoleDefinition[] {
-  return loadRoleDefinitions();
+/** The role table; with a project, that project's own rows stand over the machine's. */
+export function listRoles(project = ""): RoleDefinition[] {
+  return loadRoleDefinitions(project);
+}
+
+/** The directory a spawn body names, with its home shorthand opened. */
+function launchDirectory(cwd: string): string {
+  const named = cwd.trim();
+  return named === "~" || named.startsWith("~/") ? path.join(os.homedir(), named.slice(1)) : named;
 }
 
 /** Resolve a role-shaped spawn body before the route creates a CLI spec. */
 export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; confirm?: unknown; engine?: unknown; model?: unknown; effort?: unknown; project?: unknown; cwd?: unknown }): SpawnRoleResolution {
   if (body.role === undefined || body.role === null || body.role === "") return { ok: true, value: null };
   if (typeof body.role !== "string") return { ok: false, error: "role must be a string" };
-  const project = typeof body.project === "string" ? body.project : typeof body.cwd === "string" ? projectForCwd(body.cwd) ?? "" : "";
-  const definitions = loadRoleDefinitions();
+  const project = typeof body.project === "string" ? body.project : typeof body.cwd === "string" ? projectForCwd(launchDirectory(body.cwd)) ?? "" : "";
+  const definitions = loadRoleDefinitions(project);
   const base = resolveRole(body.role, body.roleParams, {}, definitions, project);
   if (!base.ok) return base;
   const explicit: ExplicitRoleConfig = {};

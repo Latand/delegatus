@@ -1977,6 +1977,51 @@ test("an automatic stop whose first step is the runtime's own release still reti
   }
 });
 
+test("an automatic stop of a silent stage leaves what an earlier engine of its conversation still runs", async () => {
+  const { recordReleasedAgentScope, releasedAgentScopes } = await import("@/lib/runtime/agentScopeLeftovers");
+  const h = harness();
+  const f = await idleStageHostFixture(h);
+  try {
+    const row = f.row();
+    const record = { key: `claude:${f.key.sessionId}`, scope: { unit: "delegatus-agent-claude-0123456789ab.scope", bootEpoch: row.structuredHost!.process!.bootEpoch! },
+      root: { ...row.structuredHost!.process!, pid: 2_000_000_411, startIdentity: "gone-engine" }, releasedAt: h.ports.now() };
+    await recordReleasedAgentScope(f.registry.filename, record);
+    const scopeStops: string[] = [];
+    await withRuntimeSnapshot(f.snapshot, async () => {
+      const production = defaultPipelinePorts({ termination: { ...f.termination, stopScope: async (scope) => { scopeStops.push(scope.unit); } } });
+      expect(await production.stopInterruptedStageAgent!(f.target, { allowIdle: true })).toMatchObject({ outcome: "stopped" });
+    });
+    expect(f.signals).toEqual([`SIGTERM:${f.hostPid}`]);
+    expect(f.row().status).toBe("dead");
+    expect(scopeStops).toEqual([]);
+    expect(await releasedAgentScopes(f.registry.filename)).toEqual([record]);
+  } finally {
+    await f.end();
+  }
+});
+
+test("an explicit stop whose host gives its claim up while it ends still retires the row", async () => {
+  const { structuredHostKillRefFromRegistry, terminateStructuredHostTree } = await import("@/lib/runtime/structuredHostControl");
+  const h = harness();
+  const f = await idleStageHostFixture(h);
+  try {
+    await f.bind(30_000);
+    const release = runtimeReleaseOf(f);
+    const built = structuredHostKillRefFromRegistry(f.key);
+    if (!built.ok) throw new Error(built.error);
+    const { pid, startIdentity, bootEpoch } = built.ref;
+    expect(await terminateStructuredHostTree(built.ref, { ...f.termination, terminateOwnedHost: release.terminateOwnedHost, orphanAlarmRegistry: f.registry,
+      persistCapturedTree: (identities) => f.registry.recordStructuredTerminationSurvivors(f.key, { pid, startIdentity, bootEpoch }, identities) }))
+      .toMatchObject({ ok: true, via: "runtime" });
+    const row = f.row();
+    expect(row.status).toBe("dead");
+    expect(row.structuredHost?.process ?? null).toBeNull();
+    expect(row.structuredTerminationSurvivors ?? []).toEqual([]);
+  } finally {
+    await f.end();
+  }
+});
+
 test("a descendant that outlives the runtime's release is still signalled, and the attempt is replaced", async () => {
   const { captureProcessIdentity, processIdentityMayRun } = await import("@/lib/processIdentity");
   const h = harness();

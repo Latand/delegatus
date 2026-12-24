@@ -53,6 +53,7 @@ import { DeadlineExceededError, deadlineSignal } from "@/lib/deadline";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { operatorLocale } from "@/lib/operator/settings";
 import { MEMORY_KINDS } from "@/lib/memory/kinds";
+import { ORDER_SCOPES, ORDER_SUBJECTS, ORDER_TERMS } from "@/lib/decisions/orderTypes";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -173,6 +174,7 @@ export const MCP_TOOL_NAMES = [
   "read_secret_request",
   "dismiss_attention",
   "set_form_deadline",
+  "record_operator_decision",
   "bridge_report",
   "bridge_directive",
   "get_orchestrator",
@@ -257,6 +259,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "dismiss_attention",
   /* Moves a form's answer deadline; a replay must answer the first write. */
   "set_form_deadline",
+  "record_operator_decision",
   /* Appends to the durable bridge log, so a replayed clientRequestId must return
      the original receipt rather than append the report a second time. */
   "bridge_report",
@@ -816,7 +819,7 @@ export class McpTaskAppendRefusal extends McpToolRefusal {}
  * not belong: the witness cannot see that effect. A tool is added once its
  * binding has been read for that order.
  */
-const STORE_ONLY_MUTATING_TOOLS: ReadonlySet<string> = new Set(["seat_tick_settings"]);
+const STORE_ONLY_MUTATING_TOOLS: ReadonlySet<string> = new Set(["seat_tick_settings", "record_operator_decision"]);
 
 export class McpUnadmittedRefusal extends McpToolRefusal {
   constructor(message: string, details: McpToolPayload = {}) {
@@ -4278,7 +4281,7 @@ export function createMcpToolService(
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
-              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline"].includes(typedTool)
+              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline", "record_operator_decision"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4604,6 +4607,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "A draft target also needs the top-level project argument; region and point accept intent \"show\" only. A rejected target names the kind it read and the fields that kind expects.",
   ].join(" "),
   set_form_deadline: "For the current Legatus seat only. Set or move the answer deadline of a waiting local form Legatus can settle: questions only, exactly one recommended option per question, no native association and no question that needs the operator's own answer, while the installation's Legatus switch is on. at is an ISO 8601 instant between 5 minutes and 7 days from now; basis says in 1–300 characters why this deadline. At the deadline Legatus takes the recommended answers under its own name, unless the operator answered first. A timer the operator cancelled is refused until the operator restores it. The operator can add 30 minutes, cancel and restore.",
+  record_operator_decision: "Record a decision the operator gave in chat, in the turn they give it. For the current Legatus seat and designated project seats only. Form answers are recorded by themselves. Send the question, the decision and an exact quote; Delegatus finds the operator's message that holds the quote among the recent messages of the conversation, and answers decisionId, its question and message {conversationId, messageRef, at}. Only words the operator typed count. A paraphrase, an agent's message, text Delegatus put into the operator's message (bridge reports, task titles and texts, the frame of a Telegram reply), a quote or code block, and five or more words in a row that an agent wrote earlier in the conversation are refused with what to send instead. Delegatus cannot recognise text pasted without marks from anywhere else: quote it only when the operator adopts it. The same message and question again is a replay (recorded: already-recorded); a different decision or comment for them is added as a revision and the earlier one stays. Under another question nothing is recorded while the message holds decisions: the refusal message_holds_decisions lists them. Leave it when your decision is there as it stands, repeat the listed question word for word to change that decision or its comment, or name the listed ids in separateFrom to record one more. When the operator changes their mind in a later message, record that message with replaces. A decision that holds beyond this turn is an order: send order with its scope and term. The reply lists under related the orders in force and the lines of the standing note on the same subject; call again with ends for those the operator's words end, and they end in one write. What you do not name stays in force. holdsOn marks an order that reaches further or holds longer than the new one, or the operator's own when a member gave the new one: it stays, and where a member's order conflicts with the operator's, the operator's applies. Seats get the whole list at every start, so it holds 6000 characters: a write above that records nothing and answers orders_full with the list; join orders into this one or end some, then call again.",
   publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show and issueReportRecommend, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Resends are limited to the caller’s project. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
   /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
@@ -4667,7 +4671,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`overrides` writes, in the shape of the PUT: `{ [roleId]: { config?, variants? } }`, where a full `{ engine, model, effort }` sets a row and `null` resets it to the shipped default; an absent key is left alone, and `promptScaffold: null` restores the shipped prompt text (a scaffold cannot be set from here). Example: `{ builder: { config: { engine: \"claude\", model: \"claude-sonnet-5-5\", effort: \"high\" } }, reviewer: { config: null } }`.",
     "Only the designated orchestrator seat and the operator's own session write; any other caller reads, and its write is refused with `role_presets_write_refused` before anything else is checked.",
     "The whole write is refused, and nothing is stored, when a row names an engine, model or effort outside the launch catalogue (`role_presets_invalid`, with the offending `violations` and `choices`) or when `expectedRevision` is not the current revision (`role_presets_stale_revision`, carrying the current registry to resend against). `expectedRevision` is optional.",
-    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it, planned pipeline stages included; running agents keep the runtime they started on.",
+    "`project` with `overrides` writes that project's own rows instead: they stand over the machine's for its launches, `null` clears one so the machine's row holds again, and `until` (ISO date and time) ends the rows this write sets. An operator's order for one project goes here. A read with `project` answers that project's effective roles and names its own rows in `projectRows`; a read without it answers the machine's roles and your project's rows beside them. A project row carries engine, model, effort and a Codex service tier.",
+    "A stage whose creator named its engine, model or effort keeps them. A write answers those that have not started and still differ from the new row in `plannedStages` (`{pipelineId, stageId, project, row, engine, model, effort, named}`, at most 50, with `plannedStagesTotal`): change each with pipeline_action override-stage. Accounts are not changed here; they stay in account_project_binding.",
     "No role or variant moves onto the Antigravity engine (Gemini) on its own say-so: a write that would is refused whole with `role_presets_antigravity_unconfirmed`, naming the rows. Ask the operator; only after they confirm that move for those rows, resend with `confirmAntigravity` listing them. A row already on Antigravity may change its model or effort without it; moves between Claude and Codex need nothing.",
   ].join(" "),
   voice_tools: "Manage proposed voice-only MCP servers: list, status, propose or remove. Every agent, delegated workers included, may propose. Proposals execute nothing. Credentials are entered only in the voice settings. Only the operator browser may dry-run, approve, reject, configure or remove; MCP remove always refuses with voice_tools_operator_required. After proposing, direct the operator to the voice settings to run and review the probe. Commands are bun or uv; environment variables may not choose the launch (PATH, HOME, LD_*, NODE_OPTIONS, BUN_*, UV_*, PYTHON*, XDG_*); a package launch (bun x, uv tool run) sets no cwd and accepts only a registry package name with an optional version (npm @version or @tag, Python ==version); local scripts require an entryFile pin; HTTP URLs are loopback or HTTPS. Pinned changes return an approved server to pending.",
@@ -4953,6 +4959,28 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     reviewId: z.string().regex(/^pr_[a-f0-9]{32}$/),
     at: z.string().datetime({ offset: true }),
     basis: z.string().min(1).max(1200),
+  }).strict(),
+  record_operator_decision: z.object({
+    clientRequestId: clientRequestIdSchema,
+    quote: z.string().trim().min(1).max(2000).describe("The operator's own words, copied exactly from their message; line breaks and spacing may differ."),
+    question: z.string().trim().min(1).max(300).describe("What was decided, as a question. Keep the wording when you call again about the same decision."),
+    decision: z.string().trim().min(1).max(300).describe("What the operator chose, in plain words; one of options when you list them."),
+    options: z.array(z.string().trim().min(1).max(120)).min(1).max(6).optional().describe("The alternatives that were on the table."),
+    recommendation: z.string().trim().min(1).max(300).optional().describe("What you had recommended."),
+    comment: z.string().trim().min(1).max(2000).optional().describe("Conditions the operator attached."),
+    conversationId: entityIdSchema.optional().describe("Where the operator wrote it, when that is not your own conversation."),
+    messageRef: entityIdSchema.optional().describe("One of the candidates a quote_ambiguous refusal listed."),
+    project: z.string().trim().min(1).max(200).optional().describe("Legatus only: the project the decision is about. Omitted, the project of the conversation."),
+    replaces: z.string().trim().min(1).max(300).optional().describe("decisionId of the earlier decision the operator changed in this new message; form:<reviewId>/<questionId> for a form answer."),
+    separateFrom: z.array(z.string().trim().min(1).max(300)).min(1).max(20).optional().describe("The decisionIds this same message already holds, when the operator made one more decision in it."),
+    order: z.object({
+      scope: z.enum(ORDER_SCOPES).describe("How far it reaches: task (one task), project (this project), machine (every project on this machine)."),
+      term: z.enum(ORDER_TERMS).optional().describe("task: ends when the task is done. date: holds until until. changed: holds until the operator says otherwise. Defaults to date with until and to task with taskId."),
+      until: z.string().trim().min(10).max(40).optional().describe("2027-01-15 (through that day) or an ISO 8601 instant."),
+      taskId: z.string().trim().min(1).max(200).optional().describe("The task, for scope task or term task."),
+      about: z.enum(ORDER_SUBJECTS).optional().describe("runtime for engine, model, effort or account: only a pointer, set the value with role_presets."),
+    }).strict().optional().describe("Send it when the decision holds beyond this turn, so that the next seat starts with it. Words about the present work (\"quickly\", \"check everything\") have scope task."),
+    ends: z.array(z.string().regex(/^(?:o_|note:)[a-f0-9]{12}$/)).min(1).max(40).optional().describe("Ids from related that the operator's words end: orders (o_…) and lines of the standing note (note:…). Without order, the words only lift them."),
   }).strict(),
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
@@ -5769,6 +5797,10 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       promptScaffold: z.null().optional().describe("null restores the shipped prompt text. A scaffold cannot be set from here."),
     }).passthrough()).optional()
       .describe("The mapping change, keyed by role id. Omit to read the registry. Engine and model must be in the launch catalogue and the effort valid for them, or the whole write is refused."),
+    project: z.string().trim().min(1).optional()
+      .describe("With overrides: write this project's own rows, over the machine's. Without: read that project's effective roles. Name it as any project-scoped tool does."),
+    until: z.string().trim().min(1).nullable().optional()
+      .describe("ISO date and time the project rows set by this write end; the machine's rows hold again after it. Omit or null for no end. Only with overrides and project."),
     expectedRevision: z.string().trim().min(1).optional()
       .describe("The registry revision this change was made against; a stale one is refused with the current registry. Only with overrides."),
     confirmAntigravity: z.array(z.string().trim().min(1).max(64)).max(64).optional()

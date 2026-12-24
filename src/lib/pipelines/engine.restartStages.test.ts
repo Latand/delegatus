@@ -445,6 +445,82 @@ test("a task that reported, or a message after the refusal, leaves the answer to
   } finally { await s.f.end(); }
 });
 
+// A runtime switch cut the attempt's first turn, so a report settles only the turn it was filed in.
+function switchedTurn(s: Stage, cutOffset: number) {
+  const lane = loadPipelines()[0]!;
+  const attempt = lane.runs[0]!.attempts.at(-1)!;
+  const seat = { engine: "claude" as const, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, serviceTier: null, accountId: "account-a" };
+  attempt.runtimeSwitches = [{ id: "switch-1", seq: 1, requestedAt: s.iso(cutOffset), actor: { kind: "operator" }, mode: "fork",
+    from: { ...seat, conversationId: attempt.conversationId!, launchId: attempt.launchId, sessionId: attempt.sessionId, agentPath: attempt.agentPath },
+    to: { ...seat, accountPinned: false }, phase: "committed", cutAt: s.iso(cutOffset), settledAt: s.iso(cutOffset) }];
+  savePipelines([lane]);
+}
+
+test("a refused report keeps the turn it was filed in, and settles that turn after a runtime switch", async () => {
+  const s = await stage();
+  try {
+    switchedTurn(s, -55_000);
+    expect(await s.report("pass", "Everything but the last check is done")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    const turnStartedAt = Date.parse(s.iso(-50_000));
+    expect(s.now().attempt.refusedReport).toMatchObject({ turnStartedAt });
+    s.say("I report again when the check completes.", 100);
+    s.advance(1_000);
+    await loseHost(s);
+    await s.tick();
+    expect(s.now()).toMatchObject({ attempts: 1, attempt: { verdict: { status: "pass" }, report: { turnStartedAt } } });
+    expect(s.sends).toEqual([]);
+  } finally { await s.f.end(); }
+});
+
+test("a report refused in a turn a runtime switch then cut goes back to the agent instead of settling", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("pass", "Written before the switch")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    switchedTurn(s, 0);
+    s.advance(1_000);
+    await loseHost(s);
+    await s.tick();
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.now().attempt.report).toBeFalsy();
+    expect(s.sends).toHaveLength(1);
+    expect(s.sends[0]!.text).toContain("Written before the switch");
+  } finally { await s.f.end(); }
+});
+
+test("an engine without an owner is held and stopped when quiet even if an earlier turn filed the report, which never settles the later one", async () => {
+  const s = await stage({ task: null });
+  try {
+    switchedTurn(s, -55_000);
+    expect(await s.report("pass", "Result of the earlier turn")).toHaveProperty("report.turnStartedAt", Date.parse(s.iso(-50_000)));
+    s.say("Done.", 100);
+    s.prompt("One more change, please.", 200);
+    s.write({ type: "assistant", timestamp: s.iso(300), message: { role: "assistant", model: "claude-test", stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "later-turn", name: "Bash", input: { command: "git status" } }] } });
+    let orphaned = true;
+    let stops = 0;
+    s.ports.conversationRestartSurvivor = () => orphaned;
+    s.ports.stopOrphanedStageHost = async () => { stops += 1; orphaned = false; return { state: "stopped" }; };
+    s.state.active = false;
+    s.advance(60_000);
+    await s.tick();
+    expect(stops).toBe(0);
+    expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "running" }, attempt: { state: "running" } });
+
+    s.advance(engineModule.IDLE_TURN_QUIET_MS);
+    await s.tick();
+    expect(stops).toBe(1);
+    expect(s.now().attempt.verdict).toBeFalsy();
+
+    await loseHost(s);
+    const since = s.iso();
+    s.ports.conversationHostUnavailableSince = async () => since;
+    s.advance(10 * 60_000);
+    await s.tick();
+    expect(s.now().attempt.verdict?.status).not.toBe("pass");
+    expect(s.now().attempt.state).not.toBe("passed");
+  } finally { await s.f.end(); }
+});
+
 // Shape 6: the command outlived the host that started it.
 test("a command that still runs is never called over: the resumed agent is told how to check it", async () => {
   const s = await stage();

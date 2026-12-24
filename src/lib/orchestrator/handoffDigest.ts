@@ -319,9 +319,9 @@ export type MandatePreflight =
  * mandate that passes here cannot fail the envelope assertion afterwards, and
  * one that fails never becomes a pending intent.
  */
-export function mandatePreflight(mandate: string, mode: "spawn" | "existing", roleParams: unknown): MandatePreflight {
+export function mandatePreflight(mandate: string, mode: "spawn" | "existing", roleParams: unknown, project = ""): MandatePreflight {
   const overhead = launchOverheadBytes(mode, roleParams);
-  const bytes = byteLength(orchestratorMandateForDelivery(mandate, loadRoleDefinitionsOrDefaults()));
+  const bytes = byteLength(orchestratorMandateForDelivery(mandate, loadRoleDefinitionsOrDefaults(project)));
   const excess = bytes + overhead - MAX_STRUCTURED_TEXT_BYTES;
   return excess > 0
     ? { ok: false, bytes, overhead, bound: MAX_STRUCTURED_TEXT_BYTES, excess }

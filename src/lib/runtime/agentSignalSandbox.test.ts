@@ -394,7 +394,8 @@ test.each([
 }, 20_000);
 
 test.each([
-  ["a non-Linux platform", "darwin", {}, "Linux namespaces are unavailable on darwin"],
+  ["macOS", "darwin", {}, "Linux namespaces are unavailable on darwin"],
+  ["Windows", "win32", {}, "Linux namespaces are unavailable on win32"],
   ["a missing python3", null, { PATH: "/nonexistent-signal-path" }, "required host dependency is missing: python3"],
 ] as const)("%s writes the boundary-off cause into a headless run's own stderr file before the engine's output", async (_name, platform, extra, reason) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-headless-file-"));
@@ -411,12 +412,14 @@ test.each([
     fs.closeSync(fd);
     expect(await exited(child)).toBe(0);
     expect(child.spawnargs[0]).toBe("/bin/sh");
-    expect(fs.readFileSync(errors, "utf8")).toBe(`agent signal sandbox: boundary off, running unprotected: ${reason}\nengine\n`);
-    expect(signalBoundaryOff(child)?.reason).toBe(reason);
     const line = `[signal-sandbox] headless launch runs without the agent signal boundary: ${reason}`;
-    // Namespaces missing on darwin is information; a missing dependency stays a warning.
-    expect(warn.mock.calls.map(call => String(call[0]))).toEqual(platform === "darwin" ? [] : [line]);
-    expect(info.mock.calls.map(call => String(call[0]))).toEqual(platform === "darwin" ? [line] : []);
+    // The platform's own limit reads as information in the run's file and the
+    // Viewer log alike; a missing dependency stays an alarm in both.
+    const own = platform ? line : `agent signal sandbox: boundary off, running unprotected: ${reason}`;
+    expect(fs.readFileSync(errors, "utf8")).toBe(`${own}\nengine\n`);
+    expect(signalBoundaryOff(child)?.reason).toBe(reason);
+    expect(warn.mock.calls.map(call => String(call[0]))).toEqual(platform ? [] : [line]);
+    expect(info.mock.calls.map(call => String(call[0]))).toEqual(platform ? [line] : []);
   } finally {
     Object.defineProperty(process, "platform", descriptor);
     if (quiet === undefined) delete process.env.LLV_QUIET_DIAGNOSTICS; else process.env.LLV_QUIET_DIAGNOSTICS = quiet;

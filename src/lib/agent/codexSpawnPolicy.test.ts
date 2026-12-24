@@ -170,9 +170,9 @@ test("native app-server threads deny hostile legacy aliases and never request a 
     LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
   const inventory = readCodexFeatures(binary, env);
   // The real host's process overrides, followed by its real thread builder.
-  const args = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"',
-    ...Object.entries(codexSubagentConfig(inventory, false)).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
-    "app-server", "--enable", "realtime_conversation"];
+  const featureArgs = codexAppServerFeatureArgs(codexSubagentConfig(inventory, false), inventory);
+  const args = ["-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"', ...featureArgs.config,
+    "app-server", ...featureArgs.disable, "--enable", "realtime_conversation"];
   const child = spawn(binary, args, { env, cwd: root, stdio: ["pipe", "pipe", "pipe"] });
   child.stderr.resume();
   let reaped = false;
@@ -204,9 +204,16 @@ test("native app-server threads deny hostile legacy aliases and never request a 
     const config = headlessCodexThreadConfig(configRead, false, [], [], "stdio", inventory);
     const started = await rpc("thread/start", { cwd: root, config, approvalPolicy: "never", approvalsReviewer: "user", sandbox: "read-only" }) as { thread: { id: string } };
     const threadId = started.thread.id;
-    const listed = await rpc("experimentalFeature/list", { threadId, limit: 200 }) as { data: Array<{ name: string; enabled: boolean }>; nextCursor: string | null };
-    expect(listed.nextCursor).toBeNull();
-    for (const name of ["memories", "chronicle", "apps"]) expect(listed.data.find((feature) => feature.name === name)?.enabled).toBe(false);
+    // The inventory outgrew one page of 200 rows.
+    const listed: Array<{ name: string; enabled: boolean }> = [];
+    let cursor: string | null = null;
+    do {
+      const page = await rpc("experimentalFeature/list", { threadId, limit: 200, cursor }) as { data: typeof listed; nextCursor: string | null };
+      listed.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(listed.length).toBe(inventory.length);
+    for (const name of ["memories", "chronicle", "apps"]) expect(listed.find((feature) => feature.name === name)?.enabled).toBe(false);
     await rpc("turn/start", { threadId, input: [{ type: "text", text: "Return fixture complete." }] });
     await turnDone;
     expect(subagentHeaders).toHaveLength(1);
