@@ -2648,7 +2648,7 @@ function hasParkedTerminalBudgetRecheck(pipeline: Pipeline): boolean {
     && pipeline.stages.find(stage => stage.id === latest.run.stageId)?.next === null);
 }
 
-/** Completed lanes retain their refresh intent until an exact PR read and
+/** Completed lanes retain a current refresh intent until an exact PR read and
  * privacy-checked body read-back succeed. Each sweep handles a bounded batch;
  * failed rows receive a persisted retry time so peers continue to progress. */
 async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], ports: AutoMergePorts, now: number): Promise<void> {
@@ -2662,53 +2662,53 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       || a.id.localeCompare(b.id)).slice(0, 8);
   for (const original of due) {
     const pending = original.delivery!.pendingPullRequestRefresh!;
-    const working = structuredClone(original);
-    const latestRow = working.runs.flatMap(run => run.attempts.map(attempt => ({ run, attempt })))
-      .filter(row => !row.attempt.historical).at(-1);
-    if (!latestRow) continue;
-    const { attempt: latest } = latestRow;
-    const pullRequests = await import("@/lib/pipelines/stagePullRequest");
-    const producer = pullRequests.stagePullRequestProducer(working, latest);
-    const authorized = () => {
-      const rows = ports.loadPipelines();
-      const live = rows.find(pipeline => pipeline.id === original.id);
-      const record = live?.delivery?.pendingPullRequestRefresh;
-      const releasedCompletion = live?.state === "completed" && !live.delivery?.active && live.delivery?.publish === "disabled";
-      return Boolean((live?.state === "completed"
-        || live?.state === "needs_decision" && hasParkedTerminalBudgetRecheck(live))
-        && live.delivery?.disposition === "owner"
-        && ((live.delivery.publish === "enabled" && live.delivery.active) || releasedCompletion)
-        && live.delivery.ownerId === live.id && live.delivery.epoch === pending.epoch
-        && !rows.some(other => other.id !== live.id && other.delivery?.disposition === "owner"
-          && other.delivery.publish === "enabled" && other.delivery.ownerId === other.id
-          && other.delivery.epoch > pending.epoch
-          && other.delivery.target.repository === live.delivery!.target.repository
-          && other.delivery.target.branch === live.delivery!.target.branch)
-        && live.lastPassedCommit === pending.sha && live.delivery.pendingPullRequestRefresh?.sha === pending.sha
-        && live.delivery.pendingPullRequestRefresh?.epoch === pending.epoch
-        && live.delivery.pendingPullRequestRefresh?.number === pending.number
-        && record?.summary === pending.summary && record?.kind === pending.kind && live.delivery.target.pr === pending.number);
+    // Recheck the exact intent under the mutation lease. A concurrent retry
+    // or a new result on the same head owns its own schedule.
+    const status = (live: Pipeline | undefined, owners: readonly Pipeline[]) => {
+      const delivery = live?.delivery;
+      const record = delivery?.pendingPullRequestRefresh;
+      if (!live || !delivery || !record || record.epoch !== pending.epoch || record.sha !== pending.sha
+        || record.number !== pending.number || record.summary !== pending.summary || record.kind !== pending.kind
+        || record.nextAttemptAt !== pending.nextAttemptAt || delivery.epoch !== pending.epoch
+        || !(live.state === "completed" || live.state === "needs_decision" && hasParkedTerminalBudgetRecheck(live))) return "changed";
+      if (live.lastPassedCommit !== pending.sha || owners.some(other => other.id !== live.id
+        && other.delivery?.disposition === "owner" && other.delivery.publish === "enabled"
+        && other.delivery.ownerId === other.id && other.delivery.epoch > pending.epoch
+        && other.delivery.target.repository === delivery.target.repository
+        && other.delivery.target.branch === delivery.target.branch)) return "superseded";
+      const released = live.state === "completed" && !delivery.active && delivery.publish === "disabled";
+      return delivery.disposition === "owner" && delivery.ownerId === live.id && delivery.target.pr === pending.number
+        && ((delivery.publish === "enabled" && delivery.active) || released) ? "ready" : "retry";
     };
+    const authorized = () => {
+      const current = ports.loadPipelines();
+      return status(current.find(row => row.id === original.id), current) === "ready";
+    };
+    const working = structuredClone(original);
     let refreshed = false;
-    try {
-      const result = await pullRequests.ensureStagePullRequest(working, producer, ports.exec, pending.sha,
-        undefined, { allowTerminalRefresh: true, authorize: authorized });
-      refreshed = result.ok && !working.delivery?.pendingPullRequestRefresh;
-    } catch { /* durable retry below */ }
-    if (refreshed) {
-      await ports.mutate(original.id, live => {
-        if (!authorized() || !live.delivery?.pendingPullRequestRefresh) return false;
-        live.delivery.target.pr = working.delivery?.target.pr;
-        delete live.delivery.pendingPullRequestRefresh;
-        return true;
-      });
-    } else {
-      await ports.mutate(original.id, live => {
-        if (!authorized() || !live.delivery?.pendingPullRequestRefresh) return false;
-        live.delivery.pendingPullRequestRefresh.nextAttemptAt = iso(now + DEFERRED_PR_REFRESH_RETRY_MS);
-        return true;
-      });
+    if (status(original, rows) === "ready") {
+      const latest = working.runs.flatMap(run => run.attempts).filter(attempt => !attempt.historical).at(-1);
+      const pullRequests = await import("@/lib/pipelines/stagePullRequest");
+      if (latest && authorized()) {
+        const producer = pullRequests.stagePullRequestProducer(working, latest);
+        try {
+          const result = await pullRequests.ensureStagePullRequest(working, producer, ports.exec, pending.sha,
+            undefined, { allowTerminalRefresh: true, authorize: authorized });
+          refreshed = result.ok && !working.delivery?.pendingPullRequestRefresh;
+        } catch { /* durable retry below */ }
+      }
     }
+    await ports.mutate(original.id, live => {
+      const state = status(live, ports.loadPipelines());
+      if (state === "changed" || !live.delivery?.pendingPullRequestRefresh) return false;
+      if (state === "ready" && refreshed) live.delivery.target.pr = working.delivery?.target.pr;
+      if (state === "superseded" || (state === "ready" && refreshed)) {
+        delete live.delivery.pendingPullRequestRefresh;
+      } else {
+        live.delivery.pendingPullRequestRefresh.nextAttemptAt = iso(now + DEFERRED_PR_REFRESH_RETRY_MS);
+      }
+      return true;
+    });
   }
 }
 
