@@ -6,11 +6,48 @@ The reproduction uses synthetic role-memory rows in isolated state. It does not 
 
 Pressure survives because ending a curator turn only settles its pass and advances `lastAt`. `applyCuration` stamps `curatedAt` on rules in the submitted scope orders. A failed turn, a successful turn that submits no scope changes, a partially processed scope, or rules added after a submitted scope leave unseen rules. As long as that scope remains at least 90% full, pressure stays true. The existing pressure regression on the base explicitly expected the restarted process to report `due: true` and another claim after the cooldown.
 
-Every trigger now waits for the configured interval after the later persisted claim/end time. The claim transaction repeats that bound against the current project row, including aliased project history. Failure and no-op completion consume the interval; a restart cannot reset it. New lessons and pressure remain diagnostic facts and obey the same interval. There is no claim of a performance improvement.
+Every trigger now waits for the configured interval after the later persisted claim/end time. The claim transaction repeats that bound against the current project row, including aliased project history. Failure and no-op completion consume the interval, apart from the two short retries under “How a pass ends”; a restart cannot reset it. New lessons and pressure remain diagnostic facts and obey the same interval. There is no claim of a performance improvement.
 
 ## Behavior
 
 The curator has an independent per-project `curation` block in `seat_tick_settings`: enabled by default, six hours by default, bounded to 1–168 whole hours. Its controls appear immediately after board maintenance in the existing tick panel. Both controls save through the same request as the rest of the panel. Last-run time, state, result counts and the conversation link come from persisted curation records. Turning wakes or role memory off also pauses curation.
+
+## How a pass ends
+
+Each pass records what its own tools did: the first answered read, the scopes its first list assigned, the scopes it read to the end with their revisions, refused edits and failed reads. A claim creates the empty record, so a pass claimed by an earlier release keeps that release's reading. `judgePass` (`src/lib/memory/curation/outcome.ts`) decides the end from this record and from the committed scope checkpoints:
+
+| Outcome | Evidence | Stored state |
+| --- | --- | --- |
+| `changed` | every assigned scope is finished and a call changed rules | `succeeded` |
+| `reviewed` | every assigned scope is finished and nothing changed | `succeeded` |
+| `unread` | the agent existed and no read was answered | `failed` |
+| `partial` | a read was answered and an assigned scope is still open | `partial` |
+| `not-started` | no agent existed | `failed` |
+
+An assigned scope is finished when this pass committed it, or read it to the end without a refused edit. A scope over its bound needs a commit. A small tidy scope that was read to the end is therefore a finished review. An early end (`timed-out`, `host-died`, `turn-error`, `abandoned`) after the last assigned scope leaves the pass finished, unless import, decision or archive work with its own accounting was still open.
+
+`unread` and `partial` passes run again 15 minutes after the first and 30 minutes after the second such end in a row. The third waits for the ordinary interval. A launch that fails during a retry spends that retry. The next pass takes over the checkpoint: scopes committed or read to the end at an unchanged revision are not assigned again.
+
+Two different passes in a row that fail the same scope, or the project's passes as a whole, raise one `curator-failing` signal in that project's seat tick. When the same thing works again the seat gets one `curator-recovered` signal, provided the first one was delivered. A delivered wake acknowledges each. A missing account keeps its own notice, and a pass lost with its host opens none.
+
+The service project cannot host a pass: it has no board for the hidden run task, and only the Legatus role may start there. Every other project's pass carries its scopes, as it carries `role:*:<role>`, and the finished pass is recorded as the service project's last pass too.
+
+## What the scope list reads
+
+The list a pass opens with used to build the whole curator view of the project: every history entry of every scope, in turns of at most 16 entries. Each turn then waited behind the Viewer's other work, so the read's length was the number of turns times that wait. `scopeInventory` (`src/lib/memory/roleViewSource.ts`) reads one scope in one transaction instead: its row, its active rules, the count of left rules from the `role_memory_panel_left` index, and the budget archives. It opens the scope's history only when an operator correction was already reviewed and could be waiting again, and it never reads an undo payload (`u:` rows). A write to one scope no longer restarts the read of the others. The read of a single scope still needs its history; its turns now end after 12 ms instead of 16 entries.
+
+Measured on 24 December 2026 on a private copy of live rows (32,733 rule and scope rows, 69,456 history rows, an 844 MB file), with the caches emptied before each read. “Loaded” runs eight other tasks that each hold the serving loop for 4 ms between turns.
+
+| Read | Before | After |
+| --- | --- | --- |
+| Scope list, project A, 30 scopes, idle | 0.72 s | 0.22 s |
+| Scope list, project B, 30 scopes, idle | 0.39 s | 0.20 s |
+| Scope list, project A, loaded | 64.3 s | 0.64 s |
+| One scope's first page, project A, loaded: median and longest | 6.1 s, 15.6 s | 2.7 s, 8.4 s |
+
+Both versions gave the same scopes, counts and review order for both projects. Idle, one scope's first page stayed at 0.4–0.7 s median.
+
+The set of active rules (1,603 rules with their texts and scopes) was identical before the change, after a pass under it, after a pass by the previous production release on the same rows, and after returning to the change.
 
 ## Contract paths checked
 
