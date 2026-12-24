@@ -450,6 +450,51 @@ test.each([false, true])("a stage rechecks its aged subscription hold with paid 
   if (!paid) expect(f.attempts()[1]?.launchId).toEqual(expect.any(String));
 });
 
+/* The provider can say the limit is reached while the week still shows room
+   below the paid-credit guard, so only that answer holds the account. */
+function limitReachedWithRoom(f: Awaited<ReturnType<typeof guardedAccountClock>>, hasCredits: boolean): DurableQuotaObservation {
+  f.read("account-a", 97);
+  const observation = f.observations.find(item => item.accountId === "account-a")!;
+  observation.limits!.credits = { hasCredits, balance: hasCredits ? "25" : "0", unlimited: false };
+  observation.limitReached = true;
+  return observation;
+}
+
+test("a limit-reached hold on a paid balance outlives its reading and ends on a newer one with room", async () => {
+  const f = await guardedAccountClock();
+  const observation = limitReachedWithRoom(f, true);
+  const launches = f.h.spawnInputs.length;
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ accountId: "account-a", resetsAt: null });
+  for (let tick = 0; tick < 6; tick++) { f.advance(6 * 60_000); await tickPipelines([], f.h.ports); }
+  expect(f.attempts()).toHaveLength(1);
+  // A later reading that carries no limits does not say the balance is gone.
+  observation.observedAt = observation.authCheckedAt = new Date(f.now()).toISOString();
+  observation.limits = null;
+  observation.limitReached = false;
+  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], f.h.ports); f.advance(6 * 60_000); }
+  expect(f.attempts()).toHaveLength(1);
+  expect(f.h.spawnInputs).toHaveLength(launches);
+
+  f.read("account-a", 40);
+  observation.limits!.credits = { hasCredits: true, balance: "25", unlimited: false };
+  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", launchId: expect.any(String) });
+});
+
+test("a limit-reached hold with no paid balance ends once its reading ages", async () => {
+  const f = await guardedAccountClock();
+  limitReachedWithRoom(f, false);
+  await tickPipelines([], f.h.ports);
+  expect(f.attempts()[0]!.suspension?.hold).toMatchObject({ accountId: "account-a", resetsAt: null });
+  expect(f.attempts()).toHaveLength(1);
+  f.advance(6 * 60_000);
+  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
+  expect(f.attempts()).toHaveLength(2);
+  expect(f.attempts()[1]).toMatchObject({ accountId: "account-a", launchId: expect.any(String) });
+});
+
 test("a newer reading with headroom ends the hold before the reset, once", async () => {
   const f = await guardedAccountClock();
   for (let tick = 0; tick < 2; tick++) { await tickPipelines([], f.h.ports); f.advance(120_000); }

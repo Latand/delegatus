@@ -255,6 +255,50 @@ test.skipIf(process.platform === "win32")("accounts GET answers with the last CL
   }
 });
 
+test.skipIf(process.platform === "win32")("accounts GET reads CLI presence and path from disk, whatever an expired check said", async () => {
+  const { CLI_PROBE_TTL_MS, cliDisplayPath, cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-presence-"));
+  const agy = path.join(dir, "agy");
+  const moved = path.join(dir, "moved-agy");
+  const release = path.join(dir, "release");
+  const shown = async () => {
+    const body = await (await GET()).json() as { antigravity: { cli: string }; cliInstalls: { antigravity: { path: string | null; version: string | null } } };
+    return { cli: body.antigravity.cli, ...body.cliInstalls.antigravity };
+  };
+  const expiredCheck = () => cliReport("antigravity", { fresh: true, now: Date.now() - 3 * 60 * CLI_PROBE_TTL_MS });
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+
+    /* The command appears after a check that found none. Its version check waits
+       on the release file, so an answer before that proves GET did not wait. */
+    expect((await expiredCheck()).presence).toBe("missing");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.5.17'\n`, { mode: 0o755 });
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: null });
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: "1.5.17" });
+
+    /* A command found elsewhere does not take the old one's version. */
+    fs.writeFileSync(moved, "#!/bin/sh\necho 'agy 1.6.0'\n", { mode: 0o755 });
+    process.env.LLV_ANTIGRAVITY_BIN = moved;
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(moved), version: null });
+
+    /* The command disappears after a check that found it. */
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    expect(await expiredCheck()).toMatchObject({ presence: "found", version: "1.5.17" });
+    fs.rmSync(agy);
+    expect(await shown()).toEqual({ cli: "missing", path: null, version: null });
+  } finally {
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
 test("retrying failed migrations requests one immediate reconciliation cycle", async () => {
   const registry = new AgentRegistry(path.join(SANDBOX, "retry-action-registry.json"));
   const conversation = registry.ensureConversation("codex", "/retry-now.jsonl", "source");

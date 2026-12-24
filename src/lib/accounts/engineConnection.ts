@@ -143,7 +143,7 @@ const CLI_PROBE_TIMEOUT_MS = 3_000;
 /** How long one check of a program's command answers for. */
 export const CLI_PROBE_TTL_MS = 60_000;
 type CliReport = CliInstall & { presence: CliPresence };
-const cliCache = new Map<CliProgram, { at: number; value: Promise<CliReport>; last?: CliReport }>();
+const cliCache = new Map<CliProgram, { at: number; value: Promise<CliReport>; last?: { binary: string; version: string | null } }>();
 
 const VERSION = /\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?/;
 
@@ -209,7 +209,7 @@ export function cliReport(program: CliProgram, { fresh = false, now = Date.now()
   const value = probeCliVersion(binary).then(({ presence, version }) => ({ presence, version, path: presence === "found" ? shownPath(program, binary) : null }));
   const entry = { at: now, value, last: cached?.last };
   cliCache.set(program, entry);
-  void value.then(report => { entry.last = report; });
+  void value.then(({ version }) => { entry.last = { binary, version }; });
   return value;
 }
 
@@ -228,18 +228,20 @@ export async function cliReports(options: CliCheckOptions = {}): Promise<CliRepo
   return Object.fromEntries(CLI_PROGRAMS.map((program, index) => [program, reports[index]])) as CliReports;
 }
 
-/** Serve the latest completed version while one check per program refines it.
-    On a cold read the filesystem supplies executable presence and path. */
+/** Answers without waiting for a check: the filesystem supplies presence and
+    path on every read, and the last completed check supplies the version while
+    the command still resolves to the binary it ran. One check per program
+    refines the version in the background. */
 export function currentCliReports(): CliReports {
   return Object.fromEntries(CLI_PROGRAMS.map(program => {
     void cliReport(program);
-    const last = cliCache.get(program)?.last;
-    if (last) return [program, last];
     const binary = binaryForProgram(program);
     const found = process.platform === "win32"
       ? (path.isAbsolute(binary) ? fs.existsSync(binary) : findAgentBinary(binary, { home: homeDirectory() }) !== null)
       : cliResolvable(binary);
-    return [program, { presence: found ? "found" : "missing", path: found ? shownPath(program, binary) : null, version: null }];
+    const last = cliCache.get(program)?.last;
+    return [program, { presence: found ? "found" : "missing", path: found ? shownPath(program, binary) : null,
+      version: found && last?.binary === binary ? last.version : null }];
   })) as CliReports;
 }
 

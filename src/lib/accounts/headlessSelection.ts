@@ -1,7 +1,7 @@
 import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime, quotaWindowExpired } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
-import { accountHasSpendableCredits, accountCreditGuardBlock } from "./creditPolicy";
+import { accountHasSpendableCredits, accountCreditGuardBlock, codexAccountSpendsCredits } from "./creditPolicy";
 import { currentObservation, liveFreshObservation } from "./accountProjection";
 
 const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
@@ -188,15 +188,19 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
  * hold compares `observedAt` with the reading that confirmed the hold, so an
  * aged copy of that reading never counts as new evidence of capacity. An
  * exhausted reading whose named reset has passed while it is still fresh keeps
- * that reset here, so a hold built from it ends at once.
+ * that reset here, so a hold built from it ends at once. `paidBalance` says
+ * whether work on the account could spend a paid balance nobody approved, and
+ * is absent when the reading carries no balance.
  */
 export function accountQuotaVerdict(observations: DurableQuotaObservation[], accountId: string, now = Date.now(),
-  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null } {
+  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null; paidBalance?: boolean } {
   const observation = observations.find((item) => item.accountId === accountId);
   const verdict = capacity(observation, now, model);
+  const credits = observation?.engine === "codex" ? observation.limits?.credits : undefined;
   return { capacity: verdict.kind, resetsAt: verdict.kind === "exhausted" ? verdict.resetsAt ?? verdict.passedResetsAt ?? null : null,
     observedAt: verdict.kind === "exhausted" && verdict.observedAt !== undefined
-      ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null };
+      ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null,
+    ...(credits ? { paidBalance: credits.hasCredits && !codexAccountSpendsCredits(accountId) } : {}) };
 }
 
 /**

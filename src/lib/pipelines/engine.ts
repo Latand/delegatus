@@ -10506,12 +10506,14 @@ function stageAccountBlocked(pipeline: Pipeline, attempt: PipelineStageAttempt, 
 
 /** Whether a hold has ended: its known reset passed, a reading newer than the
     one that confirmed it shows capacity, or a Codex subscription reading has
-    aged with nothing current behind it. A paid-credit guard keeps its exhausted
-    verdict at any age, and Claude work waits on its own account. */
+    aged with nothing current behind it. Age ends no hold on an account whose
+    last known balance is paid and not approved for spending: the provider can
+    say the limit is reached while the windows still show room, below the
+    paid-credit guard. Claude work waits on its own account. */
 function accountHoldEnded(engine: FlowEngine, hold: PipelineAccountHold, quota: ReturnType<typeof accountQuotaVerdict>, ports: PipelinePorts): boolean {
   const now = unixMs(ports.now());
   if (hold.resetsAt !== null && now >= hold.resetsAt * 1_000) return true;
-  if (engine === "codex" && quota.capacity === "unknown" && quota.observedAt && hold.observedAt
+  if (engine === "codex" && !(quota.paidBalance ?? hold.paidBalance) && quota.capacity === "unknown" && quota.observedAt && hold.observedAt
     && now - unixMs(hold.observedAt) > AUTO_BALANCE_FRESH_MS) return true;
   return quota.capacity === "available" && quota.observedAt !== null
     && (hold.observedAt === null || unixMs(quota.observedAt) > unixMs(hold.observedAt));
@@ -10533,7 +10535,8 @@ function recordAccountHold(attempt: PipelineStageAttempt, blocked: string | null
   const prior = suspension.hold;
   if (blocked === USAGE_GUARD_DETAIL && quota.capacity === "exhausted" && (!prior || quota.observedAt !== null
     && (prior.observedAt === null || unixMs(quota.observedAt) > unixMs(prior.observedAt)))) {
-    suspension.hold = { accountId, resetsAt: quota.resetsAt, observedAt: quota.observedAt };
+    suspension.hold = { accountId, resetsAt: quota.resetsAt, observedAt: quota.observedAt,
+      ...(quota.paidBalance ?? prior?.paidBalance ? { paidBalance: true as const } : {}) };
   }
   if (suspension.hold && accountHoldEnded(attempt.effectiveRole.engine, suspension.hold, quota, ports)) delete suspension.hold;
 }
