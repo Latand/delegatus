@@ -47,6 +47,7 @@ import { installedGateAdmissionEnv } from "@/lib/runtime/agentSignalSandbox";
 import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, waitForCpuPressure } from "@/lib/runtime/cpuPressure";
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
+import { plannedPublicationBudget } from "./plannedBudget";
 import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -2004,7 +2005,7 @@ async function publicationChangedPaths(pipeline: Pipeline, acceptedSha: string, 
  * Read metadata asynchronously, then recheck the accepted head before push.
  * Unknown scope reserves the larger finite budget; the hook still must judge
  * every selected check. Its base is origin/main, including on custom lanes. */
-async function publicationBudget(pipeline: Pipeline, acceptedSha: string, exec: ExecPort): Promise<{ ms: number; recheck: boolean }> {
+async function publicationBudget(pipeline: Pipeline, acceptedSha: string, exec: ExecPort, runtime: string | null): Promise<{ ms: number; recheck: boolean }> {
   return withViewerOperation("pipelines.evidence", () => performanceSpans.wait("controller.git-wait", async () => {
     try {
       if (!(await fs.promises.stat(path.join(pipeline.worktreeDir, "scripts/local-gate-tests.ts"))).isFile()) {
@@ -2017,7 +2018,16 @@ async function publicationBudget(pipeline: Pipeline, acceptedSha: string, exec: 
     const changed = await publicationChangedPaths(pipeline, acceptedSha, exec, DEFAULT_PIPELINE_BASE_BRANCH);
     const retryAfterDeadline = pipeline.publicationRecovery?.[acceptedSha]?.history
       .some(entry => entry.cause === "infrastructure-deadline") ?? false;
-    return { ms: publicationPushBudgetMs(changed, retryAfterDeadline), recheck: true };
+    // GitHub CI judges the checks there, and a retry already has the cap.
+    const plan = runtime === null || retryAfterDeadline ? null
+      : await plannedPublicationBudget(pipeline.worktreeDir, exec, runtime, { ...pipelinePublicationHookEnv(), LLV_GATE_PUSH_HEAD: acceptedSha });
+    if (plan?.overCap) await withDeliveryMutationAsync((tx) => {
+      const current = tx.get(pipeline.id);
+      if (!current?.delivery) return;
+      deliveryJournal(current, "recovery", plan.overCap!);
+      tx.put(current);
+    });
+    return { ms: publicationPushBudgetMs(changed, retryAfterDeadline, plan?.requiredMs), recheck: true };
   }));
 }
 
@@ -2875,7 +2885,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, si
      or is refused; any other push is the one it always was. The App's
      variables are spread over the hook environment, which removes the
      Viewer's own settings first. */
-  const budget = await publicationBudget(pipeline, acceptedSha, exec);
+  const budget = await publicationBudget(pipeline, acceptedSha, exec, ciDecides ? null : runtime);
   if (budget.recheck) {
     const current = await currentPipelineBranchHead(pipeline, exec);
     if (!current.ok) return current;

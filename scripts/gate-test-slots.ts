@@ -67,3 +67,26 @@ export class TestRunnerSlots {
     }
   }
 }
+
+const NESTED_FILE_WORKERS = 2;
+
+export const nestedComparisonFile = (file: string): boolean => {
+  const relative = file.split(path.sep).join("/");
+  if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
+  // These launch tests wait for a second Bun test process. Reserve its
+  // slot before the parent starts spending the test's wall-clock budget.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?|routing|terminalBudget)\.test\.ts$/.test(relative)) return true;
+  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
+    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
+    || relative === "src/lib/git/agentHistoryGuard.test.ts";
+};
+
+/** Limit fixtures that run their own test runners or repeatedly launch Git
+ * and its hooks. Ordinary files can still use the remaining workers. */
+export const nestedReservation = (cap: number) => Math.min(3, cap);
+export const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
+export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
+  const nested = files.filter(nestedComparisonFile).length;
+  if (nested && sharedPortable) return 1;
+  return Math.min(ceiling, files.length - nested + Math.min(nested, nestedWorkerLimit(runnerCap)));
+}

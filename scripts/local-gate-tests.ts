@@ -13,7 +13,8 @@ import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
-import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { claimDescendantTestSlots, comparisonFileWorkers, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, nestedComparisonFile, nestedReservation, nestedWorkerLimit, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+export { comparisonFileWorkers, nestedComparisonFile };
 
 export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
@@ -72,33 +73,11 @@ const BASELINE_FILE_WORKERS = 3;
  * in a stage holds one at a time beside the stage's worktree; a publication
  * step, whose TMPDIR is its own, may hold one per worker. */
 const stageComparison = (env: NodeJS.ProcessEnv) => /[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6}[\\/]tmp[\\/]?$/.test(env.TMPDIR ?? "");
-const NESTED_FILE_WORKERS = 2;
 
 /** Expand larger selections gradually. Head, baseline and confirmations
  * also share the comparison ceiling. */
 export function comparisonPhaseBudgetMs(fileCount: number): number {
   return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
-}
-
-export const nestedComparisonFile = (file: string): boolean => {
-  const relative = file.split(path.sep).join("/");
-  if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
-  // These launch tests wait for a second Bun test process. Reserve its
-  // slot before the parent starts spending the test's wall-clock budget.
-  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?|routing|terminalBudget)\.test\.ts$/.test(relative)) return true;
-  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
-    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
-    || relative === "src/lib/git/agentHistoryGuard.test.ts";
-};
-
-/** Limit fixtures that run their own test runners or repeatedly launch Git
- * and its hooks. Ordinary files can still use the remaining workers. */
-const nestedReservation = (cap: number) => Math.min(3, cap);
-const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
-export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
-  const nested = files.filter(nestedComparisonFile).length;
-  if (nested && sharedPortable) return 1;
-  return Math.min(ceiling, files.length - nested + Math.min(nested, nestedWorkerLimit(runnerCap)));
 }
 
 export const FLAKY_RERUNS = 3;
