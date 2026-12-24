@@ -1,5 +1,6 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import fs from "node:fs";
+import readline from "node:readline";
 
 import { claudeUserText } from "@/lib/claudeProtocolUser";
 import { numberValue, recordValue, stringValue } from "@/lib/scanner/json";
@@ -114,7 +115,9 @@ export function isTaskNotificationRecord(record: RecordLike): boolean {
 }
 
 const KILLED_WORK_OPENING = "background work you started was still running (";
-const KILLED_WORK_CLOSING = "). The restart stopped it with your previous process";
+/* Older continuations say the restart stopped the work; recovery now
+   leaves running commands in place. Both closings end the named work. */
+const KILLED_WORK_CLOSINGS = ["). The restart ended your previous process", "). The restart stopped it with your previous process"];
 const WAKEUP_NAME = "a scheduled wakeup";
 
 function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
@@ -124,9 +127,56 @@ function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): s
 /** The sentence of a continuation that tells an agent which of its background
     work a restart ended, by the names {@link verifiedBackgroundWork} gives. The
     fold reads the same sentence back as that work's end. */
-export function killedBackgroundWorkNotice(names: readonly string[]): string {
-  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSING},`
-    + " so its completion notice will not arrive: read its output, and re-run it if it did not finish.";
+export function killedBackgroundWorkNotice(names: readonly string[], descriptions: readonly string[] = []): string {
+  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]},`
+    + " so no completion notice will arrive. A background command was left running in place when nothing else held"
+    + " its old scope: read its output file or log, check whether its process still runs, and re-run it only if it"
+    + " ended without a result. A monitor or a scheduled wakeup ended with the process."
+    + (descriptions.length > 0 ? ` What they were: ${descriptions.join("; ")}.` : "");
+}
+
+const MAX_DESCRIPTION_CHARS = 200;
+
+/** What the named background work was, one entry per task the transcript
+    explains: the description its tool call carried, or its command line where
+    it carried none. A task whose records cannot be found is left out; the
+    notice still names it. Read once, when a cut is reported. */
+export async function backgroundWorkDescriptions(transcriptPath: string, names: readonly string[]): Promise<string[]> {
+  const nameById = new Map(names.flatMap(name => {
+    const id = /^(?:background task|monitor) (\S+)$/.exec(name)?.[1];
+    return id ? [[id, name] as const] : [];
+  }));
+  const scan = async (needles: string[], visit: (record: RecordLike) => void) => {
+    const lines = readline.createInterface({ input: fs.createReadStream(transcriptPath, "utf8"), crlfDelay: Infinity });
+    try {
+      for await (const line of lines) {
+        if (!needles.some(needle => line.includes(needle))) continue;
+        try { visit(recordValue(JSON.parse(line)) ?? {}); } catch { /* A torn line explains nothing. */ }
+      }
+    } finally { lines.close(); }
+  };
+  if (nameById.size === 0) return [];
+  const nameByCall = new Map<string, string>();
+  const described = new Map<string, string>();
+  try {
+    // The result names the task and its call; the call, written earlier, describes it.
+    await scan([...nameById.keys()], record => {
+      const result = recordValue(record.toolUseResult);
+      const name = nameById.get(stringValue(result?.backgroundTaskId) ?? stringValue(result?.taskId) ?? "");
+      const call = stringValue(contentParts(record).find(part => part.type === "tool_result")?.tool_use_id);
+      if (name && call && !nameByCall.has(call)) nameByCall.set(call, name);
+    });
+    if (nameByCall.size > 0) await scan([...nameByCall.keys()], record => {
+      if (record.type !== "assistant") return;
+      for (const part of contentParts(record)) {
+        const name = nameByCall.get(stringValue(part.id) ?? "");
+        const input = recordValue(part.input);
+        const text = (stringValue(input?.description) ?? stringValue(input?.command) ?? "").replace(/\s+/g, " ").trim();
+        if (part.type === "tool_use" && name && text) described.set(name, text.slice(0, MAX_DESCRIPTION_CHARS));
+      }
+    });
+  } catch { return []; }
+  return names.flatMap(name => described.has(name) ? [`${name} was "${described.get(name)}"`] : []);
 }
 
 /** The work a prompt reports as ended by a restart: task ids, and whether the
@@ -138,8 +188,11 @@ function killedBackgroundWork(text: string): { ids: string[]; wakeup: boolean } 
     const opening = text.indexOf(KILLED_WORK_OPENING, from);
     if (opening < 0) return found;
     const start = opening + KILLED_WORK_OPENING.length;
-    const closing = text.indexOf(KILLED_WORK_CLOSING, start);
-    if (closing < 0) return found;
+    const closing = Math.min(...KILLED_WORK_CLOSINGS.map(candidate => {
+      const index = text.indexOf(candidate, start);
+      return index < 0 ? Infinity : index;
+    }));
+    if (closing === Infinity) return found;
     for (const name of text.slice(start, closing).split(", ")) {
       if (name === WAKEUP_NAME) found.wakeup = true;
       const id = name.match(/^(?:background task|monitor) (\S+)$/)?.[1];

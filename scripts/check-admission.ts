@@ -24,7 +24,7 @@ export function checkCapacity(env: Readonly<Record<string, string | undefined>> 
   return Math.max(1, cores - headroom);
 }
 
-type Row = { seq: number; owner: string; capacity: number; held: number; lineage: string };
+type Row = { seq: number; owner: string; capacity: number; held: number; lineage: string; resuming: number };
 type Observer = { status: typeof cpuOwnerStatus; exited: typeof cpuOwnerExited };
 
 export class CheckAdmissionOwnerExitedError extends Error {
@@ -45,14 +45,14 @@ export class CheckAdmission {
       this.db.exec(`CREATE TABLE IF NOT EXISTS checks (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT UNIQUE NOT NULL,
         capacity INTEGER NOT NULL CHECK(capacity > 0), held INTEGER NOT NULL DEFAULT 0,
-        lineage TEXT NOT NULL DEFAULT '[]'
+        lineage TEXT NOT NULL DEFAULT '[]', resuming INTEGER NOT NULL DEFAULT 0
       )`);
-      // Old launchers continue to write the same owner and default lineage.
+      // Old launchers continue to write the same owner and the defaults.
       // Serialize the probe and ALTER together across concurrent upgrades.
       this.db.transaction(() => {
-        if (!this.db.query<{ name: string }, []>("PRAGMA table_info(checks)").all().some(row => row.name === "lineage")) {
-          this.db.exec("ALTER TABLE checks ADD COLUMN lineage TEXT NOT NULL DEFAULT '[]'");
-        }
+        const columns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(checks)").all().map(row => row.name));
+        if (!columns.has("lineage")) this.db.exec("ALTER TABLE checks ADD COLUMN lineage TEXT NOT NULL DEFAULT '[]'");
+        if (!columns.has("resuming")) this.db.exec("ALTER TABLE checks ADD COLUMN resuming INTEGER NOT NULL DEFAULT 0");
       }).immediate();
     } catch (error) { this.db.close(); throw error; }
   }
@@ -64,7 +64,10 @@ export class CheckAdmission {
     return status === "dead" || exited ? "dead" : status;
   }
 
-  claim(owner: ProcessIdentity, capacity: number, lineage: readonly ProcessIdentity[] = []): boolean {
+  /** `resuming` marks a worker that already ran and stands stopped after
+   * lending its permit. Its own deadlines keep counting while it waits, so it
+   * goes before workers that have not started. */
+  claim(owner: ProcessIdentity, capacity: number, lineage: readonly ProcessIdentity[] = [], resuming = false): boolean {
     if (!owner.startIdentity || !owner.bootEpoch || !Number.isSafeInteger(capacity) || capacity < 1) throw new Error("check admission needs a verified owner and positive capacity");
     const identity = JSON.stringify(owner);
     return this.db.transaction(() => {
@@ -84,18 +87,19 @@ export class CheckAdmission {
       if (!own) {
         // Even an ignored AUTOINCREMENT insert writes sqlite_sequence.
         // Register once under the same writer lock used for reclamation.
-        own = this.db.query<Row, [string, number, string]>(
-          "INSERT INTO checks(owner, capacity, lineage) VALUES (?, ?, ?) RETURNING seq, owner, capacity, held, lineage",
-        ).get(identity, capacity, JSON.stringify(lineage))!;
+        own = this.db.query<Row, [string, number, string, number]>(
+          "INSERT INTO checks(owner, capacity, lineage, resuming) VALUES (?, ?, ?, ?) RETURNING seq, owner, capacity, held, lineage, resuming",
+        ).get(identity, capacity, JSON.stringify(lineage), resuming ? 1 : 0)!;
         rows.push(own);
       }
       // A stricter concurrent caller cannot be overridden by a sibling's env.
       const limit = Math.min(...rows.map(row => row.capacity));
       let free = limit - rows.filter(row => row.held).length;
-      // Reserve every available permit in FIFO order in this transaction.
+      // Reserve every available permit in this transaction: stopped workers
+      // first, then FIFO order.
       // Peers observe their own durable grant on their next poll; an unknown
       // waiter stays queued until its identity can be positively verified.
-      for (const row of rows) {
+      for (const row of [...rows].sort((a, b) => b.resuming - a.resuming || a.seq - b.seq)) {
         if (free <= 0) break;
         if (row.held || !eligible.has(row.owner)) continue;
         this.db.query("UPDATE checks SET held = 1 WHERE seq = ?").run(row.seq);
@@ -104,6 +108,13 @@ export class CheckAdmission {
       }
       return own.held === 1;
     }).immediate();
+  }
+
+  /** Hand a held permit to one waiter. The caller owns the write transaction
+   * and has verified both. No unrelated waiter can take the permit between. */
+  lend(owner: ProcessIdentity, waiter: ProcessIdentity): void {
+    this.cancel(owner);
+    this.db.query("UPDATE checks SET held = 1 WHERE owner = ?").run(JSON.stringify(waiter));
   }
 
   bind(owner: ProcessIdentity, child: ProcessIdentity): void {

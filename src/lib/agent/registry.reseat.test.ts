@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { emptyLaunchProfile, type ProviderReceipt, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { AgentRegistry, type AgentRegistrySqliteMode, type ConversationObservation } from "./registry";
@@ -457,6 +458,7 @@ test("an explicit account pin stays outside an active engine drain while an unpi
   if (settled.kind !== "settled") throw new Error("expected fallback launch settlement");
 
   store.setEngineRouting("codex", "next-selected");
+  recordFullAccount(store, "codex", "reselected");
   expect(store.requestConversationMigrationToActiveAccount(settled.conversation.id).migration).toMatchObject({
     targetId: "next-selected",
   });
@@ -466,6 +468,8 @@ for (const mode of ["off", "sqlite"] as const) {
   test(`${mode === "off" ? "JSON" : "SQLite"}: a settling launch keeps the account the pool chose for its own first message, and nothing else does (#2051)`, () => {
     const store = new AgentRegistry(registryFile(), undefined, undefined, { sqliteMode: mode });
     store.setEngineRouting("codex", "routed");
+    /* Without room on its account, only the launch's own choice holds a message there. */
+    recordFullAccount(store, "codex", "pooled");
     const launch = (name: string) => {
       const begun = beginLegacySpawnFixture(store, {
         engine: "codex",

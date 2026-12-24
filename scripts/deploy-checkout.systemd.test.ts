@@ -181,8 +181,8 @@ async function exercise(testCase: Case) {
     if (testCase === "crash") {
       await until(() => fs.existsSync(request) || fs.existsSync(file("trial")));
       const ownedLauncher = originalMembers.find(entry => entry.pid === originalRecord.launcher.pid);
-      if (!ownedLauncher || processIdentityStatus(ownedLauncher) !== "alive") throw new Error("fixture launcher identity changed");
-      process.kill(ownedLauncher.pid, "SIGKILL");
+      if (ownedLauncher && processIdentityStatus(ownedLauncher) === "alive") process.kill(ownedLauncher.pid, "SIGKILL");
+      else throw new Error("fixture launcher identity changed");
     }
     const status = path.join(path.dirname(resultPath), "status.json");
     const verdict = await until(() => read(status).phase === "finished" ? read(resultPath) : false, 140_000);

@@ -234,6 +234,7 @@ test("a timestamp collision requests audio recovery instead of removing a distin
     { text: "Hel", start_ms: 0, end_ms: 100, is_final: true },
     { text: "lo", start_ms: 0, end_ms: 100, is_final: true }, { text: "<end>", is_final: true },
   ] }))!;
+  expect(update).toMatchObject({ identityBranch: "token-range", recoveryEndMs: 100 });
   expect(update.error).toBe("Soniox token identity is ambiguous"); expect(update.commit).toBe("");
 });
 

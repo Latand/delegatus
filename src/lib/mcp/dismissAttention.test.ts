@@ -205,6 +205,58 @@ test.each(["off", "sqlite"] as const)("only the owner and the recipient Legatus 
   } finally { registry.close(); }
 });
 
+test.each(["off", "sqlite"] as const)("the seat a rotation designated acknowledges its predecessor's unconfirmed deliveries; nobody else does (%s)", async mode => {
+  const at = "2026-12-16T21:43:00.000Z";
+  const filename = path.join(sandbox, "registry.json");
+  const registry = new AgentRegistry(filename, () => false, undefined, { sqliteMode: mode, now: () => Date.parse(at) });
+  try {
+    const predecessor = registry.ensureConversation("codex", path.join(sandbox, "predecessor.jsonl"), null);
+    const middle = registry.ensureConversation("claude", path.join(sandbox, "middle.jsonl"), null);
+    const successor = registry.ensureConversation("claude", path.join(sandbox, "successor.jsonl"), null);
+    const stranger = registry.ensureConversation("claude", path.join(sandbox, "stranger.jsonl"), null);
+    const foreignSeat = registry.ensureConversation("claude", path.join(sandbox, "foreign-seat.jsonl"), null);
+    const held = registry.holdDelivery(predecessor.id, "Handled on 15.12", "stale-card", "text", [], null, { operationId: "stale-card" });
+    registry.recordDeliveryOutcome(held.id, "failed", "confirmation timed out", "unverified");
+    const legatus = legatusProjectKey("fixture");
+    const revocations = [
+      { project: legatus, conversationId: predecessor.id, seatEpoch: 863, revokedAt: "2026-12-14T20:42:43.601Z", successorConversationId: middle.id },
+      { project: legatus, conversationId: middle.id, seatEpoch: 866, revokedAt: "2026-12-15T10:00:00.000Z", successorConversationId: successor.id },
+    ];
+    const rotationRecord = () => ({ revocations, revoked: new Set([predecessor.id, middle.id] as string[]),
+      activeSeat: (project: string) => project === legatus ? { conversationId: successor.id } : project === "foreign" ? { conversationId: foreignSeat.id } : null });
+    const seats = [
+      { conversationId: successor.id, project: legatus, path: null },
+      { conversationId: foreignSeat.id, project: "foreign", path: null },
+    ];
+    const service = (conversationId: string, authorizedSeats = () => seats) => serviceAs({ kind: "worker", conversationId, role: "orchestrator" },
+      world(), new MemoryMcpReceiptStore(), { authorizedSeats, rotationRecord, unconfirmedDeliveryRegistry: () => registry });
+    const read = { clientRequestId: "review-predecessor", target: { kind: "unconfirmed-delivery", conversationId: predecessor.id } };
+    const acknowledge = { clientRequestId: "acknowledge-predecessor", target: { ...read.target, operationId: "stale-card" } };
+    const before = registry.unconfirmedDeliveryOwners(predecessor.id);
+    // A seat of another project, a conversation that holds no seat, and the
+    // designated successor stripped of its seat are all refused, with nothing written.
+    for (const refused of [service(foreignSeat.id), service(stranger.id), service(successor.id, () => [seats[1]!])]) {
+      for (const args of [read, acknowledge]) {
+        expect(await refused.callTool("dismiss_attention", args)).toMatchObject({ ok: false, code: "DISMISS_NOT_PERMITTED" });
+      }
+    }
+    expect(registry.unconfirmedDeliveryOwners(predecessor.id)).toEqual(before);
+    // A chain recorded under another project gives the successor nothing either.
+    const crossProject = serviceAs({ kind: "worker", conversationId: successor.id, role: "orchestrator" }, world(), new MemoryMcpReceiptStore(),
+      { authorizedSeats: () => seats, unconfirmedDeliveryRegistry: () => registry,
+        rotationRecord: () => ({ ...rotationRecord(), revocations: revocations.map(entry => ({ ...entry, project: "foreign" })) }) });
+    expect(await crossProject.callTool("dismiss_attention", acknowledge)).toMatchObject({ ok: false, code: "DISMISS_NOT_PERMITTED" });
+    expect(registry.incomingDeliveryHealth(predecessor.id)?.uncertain).toBe(1);
+
+    const heir = service(successor.id);
+    expect(await heir.callTool("dismiss_attention", read)).toMatchObject({ ok: true, total: 1, rows: [{ operationId: "stale-card" }] });
+    expect(await heir.callTool("dismiss_attention", acknowledge)).toMatchObject({ ok: true, changed: true,
+      acknowledgement: { at, by: { kind: "seat", conversationId: successor.id } } });
+    expect(registry.incomingDeliveryHealth(predecessor.id)?.uncertain).toBe(0);
+    expect(registry.heldDeliveryById(held.id)?.state).toBe("failed");
+  } finally { registry.close(); }
+});
+
 test("a replay of the same clientRequestId answers the first result and writes one record", async () => {
   const state = world();
   const receipts = new MemoryMcpReceiptStore();

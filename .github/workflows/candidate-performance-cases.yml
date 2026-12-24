@@ -79,7 +79,7 @@ jobs:
           test -x "$chrome"
           printf 'CHROME_BIN=%s\n' "$chrome" >> "$GITHUB_ENV"
           { bun --revision; node --version; "$chrome" --version; } | tee "$EVIDENCE/tools.txt"
-          bun install --frozen-lockfile
+          node scripts/ci-install.mjs
       - name: Build the production Viewer
         env:
           HOME: ${{ runner.temp }}/candidate-build/home

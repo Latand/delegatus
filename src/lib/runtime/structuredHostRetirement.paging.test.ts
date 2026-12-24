@@ -394,3 +394,58 @@ test("scope retirement keeps a surviving descendant and never reconciles a parti
   expect(result.remaining).toEqual([`codex:${session(1)}`]);
   expect(result.signals).toMatchObject([{ id: "host-retirement", actionable: true }]);
 });
+
+test("a gone host's still-loaded scope is stopped only where the retirement verdict passes for its row", async () => {
+  const result = await sweep(root(), "gone-scope-leftover");
+  const unit = (index: number) => `delegatus-agent-fixture-${index}.scope`;
+  expect(result.attempted).toEqual([]);
+  expect(result.scopesStopped).toEqual([unit(1), unit(5), unit(6)]);
+  expect(result.report.scopesStopped).toEqual([1, 5, 6].map(index => ({
+    key: `codex:${session(index)}`, conversationId: `conversation_fixture_${index}`, unit: unit(index), tasks: 7,
+  })));
+  expect(result.report.gone.map((row: { key: string }) => row.key)).toEqual([1, 5, 6].map(index => `codex:${session(index)}`));
+  // Live work keeps the scope: an open turn, a seat and an activity flag.
+  expect(result.report.failed.map((row: { key: string; error: string }) => [row.key, row.error])).toEqual([
+    [`codex:${session(2)}`, "host already exited; cleanup failed: agent scope is still loaded; its leftover processes were kept: verdict turn-settled: turn busy-turn is in flight"],
+    [`codex:${session(3)}`, expect.stringMatching(/^host already exited; cleanup failed: agent scope is still loaded; its leftover processes were kept: verdict seat-free: /)],
+    [`codex:${session(4)}`, "host already exited; cleanup failed: agent scope is still loaded; its leftover processes were kept: verdict no-active-flags: the host is flagged protected"],
+  ]);
+  expect(result.remaining).toEqual([2, 3, 4].map(index => `codex:${session(index)}`));
+  // The census reports what the sweep kept; one sighting of an unrecorded scope is a launch in progress.
+  expect(result.report.leftoverScopes).toEqual([2, 3, 4].map(index => ({
+    unit: unit(index), tasks: 5, reason: "agent-ended", key: `codex:${session(index)}`, conversationId: `conversation_fixture_${index}`,
+  })));
+  expect(result.historyIntact).toBe(true);
+});
+
+test("a released host's leftover scope is stopped before its row retires", async () => {
+  const result = await sweep(root(), "scope-curator-release-leftover");
+  expect(result.terminationErrors).toEqual(["scope retirement target changed: verdict host-idle-or-dead: the host status is unhosted"]);
+  expect(result.scopesStopped).toEqual(["delegatus-agent-fixture-1.scope"]);
+  expect(result.report.scopesStopped).toMatchObject([{ key: `codex:${session(1)}`, unit: "delegatus-agent-fixture-1.scope", tasks: 7 }]);
+  expect(result.report.failed).toEqual([]);
+  expect(result.report.retired).toMatchObject([{ key: `codex:${session(1)}`, via: "runtime" }]);
+  expect(result.report.leftoverScopes).toEqual([]);
+  expect(result.remaining).toEqual([]);
+  expect(result.signals).toEqual([]);
+  expect(result.historyIntact).toBe(true);
+});
+
+for (const [scenario, reason] of [
+  ["refused", "fixture scope stop refused"],
+  ["claim", "host custody changed"],
+]) test(`a leftover scope whose stop is ${scenario === "claim" ? "no longer authorized" : "refused"} keeps its custody and reaches the seat`, async () => {
+  const result = await sweep(root(), `scope-curator-release-leftover-${scenario}`);
+  expect(result.scopesStopped).toEqual([]);
+  expect(result.report.scopesStopped).toBeUndefined();
+  expect(result.report.failed).toMatchObject([{ key: `codex:${session(1)}`,
+    error: `host already exited; cleanup failed: agent scope is still loaded; its leftover processes were kept: ${reason}` }]);
+  expect(result.remaining).toEqual([`codex:${session(1)}`]);
+  expect(result.report.leftoverScopes).toEqual([{ unit: "delegatus-agent-fixture-1.scope", tasks: 5, reason: "agent-ended",
+    key: `codex:${session(1)}`, conversationId: "conversation_fixture_1" }]);
+  expect(result.signals).toMatchObject([
+    { id: "host-retirement", actionable: true },
+    { id: "agent-scope-leftovers", actionable: true,
+      label: expect.stringContaining("delegatus-agent-fixture-1.scope 5 tasks, agent exited") },
+  ]);
+});

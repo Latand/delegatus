@@ -64,7 +64,7 @@ if (process.argv[2] === "--legacy-copy-tick") {
   Date.now = () => Number(process.argv[3]);
   const live = process.argv[4];
   const report = await runTemporaryDataSweep({
-    scan: () => ({ ownNamespace: null, processes: live ? [{ pid: 41, namespace: null, stamped: false, paths: [live] }] : [] }),
+    scan: () => ({ ownNamespace: null, processes: live ? [{ pid: 41, namespace: null, stamped: false, cwd: live, paths: [live] }] : [] }),
     containerReferences: async () => true,
   }, { ...process.env, LLV_TEMP_SWEEP: "on" });
   process.stdout.write(JSON.stringify(report));
@@ -118,14 +118,15 @@ if (process.argv[2] === "--production-report") {
     });
   }
   const report = await runAttemptTempSweep({ scan: () => {
-    const processes = live ? [{ pid: 41, namespace: null, stamped: false, paths: [live] }] : [];
+    const processes = live ? [{ pid: 41, namespace: null, stamped: false, cwd: live, paths: [live] }] : [];
     if (Number.isSafeInteger(heldPid) && heldPid > 0) {
       const base = `/proc/${heldPid}`;
       const fd = fs.readdirSync(path.join(base, "fd")).flatMap(name => {
         try { const file = fs.readlinkSync(path.join(base, "fd", name)); return path.isAbsolute(file) ? [file] : []; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return []; }
       });
-      processes.push({ pid: heldPid, namespace: null, stamped: false, paths: [fs.readlinkSync(path.join(base, "cwd")), ...fd] });
+      const cwd = fs.readlinkSync(path.join(base, "cwd"));
+      processes.push({ pid: heldPid, namespace: null, stamped: false, cwd, paths: [cwd, ...fd] });
     }
     return { ownNamespace: null, processes };
   },

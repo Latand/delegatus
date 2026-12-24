@@ -1,3 +1,4 @@
+import { CLAUDE_ALIAS_RELEASES, type ClaudeLaunchModel } from "@/lib/agent/models";
 import usageEstimates from "./usageEstimates.json";
 import { addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
 
@@ -13,7 +14,7 @@ import { addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsa
 
 export const PRICE_TABLE_DATE = usageEstimates.prices.reduce((latest, row) => row.date > latest ? row.date : latest, "");
 export const PRICE_SOURCES = [...new Set(usageEstimates.prices.map(row => usageEstimates.sources[row.source as keyof typeof usageEstimates.sources]))]
-  .flatMap(source => "url" in source ? [source.url] : []);
+  .flatMap(source => "url" in source && "name" in source ? [{ name: source.name, url: source.url }] : []);
 
 /** Dollars per million tokens. `cacheWrite1h` is the one-hour cache write. */
 export interface TokenRate { input: number; cacheRead: number; cacheWrite: number; cacheWrite1h: number; output: number }
@@ -47,8 +48,14 @@ export function priceTier(tier: string | null | undefined): PriceTier | null {
   }
 }
 
-/** A dated snapshot id (`claude-haiku-4-5-20251001`) prices as its model. */
-export const modelKey = (model: string) => model.trim().toLowerCase().replace(/-\d{8}$/, "");
+/** Only exact launch aliases, dated snapshots and Copilot's dotted spelling of
+ * a Claude version (`claude-haiku-4.5`) resolve to a release.
+ * An unfamiliar version must never inherit its family's current rate. */
+export function modelKey(model: string): string {
+  const id = model.trim().toLowerCase();
+  if (Object.hasOwn(CLAUDE_ALIAS_RELEASES, id)) return CLAUDE_ALIAS_RELEASES[id as ClaudeLaunchModel];
+  return id.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "").replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2");
+}
 
 const TIMELINES = new Map<string, Array<(typeof usageEstimates.prices)[number]>>();
 for (const row of usageEstimates.prices) {
