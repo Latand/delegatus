@@ -731,6 +731,8 @@ export type PipelineStageAttempt = {
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
   settlementAdmissionRetry?: { retryAt: string; failures: number };
+  /** A refused call stays counted until its original receipt is reconciled. */
+  snapshotLaunchRetry?: { failures: number; requestKey: string; requestIndex: number; receiptPending?: true };
   spawnInterruptionRetry?: { retryAt: string; failures: number };
   /** The one verdict the controller asked this attempt for (#1756). Written
       when a completed turn carried no verdict the reader could accept:
