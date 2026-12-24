@@ -286,6 +286,239 @@ describe("voice timers", () => {
   }, 300_000);
 });
 
+describe("projects sheet system line", () => {
+  /* The phone's visible page: a bottom address bar leaves 720 of 956 and 640 of 844; one size between them. */
+  const sheets = [{ width: 440, height: 720 }, { width: 415, height: 680 }, { width: 390, height: 640 }] as const;
+  const gib = 2 ** 30;
+  const readings = {
+    sessions: [],
+    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 1.5 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
+    viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
+    servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
+    memoryPressure: { tmp: { usedBytes: 2 * gib, totalBytes: 8 * gib, tmpfs: true }, at: "2026-11-30T10:00:00Z", episode: null, reasons: [], swapWarnPercent: 80, tmpWarnBytes: 4e9 },
+  };
+
+  /* The team install is the operator's shape (switcher and a heading per workspace); the chosen
+     workspace drops the headings; the solo install has neither switcher nor headings. */
+  const scenes = [
+    { name: "all-spaces", query: "scenario=workspaces-sheet" },
+    { name: "one-space", query: "scenario=workspaces-sheet&ws=research" },
+    { name: "solo", query: "scenario=projects-sheet" },
+  ] as const;
+
+  browserTest("the list takes the sheet, the system block is one line that opens and folds", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "projects-sheet");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveFixture({ "/api/resources": readings, "/api/projects/directories": { dirs: ["/projects/atlas", "/projects/ledger"] } });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, env: sockets.env, args: ["--no-sandbox"] });
+    const failures: string[] = [];
+    const measured: Array<Record<string, unknown>> = [];
+
+    /* What the sheet shows where it rests: the block's height, the whole project rows, and whether any text in the block is cut. */
+    const read = (page: Page) => page.locator('[data-mobile2-sheet="projects"]').evaluate((sheet) => {
+      const body = sheet.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+      const block = sheet.querySelector<HTMLElement>("[data-resources-footer]")!;
+      const edges = body.getBoundingClientRect();
+      const box = block.getBoundingClientRect();
+      const rows = [...body.querySelectorAll<HTMLElement>("[data-mobile2-project-row]")].map((row) => row.getBoundingClientRect());
+      const whole = rows.filter((row) => row.top >= edges.top - 0.5 && row.bottom <= Math.min(edges.bottom, box.top, innerHeight) + 0.5).length;
+      const cut: string[] = [];
+      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!(node.textContent ?? "").trim() || node.parentElement!.closest("[data-resources-readings], [data-resources-panel]")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = range.getBoundingClientRect();
+        const holder = node.parentElement!;
+        if (rect.left < -0.5 || rect.right > innerWidth + 0.5 || rect.bottom > innerHeight + 0.5 || holder.scrollWidth > holder.clientWidth + 1) cut.push(node.textContent!);
+      }
+      /* The line stands on the rows' edges. */
+      const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+      const icon = row.firstElementChild!.getBoundingClientRect();
+      const status = row.lastElementChild!.getBoundingClientRect();
+      const line = block.querySelector<HTMLElement>("[data-resources-fold]")!;
+      const inset = {
+        left: line.querySelector("span > span")!.getBoundingClientRect().left - icon.left,
+        right: status.right - line.lastElementChild!.getBoundingClientRect().right,
+      };
+      return {
+        inset,
+        block: box.height, under: box.bottom - edges.bottom, bottom: innerHeight - box.bottom, rows: rows.length, whole, cut,
+        body: edges.height, sideways: body.scrollWidth - body.clientWidth, text: (block.textContent ?? "").replace(/\s+/g, " "),
+      };
+    });
+
+    /* How far the dot's middle stands from the middle of the digits beside it, read off the
+       painted line: glyphs snap to device pixels, which the layout boxes do not show. */
+    const dotOffset = async (page: Page) => {
+      const line = page.locator('[data-mobile2-sheet="projects"] [data-resources-fold]');
+      const painted = (await line.screenshot()).toString("base64");
+      return line.evaluate(async (line, data) => {
+        const image = new Image();
+        image.src = `data:image/png;base64,${data}`;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width; canvas.height = image.height;
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const box = line.getBoundingClientRect();
+        const scale = image.width / box.width;
+        const ground = context.getImageData(1, Math.round(4 * scale), 1, 1).data;
+        const middle = (element: Element) => {
+          const rect = element.getBoundingClientRect();
+          const width = Math.round(rect.width * scale);
+          const pixels = context.getImageData(Math.round((rect.left - box.left) * scale), 0, width, image.height).data;
+          const inked: number[] = [];
+          /* The first rows hold the line's top border. */
+          for (let y = Math.round(3 * scale); y < image.height; y += 1) {
+            for (let x = 0; x < width; x += 1) {
+              const at = (y * width + x) * 4;
+              if (Math.abs(pixels[at]! - ground[0]!) + Math.abs(pixels[at + 1]! - ground[1]!) + Math.abs(pixels[at + 2]! - ground[2]!) > 90) { inked.push(y); break; }
+            }
+          }
+          return (inked[0]! + inked.at(-1)! + 1) / 2 / scale;
+        };
+        const digits = [...line.children].find((child) => child.textContent!.startsWith("RAM"))!;
+        return middle(line.querySelector("[data-resources-attention]")!) - middle(digits);
+      }, painted);
+    };
+
+    try {
+      for (const viewport of sheets) for (const scene of scenes) {
+        for (const lang of ["en", "uk"] as const) for (const theme of SCHEMES) {
+          const tag = `${viewport.width}x${viewport.height}-${scene.name}-${lang}-${theme}`;
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}/?overview=1&${scene.query}`,
+            viewport, theme, lang, "reduce", true, 2, new Date("2026-11-30T10:00:01Z"));
+          const fail = (what: string) => failures.push(`${tag}: ${what}`);
+          try {
+            /* The operator has long since seen the long-press hint. */
+            await page.evaluate(() => localStorage.setItem("llv:project-menu-hint:v1", "seen"));
+            await page.locator('[data-mobile2-open="projects"]').first().click();
+            const sheet = page.locator('[data-mobile2-sheet="projects"]');
+            await sheet.locator("[data-resources-footer]").waitFor();
+            await sheet.locator("[data-mobile2-project-row]").nth(4).waitFor();
+            await page.screenshot({ path: path.join(out, `${tag}-folded.png`) });
+            const folded = await read(page);
+            const dotOff = await dotOffset(page);
+            measured.push({ tag, state: "folded", ...folded, dotOff });
+            if (folded.block > 44.5) fail(`the system block takes ${folded.block} px`);
+            if (folded.under > 44.5) fail(`${folded.under} px of the sheet lie under the list`);
+            if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
+            if (Object.values(folded.inset).some((off) => Math.abs(off) > 1)) fail(`the line is off the rows' edges: ${JSON.stringify(folded.inset)}`);
+            if (!(Math.abs(dotOff) <= 1)) fail(`the dot stands ${dotOff} px off the middle of the text`);
+            if (folded.cut.length) fail(`cut in the block: ${folded.cut.join(" | ")}`);
+            for (const word of [translate(lang, "rail.footerLabel"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
+            if (folded.text.includes("/tmp")) fail("the folded block shows the full readings");
+            const line = sheet.locator("[data-resources-fold]");
+            if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
+            if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
+            const dot = line.locator("[data-resources-attention]");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for the priority warning");
+
+            /* The end of the list stands whole above the line. */
+            await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
+            const end = await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => ({
+              bottom: body.lastElementChild!.getBoundingClientRect().bottom,
+              edge: Math.min(body.getBoundingClientRect().bottom, body.parentElement!.querySelector("[data-resources-footer]")!.getBoundingClientRect().top),
+            }));
+            if (end.bottom > end.edge + 0.5) fail(`the last row ends ${end.bottom - end.edge} px behind the line`);
+            await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = 0; });
+
+            await line.tap();
+            const open = sheet.locator("[data-resources-readings]");
+            await open.waitFor();
+            if (await line.getAttribute("aria-expanded") !== "true") fail("the line does not say it is open");
+            await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+            const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
+            for (const word of ["RAM", "CPU", "Swap", "Delegatus", "/tmp", translate(lang, "resources.priorityViewer"), translate(lang, "resources.priorityAgents"), translate(lang, "resources.priorityWarning")]) {
+              if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            }
+            /* The last words of the block come into view by scrolling the readings alone. */
+            await open.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+            await page.screenshot({ path: path.join(out, `${tag}-open-end.png`) });
+            const reach = await sheet.evaluate((sheet) => {
+              const hit = (element: Element | null) => {
+                if (!element) return false;
+                const rect = element.getBoundingClientRect();
+                return rect.top >= -0.5 && rect.bottom <= innerHeight + 0.5 && element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+              };
+              const readings = sheet.querySelector<HTMLElement>("[data-resources-readings]")!.getBoundingClientRect();
+              const body = sheet.querySelector<HTMLElement>("[data-mobile2-sheet-body]")!;
+              /* Every name starts where the row icons do; every meter and value ends where the row statuses do. */
+              const row = body.querySelector<HTMLElement>("[data-mobile2-project]")!;
+              const left = row.firstElementChild!.getBoundingClientRect().left;
+              const right = row.lastElementChild!.getBoundingClientRect().right;
+              const off = [...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-line]")].flatMap((meter) => [
+                meter.firstElementChild!.getBoundingClientRect().left - left,
+                meter.lastElementChild!.getBoundingClientRect().right - right,
+              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] :is([data-service-priority], [data-meter-note])")].map((text) => text.getBoundingClientRect().left - left));
+              return {
+                edges: off.length ? Math.max(...off.map(Math.abs)) : null,
+                close: hit(sheet.querySelector("[data-mobile2-close]")),
+                line: hit(sheet.querySelector("[data-resources-fold]")),
+                list: body.getBoundingClientRect().height,
+                first: hit(body.querySelector("[data-mobile2-project]")),
+                warningEnd: [...sheet.querySelectorAll("[data-resources-readings] [data-memory-pressure]")].every((block) => block.getBoundingClientRect().bottom <= readings.bottom + 0.5),
+              };
+            });
+            measured.push({ tag, state: "open", ...reach });
+            if (reach.edges === null || reach.edges > 1) fail(`the open readings stand ${reach.edges} px off the rows' edges`);
+            if (!reach.close || !reach.line || !reach.first) fail(`out of reach with the readings open: ${JSON.stringify(reach)}`);
+            if (reach.list < 88) fail(`the open readings leave the list ${reach.list} px`);
+            if (!reach.warningEnd) fail("the end of the readings cannot be scrolled into view");
+
+            /* The agent hosts stay one tap away, inside the open readings. */
+            await open.evaluate((element) => { element.scrollTop = 0; });
+            await open.locator("button[aria-expanded]").first().tap();
+            const panel = sheet.locator("[data-resources-panel]");
+            await panel.waitFor();
+            const hosts = await panel.evaluate((element) => { const rect = element.getBoundingClientRect(); return rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth; });
+            if (!hosts) fail("the agent sessions panel leaves the screen");
+            await panel.getByRole("button", { name: translate(lang, "resources.close"), exact: true }).tap();
+            await panel.waitFor({ state: "detached" });
+
+            await line.tap();
+            await open.waitFor({ state: "detached" });
+            if (await line.getAttribute("aria-expanded") !== "false") fail("a second tap does not fold");
+            /* Closed while open, the sheet comes back folded. */
+            await line.tap();
+            await open.waitFor();
+            await sheet.locator("[data-mobile2-close]").tap();
+            await sheet.waitFor({ state: "detached" });
+            await page.locator('[data-mobile2-open="projects"]').first().click();
+            await sheet.locator("[data-resources-fold]").waitFor();
+            if (await open.count() !== 0) fail("the sheet reopened with the readings open");
+            /* The folder picker still comes whole into the taller list. Where it rests on
+               opening is recorded; scrolling it there on open is the picker's own case. */
+            await sheet.locator("[data-mobile2-project-create]").click();
+            await sheet.locator("[data-mobile2-project-existing-toggle]").click();
+            await sheet.locator("[data-directory-trigger]").click();
+            const option = sheet.locator('[data-directory-option="/projects/ledger"]');
+            await option.waitFor();
+            const edges = () => option.evaluate((element) => {
+              const popup = element.closest('[role="listbox"]')!.parentElement!.getBoundingClientRect();
+              const body = element.closest("[data-mobile2-sheet-body]")!.getBoundingClientRect();
+              return { above: popup.top - body.top, below: body.bottom - popup.bottom };
+            });
+            const opened = await edges();
+            await option.evaluate((element) => element.closest('[role="listbox"]')!.parentElement!.scrollIntoView({ block: "nearest" }));
+            const picker = await edges();
+            await page.screenshot({ path: path.join(out, `${tag}-folder-picker.png`) });
+            measured.push({ tag, state: "folder-picker", opened, ...picker });
+            if (picker.above < -0.5 || picker.below < -0.5) fail(`the folder picker does not fit the list: ${JSON.stringify(picker)}`);
+            if (pageErrors.length) fail(`page errors: ${pageErrors.join(" | ")}`);
+          } finally { await context.close(); }
+        }
+      }
+    } finally {
+      await browser.close(); sockets.close(); server.stop();
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ measured, failures }, null, 2) + "\n");
+    }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
 describe("machine worker limit", () => {
   browserTest("machine worker limit: phone setting, seat face and popover in both languages and themes", async () => {
     const out = path.resolve(".artifacts/machine-worker-limit/phone"); fs.mkdirSync(out, { recursive: true });
