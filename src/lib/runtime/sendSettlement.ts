@@ -1576,7 +1576,13 @@ async function settleSendReceipt(
          only an unverified ending is a fence, so nothing calls a resend safe. */
       if (hostResumeUnderWay(registry, current, subject, ports)) {
         registry.recordDeliveryOutcome(row.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
-      } else registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+        return true;
+      }
+      const migration = current.conversations[resolveConversationAlias(current, row.conversationId)]?.migration;
+      const switchHeld = row.state === "held" && migration && row.fencedBy === migration.operationId;
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, switchHeld ? {
+        status: "failed", reason: `Not delivered. An account switch blocked the send (${heldWaitReason(current, row)}).`,
+      } : undefined);
       return true;
     });
     ports.assertActive?.();
