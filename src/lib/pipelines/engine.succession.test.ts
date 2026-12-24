@@ -126,6 +126,54 @@ test.each(["alive", "gone"] as const)("a row held for its restart cut evidence o
 });
 
 
+/* A deploy cut five stages whose restart evidence startup could not decide:
+   their interruption records were withdrawn and their rows stayed held for the
+   life of the successor, so no fresh attempt started and none failed. The hold
+   is bounded after the boot; only an agent still writing keeps it. */
+test.each(["gone", "alive and silent", "alive and writing"] as const)
+("a stage held for undecided restart evidence with no interruption record, host %s", async (shape) => {
+  const h = harness();
+  await runningStructuredStage(h);
+  h.setConversationActive(false);
+  const startedAt = Date.parse(h.ports.now());
+  const bootAt = startedAt + 10_000;
+  let now = bootAt + 1_000;
+  h.ports.now = () => new Date(now).toISOString();
+  h.ports.restartRecoveryBootId = () => "boot-2";
+  h.ports.restartRecoveryBootStartedAt = () => bootAt;
+  h.ports.conversationRestartCutHeld = () => true;
+  h.ports.conversationRestartCut = () => null;
+  h.ports.conversationTurnInterrupted = async () => "dead";
+  h.ports.conversationHostProcess = async () => ({ state: shape === "gone" ? "gone" : "alive", pid: 4242 });
+  h.ports.conversationHostUnavailableSince = async () => new Date(bootAt).toISOString();
+  const transcript = () => h.durableTurns.set("/codex/stage-1.jsonl", { turn: "busy", message: null, launchOnly: false,
+    lastRecordAt: shape === "alive and writing" ? now - 1_000 : startedAt + 5_000 });
+  const stops: unknown[] = [];
+  h.ports.stopStageAgent = async (target) => { stops.push(target.attempt); return { outcome: shape === "gone" ? "not-running" : "stopped" }; };
+  const tick = async (at: number) => { now = at; transcript(); await tickPipelines([], h.ports); };
+  for (const at of [bootAt + 30_000, bootAt + 60_000, bootAt + 119_000]) await tick(at);
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(stops).toEqual([]);
+  for (let pass = 0; pass < 3; pass++) await tick(bootAt + 121_000 + pass * 1_000);
+  const lane = loadPipelines()[0]!;
+  const attempts = lane.runs[0]!.attempts;
+  if (shape === "alive and writing") {
+    expect(lane.state).toBe("running");
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]!.state).toBe("running");
+    expect(stops).toEqual([]);
+    return;
+  }
+  expect(stops).toEqual([1]);
+  expect(lane.state).toBe("running");
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toMatchObject({ state: "failed", restartRecovery: { bootId: "boot-2:unknown", replacementAttempt: 2 } });
+  expect(attempts[0]!.error).toContain("replaced by a fresh stage attempt");
+  expect(attempts[1]).toMatchObject({ accounting: { repeatReason: "restart" }, restartRecovery: { replacedAttempt: 1 },
+    restartContext: { previousAttempt: 1, cause: "restart" } });
+});
+
+
 test("a silent dead pane-hosted stage relaunches with WIP after the bounded wait", async () => {
   const h = harness();
   await runningStructuredStage(h);

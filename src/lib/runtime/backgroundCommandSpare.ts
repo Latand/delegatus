@@ -43,6 +43,52 @@ const defaultDescriptor: DescriptorReader = (pid, fd) => {
 };
 
 const TASK_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The background task a process runs for this session, by the output file its
+    standard output or error is open on. */
+function taskOf(pid: number, sessionId: string, ids: ReadonlySet<string>, descriptor: DescriptorReader): string | null {
+  for (const fd of [1, 2] as const) {
+    const target = descriptor(pid, fd)?.replace(/ \(deleted\)$/, "");
+    if (!target || !path.isAbsolute(target)) continue;
+    const tasks = path.dirname(target);
+    if (path.basename(tasks) !== "tasks" || path.basename(path.dirname(tasks)) !== sessionId) continue;
+    const file = path.basename(target);
+    const id = file.endsWith(".output") ? file.slice(0, -".output".length) : null;
+    if (id && ids.has(id)) return id;
+  }
+  return null;
+}
+
+function everyPid(): number[] {
+  try { return fs.readdirSync("/proc").filter(name => /^\d+$/.test(name)).map(Number); }
+  catch { return []; }
+}
+
+/**
+ * Which of these background tasks still have a process, with one pid each.
+ *
+ * Recovery leaves a command running when it ends the command's host, and a
+ * host that dies on its own leaves it too, so a dead host says nothing about
+ * its commands. The rule is the one recovery spares them by. A platform
+ * without /proc answers none: recovery spares nothing there either.
+ */
+export function runningBackgroundCommands(
+  sessionId: string,
+  taskIds: readonly string[],
+  pids: () => Iterable<number> = everyPid,
+  descriptor: DescriptorReader = defaultDescriptor,
+): Map<string, number> {
+  const ids = new Set(taskIds.filter(id => TASK_ID.test(id)));
+  const running = new Map<string, number>();
+  if (ids.size === 0 || !SESSION_ID.test(sessionId)) return running;
+  for (const pid of pids()) {
+    const id = taskOf(pid, sessionId, ids, descriptor);
+    if (id && !running.has(id)) running.set(id, pid);
+    if (running.size === ids.size) break;
+  }
+  return running;
+}
 
 export function backgroundCommandSpare(
   sessionId: string,
@@ -50,18 +96,8 @@ export function backgroundCommandSpare(
   descriptor: DescriptorReader = defaultDescriptor,
 ): BackgroundCommandSpare | null {
   const ids = new Set(taskIds.filter(id => TASK_ID.test(id)));
-  if (ids.size === 0 || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null;
-  const commandOf = (pid: number): boolean => {
-    for (const fd of [1, 2] as const) {
-      const target = descriptor(pid, fd)?.replace(/ \(deleted\)$/, "");
-      if (!target || !path.isAbsolute(target)) continue;
-      const tasks = path.dirname(target);
-      if (path.basename(tasks) !== "tasks" || path.basename(path.dirname(tasks)) !== sessionId) continue;
-      const file = path.basename(target);
-      if (file.endsWith(".output") && ids.has(file.slice(0, -".output".length))) return true;
-    }
-    return false;
-  };
+  if (ids.size === 0 || !SESSION_ID.test(sessionId)) return null;
+  const commandOf = (pid: number): boolean => taskOf(pid, sessionId, ids, descriptor) !== null;
   const childrenOf = (parents: ReadonlyMap<number, number>) => {
     const children = new Map<number, number[]>();
     for (const [child, parent] of parents) {

@@ -6,7 +6,7 @@ import { readMessagesPage } from "@/lib/session/messagesPage";
 import { stagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
 import { settleAttemptAccounting } from "./attemptAccounting";
-import { switchOperationKey } from "./runtimeSwitchFence";
+import { openRuntimeSwitch, switchOperationKey } from "./runtimeSwitchFence";
 import type { PipelinePorts } from "./engine";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -36,9 +36,8 @@ export function runtimeSwitchControlAcknowledgement(result: StructuredControlRes
   if ("outcome" in result.body && result.body.outcome === "withdrawn") return "already-current";
 }
 
-const OPEN = new Set(["requested", "cutting", "switching", "continuing"]);
+export { openRuntimeSwitch };
 const BUDGET = 10 * 60_000;
-export const openRuntimeSwitch = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => OPEN.has(item.phase));
 export const pendingRuntimeSwitchRetry = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => item.retry && !item.retry.completedAt);
 
 /** Legacy parks have no verdict; current mechanical parks retain the switch's reason. */
