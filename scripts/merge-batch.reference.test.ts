@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { commandRunner } from "./merge-batch";
+import { commandRunner, git } from "./merge-batch";
 import { cleanupBatchFixtures, fixtureRoot, isolateBatchGateLocks, isBatchMerge, landingFixture, restartBatch } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
@@ -28,6 +28,30 @@ exit "$1"
   const run = (code: number) => commandRunner(root, ["gh", String(code)], { ...process.env, PATH: root });
   expect(await run(0)).toEqual({ code: 0, output: reference.url + "\n" });
   expect((await run(1)).output).toContain("warning");
+});
+
+test("the fixture commits with its own Git identity and gives the caller's back", async () => {
+  const keys = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+  const identity = () => keys.map(key => process.env[key]);
+  const previous = identity();
+  const owner = ["142857+fixture-owner", "users.noreply.github.com"].join("@");
+  // One variable stays unset, so cleanup must restore absence as well as values.
+  const caller = ["Fixture Owner", owner, undefined, owner];
+  const assign = (values: (string | undefined)[]) => keys.forEach((key, index) => {
+    if (values[index] === undefined) delete process.env[key];
+    else process.env[key] = values[index];
+  });
+  try {
+    assign(caller);
+    const { f, built } = await candidate();
+    expect(git(f.repo, ["log", "-1", "--format=%an <%ae> %cn <%ce>", built.tip]))
+      .toBe("Tool <noreply@example.test> Tool <noreply@example.test>");
+    cleanupBatchFixtures();
+    expect(identity()).toEqual(caller);
+  } finally {
+    cleanupBatchFixtures();
+    assign(previous);
+  }
 });
 
 test("land saves the canonical PR before polling even with diagnostics around the create URL", async () => {
