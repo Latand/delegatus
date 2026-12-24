@@ -643,7 +643,7 @@ test("an older finished task opens from the Hidden tray as its card, with nothin
     await until(() => cardEl(host, "kept") !== null, "the opened card");
     // The card stands in Done although the task finished long before the board's window.
     expect(columnOf(host, "kept")).toBe("done");
-    expect(cardEl(host, "kept")?.querySelector(".title")?.textContent).toBe("Invoice kept");
+    expect(cardEl(host, "kept")?.querySelector(".title-trigger")?.textContent).toBe("Invoice kept");
     await until(() => receiptTexts(host).length > 0, "the receipt");
     expect(receiptTexts(host)).toEqual(["«Invoice kept» is back on the board"]);
     // It was a read: no board preference, no completion date, nothing else was sent.

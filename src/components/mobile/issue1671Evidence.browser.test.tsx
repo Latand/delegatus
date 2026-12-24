@@ -17885,11 +17885,11 @@ describe("the stage chain board on the phone", () => {
 
   for (const [width, height, themes] of [[390, 844, ["light", "dark"]], [320, 568, ["light"]], [430, 932, ["dark"]]] as const) browserTest(`${width}×${height}: tabs, closed cards, the opened card, its sheet, the spend and the timeline, in both languages`, async () => {
     const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("@/components/kanban/invoiceBoard.fixture");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stage-chain-phone");
     fs.mkdirSync(out, { recursive: true });
     let lang: "en" | "uk" = "en";
-    const server = await serveEvidenceFixture(path.resolve(`.artifacts/stage-chain-phone/${width}`), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines));
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/stage-chain-phone/${width}`), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => boardSummaryLanes([], pipelines).pipelines));
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], env: sockets.env, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const failures: string[] = [];
@@ -17983,11 +17983,11 @@ describe("the stage chain board on the phone", () => {
   browserTest("390×844: the opened card's work, its menu by pipeline and the task's list over a conversation, in both languages and themes", async () => {
     const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("@/components/kanban/invoiceBoard.fixture");
     const { openedCardRecords, openedCardSpend } = await import("@/components/kanban/openedCard.fixture");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
     fs.mkdirSync(out, { recursive: true });
     let lang: "en" | "uk" = "en";
-    const server = await serveEvidenceFixture(path.resolve(".artifacts/opened-card/390"), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/opened-card/390"), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => boardSummaryLanes([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
     const sockets = ownedBrowserSocketEnvironment();
     const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], env: sockets.env, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
     const failures: string[] = [];

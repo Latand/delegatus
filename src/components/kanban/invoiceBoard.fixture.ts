@@ -216,7 +216,7 @@ function laneOf(scene: Scene, spec: Lane, say: (text: Say) => string): { pipelin
     case "publish": settle({ state: "running", cursor: cursor(lastPassed, "committing"), stateDetail: "accepted head verification and publication pending" }); break;
     case "queue": settle({ state: "running", cursor: cursor(lastPassed, "committing"), stateDetail: cpuQueueDetail(3, spec.since * 60_000, undefined, "high") }); break;
     case "pause": settle({ state: "paused", pausedState: "running", pausedAt: at(spec.since), stateDetail: "paused", pause: { reason: "Waits for the webhook", actor: { kind: "agent", role: "orchestrator", conversationId: SEAT, designatedSeat: true } }, cursor: cursor(now!, "running") }, [attempt(now!, spec.since + 30, spec.since, { state: "running", completedAt: null })]); break;
-    case "ask": settle({ state: "needs_decision", cursor: cursor(now!, "needs_decision") }, [attempt(now!, spec.since + 30, spec.since, { state: "needs_decision", verdict: { status: "needs_decision", findings: [] }, report: { summary: say(spec.question!) } as Attempt["report"] })]); break;
+    case "ask": settle({ state: "needs_decision", cursor: cursor(now!, "needs_decision") }, [attempt(now!, spec.since + 30, spec.since, { state: "needs_decision", verdict: { status: "needs_decision", findings: [] }, report: { verdict: { status: "needs_decision", findings: [] }, summary: say(spec.question!) } as Attempt["report"] })]); break;
     case "fail": {
       const why = "publishing the passed stage: the type check failed with 2 errors";
       settle({ state: "needs_decision", cursor: cursor(now!, "needs_decision"), stateDetail: why }, [attempt(now!, spec.since + 30, spec.since, { state: "failed", error: why })]);
@@ -280,6 +280,8 @@ export function invoiceRecords(lang: Lang): { tasks: BoardTask[]; pipelines: Pip
   return { tasks, pipelines, files };
 }
 
+const LANE_REVISION = "fixture-lane-revision";
+
 export type InvoiceRecords = ReturnType<typeof invoiceRecords>;
 
 /** Every route the scenes answer through the fixture's server; `lang` is read at each request, so one server draws both languages. `read` puts other records over the board's own (openedCard.fixture.ts). */
@@ -296,10 +298,12 @@ export function invoiceRoutes(lang: () => Lang, project: (pipelines: Pipeline[])
       if (request.method === "HEAD") return new Response(null);
       const { tasks, pipelines, files } = read(lang());
       return Response.json({
-        files, tasks, flows: [], workflows: [], pipelines: project(pipelines),
+        files, tasks, flows: [], workflows: [], pipelines: project(pipelines).map((row) => ({ ...(row as Pipeline), boardRevision: LANE_REVISION })),
         projectCatalog: [{ project: INVOICE_PROJECT, displayName: "Atlas", conversations: files.length, smt: INVOICE_NOW / 1000 }], projectCwds: { [INVOICE_PROJECT]: "/fixture/atlas" },
       });
     },
+    /* The board carries lanes without their reports; an opened card reads one whole. */
+    ...Object.fromEntries(read("en").pipelines.map(({ id }) => [`/api/pipelines/${id}`, () => Response.json({ ok: true, revision: LANE_REVISION, pipeline: read(lang()).pipelines.find((lane) => lane.id === id) })])),
     "/api/orchestrator/seat": () => Response.json({
       seat: {
         project: INVOICE_PROJECT, seatEpoch: 1, conversationId: SEAT, path: `/fixture/invoice-seat.jsonl`, mandate: "Keep the project moving.", promptVersion: null, predecessorConversationId: null, state: "active",

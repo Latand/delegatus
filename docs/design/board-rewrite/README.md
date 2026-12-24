@@ -70,6 +70,11 @@ The news names a stage as the list does and leaves out what the list already
 tells: a run that sent the work back has its own row there, and a merge that
 stands stopped is in its pipeline's heading.
 
+The board holds a light row of each task (`docs/design/board-cold-load-summary.md`),
+so an opened card reads its task whole. Until the agent notes and the other
+conversations arrive, the technical details say they are loading, or that they
+could not be read, with one Retry.
+
 ### Who worked
 
 Under the summary stands the work of the task's agents, pipelines first.

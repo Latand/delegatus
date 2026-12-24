@@ -48082,11 +48082,11 @@ describe("the opened card's work", () => {
   for (const [width, height] of [[1440, 900], [1024, 768]] as const) browserTest(`${width}×${height}: closed, opened, every fold, the menu and the large window, in both languages and themes`, async () => {
     const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("./invoiceBoard.fixture");
     const { openedCardRecords, openedCardSpend } = await import("./openedCard.fixture");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "opened-card");
     fs.mkdirSync(out, { recursive: true });
     let lang: "en" | "uk" = "en";
-    const server = await serveEvidenceFixture(path.resolve(`.artifacts/opened-card/${width}`), undefined, invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/opened-card/${width}`), undefined, invoiceRoutes(() => lang, (pipelines) => boardSummaryLanes([], pipelines).pipelines, openedCardRecords, openedCardSpend()));
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
     const readings: Record<string, unknown> = {};
@@ -48194,7 +48194,7 @@ describe("the opened card's work", () => {
 describe("lane standing on the card", () => {
   for (const [width, cards] of [[1440, "open"], [1440, "closed"], [1000, "closed"], [390, "closed"]] as const) browserTest(`${width} px, ${cards} card: pause, publication, CPU queue and a working build, on a fresh and on an already open page`, async () => {
     const { buildPipeline, loadPipelinesForList, savePipelines } = await import("@/lib/pipelines/store");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const { cpuQueueDetail } = await import("@/lib/runtime/cpuQueueText");
     const { GET } = await import("@/app/api/files/route");
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -48253,7 +48253,7 @@ describe("lane standing on the card", () => {
       "/api/files": (request: Request) => {
         if (new URL(request.url).searchParams.get("view") === "storage-health") { requests.push("health"); return GET(new Request("http://127.0.0.1/api/files?view=storage-health")); }
         if (request.method === "HEAD") { requests.push("presence"); return new Response(null); }
-        const body = JSON.stringify({ files: [member(open)], tasks, flows: [], workflows: [], pipelines: filesReadSummary([], loadPipelinesForList()).pipelines,
+        const body = JSON.stringify({ files: [member(open)], tasks, flows: [], workflows: [], pipelines: boardSummaryLanes([], loadPipelinesForList()).pipelines,
           projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } });
         const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
         const same = request.headers.get("if-none-match") === etag;
@@ -48375,14 +48375,17 @@ describe("board summary attempt provenance", () => {
       startedAt: new Date(now - (4 - n) * 600_000).toISOString(), completedAt: new Date(now - (3 - n) * 600_000).toISOString(),
     })) }];
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
-      status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
+      status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt, revision: "task-v1:summary" } as BoardTask];
+    /* The board's own row says it left the details out; the opened card reads the task whole. */
+    const { details: _details, ...bare } = tasks[0]!;
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
+      files: [], tasks: summary ? [{ ...bare, omitted: { details: true } }] : tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
     let refuseNext = false;
+    let refuseTask = false;
     let held: Promise<void> | null = null;
     let releaseRead = () => {};
     /* The revision the summary row carries and the one the lane read answers:
@@ -48396,7 +48399,7 @@ describe("board summary attempt provenance", () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
-      "/api/tasks": () => Response.json({ tasks }),
+      "/api/tasks": () => refuseTask ? new Response(null, { status: 503 }) : Response.json({ tasks }),
       "/api/pipelines/summary-lane": async () => {
         if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
         if (held) await held;
@@ -48434,14 +48437,36 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
-          refuseNext = projected;
+          refuseNext = refuseTask = projected;
           carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
             await page.goto(`${server.base}?scenario=board-timeline&cards=open#p=atlas`);
+            if (width === 390) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            if (projected) {
+              /* The opened card says in its technical details that the task could not be read, and Retry brings the text. */
+              const opened = page.locator(width === 390 ? '[data-phone-card="task:summary-task"]' : card("summary-task"));
+              await opened.waitFor();
+              if (!(await opened.locator("[data-technical-toggle]").count())) await opened.locator(".title-trigger").click();
+              await opened.locator("[data-technical-toggle]").click();
+              const notice = opened.locator('[data-technical] [data-task-read="failed"]');
+              await notice.waitFor({ timeout: 10000 });
+              const fit = await notice.evaluate((node) => {
+                const box = node.getBoundingClientRect(), holder = node.closest("[data-technical]")!.getBoundingClientRect(), retry = node.querySelector("button")!.getBoundingClientRect();
+                return { inside: box.left >= holder.left - 1 && box.right <= holder.right + 1 && node.scrollWidth <= node.clientWidth + 1, retry: { width: retry.width, height: retry.height } };
+              });
+              await notice.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-task-failed.png`) });
+              expect({ at: `${width}-${lang}-${theme}`, inside: fit.inside, finger: width !== 390 || (fit.retry.width >= 44 && fit.retry.height >= 44) }).toEqual({ at: `${width}-${lang}-${theme}`, inside: true, finger: true });
+              refuseTask = false;
+              await notice.locator("button").click();
+              await opened.locator("[data-details-text]").waitFor({ timeout: 10000 });
+              expect(await opened.locator("[data-details-text]").innerText()).toBe("Complete task detail.");
+              expect(await opened.locator("[data-task-read]").count()).toBe(0);
+              await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-task-read.png`) });
+            }
             if (width === 390) {
-              await page.locator('[data-phone-kanban-tab="assigned"]').click();
               await openPhoneTask(page, "summary-task");
             }
             if (width === 390) await page.locator('[data-open-stages="summary-lane"]').first().evaluate(element => (element as HTMLElement).click());

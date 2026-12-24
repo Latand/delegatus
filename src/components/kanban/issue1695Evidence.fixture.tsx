@@ -4885,7 +4885,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
   // `&scene=invoices`: the drawn board's records, seat, spend and pictures come from the driver too (invoiceBoard.fixture.ts).
-  if (params.get("scene") === "invoices" && (["/api/task-spend", "/api/task-album", "/api/orchestrator/seat"].includes(url.pathname) || /^\/api\/tasks\/[^/]+\/album$/.test(url.pathname))) return serverFetch(input, init);
+  if (params.get("scene") === "invoices" && (["/api/task-spend", "/api/task-album", "/api/orchestrator/seat"].includes(url.pathname) || /^\/api\/tasks\/[^/]+\/album$/.test(url.pathname)
+    || ((init?.method ?? "GET") === "GET" && /^\/api\/pipelines\/[^/]+$/.test(url.pathname)))) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);

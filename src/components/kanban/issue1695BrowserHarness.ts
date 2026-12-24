@@ -6544,7 +6544,7 @@ export async function captureTaskLinkLandingFrames(browser: Browser, out: string
         ring: `${getComputedStyle(action).outlineStyle} ${getComputedStyle(action).outlineWidth}`, ringContrast: contrast(getComputedStyle(action).outlineColor, getComputedStyle(tray!).backgroundColor) } : null,
       focus: document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.className ? `.${String(document.activeElement.className).split(" ")[0]}` : ""}` : null,
       doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
-      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title')].map((element) => element.textContent ?? ""),
+      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title-trigger')].map((element) => element.textContent ?? ""),
       hidden: document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count") ?? null,
       patches: (window as unknown as { evidence?: { taskPatches?: unknown[] } }).evidence?.taskPatches?.length ?? 0,
       stored: JSON.stringify(stored),
@@ -6677,7 +6677,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       counted: document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null,
       more: document.querySelector("[data-older-more]")?.getAttribute("data-older-more") ?? null,
       failed: Boolean(document.querySelector("[data-older-failed]")),
-      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
+      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title-trigger")?.textContent ?? null,
       gone: Boolean(card("gone")),
       joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>(".column")?.dataset.status ?? null,
       doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
@@ -6950,7 +6950,8 @@ export async function captureOlderSheetFrames(browser: Browser, out: string) {
       joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
       hiddenGroups: [...document.querySelectorAll("[data-phone-hidden-row]")].map((group) => group.getAttribute("data-phone-hidden-row")),
       active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
-      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
+      /* An empty column's tab says so in place of a zero. */
+      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.textContent ?? (document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-empty]') ? "0" : null),
       receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
         action: receipt.querySelector("[data-mobile2-receipt-undo]")?.textContent ?? null, box: box(receipt) } : null,
     };

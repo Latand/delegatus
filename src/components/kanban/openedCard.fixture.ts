@@ -146,7 +146,7 @@ function laneRecords(work: Work, lane: Lane, say: (text: Say) => string): { pipe
       activatedBy: before ? { stageId: before.stage, attempt: before.n, edge: before.back ? "fail" : "pass" } : null,
       verdict: to === null || entry.paused ? null : { status: entry.back ? "fail" : "pass", findings: [] }, startedAt: at(from), completedAt: to === null || entry.paused ? null : at(to),
       state: to === null || entry.paused ? "running" : entry.back ? "failed" : "passed",
-      ...(entry.result ? { report: { result: say(entry.result) } } : {}), ...(entry.paused ? { suspension: { reason: "pause", detail: "", requestedAt: at(to! + 1), stoppedAt: at(to!) } } : {}),
+      ...(entry.result ? { report: { verdict: { status: entry.back ? "fail" : "pass", findings: [] }, summary: null, result: say(entry.result) } } : {}), ...(entry.paused ? { suspension: { reason: "pause", detail: "", requestedAt: at(to! + 1), stoppedAt: at(to!) } } : {}),
     } as unknown as Attempt;
     const own = pipeline.runs.find((one) => one.stageId === entry.stage);
     if (own) own.attempts.push(attempt); else pipeline.runs.push({ stageId: entry.stage, attempts: [attempt] });
