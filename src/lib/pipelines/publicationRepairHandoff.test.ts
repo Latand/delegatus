@@ -149,7 +149,8 @@ test.each(["checkpoint", "ref before checkpoint", "second commit", "commit after
 
 test.each(["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart",
   "reset and recommit", "content amend", "commit without a receipt", "uncommitted work on a reset head",
-  "foreign commit after restart", "foreign commit during settlement"] as const)(
+  "foreign commit after restart", "foreign commit with the settlement subject after restart",
+  "foreign commit during settlement", "foreign commit under the settlement commit"] as const)(
   "a repair answered in time publishes only this turn's additions to the accepted commit (%s)", async shape => {
     const f = await fixture();
     try {
@@ -163,7 +164,8 @@ test.each(["descendant", "descendant with uncommitted work", "uncommitted", "met
       expect(text).toContain(`Commit only on top of ${accepted.slice(0, 8)}`);
       const foreign = async () => {
         fs.writeFileSync(path.join(f.lane(), "file.txt"), "somebody else\n");
-        const made = await f.execute("git", ["-c", "core.hooksPath=", "commit", "-am", "foreign"], f.lane());
+        const subject = shape.includes("settlement subject") ? `pipeline(${current().id}): complete build` : "foreign";
+        const made = await f.execute("git", ["-c", "core.hooksPath=", "commit", "-am", subject], f.lane());
         expect(made.code, made.stderr).toBe(0);
         return f.git(f.lane(), "rev-parse", "HEAD");
       };
@@ -201,7 +203,9 @@ test.each(["descendant", "descendant with uncommitted work", "uncommitted", "met
           expect(made.ok).toBe(true);
         }
       }
-      if (shape === "foreign commit during settlement") {
+      const under = shape === "foreign commit under the settlement commit";
+      if (under) fs.writeFileSync(path.join(f.lane(), "repair.txt"), "uncommitted repair\n");
+      if (shape === "foreign commit during settlement" || under) {
         const execute = f.h.ports.exec;
         let moved = false;
         f.h.ports.exec = async (...args) => {
@@ -215,6 +219,11 @@ test.each(["descendant", "descendant with uncommitted work", "uncommitted", "met
       const remote = (await f.git(f.repo, "ls-remote", "--heads", "origin", result.delivery!.target.branch)).split(/\s+/)[0];
       const tip = await f.git(f.lane(), "rev-parse", "HEAD");
       expect(sends).toBe(1);
+      if (under) {
+        // The controller's own commit does not vouch for the one below it.
+        expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(head);
+        head = tip;
+      }
       if (["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart"].includes(shape)) {
         expect(saved.outcome, result.stateDetail ?? "").toEqual({ status: "accepted" });
         expect(saved.committedSha).toBe(tip);
@@ -240,6 +249,43 @@ test.each(["descendant", "descendant with uncommitted work", "uncommitted", "met
       if (shape === "uncommitted work on a reset head") expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("uncommitted repair\n");
     } finally { f.close(); }
   });
+
+test.each([
+  ["commit-msg", "in one pass"], ["commit-msg", "restarted after its commit"],
+  ["prepare-commit-msg", "in one pass"], ["prepare-commit-msg", "restarted after its commit"],
+] as const)("a %s hook that rewrites the subject does not refuse the controller's repair commit (%s)", async (hook, shape) => {
+  const f = await fixture();
+  try {
+    f.h.ports.resumeSeveredTurn = async () => true;
+    fs.writeFileSync(path.join(f.hooks, hook), '#!/bin/sh\nsed -i "1s/^/PROJ-1 /" "$1"\n', { mode: 0o700 });
+    const accepted = await f.commit("implementation");
+    f.refuse();
+    await f.finish();
+    expect(current().runs[0]!.attempts[0]!.publicationRepair?.requestedAt).toBeDefined();
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "uncommitted repair\n");
+    fs.unlinkSync(path.join(f.hooks, "pre-push"));
+    f.h.advanceWallClock(60_000);
+    if (shape === "restarted after its commit") {
+      const stopped = await repairController(f, "commit", undefined, true);
+      expect(stopped.code, stopped.stderr).toBe(0);
+      const checkpoint = current().runs[0]!.attempts[0]!.publicationRepair!;
+      expect(checkpoint.commitStartedHead).toBe(accepted);
+      expect(checkpoint.committedSha).toBeUndefined();
+      expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(accepted);
+    }
+    const settled = await repairController(f, null, undefined, true);
+    expect(settled.code, settled.stderr).toBe(0);
+    const result = current(), saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+    const tip = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(await f.git(f.lane(), "log", "-1", "--format=%s")).toBe(`PROJ-1 pipeline(${result.id}): complete build`);
+    expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(accepted);
+    expect(await f.git(f.lane(), "show", "HEAD:file.txt")).toBe("uncommitted repair");
+    expect(saved.outcome, result.stateDetail ?? "").toEqual({ status: "accepted" });
+    expect(saved.committedSha).toBe(tip);
+    expect(result.publishedCommit).toBe(tip);
+    expect(await f.git(f.remote, "rev-parse", result.delivery!.target.branch)).toBe(tip);
+  } finally { f.close(); }
+});
 
 test("a producer whose worktree another launch owns is asked to leave its repair uncommitted", async () => {
   const f = await fixture();

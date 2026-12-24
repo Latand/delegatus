@@ -59,7 +59,9 @@ unchanged accepted tree, on the published or base commit, also with receipts.
 Any other head parks the lane. The reason names it, the branch stays where it
 is, and both that head and the accepted commit get a ref. The proof runs again
 on the settled head, so a restart with a saved commit intent adopts only the
-controller's own commit or another commit with a receipt.
+controller's own commit or another commit with a receipt. The controller's
+commit is the one directly on the saved head with a `Stage-Settlement` line;
+its subject proves nothing, because a repository hook may rewrite it.
 
 The pass retires the producer's Git commit binding. Sending a read-write
 producer its repair message reopens that binding (`reopenStageGitGuard`), only

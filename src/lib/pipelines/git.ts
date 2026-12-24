@@ -1057,13 +1057,13 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
 }
 
 /** The controller's own stage commit, made directly on `parent`. A restart uses
- * this to tell the commit it had started from one somebody else added. */
-export async function isStageSettlementCommit(pipeline: Pipeline, stageId: string, parent: string, sha: string, exec: ExecPort): Promise<boolean> {
+ * this to tell the commit it had started from one somebody else added. The
+ * settlement marker is the proof `commitStageTree` relies on too: a repository
+ * hook may rewrite the subject. */
+export async function isStageSettlementCommit(pipeline: Pipeline, parent: string, sha: string, exec: ExecPort): Promise<boolean> {
   const proof = await exec("git", ["show", "-s", "--format=%P%x00%B", sha], pipeline.worktreeDir, pipelineLiteralGitEnv());
   const [parents, body] = proof.stdout.split("\0");
-  const lines = body?.split("\n") ?? [];
-  return proof.code === 0 && parents === parent && lines[0] === `pipeline(${pipeline.id}): complete ${stageId}`
-    && lines.some(line => /^(?:Delegatus-)?Stage-Settlement: [0-9a-f-]{36}$/.test(line));
+  return proof.code === 0 && parents === parent && !!body && /^(?:Delegatus-)?Stage-Settlement: [0-9a-f-]{36}$/m.test(body);
 }
 
 export async function commitPipelineStage(

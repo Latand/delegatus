@@ -7448,7 +7448,7 @@ async function settlePublicationRepairWithCustody(
     // The head may have moved after the first proof, or while a controller was
     // down with its commit intent saved.
     if (live && !await provedRepairHead(result.sha)
-      && !await isStageSettlementCommit(pipeline, worker.stage.id, repair.commitStartedHead!, result.sha, ports.exec)) return refuseUnproved(result.sha);
+      && !await isStageSettlementCommit(pipeline, repair.commitStartedHead!, result.sha, ports.exec)) return refuseUnproved(result.sha);
     if (deadProducer && (await exec("git", ["merge-base", "--is-ancestor", repair.sha, result.sha], pipeline.worktreeDir)).code !== 0) {
       return fail("The dead producer's settled repair does not preserve its accepted history; preserve the checkout.");
     }
