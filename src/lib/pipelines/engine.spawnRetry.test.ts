@@ -1550,6 +1550,29 @@ describe("delivered first message", () => {
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
   });
 
+  test("a scope the dead launch's engine left behind does not refuse the retry; the fresh attempt ends it before it launches", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    let leftover = true;
+    const stops: Array<{ conversationId: string | null; launches: number }> = [];
+    f.h.ports.stageHostTreeStillRunning = (ids, options) => leftover && !options?.exceptStrandedScope && ids.includes(CONVERSATION)
+      ? "its agent scope still holds processes" : null;
+    f.h.ports.stopSettledStageWriter = async target => {
+      stops.push({ conversationId: target.conversationId, launches: f.calls() });
+      leftover = false;
+      return { outcome: "stopped" };
+    };
+    const result = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    // One launch had been made when the stop ran: the fresh attempt had not started yet.
+    expect(stops).toEqual([{ conversationId: CONVERSATION, launches: 1 }]);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "running", launchId: "launch-1" });
+  });
+
   test.each([
     { name: "the agent is still running", setup: (h: ReturnType<typeof harness>) => { h.ports.conversationHostProcess = async () => ({ state: "alive", pid: 4242 }); }, error: "is still running" },
     { name: "host death is unproven", setup: (h: ReturnType<typeof harness>) => { h.ports.conversationHostProcess = async () => ({ state: "unknown", pid: null }); }, error: "not proven stopped" },

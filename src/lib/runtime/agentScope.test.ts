@@ -13,7 +13,7 @@ import { memoryField } from "./agentMemoryState";
 import { planAgentCpu } from "./cpuPlacement";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns, stopTerminalStructuredOrphan } from "./registry";
 import type { HostState } from "./engineHost";
-import { agentScopeCommand, recordedAgentScope, stopAgentScope } from "./agentScope";
+import { agentScopeCommand, agentScopeStillLoaded, recordedAgentScope, stopAgentScope } from "./agentScope";
 import { dispatchStructuredControl } from "./structuredControls";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
@@ -407,6 +407,28 @@ test.each([1, 2, 3])("replacement claim at scope command %i retains the original
     try { expect(reopened.readOnlySnapshot().entries[`codex:${key.sessionId}`]?.structuredHost?.scope).toEqual(recorded); }
     finally { reopened.close(); }
   } finally { setAgentRegistryForTests(null); registry.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a scope reads as still loaded only while its transient unit file exists on its own boot", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "scope-loaded-"));
+  try {
+    const boot = linuxBoot("a");
+    const recorded = { unit: "delegatus-agent-claude-0123456789ab.scope", bootEpoch: boot };
+    const read = (target: { unit: string; bootEpoch: string | null }, current = boot) =>
+      agentScopeStillLoaded(target, { bootEpoch: () => current, transientDirectory: directory });
+    expect(read(recorded)).toBe(false);
+    fs.writeFileSync(path.join(directory, recorded.unit), "");
+    expect(read(recorded)).toBe(true);
+    /* Another boot's unit, one with no boot proof, or no user manager to ask. */
+    expect(read(recorded, linuxBoot("b"))).toBe(false);
+    expect(read({ ...recorded, bootEpoch: null })).toBe(false);
+    expect(agentScopeStillLoaded(recorded, { bootEpoch: () => boot, transientDirectory: null })).toBe(false);
+    /* A name outside the agent scope namespace is never looked up. */
+    fs.writeFileSync(path.join(directory, "user.slice"), "");
+    expect(read({ unit: "user.slice", bootEpoch: boot })).toBe(false);
+    fs.rmSync(path.join(directory, recorded.unit));
+    expect(read(recorded)).toBe(false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 const realScopeTest = process.platform === "linux" && process.env.LLV_AGENT_MEMORY_SCOPE_TEST === "1" ? test : test.skip;

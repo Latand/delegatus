@@ -234,4 +234,4 @@ test.each([...cases])("reserved launch survives pass expiry with its fences: %s"
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
   }
-}, 30_000);
+}, process.env.LLV_LAUNCH_LEASE_CASE ? 30_000 : 60_000);

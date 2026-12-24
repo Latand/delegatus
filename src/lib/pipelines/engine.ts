@@ -141,6 +141,7 @@ import {
 } from "@/lib/runtime/structuredHostControl";
 import { redactBounded } from "@/lib/monitor/redact";
 import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { agentScopeStillLoaded, recordedAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -459,6 +460,8 @@ export interface PipelinePorts {
   /** Terminates the host that owns a stage attempt's agent. `not-running` means
       no host was resident, so a close can tell an idle lane from one it stopped. */
   stopStageAgent(target: PipelineStageHostRef, options?: { onlyIfIdle?: true; operationId?: string; automatic?: true; recordedIdentity?: true; eligible?: () => boolean;
+    /** The agent is abandoned (a close, a runtime switch): see StageStopProbes. */
+    endStrandedScope?: true;
     requireIdleEvidence?: true;
     expectedSessionId?: string;
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
@@ -483,7 +486,7 @@ export interface PipelinePorts {
   stageHostTermination?(target: PipelineStageHostRef, input: HostTerminationInput): HostTerminationProbe | Promise<HostTerminationProbe>;
   /** What still runs, with no stream, for any registry row of these
       conversations, or null when nothing does (#2790). */
-  stageHostTreeStillRunning?(conversationIds: readonly string[]): string | null;
+  stageHostTreeStillRunning?(conversationIds: readonly string[], options?: HostTreeReadOptions): string | null;
   /** Stops a settled earlier stage agent whose recorded processes still run in
       the worktree a new attempt is waiting for, by those recorded identities
       only. `deferred` while its host is in a turn. */
@@ -1229,6 +1232,9 @@ function idleStopHadNoEffect(receipt: RuntimeOperationResult | null | undefined,
 export type StageStopProbes = {
   operationId?: string;
   automatic?: true;
+  /** The stop abandons the agent: its conversation is never resumed, so an
+      agent scope its exited engine left loaded is ended with it. */
+  endStrandedScope?: true;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
   /** A possibly working attempt (working state or no turn-end stamp) cannot
       authorize the orphan fallback. */
@@ -1300,6 +1306,10 @@ type StageHostProbe = {
       and a process a stop captured from its tree may still run. Only their
       recorded identities can stop them. */
   orphaned(): boolean;
+  /** The engine is gone and nothing captured from it may run, but its agent
+      scope is still loaded with processes the agent detached. Only a stop
+      that abandons the agent ends them; a resumable one leaves them. */
+  strandedScope(): boolean;
   /** Whether the engine is gone and every captured process that may still
       run is one of these. */
   onlyRecordedSurvivorsRun(recorded: readonly ProcessIdentity[]): boolean;
@@ -1328,11 +1338,29 @@ function engineProcessMayRun(entry: Pick<AgentRegistryEntry, "structuredHost">):
   return engine !== null && processIdentityMayRun(engine);
 }
 
+/** The agent scope of a row whose engine can no longer run, while systemd
+    still holds it loaded: a child the agent detached (a test runner, a
+    remote-runner client, a browser) keeps it so after the engine exits, and
+    only the cgroup still reaches that child. Null otherwise, an unreadable
+    scope record included. */
+function strandedAgentScope(entry: AgentRegistryEntry | undefined | null): AgentScopeIdentity | null {
+  if (!entry || engineProcessMayRun(entry)) return null;
+  let scope: AgentScopeIdentity | null;
+  try { scope = recordedAgentScope(entry.structuredHost); } catch { return null; }
+  return scope && agentScopeStillLoaded(scope) ? scope : null;
+}
+
+/** `exceptStrandedScope`: a retry asks only whether the earlier agent itself
+    still runs. What an exited engine left in its scope does not refuse the
+    fresh attempt, whose own launch gate ends that scope before it starts. */
+export type HostTreeReadOptions = { exceptStrandedScope?: true };
+
 /** What still runs for a registry row with no stream to reach it, named for
     the lane, or null when nothing does (#2790): an engine process under a
-    terminal row, or a process a stop captured from its tree. Either is a
-    writer in the worktree a new attempt would share. */
-export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefined | null): string | null {
+    terminal row, a process a stop captured from its tree, or the agent scope
+    an exited engine left loaded. Each is a writer in the worktree a new
+    attempt would share. */
+export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefined | null, options: HostTreeReadOptions = {}): string | null {
   if (!entry) return null;
   const captured = (entry.structuredTerminationSurvivors ?? []).filter(identity => processIdentityMayRun(identity));
   if (captured.length > 0) {
@@ -1342,6 +1370,8 @@ export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefin
   if (engine && (entry.status === "dead" || entry.status === "unhosted") && processIdentityMayRun(engine)) {
     return `its engine process ${engine.pid} is still running with no stream`;
   }
+  const stranded = options.exceptStrandedScope ? null : strandedAgentScope(entry);
+  if (stranded) return `its agent scope ${stranded.unit} still holds processes its exited engine left running`;
   return null;
 }
 
@@ -1457,6 +1487,10 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
       if (!entry) return false;
       if (engineProcessMayRun(entry)) return entry.status === "dead" || entry.status === "unhosted";
       return capturedTreeMayRun(entry);
+    },
+    strandedScope: () => {
+      const entry = registry.readOnlySnapshot().entries[sessionKey];
+      return Boolean(entry && !capturedTreeMayRun(entry) && strandedAgentScope(entry));
     },
     onlyRecordedSurvivorsRun: (recorded) => {
       const entry = registry.readOnlySnapshot().entries[sessionKey];
@@ -1585,6 +1619,12 @@ export async function stopPipelineStageAgent(
     if (refusal) return { outcome: "deferred", detail: refusal };
     if (!probe) return { outcome: "not-running" };
     if (!strictLaunch && !probe.resident()) {
+      /* The row still holds the scope: the recorded-identity stop ends it, and an
+         explicit one ends the scopes earlier engines released with it. */
+      if (probes.endStrandedScope && !probes.onlyIfIdle && probe.strandedScope()) {
+        return await stopStageHostByRecordedIdentity(target, probe,
+          { ...probes.termination, ...(probes.automatic ? { keepReleasedScopes: true } : {}) }, probes.observationGuard);
+      }
       return probes.automatic || probes.onlyIfIdle || probes.providerRecovery ? { outcome: "not-running" }
         : await stopReleasedStageScopes(probe, probes);
     }
@@ -1838,7 +1878,11 @@ export async function stopSettledPipelineStageWriter(
 ): Promise<PipelineStageStopResult> {
   try {
     const probe = await stageHostProbe(target);
-    if (!probe || !probe.resident()) return { outcome: "not-running" };
+    if (!probe) return { outcome: "not-running" };
+    /* A settled attempt's agent is never resumed: what its exited engine left
+       in its scope is ended with the scope. */
+    const stranded = !probe.resident() && probe.strandedScope();
+    if (!stranded && !probe.resident()) return { outcome: "not-running" };
     const registry = agentRegistry();
     const { blockingHostActivityFlags } = await import("@/lib/runtime/hostActivityFlags");
     const busy = () => settledStageHostBusy(registry.readOnlySnapshot().entries[sessionKeyId(probe.key)], blockingHostActivityFlags);
@@ -1851,7 +1895,7 @@ export async function stopSettledPipelineStageWriter(
     };
     const settle = (stopped: PipelineStageStopResult): PipelineStageStopResult => turnBegan ? { outcome: "deferred" } : stopped;
     const byIdentity = async () => settle(await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true }, guard));
-    if (probe.orphaned()) return await byIdentity();
+    if (stranded || probe.orphaned()) return await byIdentity();
     const client = probes.client === undefined ? runtimeHostClient() : probes.client;
     const read = async () => client?.readSession
       ? await client.readSession({ conversationId: probe.conversationId }).catch(() => null) : null;
@@ -2764,6 +2808,7 @@ export function defaultPipelinePorts(
         requireIdleEvidence: options.requireIdleEvidence, expectedSessionId: options.expectedSessionId,
         admissionGuard: options.admissionGuard })
       : stopPipelineStageAgent(target, { operationId: options?.operationId, automatic: options?.automatic,
+        ...(options?.endStrandedScope ? { endStrandedScope: true as const } : {}),
         ...(options?.recordedSurvivors ? { recordedSurvivors: options.recordedSurvivors } : {}) }),
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
@@ -2822,13 +2867,13 @@ export function defaultPipelinePorts(
     stopSettledStageWriter: (target, operationId) => withViewerOperation("pipelines.prior-writer-stop", () =>
       performanceSpans.wait("pipeline.prior-writer-stop", () =>
         stopSettledPipelineStageWriter(target, { operationId, termination: dependencies.termination }))),
-    stageHostTreeStillRunning: (conversationIds) => {
+    stageHostTreeStillRunning: (conversationIds, options) => {
       const current = registry.readOnlySnapshot();
       for (const id of conversationIds) {
         if (!id.startsWith("conversation_")) continue;
         const conversation = current.conversations[registry.canonicalConversationId(id as ViewerConversationId)];
         for (const generation of conversation?.generations ?? []) {
-          const running = recordedHostTreeStillRunning(current.entries[sessionKeyId({ engine: conversation!.engine, sessionId: generation.id })]);
+          const running = recordedHostTreeStillRunning(current.entries[sessionKeyId({ engine: conversation!.engine, sessionId: generation.id })], options);
           if (running) return `${id}: ${running}`;
         }
       }
@@ -3780,7 +3825,7 @@ async function releaseDeliveredStageAttempt(
         ? `the agent of launch ${launch.id} is still running; it owns this attempt, so stop it or let it report first`
         : `the host of launch ${launch.id} is not proven stopped`);
     }
-    const tree = ports.stageHostTreeStillRunning?.([conversationId]);
+    const tree = ports.stageHostTreeStillRunning?.([conversationId], { exceptStrandedScope: true });
     if (tree) return refuse(`a process of launch ${launch.id} is still running (${redactBounded(tree, 200)})`);
     if (!launch.artifactPath) {
       if (mayHaveRun) return refuse(`launch ${launch.id} has no transcript to prove its agent idle`);
@@ -3822,7 +3867,7 @@ async function releaseDeliveredStageAttempt(
         for (const launch of launches) {
           if (!launch.conversationId) continue;
           if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
-            || ports.stageHostTreeStillRunning?.([launch.conversationId])
+            || ports.stageHostTreeStillRunning?.([launch.conversationId], { exceptStrandedScope: true })
             || recordedHostHeld(launch.conversationId)) throw changed;
           if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
             : !neverStaged(launch, false)) throw changed;
@@ -10914,7 +10959,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
             await checkRetry();
             const stopped = await ports.stopStageAgent({ stageId: stage.id, attempt: attempt.n, conversationId: target.conversationId,
               launchId: target.launchId, agentPath: target.agentPath, paneId: null },
-            { operationId: switchOperationKey(record, `retry-stop-${index}`), automatic: true,
+            { operationId: switchOperationKey(record, `retry-stop-${index}`), automatic: true, endStrandedScope: true,
               recordedSurvivors: attempt.unresolvedTermination?.survivors });
             await checkRetry();
             if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {
@@ -18885,7 +18930,7 @@ async function stopCloseHost(candidate: StageHostCandidate, close: PipelineClose
   /* What an earlier stop of this attempt could not end stays recorded on it
      and is not signalled again by a close (#1501). */
   const recordedSurvivors = candidate.attempt.unresolvedTermination?.survivors;
-  const result = await ports.stopStageAgent(target, recordedSurvivors?.length ? { recordedSurvivors } : undefined);
+  const result = await ports.stopStageAgent(target, { endStrandedScope: true, ...(recordedSurvivors?.length ? { recordedSurvivors } : {}) });
   if (result.outcome === "unresolved") {
     /* A signal was sent and the authorized tree did not all go. The
        survivors ride the attempt with their identities: from here no
@@ -20746,7 +20791,7 @@ async function applyPipelinePatch(
             const hostCustodyRefusal = () => {
               const launch = ports.spawnReceipt(launchId);
               if (!ports.conversationHostExited?.(conversationId, launchId) || launch?.generationMatches !== true
-                || ports.stageHostTreeStillRunning?.([conversationId])) return exitRefusal;
+                || ports.stageHostTreeStillRunning?.([conversationId], { exceptStrandedScope: true })) return exitRefusal;
               // Resume can acquire the writer before publishing a new native host or generation.
               return launch.writerClaimReleased === true ? null : writerRefusal;
             };
