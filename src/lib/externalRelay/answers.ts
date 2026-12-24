@@ -49,6 +49,9 @@ export type RelayAnswerRecord = {
   compaction?: { member: string; owner: string };
   rounds?: number;
   toolCalls?: RelayToolCallRecord[];
+  /** The provider refused the run on `from` for a spent usage window, and the
+      request ran once more on `to`, another account the target may use. */
+  quotaRetry?: { from: string; to: string };
   v: 1;
   requestId: string;
   relayId: string;
@@ -197,6 +200,10 @@ export function answerRecorder(base: {
       } catch (error) {
         logFailure("write", error);
       }
+    },
+    noteQuotaRetry(from: string, to: string) {
+      record = { ...record, quotaRetry: { from, to } };
+      try { writeRecord(file, record); } catch (error) { logFailure("write", error); }
     },
     bindConversation(conversationId: string) {
       record = { ...record, conversationId };

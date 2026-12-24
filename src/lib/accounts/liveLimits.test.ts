@@ -66,6 +66,19 @@ test("paid metadata survives a window-only read; a proved reset restores admissi
     credits: { hasCredits: false, balance: "0", unlimited: false } } }, "managed", { registry }).limits?.credits?.hasCredits).toBe(false);
 });
 
+test("a live Codex 100% with its reset ahead is read again only once its reading has aged", () => {
+  const now = Date.parse("2026-08-30T10:00:00.000Z");
+  const reading = (age: number) => ({ engine: "codex" as const, accountId: "account-a", authenticated: true,
+    authCheckedAt: new Date(now - age).toISOString(), observedAt: new Date(now - age).toISOString(), bootId: "boot-aged-read",
+    provenance: { source: "live" as const, reason: null, staleSince: null },
+    limits: { session: { usedPercent: 10, resetsAt: now / 1000 + 3600 }, weekly: { usedPercent: 100, resetsAt: now / 1000 + 86_400 },
+      plan: "pro", capturedAt: (now - age) / 1000 } });
+  // A fresh live reading is the provider's current answer and is refused as it is.
+  expect(exhaustionNeedsLiveRead(reading(60_000), now)).toBe(false);
+  // An aged one keeps the account out of selection, so a launch reads it again first.
+  expect(exhaustionNeedsLiveRead(reading(9 * 60 * 60_000), now)).toBe(true);
+});
+
 afterAll(() => {
   cliFallback.mockRestore();
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;
