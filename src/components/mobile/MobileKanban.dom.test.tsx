@@ -180,6 +180,9 @@ const click = (element: HTMLElement | null) => {
 };
 const body = () => dom.document.body as unknown as HTMLElement;
 const menuRow = (id: string) => q(body(), `[data-phone-card-menu] [data-menu-row="${id}"]`);
+/** The Done tab's count. An empty column's tab says so in place of a zero. */
+const doneCountIn = (host: HTMLElement) => q(host, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.textContent
+  ?? (q(host, '[data-phone-kanban-tab="done"] [data-phone-tab-empty]') ? "0" : null);
 const cardsIn = (host: HTMLElement, status: TaskStatus) => qa(host, `[data-phone-kanban-column="${status}"] [data-phone-card]`).map((card) => card.getAttribute("data-phone-card"));
 
 test("phone remote agents stay on their own project while another board loads or fails", async () => {
@@ -1074,7 +1077,7 @@ test("Show on an older finished task reads its record and stands its card in Don
   const receipt = () => q(view, "[data-test-receipt]");
   const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
   const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const doneCount = () => doneCountIn(view);
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   const openSheet = async () => {
     flushSync(() => nav.openSheet("hidden"));
@@ -1186,7 +1189,7 @@ test("Show on a finished task past its retention reads its record whichever list
   const receipt = () => q(view, "[data-test-receipt]");
   const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
   const cards = (id: string) => qa(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`).length;
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const doneCount = () => doneCountIn(view);
   const ordinaryRows = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   /* The task is opened by its id, as the Tasks list, a link and a restored screen open it. */
@@ -1299,7 +1302,7 @@ test("Show on an older finished task whose group was hidden stands its card in D
   const view = host as unknown as HTMLElement;
   const receiptText = () => q(view, "[data-test-receipt]")?.childNodes[0]?.textContent ?? null;
   const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null;
+  const doneCount = () => doneCountIn(view);
   const hiddenGroups = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   const openSheet = async () => {
