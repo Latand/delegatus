@@ -4,8 +4,9 @@ import type { Database as BunDatabase } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
-import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { assertStateStartupMutation, assertDeploymentStateCopy } from "@/lib/stateOwnership";
 
+import { BACKUP_SETTINGS_FILE, OFFSITE_COPY_CLOCK_SKEW_MS, readLargeStoreBackupInterval } from "./backupInterval";
 import { databaseFileIdentity, databaseSwapMarker } from "./currentDatabase";
 import { legacyRollbackMirrorBudget, type RollbackMirrorStep } from "./checkpointRollbackMirrors";
 import { fsyncPath, writeJsonDurably } from "./durableJson";
@@ -28,7 +29,12 @@ import type { HotStateAuthority } from "./hotStateAuthority";
  * - While the release owns traffic, a timer finds each database due for a copy
  *   that changed since its last one, and a worker process takes the
  *   `VACUUM INTO` backups and prunes the generations to the retention tiers
- *   and a size budget, off the Viewer's thread.
+ *   and a size budget, off the Viewer's thread. The two large stores are due
+ *   every six hours unless `state-backup-settings.json` says otherwise, and
+ *   every hour while no recent copy outside the machine is proven
+ *   (backupInterval.ts).
+ * - A release switch takes a copy of both large stores first, unless one from
+ *   the last hour exists (`ensureFreshCopies`), and does not happen without it.
  * - A schema statement this SQLite cannot compile is not damage
  *   (schemaCompatibility.ts): nothing is set aside for it and no backup is
  *   refused for it. Triggers the store rebuilds are dropped in place (after a
@@ -52,15 +58,19 @@ export const BACKUP_BUDGET_BYTES = 2 * 1024 ** 3;
     Two: one generation is whole copies of every store, 9 GB on a measured
     installation, and a second copy covers a newest one that proves unreadable. */
 const PROTECTED_GENERATIONS = 2;
-/** The two large stores change all day, so every due pass copies them whole
-    (2.85 GB together on a measured installation). An hour bounds that write
-    volume; the loss bound for media corruption is the same hour. */
-const LARGE_STORE_BACKUP_INTERVAL_MS = HOUR;
-/** The newest tier of the tiered retention: three hours at full cadence, which
-    ends before the four-hour tier begins. */
+/** The stores that change all day, so every due pass copies them whole (7.8 GB
+    together on a measured installation). Their interval bounds that write
+    volume and is the loss bound for media corruption (backupInterval.ts). */
+export const LARGE_STORES: readonly string[] = ["state.sqlite", "agent-registry.sqlite"];
+/** A copy this young counts as the one a release switch must be preceded by. */
+export const FRESH_COPY_MAX_AGE_MS = HOUR;
+/** The newest tier of the tiered retention: the last twelve hours at the
+    default interval, more often when the interval is shorter or a release
+    switch took its own copy. */
 const TIERED_NEWEST_GENERATIONS = 3;
 const INCIDENT_VISIBLE_MS = 7 * DAY;
 const INCIDENT_RECORD_CAP = 50;
+const INTERVAL_MODE_RECORD_CAP = 10;
 /** A temp file younger than this is never swept: its writer may be alive in a
     PID namespace this process cannot see (MCP processes run on the host). */
 const TEMP_SWEEP_MIN_AGE_MS = HOUR;
@@ -100,14 +110,16 @@ function registryBackupRevisionSql(db: BunDatabase): string {
     AS revision FROM registry_meta WHERE key = 'revision'`;
 }
 
-export function stateDatabases(stateDirectory: string): StateDatabase[] {
+/** `now` dates the outside copy the large stores' interval depends on. */
+export function stateDatabases(stateDirectory: string, now = new Date()): StateDatabase[] {
   const at = (name: string) => path.join(stateDirectory, name);
+  const largeStoreIntervalMs = readLargeStoreBackupInterval(stateDirectory, now).intervalMs;
   return [
     {
       name: "state.sqlite",
       filename: at("state.sqlite"),
       check: "integrity_check",
-      backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
+      backup: { intervalMs: largeStoreIntervalMs, retention: { kind: "tiered" } },
       revisionSql: "SELECT (SELECT COUNT(*) FROM state_collections) || ':' || (SELECT COALESCE(SUM(revision), 0) FROM state_collections) AS revision",
       rebuiltTriggers: PIPELINE_REFERENCE_TRIGGERS,
     },
@@ -123,7 +135,7 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
       // copy, without automatically repairing the live registry. Recovery
       // candidates continue to require the full integrity_check.
       activationCheck: "quick_check",
-      backup: { intervalMs: LARGE_STORE_BACKUP_INTERVAL_MS, retention: { kind: "tiered" } },
+      backup: { intervalMs: largeStoreIntervalMs, retention: { kind: "tiered" } },
       revisionSql: registryBackupRevisionSql,
       rebuiltTriggers: [],
     },
@@ -148,7 +160,7 @@ export function stateDatabases(stateDirectory: string): StateDatabase[] {
 
 export interface StorageIncident {
   kind: "database-restored" | "database-fresh" | "database-fallback-failed" | "backup-skipped-low-space" | "backup-failed"
-    | "database-schema-repaired" | "database-incompatible" | "database-recovered";
+    | "database-schema-repaired" | "database-incompatible" | "database-recovered" | "backup-interval-invalid" | "backup-interval-mode";
   database: string;
   at: string;
   message: string;
@@ -306,6 +318,32 @@ export function listBackups(backupDirectory: string, database: string): BackupFi
   return found.sort((left, right) => right.at - left.at);
 }
 
+/** How old the newest of `backups` is, or null when nothing proves an age:
+    there is none, or it is stamped ahead of the clock. The clock was moved back
+    then, so the stamps of the older ones prove no age either. */
+function newestBackupAge(backups: readonly BackupFile[], now: Date, skewMs: number): number | null {
+  const age = backups[0] ? now.getTime() - backups[0].at : -Infinity;
+  return age < -skewMs ? null : Math.max(0, age);
+}
+
+/** After a copy taken at `now`: every copy stamped later was made before it, by
+    a clock that has since been moved back. Restamp those just under it, in
+    their order, so the retention and a restore see the new copy as the newest. */
+function restampBackupsAhead(backupDirectory: string, database: string, now: Date): void {
+  let at = now.getTime();
+  for (const backup of listBackups(backupDirectory, database)) {
+    if (backup.at <= now.getTime()) break;
+    let target: string;
+    do target = path.join(backupDirectory, `${backupPrefix(database)}${stamp(new Date(--at))}.sqlite`); while (exists(target));
+    try {
+      fs.renameSync(backup.file, target);
+      console.error(`[state durability] ${backup.name} is dated ahead of the clock; kept as ${path.basename(target)}`);
+    } catch (error) {
+      console.error(`[state durability] could not restamp ${backup.name}: ${errorText(error)}`);
+    }
+  }
+}
+
 /* ---- incidents ------------------------------------------------------------ */
 
 function incidentsFile(stateDirectory: string): string {
@@ -344,7 +382,10 @@ function readIncidentRecord(stateDirectory: string): StorageIncident[] {
 }
 
 function recordIncident(stateDirectory: string, incident: StorageIncident): void {
-  const incidents = [...readIncidentRecord(stateDirectory), incident].slice(-INCIDENT_RECORD_CAP);
+  let incidents = [...readIncidentRecord(stateDirectory), incident];
+  // An outside copy that comes and goes must not push a restore off the record.
+  const switches = incidents.filter((recorded) => recorded.kind === "backup-interval-mode").slice(0, -INTERVAL_MODE_RECORD_CAP);
+  incidents = incidents.filter((recorded) => !switches.includes(recorded)).slice(-INCIDENT_RECORD_CAP);
   try {
     writeJsonDurably(incidentsFile(stateDirectory), { version: 1, incidents });
   } catch (error) {
@@ -893,8 +934,10 @@ export function backupDatabase(
   if (!database.backup) return { state: "disabled" };
   if (!exists(database.filename)) return { state: "absent" };
   const now = options.now ?? new Date();
-  const newest = listBackups(options.backupDirectory, database.name)[0];
-  if (newest && now.getTime() - newest.at < database.backup.intervalMs) return { state: "not-due" };
+  const backups = listBackups(options.backupDirectory, database.name);
+  const newest = backups[0];
+  const age = newestBackupAge(backups, now, OFFSITE_COPY_CLOCK_SKEW_MS);
+  if (age !== null && age < database.backup.intervalMs) return { state: "not-due" };
   const revision = readRevision(database);
   if (options.lastRevision && options.lastRevision === revision) return { state: "unchanged", revision };
 
@@ -947,6 +990,7 @@ export function backupDatabase(
     fs.chmodSync(partial, 0o600);
     fsyncPath(partial);
     fs.renameSync(partial, target);
+    restampBackupsAhead(options.backupDirectory, database.name, now);
     fsyncPath(options.backupDirectory);
   } catch (error) {
     removeTrio(partial);
@@ -1101,6 +1145,22 @@ export function removeDeadStateFiles(directory: string): string[] {
 
 /* ---- the running release -------------------------------------------------- */
 
+function recordBackupFailure(stateDirectory: string, backupDirectory: string, database: string, detail: string, now: Date): void {
+  const newest = listBackups(backupDirectory, database)[0];
+  recordIncidentDaily(stateDirectory, {
+    kind: "backup-failed",
+    database,
+    at: now.toISOString(),
+    message: `The backup of ${database} failed: ${detail}.`
+      + (newest ? ` The newest good backup is from ${new Date(newest.at).toISOString()}.` : " There is no backup yet."),
+    corruptFiles: [],
+    backup: newest?.name ?? null,
+    backupAt: newest ? new Date(newest.at).toISOString() : null,
+    backupAgeMs: newest ? now.getTime() - newest.at : null,
+    detail,
+  }, now);
+}
+
 /** One backup pass over every database, then retention. `lastRevisions`
     carries what this process last copied, so an unchanged database is skipped. */
 export function runBackupPass(
@@ -1109,7 +1169,7 @@ export function runBackupPass(
   options: { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number } = {},
 ): Map<string, BackupOutcome> {
   assertStateStartupMutation(stateDirectory, "state backup pass");
-  const databases = stateDatabases(stateDirectory);
+  const databases = stateDatabases(stateDirectory, options.now);
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
   const outcomes = new Map<string, BackupOutcome>();
   for (const database of databases) {
@@ -1125,34 +1185,20 @@ export function runBackupPass(
       outcome = { state: "failed", detail: errorText(error) };
     }
     if (outcome.state === "taken" || outcome.state === "unchanged") lastRevisions.set(database.name, outcome.revision);
-    if (outcome.state === "failed") {
-      const now = options.now ?? new Date();
-      const newest = listBackups(backupDirectory, database.name)[0];
-      recordIncidentDaily(stateDirectory, {
-        kind: "backup-failed",
-        database: database.name,
-        at: now.toISOString(),
-        message: `The backup of ${database.name} failed: ${outcome.detail}.`
-          + (newest ? ` The newest good backup is from ${new Date(newest.at).toISOString()}.` : " There is no backup yet."),
-        corruptFiles: [],
-        backup: newest?.name ?? null,
-        backupAt: newest ? new Date(newest.at).toISOString() : null,
-        backupAgeMs: newest ? now.getTime() - newest.at : null,
-        detail: outcome.detail,
-      }, now);
-    }
+    if (outcome.state === "failed") recordBackupFailure(stateDirectory, backupDirectory, database.name, outcome.detail, options.now ?? new Date());
     outcomes.set(database.name, outcome);
   }
+  applyRetention(backupDirectory, databases, options.now ?? new Date(), options.budgetBytes);
+  return outcomes;
+}
+
+function applyRetention(backupDirectory: string, databases: readonly StateDatabase[], now: Date, budgetBytes?: number): void {
   try {
-    pruneBackups(backupDirectory, databases, {
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
-    });
-    sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime());
+    pruneBackups(backupDirectory, databases, { now, ...(budgetBytes !== undefined ? { budgetBytes } : {}) });
+    sweepStalePartials(backupDirectory, now.getTime());
   } catch (error) {
     console.error(`[state durability] backup retention failed: ${errorText(error)}`);
   }
-  return outcomes;
 }
 
 /** The databases due for a copy that changed since this process last copied
@@ -1161,19 +1207,125 @@ export function runBackupPass(
     the backup worker only when something needs copying. */
 export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<string, string>, now = new Date()): string[] {
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
-  return stateDatabases(stateDirectory).filter((database) => {
+  return stateDatabases(stateDirectory, now).filter((database) => {
     if (!database.backup || !exists(database.filename)) return false;
-    const newest = listBackups(backupDirectory, database.name)[0];
-    if (newest && now.getTime() - newest.at < database.backup.intervalMs) return false;
+    const age = newestBackupAge(listBackups(backupDirectory, database.name), now, OFFSITE_COPY_CLOCK_SKEW_MS);
+    if (age !== null && age < database.backup.intervalMs) return false;
     const last = lastRevisions.get(database.name);
     return !last || last !== readRevision(database);
   }).map((database) => database.name);
 }
 
+/* ---- a fresh copy on demand ----------------------------------------------- */
+
+/** The databases among `names` that exist and have no copy from the last
+    `FRESH_COPY_MAX_AGE_MS`. A listing only: cheap enough for a request. */
+export function databasesWithoutFreshCopy(stateDirectory: string, names: readonly string[] = LARGE_STORES, now = new Date()): StateDatabase[] {
+  const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
+  return stateDatabases(stateDirectory, now).filter((database) => {
+    if (!names.includes(database.name) || !exists(database.filename)) return false;
+    const age = newestBackupAge(listBackups(backupDirectory, database.name).filter((copy) => copy.bytes > 0), now, 0);
+    return age === null || age > FRESH_COPY_MAX_AGE_MS;
+  });
+}
+
+const COPY_NOT_KEPT = "no copy from the last hour was left when the pass ended";
+
+/** Copy each of `names` that has no fresh copy, whatever the interval says.
+    Retention runs before each copy, so what the last one superseded makes room
+    for the next, and again when the pass ends, also after a failure. The first
+    copy that cannot be made ends the pass: its outcome is the last one in the
+    answer, and the caller stops. Success is answered for what is on disk after
+    the last retention, never for a copy that was only taken. */
+export function ensureFreshCopies(
+  stateDirectory: string,
+  names: readonly string[] = LARGE_STORES,
+  options: { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number } = {},
+): Map<string, BackupOutcome> {
+  assertDeploymentStateCopy(stateDirectory);
+  const now = options.now ?? new Date();
+  const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
+  const outcomes = new Map<string, BackupOutcome>();
+  const missing = databasesWithoutFreshCopy(stateDirectory, names, now);
+  if (!missing.length) return outcomes;
+  const retain = () => applyRetention(backupDirectory, stateDatabases(stateDirectory, now), now, options.budgetBytes);
+  for (const database of missing) {
+    retain();
+    let outcome: BackupOutcome;
+    try {
+      outcome = backupDatabase({ ...database, backup: { ...database.backup!, intervalMs: 0 } }, {
+        backupDirectory, now, ...(options.freeBytes ? { freeBytes: options.freeBytes } : {}),
+      });
+    } catch (error) {
+      outcome = { state: "failed", detail: errorText(error) };
+    }
+    if (outcome.state === "failed") recordBackupFailure(stateDirectory, backupDirectory, database.name, outcome.detail, now);
+    outcomes.set(database.name, outcome);
+    if (outcome.state !== "taken") break;
+  }
+  retain();
+  if (freshCopyFailure(outcomes) === null) {
+    const ended = options.now ?? new Date();
+    for (const { name } of databasesWithoutFreshCopy(stateDirectory, names, ended)) {
+      outcomes.set(name, { state: "failed", detail: COPY_NOT_KEPT });
+      recordBackupFailure(stateDirectory, backupDirectory, name, COPY_NOT_KEPT, ended);
+    }
+  }
+  return outcomes;
+}
+
+/** A release switch that has no fresh copy to go back to. */
+export class DeploymentCopyRefusal extends Error {
+  constructor(reason: string) {
+    super(`No fresh local copy of the state databases could be made, so the release was not switched: ${reason}`);
+    this.name = "DeploymentCopyRefusal";
+  }
+}
+
+/** Why the copies `ensureFreshCopies` answered are not all there, or null. */
+export function freshCopyFailure(outcomes: ReadonlyMap<string, BackupOutcome>): string | null {
+  for (const [name, outcome] of outcomes) {
+    if (outcome.state === "taken") continue;
+    if (outcome.state === "skipped-low-space") return outcome.incident.message;
+    return `the copy of ${name} failed: ${outcome.state === "failed" ? outcome.detail : outcome.state}`;
+  }
+  return null;
+}
+
+/** The copy every release switch waits for, off the caller's thread, while
+    the current release still serves. Answers at once when both stores have a
+    fresh one; throws {@link DeploymentCopyRefusal} when one cannot be made. */
+export async function ensureDeploymentCopiesInWorker(
+  stateDirectory: string,
+  options: { launch?: { executable: string; workerPath: string } } = {},
+): Promise<void> {
+  if (!databasesWithoutFreshCopy(stateDirectory).length) return;
+  let failure: string | null;
+  try {
+    failure = freshCopyFailure(await ensureFreshCopiesInWorker(stateDirectory, LARGE_STORES, options));
+    const missing = databasesWithoutFreshCopy(stateDirectory)[0];
+    if (failure === null && missing) failure = `the copy of ${missing.name} failed: ${COPY_NOT_KEPT}`;
+  } catch (error) {
+    failure = errorText(error);
+  }
+  if (failure !== null) throw new DeploymentCopyRefusal(failure);
+}
+
+export async function ensureFreshCopiesInWorker(
+  stateDirectory: string,
+  databases: readonly string[],
+  options: { launch?: { executable: string; workerPath: string } } = {},
+): Promise<Map<string, BackupOutcome>> {
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "fresh-copies", databases: [...databases] }, options);
+  return new Map(response.outcomes);
+}
+
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  /** `fresh-copies`: the databases that must have a copy from the last hour. */
+  databases?: string[];
+  operation?: "fresh-copies" | "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
   fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
@@ -1183,6 +1335,9 @@ export interface BackupWorkerResponse {
   outcomes: [string, BackupOutcome][];
   incidents?: StorageIncident[];
   recoveryFailure?: string;
+  /** `fresh-copies`: why the copies are not all there. The launcher's terminal
+      command reads it, having no rules of its own for the outcomes. */
+  copyFailure?: string;
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
   waitingFormRefsFinished?: true;
@@ -1200,8 +1355,12 @@ export function answerBackupWorkerRequest(request: BackupWorkerRequest, onDataba
       throw error;
     }
   }
-  const outcomes = runBackupPass(request.stateDirectory, new Map(request.lastRevisions));
-  return { outcomes: [...outcomes] };
+  if (request.operation === "fresh-copies") {
+    const outcomes = ensureFreshCopies(request.stateDirectory, request.databases);
+    const copyFailure = freshCopyFailure(outcomes);
+    return { outcomes: [...outcomes], ...(copyFailure === null ? {} : { copyFailure }) };
+  }
+  return { outcomes: [...runBackupPass(request.stateDirectory, new Map(request.lastRevisions))] };
 }
 
 const BACKUP_WORKER_TIMEOUT_MS = 15 * MINUTE;
@@ -1493,6 +1652,44 @@ interface DurabilityTimerStore {
 
 const BACKUP_TICK_MS = MINUTE;
 
+function hoursText(intervalMs: number): string {
+  const hours = Number((intervalMs / HOUR).toFixed(2));
+  return hours === 1 ? "hour" : `${hours} hours`;
+}
+
+function intervalIncident(kind: "backup-interval-invalid" | "backup-interval-mode", now: Date, message: string, detail: string): StorageIncident {
+  return { kind, database: LARGE_STORES.join(", "), at: now.toISOString(), message, corruptFiles: [], backup: null, backupAt: null, backupAgeMs: null, detail };
+}
+
+/** Says once that a configured value is not in use. The record keeps a
+    restarted Viewer from repeating the same problem within a day. */
+export function reportBackupIntervalProblem(stateDirectory: string, reported: string | null, now = new Date()): string | null {
+  const { problem, intervalMs } = readLargeStoreBackupInterval(stateDirectory, now);
+  if (!problem || problem === reported) return problem;
+  const previous = readIncidentRecord(stateDirectory).findLast((incident) => incident.kind === "backup-interval-invalid");
+  if (previous?.detail === problem && now.getTime() - Date.parse(previous.at) < DAY) return problem;
+  recordIncident(stateDirectory, intervalIncident("backup-interval-invalid", now,
+    `A setting in ${BACKUP_SETTINGS_FILE} is not used: ${problem}. The large databases are copied every ${hoursText(intervalMs)}.`, problem));
+  return problem;
+}
+
+export type BackupIntervalMode = "configured" | "hourly-fallback";
+
+/** Records each change between the configured interval and the hourly fallback
+    once. `reported` is the mode this process last saw; a started Viewer takes
+    it from the record, whose `detail` holds it. Without a record the mode was
+    the configured one, so an installation that starts in the fallback says so. */
+export function reportBackupIntervalMode(stateDirectory: string, reported: BackupIntervalMode | null, now = new Date()): BackupIntervalMode {
+  const { fallback, intervalMs, reason } = readLargeStoreBackupInterval(stateDirectory, now);
+  const mode: BackupIntervalMode = fallback ? "hourly-fallback" : "configured";
+  const previous = reported ?? readIncidentRecord(stateDirectory).findLast((incident) => incident.kind === "backup-interval-mode")?.detail ?? "configured";
+  if (mode === previous) return mode;
+  recordIncident(stateDirectory, intervalIncident("backup-interval-mode", now, fallback
+    ? `The large databases are now copied every ${hoursText(intervalMs)}, because ${reason}. The configured interval returns with a recent outside copy (${BACKUP_SETTINGS_FILE}).`
+    : `The large databases are copied at the configured interval again, every ${hoursText(intervalMs)}: ${reason}.`, mode));
+  return mode;
+}
+
 /**
  * After activation: sweep dead files, raise the board card for each fallback,
  * and arm the backup timer. The timer belongs to the release that owns
@@ -1504,6 +1701,7 @@ export function startStateDurability(options: {
   ownsTraffic: () => boolean;
   raiseBoardCard?: (incident: StorageIncident) => Promise<void>;
   tickMs?: number;
+  now?: () => Date;
   /** Test seam; the Viewer runs each pass in the backup worker. */
   runPass?: (stateDirectory: string, lastRevisions: Map<string, string>) => Promise<unknown>;
 }): { stop(): void } {
@@ -1523,6 +1721,8 @@ export function startStateDurability(options: {
   const lastRevisions = new Map<string, string>();
   const runPass = options.runPass ?? runBackupPassInWorker;
   let running = false;
+  let intervalProblem: string | null = null;
+  let intervalMode: BackupIntervalMode | null = null;
   const timer = setInterval(() => {
     if (!options.ownsTraffic()) {
       clearInterval(timer);
@@ -1532,7 +1732,10 @@ export function startStateDurability(options: {
     if (running) return;
     let due: string[];
     try {
-      due = backupsDue(options.stateDirectory, lastRevisions);
+      const now = options.now?.() ?? new Date();
+      intervalProblem = reportBackupIntervalProblem(options.stateDirectory, intervalProblem, now);
+      intervalMode = reportBackupIntervalMode(options.stateDirectory, intervalMode, now);
+      due = backupsDue(options.stateDirectory, lastRevisions, now);
     } catch (error) {
       console.error(`[state durability] backup schedule failed: ${errorText(error)}`);
       return;

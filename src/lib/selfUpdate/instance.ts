@@ -27,6 +27,7 @@ import { loadFlows } from "@/lib/flows/store";
 import { listPresence } from "@/lib/view/presenceStore";
 import { requestViewerDeployment } from "@/lib/runtime/deploymentRuntime";
 import { stateDir, statePath } from "@/lib/configDir";
+import { databasesWithoutFreshCopy, ensureDeploymentCopiesInWorker } from "@/lib/state/durability";
 import { readHotStateReleaseTarget } from "@/lib/state/hotStateAuthority";
 
 import { buildEnv } from "./env";
@@ -620,6 +621,10 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
     describe: readRevision,
     createRunner: (config, publish, onChange) => new UpdateRunner(config, realPorts(publish), onChange),
     requestRestart,
+    stateCopies: {
+      due: () => databasesWithoutFreshCopy(stateDir()).length > 0,
+      take: () => ensureDeploymentCopiesInWorker(stateDir()),
+    },
     processAlive: (pid, startIdentity) => sameProcess({ pid, startIdentity }),
     processIdentity: (pid) => procBackend.processIdentity(pid),
     hostHealth: async () => {

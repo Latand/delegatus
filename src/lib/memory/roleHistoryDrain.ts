@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
-import { BACKUP_DIRECTORY, listBackups, runBackupPassInWorker, type BackupOutcome } from "@/lib/state/durability";
+import { BACKUP_DIRECTORY, ensureFreshCopiesInWorker, FRESH_COPY_MAX_AGE_MS, listBackups, type BackupOutcome } from "@/lib/state/durability";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionSync } from "@/lib/state/fileTransaction";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -52,7 +52,7 @@ export interface RoleHistoryDrainOptions {
 }
 const DEFAULTS = { minEntries: 16, minBytes: 32 * 1024, maxEntries: 1024, maxBytes: 16 * 1024 * 1024, graceMs: 24 * 60 * 60 * 1000 };
 const PAGE = 1024;
-export const ROLE_HISTORY_BACKUP_AGE_MS = 60 * 60 * 1000;
+export const ROLE_HISTORY_BACKUP_AGE_MS = FRESH_COPY_MAX_AGE_MS;
 const validEntry = (entry: unknown) => !!entry && typeof entry === "object" && typeof (entry as { at?: unknown }).at === "string";
 
 export class RoleHistoryDrainRefusal extends Error {}
@@ -101,13 +101,13 @@ export function releaseExpiredRoleHistoryBackup(now = Date.now()): void {
 }
 
 type TakeBackup = () => Promise<Map<string, BackupOutcome>>;
-let takeBackup: TakeBackup = () => runBackupPassInWorker(path.dirname(statePath("state.sqlite")), new Map());
+let takeBackup: TakeBackup = () => ensureFreshCopiesInWorker(path.dirname(statePath("state.sqlite")), ["state.sqlite"]);
 const takeBackupInWorker = takeBackup;
 /** Tests only; `null` restores the backup pass in its worker. Seamed here
     because a route module may export only route fields. */
 export function setRoleHistoryBackupPassForTests(pass: TakeBackup | null): void { takeBackup = pass ?? takeBackupInWorker; }
 /** Turning the drain on takes a state backup through the product's backup
- * pass, which checks the copy's integrity before it keeps it, and keeps that
+ * worker, whatever the regular interval says. The worker checks the copy's integrity before it keeps it, and keeps that
  * copy under a name of its own for thirty days. A store that already has history rows is past the point a backup
  * guards and needs none. */
 export async function setRoleHistoryRowsEnabled(enabled: boolean, options: { now?: number; takeBackup?: TakeBackup } = {}): Promise<void> {
@@ -119,11 +119,11 @@ export async function setRoleHistoryRowsEnabled(enabled: boolean, options: { now
   let outcome: BackupOutcome | undefined;
   try { outcome = (await (options.takeBackup ?? takeBackup)()).get("state.sqlite"); }
   catch (error) { throw new RoleHistoryDrainRefusal(`the state backup did not run (${error instanceof Error ? error.name : "unknown"}); nothing was turned on`); }
-  // The pass answers "not-due" when it copied this database within the hour:
-  // that copy went through the same integrity check when it was taken.
+  // The worker names no outcome for a database copied within the hour: that
+  // copy went through the same integrity check when it was taken.
   const newest = listBackups(backupDirectory(), "state.sqlite")[0];
   const fresh = !!newest && newest.bytes > 0 && now - newest.at <= ROLE_HISTORY_BACKUP_AGE_MS;
-  if (!newest || !fresh || outcome === undefined || !["taken", "not-due"].includes(outcome.state)) {
+  if (!newest || !fresh || outcome && !["taken", "not-due"].includes(outcome.state)) {
     throw new RoleHistoryDrainRefusal(`no state backup from the last hour could be taken (${outcome?.state ?? "no answer"}); `
       + (newest ? `the newest is ${newest.name} from ${new Date(newest.at).toISOString()}` : "there is none") + "; nothing was turned on");
   }

@@ -90,6 +90,33 @@ async function guardLauncherTransition(paths, trial, installRoot, owner = { pid:
   return child;
 }
 
+/* As long as the Viewer gives the same worker (`BACKUP_WORKER_TIMEOUT_MS`). */
+const STATE_COPY_TIMEOUT_MS = 15 * 60_000;
+
+/** Makes sure both large state databases have a local copy from the last hour
+    before the shown command switches a release, however long the command
+    waited. The release being started carries the worker and its rules: it
+    answers at once when both copies are fresh. Returns the reason no switch
+    may follow, or null. */
+export function stateCopyRefusal(release, stateDirectory, timeout = STATE_COPY_TIMEOUT_MS) {
+  if (!["state.sqlite", "agent-registry.sqlite"].some(name => existsSync(join(stateDirectory, name)))) return null;
+  const refused = reason => `No fresh local copy of the state databases could be made, so the release was not switched: ${reason}`;
+  const cwd = [release, join(release, "dist", "standalone")].find(root => existsSync(join(root, ".next", "server", "state-backup-worker.js")));
+  if (!cwd) return refused("the release has no copy worker");
+  console.error("Checking the local copies of the state databases. A new copy can take several minutes.");
+  const bun = process.versions.bun ? process.execPath : process.env.LLV_BUN_EXECUTABLE || "bun";
+  const run = spawnSync(bun, [join(cwd, ".next", "server", "state-backup-worker.js")], { cwd, encoding: "utf8", timeout, killSignal: "SIGKILL",
+    input: JSON.stringify({ stateDirectory, lastRevisions: [], operation: "fresh-copies" }), stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, LLV_STATE_DIR: stateDirectory, LLV_STATE_OWNER: "deploy-adapter" } });
+  if (run.error?.code === "ETIMEDOUT") return refused(`the copy did not finish within ${Math.round(timeout / 1000)} seconds`);
+  if (run.error || run.status !== 0) return refused(run.error ? "the copy worker could not start" : `the copy worker exited with ${run.status ?? run.signal}`);
+  try {
+    const answer = JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "");
+    if (Array.isArray(answer.outcomes)) return typeof answer.copyFailure === "string" ? refused(answer.copyFailure) : null;
+  } catch { /* named below */ }
+  return refused("the copy worker gave no answer");
+}
+
 /* delegatus-terminal-bootstrap-v1: the shown command runs outside either
    launcher. It can catch an entry's import failure and keep the prior
    supervisor alive after reporting a failed upgrade to the terminal. */
@@ -103,9 +130,20 @@ async function terminalBootstrap(encoded, nextEntry, args) {
   const recordFile = join(directory, name.replace(/^request/, "launcher"));
   const applyFile = join(directory, "apply.json");
   const terminalPaths = { record: recordFile, trial: trialFile, request: plan.requestFile, releasePointer: plan.releasePointer };
-  const startupLock = lockLauncherStartup(recordFile);
-  assertLauncherAvailable({ record: recordFile });
   const read = file => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+  // Before the startup lock and the switch deadline, and also while the prior
+  // launcher still serves: run then, the command copies without any downtime.
+  // A switch already under way had its copies; another would only prolong it.
+  const pending = read(applyFile);
+  const copyRefusal = pending?.state === "switching" && pending.target === plan.target ? null
+    : stateCopyRefusal(dirname(dirname(nextEntry)), dirname(directory));
+  if (copyRefusal) console.error(copyRefusal);
+  const startupLock = lockLauncherStartup(recordFile);
+  try { assertLauncherAvailable({ record: recordFile }); }
+  catch (error) {
+    throw pending?.state === "ready" && pending.target === plan.target && !copyRefusal
+      ? new Error(`${error.message} Stop it, then run this command again.`) : error;
+  }
   if (read(plan.releasePointer)?.sha !== plan.target) throw new Error("The selected release changed; no launcher was started.");
   const prior = plan.rollbackPointer === null ? plan.root : readPointer(plan.rollbackPointer)?.dir;
   if (plan.rollbackPointer === undefined || typeof prior !== "string" || !existsSync(join(prior, "bin", "cli.mjs"))) {
@@ -138,9 +176,9 @@ async function terminalBootstrap(encoded, nextEntry, args) {
     else atomic(plan.releasePointer, plan.rollbackPointer);
   };
   const scratch = mkdtempSync(join(tmpdir(), "delegatus-terminal-preflight-"));
-  let loads;
+  let loads = false;
   try {
-    loads = spawnSync(process.execPath, [...process.execArgv, nextEntry, "--version"], { cwd: dirname(dirname(nextEntry)), timeout: 30000, killSignal: "SIGKILL", stdio: "ignore",
+    if (!copyRefusal) loads = spawnSync(process.execPath, [...process.execArgv, nextEntry, "--version"], { cwd: dirname(dirname(nextEntry)), timeout: 30000, killSignal: "SIGKILL", stdio: "ignore",
       env: { ...process.env, HOME: scratch, XDG_CONFIG_HOME: join(scratch, "config"), XDG_CACHE_HOME: join(scratch, "cache"), LLV_STATE_DIR: scratch, LLV_LAUNCHER_CREDENTIAL_HANDOFF: "0",
         LLV_LAUNCHER_REEXEC: "1", LLV_LAUNCHER_INSTALL_ROOT: plan.root, LLV_LAUNCHER_CHECKOUT: plan.root } }).status === 0;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
@@ -149,7 +187,7 @@ async function terminalBootstrap(encoded, nextEntry, args) {
     restore(); atomic(trialFile, JSON.stringify({ ...currentTrial, state: "rolled-back", detail,
       rollbackDeadlineAt: currentTrial.rollbackDeadlineAt ?? Date.now() + ROLLBACK_TIMEOUT_MS }) + "\n");
   };
-  if (!loads) rollback("The replacement launcher failed its load check.");
+  if (!loads) rollback(copyRefusal ?? "The replacement launcher failed its load check.");
   startupLock.release();
   const start = entry => {
     const child = spawn(process.execPath, [...process.execArgv, entry, ...args], { cwd: plan.root, detached: true, stdio: "ignore",

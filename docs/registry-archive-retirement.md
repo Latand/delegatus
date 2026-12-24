@@ -35,7 +35,7 @@ reclaimable versions and payload bytes. `supersededRows` and `supersededBytes`
 also count unmapped versions protected by the order fence, including versions
 in collections with no current rows. Payload bytes describe one archive copy.
 They are distinct from filesystem pages and actual backup write bytes.
-The backup explanation states that the current hourly backup is a full
+The backup explanation states that each backup is a full
 `VACUUM INTO`; the product has no incremental database backup.
 
 A pending JSON import is refused until the serving writer publishes SQLite.
@@ -82,7 +82,7 @@ After a schema upgrade, changed report or stale decision, obtain a fresh dry
 run and separate approval. Legacy lists and ledger entries confer no rights.
 B1 and B2 have no apply path.
 
-The seat verifies the next 24 hours of hourly backup sizes, `registry.retire`
+The seat verifies the backup sizes of the next 24 hours, `registry.retire`
 samples during busy hours, and the ledger/totals against the approved
 report. The deployed pass's production behaviour and these observations belong
 to the release/operations owner. A full live-file `VACUUM`, dropping compatibility
@@ -100,7 +100,7 @@ copies, changing backup policy and diagnosing opt-out churn remain deferred.
 | Observation | `registry_archive_members_due(generation,observed_at,id)` selects up to 2,000 unobserved members. A writer rechecks each candidate and records its first observation once. Missing, changed or ineligible versions drop out of the list. An exhausted grant requires no writer. |
 | Retirement | At most four admitted transactions per cycle, each selecting up to 250 due ledger entries through the due index. Eligibility is rechecked; deletes, totals and ledger cleanup commit together. Each transaction releases its lock before the asynchronous yield. The pass writes no logical revision or registry change-journal entry. |
 | Held views | Lazy row reads, grant hydration and batched projections raise `DatabaseReplacedError` on a retired version. Callers request a fresh snapshot. Reopening after a restore clears the caches even if an earlier issued snapshot has expired. Existing SQLite read transactions retain their WAL snapshot. |
-| Backup | The hourly scheduler and worker detect committed deletions through the retired-row totals alongside the logical revision. Observation keeps backups on their ordinary schedule. Retired pages enter the freelist and the next full `VACUUM INTO` omits them. |
+| Backup | The backup scheduler and worker detect committed deletions through the retired-row totals alongside the logical revision. Observation keeps backups on their ordinary schedule. Retired pages enter the freelist and the next full `VACUUM INTO` omits them. |
 
 The inventory worker logs `registry.retire` samples for admitted transactions,
 including rollbacks. Each sample records waiting time, transaction time, failure,

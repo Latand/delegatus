@@ -20,6 +20,7 @@ const deps: ServiceDeps = {
   describe: async () => unexpected(),
   createRunner: unexpected,
   requestRestart: unexpected,
+  stateCopies: { due: () => false, take: async () => {} },
   processAlive: () => false,
   processIdentity: () => null,
   readDeployment: async () => null,

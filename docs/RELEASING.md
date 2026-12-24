@@ -93,6 +93,30 @@ The previous managed runtime-host generation stays stopped as the durable
 rollback target. A later successful hand-over replaces that target and removes
 the older retained generation, so retention remains bounded to one.
 
+### Local database copies before a switch
+
+A deployment waits for a local copy of `state.sqlite` and `agent-registry.sqlite`, taken after the candidate passes its health check and while the current release still serves. A copy from the last hour counts. When a copy cannot be made, for example because free space is below twice the database, the deployment fails before the switch, the candidate is retired and the deployment's error names the reason. Free the space and deploy again.
+
+An update applied with the command from the Update dialog follows the same rule when the command runs. Run it once while Delegatus still serves: it takes the copies and asks you to stop the launcher. Stop it and run the command again within the hour; the update then starts at once. If the launcher is already stopped and the copies are older than an hour, the command takes them first, which can add several minutes on a large installation. If a copy cannot be made, it starts the previous release again and prints the reason.
+
+Between deployments the two databases are copied when they changed: every six hours while a recent copy outside this machine is proven, and every hour otherwise. The proof is a marker file that your outside backup job touches after each successful run. Name it in `state-backup-settings.json` in the state directory:
+
+```json
+{ "largeStoreIntervalHours": 6, "offsiteCopyMarker": "/var/lib/state-copy/last-success" }
+```
+
+`touch` it as the job's last step, so a failed run leaves the old time in place, and keep it readable for the account Delegatus runs under:
+
+```bash
+set -euo pipefail
+copy_state_off_this_machine   # your own backup command
+touch /var/lib/state-copy/last-success
+```
+
+The interval of six hours holds while the marker is at most two hours old, so the job has to succeed more often than that. An older, missing or unreadable marker, and a file without the key, mean hourly copies. `"offsiteCopyMarker": null` records that you run without an outside copy and keeps the configured interval. `largeStoreIntervalHours` is a number from 0.25 to 24.
+
+The next pass, within a minute, uses an edit or a changed marker; no restart is needed. Each change between the two modes, and an unusable value, raises one storage incident. Retention and the loss bound are in [the state store design](design/state-sqlite-migration.md#73-backups-cadence-and-retention).
+
 ### Runtime-host rollback when its listener is failing
 
 The rollback route reads durable files and talks to dockerd directly. It does

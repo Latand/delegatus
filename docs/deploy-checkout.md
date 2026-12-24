@@ -252,6 +252,13 @@ to verify its retained batch and each external operation before acting.
 Missing gate receipts grant no pass. Live, uncertain and terminal operations
 stay with their existing custody and evidence.
 
+The approved worker first makes sure that `state.sqlite` and
+`agent-registry.sqlite` each have a local copy from the last hour, while the
+current release still serves (`scripts/pre-deployment-copy.ts`, at most 20
+minutes). If one cannot be made, the run ends before the switch with verdict
+`needs_decision` and the reason in `diagnostics`; the serving release and the
+pointer stay as they were. `--preflight` takes no copy.
+
 After read-only preflight succeeds and while holding the install lock, the
 approved worker applies the persistent Delegatus priority drop-ins. It reloads
 the user manager when needed and verifies the loaded settings before changing the

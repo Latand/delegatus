@@ -22,7 +22,7 @@ The pinned stage specification also names agent transcripts as a store that stay
 2. **The first-boot import reuses one helper, written in slice 1.** The helper holds the legacy file's own write lock, imports in one `BEGIN IMMEDIATE` transaction, and verifies counts plus a row digest before `COMMIT`. It then renames the file to `<name>.imported-<release>` and **leaves a tombstone directory at the old path**. A stale writer (an old release's MCP process or a manual downgrade) then fails with EISDIR, and cannot silently create a file that nothing reads.
 3. **For one release after each slice, a rollback release that predates it gets its JSON back.** The existing demotion checkpoint writes the legacy file from SQLite. On roll-forward, a per-row revision merge folds back what the rollback release changed.
 4. **`agent-registry.json` goes away in one slice.** Every process that opens the registry currently parses the 63 MB file eagerly and rewrites it on start. Three readers read the file directly. Each gets a SQLite source, and the `off`/`dual-write`/`read` modes lose their default role (§5).
-5. **Durability:** keep WAL with `synchronous=FULL` (it is already set). Run a full `integrity_check` at activation (measured at 69–177 ms). Take a `VACUUM INTO` backup every hour when anything changed (measured at 0.2–0.33 s for each database at the original sizes). Keep 11 or 12 generations, within a 2 GB budget. If the database is unreadable, the Viewer falls back to the newest backup that passes its check, keeps the damaged files, and raises a visible incident.
+5. **Durability:** keep WAL with `synchronous=FULL` (it is already set). Run a full `integrity_check` at activation (measured at 69–177 ms). Take a `VACUUM INTO` backup every six hours when anything changed (measured at 0.2–0.33 s for each database at the original sizes; the interval is a setting, §7.3), and one before every release switch. Without a proven recent copy outside the machine the interval is one hour. Keep about 8 generations, within a 2 GB budget that never evicts the newest two. If the database is unreadable, the Viewer falls back to the newest backup that passes its check, keeps the damaged files, and raises a visible incident.
 6. **Slice 1 is tasks.** `tasks.pending.json` does not exist, in code or on disk (§3). The task store's three sections (`tasks`, `recentCreates`, `migrations`) move together.
 
 ## 1. How the inventory was built
@@ -307,13 +307,41 @@ The activating release runs `PRAGMA integrity_check` on `state.sqlite` and `agen
 
 ### 7.3 Backups: cadence and retention
 
-The **active Viewer release** owns the timer. It is the only process that knows the database's migration state and holds write authority, and the timer re-arms at each activation. The timer is `VACUUM INTO 'state/backups/sqlite/<db>-<UTC timestamp>.sqlite.partial'`, followed by `integrity_check` on the copy, fsync, a rename to drop `.partial`, and a directory fsync. It runs every **hour**, and it skips a database whose revision has not changed since its last backup (the sum of collection revisions, or the registry revision).
+The **active Viewer release** owns the timer. It is the only process that knows the database's migration state and holds write authority, and the timer re-arms at each activation. The timer is `VACUUM INTO 'state/backups/sqlite/<db>-<UTC timestamp>.sqlite.partial'`, followed by `integrity_check` on the copy, fsync, a rename to drop `.partial`, and a directory fsync. It runs every **six hours** for `state.sqlite` and `agent-registry.sqlite` while a recent copy outside the machine is proven and every hour otherwise (below), and it skips a database whose revision has not changed since its last backup (the sum of collection revisions, or the registry revision).
 
 Measured from production into a temp directory: `state.sqlite` took 329 ms and produced 42 MB; `agent-registry.sqlite` took 218 ms and produced 85 MB. `VACUUM INTO` holds only a read transaction, so writers continue.
 
-The cadence was 10 minutes at those sizes. A later measurement on a busy installation found copies of 0.86 GB (`state.sqlite`) and 1.86 GB (`agent-registry.sqlite`); both databases change continuously, so every 10-minute pass rewrote 2.7 GB, about 390 GB a day. The cadence is now one hour, which divides that write volume by six.
+The cadence was 10 minutes at those sizes. A later measurement on a busy installation found copies of 0.86 GB (`state.sqlite`) and 1.86 GB (`agent-registry.sqlite`); both databases change continuously, so every 10-minute pass rewrote 2.7 GB, about 390 GB a day. One hour divided that write volume by six. The two databases then grew to about 7.8 GB per pass, so the hourly pass again wrote more than 180 GB a day, and the cadence became six hours, on condition that a copy outside the machine is at most two hours old.
 
-Retention, per database: the **newest 3** (three hours at full cadence), then **one per 4 hours for 24 hours** (5 or 6 at full cadence, depending on the hour: a 4-hour window the newest 3 already cover gets no second copy, and the newest 3 span one such window or two), then **one per day for 3 days** (3). That is 11 or 12 generations at full cadence, capped at a **2 GB** total budget: beyond the cap, the oldest daily and 4-hourly generations are evicted first, and the newest 3 are never evicted. When three generations of the databases already exceed the budget, the retained set is those newest 3 of each.
+**The interval is a setting, and an outside copy is its condition.** `state-backup-settings.json` in the state directory holds both:
+
+```json
+{ "largeStoreIntervalHours": 6, "offsiteCopyMarker": "/var/lib/state-copy/last-success" }
+```
+
+`largeStoreIntervalHours` is a number of hours from 0.25 to 24, six without the key. `offsiteCopyMarker` is the absolute path of a file, best on a local disk, that the job copying the state off the machine touches as its last step after a success; its mtime is the time of the last success. Delegatus knows nothing else about that job:
+
+```bash
+set -euo pipefail
+copy_state_off_this_machine   # the installation's own backup command
+touch /var/lib/state-copy/last-success
+```
+
+| Marker | Interval in use |
+|---|---|
+| a readable regular file, at most 2 hours old and at most 1 minute ahead of this clock | the configured one |
+| older, missing, unreadable, not a regular file, further in the future, without a usable date, not configured | 1 hour, or the configured one when that is shorter |
+| `null` | the configured one: the recorded decision to run without an outside copy |
+
+Every due check, once a minute, reads the file and the marker again (`src/lib/state/backupInterval.ts`), so an edit, an outside copy that went stale and one that recovered all apply within a minute, with no restart and no release. A change between the two modes is recorded once as a `backup-interval-mode` storage incident; a restart does not repeat it, and the record keeps the newest ten so that they never push out a restore. An installation that names no marker starts in the hourly mode and records that. An interval outside the range means the default, a file that cannot be read means no marker, and a `backup-interval-invalid` incident names the problem once; copies continue either way.
+
+**A release switch takes its own copies**, in both modes. Before the serving release is fenced, both large databases must have a copy from the last hour; a store without one is copied then (`ensureFreshCopies`). This happens while the old release still serves, so it adds no downtime. If a copy cannot be made, because space is low, a check fails or the worker times out, the switch does not happen and the deployment reports the reason. Retention runs before each of these copies and when the pass ends, also after a refusal, so a superseded generation makes room for the next copy and repeated attempts do not add up. Success is answered only when the copies are still on disk after the last retention. The routes are the container deployment (after the candidate passes its health check, before `promoting`; a runtime host that inherits a `promoting` row checks the age again, unless that promotion already fenced the old release or published its target), the self-update of a checkout or package install, `scripts/deploy-checkout.py` before its preflight, and a restart of one process onto a published release it does not serve yet. The command the Update dialog shows for a launcher in a terminal (every update on native Windows) can run hours after the build, so it checks the age itself before it starts the new release (`stateCopyRefusal` in `bin/launcher-relaunch.mjs`). Run while the old launcher still serves, it takes the copies, asks for that launcher to be stopped, and the second run adds none; run after the launcher was stopped with copies older than an hour, it copies first and the start waits for that. When a copy cannot be made it selects and starts the prior release again and prints the reason. A first bootstrap with no serving release and a rollback take none. A package upgraded with the package manager outside Delegatus and a launcher restarted by hand have only the newest regular copy.
+
+A copy that precedes a migration (`src/lib/tasks/store.ts`, `src/lib/tasks/waitingFormRefMigration.ts`) ignores the interval and always runs. Turning on the role-history drain takes a copy unless one from the last hour exists.
+
+**A clock moved back.** When the newest copy is dated ahead of the clock, no stamp proves an age: a changed store is due at the next check, and a release switch copies it. The regular interval tolerates one minute of difference; a release switch tolerates none. After the new copy is written, the copies dated ahead are renamed to the milliseconds just under it, in their order, because all of them were made earlier. So the new copy is the newest one for the retention, the interval and a restore. The date in the name of a renamed copy is then the latest moment it can be from by the corrected clock; the log keeps the old name.
+
+Retention, per database: the **newest 3** (twelve hours at the default interval), then **one per 4 hours for 24 hours** (every remaining copy of the day at six hours; a 4-hour window the newest 3 already cover gets no second copy), then **one per day for 3 days** (3). That is 8 generations at six hours and 11 or 12 at one hour, so the longer interval never keeps more. The set is capped at a **2 GB** total budget: beyond the cap, the oldest generations are evicted first, and the newest 2 are never evicted. When two generations of the databases already exceed the budget, the retained set is those newest 2 of each, six hours apart by default and closer when a release switch took its own copy.
 
 A backup is skipped with an incident when free space on the filesystem is below twice the database size. `mcp-receipts.sqlite` gets a daily backup with 3 generations. The runtime journal keeps its own retention (`docs/runtime-journal-retention.md`).
 
@@ -339,7 +367,7 @@ A schema statement the running SQLite cannot compile is not damage, and none of 
 
 - **kill -9 of any writer:** at most the transaction in flight, and it rolls back as a whole. The WAL does not depend on the process, and leases held by a dead PID are reclaimed through the process-identity check.
 - **Power loss or kernel crash:** committed transactions survive, because `FULL` fsyncs the WAL on every commit, provided the device honours flush. The transaction in flight is lost whole. The #1870 failure, a renamed but unwritten file, cannot happen to a SQLite row.
-- **Media or filesystem corruption:** up to one backup interval, one hour plus the time of the last change. The incident names the gap.
+- **Media or filesystem corruption:** up to one backup interval, six hours by default and one hour while no recent outside copy is proven (§7.3), plus the duration of the pass. If the newest copy is itself unreadable the older protected one bounds the loss, so up to two intervals. A release switch starts with a copy at most one hour old. The incident names the gap.
 - **Stores that stay files:** caches are rebuilt; markers are already written durably; append logs can lose their last line, and their readers skip torn tails.
 
 ## 8. Delivery plan
