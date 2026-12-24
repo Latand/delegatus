@@ -28,7 +28,7 @@ const TRANSCRIPT = [
 
 function feedOf(records: readonly Record<string, unknown>[], showSvc = true): FeedEntry[] {
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc, lineFilter: "" });
-  return session.feed(records.map((record) => JSON.stringify(record)), 0, true).items;
+  return session.feed(records.map((record) => JSON.stringify(record)), 0).items;
 }
 
 test("issue 674: interleaved undated records never displace a dated row in the transcript feed", () => {

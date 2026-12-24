@@ -9,13 +9,11 @@ import {
   COMPOSER_ACCESSORY_WINDOW_PX,
   COMPOSER_MAX_PX,
   COMPOSER_REST_PX,
-  KEYBOARD_TRANSCRIPT_FLOOR_SHARE,
   keyboardInset,
-  MOBILE_COMPOSER_CHROME_PX,
-  MOBILE_COMPOSER_UNIT_CHROME_PX,
-  MOBILE_STAGED_STRIP_PX,
-  mobileComposerCeiling,
-  mobileComposerUnitMax,
+  PHONE_LINE_OF_PICTURES_PX,
+  PHONE_LINE_PX,
+  PHONE_SHORT_COLUMN_PX,
+  phoneField,
   SEAT_TRANSCRIPT_FLOOR_PX,
   seatComposerBudget,
   seatGrowth,
@@ -90,125 +88,6 @@ describe("visibleViewportHeight — the keyboard-aware layout budget (#983)", ()
   });
 });
 
-describe("mobileComposerCeiling — the phone grow ceiling against the visible viewport (#983, #1483)", () => {
-  test("a full portrait viewport grows to what the composer box can show", () => {
-    /* #983 read this as a flat 40% of the visible viewport (320px at 800).
-       That share ignored the box the field lives in: 320 + the unit's own
-       chrome overflows the composer's `max-h-[min(38dvh,20rem)]`, and the
-       overflow is the tools row. The field takes the box's budget instead. */
-    expect(mobileComposerCeiling(800, 800)).toBe(mobileComposerUnitMax(800) - MOBILE_COMPOSER_UNIT_CHROME_PX);
-    expect(mobileComposerCeiling(800, 800)).toBe(239);
-  });
-
-  test("a portrait keyboard-open viewport holds the 160px cap — the chrome still fits", () => {
-    expect(mobileComposerCeiling(400, 800)).toBe(160);
-    expect(160 + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(400);
-  });
-
-  test("the 40% grow rule still governs the range between the cap and the box budget", () => {
-    /* 390×844 and 430×932 with the keyboard up: 40% of what the operator can
-       see, unchanged by #1483 — the box has room for it. */
-    expect(mobileComposerCeiling(508, 844)).toBe(203);
-    expect(mobileComposerCeiling(596, 932)).toBe(238);
-  });
-
-  test("a rotated keyboard-open viewport yields below 160px to keep the chrome visible (round 2)", () => {
-    /* Landscape: the layout viewport is 390px tall, so the composer box's own
-       38dvh cap is the tighter of the two bounds and the field yields to it. */
-    expect(mobileComposerCeiling(280, 390)).toBe(mobileComposerUnitMax(390) - MOBILE_COMPOSER_UNIT_CHROME_PX);
-    expect(mobileComposerCeiling(280, 390)).toBe(83);
-    expect(mobileComposerCeiling(240, 390)).toBe(83);
-  });
-
-  test("a visible viewport too short for the box budget yields to the keyboard instead", () => {
-    /* Below ~200px visible the bar plus the unit's chrome is what binds, and
-       the field gives up the difference. */
-    expect(mobileComposerCeiling(180, 390)).toBe(180 - MOBILE_COMPOSER_CHROME_PX);
-  });
-
-  test("staged pictures in a box grown by their row leave the field its height; only the keyboard's edge takes the row off", () => {
-    /* 320 x 568 and 390 x 844, keyboard down: the box grows by the strip, so
-       the field's ceiling is what it was without pictures. */
-    for (const height of [568, 844]) {
-      expect(mobileComposerCeiling(height, height, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(mobileComposerCeiling(height, height));
-    }
-    /* A visible area too short for the field, the unit and the strip: the
-       strip sits above the keyboard too, so the field gives up that row. */
-    expect(mobileComposerCeiling(240, 568, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(240 - MOBILE_COMPOSER_CHROME_PX - MOBILE_STAGED_STRIP_PX);
-    expect(mobileComposerCeiling(240, 568)).toBe(240 - MOBILE_COMPOSER_CHROME_PX);
-    /* A strip never takes the field below one row. */
-    expect(mobileComposerCeiling(180, 390, 0, null, 0, MOBILE_STAGED_STRIP_PX)).toBe(44);
-  });
-
-  test("never collapses below one 44px tap-target row", () => {
-    /* The one case that outranks the reachability arithmetic below: on a
-       viewport this small no field height keeps the tools row in view, and a
-       0px field would be worse than an overflowing one. */
-    expect(mobileComposerCeiling(150, 390)).toBe(44);
-    expect(mobileComposerCeiling(0, 0)).toBe(44);
-  });
-});
-
-/*
- * Issue #1483 — dictation must never push Stop out of reach. The mobile v2
- * composer is ONE box: the field on top and the tools row (chip · attach ·
- * dictate · send slot) under it, inside the same border, inside a form whose
- * own `max-h-[min(38dvh,20rem)]` scrolls what it cannot show. So the ceiling
- * has two bounds to respect at once, and the operator loses Stop when either
- * is broken: the field must fit its own box beside the tools row, AND the
- * whole unit must fit the visible area under the bar.
- */
-describe("mobileComposerCeiling — the grown field never pushes its own tools row out of reach (#1483)", () => {
-  const PHONES = [
-    { name: "390×844 portrait, keyboard closed (dictating)", visible: 844, layout: 844 },
-    { name: "390×844 portrait, keyboard open", visible: 508, layout: 844 },
-    { name: "430×932 portrait, keyboard closed (dictating)", visible: 932, layout: 932 },
-    { name: "430×932 portrait, keyboard open", visible: 596, layout: 932 },
-    { name: "375×667 portrait, keyboard closed", visible: 667, layout: 667 },
-    { name: "375×667 portrait, keyboard open", visible: 331, layout: 667 },
-    { name: "844×390 landscape, keyboard closed", visible: 390, layout: 390 },
-    { name: "844×390 landscape, keyboard open", visible: 280, layout: 390 },
-  ];
-
-  for (const phone of PHONES) {
-    test(`${phone.name}: the tools row stays inside the box and above the keyboard`, () => {
-      const field = mobileComposerCeiling(phone.visible, phone.layout);
-      /* Inside the composer's own scroll box: past this the FORM scrolls, and
-         reaching Stop costs a scroll that the next dictated chunk undoes. */
-      expect(field + MOBILE_COMPOSER_UNIT_CHROME_PX).toBeLessThanOrEqual(mobileComposerUnitMax(phone.layout));
-      /* Inside what the operator can see, under the one bar. */
-      expect(field + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(phone.visible);
-      /* Still a comfortable multi-line input: at 22px leading, four rows. */
-      expect(field).toBeGreaterThanOrEqual(83);
-    });
-  }
-
-  test("the reserve is the chrome the phone actually renders: the bar plus the unit's own", () => {
-    /* 52 (the one bar) + 65 (tools row 44, box padding and border 8, form
-       padding and top border 13). The #983 number reserved 156 for a docked
-       focus strip, a separate conversation header and a picker row under the
-       input, and mobile v2 renders none of those. */
-    expect(MOBILE_COMPOSER_UNIT_CHROME_PX).toBe(65);
-    expect(MOBILE_COMPOSER_CHROME_PX).toBe(52 + MOBILE_COMPOSER_UNIT_CHROME_PX);
-  });
-
-  test("the box budget follows the form's own max-height, in layout px", () => {
-    /* `min(38dvh, 20rem)`. `dvh` ignores the on-screen keyboard, so the budget
-       reads the LAYOUT viewport and an open keyboard never shrinks it. */
-    expect(mobileComposerUnitMax(844)).toBe(320);
-    expect(mobileComposerUnitMax(932)).toBe(320);
-    expect(mobileComposerUnitMax(667)).toBe(253);
-    expect(mobileComposerUnitMax(390)).toBe(148);
-  });
-
-  test("the field still grows past the desktop cap wherever the box has room", () => {
-    /* The point of the phone ceiling (#177 item 3) survives: a portrait phone
-       opens the field well past the shared 160px cap. */
-    expect(mobileComposerCeiling(844, 844)).toBeGreaterThan(160);
-    expect(mobileComposerCeiling(932, 932)).toBeGreaterThan(160);
-  });
-});
-
 /*
  * Issue #1629 — the field and the accessory region divide ONE bounded box. The
  * region above the field holds every surface the composer can gain — a docked
@@ -218,7 +97,7 @@ describe("mobileComposerCeiling — the grown field never pushes its own tools r
  * no Start, no recovery control and no receipt reachable, by pointer or by
  * keyboard. The ceiling reserves the region's room while surfaces are in it,
  * and hands it straight back when they are gone. The same rule runs against
- * two boxes — the phone's viewport share and a card's own height.
+ * two boxes — the phone's conversation and a card's own height.
  */
 describe("accessoryReserve — one rule for the room above the input (#1629)", () => {
   test("nothing in the region reserves nothing, on any box", () => {
@@ -266,27 +145,6 @@ describe("cardComposerBudget — the transcript keeps 60% of the conversation (2
   });
 });
 
-describe("cardComposerBudget with the keyboard up — the transcript's floor drops (2026-10-26)", () => {
-  test("the field's share grows from 40% to 60% of the strip above the keyboard", () => {
-    expect(KEYBOARD_TRANSCRIPT_FLOOR_SHARE).toBeLessThan(TRANSCRIPT_FLOOR_SHARE);
-    expect(cardComposerBudget(323, 0, KEYBOARD_TRANSCRIPT_FLOOR_SHARE)).toBe(193);
-    expect(cardComposerBudget(323)).toBe(129);
-    expect(cardComposerBudget(323, 0, KEYBOARD_TRANSCRIPT_FLOOR_SHARE)).toBeGreaterThan(cardComposerBudget(323));
-  });
-
-  test("the rows beside the composer still come out of the share, and the composer at rest still never yields", () => {
-    expect(cardComposerBudget(323, 36, KEYBOARD_TRANSCRIPT_FLOOR_SHARE)).toBe(157);
-    expect(cardComposerBudget(150, 0, KEYBOARD_TRANSCRIPT_FLOOR_SHARE)).toBe(COMPOSER_REST_PX);
-  });
-
-  test("an iPhone 11 keyboard strip leaves a long draft five whole lines, as against three", () => {
-    const strip = 380 - 57;
-    const field = (floorShare: number) => mobileComposerCeiling(380, 896, 0, cardComposerBudget(strip, 0, floorShare));
-    expect(wholeLineCeiling(field(TRANSCRIPT_FLOOR_SHARE), 22, 10)).toBeLessThan(10 + 3 * 22 + 1);
-    expect(wholeLineCeiling(field(KEYBOARD_TRANSCRIPT_FLOOR_SHARE), 22, 10)).toBeGreaterThanOrEqual(10 + 5 * 22);
-  });
-});
-
 describe("wholeLineCeiling — the field stops at a whole line", () => {
   test("snaps down to whole lines inside the field's own padding and border", () => {
     expect(wholeLineCeiling(128, 22, 10)).toBe(120);
@@ -294,10 +152,11 @@ describe("wholeLineCeiling — the field stops at a whole line", () => {
     expect(wholeLineCeiling(170, 22, 10)).toBe(164);
   });
 
-  test("never snaps below the one-row floor, nor above the ceiling", () => {
-    expect(wholeLineCeiling(44, 22, 10)).toBe(44);
+  test("keeps one whole line, and never passes the ceiling", () => {
+    expect(wholeLineCeiling(44, 22, 10)).toBe(32);
     expect(wholeLineCeiling(76, 22, 10)).toBe(76);
-    expect(wholeLineCeiling(100, 200, 10)).toBe(44);
+    expect(wholeLineCeiling(20, 22, 10)).toBe(20);
+    expect(wholeLineCeiling(100, 200, 10)).toBe(100);
   });
 
   test("a line height the browser does not report leaves the ceiling alone", () => {
@@ -307,18 +166,17 @@ describe("wholeLineCeiling — the field stops at a whole line", () => {
   });
 });
 
+/** The card composer's box, its row of tools and the form's edge. */
+const CARD_CHROME = 60;
+
 describe("cardComposerCeiling — the card field yields to the region it shares a box with (#1629)", () => {
-  test("with an empty region the ceiling is the shared cap it always was", () => {
-    expect(cardComposerCeiling(680, 0)).toBe(COMPOSER_MAX_PX);
-    expect(cardComposerCeiling(1080, 0)).toBe(COMPOSER_MAX_PX);
+  test("with an empty region the field takes what the composer's 40% leaves of its own chrome", () => {
+    for (const box of [680, 1080]) expect(cardComposerCeiling(box, 0)).toBe(cardComposerBudget(box) - CARD_CHROME);
   });
 
-  test("a roomy card keeps the whole cap with a surface in the region", () => {
-    /* 432px of budget: one window and the composer's chrome fit inside it
-       with the field at its cap, so nothing is taken from the draft. */
-    expect(cardComposerCeiling(1080, 1)).toBe(COMPOSER_MAX_PX);
-    /* Three do not: the field gives the region its room instead of the transcript. */
-    expect(cardComposerCeiling(1080, 3)).toBeLessThan(COMPOSER_MAX_PX);
+  test("a surface in the region takes its room from the field, not from the transcript", () => {
+    expect(cardComposerCeiling(1080, 1)).toBe(cardComposerCeiling(1080, 0) - accessoryReserve(1, cardComposerBudget(1080)));
+    expect(cardComposerCeiling(1080, 3)).toBeLessThan(cardComposerCeiling(1080, 1));
   });
 
   test("the 600x500 card that lost its receipts gives the region its room instead", () => {
@@ -328,7 +186,7 @@ describe("cardComposerCeiling — the card field yields to the region it shares 
        the pane's bottom edge. */
     const ceiling = cardComposerCeiling(680, 2);
     expect(ceiling).toBeLessThan(COMPOSER_MAX_PX);
-    expect(ceiling).toBe(cardComposerBudget(680) - 65 - accessoryReserve(2, cardComposerBudget(680)));
+    expect(ceiling).toBe(cardComposerBudget(680) - CARD_CHROME - accessoryReserve(2, cardComposerBudget(680)));
     expect(cardComposerBudget(680) - ceiling).toBeGreaterThanOrEqual(accessoryReserve(2, cardComposerBudget(680)));
   });
 
@@ -336,7 +194,7 @@ describe("cardComposerCeiling — the card field yields to the region it shares 
     /* Six lines and more: the field stops where the composer's 40% does. */
     for (const box of [560, 680, 760, 900]) {
       const budget = cardComposerBudget(box, 0);
-      expect(cardComposerCeiling(box, 0, budget) + 65).toBeLessThanOrEqual(Math.floor(box * (1 - TRANSCRIPT_FLOOR_SHARE)));
+      expect(cardComposerCeiling(box, 0, budget) + CARD_CHROME).toBeLessThanOrEqual(Math.floor(box * (1 - TRANSCRIPT_FLOOR_SHARE)));
     }
   });
 
@@ -363,7 +221,7 @@ describe("the orchestrator seat's own budget (#1734)", () => {
   test("a compact seat that can grow gives the field what the floor leaves at the grip's stop", () => {
     const budget = seatComposerBudget({ boxHeight: 165, room: 675 - 270, rows: 37 });
     expect(budget).toBe(Math.floor((165 + 405) * (1 - TRANSCRIPT_FLOOR_SHARE)) - 37);
-    expect(cardComposerCeiling(165, 0, budget)).toBe(budget - 65);
+    expect(cardComposerCeiling(165, 0, budget)).toBe(budget - CARD_CHROME);
     /* At the stop the transcript keeps its share. */
     expect(165 + 405 - budget - 37).toBeGreaterThanOrEqual((165 + 405) * TRANSCRIPT_FLOOR_SHARE);
   });
@@ -372,11 +230,11 @@ describe("the orchestrator seat's own budget (#1734)", () => {
     /* 1440 x 900: the default seat is 675 px, its conversation 570. */
     const budget = seatComposerBudget({ boxHeight: 570, room: 0, rows: 0 });
     expect(budget).toBe(228);
-    expect(cardComposerCeiling(570, 0, budget)).toBe(COMPOSER_MAX_PX);
+    expect(cardComposerCeiling(570, 0, budget)).toBe(228 - CARD_CHROME);
     /* 1280 x 600: the default seat is 450 px, its conversation 345: the field takes what the floor leaves. */
     const short = seatComposerBudget({ boxHeight: 345, room: 0, rows: 0 });
     expect(short).toBe(138);
-    expect(cardComposerCeiling(345, 0, short)).toBe(138 - 65);
+    expect(cardComposerCeiling(345, 0, short)).toBe(138 - CARD_CHROME);
   });
 
   test("the budget stands still while the seat grows: the box gains what the room loses", () => {
@@ -387,7 +245,7 @@ describe("the orchestrator seat's own budget (#1734)", () => {
 
   test("the accessory region's reserve comes off the seat's budget as it does a card's", () => {
     const budget = seatComposerBudget({ boxHeight: 240, room: 0, rows: 37 });
-    expect(cardComposerCeiling(240, 1, budget)).toBe(Math.max(44, budget - 65 - accessoryReserve(1, budget)));
+    expect(cardComposerCeiling(240, 1, budget)).toBe(Math.max(44, budget - CARD_CHROME - accessoryReserve(1, budget)));
   });
 
   test("negative room and negative rows count as none", () => {
@@ -458,71 +316,97 @@ describe("seatGrowth — how far past its set height the seat has to be (#1734)"
   });
 });
 
-describe("mobileComposerCeiling — the field leaves the region its room (#1629)", () => {
-  const PHONE = { visible: 840, layout: 840 };
-  const BOX = mobileComposerUnitMax(840);
+/*
+ * The phone's field: what `usePhoneField` measures goes in, and out comes how
+ * much of the conversation the composer takes. The columns are the phones the
+ * design was drawn on: 390 x 844 and 320 x 568 under the 52 px bar, with the
+ * keyboard away and up.
+ */
+describe("phoneField — the field's two heights, and what the conversation keeps", () => {
+  const TALL = { closed: 792, open: 456 };
+  const SHORT = { closed: 516, open: 268 };
+  /** What the composer takes: the hairline, its rows, the field's padding and the text. */
+  const taken = (room: ReturnType<typeof phoneField>, waiting = 0) => 1 + 44 + (waiting ? 8 : room.grip ? 6 : 14) + waiting + (room.nav ? 44 : 0) + (room.grip ? 38 : 0) + room.lines * PHONE_LINE_PX;
 
-  test("with an empty region the ceiling is exactly what it always was", () => {
-    expect(mobileComposerCeiling(PHONE.visible, PHONE.layout, 0)).toBe(mobileComposerCeiling(PHONE.visible, PHONE.layout));
-    expect(mobileComposerCeiling(PHONE.visible, PHONE.layout)).toBe(BOX - MOBILE_COMPOSER_UNIT_CHROME_PX);
+  test("with the keyboard away the field grows with its text and the conversation keeps 60%", () => {
+    for (const column of [TALL.closed, SHORT.closed]) {
+      const room = phoneField({ column, typing: false, tall: false, over: true });
+      expect(room).toMatchObject({ nav: true, grip: false, fixed: false });
+      expect(room.lines).toBeGreaterThanOrEqual(3);
+      expect(taken(room)).toBeLessThanOrEqual(column * (1 - TRANSCRIPT_FLOOR_SHARE));
+    }
   });
 
-  test("a rendered surface takes its room off the field, leaving the input's own chrome whole", () => {
-    const withQueue = mobileComposerCeiling(PHONE.visible, PHONE.layout, 1);
-    expect(withQueue).toBe(mobileComposerCeiling(PHONE.visible, PHONE.layout) - accessoryReserve(1, BOX));
-    /* What the phone that reported this actually has left: the box budget minus
-       its own chrome minus the region's room — and the tools row holding Send
-       still fits inside the box beside the field (#1483 still holds). */
-    expect(withQueue).toBe(158);
-    expect(withQueue + MOBILE_COMPOSER_UNIT_CHROME_PX + accessoryReserve(1, BOX))
-      .toBeLessThanOrEqual(BOX);
+  test("while the operator writes the field has one of two fixed heights, and the row over it folds away", () => {
+    const medium = phoneField({ column: TALL.open, typing: true, tall: false, over: true });
+    const tall = phoneField({ column: TALL.open, typing: true, tall: true, over: true });
+    expect(medium).toMatchObject({ nav: false, grip: true, fixed: true, lines: 6 });
+    expect(tall).toMatchObject({ nav: false, grip: true, fixed: true, lines: 10 });
+    for (const room of [medium, tall]) expect(TALL.open - taken(room)).toBeGreaterThanOrEqual(6 * PHONE_LINE_PX);
   });
 
-  test("a call and a queue at once reserve two windows, capped at half the box", () => {
-    const both = mobileComposerCeiling(PHONE.visible, PHONE.layout, 2);
-    expect(both).toBeLessThan(mobileComposerCeiling(PHONE.visible, PHONE.layout, 1));
-    expect(both + MOBILE_COMPOSER_UNIT_CHROME_PX + accessoryReserve(2, BOX)).toBeLessThanOrEqual(BOX);
+  test("a short screen keeps three lines of the draft and two of the conversation", () => {
+    const room = phoneField({ column: SHORT.open, typing: true, tall: false, over: true });
+    expect(room.lines).toBe(3);
+    expect(SHORT.open - taken(room)).toBeGreaterThanOrEqual(2 * PHONE_LINE_PX);
   });
 
-  test("the reserve comes off the keyboard-open bound too, because the region is above the keyboard as well", () => {
-    /* Keyboard up on a 390×844 phone: the visible bound is what binds, and the
-       region shares that visible area with the field. */
-    const open = mobileComposerCeiling(508, 844, 1);
-    expect(open).toBeLessThan(mobileComposerCeiling(508, 844));
-    /* Whichever of the two bounds binds, the region's room survives both. */
-    const reserve = accessoryReserve(1, mobileComposerUnitMax(844));
-    expect(open + MOBILE_COMPOSER_CHROME_PX + reserve).toBeLessThanOrEqual(508);
-    expect(open + MOBILE_COMPOSER_UNIT_CHROME_PX + reserve).toBeLessThanOrEqual(mobileComposerUnitMax(844));
+  test("the height never follows the text: only the room and the chosen height are asked", () => {
+    const at = (rows: number) => phoneField({ column: TALL.open, rows, typing: true, tall: false });
+    expect(at(0).lines).toBe(6);
+    /* A row beside the composer comes off the field, never off the conversation. */
+    expect(at(33).lines).toBeLessThan(6);
+    expect(TALL.open - 33 - taken(at(33))).toBeGreaterThanOrEqual(134);
   });
 
-  test("a usable field outranks the reserve on a viewport too small for both", () => {
-    /* Landscape, keyboard up: the one-row floor still wins, so the field never
-       collapses to nothing for the sake of the region — the region scrolls
-       itself instead. */
-    expect(mobileComposerCeiling(280, 390, 1)).toBe(44);
+  test("the grip follows the finger by whole lines and stops at the room there is", () => {
+    const pulled = (pull: number, tall = false) => phoneField({ column: TALL.open, typing: true, tall, pull }).lines;
+    expect(pulled(0)).toBe(6);
+    expect(pulled(2 * PHONE_LINE_PX)).toBe(8);
+    expect(pulled(20 * PHONE_LINE_PX)).toBe(10);
+    expect(pulled(-20 * PHONE_LINE_PX, true)).toBe(3);
   });
 
-  test("the phone's conversation keeps its floor: the field stops at the composer's 40%", () => {
-    /* 390 x 844, keyboard down: the conversation under the 52 px bar is 792 px. */
-    const budget = cardComposerBudget(792);
-    const ceiling = mobileComposerCeiling(844, 844, 0, budget);
-    expect(ceiling + MOBILE_COMPOSER_UNIT_CHROME_PX).toBeLessThanOrEqual(budget);
-    expect(792 - ceiling - MOBILE_COMPOSER_UNIT_CHROME_PX).toBeGreaterThanOrEqual(792 * TRANSCRIPT_FLOOR_SHARE);
+  test("waiting pictures take their height from the conversation's share, never from the last line", () => {
+    const resting = phoneField({ column: TALL.closed, typing: false, tall: false, over: true, waiting: 172 });
+    expect(resting.nav).toBe(true);
+    expect(resting.lines).toBeGreaterThanOrEqual(1);
+    /* A screen under a full one: the row over the field gives its place to them. */
+    expect(SHORT.closed).toBeLessThan(PHONE_LINE_OF_PICTURES_PX);
+    expect(phoneField({ column: SHORT.closed, typing: false, tall: false, over: true, waiting: 105 }).nav).toBe(false);
+    /* Short and with the keyboard up, one height is all there is room for. */
+    expect(SHORT.open).toBeLessThan(PHONE_SHORT_COLUMN_PX);
+    const short = phoneField({ column: SHORT.open, typing: true, tall: false, over: true, waiting: 62 });
+    expect(short).toMatchObject({ grip: false, nav: false });
+    expect(short.lines).toBeGreaterThanOrEqual(2);
   });
 
-  test("a row inside the phone's composer box comes off the field, not off the transcript", () => {
-    const budget = cardComposerBudget(792);
-    const bare = mobileComposerCeiling(844, 844, 0, budget);
-    expect(mobileComposerCeiling(844, 844, 0, budget, 50)).toBe(bare - 50);
-    /* And off the keyboard-open bound too: the row sits above the keyboard with the field. */
-    expect(mobileComposerCeiling(250, 844, 0, null, 50)).toBe(mobileComposerCeiling(250, 844) - 50);
+  test("a running call keeps its sign: beside the grip, or in its own row where there is none", () => {
+    expect(phoneField({ column: TALL.open, typing: true, tall: false, over: true, call: true })).toMatchObject({ grip: true, nav: false });
+    expect(phoneField({ column: SHORT.open, typing: true, tall: false, over: true, call: true, waiting: 62 })).toMatchObject({ grip: false, nav: true });
+    expect(phoneField({ column: SHORT.closed, typing: false, tall: false, over: true, call: true, waiting: 105 }).nav).toBe(true);
   });
 
-  test("with no measured box the phone keeps the viewport's own bounds", () => {
-    expect(mobileComposerCeiling(844, 844, 0, null)).toBe(mobileComposerCeiling(844, 844));
+  test("the accessory region's room comes off the field, down to one line", () => {
+    const bare = phoneField({ column: TALL.closed, typing: false, tall: false });
+    expect(phoneField({ column: TALL.closed, typing: false, tall: false, surfaces: 1 }).lines).toBeLessThanOrEqual(bare.lines);
+    expect(phoneField({ column: TALL.open, typing: true, tall: false, surfaces: 4 }).lines).toBeGreaterThanOrEqual(1);
   });
 
-  test("one window is a surface's frame, its header and a row readable inside it", () => {
-    expect(COMPOSER_ACCESSORY_WINDOW_PX).toBe(90);
+  test("a notice in the composer costs the feed a row, not the draft its lines", () => {
+    for (const column of [233, 248, 263, TALL.open]) {
+      const plain = phoneField({ column, typing: true, tall: false });
+      const noticed = phoneField({ column, typing: true, tall: false, extra: 40 });
+      expect(noticed.lines).toBeGreaterThanOrEqual(Math.min(plain.lines, 3));
+      expect(noticed.budget).toBeLessThanOrEqual(column - 44);
+    }
+  });
+
+  test("one line and what waits with it outrank the share, and never the whole column", () => {
+    for (const column of [120, 180, 268]) for (const waiting of [0, 172]) {
+      const room = phoneField({ column, typing: true, tall: false, waiting, extra: 40 });
+      expect(room.lines).toBeGreaterThanOrEqual(1);
+      expect(room.budget).toBeLessThanOrEqual(column);
+    }
   });
 });

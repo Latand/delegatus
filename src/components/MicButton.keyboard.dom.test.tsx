@@ -157,12 +157,12 @@ test("picking an option closes the menu and returns focus to the button", async 
 test("the anchored mic names its phase, so the dark rest colour leaves the connecting accent alone", async () => {
   const idle = await render("idle", true);
   expect(idle.getAttribute("data-mic-phase")).toBe("idle");
-  expect(idle.className).toContain("composer-ghost");
+  expect(idle.className).toContain("fld-icon");
   await act(async () => { root?.unmount(); });
   document.body.replaceChildren();
   const starting = await render("starting", true);
   expect(starting.getAttribute("data-mic-phase")).toBe("starting");
-  expect(starting.className).toContain("text-accent");
+  expect(starting.className).toContain("fld-icon");
 });
 
 /* Audit B22: the check moves at once; a refusal moves it back and the menu says why. */

@@ -81,7 +81,6 @@ function Owner({ initial = "" }: { initial?: string }) {
       leftSlot={null}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
     />
   );
 }
