@@ -43,6 +43,7 @@ test("credential-shaped file-send IDs refuse before receipt admission and return
   const bindings = {
     telegram_bot_send_document: async () => { dispatches++; return {}; },
     telegram_bot_send_media: async () => { dispatches++; return {}; },
+    telegram_bot_send: async () => { dispatches++; return {}; },
   } as unknown as McpToolBindings;
   const service = createMcpToolService(bindings, store);
   const requestIds = [
@@ -52,6 +53,7 @@ test("credential-shaped file-send IDs refuse before receipt admission and return
   const calls = [
     ["telegram_bot_send_document", { chat: "reports", document: { path: "/handoff/report.txt" } }],
     ["telegram_bot_send_media", { chat: "reports", images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+    ["telegram_bot_send", { chat: "reports", format: "rich_markdown", markdown: "# Clean" }],
   ] as const;
   for (const [tool, payload] of calls) {
     for (const { value, secretClass } of requestIds) {

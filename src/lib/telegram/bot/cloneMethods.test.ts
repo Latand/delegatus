@@ -282,6 +282,26 @@ test.each([
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 
+test("a private rich post with a heading, table and slideshow is one clone message, replays once and never falls back past ten photos", async () => {
+  store.recordLookedUpChat({ id: 700000131, type: "private" }, null, new Date(now));
+  const frames = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `frame${index}`, path: photo }));
+  const post = (key: string, media: Array<{ id: string; path: string }>) => service.sendRichMarkdown({ conversationId: "fixture-writer", clientRequestId: key,
+    chat: "700000131", media, markdown: ["# Fixture report", "", "| Item | Count |", "| --- | ---: |", `| Frames | ${media.length} |`, "",
+      "<tg-slideshow>", "", ...media.map(item => `![](tg://photo?id=${item.id})`), "", "</tg-slideshow>"].join("\n") });
+  await expect(post("private-rich", frames(3))).rejects.toMatchObject({ code: "chat_not_allowed" });
+  expect(sends).toHaveLength(0);
+  service.setChat("700000131", "rich-inbox", true);
+  expect(await post("private-rich", frames(3))).toEqual({ chat: "rich-inbox", chatId: "700000131", messageIds: [101], sentAt: new Date(now).toISOString(),
+    attributedTo: { conversationId: "fixture-writer" }, parts: 1, sentBy: { name: "Report clone", username: null }, alreadySent: false });
+  expect(sends).toHaveLength(1);
+  expect(sends[0]!.input).toMatchObject({ method: "sendRichMessage", chat_id: 700000131, rich_message: {
+    markdown: expect.stringMatching(/^# Fixture report\n[\s\S]*\| --- \| ---: \|[\s\S]*<tg-slideshow>/),
+    media: [0, 1, 2].map(index => ({ id: `frame${index}`, media: { type: "photo", media: `attach://frame${index}` } })) } });
+  expect(await post("private-rich", frames(3))).toMatchObject({ messageIds: [101], alreadySent: true, sentBy: { name: "Report clone" } });
+  await expect(post("private-rich-11", frames(11))).rejects.toMatchObject({ code: "clone_files_unsupported", message: expect.stringContaining("up to 10 attachments") });
+  expect(sends).toHaveLength(1);
+  expect(bot.callsOf("sendRichMessage")).toHaveLength(0);
+});
 test("a clone's MP4, PDF and photos read back under the kind of the method used", async () => {
   advertiseVideo();
   await service.sendDocument({ ...common("clone-video"), document: videoFile() });
@@ -1074,6 +1094,8 @@ const resumeKinds = {
   document: { caller: "document:fixture-writer", request: (key: string) => document(key), botMethod: "sendDocument" },
   photo: { caller: "media:fixture-writer", request: (key: string) => media(key), botMethod: "sendPhoto" },
   text: { caller: "text:fixture-writer", request: (key: string) => service.send({ ...common(key), text: "Fixture resume" }), botMethod: "sendMessage" },
+  rich: { caller: "rich:fixture-writer", request: (key: string) => service.sendRichMarkdown({ ...common(key), markdown: "# Fixture\n![](tg://photo?id=frame)",
+    media: [{ id: "frame", path: photo }] }), botMethod: "sendRichMessage" },
 } as const;
 async function pendingAfterLostAnswer(kind: keyof typeof resumeKinds, key: string) {
   answer = () => ({ drop: true });
@@ -1087,7 +1109,7 @@ async function pendingAfterLostAnswer(kind: keyof typeof resumeKinds, key: strin
   return { recorded, before: sends.length };
 }
 test.each([
-  ["document", true], ["document", false], ["photo", true], ["text", true],
+  ["document", true], ["document", false], ["photo", true], ["text", true], ["rich", true], ["rich", false],
 ] as const)("a pending clone %s resumes under its recorded key and settles sent (replayed %p)", async (kind, replayed) => {
   const key = `resume-sent-${kind}-${replayed}`;
   const { recorded, before } = await pendingAfterLostAnswer(kind, key);
