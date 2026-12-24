@@ -838,7 +838,7 @@ test("scheduled custody survives a process restart and retains the original fini
       `;
       const child = Bun.spawn([process.execPath, "--eval", script], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
       const [exit, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-      expect(exit).toBe(0); expect(error).toBe("");
+      assertStateChildSuccess(exit, error);
       return JSON.parse(output);
     };
     const recovered = await restart(20 * 60_000 + 1);
