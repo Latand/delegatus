@@ -108,7 +108,7 @@ const UNREADABLE_TRANSCRIPT = '{"type":"assistant","timestamp":"2026-08-29T03:24
  * shape a redeploy leaves behind when the artifact is also unreadable.
  */
 function severedStage(
-  options: { body?: string; recordedTurn?: "busy" | "terminal"; hostProcess?: { pid: number; startIdentity: string } } = {},
+  options: { body?: string; recordedTurn?: "busy" | "terminal"; hostProcess?: import("@/lib/processIdentity").ProcessIdentity } = {},
 ) {
   const directory = fs.mkdtempSync(path.join(isolated, "stage-"));
   const worktreeDir = path.join(directory, "worktree");
@@ -547,7 +547,7 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
   const worktreeDir = path.join(directory, "worktree");
   fs.mkdirSync(worktreeDir, { recursive: true });
   const descendantFile = path.join(directory, "descendant.pid");
-  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+  const scoped = !!Bun.which("systemd-run") && Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
     { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
   const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
   const agent = Bun.spawn(["bash", "-c",
@@ -807,6 +807,78 @@ test("a captured writer that outlives every ladder holds the stage: no replaceme
   }
 }, 30_000);
 
+test.each(["idle", "false stop", "resident", "busy", "rebound"] as const)("retry checks an uncaptured predecessor with an open stream (%s)", async mode => {
+  const tree = await orphanWriterTree();
+  const rebound = mode === "rebound" ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
+  try {
+    const stage = severedStage({ hostProcess: tree.engine });
+    const spawns: string[] = [];
+    const ports = stagePorts(stage, spawns, { frozenAt: Date.parse("2026-11-27T21:32:00Z") }) as PipelinePorts & { advanceWallClock(ms: number): void };
+    const spawn = ports.spawnAgent;
+    const atLaunch: unknown[] = [];
+    ports.spawnAgent = async (...args) => {
+      if (spawns.length) {
+        if (rebound) {
+          const row = stage.registry.hostEntry(stage.key)!;
+          stage.registry.upsert({ ...row, status: "live", structuredHost: {
+            ...row.structuredHost!, process: captureProcessIdentity(rebound.pid),
+          } });
+        }
+        args[4]?.();
+        const attempt = loadPipelines()[0]!.runs[0]!.attempts.at(-1)!;
+        atLaunch.push({ host: tree.engineAlive(), tool: tree.toolAlive(), supersedes: args[0].supersedes,
+          n: attempt.n, exit: attempt.priorWriterExit });
+      }
+      return spawn(...args);
+    };
+    if (mode === "resident") {
+      ports.stageHostTermination = undefined;
+      ports.stageHostResident = defaultPipelinePorts().stageHostResident;
+    }
+    if (mode === "false stop" || mode === "resident") ports.stopSettledStageWriter = async () => ({ outcome: "stopped" });
+    savePipelines([]);
+    const created = await createPipelineFromRequest({
+      task: "Retry interrupted build", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
+      stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build", next: null }],
+    } as never, ports);
+    if (!created.pipeline) throw new Error(created.error ?? "pipeline creation was unavailable");
+    await tickPipelines([], ports);
+    await tickPipelines([], ports);
+    // Recover the durable retry checkpoint while the original host and
+    // detached tool are still writing. No earlier stop captured either PID.
+    const lane = loadPipelines()[0]!;
+    const first = lane.runs[0]!.attempts[0]!;
+    expect(first).toMatchObject({ state: "running", conversationId: stage.conversationId });
+    first.state = "failed";
+    first.completedAt = ports.now();
+    lane.cursor!.state = "pending";
+    savePipelines([lane]);
+    const row = stage.registry.hostEntry(stage.key)!;
+    if (mode !== "busy") stage.registry.upsert({ ...row, status: "idle" });
+    for (let tick = 0; tick < 5 && spawns.length === 1 && loadPipelines()[0]!.state === "running"; tick++) {
+      await tickPipelines([], ports);
+      ports.advanceWallClock(5_000);
+    }
+    const after = loadPipelines()[0]!;
+    if (mode === "idle") {
+      expect(atLaunch).toMatchObject([{ host: false, tool: false, supersedes: stage.conversationId,
+        n: 2, exit: { conversationId: stage.conversationId, confirmedAt: "2026-11-27T21:32:00.000Z" } }]);
+      expect(after.runs[0]!.attempts.at(-1)!.state).toBe("running");
+    } else {
+      expect(atLaunch).toEqual([]);
+      expect(after.state).toBe("needs_decision");
+      expect(after.stateDetail).toContain(stage.conversationId);
+      expect(after.stateDetail).toContain(rebound ? "host evidence changed" : mode === "busy" ? "turn" : "still running");
+      expect(tree.engineAlive()).toBe(!rebound);
+      expect(tree.toolAlive()).toBe(!rebound);
+      if (rebound) expect(rebound.exitCode).toBeNull();
+    }
+  } finally {
+    rebound?.kill("SIGKILL");
+    await Promise.all([tree.stop(), rebound?.exited]);
+  }
+}, 30_000);
+
 /* #2790: the launch itself is the last fence. A replacement reserved by a
    path that read the old host as gone (here a stop that answers
    `not-running`) still finds the process a stop captured from that host's
@@ -885,7 +957,7 @@ test("a new attempt does not launch while a process captured from the earlier at
  * earlier stage passed through the engine's own completion path.
  */
 async function passedStageWithCapturedTree(spawns: string[], stop: (ports: PipelinePorts) => PipelinePorts["stopSettledStageWriter"],
-  options: { earlierStage?: true; engineAfterPass?: import("@/lib/processIdentity").ProcessIdentity; stageIsSource?: true; frozenAt?: number; reusePlanIdentities?: true } = {}) {
+  options: { earlierStage?: true; engineAfterPass?: import("@/lib/processIdentity").ProcessIdentity; frozenAt?: number; reusePlanIdentities?: true } = {}) {
   const stage = severedStage();
   const helper = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
   const helperIdentity = captureProcessIdentity(helper.pid);
@@ -934,7 +1006,7 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
   ports.stopSettledStageWriter = stop(ports);
   savePipelines([]);
   const created = await createPipelineFromRequest({
-    task: "Fix, then review", spec: "AC1", repoDir: stage.worktreeDir, src: options.stageIsSource ? stage.transcript : source, publication: "internal",
+    task: "Fix, then review", spec: "AC1", repoDir: stage.worktreeDir, src: source, publication: "internal",
     stages: [
       ...(plan ? [{ id: "plan", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Plan it", next: "fix" }] : []),
       { id: "fix", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Fix it", next: "review" },
@@ -1193,10 +1265,8 @@ test.each([
   }
 }, 30_000);
 
-/* The same runtime path, refused: the lane's own source conversation is never
-   the runtime's to retire while its lane runs, so every conditional kill of
-   that still-idle host fails before a signal. A refusal no turn explains
-   spends a try, and the lane parks instead of waiting on it. */
+/* A stale runtime writer claim makes every conditional kill fail before
+   signalling. With no intervening turn each refusal spends a stop. */
 test("a still-idle host whose conditional kill the runtime refuses spends its tries and parks the lane", async () => {
   const spawns: string[] = [];
   const journalDir = fs.mkdtempSync(path.join(isolated, "prior-writer-refused-"));
@@ -1214,13 +1284,13 @@ test("a still-idle host whose conditional kill the runtime refuses spends its tr
           { registry: fixture!.stage.registry, client, enabled: () => true })
           ?? { status: 409, body: { error: "structured control was unavailable" } };
       },
-    }), { stageIsSource: true });
+    }));
     const { ports, stage } = fixture;
     await bindStructuredDeliveryQueue([], { registry: stage.registry, client });
     journal.append({ scope: { type: "session", id: stage.conversationId }, kind: "session-status", payload: {
       conversationId: stage.conversationId, sessionKey: stage.key, hostKind: "claude-broker", host: "hosted", turn: "idle",
       activeTurnId: null, attentionIds: [], provenance: "structured", artifactPath: stage.transcript,
-      writerClaim: "structured-host:severed-stage-fixture:1", capabilities: { steer: true, structuredAttention: true },
+      writerClaim: "structured-host:previous-writer:1", capabilities: { steer: true, structuredAttention: true },
     } });
     for (let tick = 0; tick < 10 && loadPipelines()[0]!.state !== "needs_decision"; tick += 1) {
       await tickPipelines([fixture.endedTurn], ports);

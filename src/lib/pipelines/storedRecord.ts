@@ -401,6 +401,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && Number.isSafeInteger(attempt.fencedMessageRetries) && attempt.fencedMessageRetries >= 0) &&
     (attempt.spawnWriterRetried === undefined || attempt.spawnWriterRetried === true) &&
     isUnresolvedTermination(attempt.unresolvedTermination) &&
+    (attempt.priorWriterExit === undefined || isPriorWriterExit(attempt.priorWriterExit)) &&
     isPriorWriterStop(attempt.priorWriterStop) &&
     (attempt.priorWriterStops === undefined || Array.isArray(attempt.priorWriterStops)
       && attempt.priorWriterStops.every(stop => stop !== undefined && isPriorWriterStop(stop))
@@ -436,6 +437,13 @@ function isStartupOwnerWait(value: unknown): boolean {
   const wait = value as Record<string, unknown>;
   return typeof wait.launchId === "string" && wait.launchId.length > 0
     && typeof wait.deadline === "string" && Number.isFinite(Date.parse(wait.deadline));
+}
+
+function isPriorWriterExit(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const exit = value as Record<string, unknown>;
+  return typeof exit.conversationId === "string" && exit.conversationId.length > 0
+    && typeof exit.confirmedAt === "string" && Number.isFinite(Date.parse(exit.confirmedAt));
 }
 
 function isPriorWriterStop(value: unknown): boolean {
