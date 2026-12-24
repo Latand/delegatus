@@ -1600,7 +1600,7 @@ type TaskPipelineKey = { collection: string; row_key: string };
 
 /** Batch lookup for the seat agenda worker. Select each matching row once,
  * including prerequisites that directly reference a lane by id. */
-export function readPipelineRowsForTasks(filename: string, taskIds: readonly string[], laneIds: readonly string[] = []): unknown[] {
+export function readTaskPipelineHistory(filename: string, taskIds: readonly string[], laneIds: readonly string[] = []): { archived: boolean; value: unknown }[] {
   if ((!taskIds.length && !laneIds.length) || !fs.existsSync(filename)) return [];
   const db = sharedStateReadonlyDatabase(filename);
   const names = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE name LIKE 'pipeline_task_membership%'").all().map(row => row.name));
@@ -1614,16 +1614,20 @@ export function readPipelineRowsForTasks(filename: string, taskIds: readonly str
     WHERE collection IN ('pipelines','pipelines_archive') AND EXISTS (
       SELECT 1 FROM json_each(CASE WHEN json_valid(r.value_json) THEN r.value_json ELSE '{}' END,'$.taskIds')
       WHERE typeof(key)='integer' AND type='text' AND value IN (SELECT value FROM json_each(?)))`;
-  const rows = db.query<{ value_json: string }, [string, string]>(`
+  const rows = db.query<{ collection: string; value_json: string }, [string, string]>(`
     WITH matches AS MATERIALIZED (
       ${membership}
       UNION SELECT r.collection,r.row_key FROM state_rows r
       WHERE r.collection IN ('pipelines','pipelines_archive') AND r.row_key IN (SELECT value FROM json_each(?))
     )
-    SELECT r.value_json FROM matches m CROSS JOIN state_rows r
+    SELECT r.collection,r.value_json FROM matches m CROSS JOIN state_rows r
     WHERE r.collection=m.collection AND r.row_key=m.row_key ORDER BY r.collection,r.row_order,r.row_key
   `).all(JSON.stringify(taskIds), JSON.stringify(laneIds));
-  return rows.map(row => parseSqliteJson(row.value_json, db));
+  return rows.map(row => ({ archived: row.collection === "pipelines_archive", value: parseSqliteJson(row.value_json, db) }));
+}
+
+export function readPipelineRowsForTasks(filename: string, taskIds: readonly string[], laneIds?: readonly string[]): unknown[] {
+  return readTaskPipelineHistory(filename, taskIds, laneIds).map(row => row.value);
 }
 
 /** The facts filesystem retention reads from every active lane, cut out of
