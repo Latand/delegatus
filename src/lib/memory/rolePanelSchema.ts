@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 const memoryRows = (prefix: string) => `${prefix}collection='role_memory'`;
 const scopeRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 's:' AND ${prefix}row_key < 's;'`;
 const ruleRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 'r;'`;
+const requestRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'q:' AND ${prefix}row_key < 'q;'`;
 export const leftScope = "json_extract(value_json, '$.scope')";
 export const ruleChangedAt = "coalesce(json_extract(value_json, '$.changedAt'), '')";
 export const leftRules = `${ruleRows()} AND json_valid(value_json) AND json_extract(value_json, '$.kind')='rule'
@@ -24,6 +25,18 @@ const members = (prefix: string, from = "") => `INSERT INTO role_memory_panel_me
   FROM ${from} json_each(${validJson(prefix)}, CASE WHEN ${scopeRows(prefix)} THEN '$.active' ELSE '$.versions' END) AS member
   WHERE ${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 's;'
     AND (${scopeRows(prefix)} OR ${ruleRows(prefix)}) AND typeof(member.key)='integer' AND member.type='text'`;
+/* Each rule a lesson request left or rewrote, with the task it counts for.
+   The requests carry the ids in arrays, which no index over them can reach. */
+const requests = (prefix: string, from = "") => {
+  const json = validJson(prefix);
+  const task = `${prefix}row_key, coalesce(json_extract(${json}, '$.taskId'), 'pipeline:' || json_extract(${json}, '$.pipelineId')),
+    coalesce(json_extract(${json}, '$.at'), '')`;
+  return `INSERT INTO role_memory_panel_requests
+  SELECT answer.value, ${task} FROM ${from ? `${from} CROSS JOIN` : ""} json_each(${json}, '$.ruleIds') AS answer
+  WHERE ${requestRows(prefix)} AND answer.type='text'
+  UNION SELECT json_extract(${json}, '$.rewrote'), ${task} ${from ? `FROM ${from}` : ""}
+  WHERE ${requestRows(prefix)} AND json_type(${json}, '$.rewrote')='text'`;
+};
 const clear = (prefix: string) => `DELETE FROM role_memory_panel_scopes WHERE row_key=${prefix}row_key;
   DELETE FROM role_memory_panel_members WHERE owner_key=${prefix}row_key;`;
 
@@ -38,6 +51,25 @@ const projectionSchema = {
   ) WITHOUT ROWID`,
   role_memory_panel_role_prefix: `CREATE INDEX IF NOT EXISTS role_memory_panel_role_prefix
     ON role_memory_panel_scopes(role_prefix, row_key)`,
+  role_memory_panel_requests: `CREATE TABLE IF NOT EXISTS role_memory_panel_requests (
+    rule_id TEXT, row_key TEXT, task_key TEXT, at TEXT NOT NULL, PRIMARY KEY(rule_id, row_key)
+  ) WITHOUT ROWID`,
+  role_memory_panel_request_key: `CREATE INDEX IF NOT EXISTS role_memory_panel_request_key
+    ON role_memory_panel_requests(row_key)`,
+  role_memory_panel_request_insert: `CREATE TRIGGER IF NOT EXISTS role_memory_panel_request_insert AFTER INSERT ON state_rows
+    WHEN ${requestRows("NEW.")} BEGIN
+      DELETE FROM role_memory_panel_requests WHERE row_key=NEW.row_key;
+      ${requests("NEW.")};
+    END`,
+  role_memory_panel_request_update: `CREATE TRIGGER IF NOT EXISTS role_memory_panel_request_update AFTER UPDATE ON state_rows
+    WHEN (${requestRows("OLD.")}) OR (${requestRows("NEW.")}) BEGIN
+      DELETE FROM role_memory_panel_requests WHERE row_key=OLD.row_key;
+      ${requests("NEW.")};
+    END`,
+  role_memory_panel_request_delete: `CREATE TRIGGER IF NOT EXISTS role_memory_panel_request_delete AFTER DELETE ON state_rows
+    WHEN ${requestRows("OLD.")} BEGIN
+      DELETE FROM role_memory_panel_requests WHERE row_key=OLD.row_key;
+    END`,
   role_memory_panel_insert: `CREATE TRIGGER IF NOT EXISTS role_memory_panel_insert AFTER INSERT ON state_rows
     WHEN ${scopeRows("NEW.")} OR ${ruleRows("NEW.")} BEGIN
       ${clear("NEW.")}
@@ -69,6 +101,8 @@ export function backfillRolePanel(db: Database, prior: ReadonlySet<string>) {
   if (Object.keys(projectionSchema).every(name => prior.has(name))) return;
   db.exec(`DELETE FROM role_memory_panel_scopes;
     DELETE FROM role_memory_panel_members;
+    DELETE FROM role_memory_panel_requests;
     ${scopes("s.", "FROM state_rows AS s")};
-    ${members("s.", "state_rows AS s CROSS JOIN")};`);
+    ${members("s.", "state_rows AS s CROSS JOIN")};
+    ${requests("s.", "state_rows AS s")};`);
 }

@@ -927,9 +927,16 @@ async function browserPhase(input: {
           input.servingHistory.curatorLoopMaxMs = Number(outcome.report.loopMaxMs);
           const started = performance.now();
           const rulesStartedAt = Date.now();
-          const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}`, { signal: AbortSignal.timeout(60_000) });
-          const body = await response.json() as { scopes?: { revision: number }[]; curation?: { passes?: unknown[] } };
-          if (!response.ok || body.scopes?.filter(scope => scope.revision > 0).length !== 100 || body.curation?.passes?.length !== 50) throw new Error("rules-window history view was incomplete");
+          // The window's own reads: the levels, then every level it can open.
+          const read = async <T>(query: string) => {
+            const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}&${query}`, { signal: AbortSignal.timeout(60_000) });
+            if (!response.ok) throw new Error(`rules-window read answered ${response.status}`);
+            return await response.json() as T;
+          };
+          const body = await read<{ scopes: { scope: string; revision: number }[]; curation: { passes: unknown[] } }>("panel=overview");
+          if (body.scopes.filter(scope => scope.revision > 0).length !== 100 || body.curation.passes.length !== 50) throw new Error("rules-window history view was incomplete");
+          for (const { scope } of body.scopes) await read(`panel=active&target=${encodeURIComponent(scope)}`);
+          await read("panel=schedule");
           input.servingHistory.rulesViews = 1;
           input.servingHistory.rulesMs = Math.round(performance.now() - started);
           rulesWindow = { from: rulesStartedAt, to: Date.now() };
