@@ -34,6 +34,8 @@
  * props that changed on them; `PROFILE_TRACE=1` adds a browser trace (layout,
  * style, paint, compositing) of the stream window; `PROFILE_CSS` injects rules
  * after load to switch a suspect off and read what that gives back.
+ * The desktop's cards start closed, as in the product; `PROFILE_CARDS=open`
+ * starts every one of them opened, the board's worst case.
  * `PROFILE_WIDTH=390` measures the phone viewport. `PROFILE_LATENCY=1` adds
  * three streaming rename/move rounds after a 40 s warm stream (override with
  * `PROFILE_WARM_SECONDS`) and one quiet round. `PROFILE_FIXTURE` lets a pair
@@ -218,7 +220,7 @@ try {
       onCommitFiberUnmount: () => {}, onPostCommitFiberRoot: () => {},
     };
   });
-  await page.goto(`http://127.0.0.1:${server.port}/?scenario=pipelines&streaming=1${process.env.PROFILE_RENDERS ? "&renders=1" : ""}`);
+  await page.goto(`http://127.0.0.1:${server.port}/?scenario=pipelines&streaming=1${process.env.PROFILE_CARDS === "open" ? "" : "&cards=closed"}${process.env.PROFILE_RENDERS ? "&renders=1" : ""}`);
   try {
     await page.waitForSelector(cardSelector, { state: "attached", timeout: 60_000 });
   } catch (error) {
