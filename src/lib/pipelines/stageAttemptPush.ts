@@ -143,6 +143,26 @@ async function smallFile(file: string): Promise<string | null> {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
 
+/** True when this launch's own hooks recorded every commit from the accepted
+ * head to `head`. The stage-push proof below also takes receipts inherited
+ * from earlier attempts, which say nothing about who made a repair. */
+export async function stageAttemptCreatedRepairHead(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  accepted: string, head: string, execute: ExecPort): Promise<boolean> {
+  if (!attempt.launchId || accepted === head || await stageAttemptPushRefusal(attempt.launchId) !== null) return false;
+  const directory = stageGitReceiptDirectory(attempt.launchId);
+  const git = (args: string[]) => execute("git", args, pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  const start = JSON.parse(await smallFile(path.join(directory, "start.json")).catch(() => null) ?? "{}");
+  if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir
+    || (await git(["merge-base", "--is-ancestor", accepted, head])).code !== 0) return false;
+  const suffix = await git(["rev-list", `${accepted}..${head}`]);
+  const commits = suffix.stdout.split("\n").filter(Boolean);
+  if (suffix.code !== 0 || !commits.length) return false;
+  for (const sha of commits) {
+    if (await smallFile(path.join(directory, "commits", sha)).catch(() => null) === null) return false;
+  }
+  return true;
+}
+
 async function recordedPushesForRef(directory: string, ref: string): Promise<string[]> {
   let entries: Awaited<ReturnType<typeof fs.opendir>>;
   try { entries = await fs.opendir(path.join(directory, "pushes")); }

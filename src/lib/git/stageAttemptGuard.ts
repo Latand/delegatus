@@ -58,6 +58,27 @@ export async function retireStageGitGuard(launchId: string | null | undefined): 
   } finally { await fs.rm(pending, { force: true }); }
 }
 
+/** A publication repair asks a finished producer for one more turn. Its receipt
+ * takes commits again until that repair settles, and only while the worktree
+ * still names this launch: a later attempt's binding is never taken back. */
+export async function reopenStageGitGuard(launchId: string, worktree: string, exec: ExecPort): Promise<boolean> {
+  if (!await stageGitGuardIsRetired(launchId)) return true;
+  const directory = stageGitReceiptDirectory(launchId);
+  const start = JSON.parse(await fs.readFile(path.join(directory, "start.json"), "utf8")) as { launchId?: string; worktree?: string };
+  const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
+  if (start.launchId !== launchId || start.worktree !== worktree
+    || gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) return false;
+  const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
+  try { if (await fs.readFile(ownerFile, "utf8") !== directory) return false; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  const pending = path.join(directory, `owner-reopening-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, ownerFile, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, path.join(directory, "owner"));
+  } finally { await fs.rm(pending, { force: true }); }
+  return true;
+}
+
 export async function stageGitGuardIsRetired(launchId: string): Promise<boolean> {
   try { return await fs.readFile(path.join(stageGitReceiptDirectory(launchId), "owner"), "utf8") === RETIRED_STAGE_OWNER; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }

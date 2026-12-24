@@ -52,6 +52,27 @@ or when the accepting attempt is a reviewer. The review cursor retains its
 original activation and budget metadata; the original approval stays in history.
 A metadata-only rewrite keeps the existing content comparison rule.
 
+The pass retires the producer's Git commit binding. Sending a read-write
+producer its repair message reopens that binding (`reopenStageGitGuard`), only
+while the worktree still names the same launch, and settling the repair retires
+it again. A controller that starts in between leaves it open.
+
+A clean commit the producer made on the refused head outlives the
+twenty-minute window, a repair message recorded as failed, and a producer that
+died with no review stage after it. `settleTimedPublicationRepairCommit`
+requires the launch's own creation receipt for every commit above the refused
+head, the lane branch and a clean checkout. It writes
+`refs/delegatus/publication-repairs/<pipeline>/<commit>`, then records the
+commit as `publicationRepair.retainedHead`. A producer still waiting for a
+check slot keeps the checkout; a later clean commit gets its own ref and
+replaces the recorded one. Publication starts once the producer has released
+the checkout, and `retry-stage` resumes a repair that already holds a commit
+instead of starting another producer. A producer that is still working past the
+window with uncommitted changes is judged when it stops. A dirty checkout, a
+commit without a receipt or one that does not descend from the refused head is
+refused, and the reason names the commit. Rolling the branch back writes the
+same kind of ref first. Releases without `retainedHead` read and keep the field.
+
 An explicit refusal first records its reason, then restores the clean branch
 and head proved before delivery. Cleanup snapshots the index and working tree
 through a private Git index, including repair-created untracked files, and saves

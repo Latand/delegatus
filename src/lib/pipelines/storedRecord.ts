@@ -231,7 +231,8 @@ function isPublicationRepairCheckpoint(value: unknown): boolean {
   const sha = (item: unknown) => typeof item === "string" && /^[0-9a-f]{40}$/.test(item);
   const paths = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string"
     && item.length > 0 && !item.includes("\0") && !path.isAbsolute(item) && !item.split("/").includes(".."));
-  return (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
+  return (repair.retainedHead === undefined || sha(repair.retainedHead))
+    && (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
       && typeof repair.cleanHead.branch === "string" && !!repair.cleanHead.branch
       && (repair.cleanHead.ignoredPaths === undefined || paths(repair.cleanHead.ignoredPaths)))
     && (repair.rollback === undefined || !!repair.rollback && [repair.rollback.index, repair.rollback.tree, repair.rollback.afterTree].every(sha)
