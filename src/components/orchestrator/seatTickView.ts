@@ -84,6 +84,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "operator-launch": "seatTick.reason.operatorLaunch",
   "legatus-message": "seatTick.reason.legatusMessage",
   "seat-wakes": "seatTick.reason.seatWakes",
+  "legatus-change": "seatTick.reason.legatusChange",
 };
 
 /** Every reason key, so the parity test can hold all of them in both locales. */

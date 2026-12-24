@@ -1,4 +1,5 @@
 import { checkCapacity } from "./capacityGovernor";
+import { reconcileLegatusChanges } from "@/lib/orchestrator/legatusReconcile";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
@@ -846,6 +847,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     reconcileOperatorLaunchAgenda: async limit => {
       await reconcileLegatusFormAgenda();
       await reconcileOperatorLaunchAgenda(admission.registry(), limit);
+      await reconcileLegatusChanges(admission.registry(), limit);
     },
     acknowledgeAgenda: acknowledgeSeatAgenda,
     rotationRecord: rotationRecordOrUnknown,

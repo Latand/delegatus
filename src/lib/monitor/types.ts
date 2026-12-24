@@ -235,7 +235,8 @@ export type SeatTickWakeReasonKind =
   | "operator-launch"
   | "legatus-message"
   /** A project's seat wakes stopped behind a provider refusal, or resumed. */
-  | "seat-wakes";
+  | "seat-wakes"
+  | "legatus-change";
 
 export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
@@ -262,6 +263,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "operator-launch",
   "legatus-message",
   "seat-wakes",
+  "legatus-change",
 ];
 
 export interface SeatTickWakeReason {

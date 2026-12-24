@@ -6900,6 +6900,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "seatTick.release.wait.checks": "Чекає на успішні обов’язкові перевірки.",
   "seatTick.release.wait.rollback": "Після відкату потрібне розгорнуте виправлення.",
   "seatTick.release.wait.hold": "Реліз призупинено.",
+  "seatTick.reason.legatusChange": "Легат змінив щось у цьому проєкті",
   "seatTick.release.wait.cut": "Чекає на шість годин роботи на проді.",
   "seatTick.release.wait.deploy": "Чекає на завершення деплою або оновлення.",
   "seatTick.release.wait.gap": "Чекає на мінімальний інтервал між релізами.",

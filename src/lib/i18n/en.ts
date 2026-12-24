@@ -6979,6 +6979,7 @@ export const en = {
   "seatTick.release.wait.checks": "Waiting for required checks to pass.",
   "seatTick.release.wait.rollback": "A production rollback still needs a deployed fix.",
   "seatTick.release.wait.hold": "A release hold is active.",
+  "seatTick.reason.legatusChange": "Legatus changed something here",
   "seatTick.release.wait.cut": "Waiting for six hours of production use.",
   "seatTick.release.wait.deploy": "Waiting for deployment or an update to finish.",
   "seatTick.release.wait.gap": "Waiting for the minimum release gap.",

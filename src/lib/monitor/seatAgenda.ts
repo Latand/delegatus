@@ -20,7 +20,7 @@ import { redactMonitorText } from "./redact";
 export interface SeatAgendaEntry {
   seq: number;
   id: string;
-  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message" | "seat-wakes";
+  kind: "legatus-question" | "operator-launch" | "capacity-critical" | "legatus-message" | "seat-wakes" | "legatus-change";
   target: string;
   source_project: string;
   ref: string;
