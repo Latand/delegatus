@@ -88,18 +88,21 @@ When an orchestrator hits a Delegatus failure, it asks you first. An
 `issue-reporter` then writes the report and checks its privacy. The
 orchestrator shows you the exact title and body in chat, and you decide last,
 even when the privacy hints are not clean. It then asks in a decision form,
-under the preview and in the **Decisions** tab. The approving option names the
-whole text it approves, so an approval of an earlier wording does not carry
-over. Only your own choice of that option publishes: taking the form's
+under the preview and in the **Decisions** tab, with the choice it recommends
+marked: publish the report, publish it and have an agent fix the defect in a
+pull request to the Delegatus repository, fix it locally without publishing,
+ask for an edit, or decline. Both publishing options name the whole text they
+approve, so an approval of an earlier wording does not carry over. Only your
+own choice of one of them publishes: taking the form's
 recommendations, **Other** or a decision the orchestrator made on its own does
 not. One preview is filed once.
 
-## Moving your view and clearing a flag
+## Asking you to look and clearing a flag
 
-`request_attention` moves your open Delegatus view to a conversation, task
-or other target and returns once the browser gets there. It does not wait
-for your reply, and a Return button takes you back. On a phone it shows a
-notice and moves nothing. `dismiss_attention` clears a card's "needs you"
+`request_attention` shows you a notice about a conversation, task or other
+target: a caption on the desktop, the notices sheet on a phone. Press it to go
+there. It never moves or scrolls your view by itself, and the agent is told
+so. `dismiss_attention` clears a card's "needs you"
 flag until something new comes up, the same as the card's Dismiss; called
 without a target, it reads the project's **Needs you** list.
 

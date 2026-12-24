@@ -1,0 +1,93 @@
+@import url("../round-2/round.css");
+
+.film .hero { padding-block: 102px; row-gap: 12px }
+.screen { container-type: inline-size }
+/* Leave space above the picture for captions and below it for native controls. */
+.screen:has(video[controls]) { aspect-ratio: 16 / 11 }
+.film .hero:has(video[controls]) { padding-block: 54px }
+.poster.map { aspect-ratio: auto; position: absolute }
+.poster .node { font-size: 2.35cqw; white-space: nowrap }
+.poster .builder { left: 15%; top: 28% }
+.poster .orchestrator { left: 15%; top: 68% }
+.poster .next { left: 84%; top: 49% }
+.poster .next i { transform: scaleX(-1) }
+.notebook {
+  position: absolute;
+  top: 24%;
+  left: 33%;
+  width: 33%;
+  color: var(--ink);
+}
+.notebook svg { display: block; width: 100% }
+.notebook strong {
+  position: absolute;
+  top: 14%;
+  width: 100%;
+  text-align: center;
+  font: 600 2.25cqw/1.2 var(--display);
+  letter-spacing: -.04em;
+}
+.cinema figcaption { display: block; padding: 8px 20px }
+.controls { display: flex; align-items: center; gap: 20px }
+.controls > span, time { font: 12px/1.5 var(--mono); color: var(--stage-muted) }
+.watch[hidden] + span span { display: none }
+.toggle, #chapters button { background: none; border: 0; min-height: 44px; padding: 0 }
+.toggle { margin-left: auto; font-size: 16px }
+.toggle::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-3px) rotate(45deg);
+  margin-inline: 12px 4px;
+}
+.toggle[aria-expanded="true"]::after { transform: translateY(2px) rotate(225deg) }
+.toggle:hover, #chapters button:hover, summary:hover { text-decoration: underline; text-underline-offset: 4px }
+#chapters { scroll-margin-top: 78px; grid-column: 1 / -1; padding: 8px 0; list-style: none }
+#chapters li { display: grid; grid-template-columns: 26% 1fr; gap: 4%; border-top: 1px solid var(--edge); padding: 16px 0 }
+#chapters button { align-self: start; text-align: left; font-weight: 600; display: flex; align-items: center; gap: 20px }
+#chapters time { color: var(--muted) }
+#chapters p { align-self: center; font-size: 17px; text-wrap: pretty }
+.pick:not([hidden]) + .watch { display: none }
+.pick {
+  position: relative;
+  padding: 9px 0;
+  border: 0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.pick input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.pick:focus-within { outline: 3px solid var(--accent); outline-offset: 3px }
+video:focus-visible { outline-offset: -3px }
+video::cue { font: 16px "Geologica", sans-serif }
+
+.merge { border-top: 1px solid var(--edge); padding: 40px 0 64px }
+.merge h2 { margin-bottom: 28px }
+.merge article, .sources {
+  display: grid;
+  grid-template-columns: 30% 1fr;
+  gap: 3%;
+  padding: 34px 0;
+  border-top: 1px solid var(--edge);
+}
+.merge h3 { font: 560 22px/1.32 var(--display); letter-spacing: -.035em; text-wrap: balance }
+.merge p { line-height: 1.45; text-wrap: pretty; max-width: 74ch }
+.merge > article p { font-size: 17px; max-width: none }
+.merge details { border-top: 1px solid var(--edge); color: var(--muted); font-size: 16px }
+.merge summary { cursor: pointer; padding: 16px 0; width: fit-content }
+.sources { grid-template-columns: 26% 30% 1fr; padding: 10px 0 16px }
+.sources h3 { font-size: 18px; color: var(--fg); padding-top: 10px }
+.sources strong, .sources a {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 44px;
+  color: var(--fg);
+  font-weight: 600;
+}
+.sources a { text-decoration: underline; text-underline-offset: 4px }
+
+.install { padding-bottom: 40px }
+.install .section-head { grid-template-columns: 2fr 1fr }

@@ -3,7 +3,7 @@ import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { Pipeline, PipelineEdgeActivation, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 
-import { appendLifecycleEvents, readLifecycleJournal, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
+import { appendLifecycleEvents, deliveryEventKey, readLifecycleJournal, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
 import type { AgentLivenessRecord } from "./liveness";
 import type { LifecycleEventType, LifecycleState } from "./vocabulary";
 
@@ -226,21 +226,28 @@ const DELIVERY_EVENT_TYPE: Partial<Record<HeldDelivery["state"], LifecycleEventT
   failed: "delivery_expired",
 };
 
+/** The fields a delivery event is made of. `lost` marks a hold whose row left
+    the registry with no recorded outcome. */
+export type LifecycleDelivery = Pick<HeldDelivery,
+  "id" | "conversationId" | "state" | "createdAt" | "assignedAt" | "deliveredAt"> & { attempts?: number; lost?: boolean };
+
 /** Delivery receipts are lineage-poor by nature — they carry a conversation,
     never a pipeline — and their text is operator content, so only the state
     transition is journaled, never the message body. */
-export function projectDeliveryEvents(deliveries: HeldDelivery[]): LifecycleEventInput[] {
+export function projectDeliveryEvents(deliveries: LifecycleDelivery[]): LifecycleEventInput[] {
   const events: LifecycleEventInput[] = [];
   for (const delivery of deliveries) {
     const type = DELIVERY_EVENT_TYPE[delivery.state];
     if (!type) continue;
     events.push({
-      key: `delivery:${delivery.id}:${delivery.state}`,
+      key: deliveryEventKey(delivery.id, delivery.state),
       type,
       at: delivery.deliveredAt ?? delivery.assignedAt ?? delivery.createdAt,
       conversationId: delivery.conversationId,
-      summary: type === "delivery_expired"
-        ? `delivery ${delivery.id} failed after ${delivery.attempts} attempt(s)`
+      summary: delivery.lost
+        ? `delivery ${delivery.id} left the registry with no recorded outcome; check the recipient before sending it again`
+        : type === "delivery_expired"
+        ? `delivery ${delivery.id} failed${delivery.attempts === undefined ? "" : ` after ${delivery.attempts} attempt(s)`}`
         : `delivery ${delivery.id} ${delivery.state}`,
     });
   }
@@ -394,7 +401,7 @@ const TERMINAL_ATTEMPT_STATES = new Set<PipelineStageAttempt["state"]>([
 
 export interface LifecycleProjectionInput {
   pipelines?: Pipeline[];
-  deliveries?: HeldDelivery[];
+  deliveries?: LifecycleDelivery[];
   deployments?: ViewerDeploymentStatus[];
   liveness?: AgentLivenessRecord[];
   /** What the journal last observed about each conversation, so `agent_resumed`

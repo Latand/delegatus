@@ -21,7 +21,7 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
-import { refreshTeamView } from "@/components/team/teamClient";
+import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
@@ -534,7 +534,9 @@ const evidence = {
   reportWrites: [] as Array<Record<string, unknown>>,
   /* Every account select, the one path that moves the next message. */
   accountSelects: [] as Array<{ engine: string; body: unknown }>,
-  pipelinePatches: [] as Array<{ id: string; action: string; taskId?: string; finishes?: boolean }>,
+  pipelinePatches: [] as Array<{ id: string; action: string; taskId?: string; finishes?: boolean; answer?: string; clientRequestId?: string; expectedStageId?: string; expectedAttempt?: number; expectedRevision?: string }>,
+  /* #5088: another write lands on this lane between the phone's read and its answer. */
+  touchLaneBeforeNextPatch: null as string | null,
   closesAnswered: [] as string[],
   hidesAnswered: [] as Array<{ id: string; action: string; dismissedAt: string | null }>,
   boardMutations: [] as BoardMutationV1[],
@@ -796,6 +798,10 @@ const LONG_TITLE = [
   "pick the row state as the one authority and have every surface read it",
 ].join(" ");
 const kanbanPipelines: Pipeline[] = [];
+/* A lane's record revision, as its read answers it: every accepted write moves it (#5088). */
+const laneRevisions = new Map<string, number>();
+const laneRevision = (id: string) => (laneRevisions.get(id) ?? 1).toString(16).padStart(64, "0");
+const bumpLaneRevision = (id: string) => laneRevisions.set(id, (laneRevisions.get(id) ?? 1) + 1);
 const kanbanTasks: unknown[] = [];
 /* `?cards=N` (the whole-card drag's smoothness gate): N more tasks in Assigned, each with a long
    title, a lane with a stage at work and a working conversation, so the phone board has the
@@ -1381,7 +1387,7 @@ const botChat = (over: Record<string, unknown>) => ({
   alias: null, postAllowed: false, postable: false, seesAllMessages: false, readdToApply: false,
   lastMessageAt: iso(600), lastPostAt: null, lastPostBy: null, storedMessages: 12, ...over,
 });
-/* `typed`: one group whose title suggests no alias, so the field shows. */
+/* `typed`: one group whose title suggests no alias; the switch still works on its own. */
 const telegramBot = BOT_SCENE === "pairing"
   ? {
     connected: false,
@@ -1497,6 +1503,14 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
    `workspaces-team` and `workspaces-page` mount the Team page's Workspaces tab and one workspace's page.
    `&member=1` signs the member in, `&ws=client|research|long|all` is the stored choice. The routes answer here. */
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
+/* `cold-summary&team=late`: the reader is unknown when the board's first read
+   goes out and is named while that read is in flight, the order a slow
+   network gives. */
+const COLD_TEAM_LATE = WORKSPACE_PARAMS.get("scenario") === "cold-summary" && WORKSPACE_PARAMS.get("team") === "late";
+const COLD_SOLO_VIEW = { mode: "solo" as const, me: null, members: [], methods: {
+  approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false },
+} };
+let coldReaderNamed = false;
 const WORKSPACE_SCENE = WORKSPACE_PARAMS.get("scenario")?.startsWith("workspaces") ?? false;
 const WORKSPACES = WORKSPACE_SCENE ? workspacesFixture({
   uk: localStorage.getItem("llv_lang") === "uk",
@@ -1519,10 +1533,23 @@ const mergeSetting = { enabled: true };
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
+  if (WALK_MARKER && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
-  if (["stale-working", "task-summary"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
+  // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
+  // The board's read waits for the driver's release, so it starts on the throttled network.
+  const scenario = new URLSearchParams(location.search).get("scenario") ?? "";
+  if (scenario === "cold-summary" && url.pathname === "/api/files") {
+    await (window as unknown as { coldReady?: Promise<void> }).coldReady;
+    if (COLD_TEAM_LATE && !coldReaderNamed && url.searchParams.get("view") === "summary") {
+      coldReaderNamed = true;
+      setTimeout(() => setTeamViewForTests(COLD_SOLO_VIEW), 50);
+    }
+  }
+  if (["stale-working", "task-summary", "cold-summary"].includes(scenario)
     && ["/api/files", "/api/tasks"].includes(url.pathname)) return serverFetch(input, init);
 
+  if (new URLSearchParams(location.search).get("scenario") === "folder-picker"
+    && ["/api/projects/directories", "/api/resources"].includes(url.pathname)) return serverFetch(input, init);
   if (RUNTIME_PERF && url.pathname === "/api/runtime/snapshot") return serverFetch(input, init);
   const method = (init?.method ?? "GET").toUpperCase();
   if (WORKSPACES) {
@@ -2014,10 +2041,23 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const answer = await phoneChecks.answer(decodeURIComponent(url.pathname.split("/")[3] ?? ""), method, url.searchParams, init?.body ? String(init.body) : null);
     return json(answer.body, answer.status);
   }
+  /* With `stage-agent`, a lane read answers its record revision, which a lane question's answer names (#5088);
+     other scenes keep the unanswered read they were drawn with. */
+  if (STAGE_AGENT && url.pathname.startsWith("/api/pipelines/") && url.pathname.split("/").length === 4 && method === "GET") {
+    const id = decodeURIComponent(url.pathname.split("/").pop() ?? "");
+    const found = pipelines.find((pipeline) => pipeline.id === id) ?? kanbanPipelines.find((pipeline) => pipeline.id === id);
+    if (!found) return json({ error: "pipeline not found" }, 404);
+    return json({ ok: true, pipeline: found, revision: laneRevision(id), stageDigests: {}, graphDigest: "" });
+  }
   if (url.pathname.startsWith("/api/pipelines/") && method === "PATCH") {
     const id = decodeURIComponent(url.pathname.split("/").pop() ?? "");
-    const body = JSON.parse(String(init?.body)) as { action: string; taskId?: string; finishes?: boolean };
-    evidence.pipelinePatches.push({ id, action: body.action, ...(body.taskId !== undefined ? { taskId: body.taskId } : {}), ...(body.finishes !== undefined ? { finishes: body.finishes } : {}) });
+    const body = JSON.parse(String(init?.body)) as { action: string; taskId?: string; finishes?: boolean; answer?: string; clientRequestId?: string; expectedStageId?: string; expectedAttempt?: number; expectedRevision?: string };
+    evidence.pipelinePatches.push({ id, action: body.action, ...(body.taskId !== undefined ? { taskId: body.taskId } : {}), ...(body.finishes !== undefined ? { finishes: body.finishes } : {}),
+      ...(body.action === "resolve-decision" ? { answer: body.answer, clientRequestId: body.clientRequestId, expectedStageId: body.expectedStageId, expectedAttempt: body.expectedAttempt, expectedRevision: body.expectedRevision } : {}) });
+    if (evidence.touchLaneBeforeNextPatch === id) {
+      evidence.touchLaneBeforeNextPatch = null;
+      bumpLaneRevision(id);
+    }
     if (evidence.refuseNextPipelinePatch) {
       evidence.refuseNextPipelinePatch = false;
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -2034,6 +2074,22 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (body.action === "link-task" && body.taskId && body.finishes !== undefined) {
       const others = (found.finishesTaskIds ?? []).filter((entry) => entry !== body.taskId);
       found.finishesTaskIds = body.finishes ? [...others, body.taskId] : others;
+    }
+    /* The engine's fences (`resolveDecision`): the revision the phone read, then the stage and attempt it showed. */
+    if (body.action === "resolve-decision") {
+      const stageChanged = (field: string, error: string) => json({ error, code: "STAGE_CHANGED", field }, 409);
+      if (body.expectedRevision !== laneRevision(id)) return stageChanged("expectedRevision", "the pipeline changed since it was read; read it again before answering");
+      const waiting = found.state === "needs_decision" ? found.cursor?.stageId ?? null : null;
+      if (waiting !== body.expectedStageId) return stageChanged("expectedStageId", `the pipeline waits on ${waiting ?? "no stage"}`);
+      const run = found.runs.find((entry) => entry.stageId === waiting)!;
+      const asked = run.attempts.at(-1)!;
+      if (asked.n !== body.expectedAttempt) return stageChanged("expectedAttempt", `${waiting} waits on attempt ${asked.n}`);
+      found.decisionAnswers = [...(found.decisionAnswers ?? []), { clientRequestId: String(body.clientRequestId), expectedRevision: String(body.expectedRevision), stageId: waiting!, attempt: asked.n, nextAttempt: asked.n + 1, question: asked.report?.summary ?? "", answer: String(body.answer), actor: { kind: "operator" }, at: new Date().toISOString() }];
+      run.attempts.push({ ...asked, n: asked.n + 1, state: "pending", startedAt: null, completedAt: null, verdict: null, report: null, conversationId: null, agentPath: null, decisionAnswerId: String(body.clientRequestId) } as never);
+      found.cursor = { stageId: waiting!, state: "pending", input: null, activatedBy: null } as Pipeline["cursor"];
+      found.state = "running";
+      bumpLaneRevision(id);
+      return json({ ok: true, pipeline: structuredClone(found), revision: laneRevision(id) });
     }
     if (body.action === "dismiss" || body.action === "undismiss") evidence.hidesAnswered.push({ id, action: body.action, dismissedAt: found.dismissedAt ?? null });
     if (body.action === "close") {
@@ -2053,8 +2109,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.botPosts.push({ ...body, ...(body.token ? { token: "[redacted]" } : {}) });
     const row = (telegramBot.chats as Array<Record<string, unknown>>).find((entry) => entry.chatId === body.chatId);
     if (body.action === "chat" && row) {
-      const alias = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
-      Object.assign(row, { alias, postAllowed: alias !== null && body.postAllowed === true, postable: alias !== null && body.postAllowed === true });
+      /* Like the server: posting on with no alias gets an automatic one. */
+      const typed = typeof body.alias === "string" && body.alias !== "" ? body.alias : null;
+      const alias = typed ?? (body.postAllowed === true ? `chat-${String(row.chatId).replace(/^-/, "").slice(-6)}` : null);
+      Object.assign(row, { alias, postAllowed: body.postAllowed === true, postable: body.postAllowed === true });
     }
     if (["add_bot", "remove_bot", "chat_bot"].includes(String(body.action))) {
       const state = telegramBot as unknown as { bots: typeof multiBots; chats: Array<Record<string, unknown>> };
@@ -2192,7 +2250,8 @@ function VoiceFullSheet() {
   );
 }
 /* The team view is read once the fetch double above answers it. */
-if (WORKSPACES) void refreshTeamView();
+if (WORKSPACES || WALK_MARKER) void refreshTeamView();
+if (WORKSPACE_PARAMS.get("scenario") === "cold-summary") setTeamViewForTests(COLD_TEAM_LATE ? null : COLD_SOLO_VIEW);
 createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenario") === "workspaces-team" ? <TeamPage initialTab="workspaces" initialCreate={WORKSPACE_PARAMS.has("create")} />
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")

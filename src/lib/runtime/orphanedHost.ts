@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { structuredClaimIdentity, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
+import { orchestratorWorkspacePrincipalsOrUnknown } from "@/lib/orchestrator/seats";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { processIdentityStatus, type ProcessIdentity, type ProcessIdentityProbe } from "@/lib/processIdentity";
 
@@ -40,8 +41,16 @@ export function structuredHostOrphaned(
 export const ORPHANED_HOST_REASON =
   "the structured host's recorded owner process is gone while its engine process still runs; delivery requires recovery";
 
+/** Host and delivery snapshots contain just the recipient and its aliases.
+ * Missing authority cannot authorize a stop or premature expiry. */
+export function protectsSeatRecipient(snapshot: RegistryFile): boolean {
+  const seats = orchestratorWorkspacePrincipalsOrUnknown();
+  return seats === null || [...Object.keys(snapshot.conversations), ...Object.keys(snapshot.conversationAliases)]
+    .some(id => seats.has(id) || snapshot.memberships[id]?.some(row => row.kind === "orchestrator"));
+}
+
 /**
- * How long recovery leaves an orphan that still has work in flight (an open
+ * How long recovery leaves a non-seat orphan with work in flight (an open
  * turn, attention, or Claude background shells) before it stops it. Measured
  * from the later of the durable admission of the send that needs the host and
  * the first durable observation of this orphan with work in flight, so a send
@@ -63,6 +72,13 @@ export const ORPHANED_HOST_IN_FLIGHT_GRACE_MS = 3 * 60_000;
  * seat holds an alarm naming the conversation.
  */
 export const ORPHANED_HOST_STOP_REFUSED_HOLD_MS = 2 * 60_000;
+
+/**
+ * How long a message waits for a seat's orphaned engine whose turn is proven
+ * over and which holds only background work. Measured from the first durable
+ * observation of that state alone: no later pass, send or restart moves it.
+ */
+export const ORPHANED_SEAT_BACKGROUND_GRACE_MS = 2 * 60_000;
 
 /** What a durable first observation times: the in-flight grace, or a held
     send behind a refused stop. */

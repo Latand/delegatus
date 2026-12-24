@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  backgroundWorkDescriptions,
   foldBackgroundTaskRecords,
   emptyBackgroundTaskLedger,
   killedBackgroundWorkNotice,
@@ -324,6 +325,18 @@ test("a continuation that names the work a restart killed ends that work and no 
   expect(runningBackgroundTasks([bashStart(T0, "bq1"), quoted], "claude", T0 + 120_000).map((task) => task.id)).toEqual(["bq1"]);
 });
 
+test("a continuation written before recovery spared running commands still ends the work it names", () => {
+  /* The sentence earlier Viewers wrote into transcripts, verbatim. */
+  const told = "Your turn had ended while background work you started was still running (background task bq1, a scheduled wakeup)."
+    + " The restart stopped it with your previous process, so its completion notice will not arrive: read its output, and re-run it if it did not finish.";
+  const records = [
+    bashStart(T0, "bq1"),
+    bashStart(T0 + 1_000, "bq2"),
+    { type: "user", timestamp: iso(T0 + 60_000), message: { role: "user", content: told } },
+  ];
+  expect(runningBackgroundTasks(records, "claude", T0 + 120_000).map((task) => task.id)).toEqual(["bq2"]);
+});
+
 test("the verified reading names pending work, and reads a repaired transcript as repaired", async () => {
   const file = path.join(ROOT, "verified.jsonl");
   const lines = [bashStart(T0, "bq1"), bashStart(T0 + 1_000, "bq2"), delivered(T0 + 2_000, "bq1", "completed")].map((record) => JSON.stringify(record));
@@ -434,4 +447,22 @@ test("an unvisited cursor expires at a bounded idle age while an active recovery
   expect(await cache.acquire(active, T0 + 4 * 60_000)).toMatchObject({ state: "unreadable", reason: "background transcript recovery is pending" });
   expect(await cache.acquire(later, T0 + 8 * 60_000)).toMatchObject({ state: "unreadable", reason: "background transcript recovery is pending cache capacity" });
   expect(await cache.acquire(later, T0 + 10 * 60_000)).toEqual({ state: "read", names: ["background task later-task"] });
+});
+
+test("cut background work is described by the call that started it, and the described notice still ends it", async () => {
+  const call = (taskId: string, input: Record<string, unknown>) => ({ type: "assistant", timestamp: iso(T0 - 1_000),
+    message: { role: "assistant", content: [{ type: "tool_use", id: `toolu_${taskId}`, name: "Bash", input }] } });
+  const records = [
+    call("bq1", { command: "sleep 600", description: "Watch the\n  build" }), bashStart(T0, "bq1"),
+    call("bq2", { command: "tail -f run.log" }), bashStart(T0 + 1_000, "bq2"),
+    bashStart(T0 + 2_000, "bq3"),
+  ];
+  const transcript = path.join(ROOT, "described.jsonl");
+  fs.writeFileSync(transcript, records.map(record => `${JSON.stringify(record)}\n`).join("") + '{"torn bq1');
+  const names = ["background task bq1", "background task bq2", "background task bq3", "a scheduled wakeup"];
+  const descriptions = await backgroundWorkDescriptions(transcript, names);
+  expect(descriptions).toEqual(['background task bq1 was "Watch the build"', 'background task bq2 was "tail -f run.log"']);
+  expect(await backgroundWorkDescriptions(path.join(ROOT, "absent.jsonl"), names)).toEqual([]);
+  const told = { type: "user", timestamp: iso(T0 + 60_000), message: { role: "user", content: killedBackgroundWorkNotice(names.slice(0, 2), descriptions) } };
+  expect(runningBackgroundTasks([...records, told], "claude", T0 + 120_000).map(task => task.id)).toEqual(["bq3"]);
 });

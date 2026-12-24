@@ -32,6 +32,7 @@ const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts"
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { StructuredDeliveryQueue } = await import("./structuredDeliveryQueue");
 const failureNotices = await import("./sendFailureNotice");
+const { SqliteStateCollection } = await import("@/lib/state/sqliteStateStore");
 const {
   SEND_LOST_REASON,
   SEND_UNSETTLEABLE_REASON,
@@ -443,15 +444,39 @@ function interruptActivePort(active: Fixture, operationId: string, text: string)
   };
 }
 
-for (const kind of ["automatic", "deliberate"] as const)
+/** The alarm writer as releases before its provenance field wrote it. */
+function stripAlarmProvenance(operationId: string) {
+  const store = new SqliteStateCollection<import("./sendFailureNotice").SendFailureNotice>(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"), {
+    collection: "send_failure_notices", schemaVersion: 1, busyMessage: "fixture notices busy",
+    key: row => row.operationId, decode: failureNotices.decodeSendFailureNotice, clone: structuredClone,
+    controllerActive: row => row.state === "pending" || row.state === "failed",
+  });
+  try {
+    store.boundedPatch(2, tx => {
+      const row = tx.get(operationId)!;
+      expect(row.provenance).toBe("deliberate");
+      delete row.provenance;
+      tx.put(row);
+    });
+  } finally { store.close(); }
+}
+
+/** Retention as releases before it consulted open warnings ran it: the
+    original's receipt goes with the rest, and its warning outlives it. */
+async function withEarlierRetention(run: () => void | Promise<void>): Promise<void> {
+  const blind = spyOn(failureNotices, "sendFailureNoticeOpen").mockReturnValue(false);
+  try { await run(); } finally { blind.mockRestore(); }
+}
+
+for (const [kind, writer] of [["automatic", "legacy"], ["deliberate", "legacy"], ["deliberate", "current"]] as const)
 for (const recovery of ["retained", "before-sweep", "after-sweep"] as const)
-test(`legacy real-writer pending warning survives failed-owner retention: ${kind} ${recovery}`, async () => {
+test(`${writer} real-writer pending warning survives failed-owner retention: ${kind} ${recovery}`, async () => {
   const previousState = process.env.LLV_STATE_DIR;
-  process.env.LLV_STATE_DIR = path.join(isolated, `lost-owner-${kind}-${recovery}`);
+  process.env.LLV_STATE_DIR = path.join(isolated, `lost-owner-${kind}-${writer}-${recovery}`);
   fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
   let clock = Date.parse("2026-11-14T09:15:00Z");
   setSystemTime(clock);
-  const { active, child } = completionFixture(`lost-owner-${kind}-${recovery}`, { sqlite: true, engine: "claude", now: () => clock });
+  const { active, child } = completionFixture(`lost-owner-${kind}-${writer}-${recovery}`, { sqlite: true, engine: "claude", now: () => clock });
   try {
     const m = await import("./sendFailureNotice");
     const { spawnNoticeMessageId } = await import("@/lib/spawnNotice/sweep");
@@ -472,6 +497,7 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
     try {
       expect(await resolveSendReceipt(original.operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW }))
         .toMatchObject({ state: "failed", resend: "safe", reason: SEND_LOST_REASON });
+      if (writer === "legacy") stripAlarmProvenance(original.operationId);
       await m.sweepSendFailureNotices({ registry: active.registry, assertActive: () => {},
         receipt: id => resolveSendReceipt(id, { registry: active.registry, client: active.client }),
         recipient: () => ({ kind: "deliver", conversationId: child.conversationId, path: child.transcriptPath }),
@@ -481,7 +507,8 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
     const alarm = m.readSendFailureNotice(original.operationId)!;
     expect(alarm).toMatchObject({ state: "pending", recipientConversationId: child.conversationId, reason: SEND_LOST_REASON });
     expect(alarm.suppressSenderWake).toBeUndefined();
-    if (recovery !== "retained") {
+    expect(alarm.provenance).toBe(writer === "current" ? "deliberate" : undefined);
+    if (recovery !== "retained") await withEarlierRetention(() => {
       for (let i = 0; i < 205; i++) {
         clock += 1_000; setSystemTime(clock);
         const newer = acceptSend(active, { clientMessageId: `newer-failed-${i}` });
@@ -489,7 +516,7 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
         active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
       }
       active.registry.compactDeliveryReservations();
-    }
+    });
     expect(!!snapshotForOperation(original.operationId).deliveryOperationOwners[original.operationId]).toBe(recovery === "retained");
     const childProcess = Bun.spawn([process.execPath, "--eval", `
       const { setSystemTime } = await import("bun:test"); setSystemTime(new Date(${clock}));
@@ -504,7 +531,11 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
       let started = 0;
       const sweep = () => m.sweepSendFailureNotices({ registry, assertActive: () => {},
         receipt: async id => sendReceiptFor(registry.deliverySnapshotForOperation(id), id),
-        recipient: () => { throw Error("an admitted warning resolved another recipient"); },
+        recipient: sender => {
+          if (${JSON.stringify(writer)} === "current" && sender === ${JSON.stringify(child.conversationId)})
+            return { kind: "deliver", conversationId: sender, path: ${JSON.stringify(child.transcriptPath)} };
+          throw Error("an admitted warning resolved another recipient");
+        },
         fallback: () => ({ kind: "deliver", conversationId: ${JSON.stringify(active.conversationId)} }),
         deliver: async () => { throw Error("an admitted warning was resent"); } });
       try {
@@ -529,6 +560,19 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
     const [stdout, stderr, exit] = await Promise.all([new Response(childProcess.stdout).text(), new Response(childProcess.stderr).text(), childProcess.exited]);
     expect(exit, stderr).toBe(0);
     const observed = JSON.parse(stdout);
+    if (writer === "current") {
+      // The deliberate sender hears its warning once, whatever retention did
+      // to the original owner. The alarm stays open on that same admitted
+      // warning (this fixture's receipt port never sees it settle): it is
+      // neither held nor handed to the launcher, and never resent.
+      expect(observed.started).toBe(1);
+      expect(observed.alarm).toMatchObject({ state: "pending", provenance: "deliberate", text: alarm.text,
+        reason: SEND_LOST_REASON, recipientConversationId: child.conversationId });
+      expect(observed.alarm.suppressSenderWake).toBeUndefined();
+      expect(observed.alarm.fallbackConversationId).toBeUndefined();
+      expect(observed.launcherSignals).toHaveLength(0);
+      return;
+    }
     expect(observed.started).toBe(kind === "deliberate" && recovery === "retained" ? 1 : 0);
     if (recovery !== "retained") {
       expect(observed.alarm).toMatchObject({ state: "failed", suppressSenderWake: true, text: alarm.text });
@@ -544,38 +588,59 @@ test(`legacy real-writer pending warning survives failed-owner retention: ${kind
   }
 });
 
-test("retention during an awaited warning receipt surfaces the alarm without admission", async () => {
+for (const writer of ["legacy", "current"] as const)
+test(`retention during an awaited warning receipt: ${writer} writer`, async () => {
   const previousState = process.env.LLV_STATE_DIR;
-  process.env.LLV_STATE_DIR = path.join(isolated, "warning-receipt-retention-race");
+  process.env.LLV_STATE_DIR = path.join(isolated, `warning-receipt-retention-race-${writer}`);
   fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
   let clock = Date.parse("2026-11-14T09:18:00Z");
   setSystemTime(clock);
-  const { active, child } = completionFixture("warning-receipt-retention-race", { sqlite: true, now: () => clock });
+  const { active, child } = completionFixture(`warning-receipt-retention-race-${writer}`, { sqlite: true, now: () => clock });
   try {
     const m = await import("./sendFailureNotice");
     const original = acceptSend(active, { clientMessageId: "deliberate-before-retention",
       origin: { kind: "agent", role: "reviewer", conversationId: child.conversationId } });
     const receipt = await resolveSendReceipt(original.operationId, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
     expect(receipt).toMatchObject({ state: "failed", reason: SEND_LOST_REASON });
+    if (writer === "legacy") stripAlarmProvenance(original.operationId);
     let reads = 0;
+    const delivered: string[] = [];
     await m.sweepSendFailureNotices({ registry: active.registry, assertActive: () => {},
       receipt: async () => {
         reads++;
         await Promise.resolve();
-        for (let i = 0; i < 205; i++) {
-          clock += 1_000; setSystemTime(clock);
-          const newer = acceptSend(active, { clientMessageId: `race-newer-failed-${i}` });
-          active.journal.transitionOperation(newer.operationId, "failed", { reason: SEND_LOST_REASON });
-          active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
-        }
-        active.registry.compactDeliveryReservations();
+        await withEarlierRetention(() => {
+          for (let i = 0; i < 205; i++) {
+            clock += 1_000; setSystemTime(clock);
+            const newer = acceptSend(active, { clientMessageId: `race-newer-failed-${i}` });
+            active.journal.transitionOperation(newer.operationId, "failed", { reason: SEND_LOST_REASON });
+            active.registry.recordDeliveryOutcome(newer.deliveryId, "failed", SEND_LOST_REASON, "lost");
+          }
+          active.registry.compactDeliveryReservations();
+        });
         expect(active.registry.deliverySnapshotForOperation(original.operationId).deliveryOperationOwners[original.operationId]).toBeUndefined();
         return receipt;
       },
-      recipient: () => { throw Error("retained snapshot allowed recipient lookup"); },
-      deliver: async () => { throw Error("retained snapshot admitted a warning"); } });
+      recipient: sender => {
+        if (writer === "legacy") throw Error("retained snapshot allowed recipient lookup");
+        return { kind: "deliver", conversationId: sender, path: child.transcriptPath };
+      },
+      deliver: async request => {
+        if (writer === "legacy") throw Error("retained snapshot admitted a warning");
+        delivered.push(request.clientMessageId);
+        return { ok: true };
+      } });
     expect(reads).toBe(1);
-    expect(m.readSendFailureNotice(original.operationId)).toMatchObject({ state: "failed", suppressSenderWake: true });
+    if (writer === "legacy") {
+      // No provenance: the alarm is surfaced and its warning held.
+      expect(m.readSendFailureNotice(original.operationId)).toMatchObject({ state: "failed", suppressSenderWake: true });
+    } else {
+      // A deliberate alarm keeps its sender's warning through retention.
+      const alarm = m.readSendFailureNotice(original.operationId)!;
+      expect(delivered).toEqual([alarm.clientMessageId]);
+      expect(alarm).toMatchObject({ state: "pending", provenance: "deliberate", recipientConversationId: child.conversationId });
+      expect(alarm.suppressSenderWake).toBeUndefined();
+    }
     expect(m.sendFailureSignals(child.conversationId)).toHaveLength(1);
   } finally {
     active.registry.close(); active.close(); setSystemTime();

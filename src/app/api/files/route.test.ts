@@ -1,7 +1,7 @@
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -11,7 +11,7 @@ import { StateDiskFullError, noteStateDiskFull, noteStateCommit, setStateFreeByt
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { withoutArchivedPredecessors } from "@/lib/accounts/identity";
-import { agentRegistry, AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { agentRegistry, AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { seatIdentityResolver } from "@/lib/bridge/seatIdentity";
 import { recordBridgeDirectiveAnswer, recordManagerReport } from "@/lib/bridge/service";
 import { createManualProject, setProjectCrown } from "@/lib/projects/curation";
@@ -44,6 +44,9 @@ import { createFilesProjectionQueue, type FilesProjectionQueue } from "./project
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { emptyAgentStateMetrics } from "@/lib/agentState/model";
+import { emptyRepositoryEntry, updateForgeCache } from "@/lib/forge/cache";
 import { setFilesResponseDependenciesForTests } from "./dependencies";
 
 let scans = 0;
@@ -115,7 +118,11 @@ beforeEach(() => {
   setFileCatalogMembershipProbeForTests(async () => null);
   setFilesResponseDependenciesForTests({
     loadFlows: () => flowsStore() as never,
-    loadPipelinesForProjection: () => pipelinesStore() as never,
+    loadPipelinesForProjection: onSource => {
+      const rows = pipelinesStore() as Pipeline[];
+      if (onSource) for (const row of rows) onSource(row);
+      return rows;
+    },
     loadArchivedPipelinesForOwnership: (ids) => archivedOwnershipStore(ids),
     filterPipelinesForFileScan: (pipelines: readonly Pipeline[]) => pipelineVisibility([...pipelines]) as Pipeline[],
     /* Frozen as production hands it out: the shared task list. A files read
@@ -202,8 +209,13 @@ const { controllerFileScan } = await import("@/lib/pipelines/controller");
 const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readResourceFileSnapshot } = await import("@/lib/resources");
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
-const { GET, prepareBoardSummary } = await import("./operatorProjection");
+const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
+  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS, FILES_PROJECTION_UNREAD_STATE_COLLECTIONS } = await import("./operatorProjection");
+const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
+const { GET: attentionGET } = await import("@/app/api/attention/route");
+const { raiseAttentionRequest } = await import("@/lib/attention/service");
+const { NextRequest } = await import("next/server");
 
 test.each([
   { launchModel: "sonnet-4-5[1m]", runtimeWindow: null, beta: null, tokens: 120_000, window: 1_000_000, percent: 12, source: "registry", advice: "none" },
@@ -531,6 +543,28 @@ test("repeated files reads reuse the pure read snapshot and retain ETag behavior
   expect(first.headers.get("server-timing")).toMatch(/files-role-titles;dur=\d+(?:\.\d+)?/);
 });
 
+/* The first read of a fresh state directory imports the absent session-title
+   file as an empty collection. Nothing the body shows changed, so the
+   identical read after it is a hit; it used to miss once and hit only on the
+   third read. */
+test("a collection the first read creates empty keeps the identical next read a hit", async () => {
+  scannedFiles = [];
+  const database = path.join(stateDir, "state.sqlite");
+  expect(readStateCollectionRevision(database, "session_titles")).toBeNull();
+  expect(fs.existsSync(path.join(stateDir, "session-titles.json"))).toBe(false);
+  const first = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(first.status).toBe(200);
+  expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+  expect(readStateCollectionRevision(database, "session_titles")).toBe(0);
+  const second = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(second.headers.get("x-llv-files-projection-cache")).toBe("hit");
+  expect(second.headers.get("etag")).toBe(first.headers.get("etag"));
+  /* A real change to the same collection still rebuilds. */
+  writeSessionTitle(["uuid:codex:created-empty"], "uuid:codex:created-empty", "A title that moves the revision", undefined, "2026-07-12T00:00:00.000Z");
+  const third = await GET(new Request("http://127.0.0.1/api/files"));
+  expect(third.headers.get("x-llv-files-projection-cache")).not.toBe("hit");
+});
+
 test("cached files responses avoid scan copies and keep inline enrichment out of the scan cache", async () => {
   const pathname = path.join(registryRoot, "cached-copy.jsonl");
   scannedFiles = deepFreeze([file(pathname)]) as FileEntry[];
@@ -750,6 +784,426 @@ test("registry heartbeat writes do not invalidate the completed files projection
   expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
   expect(second.status).toBe(304);
   expect(second.headers.get("x-llv-files-projection-cache")).toBe("stale");
+});
+
+describe("registry-only advances coalesce under a rebuild floor", () => {
+  let clock = 0;
+  let visible = false;
+  beforeEach(() => {
+    clock = 1_000_000;
+    visible = false;
+    setFilesProjectionCoalescingForTests({ now: () => clock, viewVisible: () => visible });
+    /* The installed registry is SQLite, whose journal names the collections a
+       write touched; the suite's JSON fixture has no journal and never
+       coalesces. */
+    setAgentRegistryForTests(withLegacySpawnFixtureTitles(new AgentRegistry(path.join(registryRoot, "coalescing-registry.json"),
+      undefined, undefined, { sqliteMode: "sqlite" })));
+  });
+  afterEach(() => {
+    setFilesProjectionCoalescingForTests(undefined);
+    closeAgentRegistryForTests();
+  });
+
+  const entry = () => ({
+    key: { engine: "codex" as const, sessionId: "coalescing-heartbeat" },
+    artifactPath: path.join(registryRoot, "coalescing-heartbeat.jsonl"),
+    cwd: registryRoot,
+    accountId: null,
+    launchProfile: emptyLaunchProfile({ cwd: registryRoot }),
+    status: "live" as const,
+    host: null,
+    claimEpoch: 0,
+    claimOwner: null,
+    pendingAction: null,
+  });
+  const heartbeat = () => { agentRegistry().upsert(entry()); };
+  const settled = async () => {
+    const store = globalThis as typeof globalThis & { __llvFilesProjectionInflight?: Map<string, Promise<unknown>> };
+    for (let attempt = 0; attempt < 200 && store.__llvFilesProjectionInflight?.size; attempt += 1) {
+      await Promise.allSettled([...store.__llvFilesProjectionInflight.values()]);
+    }
+  };
+  const read = async (url = "http://127.0.0.1/api/files") => {
+    const response = await GET(new Request(url));
+    const body = await response.json() as { systemHealth: { registry: { transactionCount: number } } };
+    return {
+      status: response.headers.get("x-llv-files-projection-cache"),
+      sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+      transactions: body.systemHealth.registry.transactionCount,
+    };
+  };
+  /* Reads a scope until it answers from its cache. The first read of a fresh
+     state directory initializes stores, which moves their signatures once. */
+  const warm = async (url = "http://127.0.0.1/api/files") => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await read(url);
+      await settled();
+      const answer = await read(url);
+      if (answer.status === "hit") return answer;
+    }
+    throw new Error(`${url} never answered from its cache`);
+  };
+
+  test("registry writes inside the idle floor cause no build, and one build follows the floor", async () => {
+    heartbeat();
+    const first = await warm();
+    const start = clock;
+    for (let write = 1; write <= 10; write++) {
+      heartbeat();
+      clock = start + write * 2_500;
+      const coalesced = await read();
+      expect(coalesced).toEqual({ status: "coalesced", sequence: first.sequence, transactions: first.transactions });
+    }
+    const latest = agentRegistry().storageDiagnostics().transactionCount;
+    expect(latest).toBeGreaterThan(first.transactions);
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+    await read();
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt).toEqual({ status: "hit", sequence: first.sequence + 1, transactions: latest });
+  });
+
+  test("a visible board view takes the short floor", async () => {
+    visible = true;
+    const first = await warm();
+    const start = clock;
+    heartbeat();
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS - 1;
+    expect((await read()).status).toBe("coalesced");
+    clock = start + FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS;
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    const rebuilt = await read();
+    expect(rebuilt.sequence).toBe(first.sequence + 1);
+    expect(rebuilt.transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("internal readers keep the idle floor while a board view is visible", async () => {
+    visible = true;
+    await warm("http://127.0.0.1/api/files?view=summary");
+    const first = await operatorBoardRepresentation() as unknown as { systemHealth: { registry: { transactionCount: number } } };
+    const start = clock;
+    heartbeat();
+    clock = start + 5_000;
+    const internal = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(internal.systemHealth.registry.transactionCount).toBe(first.systemHealth.registry.transactionCount);
+    /* The same scope read by a request past the short floor rebuilds it. */
+    await read("http://127.0.0.1/api/files?view=summary");
+    await settled();
+    const refreshed = await operatorBoardRepresentation() as unknown as typeof first;
+    expect(refreshed.systemHealth.registry.transactionCount).toBe(agentRegistry().storageDiagnostics().transactionCount);
+  });
+
+  test("a store change inside the floor rebuilds at once", async () => {
+    const first = await warm();
+    heartbeat();
+    clock += 1_000;
+    fs.writeFileSync(path.join(stateDir, "flows.json"), JSON.stringify({ schemaVersion: 1, flows: [] }));
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
+
+  /* An agent's state journal and metrics are most registry writes, and no part
+     of the body comes from them: with a view open each one used to buy a
+     rebuild of a board that had not changed. */
+  describe("a write the body reads nothing from, with the board view visible", () => {
+    beforeEach(() => { visible = true; });
+    const PAST_THE_FLOOR = FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS + 500;
+    let wrote = 0;
+    const agentStateChurn = () => agentRegistry().agentStateWrite(rows => {
+      rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: ++wrote, at: Date.now() };
+    });
+    const seedStore = (collection: string) => initializeStateCollections(path.join(stateDir, "state.sqlite"), [{ collection,
+      migrationId: `${collection}-test`, schemaVersion: 1, key: (row: { id: string }) => row.id, loadRecords: () => [{ id: "one" }] }]);
+    const rebuilds = async (sequence: number) => {
+      expect((await read()).status).not.toBe("coalesced");
+      await settled();
+      const rebuilt = await warm();
+      expect(rebuilt.sequence).toBeGreaterThan(sequence);
+      return rebuilt.sequence;
+    };
+    /** A hosted agent whose turn is open: this process is its host. */
+    const workingAgent = (event: Record<string, unknown> = { type: "tool_use", id: "t1", name: "Bash" }) => {
+      const sessionId = randomUUID();
+      const transcript = path.join(registryRoot, `${sessionId}.jsonl`);
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [event] } })}\n`);
+      const begun = beginLegacySpawnFixture(agentRegistry(), { engine: "claude", cwd: registryRoot, transport: "structured", accountId: null });
+      if (begun.kind !== "created") throw new Error("spawn fixture was unavailable");
+      const host = { pid: process.pid, startIdentity: captureProcessIdentity(process.pid).startIdentity };
+      agentRegistry().settleSpawn(begun.receipt.launchId, {
+        key: { engine: "claude", sessionId }, artifactPath: transcript, cwd: registryRoot, accountId: null, status: "live", host: null,
+        structuredHost: { kind: "claude-broker", endpoint: `stdio:${host.pid}`, process: host, eventCursor: 0, protocolVersion: "test",
+          writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 1, claimOwner: null, pendingAction: null,
+      });
+      scannedFiles = [{ ...file(transcript), root: "claude-projects", engine: "claude", fmt: "claude", pid: host.pid, proc: "running" }];
+      return transcript;
+    };
+
+    test("costs no build until the idle floor, and one build then", async () => {
+      workingAgent();
+      // The database itself exists on any installation that has run.
+      seedStore("held-since-before");
+      const first = await warm();
+      const start = clock;
+      for (let write = 1; write <= 5; write++) {
+        agentStateChurn();
+        seedStore(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS[write]!);
+        clock = start + write * PAST_THE_FLOOR;
+        expect(await read()).toEqual({ ...first, status: "coalesced" });
+      }
+      clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      await rebuilds(first.sequence);
+    });
+
+    test("changes nothing in the body but the registry's own counters", async () => {
+      const bodyOf = async () => {
+        await settled();
+        await warm();
+        const { systemHealth, ...body } = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { systemHealth: { registry: object } };
+        return { body, health: { ...systemHealth, registry: Object.keys(systemHealth.registry) } };
+      };
+      workingAgent();
+      const before = await bodyOf();
+      agentRegistry().agentStateWrite(rows => {
+        const subject = "a".repeat(48), evidence = { source: "host-memory", ref: "seq:1", observedAt: Date.now(), subjectRevision: "1" };
+        const unread = { determined: false, why: "planted", evidence };
+        rows.agentStates[subject] = { version: 1, subject, revision: 1, verdict: { state: "stuck" }, facts: { subject, engine: "claude", revision: "1",
+          process: unread, owner: unread, turn: unread, attention: unread, transcript: unread, obligations: unread, activity: unread } } as never;
+        rows.agentStateJournal.planted = { version: 1, id: "planted", subject, at: Date.now(), from: null, to: "stuck", reason: "planted", evidence: [evidence] } as never;
+        rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: 9_999, at: Date.now() };
+      });
+      clock += FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      expect(await bodyOf()).toEqual(before);
+    });
+
+    test("the stores named as unread are not asked for by a build", async () => {
+      workingAgent();
+      for (const collection of FILES_PROJECTION_UNREAD_STATE_COLLECTIONS) seedStore(collection);
+      const asked = new Set<string>();
+      const { query } = Database.prototype;
+      const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+        const statement = query.call(this, sql);
+        // The signature itself names them, as what it leaves out.
+        if (/NOT IN/.test(sql)) return statement;
+        return new Proxy(statement, { get: (target, key) => {
+          const value = Reflect.get(target, key, target) as unknown;
+          return typeof value !== "function" ? value : (...bound: unknown[]) => {
+            for (const item of bound.flat()) if (typeof item === "string") asked.add(item);
+            return value.apply(target, bound) as unknown;
+          };
+        } });
+      } as typeof query);
+      try { await warm(); } finally { spy.mockRestore(); }
+      expect([...asked]).toEqual(expect.arrayContaining(["flows", "forge_links", "session_titles"]));
+      expect(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS.filter(collection => asked.has(collection))).toEqual([]);
+    });
+
+    test.each([
+      ["an entry", () => heartbeat()],
+      ["a store nobody named here", () => seedStore("a-store-added-later")],
+      ["an operator setting", () => { fs.writeFileSync(path.join(stateDir, "operator-settings.json"), "{}"); }],
+      ["a pull request link", () => { updateForgeCache(data => { data.repositories["example/repo"] = emptyRepositoryEntry(); }); }],
+    ] as const)("%s that changed with it is built past the visible floor", async (_name, change) => {
+      const first = await warm();
+      change();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a transcript that grew with no scan yet is built past the visible floor", async () => {
+      const transcript = workingAgent();
+      const first = await warm();
+      fs.appendFileSync(transcript, `${JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: "t1" }] } })}\n`);
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a verdict that also follows the clock keeps the visible floor", async () => {
+      const transcript = workingAgent();
+      // Nothing written since the host's own launch: the verdict weighs its CPU and its age.
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: "2020-01-01T00:00:00.000Z", message: { content: [{ type: "tool_use", id: "t1", name: "Bash" }] } })}\n`);
+      const first = await warm();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+  });
+
+  test("without a coalescing clock every registry write rebuilds, as before", async () => {
+    setFilesProjectionCoalescingForTests(null);
+    const first = await warm();
+    heartbeat();
+    expect((await read()).status).not.toBe("coalesced");
+    await settled();
+    expect((await read()).sequence).toBe(first.sequence + 1);
+  });
+
+  /* What the operator expects at once never waits for the floor, hidden or
+     visible: a message that turns not-confirmed, a new message, a decision
+     form, an attention request. Each case first leaves churn pending behind
+     the floor, then shows the change built and served with the clock still
+     inside it; the churn rides along in the same build. */
+  for (const view of ["hidden", "visible"] as const) {
+    describe(`with the board view ${view}`, () => {
+      beforeEach(() => { visible = view === "visible"; });
+
+      const filesOf = async () => {
+        const response = await GET(new Request("http://127.0.0.1/api/files"));
+        return {
+          sequence: parseFilesBuilt(response.headers.get(FILES_BUILT_HEADER))!.sequence,
+          files: (await response.json() as { files: FileEntry[] }).files,
+        };
+      };
+      /* Builds once, then leaves an ordinary registry write held behind the
+         floor, and returns the sequence of the build being served. */
+      const churnPending = async () => {
+        const built = await warm();
+        heartbeat();
+        clock += 500;
+        expect(await read()).toEqual({ ...built, status: "coalesced" });
+        return built.sequence;
+      };
+      const arrivesAtOnce = async (sequence: number) => {
+        const started = clock;
+        expect((await read()).status).not.toBe("coalesced");
+        await settled();
+        const served = await filesOf();
+        /* A store touched for the first time can move its signature once
+           more, so the count of builds is not fixed; what holds is a newer
+           build, served with the clock still inside the floor. */
+        expect(served.sequence).toBeGreaterThan(sequence);
+        expect(clock).toBe(started);
+        expect((await read()).transactions).toBe(agentRegistry().storageDiagnostics().transactionCount);
+        return served.files;
+      };
+
+      test("ordinary churn still coalesces", async () => {
+        const sequence = await churnPending();
+        for (let write = 0; write < 5; write++) {
+          heartbeat();
+          clock += 100;
+          expect((await read()).sequence).toBe(sequence);
+          expect((await read()).status).toBe("coalesced");
+        }
+      });
+
+      test("a message that turns not-confirmed reaches its card without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `not-confirmed-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        const sequence = await churnPending();
+
+        const held = registry.holdDelivery(conversation.id, "did this arrive?", `message-${view}`, "text", [], null,
+          { operationId: `operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({
+          since: held.createdAt,
+          state: "delivery-uncertain",
+        });
+      });
+
+      /* A controller that rewrites hundreds of rows at once sends the next
+         registry read through a replay in slices; a message held behind
+         that burst still reaches its card at once, and confirming it clears
+         the banner at once. */
+      test("a not-confirmed message behind a burst of churn reaches its card, and its banner clears, without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `burst-${view}.jsonl`);
+        fs.writeFileSync(transcriptPath, "\n");
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        for (let row = 0; row < 300; row++) {
+          registry.upsert({ ...entry(), key: { engine: "codex" as const, sessionId: `burst-${view}-${row}` },
+            artifactPath: path.join(registryRoot, `burst-${view}-${row}.jsonl`) });
+        }
+        clock += 100;
+        expect((await read()).status).toBe("coalesced");
+        const held = registry.holdDelivery(conversation.id, "still there?", `burst-message-${view}`, "text", [], null,
+          { operationId: `burst-operation-${view}`, kind: "send", policy: "queue" });
+        expect(registry.beginDeliveryAttempt(held.id, held.generationId!)?.state).toBe("delivery-uncertain");
+        const stuck = await arrivesAtOnce(sequence);
+        expect(stuck.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toMatchObject({ state: "delivery-uncertain" });
+
+        heartbeat();
+        clock += 100;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.discardDelivery(held.id);
+        const cleared = await arrivesAtOnce(sequence);
+        expect(cleared.find((entry) => entry.path === transcriptPath)?.stuckDelivery).toBeUndefined();
+      });
+
+      test("a new conversation message reaches the board without the floor", async () => {
+        const transcriptPath = path.join(registryRoot, `messages-${view}.jsonl`);
+        scannedFiles = [file(transcriptPath)];
+        const registry = agentRegistry();
+        const conversation = registry.ensureConversation("codex", transcriptPath, "default");
+        let sequence = await churnPending();
+
+        /* The agent writes a reply: the transcript scan advances. */
+        scannedFiles = [{ ...file(transcriptPath), mtime: 2, size: 2 }];
+        await currentFileScan({ fresh: true });
+        const replied = await arrivesAtOnce(sequence);
+        expect(replied.find((entry) => entry.path === transcriptPath)).toMatchObject({ mtime: 2, size: 2 });
+
+        /* The operator sends one: the queued message is a registry delivery. */
+        heartbeat();
+        clock += 500;
+        sequence = (await read()).sequence;
+        expect((await read()).status).toBe("coalesced");
+        registry.holdDelivery(conversation.id, "next step", `next-${view}`, "text", [], null,
+          { operationId: `next-operation-${view}`, kind: "send", policy: "queue" });
+        await arrivesAtOnce(sequence);
+      });
+
+      test("a decision form reaches its seat card without the floor", async () => {
+        const seatPath = `/sessions/decision-seat-${view}.jsonl`;
+        const seat = agentRegistry().ensureConversation("codex", seatPath, null);
+        scannedFiles = [file(seatPath)];
+        const sequence = await churnPending();
+
+        recordManagerReport({
+          key: `which-branch-${view}`,
+          class: "question",
+          at: new Date().toISOString(),
+          project: "repo",
+          targetSeatConversationId: seat.id,
+          body: "which branch?",
+        });
+
+        const files = await arrivesAtOnce(sequence);
+        expect(files.find((entry) => entry.path === seatPath)?.bridgeAsk?.id).toBe(`which-branch-${view}`);
+      });
+
+      test("an attention request is served on its own route without the floor", async () => {
+        await churnPending();
+        const started = clock;
+        const raised = raiseAttentionRequest({
+          origin: "root-agent",
+          target: { kind: "conversation", path: `/sessions/attention-${view}.jsonl` },
+          frameAtCreation: { project: "repo", rect: { x: 0, y: 0, w: 600, h: 780 }, boardRevision: 1 },
+          intent: "show",
+          reason: "The reviewer finished with request-changes.",
+        });
+
+        const response = await attentionGET(new NextRequest(`http://127.0.0.1/api/attention?deviceId=device-${view}`));
+        expect(response.status).toBe(200);
+        const body = await response.json() as { live: Array<{ request: { id: string } }> };
+        expect(body.live.map((entry) => entry.request.id)).toContain(raised.request.id);
+        expect(clock).toBe(started);
+      });
+    });
+  }
 });
 
 test("a stable scope serves its prior conditional representation while projection inputs advance", async () => {
@@ -1074,7 +1528,9 @@ test("production-sized SQLite registry answers cold and warm files probes beside
   /* Reported, never asserted: how fast a shared runner reads 18 000 rows says
      nothing about the route (#1761). */
   console.log(JSON.stringify({ probe: "production-sqlite-files", coldMs: Math.round(coldDuration), warmMs: Math.round(warmDuration) }));
-});
+  /* Seeding 18 000 rows and the writer child pass Bun's 5 s default on a
+     loaded runner, so the time is bounded like the file's other heavy cases. */
+}, 60_000);
 
 test("concurrent cold files reads share one scan and one projection", async () => {
   const registry = agentRegistry();
@@ -1454,8 +1910,9 @@ test("a fresh resource snapshot fences a pre-kill refresh before reading hosts",
     return payload;
   });
 
-  expect(filesFresh).toBeTrue();
+  // The system memory sample completes asynchronously before readFiles.
   for (let attempt = 0; attempt < 20 && scans < 2; attempt += 1) await Promise.resolve();
+  expect(filesFresh).toBeTrue();
   expect(scans).toBe(2);
   const payload = await payloadPromise;
   expect(resourceSettled).toBeTrue();
@@ -3651,7 +4108,7 @@ test("full and summary files representations never share ETags or cached bodies"
   expect((await fullAgain.json()).readProjection).toBeUndefined();
 });
 
-test("summary clears only attempt scaffolds while full reads retain frozen provenance", async () => {
+test("summary clears scaffolds and attempt bodies while full reads retain frozen provenance", async () => {
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
@@ -3672,7 +4129,12 @@ test("summary clears only attempt scaffolds while full reads retain frozen prove
     });
     const summary = await GET(request());
     const data = await summary.json();
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages);
+    /* The board summary (docs/design/board-cold-load-summary.md): stage
+       scaffolds have no browser reader, and an editable lane keeps its prompt. */
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    const { pipelineRevision } = await import("@/lib/pipelines/store");
+    expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
+    expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,
       effectiveRole: { ...full.pipelines[0].runs[0].attempts[0].effectiveRole, promptScaffold: null },
@@ -3840,7 +4302,11 @@ test("board v2 route keeps the client's certified ETag across warm cache hits an
     for (const patch of JSON.parse(delta).deltas) applied = applyBoardDelta(applied, patch);
     expect(applied.files.find((entry: FileEntry) => entry.path === "/sessions/retained-123.jsonl").mtime).toBe(9_999);
     expect(applied).toEqual(await (await GET(request())).json());
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+    const { handoverDirectory } = await import("@/lib/scanner/filesResponseHandover");
+    const results = path.join(stateDir, "files-response-results");
+    for (const directory of [results, handoverDirectory(results)]) {
+      if (directory && fs.existsSync(directory)) expect(fs.readdirSync(directory)).toEqual([]);
+    }
   } finally {
     now.mockRestore();
     if (previousSetting === undefined) delete process.env[setting];
@@ -4018,7 +4484,7 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   scannedFiles = retainedHistory(200);
   const global = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
   const globalEtag = global.headers.get("etag")!;
-  expect(global.headers.get("vary")).toBe("accept-encoding, x-llv-files-delta, x-llv-board-protocol");
+  expect(global.headers.get("vary")).toBe("accept-encoding, cookie, authorization, sec-fetch-site, x-llv-files-delta, x-llv-board-protocol");
   const full = await GET(new Request("http://127.0.0.1/api/files"));
   const fullEtag = full.headers.get("etag")!;
   scannedFiles = retainedHistory(200, 9);
@@ -4644,9 +5110,12 @@ test("a failed bootstrap refinement leaves saved bytes available for a later ret
   expect(await retry.text()).toBe(saved);
   expect(work).toHaveLength(1);
   setFileScanRunnerForTests(filesRouteScanRunner);
-  await work.shift()!();
-  const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
-  expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+  try {
+    await work.shift()!();
+    const refined = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
+    expect(refined.headers.get("x-llv-files-projection-cache")).not.toBe("bootstrap");
+  } finally { clock.mockRestore(); }
 });
 
 /* A refused cold scope: the projection queue holds one build that has not

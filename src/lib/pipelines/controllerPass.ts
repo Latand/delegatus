@@ -5,7 +5,7 @@ import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { yieldToRuntime } from "@/lib/cooperative";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { assertOperationLease, awaitLeasedOperation, currentOperationLease, OperationLeaseExpiredError } from "@/lib/operationLease";
+import { assertOperationLease, awaitLeasedOperation, currentOperationLease, observedPortMethod, OperationLeaseExpiredError } from "@/lib/operationLease";
 import type { FileEntry } from "@/lib/types";
 import { admitQueuedPipelineCreations } from "./creationQueue";
 import { tickPipelines, defaultPipelinePorts, type PipelinePorts } from "./engine";
@@ -13,11 +13,32 @@ import { deferredControllerCapacityLanes, pipelineControllerJobLanes, reportProv
 import { withControllerPipelineScope } from "./controllerScope";
 import { requestPipelineTick } from "./controllerSignal";
 import { advanceProvisioningJob, hasSupersededProvisioningJob, provisioningDueAt, startExcludedProvisioningPass } from "./provisioningJob";
+import type { Pipeline, PipelineStageAttempt } from "./types";
 import { pipelineStopReadLanes, runControllerStopReadLane } from "./controllerStopRead";
-import { controllerAttemptWindow, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
+import { controllerAttemptWindow, controllerOtherTerminalHosts, controllerPipelineVersion, deferPipelineControllerWork, acknowledgePipelineControllerWork, findControllerPipeline, recordPipelineControllerSelection, selectPipelineControllerWork, pipelineControllerReady, PipelineStoreError } from "./store";
+
+/** Re-observation interval of a parked lane that has no explicit deadline. */
+export const PARKED_BACKSTOP_MS = 15 * 60_000;
 
 export const PIPELINE_CONTROLLER_ATTEMPTS_PER_LANE = 16;
-const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }> };
+const owner = globalThis as typeof globalThis & { __llvPipelineControllerPass?: Promise<{ changed: boolean; pendingWork: number; readyWork: boolean }>;
+  /** Parked lanes part-way through their attempts: how many this lane version
+   * has shown, the earliest explicit deadline among them and whether one asked
+   * for a retry. A lost entry (a restart, the bound below) only makes the lane
+   * go through its set again. */
+  __llvParkedLaneSweeps?: Map<string, { version: string; seen: number; deadline: number; retry: boolean }> };
+const parkedLaneSweeps = owner.__llvParkedLaneSweeps ??= new Map();
+const PARKED_LANE_SWEEPS_MAX = 4096;
+
+/** Whether evidence that writes no row can still move a parked lane: the lock an
+ * answered decision waits for, a late verdict after its recovery gave up, or an
+ * allowed account that is added, logs in or regains capacity. */
+function awaitsUnwrittenEvidence(lane: Pipeline, attempt: PipelineStageAttempt | undefined): boolean {
+  if (lane.remoteAction?.state === "pending") return true;
+  if (lane.state !== "needs_decision" || !attempt || attempt.verdict) return false;
+  return attempt.verdictRecovery?.state === "exhausted"
+    || ["usage_limit", "auth_required"].includes(attempt.providerWait?.condition.kind ?? "");
+}
 
 const pendingLanes = () => [...new Set([...pipelineControllerJobLanes(), ...pipelineStopReadLanes()])];
 
@@ -67,7 +88,7 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
             advanceProvisioningJob(lane, lanePorts, { parked: () => {} });
           }
           if (lane?.state === "provisioning") reportProvisioningPhase(item.row_key, { phase: "scheduler-selected" }, new Date(selectedAt).toISOString());
-          const { window, current } = await awaitLeasedOperation("controllerAttemptWindow", () => controllerAttemptWindow(item.row_key, item.attempt_cursor, lane?.cursor?.stageId ?? ""));
+          const { window, current, total } = await awaitLeasedOperation("controllerAttemptWindow", () => controllerAttemptWindow(item.row_key, item.attempt_cursor, lane?.cursor?.stageId ?? ""));
           if (await awaitLeasedOperation("controllerPipelineVersion", () => controllerPipelineVersion(item.row_key)) !== version) throw new StateSnapshotChangedError();
           preflightGrant = undefined;
           const refs = [...window];
@@ -75,7 +96,10 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
           refs.sort((left,right) => left.position-right.position);
           const selected = new Set(refs.map(ref => JSON.stringify([item.row_key, ref.stageId, ref.n])));
           const references = new Map([[item.row_key, refs]]);
-          const result = await awaitLeasedOperation("tickPipelines", () => withControllerPipelineScope([item.row_key], () => tickPipelines(entries, lanePorts), selected, references));
+          let retryAsked = false;
+          const observedPorts = lanePorts.scheduleTick
+            ? { ...lanePorts, scheduleTick: observedPortMethod(lanePorts.scheduleTick, () => { retryAsked = true; }) } : lanePorts;
+          const result = await awaitLeasedOperation("tickPipelines", () => withControllerPipelineScope([item.row_key], () => tickPipelines(entries, observedPorts), selected, references));
           assertOperationLease();
           changed ||= result.changed;
           if (result.retry) { await awaitLeasedOperation("deferPipelineControllerWork", () => deferPipelineControllerWork(item)); return changed; }
@@ -91,7 +115,11 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
             reportProvisioningPhase(item.row_key, { phase: "first-attempt" }, firstStart);
           }
           // A CPU-held start needs another durable selection when its sample is ready.
-          let due = now + (fresh?.state === "running" && fresh.cursor?.state === "pending"
+          // A settled paused or needs_decision lane has nothing to observe until a
+          // write, a capacity grant or one of its explicit deadlines below wakes
+          // it, so only a long backstop re-arms it.
+          const parked = fresh?.state === "paused" || fresh?.state === "needs_decision";
+          let due = now + (parked ? PARKED_BACKSTOP_MS : fresh?.state === "running" && fresh.cursor?.state === "pending"
             && isCpuPressureDetail(fresh.stateDetail, "stage start") ? CPU_STAGE_POLL_MS : 30_000);
           const provisionRetry = Date.parse(fresh?.provisioningWait?.retryAfter ?? "");
           if (provisionRetry > now) due = Math.min(due, provisionRetry);
@@ -106,7 +134,37 @@ export function tickPipelinesController(entries: FileEntry[], suppliedPorts?: Pi
               if (at > now) due = Math.min(due, at);
             }
           }
-          await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(item, window.at(-1)?.position ?? -1, due));
+          // A parked lane rests only once every attempt has been in a window
+          // since its last change. Until then it stays in the ordinary walk, and
+          // the deadlines of the windows already seen are kept for its rest.
+          // Four kinds of work have no write to wake a resting lane, so they
+          // keep it in the walk: evidence the engine can still recover the lane
+          // from (awaitsUnwrittenEvidence), a retry one of its windows asked for (a
+          // withdrawal or a stop that failed), a suspended attempt, whose host
+          // each pass stops again if a queued continuation or message revived
+          // it, and a finished attempt's host that is not proven gone: a reap
+          // waits for it to go idle, or its stop for a receipt or its exit.
+          const held = parkedLaneSweeps.get(item.row_key);
+          const sweep = held?.version === version ? held : { version, seen: 0, deadline: Infinity, retry: false };
+          const seen = sweep.seen + window.length;
+          const deadline = Math.min(sweep.deadline, due < now + PARKED_BACKSTOP_MS ? due : Infinity);
+          const retry = sweep.retry || retryAsked;
+          const suspended = !fresh?.hiddenAt && Boolean(attempt?.suspension) && !attempt?.report && !attempt?.verdict
+            && ["running", "needs_decision"].includes(attempt?.state ?? "");
+          const settled = parked && seen >= total && !retry && !suspended && !awaitsUnwrittenEvidence(fresh, attempt);
+          const hostsPending = settled && (Boolean(fresh?.unconfirmedHosts?.length)
+            || Boolean(fresh?.terminalReap) && !fresh?.terminalReap?.settledAt
+              && await awaitLeasedOperation("controllerOtherTerminalHosts", () => controllerOtherTerminalHosts(item.row_key, [])));
+          const resting = settled && !hostsPending;
+          if (parked) due = Math.min(deadline, now + (resting ? PARKED_BACKSTOP_MS : 30_000));
+          await awaitLeasedOperation("acknowledgePipelineControllerWork", () => acknowledgePipelineControllerWork(
+            item, window.at(-1)?.position ?? -1, due, resting));
+          // Counted after the cursor moved, so a failed write repeats its window.
+          parkedLaneSweeps.delete(item.row_key);
+          if (parked && seen < total) {
+            parkedLaneSweeps.set(item.row_key, { version, seen, deadline, retry });
+            if (parkedLaneSweeps.size > PARKED_LANE_SWEEPS_MAX) parkedLaneSweeps.delete(parkedLaneSweeps.keys().next().value!);
+          }
         } catch (error) {
           const failedGrant = error instanceof PipelineStoreError || error instanceof StateSnapshotChangedError
             || error instanceof FileTransactionBusyError ? preflightGrant : undefined;

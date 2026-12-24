@@ -1,6 +1,6 @@
 import { StateLockDeferredError } from "@/lib/state/lockWait";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
-import { assertSeatTickWork, seatTickQueueSpan, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
+import { assertSeatTickWork, seatTickQueueSpan, seatTickSourceOwed, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto, { createHash } from "node:crypto";
@@ -8,10 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { StateWriteHealth } from "@/lib/state/diskFull";
+import { parseLivenessWitness, type LivenessWitness } from "@/lib/runtime/livenessWitness";
 import { startupDiagnostic } from "@/lib/startupDiagnostics";
 import { statePath } from "@/lib/configDir";
 
 import type { FileCatalogScan } from "./index";
+import { dropHandover, isHandoverFile, writeHandover } from "./filesResponseHandover";
 import { FILES_RESPONSE_WORKER_TIMEOUT_MS } from "./filesResponseResults";
 
 /** A cold pinned scope builds the whole catalog (about 50 MB for a member).
@@ -42,6 +44,8 @@ export type FilesResponseRepresentation = {
   /** The scan the worker read from `snapshotFile`, when the file names one
       (#2072). Absent for an inline snapshot, which the caller already knows. */
   snapshotRead?: { epoch: string; generation: number };
+  /** What the rows' activity was read from; absent when the worker did not say. */
+  liveness?: LivenessWitness;
 };
 
 export type FilesResponseWorkerRequest = {
@@ -53,15 +57,21 @@ export type FilesResponseWorkerRequest = {
   secretRequestNotices?: import("@/lib/secretRequests/view").SecretRequestNotice[];
   /** Hash of the board scope; asks for a delta from its previous build. */
   deltaScope?: string;
-  /** The parent's certified base, which may differ from a discarded build. */
-  deltaFrom?: { bodyFile: string; etag: string };
+  /** The parent's certified base, which may differ from a discarded build.
+      Without `bodyFile` it names the base this worker built last for the
+      scope; a worker that no longer holds it refuses with DELTA_BASE_MISSING. */
+  deltaFrom?: { bodyFile?: string; etag: string };
+  /** Keep this v1 board as objects for `seat-agenda` requests that name its scope. */
+  holdBoard?: true;
   /** v2 structured base belongs to this Viewer epoch and deltaScope. */
   boardEpoch?: string;
 };
 
 export type SeatSourceWorkerRequest =
   | { type: "seat-liveness"; query: Parameters<import("@/lib/monitor/seatTickSources").SeatTickSources["liveness"]>[0]; scan: import("./scanCache").PersistedFileScanGeneration & { snapshotFile: string } }
-  | { type: "seat-agenda"; bodyFile: string; project: string; now: number; seatConversationId?: string; pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses }
+  /** The board is the one this worker built last for `boardScope`, or the body in `bodyFile`.
+      A worker that holds no such board refuses with DELTA_BASE_MISSING. */
+  | { type: "seat-agenda"; bodyFile?: string; boardScope?: string; project: string; now: number; seatConversationId?: string; pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses }
   | { type: "seat-reports"; project: string }
   | { type: "seat-rule-reports"; project: string; at: string; deadlineAt?: number };
 type WorkerRequest = FilesResponseWorkerRequest | SeatSourceWorkerRequest;
@@ -91,9 +101,10 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "delta" | "snapshotRead"> & {
+type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "delta" | "snapshotRead" | "liveness"> & {
   bodyFile: string;
   stateWritesJson?: string;
+  livenessJson?: string;
   deltaFile?: string;
   deltaBase?: string;
   snapshotEpoch?: string;
@@ -107,6 +118,7 @@ function representation(value: unknown): FilesResponseWorkerWireRepresentation |
     || typeof value.etag !== "string"
     || typeof value.timing !== "string"
     || (value.stateWritesJson !== undefined && typeof value.stateWritesJson !== "string")
+    || (value.livenessJson !== undefined && typeof value.livenessJson !== "string")
     || (value.deltaFile !== undefined && typeof value.deltaFile !== "string")
     || (value.deltaBase !== undefined && typeof value.deltaBase !== "string")
     || (value.snapshotEpoch !== undefined && typeof value.snapshotEpoch !== "string")
@@ -152,6 +164,7 @@ type PendingBuild = {
   id: string;
   resolve: (value: FilesResponseWorkerWireRepresentation) => void;
   reject: (error: Error) => void;
+  rejectResponse: (code: unknown, description: string) => void;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -159,8 +172,13 @@ type ResidentWorker = {
   child: ChildProcess;
   /** Launch identity and storage roots a reused worker must match. */
   signature: string;
-  /** Where its body files are allowed to be, checked on every answer. */
+  /** Where its body files are allowed to be, checked on every answer: here, or
+      in the memory directory paired with it for `env`. */
   resultDirectory: string;
+  env: NodeJS.ProcessEnv;
+  /** Files this worker answered with that this process has not read yet. They
+      outlive the worker; everything else it left in memory goes with it. */
+  answered: Set<string>;
   buffer: string;
   bufferBytes: number;
   stderr: string;
@@ -172,7 +190,13 @@ type ResidentWorker = {
   nextId: number;
   retired: boolean;
   drainReason?: string;
+  /** The ETag of the last body this worker answered for each delta scope. A
+      parent base with that ETag is named, not written to a file. */
+  deltaBases: Map<string, string>;
 };
+
+/** The worker no longer holds the delta base the parent named by ETag. */
+export class FilesDeltaBaseMissingError extends Error {}
 
 /* The Viewer loads this module through more than one bundle, and two pools
    would be two resident workers. */
@@ -233,6 +257,11 @@ function retire(worker: ResidentWorker, reason: string): void {
   }
   try { worker.child.stdin?.end(); } catch { /* the pipe is already gone */ }
   try { worker.child.kill("SIGKILL"); } catch { /* the child already exited */ }
+  dropUnread(worker);
+}
+
+function dropUnread(worker: ResidentWorker): void {
+  if (worker.child.pid) dropHandover(worker.resultDirectory, worker.child.pid, worker.env, worker.answered);
 }
 
 /** Stop and forget the resident worker. Exported for tests and shutdown. */
@@ -305,7 +334,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     worker.stderr = "";
     const late = parsed.ok === true ? representation(parsed.result) : null;
     for (const file of [late?.bodyFile, late?.deltaFile]) {
-      if (file && path.dirname(path.resolve(file)) === worker.resultDirectory) fs.rm(file, { force: true }, () => undefined);
+      if (file && isHandoverFile(worker.resultDirectory, file, worker.env)) fs.rm(file, { force: true }, () => undefined);
     }
     return;
   }
@@ -323,8 +352,7 @@ function answer(worker: ResidentWorker, frame: string): void {
   if (parsed.ok !== true) {
     const message = typeof parsed.error === "string" ? parsed.error : "files response worker failed";
     const description = `${message}${detail ? `: ${detail}` : ""}`;
-    pending.reject(parsed.errorCode === "STATE_ADMISSION_BUSY" ? new StateLockDeferredError(description)
-      : parsed.errorCode === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0) : new Error(description));
+    pending.rejectResponse(parsed.errorCode, description);
     return;
   }
   const result = representation(parsed.result);
@@ -332,6 +360,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     pending.reject(new Error(`files response worker emitted an invalid representation${detail ? `: ${detail}` : ""}`));
     return;
   }
+  for (const file of [result.bodyFile, result.deltaFile]) if (file) worker.answered.add(path.resolve(file));
   pending.resolve(result);
 }
 
@@ -356,6 +385,8 @@ function startWorker(
     child,
     signature,
     resultDirectory,
+    env,
+    answered: new Set(),
     buffer: "",
     bufferBytes: 0,
     stderr: "",
@@ -364,6 +395,7 @@ function startWorker(
     rssBytes: 0,
     nextId: 0,
     retired: false,
+    deltaBases: new Map(),
   };
   child.stdout!.setEncoding("utf8");
   child.stdout!.on("data", (chunk: string) => {
@@ -393,7 +425,11 @@ function startWorker(
      event: unhandled, it takes the Viewer down with it. */
   child.stdin!.on("error", () => retire(worker, "stdin closed"));
   child.once("error", (error) => retire(worker, `launch failed: ${error.message}`));
-  child.once("close", (code, signal) => retire(worker, worker.drainReason ?? `exited (${signal ?? code ?? "unknown"})`));
+  child.once("close", (code, signal) => {
+    retire(worker, worker.drainReason ?? `exited (${signal ?? code ?? "unknown"})`);
+    // A worker stopped mid-write leaves its file after `retire` looked.
+    dropUnread(worker);
+  });
   if (!pool.__llvFilesResponseWorkerExitHook) {
     pool.__llvFilesResponseWorkerExitHook = true;
     process.once("exit", () => shutdownFilesResponseWorker("viewer exit"));
@@ -455,10 +491,19 @@ function askWorker(
       timer.unref?.();
       reject(new DeadlineExceededError("seat source worker deadline exceeded", callerDeadlineMs));
     }, callerDeadlineMs) : undefined;
+    const fail = (error: Error) => { clearTimeout(callerTimer); reject(error); };
     worker.pending = {
       id, timer,
       resolve: value => { clearTimeout(callerTimer); resolve(value); },
-      reject: error => { clearTimeout(callerTimer); reject(error); },
+      reject: fail,
+      // The worker's stdout listener belongs to the bundle that launched it.
+      // Construct errors in the requesting bundle so its instanceof guards
+      // recognize the reply even when another route warmed the shared pool.
+      rejectResponse: (code, description) => fail(
+        code === "STATE_ADMISSION_BUSY" ? new StateLockDeferredError(description)
+          : code === "DEADLINE_EXCEEDED" ? new DeadlineExceededError(description, 0)
+            : code === "DELTA_BASE_MISSING" ? new FilesDeltaBaseMissingError(description) : new Error(description),
+      ),
     };
     try {
       worker.child.stdin!.write(`${JSON.stringify({ id, request })}\n`);
@@ -470,13 +515,19 @@ function askWorker(
 }
 
 async function readBody(worker: ResidentWorker, file: string): Promise<string> {
-  const bodyFile = path.resolve(file);
-  if (path.dirname(bodyFile) !== worker.resultDirectory) {
+  if (!isHandoverFile(worker.resultDirectory, file, worker.env)) {
     throw new Error("files response worker returned an invalid body path");
   }
-  const body = await fs.promises.readFile(bodyFile, "utf8");
-  await fs.promises.rm(bodyFile, { force: true });
-  return body;
+  return fs.promises.readFile(file, "utf8");
+}
+
+/** Read or not, a file the worker answered with is finished with here. */
+async function releaseAnswer(worker: ResidentWorker, files: readonly (string | undefined)[]): Promise<void> {
+  for (const file of files) {
+    if (!file) continue;
+    if (isHandoverFile(worker.resultDirectory, file, worker.env)) await fs.promises.rm(file, { force: true }).catch(() => undefined);
+    worker.answered.delete(path.resolve(file));
+  }
 }
 
 async function dispatch(
@@ -487,15 +538,34 @@ async function dispatch(
 ): Promise<FilesResponseRepresentation> {
   const worker = residentWorker(runtime);
   let previousFile: string | undefined;
+  let answered: FilesResponseWorkerWireRepresentation | undefined;
+  const deltaScope = request.type === "project" ? request.deltaScope : undefined;
+  const withBaseFile = async (): Promise<WorkerRequest> => {
+    previousFile = await writeHandover(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`, previous!.body, worker.env);
+    return { ...request as FilesResponseWorkerRequest, deltaFrom: { bodyFile: previousFile, etag: previous!.etag } };
+  };
   try {
-    if (previous && request.type === "project" && request.deltaScope) {
-      previousFile = path.join(worker.resultDirectory, `${process.pid}-${crypto.randomUUID()}.base.json`);
-      await fs.promises.mkdir(worker.resultDirectory, { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(previousFile, previous.body, { encoding: "utf8", mode: 0o600 });
-      request = { ...request, deltaFrom: { bodyFile: previousFile, etag: previous.etag } };
+    if (previous && deltaScope) {
+      /* The worker that built this base still holds it, and a v1 base outlives
+         its worker on disk: name it. A base this process knows only itself (one
+         it re-encoded, a v2 base of another worker) rides in a file. */
+      const v1 = !(request as FilesResponseWorkerRequest).boardEpoch;
+      request = worker.deltaBases.get(deltaScope) === previous.etag || v1 && !worker.deltaBases.has(deltaScope)
+        ? { ...request as FilesResponseWorkerRequest, deltaFrom: { etag: previous.etag } }
+        : await withBaseFile();
     }
-    const result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
-    const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, ...metadata } = result;
+    let result: FilesResponseWorkerWireRepresentation;
+    try {
+      result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
+    } catch (error) {
+      if (!(error instanceof FilesDeltaBaseMissingError) || !previous || !deltaScope || previousFile || worker.retired) throw error;
+      /* It refused before building: ask once more with the base in a file. */
+      worker.deltaBases.delete(deltaScope);
+      request = await withBaseFile();
+      result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
+    }
+    answered = result;
+    const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, livenessJson, ...metadata } = result;
     const stateWrites = stateWritesJson ? JSON.parse(stateWritesJson) as StateWriteHealth : undefined;
     if (stateWrites && (!record(stateWrites)
       || !["ok", "disk-full"].includes(stateWrites.state)
@@ -509,9 +579,15 @@ async function dispatch(
     const snapshotRead = snapshotEpoch && generation !== undefined && Number.isSafeInteger(generation)
       ? { epoch: snapshotEpoch, generation }
       : undefined;
+    const liveness = livenessJson === undefined ? undefined : parseLivenessWitness(livenessJson);
     pool.__llvFilesResponseWorkerBuilds = (pool.__llvFilesResponseWorkerBuilds ?? 0) + 1;
-    return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
+    if (deltaScope) {
+      if (/^"[0-9a-f]{40}"$/.test(metadata.etag)) worker.deltaBases.set(deltaScope, metadata.etag);
+      else worker.deltaBases.delete(deltaScope);
+    }
+    return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(liveness ? { liveness } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
   } finally {
+    if (answered) await releaseAnswer(worker, [answered.bodyFile, answered.deltaFile]);
     if (previousFile) await fs.promises.rm(previousFile, { force: true }).catch(() => undefined);
     if (!worker.retired) holdEventLoop(worker, false);
   }
@@ -548,8 +624,11 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
      worker, stays `runtime.timeoutMs`. */
   const budget = seatTickWorkRemainingMs();
   /* While the worker still owes an answer nobody waits for, a seat check
-     would spend its time behind that work, so it retries on the next check. */
-  const deferred = () => budget !== undefined && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
+     would spend its time behind that work, so it retries on the next check.
+     A source already cut on the previous check is that retry: it waits in the
+     queue within its own deadline, or it would be deferred again every check. */
+  const owed = seatTickSourceOwed();
+  const deferred = () => budget !== undefined && !owed && (pool.__llvFilesResponseWorker?.abandoned.size ?? 0) > 0;
   if (deferred()) return Promise.reject(new DeadlineExceededError("seat source worker deferred to the next check", 0));
   const deadline = Date.now() + Math.min(runtime.timeoutMs ?? FILES_RESPONSE_WORKER_TIMEOUT_MS, budget ?? Infinity);
   const previous = pool.__llvFilesResponseWorkerTail ?? Promise.resolve();
@@ -573,15 +652,22 @@ export function runSeatSourceInWorker(request: SeatSourceWorkerRequest, runtime:
   return Promise.race([current, timeout]).finally(() => { endQueue(); clearTimeout(timer); });
 }
 
-export async function seatAgendaInWorker(body: string, project: string, now: number, runtime: FilesResponseWorkerRuntime = testRuntime ?? {}, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
+/** `board` names a representation the resident worker may have built itself.
+ * When it was its last build of the scope, the answer comes from the board the
+ * worker holds, which by its turn is this one or a newer one. */
+export async function seatAgendaInWorker(body: string, project: string, now: number, runtime: FilesResponseWorkerRuntime = testRuntime ?? {}, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses,
+  board?: { scope: string; etag: string }): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
+  const ask = { type: "seat-agenda" as const, project, now, seatConversationId, pauses };
+  if (board && pool.__llvFilesResponseWorker?.deltaBases.get(board.scope) === board.etag) {
+    try { return JSON.parse((await runSeatSourceInWorker({ ...ask, boardScope: board.scope }, runtime)).body); }
+    catch (error) { if (!(error instanceof FilesDeltaBaseMissingError)) throw error; }
+  }
   // The frame carries a filename. Serialising the whole board into the pipe
   // would recreate the large synchronous encode on the Viewer.
   const directory = runtime.env?.LLV_STATE_DIR ? path.resolve(runtime.env.LLV_STATE_DIR, "files-response-results") : statePath("files-response-results");
-  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  const file = path.join(directory, `seat-agenda-${crypto.randomUUID()}.json`);
+  const file = await writeHandover(directory, `seat-agenda-${crypto.randomUUID()}.json`, body, runtime.env);
   try {
-    await fs.promises.writeFile(file, body, { encoding: "utf8", mode: 0o600 });
-    const result = await runSeatSourceInWorker({ type: "seat-agenda", bodyFile: file, project, now, seatConversationId, pauses }, runtime);
+    const result = await runSeatSourceInWorker({ ...ask, bodyFile: file }, runtime);
     return JSON.parse(result.body);
   } finally { await fs.promises.rm(file, { force: true }); }
 }

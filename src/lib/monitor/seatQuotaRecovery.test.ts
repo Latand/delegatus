@@ -20,6 +20,7 @@ import { SeatTickWork } from "./seatTickWork";
 import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
+import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "seat-quota-check-"));
 const previous = process.env.LLV_STATE_DIR;
@@ -49,6 +50,13 @@ function harness() {
   return { h, ports, recover: () => recoverSeatQuota("fixture", ports), read: () => readSeatQuotaObligation("fixture"),
     guard: () => seatQuotaDispatchGuard("fixture", ports) };
 }
+
+/** The refusal a Codex turn records when its account is out of quota. */
+const codexRefusal = (observation: SeatQuotaObservation) => {
+  observation.engine = "codex";
+  observation.evidence = { ...observation.evidence, terminalProviderMessage: {
+    ts: CUT, text: "usage limit", errorClass: "usage_limit_exceeded", usageLimit: { resetsAt: RESET / 1000 } } };
+};
 
 test.each(["recovered", "rotated", "deadline", "permanent"] as const)("quota observation retries only transient store admission: %s", async scenario => {
   const f = harness();
@@ -227,40 +235,100 @@ test("a same-conversation rollback transfers the retained obligation to its rest
   expect(f.h.sent).toHaveLength(1);
 });
 
-test("an unattributed quota cut evaluates rotation without creating a continuation", async () => {
+test("an unattributed Codex quota cut evaluates rotation without creating a continuation", async () => {
   const f = harness();
+  codexRefusal(f.h.observation);
   f.h.observation.request = null;
   f.h.observation.usedPercent = 100;
   let rotations = 0;
   let report = "";
   f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  const refusals: unknown[] = [];
   f.ports.reportRotationWait = detail => { report = detail; };
+  f.ports.reportWakes = evidence => { if (evidence.kind === "refused") refusals.push(evidence.refusal); };
   expect(await f.recover()).toBe(true);
+  expect(refusals).toEqual([{ cause: "limit", conversationId: "conversation_seat", episode: `cut-conversation_seat-${CUT}`, engine: "codex", accountId: "account-a", refusedAt: CUT, resetsAt: RESET / 1000 }]);
   expect(rotations).toBe(0);
   expect(report).toContain("No allowed account");
   expect(f.read()).toBeNull();
   expect(f.h.sent).toEqual([]);
 });
 
-test("a proactive no-candidate alarm survives stale probes and clears only on fresh capacity recovery", async () => {
+test("a Codex seat above the threshold with no other account keeps its wakes, also through a stale probe", async () => {
+  const f = harness();
+  f.h.observation.engine = "codex";
+  f.h.observation.request = null;
+  f.h.observation.evidence = { turn: "terminal", message: { ts: CUT, text: "Inspected." } as never };
+  f.h.observation.usedPercent = 95;
+  f.h.observation.capacity = "available";
+  const reports: string[] = [];
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
+  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
+  expect(await f.recover()).toBe(false);
+  expect(f.read()).toBeNull();
+  const above = f.h.observation;
+  f.h.observation = null as never;
+  expect(await f.recover()).toBe(false);
+  // The threshold is remembered, so a free account is still looked for.
+  f.h.observation = { ...above, usedPercent: null };
+  reports.length = 0;
+  expect(await f.recover()).toBe(false);
+  expect(reports).toEqual([expect.stringContaining("No allowed account")]);
+  f.h.observation = { ...above, observedAt: CUT + 1, usedPercent: 94 };
+  reports.length = 0;
+  expect(await f.recover()).toBe(false);
+  expect(reports).toEqual([]);
+});
+
+test("a Claude seat at 95% stays on its account and keeps working", async () => {
   const f = harness();
   f.h.observation.request = null;
   f.h.observation.usedPercent = 95;
-  const baseline = { ...f.h.observation };
-  f.ports.reportRotationWait = () => {};
-  f.ports.rotate = async () => { throw new Error("no eligible replacement"); };
-  expect(await f.recover()).toBe(true);
-  expect(f.read()).toBeNull();
-  f.h.observation = null as never;
-  expect(await f.recover()).toBe(true);
-  f.h.observation = {
-    ...baseline,
-    request: null,
-    observedAt: CUT + 1,
-    usedPercent: 94,
-    capacity: "available",
-  };
+  f.h.observation.capacity = "available";
+  let rotations = 0;
+  const reports: string[] = [];
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
   expect(await f.recover()).toBe(false);
+  f.h.observation.usedPercent = 99;
+  expect(await f.recover()).toBe(false);
+  expect(rotations).toBe(0);
+  expect(reports).toEqual([]);
+  expect(f.h.sent).toEqual([]);
+  expect(readClaudeAccountDecisions()).toEqual([]);
+});
+
+test("a Claude seat cut by its limit waits on its account and raises one decision form", async () => {
+  const f = harness();
+  let rotations = 0;
+  const reports: string[] = [];
+  f.ports.rotate = (async () => { rotations++; return { status: 202, body: { ok: true } }; }) as never;
+  f.ports.reportRotationWait = detail => { reports.push(detail); };
+  expect(await f.recover()).toBe(true);
+  expect(await f.recover()).toBe(true);
+  f.h.now = CUT + 60_000;
+  expect(await f.recover()).toBe(true);
+  expect(rotations).toBe(0);
+  expect(f.h.sent).toEqual([]);
+  const rows = readClaudeAccountDecisions();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ accountId: "account-a", problem: "limit", resetsAt: RESET / 1000, state: "requested",
+    work: { kind: "seat", project: "fixture", seatEpoch: 7, conversationId: "conversation_seat", episode: f.read()!.id } });
+  expect(reports.length).toBeGreaterThan(0);
+  expect(reports.at(-1)).toContain("account-a");
+
+  f.h.now = RESET;
+  f.h.observation.observedAt = RESET + 1;
+  f.h.observation.capacity = "available";
+  expect(await f.recover()).toBe(true);
+  expect(f.h.sent).toHaveLength(1);
+  expect(rotations).toBe(0);
+  // The account may refuse the continuation too, so the form waits for an answer.
+  expect(readClaudeAccountDecisions()).toMatchObject([{ state: "requested" }]);
+  f.ports.delivery = () => "delivered";
+  f.h.observation.evidence = { turn: "terminal", message: { ts: RESET + 5, text: "Inspected." } as never };
+  expect(await f.recover()).toBe(false);
+  expect(readClaudeAccountDecisions()).toMatchObject([{ state: "closed" }]);
 });
 
 test("binding revocation fences a continuation at the final admission check", async () => {
@@ -276,8 +344,9 @@ test("binding revocation fences a continuation at the final admission check", as
   expect(assert).toThrow(StructuredSendRefusedError);
 });
 
-test("operator-cancelled request does not suppress the 95% capacity alarm or replay", async () => {
+test("operator-cancelled request does not suppress the Codex 95% capacity alarm or replay", async () => {
   const f = harness();
+  codexRefusal(f.h.observation);
   const begun = beginOrchestratorSeatIntent({ project: "fixture", mandate: "seat", clientRequestId: "fixture-seat-control",
     mode: "existing", conversationId: f.h.seat!.conversationId, engine: "claude", now: new Date(CUT - 60_000).toISOString() });
   if (begun.kind !== "begun") throw new Error("fixture seat intent was not begun");
@@ -297,8 +366,9 @@ test("operator-cancelled request does not suppress the 95% capacity alarm or rep
   expect(f.read()).toBeNull();
 });
 
-test.each(["fresh", "missing"] as const)("an owned pending quota intent is reconciled before selection with %s telemetry", async telemetry => {
+test.each(["fresh", "missing"] as const)("an owned pending Codex quota intent is reconciled before selection with %s telemetry", async telemetry => {
   const f = harness();
+  f.h.observation.engine = "codex";
   f.h.observation.request = null;
   f.h.observation.usedPercent = 95;
   if (telemetry === "missing") f.ports.observe = async () => null;

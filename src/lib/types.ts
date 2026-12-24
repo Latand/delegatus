@@ -455,6 +455,18 @@ export interface ProjectCatalogEntry {
   recent?: boolean;
 }
 
+/** What the board summary left out (docs/design/board-cold-load-summary.md). */
+export interface BoardWindow {
+  /** ISO; done tasks finished before this and not carried are omitted. */
+  retainedAt: string;
+  /** Long free text on carried rows is clipped at this many characters. */
+  textClip: number;
+  /** Per project, the tasks not carried: how many, and a fingerprint of which
+      records at which revision, so a holder of one sees the set change even
+      when the count does not. */
+  omitted: Record<string, { tasks: number; set?: string }>;
+}
+
 export interface FilesResponse {
   /** One waiting prototype review per task, for the orchestrator notice and needs-you count. */
   prototypeReviewNotices?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
@@ -463,6 +475,8 @@ export interface FilesResponse {
   seatDecisions?: import("@/lib/prototypeReview/types").PrototypeReviewNotice[];
   /** Board-only read: execution bodies remain on targeted full endpoints. */
   readProjection?: "board-summary";
+  /** Present on the board summary: the retention window and what it left out. */
+  boardWindow?: BoardWindow;
   files: FileEntry[];
   /** Rows added only to resolve the current deep-link pin, including closure. */
   pinOverlayPaths?: string[];

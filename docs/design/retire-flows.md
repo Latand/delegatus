@@ -384,7 +384,7 @@ These references lack a direct flow-module import or are instructional/support f
 | `src/lib/attention/targets.ts:9` | Supporting flow reference: update to pipeline/history contracts; preserve unrelated behavior (S2/S8). |
 | `src/lib/attention/types.ts:84` | Supporting flow reference: update to pipeline/history contracts; preserve unrelated behavior (S2/S8). |
 | `src/lib/events.ts:24` | Supporting flow reference: update to pipeline/history contracts; preserve unrelated behavior (S2/S8). |
-| `src/lib/filesReadSummary.ts:6` | Supporting flow reference: update to pipeline/history contracts; preserve unrelated behavior (S2/S8). |
+| `src/lib/filesReadSummary.ts:6` (historical; replaced by `src/lib/boardSummary.ts`) | Supporting flow reference: update to pipeline/history contracts; preserve unrelated behavior (S2/S8). |
 | `src/lib/i18n/en.ts:1390` | Presentation labels/styles: remove obsolete flow actions after consumers move; retain archive visuals (S6). |
 | `src/lib/i18n/uk.ts:1336` | Presentation labels/styles: remove obsolete flow actions after consumers move; retain archive visuals (S6). |
 | `src/lib/lifecycle/projector.ts:32` | Process ownership/liveness read model: remove flow-owned actuation; retain surviving host/executor safety (S5/S8). |
@@ -523,7 +523,7 @@ All matching tracked test/fixture files are listed below. Flow-owned execution t
 | `src/lib/agent/spawnProjection.test.ts:1372` | Shared regression/harness: keep unrelated cases; replace flow actuation with archive/retirement assertions (S2/S5/S8). |
 | `src/lib/attention/resolve.test.ts:26` | Shared regression/harness: keep unrelated cases; replace flow actuation with archive/retirement assertions (S2/S5/S8). |
 | `src/lib/configDir.test.ts:66` | Shared regression/harness: keep unrelated cases; replace flow actuation with archive/retirement assertions (S2/S5/S8). |
-| `src/lib/filesReadSummary.test.ts:8` | Shared regression/harness: keep unrelated cases; replace flow actuation with archive/retirement assertions (S2/S5/S8). |
+| `src/lib/filesReadSummary.test.ts:8` (historical; replaced by `src/lib/boardSummary.test.ts`) | Shared regression/harness: keep unrelated cases; replace flow actuation with archive/retirement assertions (S2/S5/S8). |
 | `src/lib/flows/commands.durable.test.ts:16` | Flow execution regression: port surviving invariant to pipeline tests, then remove retired-engine cases (S3–S8). |
 | `src/lib/flows/commands.set-roles.test.ts:11` | Flow execution regression: port surviving invariant to pipeline tests, then remove retired-engine cases (S3–S8). |
 | `src/lib/flows/commands.test.ts:1` | Flow execution regression: port surviving invariant to pipeline tests, then remove retired-engine cases (S3–S8). |

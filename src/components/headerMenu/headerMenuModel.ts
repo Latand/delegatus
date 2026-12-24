@@ -12,7 +12,7 @@ import type { MemorySettingView } from "@/lib/memory/viewTypes";
     (docs/design/memory-source-switch.md §3.4), on the overview too. */
 export const HEADER_ITEMS = [
   "activity", "team", "update", "qr", "language", "push", "memory", "memorySource", "key",
-  "mapping", "workers", "dictation", "telegram", "voice", "linked", "relay", "ping", "guide", "walk", "signOut", "sound", "awake", "stop",
+  "mapping", "workers", "dictation", "telegram", "voice", "linked", "relay", "ping", "guide", "walk", "year", "signOut", "sound", "awake", "stop",
 ] as const;
 export type HeaderItem = (typeof HEADER_ITEMS)[number];
 export type HeaderSurface = "desktop" | "phone";
@@ -30,7 +30,7 @@ export interface HeaderLayout {
 }
 
 const CELLS = ["activity", "team", "update"] as const;
-const HELP_ITEMS = ["guide", "walk"] as const;
+const HELP_ITEMS = ["guide", "walk", "year"] as const;
 
 /* The desktop has no board-menu home for the language, the QR and the bell, so
    they stand here; the phone keeps them as the three buttons in its drawer

@@ -50,6 +50,46 @@ test("refresh seeds lane and standalone ownership without counting a linked lane
   expect(store.db.query<{ n: number }, []>("SELECT total_changes() AS n").get()!.n).toBe(writes);
 });
 
+test("model costs survive refresh and reopening, across accounts, tiers and unpriced tokens", async () => {
+  const deps = world([task("models", ["work"])]);
+  const now = Date.parse("2026-12-20T12:00:00Z");
+  deps.now = () => now;
+  const put = store.db.query("INSERT INTO usage_hours VALUES('',?,?,?,?,?, 'codex',NULL,'builder','operator',NULL,NULL,1,1000000,0,0,0,0,0)");
+  for (const [model, tier, account] of [
+    ["gpt-6.3-astra", "default", "codex:a"], ["gpt-6.3-astra", "fast", "codex:b"],
+    ["gpt-6.3-astra", "flex", "codex:b"], ["gpt-6.2-sol", "standard", "codex:b"],
+    ["preview", "standard", "codex:a"], ["invalid/id", "standard", "codex:b"],
+  ] as const) put.run(Math.floor(now / HOUR) - 1, conversationDigest("work"), model, tier, account);
+  for (let i = 0; i < 4; i++) await refreshTaskLimitSpend(store, deps);
+  store.close();
+  store = ActivityStore.open(path.join(root, "records.sqlite"));
+  for (const canChoose of [true, false]) {
+    const p = readTaskLimitSpend(store.db, ["models"], { canChoose }, deps).tasks.models!.providers[0]!;
+    expect(p).toMatchObject({ tokens: 6e6, apiUsd: 26, apiPricedTokens: 3e6, unpricedTokens: 3e6 });
+    expect(p.models).toEqual([
+      { model: "gpt-6.3-astra", tokens: 3e6, apiUsd: 24, apiPricedTokens: 2e6 },
+      { model: "gpt-6.2-sol", tokens: 1e6, apiUsd: 2, apiPricedTokens: 1e6 },
+      { model: "preview", tokens: 1e6, apiUsd: null, apiPricedTokens: 0 },
+    ]);
+    if (!canChoose) expect(p.accounts).toBeNull();
+  }
+});
+
+test("model totals cross page boundaries and retain expired contributions once", async () => {
+  const { computeTaskRows } = await import("./taskLimitSpend");
+  const now = Date.parse("2026-12-20T12:00:00Z");
+  const h = { hour: 10, conversation: "work", model: "gpt-6.3-astra", tier: "default", account: "codex:a",
+    engine: "codex", pipeline: null, role: "builder", requests: 1, input: 1e6, cache_read: 0, cache_write: 0, cache_write_1h: 0, output: 0, reasoning: 0 };
+  const page = (hour: number, previous: SpendRow[] = []) =>
+    computeTaskRows(task("models"), [{ ...h, hour }], [], new Map(), null, now, previous);
+  const old = page(10);
+  const both = page(20, JSON.parse(JSON.stringify(old)));
+  for (const rows of [both, retainExpiredContributions(page(20), old, 15), retainExpiredContributions(page(20), both, 15)]) {
+    expect(JSON.parse(rows[0]!.model_totals!)).toEqual([{ model: h.model, tokens: 2e6, apiUsd: 16, apiPricedTokens: 2e6 }]);
+  }
+  expect(retainExpiredContributions(page(20), both, 15, true)[0]!.model_totals).toBe(page(20)[0]!.model_totals);
+});
+
 test("owner queries use their indexes for singleton and multiple owners without scanning hour history", async () => {
   const { ownerHoursSql } = await import("./taskLimitSpend");
   for (const owner of ["p:lane", `c:${conversationDigest("work")}`]) {

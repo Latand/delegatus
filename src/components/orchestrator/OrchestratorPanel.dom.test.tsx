@@ -152,10 +152,6 @@ let incumbentReadDown: boolean;
 let seatReadGate: Promise<void> | null;
 let transcriptRead: (signal: AbortSignal | null | undefined) => Promise<Response>;
 const realFetch = globalThis.fetch;
-/** `GET /api/orchestrator/seat/unconfirmed`: the alarm's review, and who asked for it. */
-let unconfirmedAnswer: Record<string, unknown> | null = null;
-let unconfirmedReads: string[] = [];
-let acknowledgeUnconfirmed: ((body: unknown) => Response) | null = null;
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
   const next = queue.length > 1 ? queue.shift()! : queue[0]!;
@@ -183,11 +179,6 @@ function installFetch(): void {
       return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
     if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
-    if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) {
-      if (init?.method === "POST") return acknowledgeUnconfirmed?.(JSON.parse(String(init.body))) ?? Response.json({}, { status: 405 });
-      unconfirmedReads.push(new URL(url, "http://localhost").searchParams.get("project") ?? "");
-      return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
-    }
     if (url.startsWith("/api/orchestrator/seat?")) {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
@@ -2819,104 +2810,22 @@ test("a Replace pressed on a project board for Legatus's seat opens this seat's 
   resetSeatReplaceRequestForTests();
 });
 
-test("a recovered session with unconfirmed messages shows the count, and Review lists exactly those messages in place", async () => {
+test("a seat that responds draws no panel over its conversation for messages without a delivery confirmation", async () => {
   setLocale("uk");
-  unconfirmedReads = [];
-  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
-    kind: "unconfirmed-messages", recovered: true, unconfirmed: 5, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString(),
-  }) } as SeatFile;
-  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 5, notListed: 1, notKept: 2, rows: [
-    { operationId: "op_one", admittedAt: new Date(Date.now() - 30 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Перевір нічний деплой.", images: 0, settled: true },
-    { operationId: "op_two", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "agent", role: "reviewer", project: "atlas" }, text: "Рев’ю готове.", images: 1, settled: false },
-  ] };
   incumbentStatus = incumbent();
-  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
-  await settle();
-  flushSync(() => undefined);
-  const alarm = host.querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]')!;
-  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
-  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
-    "5 повідомлень без підтвердження доставки. Повторно вони не надсилаються.",
-    expect.stringMatching(/^Востаннє сеанс не відповідав о (\d{1,2} \S+, )?\d\d:\d\d\.$/),
-  ] as string[]);
-  /* Recovered: the seat's own word stands again. */
-  expect(host.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("unresponsive");
-  expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
-  const review = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!;
-  expect(review.textContent).toBe("Переглянути повідомлення");
-  expect(review.getAttribute("aria-expanded")).toBe("false");
-  flushSync(() => review.click());
-  await settle();
-  flushSync(() => undefined);
-  expect(unconfirmedReads).toEqual(["atlas"]);
-  expect(review.getAttribute("aria-expanded")).toBe("true");
-  const rows = [...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
-  expect(rows.map((row) => row.getAttribute("data-seat-unconfirmed-row"))).toEqual(["op_one", "op_two"]);
-  expect(rows[0]!.textContent).toMatch(/від вас · спроба завершилась без підтвердження/);
-  expect(rows[0]!.textContent).toContain("Перевір нічний деплой.");
-  expect(rows[1]!.textContent).toMatch(/від: Рев'юер · спроба ще не завершилась/);
-  expect(rows[1]!.textContent).toContain("+ 1 зображення");
-  /* The rest names its two causes apart: one kept past the list's bound, two gone. */
-  expect(alarm.querySelector("[data-seat-unconfirmed-not-listed]")!.textContent).toBe("Ще 1 старіше повідомлення збережено, але тут його не показано.");
-  expect(alarm.querySelector("[data-seat-unconfirmed-not-kept]")!.textContent).toBe("Ще 2 повідомлення враховано, але вже не збережено, тому їх не показано.");
-  /* The review only reads: no resend, no rotation, no designation. */
-  expect(rotatePosts).toEqual([]);
-  expect(seatPosts).toEqual([]);
-  expect(dom.location.hash).not.toBe("#c=conversation_orch");
-  unconfirmedAnswer = null;
-});
-
-test("the review keeps a refused acknowledgement and removes the alarm after a successful retry", async () => {
-  setLocale("en");
-  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", unconfirmed: 1 }) } as SeatFile;
-  unconfirmedAnswer = { conversationId: "conversation_orch", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
-    { operationId: "op_reviewed", admittedAt: "2026-12-05T09:00:00.000Z", sender: { kind: "operator" }, text: "Review the release.", images: 0, settled: true },
-  ] };
-  incumbentStatus = incumbent();
-  const posts: unknown[] = [];
-  acknowledgeUnconfirmed = body => {
-    posts.push(body);
-    if (posts.length === 1) return Response.json({}, { status: 503 });
-    seatStatus = { seat: activeSeat(), pending: null, exists: true } as SeatFile;
-    unconfirmedAnswer = null;
-    return Response.json({ changed: true });
-  };
-  try {
+  for (const recovered of [true, false]) {
+    seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+      kind: "unconfirmed-messages", recovered, unconfirmed: 5, waiting: null, lastUnresponsiveAt: recovered ? new Date(Date.now() - 12 * 60_000).toISOString() : null,
+    }) } as SeatFile;
     const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
     await settle();
-    flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
-    await settle();
-    const action = () => host.querySelector<HTMLButtonElement>("[data-seat-unconfirmed-acknowledge]")!;
-    flushSync(() => action().click());
-    await settle();
     flushSync(() => undefined);
-    expect(host.querySelector("[data-seat-unconfirmed-row]")?.textContent).toContain("The acknowledgement could not be saved.");
-    expect(action().disabled).toBe(false);
-    flushSync(() => action().click());
-    await settle();
-    flushSync(() => undefined);
+    expect(panelState(host)).toBe("live");
     expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
-    const reviewed = { conversationId: "conversation_orch", seatEpoch: 2, operationId: "op_reviewed" };
-    expect(posts).toEqual([reviewed, reviewed]);
-  } finally { acknowledgeUnconfirmed = null; unconfirmedAnswer = null; }
-});
-
-test("a review answered for another seat is not shown under this alarm", async () => {
-  setLocale("en");
-  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null }) } as SeatFile;
-  unconfirmedAnswer = { conversationId: "conversation_other", seatEpoch: 2, total: 1, notListed: 0, notKept: 0, rows: [
-    { operationId: "op_foreign", admittedAt: new Date().toISOString(), sender: { kind: "operator" }, text: "not this seat's", images: 0, settled: true },
-  ] };
-  incumbentStatus = incumbent();
-  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
-  await settle();
-  flushSync(() => undefined);
-  flushSync(() => host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="review"]')!.click());
-  await settle();
-  flushSync(() => undefined);
-  expect(host.querySelector("[data-seat-unconfirmed-row]")).toBeNull();
-  expect(host.querySelector("[data-seat-unconfirmed-failed]")!.textContent).toBe("The messages could not be read.");
-  unconfirmedAnswer = null;
+    expect(host.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("unresponsive");
+  }
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
 });
 
 test("an alarm for another conversation, or none, draws nothing", async () => {
