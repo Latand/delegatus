@@ -12,7 +12,7 @@ import type { Pipeline } from "./types";
    MCP call. Host and account ports are mocks. Artifact reads inspect only the
    fixture index, and the state directory is private to this file. */
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-completion-"));
-const { createPipelineFromRequest, patchPipeline, reportStageCompletion, tickPipelines } = await import("./engine");
+const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline, reportStageCompletion, tickPipelines } = await import("./engine");
 const { settlePendingStageProvenance } = await import("./stageProvenance");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { loadPipelines, savePipelines, pipelineIdentity, withPipelineMutation } = await import("./store");
@@ -20,6 +20,7 @@ const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { createMcpToolService, FileMcpReceiptStore } = await import("@/lib/mcp/server");
 type PipelinePorts = import("./engine").PipelinePorts;
 type StageCompletionRequest = import("./engine").StageCompletionRequest;
+type RuntimeHostClient = import("@/lib/runtime/client").RuntimeHostClient;
 
 /* The board projection the operator reads, over the record the engine wrote:
    the card's own summarize + progress path, not a hand-built fixture (#1785). */
@@ -1038,6 +1039,115 @@ test.each(["metadata", "unknown", "older-turn", "other-decision", "closed", "sup
   expect((await h.report(1, { verdict: "pass" })).code).toBe("STAGE_REPORT_SETTLED");
   expect(attemptsOf("review")[0]!.report).toBeUndefined();
 });
+
+test.each(["uncertain", "late-delivery", "legacy-uncertain", "tick-adopts", "tick-adopts-then-replaced", "retry", "lost", "generation-changed", "unrelated-stop"] as const)(
+  "Claude completion after the first-message recovery probe stops: %s (#4068)", async (outcome) => {
+    const { STAGED_RECOVERY_PREFIX } = await import("@/lib/runtime/stagedRecovery");
+    const { DELIVERY_UNVERIFIED_AFTER_ACTUATION } = await import("@/lib/runtime/unverifiedDeliveryReasons");
+    const { durableStageTurnEvidence } = await import("./durableEvidence");
+    const h = harness();
+    await started(h.ports, [stage("build", null, { access: "read-only" })]);
+    const lane = current();
+    const attempt = lane.runs[0]!.attempts[0]!;
+    const launchId = attempt.launchId!;
+    const conversationId = attempt.conversationId!;
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000001"].join("-");
+    const directory = path.join(process.env.LLV_STATE_DIR!, `claude-delivery-${outcome}`);
+    fs.mkdirSync(directory);
+    const pathname = path.join(directory, `${sessionId}.jsonl`);
+    const timeout = `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: Claude delivery confirmation timed out; outcome is uncertain`;
+    const reason = outcome === "unrelated-stop" ? "runtime operation identity conflicts with the staged launch" : timeout;
+    const sendId = `spawn_message_${launchId}`;
+    let now = Date.parse(attempt.startedAt!) + 60_000;
+    h.ports.now = () => new Date(now).toISOString();
+    lane.state = "needs_decision";
+    lane.stateDetail = timeout;
+    lane.cursor!.state = "spawning";
+    Object.assign(attempt.effectiveRole, { engine: "claude", model: "claude-sonnet-4-6" });
+    Object.assign(attempt, { state: "needs_decision", error: timeout, sessionId: null, agentPath: null, paneId: null });
+    savePipelines([lane]);
+
+    const append = (type: "user" | "assistant", message: object) => {
+      fs.appendFileSync(pathname, JSON.stringify({ type, timestamp: h.ports.now(), message }) + "\n");
+    };
+    append("user", { role: "user", content: "Build this change" });
+    now += 1_000;
+    append("assistant", { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tool-1", name: "read_file", input: {} }] });
+
+    h.ports.pathForConversation = () => null;
+    h.ports.sourcePathAllowed = file => file === pathname;
+    h.ports.durableTurnEvidence = durableStageTurnEvidence;
+    let currentGeneration = true;
+    h.ports.spawnReceipt = id => id === launchId ? {
+      launchId, conversationId, state: "path-pending", sessionId: null, transcript: null,
+      stagedTranscript: pathname, paneId: null, staged: true, currentGeneration,
+      error: STAGED_RECOVERY_PREFIX + JSON.stringify({ phase: "uncertain", stopped: true,
+        startedAt: Date.parse(attempt.startedAt!), nextTryAt: now, checks: 1, reason }),
+    } : null;
+    // Both operation reads use the production matcher and the original keys.
+    const client: Pick<RuntimeHostClient, "operationStatus"> = {
+      operationStatus: async (id: string) => id === launchId || id === sendId ? {
+        operationId: id, replayed: true, receipt: {
+          operationId: id, conversationId, idempotencyKey: id, revision: 1, at: h.ports.now(),
+          kind: id === launchId ? "spawn" : "send",
+          status: id === launchId ? "pending" : outcome === "late-delivery" || outcome === "retry" ? "delivered"
+            : outcome === "legacy-uncertain" || outcome === "lost" ? "failed" : "uncertain",
+          reason: id === sendId && outcome === "lost" ? "send delivery lost" : timeout,
+        },
+      } : null,
+    };
+    h.ports.originalLaunchOperations = defaultPipelinePorts({ spawnRecoveryClient: () => client as RuntimeHostClient }).originalLaunchOperations;
+
+    if (outcome === "retry") {
+      now += 1_000;
+      append("assistant", { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: '```json\n{"status":"pass"}\n```' }] });
+      const retry = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports, { kind: "operator" });
+      expect(retry.error).toBeUndefined();
+      await tickPipelines([], h.ports);
+      expect(attemptsOf("build")).toHaveLength(1);
+      expect(attemptsOf("build")[0]).toMatchObject({ n: 1, launchId, state: "passed", verdict: { status: "pass" } });
+      expect(h.spawnedStages).toEqual(["build"]);
+      return;
+    }
+    const tickAdopts = outcome === "tick-adopts" || outcome === "tick-adopts-then-replaced";
+    if (outcome === "generation-changed" || tickAdopts) {
+      const read = h.ports.durableTurnEvidence;
+      let reads = 0;
+      h.ports.durableTurnEvidence = async (...args) => {
+        const evidence = await read(...args);
+        if (++reads === 2) { // Report preflight read, before the mutation lease.
+          if (tickAdopts) {
+            await tickPipelines([], h.ports);
+            expect(attemptsOf("build")[0]).toMatchObject({ state: "running", launchId, sessionId });
+          }
+          if (outcome === "generation-changed" || outcome === "tick-adopts-then-replaced") currentGeneration = false;
+        }
+        return evidence;
+      };
+    }
+    const reported = await h.report(1, { verdict: "pass", summary: "Finished and verified." });
+    if (outcome === "tick-adopts-then-replaced") {
+      expect(reported.code).toBe("STAGE_REPORT_CHANGED");
+      expect(attemptsOf("build")[0]!.report).toBeUndefined();
+      return;
+    }
+    if (outcome === "lost" || outcome === "generation-changed" || outcome === "unrelated-stop") {
+      expect(reported.code).toBe("STAGE_REPORT_SETTLED");
+      expect(attemptsOf("build")[0]!.report).toBeUndefined();
+      expect(current().state).toBe("needs_decision");
+      return;
+    }
+    expect(reported.error).toBeUndefined();
+    await tickPipelines([], h.ports);
+    expect(attemptsOf("build")[0]).toMatchObject({ state: "running", verdict: null, report: { calls: 1 } });
+    now += 1_000;
+    append("assistant", { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] });
+    await tickPipelines([], h.ports);
+    expect(attemptsOf("build")).toHaveLength(1);
+    expect(attemptsOf("build")[0]).toMatchObject({ n: 1, launchId, state: "passed", verdict: { status: "pass" }, report: { calls: 1 } });
+    expect(h.spawnedStages).toEqual(["build"]);
+  },
+);
 
 test("the PR a report looked up reaches the board's forge cache with no second forge call (#2059)", async () => {
   const h = harness();
