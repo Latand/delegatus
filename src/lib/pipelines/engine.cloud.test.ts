@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import { roleMemoryCollection } from "@/lib/memory/roleStore";
 import { runPrivacyWork, shutdownTaskPageWorker, taskPageWorkerDiagnostics } from "@/lib/links/taskPageWorker";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
+import * as cloudInput from "./cloudStageInput";
 import { normalizeStages } from "./engine";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
@@ -61,6 +62,48 @@ function privacyCloudStage(runtime: "codex-cloud" | "claude-cloud"): PipelineSta
 }
 
 const privacyOwner = () => ({ pipeline: privacyDigest(lane().id), stage: privacyDigest("review"), attempt: attempt().n });
+
+for (const runtime of ["codex-cloud", "claude-cloud"] as const) {
+  test.each(["once", "continuous"] as const)(`${runtime} rechecks privacy before dispatch (%s)`, async change => {
+    const restore = privacyTestContext(`${runtime}:${change}`);
+    const compose = cloudInput.composeCloudStageInput;
+    let preparations = 0;
+    const spy = spyOn(cloudInput, "composeCloudStageInput").mockImplementation(async (...args) => {
+      const parts = await compose(...args);
+      preparations++;
+      if (preparations === 1 || change === "continuous") putPrivacyRule(privacyRule, `revision ${preparations}`);
+      return [...parts, `prepared ${preparations}`];
+    });
+    try {
+      const { h, submits, client } = await fixture({ stages: [privacyCloudStage(runtime)] });
+      const submit = client.submit;
+      let calls = 0;
+      client.submit = async input => {
+        calls++;
+        expect(input.prompt).toContain("prepared 2");
+        // Setup can outlive another revision. Only the session prompt is sent.
+        putPrivacyRule(privacyRule, "during provisioning");
+        input.assertCurrent();
+        const text = await input.preparePrompt!("thread_fixture");
+        expect(text).toContain("prepared 3");
+        expect(text).not.toContain(privacyRule);
+        input.assertCurrent();
+        return submit(input);
+      };
+      if (change === "once") {
+        await submitted(h);
+        expect(calls).toBe(1);
+        expect(submits).toHaveLength(1);
+      } else {
+        for (let i = 0; i < 4 && attempt()?.cloud?.phase !== "failed"; i++) await step(h);
+        expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: false });
+        expect(attempt().cloud?.error).toContain("input privacy kept changing during preparation");
+        expect(calls).toBe(0);
+      }
+      expect(preparations).toBe(3);
+    } finally { spy.mockRestore(); await restore(); }
+  });
+}
 
 test.each(["codex-cloud", "claude-cloud"] as const)("Cloud privacy ownership survives repeated and nested callbacks (%s)", async runtime => {
   const restore = privacyTestContext(`${runtime}:success`);
