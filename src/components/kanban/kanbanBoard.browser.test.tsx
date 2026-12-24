@@ -48508,7 +48508,8 @@ describe("the Settings window", () => {
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
    screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
    Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
-   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`), and since 2026-12-24 a project's
+   own rows with an end date (`agent-mapping-project`); the phone's run is in
    `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
