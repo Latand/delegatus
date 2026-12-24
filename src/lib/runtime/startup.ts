@@ -18,6 +18,7 @@ import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
@@ -4312,6 +4313,7 @@ async function adoptStructuredHostsPass(
           approvalPolicy: launchProfile?.permissionMode ?? undefined,
           allowSubagents: launchProfile?.allowSubagents ?? false,
           operatorDecisionForms: operatorDecisionFormsRequired(conversation?.agentRole, entry.artifactPath),
+          launchedWorker: launchedWorkerFromRecords(conversation, null, entry.artifactPath),
           cleanMemory: launchProfile?.cleanMemory === true,
           omitSkillsInstructions,
           nativeMemoryEnabled,
