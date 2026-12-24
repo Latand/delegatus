@@ -25,7 +25,7 @@ import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceB
 import { projectDisplayName, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { syncOperatorLocale, useLocale } from "@/lib/i18n";
+import { syncOperatorLocale, useLanguage, useLocale } from "@/lib/i18n";
 import type { AttentionNotice } from "@/lib/attention/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -218,16 +218,6 @@ const LINK_PENDING_NOTICE_MS = 1_000;
     put lands the tab back on the silent default view this fix exists to kill. */
 const UNKNOWN_FRAGMENT_NOTICE_MS = 6_000;
 
-const noSubscription = () => () => {};
-
-/* Client-mount gate for everything that reads the browser (#2071, D1). The
-   server and the hydration render agree on `false` and draw the boot shell;
-   the client re-renders with `true` right after hydrating and mounts the app,
-   whose state then starts from the hash and storage instead of from a guess. */
-function useMounted(): boolean {
-  return useSyncExternalStore(noSubscription, () => true, () => false);
-}
-
 /** The storage the first frame reads, or null in private mode. */
 function readStored(key: string): string | null {
   try {
@@ -238,8 +228,12 @@ function readStored(key: string): string | null {
 }
 
 
+/* Client-mount gate for everything that reads the browser (#2071, D1). The
+   server and the hydration render agree on "not ready" and draw the boot shell;
+   the client mounts the app once the reader's language is here, and its state
+   then starts from the hash and storage instead of from a guess. */
 export function Viewer() {
-  return useMounted() ? <ViewerApp /> : <BootShell />;
+  return useLanguage().ready ? <ViewerApp /> : <BootShell />;
 }
 
 function ViewerApp() {

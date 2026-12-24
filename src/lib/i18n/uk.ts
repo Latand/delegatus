@@ -1,9 +1,11 @@
+import { bootUk } from "./boot";
 import type { Message } from "./core";
 import type { en } from "./en";
 
 /* Ukrainian mirror of en.ts. The `Record<keyof typeof en, …>` annotation fails
    the build if a key is missing or extra, keeping both locales in lockstep. */
 export const uk: Record<keyof typeof en, Message> = {
+  ...bootUk,
   "chatgptPlan.title": "План ChatGPT",
   "chatgptPlan.ownerOnly": "Підключити план може той, хто керує цією інсталяцією Delegatus. Ваші розмови з голосовим Delegatus його не витрачають.",
   "chatgptPlan.intro": "Увійдіть через ChatGPT, і текстові запити голосового Delegatus працюватимуть за вашим планом ChatGPT замість ключа OpenAI API.",
@@ -998,7 +1000,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "kind.handoff": "хендофф",
   "rail.filter": "Фільтр проєктів…",
   "rail.projects": "Проєкти",
-  "rail.overview": "Огляд",
   "rail.archive": "Архів",
   "rail.hide": "Сховати бічну панель проєктів (B)",
   "rail.show": "Показати бічну панель проєктів (B)",
@@ -1144,7 +1145,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "dash.workflow": "Воркфлоу",
   "dash.newTask": "Нова задача",
   "dash.pipelinesUnavailable": "Пайплайни тимчасово недоступні: файл стану пайплайнів не вдалося прочитати. Решта панелей працює.",
-  "dash.loadingBoard": "Завантаження дошки…",
   /* #2071: the title while a project's name is not known after a certified
      answer, and the line that says the board shows a cached answer. */
   "dash.projectUnnamed": "Проєкт без назви",
@@ -4560,7 +4560,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "catalog.unreachable": "каталог недоступний",
   "catalog.errorTitle": "Не вдалося завантажити каталог сесій",
   "catalog.errorBody": "Сервер Delegatus не відповів, тож невідомо, що зараз працює.",
-  "catalog.retry": "Спробувати ще",
   "catalog.attempts": {
     one: "{count} невдала спроба",
     few: "{count} невдалі спроби",
@@ -4573,7 +4572,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "launch.signInFirst": "Спершу увійдіть у {engine}",
   "launch.accountSignedOut": "{label}: потрібен вхід у {engine}.",
 
-  "orchPanel.title": "Оркестратор",
   "orchPanel.toggleAria": "Панель оркестратора",
   "orchPanel.regionAria": "Оркестратор проєкту {project}",
   "orchPanel.previousSeats": "Попередні оркестратори",
@@ -5419,9 +5417,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "mobile2.feed.runFailed": { one: "{count} дія, невдалих: {failed} — розгортається на місці", few: "{count} дії, невдалих: {failed} — розгортається на місці", many: "{count} дій, невдалих: {failed} — розгортається на місці", other: "{count} дій, невдалих: {failed} — розгортається на місці" },
   "mobile2.feed.runFold": "{count} дій — розгортається на місці",
   /* Mobile v2 board + host sheet (#1439, lane 2). */
-  "mobile2.board.orchestrator": "Оркестратор",
   "mobile2.board.needsYou": "Потребує вас",
-  "mobile2.board.working": "У роботі",
   "mobile2.board.recent": "Нещодавні",
   "mobile2.board.pipelines": "Пайплайни",
   "mobile2.board.nothingRunning": "Зараз нічого не виконується.",
@@ -5784,10 +5780,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.hold.kind.postponed": "Відкладено",
   "kanban.hold.kind.external": "Зовнішню залежність",
   "kanban.hold.kind.unstated": "Причину не вказано",
-  "kanban.status.inbox": "Вхідні",
-  "kanban.status.assigned": "У роботі",
-  "kanban.status.blocked": "Очікують",
-  "kanban.status.done": "Готові",
   "kanban.statusHint.inbox": "Ще не розпочато",
   "kanban.statusHint.assigned": "Розпочаті задачі та робота без руху",
   "kanban.statusHint.blocked": "Очікує на ваше рішення, доступ або налаштування",
@@ -7803,7 +7795,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "selfUpdate.confirm.aria": "Підтвердіть перезапуск runtime host",
   "selfUpdate.reconnect.waiting": "Веб перезапускається. Сторінка підключиться знову, щойно він відповість.",
   "selfUpdate.reconnect.newVersion": "Тепер веб працює на {sha}. Перезавантажте сторінку, щоб перейти на нього.",
-  "selfUpdate.reconnect.reload": "Перезавантажити",
   "selfUpdate.footer.live": "Наживо",
   "selfUpdate.footer.polling": "Живі оновлення недоступні, опитую",
   "selfUpdate.footer.connecting": "Підключаюся…",

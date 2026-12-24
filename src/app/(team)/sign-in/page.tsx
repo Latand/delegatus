@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 
+import { LanguageGate } from "@/components/LanguageGate";
 import { SignInCard } from "@/components/team/SignInCard";
 import { PRODUCT_NAME } from "@/lib/brand";
 
@@ -10,5 +11,5 @@ export const metadata: Metadata = { title: `Sign in · ${PRODUCT_NAME}` };
 export default async function SignInPage({ searchParams }: { searchParams: Promise<{ [key: string]: string | string[] | undefined }> }) {
   const params = await searchParams;
   const next = Array.isArray(params.next) ? params.next[0] : params.next;
-  return <SignInCard next={next ?? "/"} />;
+  return <LanguageGate><SignInCard next={next ?? "/"} /></LanguageGate>;
 }
