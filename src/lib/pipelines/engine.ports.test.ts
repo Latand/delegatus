@@ -210,6 +210,48 @@ test("a pipeline stage keeps its reserved account through a routing change befor
 });
 
 
+test("the real stage launch asks the prior-host check before its receipt exists, and never on a replay", async () => {
+  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "prior-host-admission-registry.json"));
+  setAgentRegistryForTests(registry);
+  const resolveSpawn = spyOn(accountManager, "resolveProjectSpawn").mockImplementation(() => ({
+    kind: "available",
+    account: {
+      engine: "claude", accountId: "limited", kind: "managed",
+      home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
+    },
+  }));
+  const clientAttemptId = "claude_stage_prior_host";
+  const reserved: string[] = [];
+  const launch = (beforeReserve: () => void) => defaultPipelinePorts().spawnAgent({
+    role: { roleId: "builder", engine: "claude", model: "fable", effort: "high", access: "read-write", promptScaffold: "Builder guidance" },
+    runtimeProfile: { access: "read-write", sandbox: "full" },
+    cwd: process.env.LLV_STATE_DIR!, project: "repo-00000000000000000000000000000001",
+    requestedAccountId: null, title: "Build scoped change · build", prompt: "Build", parentPath: null, clientAttemptId,
+    membership: { kind: "pipeline", containerId: "claude-stage", role: "builder", slot: "build:2", stageId: "build", stageOrder: 0, round: 2, parentConversationId: null },
+    creatorConversationId: null,
+  }, reservation => { reserved.push(reservation.launchId); throw new Error("reservation captured"); }, undefined, undefined, beforeReserve);
+  try {
+    await expect(launch(() => { throw new Error("the earlier host came back"); })).rejects.toThrow("the earlier host came back");
+    expect(reserved).toEqual([]);
+    expect(registry.spawnReceiptForClientAttempt(clientAttemptId)).toBeNull();
+
+    const receiptsAtCheck: unknown[] = [];
+    await expect(launch(() => { receiptsAtCheck.push(registry.spawnReceiptForClientAttempt(clientAttemptId)); })).rejects.toThrow("reservation captured");
+    expect(receiptsAtCheck.length).toBeGreaterThan(0);
+    expect(receiptsAtCheck.every(receipt => receipt === null)).toBe(true);
+    expect(registry.spawnReceiptForClientAttempt(clientAttemptId)?.launchId).toBe(reserved[0]!);
+
+    // A replay of the same launch reserves nothing, so the check has no say.
+    await expect(launch(() => { throw new Error("asked after the reservation"); })).rejects.toThrow("reservation captured");
+    expect(new Set(reserved).size).toBe(1);
+  } finally {
+    resolveSpawn.mockRestore();
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
+
+
 test("an automatically selected Claude stage remains eligible for ordinary conversation migration", async () => {
   const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, "claude-stage-migration-registry.json"));
   setAgentRegistryForTests(registry);

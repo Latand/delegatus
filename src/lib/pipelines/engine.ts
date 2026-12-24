@@ -1310,6 +1310,10 @@ const PRIOR_WRITER_WAIT_MS = 5_000;
    PRIOR_WRITER_WAIT_MS apart; each one escalates from SIGTERM to SIGKILL inside
    its own bounded ladder. Then the lane parks and says so. */
 const PRIOR_WRITER_STOP_TRIES = 3;
+/** The earlier host's row moved between its exit proof and the reservation. */
+class PriorWriterEvidenceChanged extends Error {}
+/** Fresh proofs one launch takes when the evidence moves under it. */
+const PRIOR_WRITER_PROOF_TRIES = 3;
 const PRIOR_WRITER_PARK_PREFIX = "an earlier stage agent could not be stopped before a new attempt starts in its worktree: ";
 const SETTLED_ATTEMPT_STATES: ReadonlySet<PipelineAttemptState> = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
@@ -10161,7 +10165,8 @@ async function spawnCorrelatedRunStage(
   try {
     // A deferred activation can outlive the controller that admitted it.
     // Revalidate before preparing the checkout and again at reservation.
-    const beforeReserve = await provePriorWriterExit(pipeline, stage, attempt, ports, false);
+    let beforeReserve = await provePriorWriterExit(pipeline, stage, attempt, ports, false);
+    let priorWriterProofs = 1;
     let lockedDependencies = false;
     const setupAbort = new AbortController();
     const assertSetupCurrent = () => {
@@ -10432,6 +10437,14 @@ async function spawnCorrelatedRunStage(
           : isLaunchAdmissionContention(error) || isAccountMutationContention(message) || message.includes(REGISTRY_WRITER_BUSY) ? "writer"
             : isStructuredDeliveryControllerFailure(message) ? "controller" : "host",
           expired ? attempt.spawnAdmissionBudget!.lastFailure ?? message : message);
+        if (error instanceof PriorWriterEvidenceChanged && !attempt.launchId && priorWriterProofs < PRIOR_WRITER_PROOF_TRIES) {
+          /* Nothing was reserved. A row that moved for a harmless reason proves
+             again and launches; a host that came back is refused by name. */
+          priorWriterProofs += 1;
+          beforeReserve = await provePriorWriterExit(pipeline, stage, attempt, ports, false);
+          assertSetupCurrent();
+          continue;
+        }
         if (!isTransientStructuredSpawnFailure(message)) throw error;
         /* An unavailable controller is a publication this process is between,
            not a rejected launch, so it gets the wall-clock wait budget; every
@@ -12280,7 +12293,8 @@ async function provePriorWriterExit(pipeline: Pipeline, stage: PipelineStage, at
   if (!prior?.conversationId) return;
   const { conversationId, launchId, agentPath, paneId } = prior;
   const target = { stageId: stage.id, attempt: prior.n, conversationId, launchId, agentPath, paneId };
-  const refuse = (reason: string) => new Error(PRIOR_WRITER_PARK_PREFIX + conversationId + ": " + reason);
+  const refusal = (reason: string) => PRIOR_WRITER_PARK_PREFIX + conversationId + ": " + reason;
+  const refuse = (reason: string) => new Error(refusal(reason));
   if (!SETTLED_ATTEMPT_STATES.has(prior.state) || recordedHostHeld(conversationId)) {
     throw refuse("the earlier attempt still owns work");
   }
@@ -12290,10 +12304,28 @@ async function provePriorWriterExit(pipeline: Pipeline, stage: PipelineStage, at
   }
   const owner = priorWriterStopKey(pipeline, stage.id, attempt, conversationId, 1);
   const probe = ports.stageHostTermination;
-  const observe = async (): Promise<HostTerminationProbe> => probe
-    ? probe(target, { owner, writerExit: true, identities: prior.unresolvedTermination?.survivors ?? [] })
-    : { terminated: !prior.unresolvedTermination && !await ports.stageHostResident(target)
+  const observe = async (): Promise<HostTerminationProbe> => {
+    if (!probe) return { terminated: !prior.unresolvedTermination && !await ports.stageHostResident(target)
       && !ports.stageHostTreeStillRunning?.([conversationId]), checked: 0 };
+    /* One read covers a bounded page. The later ones carry its progress, so a
+       long conversation or a large tree is proven to its end; a page that does
+       not advance stands on a process that still runs. */
+    const input = { owner, writerExit: true as const, identities: prior.unresolvedTermination?.survivors ?? [],
+      identitySourceRevision: owner };
+    let changes = 0, progress: HostTerminationProbe["progress"];
+    for (;;) {
+      const read = await probe(target, { ...input, progress });
+      if (read.terminated) return read;
+      if (read.changed) {
+        if (++changes >= PRIOR_WRITER_PROOF_TRIES) return read;
+        progress = undefined;
+        continue;
+      }
+      const next = read.progress, page = next?.generationNext ?? 0, from = progress?.generationNext ?? 0;
+      if (!next || page < from || page === from && next.next <= (progress?.next ?? 0)) return read;
+      progress = next;
+    }
+  };
   let proof = await observe();
   if (!proof.terminated && stop && ports.stopSettledStageWriter) {
     if (recordedHostHeld(conversationId) || sharedHostMayBeWorking(pipeline, target)) {
@@ -12307,11 +12339,14 @@ async function provePriorWriterExit(pipeline: Pipeline, stage: PipelineStage, at
     proof = await observe();
   }
   const revision = proof.sourceRevision;
+  if (proof.loadedScope) {
+    throw refuse(`processes an earlier run of that agent started still run in ${proof.loadedScope}; stop that conversation to end them, then retry the stage`);
+  }
   if (!proof.terminated || probe && !revision) throw refuse("the host or its process tree is still running or its exit could not be verified");
   const check = () => {
     if (recordedHostHeld(conversationId) || (revision ? !pipelineStageHostTerminationSourceCurrent(revision)
       : ports.stageHostTreeStillRunning?.([conversationId]))) {
-      throw refuse("host evidence changed before replacement admission");
+      throw new PriorWriterEvidenceChanged(refusal("host evidence changed before replacement admission"));
     }
   };
   check();

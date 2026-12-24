@@ -2,11 +2,13 @@ import fs from "node:fs";
 import crypto from "node:crypto";
 import { agentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { differentKernelBoot } from "@/lib/runtime/agentScope";
 import { agentScopeCommand, recordedAgentScope } from "@/lib/runtime/agentScope";
 import { releasedAgentScopesOf } from "@/lib/runtime/agentScopeLeftovers";
+import { hostlessConversationEvidence } from "@/lib/runtime/hostlessRegistryEvidence";
 import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
@@ -48,9 +50,14 @@ export function recordedProcessTerminated(identity: ProcessIdentity, writerExit 
 
 /** Retained native waiters and captured descendants belong to the exit proof.
  * Unreadable kernel evidence and incomplete live identities keep it open. */
-export type HostTerminationProbe = { terminated: boolean; progress?: HostTerminationProgress; checked: number; sourceRevision?: string };
+export type HostTerminationProbe = { terminated: boolean; progress?: HostTerminationProgress; checked: number; sourceRevision?: string;
+  /** The evidence moved under this read, so it says nothing either way. */
+  changed?: true;
+  /** A scope an exited engine released, still holding what it started. */
+  loadedScope?: string };
 export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
-  /** A retry can proceed once every thread has exited, even before reaping. */
+  /** A retry asks only whether the earlier writer is gone: every thread has
+      exited, even before reaping, and a mark left on an ended row is no work. */
   writerExit?: true;
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
   parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
@@ -88,8 +95,22 @@ function launchExitEvidence(registry: ReturnType<typeof agentRegistry>, key: Lau
   return { entry, waiters, revision };
 }
 
+/** A release marks a working host for the next Viewer. When that Viewer does
+ * not adopt it, the row ends with the mark still on it and nothing clears it.
+ * The processes and scopes the row records are still proven one by one. The
+ * claim is read from the row itself: the paged evidence does not carry it. */
+function endedHandoff(registry: ReturnType<typeof agentRegistry>, entry: AgentRegistryEntry): boolean {
+  if (entry.pendingAction !== "handoff" || entry.status !== "dead" && entry.status !== "unhosted") return false;
+  const row = registry.hostEntry(entry.key);
+  if (!row) return false;
+  if (!row.claimOwner) return true;
+  const owner = structuredClaimIdentity(row.claimOwner);
+  return owner !== null && recordedProcessTerminated(owner);
+}
+
 export async function probePipelineStageHostTermination(target: PipelineStageHostRef, input: HostTerminationInput): Promise<HostTerminationProbe> {
   const unknown: HostTerminationProbe = { terminated: false, checked: 0 };
+  const changed: HostTerminationProbe = { ...unknown, changed: true };
 
   try {
     const limit = Math.floor(Math.max(0, Math.min(64, input.limit ?? 64)));
@@ -131,13 +152,14 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     const generationPageLimit = Math.max(1, Math.min(8, Math.floor(limit / 8)));
     const page = conversation && registry.livenessConversationPage(conversation.id, generationOffset, generationPageLimit);
     const current = page && conversation && page.snapshot.conversations[conversation.id];
-    if (page && (!sourceCurrent() || page.currentEvidence !== conversation?.version || !current || page.totalGenerations === 0
+    if (page && (!sourceCurrent() || page.currentEvidence !== conversation?.version)) return changed;
+    if (page && (!current || page.totalGenerations === 0
       || current.generations.some(generation => !page.snapshot.entries[`${current.engine}:${generation.id}`]))) return unknown;
     const registryIdentitySources: ProcessIdentity[][] = launch?.waiters.length ? [launch.waiters] : [];
     const entries = page ? Object.values(page.snapshot.entries) : launch?.entry ? [launch.entry] : [];
     const scopes = new Map<string, ReturnType<typeof recordedAgentScope>>();
     for (const entry of entries) {
-      if (entry.pendingAction) return unknown;
+      if (entry.pendingAction && !(input.writerExit && endedHandoff(registry, entry))) return unknown;
       const scope = recordedAgentScope(entry.structuredHost);
       if (scope) scopes.set(`${scope.unit}\u0000${scope.bootEpoch ?? ""}`, scope);
       const recorded = hostExitIdentities(entry);
@@ -159,10 +181,12 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     // is read after the rows. It still holds what the exited engine started.
     const rowKeys = new Set(entries.map(entry => sessionKeyId(entry.key)));
     if (launchKey) rowKeys.add(sessionKeyId(launchKey.sessionKey));
+    const released = new Set<string>();
     for (const scope of await releasedAgentScopesOf(registry.filename, rowKeys)) {
+      if (scope.bootEpoch) released.add(scope.unit);
       scopes.set(`${scope.unit}\u0000${scope.bootEpoch ?? ""}`, scope);
     }
-    if (!inputCurrent() || !sourceCurrent()) return unknown;
+    if (!inputCurrent() || !sourceCurrent()) return changed;
     // A root PID can disappear while a detached child remains in its recorded
     // systemd scope. The scope is the ownership boundary, including legacy
     // memory.unit records. Only not-found (or a proven earlier kernel boot)
@@ -178,8 +202,8 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       try {
         const loadState = input.scopeState ? await input.scopeState(scope.unit)
           : await agentScopeCommand(["show", "--value", "-p", "LoadState", scope.unit]);
-        if (!inputCurrent() || !sourceCurrent()) return unknown;
-        if (loadState !== "not-found") return unknown;
+        if (!inputCurrent() || !sourceCurrent()) return changed;
+        if (loadState !== "not-found") return released.has(scope.unit) ? { ...unknown, loadedScope: scope.unit } : unknown;
       } catch { return unknown; }
     }
     const preparationCost = (current?.generations.length ?? 0) + entries.length + scopes.size;
@@ -214,7 +238,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       if (!recordedProcessTerminated(identity, input.writerExit)) break;
       next++;
     }
-    if (!inputCurrent() || !sourceCurrent()) return unknown;
+    if (!inputCurrent() || !sourceCurrent()) return changed;
     const targetPathMatched = Boolean(sameSequence && input.progress?.targetPathMatched)
       || pageEvidence.some(([, pathname]) => pathname === target.agentPath);
     const identitySeen = Boolean(sameSequence && input.progress?.identitySeen) || identityCount > 0;
@@ -224,7 +248,11 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       return { terminated: false, progress: { source, next: 0, generationNext: page.nextOffset,
         sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
     }
-    if (!identitySeen || current && target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
+    // A row that ended without ever recording a process leaves none to prove.
+    // Open launches, pending work, claims and panes keep it unverified.
+    if (!identitySeen && !(input.writerExit && conversation
+      && hostlessConversationEvidence(registry.readOnlySnapshot(), conversation.id))) return unknown;
+    if (current && target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
     return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence }, checked, sourceRevision };
   } catch { return unknown; }
 }

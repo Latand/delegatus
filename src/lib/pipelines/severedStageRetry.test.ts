@@ -40,6 +40,9 @@ const { startUnreapedChild } = await import("@/lib/testing/unreapedChild");
 const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
+const { probePipelineStageHostTermination } = await import("./hostTermination");
+const { recordReleasedAgentScope } = await import("@/lib/runtime/agentScopeLeftovers");
+const { STRUCTURED_CLAIM_PREFIX } = await import("@/lib/agent/structuredClaimIdentity");
 const { hasRuntimeSwitchKill } = await import("./runtimeSwitch");
 const { shutdownTaskPageWorker } = await import("@/lib/links/taskPageWorker");
 type PipelinePorts = import("./engine").PipelinePorts;
@@ -108,13 +111,16 @@ const UNREADABLE_TRANSCRIPT = '{"type":"assistant","timestamp":"2026-08-29T03:24
  * shape a redeploy leaves behind when the artifact is also unreadable.
  */
 function severedStage(
-  options: { body?: string; recordedTurn?: "busy" | "terminal"; hostProcess?: import("@/lib/processIdentity").ProcessIdentity } = {},
+  options: { body?: string; recordedTurn?: "busy" | "terminal"; hostProcess?: import("@/lib/processIdentity").ProcessIdentity;
+    /** Keep the registry in SQLite, whose paged exit evidence is a projection of the row. */
+    sqlite?: true } = {},
 ) {
   const directory = fs.mkdtempSync(path.join(isolated, "stage-"));
   const worktreeDir = path.join(directory, "worktree");
   fs.mkdirSync(worktreeDir, { recursive: true });
   const registryPath = path.join(directory, "agent-registry.json");
-  const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(registryPath, undefined, undefined, options.sqlite
+    ? { sqliteMode: "sqlite", sqliteFilename: path.join(directory, "registry.sqlite") } : { sqliteMode: "off" });
   const child = options.hostProcess ? null : Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
   const hostProcess = options.hostProcess ?? captureProcessIdentity(child!.pid);
   if (!hostProcess.startIdentity) throw new Error("the fixture host has no start identity to fence on");
@@ -868,7 +874,7 @@ test.each(["idle", "false stop", "resident", "busy", "rebound"] as const)("retry
       expect(atLaunch).toEqual([]);
       expect(after.state).toBe("needs_decision");
       expect(after.stateDetail).toContain(stage.conversationId);
-      expect(after.stateDetail).toContain(rebound ? "host evidence changed" : mode === "busy" ? "turn" : "still running");
+      expect(after.stateDetail).toContain(mode === "busy" ? "turn" : "still running");
       expect(tree.engineAlive()).toBe(!rebound);
       expect(tree.toolAlive()).toBe(!rebound);
       if (rebound) expect(rebound.exitCode).toBeNull();
@@ -877,6 +883,268 @@ test.each(["idle", "false stop", "resident", "busy", "rebound"] as const)("retry
     rebound?.kill("SIGKILL");
     await Promise.all([tree.stop(), rebound?.exited]);
   }
+}, 30_000);
+
+/** A lane whose first attempt has settled and whose stage waits for its next
+    one, over the real exit probe. The stop finds no host of its own to end,
+    so what is still running stays running and the proof alone decides. */
+async function settledStageLane(stage: ReturnType<typeof severedStage>, spawns: string[],
+  scopeState: (unit: string) => Promise<string> = async () => "not-found") {
+  const base = stagePorts(stage, spawns, { frozenAt: Date.parse("2026-12-24T09:00:00Z") }) as PipelinePorts & { advanceWallClock(ms: number): void };
+  const probe = base.stageHostTermination!;
+  const ports: typeof base = Object.assign(base, {
+    stageHostTermination: ((target, input) => probe(target, { ...input, scopeState })) satisfies NonNullable<PipelinePorts["stageHostTermination"]>,
+    stopSettledStageWriter: async () => ({ outcome: "not-running" as const }),
+    conversationOperatorStopped: async () => false,
+  });
+  savePipelines([]);
+  const created = await createPipelineFromRequest({ task: "Retry a settled stage", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
+    stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }] } as never, ports);
+  if (!created.pipeline) throw new Error(created.error ?? "pipeline creation was unavailable");
+  await tickPipelines([], ports);
+  await tickPipelines([], ports);
+  const lane = loadPipelines()[0]!;
+  const first = lane.runs[0]!.attempts[0]!;
+  expect(first).toMatchObject({ state: "running", conversationId: stage.conversationId });
+  first.state = "failed";
+  first.completedAt = ports.now();
+  lane.cursor!.state = "pending";
+  savePipelines([lane]);
+  const run = async () => {
+    for (let tick = 0; tick < 6 && spawns.length === 1 && loadPipelines()[0]!.state === "running"; tick++) {
+      await tickPipelines([], ports);
+      ports.advanceWallClock(5_000);
+    }
+    return loadPipelines()[0]!;
+  };
+  return { ports, run };
+}
+
+const stageRow = (stage: ReturnType<typeof severedStage>) => stage.registry.hostEntry(stage.key)!;
+type StageRow = ReturnType<typeof stageRow>;
+
+/** The outgoing Viewer's own writes at a release: it marks the working host,
+    and the row is then released with no process and no claim. */
+async function releaseMarkedHost(stage: ReturnType<typeof severedStage>, status: "dead" | "unhosted", endEngine = true) {
+  const root = stageRow(stage).structuredHost!.process!;
+  expect(stage.registry.markStructuredHostHandoff(stage.key, root)).toBe(true);
+  if (endEngine) {
+    stage.child.kill();
+    await stage.child.exited;
+    await settles(() => processIdentityStatus(root) === "dead", "engine exit");
+  }
+  const row = stageRow(stage);
+  expect(stage.registry.setStructuredHostClaimed(stage.key, { ...row.structuredHost!, endpoint: "stdio:released", process: null },
+    status, row.claimOwner!, row.claimEpoch, true)).not.toBeNull();
+  expect(stageRow(stage)).toMatchObject({ status, pendingAction: "handoff", claimOwner: null });
+  stage.registry.readOnlySnapshot();
+}
+
+/** Writes the JSON registry whole, for a history no single call can record. */
+function rewriteRegistry(stage: ReturnType<typeof severedStage>, change: (file: ReturnType<typeof stage.registry.snapshot>) => void) {
+  const file = structuredClone(stage.registry.readOnlySnapshot());
+  change(file);
+  fs.writeFileSync(`${stage.registryPath}.next`, JSON.stringify(file));
+  fs.renameSync(`${stage.registryPath}.next`, stage.registryPath);
+  stage.registry.readOnlySnapshot();
+}
+
+const deadIdentity = (n: number) => ({ pid: 2_000_000_000 + n, startIdentity: `gone-${n}` });
+
+for (const status of ["dead", "unhosted"] as const) for (const sqlite of [undefined, true] as const)
+test(`a stage cut by a release is replaced when no Viewer adopted its host (${status}, ${sqlite ? "sqlite" : "json"})`, async () => {
+  const stage = severedStage({ sqlite });
+  try {
+    const spawns: string[] = [];
+    let interrupted: "dead" | null = null;
+    const ports: PipelinePorts = { ...stagePorts(stage, spawns),
+      conversationTurnInterrupted: async () => interrupted,
+      restartRecoveryBootStartedAt: () => Date.now() - 60 * 60_000,
+      stopInterruptedStageAgent: undefined,
+      conversationOperatorStopped: async () => false };
+    savePipelines([]);
+    const created = await createPipelineFromRequest({ task: "Cut by a release", spec: "AC1", repoDir: stage.worktreeDir, src: stage.transcript,
+      stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }] } as never, ports);
+    if (!created.pipeline) throw new Error(created.error ?? "pipeline creation was unavailable");
+    await tickPipelines([], ports);
+    await tickPipelines([], ports);
+    await releaseMarkedHost(stage, status);
+    interrupted = "dead";
+    // One tick settles the cut attempt and opens the next, the following one launches it.
+    await tickPipelines([], ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+    await tickPipelines([], ports);
+    const lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("running");
+    expect(spawns).toHaveLength(2);
+    expect(lane.runs[0]!.attempts.map(attempt => [attempt.n, attempt.state])).toEqual([[1, "failed"], [2, "running"]]);
+  } finally {
+    stage.child.kill();
+    await stage.child.exited;
+    stage.registry.close();
+  }
+}, 30_000);
+
+test.each(["live process", "survivor", "loaded scope"] as const)("a released handoff row still parks the retry over a %s", async kind => {
+  const stage = severedStage();
+  const survivor = kind === "survivor" ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
+  try {
+    const spawns: string[] = [];
+    const { run } = await settledStageLane(stage, spawns, async () => kind === "loaded scope" ? "loaded" : "not-found");
+    await releaseMarkedHost(stage, "dead", kind !== "live process");
+    const row = stageRow(stage);
+    if (survivor) stage.registry.upsert({ ...row, structuredTerminationSurvivors: [captureProcessIdentity(survivor.pid)] });
+    if (kind === "loaded scope") stage.registry.upsert({ ...row, structuredHost: { ...row.structuredHost!,
+      scope: { unit: "delegatus-agent-claude-0123456789ab.scope", bootEpoch: captureProcessIdentity(process.pid).bootEpoch! } } });
+    const lane = await run();
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.stateDetail).toContain(stage.conversationId);
+    expect(spawns).toHaveLength(1);
+  } finally {
+    survivor?.kill("SIGKILL");
+    stage.child.kill();
+    await Promise.all([stage.child.exited, survivor?.exited]);
+  }
+}, 30_000);
+
+/* The claim owner is not part of the paged evidence, so both backends answer. */
+for (const sqlite of [undefined, true] as const)
+test(`only a writer-exit proof passes an ended handoff, and only without a live owner (${sqlite ? "sqlite" : "json"})`, async () => {
+  const stage = severedStage({ sqlite });
+  try {
+    await releaseMarkedHost(stage, "dead");
+    const released = stageRow(stage);
+    const target = { stageId: "build", attempt: 1, conversationId: stage.conversationId, launchId: stage.launchId, agentPath: stage.transcript, paneId: null };
+    const proof = async (change: Partial<StageRow>, reader: "retry" | "close" = "retry") => {
+      stage.registry.upsert({ ...released, ...change });
+      stage.registry.readOnlySnapshot();
+      return (await probePipelineStageHostTermination(target, { owner: "handoff-proof", identities: [], ...(reader === "retry" ? { writerExit: true as const } : {}), scopeState: async () => "not-found" })).terminated;
+    };
+    const claim = (identity: object) => STRUCTURED_CLAIM_PREFIX + JSON.stringify(identity);
+    expect(await proof({})).toBe(true);
+    expect(await proof({ claimOwner: claim(deadIdentity(1)) })).toBe(true);
+    expect(await proof({ claimOwner: claim(captureProcessIdentity(process.pid)) })).toBe(false);
+    expect(await proof({ claimOwner: "structured-host:unreadable" })).toBe(false);
+    expect(await proof({ status: "live" })).toBe(false);
+    expect(await proof({ pendingAction: "spawn" })).toBe(false);
+    expect(await proof({ pendingAction: "resume" })).toBe(false);
+    expect(await proof({}, "close")).toBe(false);
+  } finally {
+    stage.child.kill();
+    await stage.child.exited;
+    stage.registry.close();
+  }
+}, 30_000);
+
+test.each(["ended", "alive"] as const)("a retry proves a long conversation and a large process tree to the end (last process %s)", async state => {
+  const alive = state === "alive";
+  const stage = severedStage({ hostProcess: deadIdentity(0) });
+  const last = alive ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
+  try {
+    const spawns: string[] = [];
+    const { run } = await settledStageLane(stage, spawns);
+    rewriteRegistry(stage, file => {
+      const conversation = file.conversations[stage.conversationId]!;
+      const original = conversation.generations[0]!;
+      const row = file.entries[`claude:${stage.key.sessionId}`]!;
+      Object.assign(row, { status: "dead", claimOwner: null });
+      // Earlier generations come first; the stage's own one stays current.
+      conversation.generations = [...Array.from({ length: 19 }, (_, index) => {
+        const id = `earlier-${index}`, pathname = path.join(path.dirname(stage.transcript), `${id}.jsonl`);
+        file.entries[`claude:${id}`] = { ...structuredClone(row), key: { engine: "claude", sessionId: id }, artifactPath: pathname };
+        return { ...original, id, path: pathname };
+      }), original];
+      row.structuredTerminationSurvivors = [...Array.from({ length: 150 }, (_, index) => deadIdentity(index + 1)),
+        ...(last ? [captureProcessIdentity(last.pid)] : [])];
+    });
+    const lane = await run();
+    expect(lane.state).toBe(alive ? "needs_decision" : "running");
+    expect(spawns).toHaveLength(alive ? 1 : 2);
+    if (last) expect(last.exitCode).toBeNull();
+  } finally {
+    last?.kill("SIGKILL");
+    await last?.exited;
+  }
+}, 30_000);
+
+test.each(["ended", "pending launch", "claimed"] as const)("a retry over a row that never recorded a process (%s)", async kind => {
+  const stage = severedStage({ hostProcess: deadIdentity(0) });
+  const spawns: string[] = [];
+  const { run } = await settledStageLane(stage, spawns);
+  rewriteRegistry(stage, file => {
+    const row = file.entries[`claude:${stage.key.sessionId}`]!;
+    Object.assign(row, { status: "dead", structuredHost: null, pendingAction: kind === "pending launch" ? "spawn" : null,
+      claimOwner: kind === "claimed" ? STRUCTURED_CLAIM_PREFIX + JSON.stringify(captureProcessIdentity(process.pid)) : null });
+    delete row.hostExitProcess;
+  });
+  const lane = await run();
+  expect(lane.state).toBe(kind === "ended" ? "running" : "needs_decision");
+  expect(spawns).toHaveLength(kind === "ended" ? 2 : 1);
+}, 30_000);
+
+test("a retry held by what an earlier run left behind names it and how to end it, then starts once it is gone", async () => {
+  const stage = severedStage({ hostProcess: deadIdentity(0) });
+  const spawns: string[] = [];
+  let loaded = true;
+  const { ports, run } = await settledStageLane(stage, spawns, async () => loaded ? "loaded" : "not-found");
+  stage.registry.upsert({ ...stageRow(stage), status: "dead", claimOwner: null });
+  const unit = "delegatus-agent-claude-0123456789ab.scope";
+  await recordReleasedAgentScope(stage.registry.filename, { key: `claude:${stage.key.sessionId}`, root: deadIdentity(0),
+    scope: { unit, bootEpoch: captureProcessIdentity(process.pid).bootEpoch! }, releasedAt: ports.now() });
+  const parked = await run();
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain(unit);
+  expect(parked.stateDetail).toContain("stop that conversation");
+  expect(spawns).toHaveLength(1);
+  loaded = false;
+  expect((await patchPipeline(parked.id, { action: "retry-stage" } as never, ports)).error).toBeUndefined();
+  expect((await run()).state).toBe("running");
+  expect(spawns).toHaveLength(2);
+}, 30_000);
+
+test.each(["during the proof", "before the reservation"] as const)("a harmless row change %s takes a fresh proof instead of parking", async when => {
+  const stage = severedStage({ hostProcess: deadIdentity(0) });
+  const spawns: string[] = [];
+  let scopeReads = 0, guarded = 0;
+  const touch = () => { stage.registry.upsert({ ...stageRow(stage), claimEpoch: stageRow(stage).claimEpoch + 1 }); stage.registry.readOnlySnapshot(); };
+  const { ports, run } = await settledStageLane(stage, spawns, async () => {
+    // The second proof is the one taken inside the launch.
+    if (++scopeReads === 2 && when === "during the proof") touch();
+    return "not-found";
+  });
+  stage.registry.upsert({ ...stageRow(stage), status: "dead", claimOwner: null, structuredHost: { ...stageRow(stage).structuredHost!,
+    scope: { unit: "delegatus-agent-claude-0123456789ab.scope", bootEpoch: captureProcessIdentity(process.pid).bootEpoch! } } });
+  const spawn = ports.spawnAgent;
+  ports.spawnAgent = async (...args) => {
+    if (++guarded === 1 && when === "before the reservation") touch();
+    args[4]!();
+    return spawn(...args);
+  };
+  const lane = await run();
+  expect(lane.state).toBe("running");
+  expect(spawns).toHaveLength(2);
+  expect(scopeReads).toBe(3);
+  expect(guarded).toBe(when === "before the reservation" ? 2 : 1);
+}, 30_000);
+
+test("a row that keeps changing before the reservation parks the lane with that reason", async () => {
+  const stage = severedStage({ hostProcess: deadIdentity(0) });
+  const spawns: string[] = [];
+  const { ports, run } = await settledStageLane(stage, spawns);
+  stage.registry.upsert({ ...stageRow(stage), status: "dead", claimOwner: null });
+  let guarded = 0;
+  ports.spawnAgent = async (...args) => {
+    guarded += 1;
+    stage.registry.upsert({ ...stageRow(stage), claimEpoch: stageRow(stage).claimEpoch + 1 });
+    stage.registry.readOnlySnapshot();
+    args[4]!();
+    throw new Error("the guard admitted changed evidence");
+  };
+  const lane = await run();
+  expect(lane.state).toBe("needs_decision");
+  expect(lane.stateDetail).toContain("host evidence changed");
+  expect(guarded).toBe(3);
+  expect(spawns).toHaveLength(1);
 }, 30_000);
 
 /* #2790: the launch itself is the last fence. A replacement reserved by a
