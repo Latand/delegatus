@@ -43268,8 +43268,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    * `<tag>-block.png`): the lines the state allows and no others, the answer
    * count and no answer of the log inside the block (they are listed in
    * «Answered for you»), every text range inside the block and the window,
-   * and no sideways scroll; where the opened block leaves the first form is
-   * recorded in `readings.json`, not judged.
+   * and no sideways scroll. Frame the waiting list between labels and controls
+   * while keeping the explanation and the answer log tab in view.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -43377,16 +43377,54 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           await page.waitForTimeout(300);
           const reading = await page.evaluate(() => {
             const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+            const tab = column.querySelector<HTMLElement>('[data-decision-tab="answered"]')!;
+            const list = column.querySelector<HTMLElement>("[data-decision-list]")!;
+            // The phone scrolls the seat and forms together. Desktop scrolls only the list.
+            const pane = column.closest("[data-legatus-column-flow]") ? column.closest<HTMLElement>("[data-legatus-screen]")! : list;
+            const frame = pane.getBoundingClientRect();
+            const top = Math.max(0, frame.top);
+            const bottom = Math.min(innerHeight, frame.bottom);
+            const labels = (scope: Element) => {
+              const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+              const boxes = [];
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                boxes.push({ text: node.textContent.trim().slice(0, 40), box: range.getBoundingClientRect() });
+              }
+              return boxes;
+            };
+            // Include native placeholder areas and the whole action beside each input.
+            const rows = () => [
+              ...labels(pane),
+              ...[...pane.querySelectorAll("input, textarea, button")].map((control) => ({
+                text: control.getAttribute("placeholder") || control.tagName, box: control.getBoundingClientRect(),
+              })),
+            ].filter(({ box }) => box.height > 0);
+            const crosses = (box: DOMRect, edge: number) => box.top < edge && box.bottom > edge;
+            // Search the full list on desktop. On phones the explanation scrolls with it.
+            const remaining = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+            const limit = pane === list ? remaining : Math.min(remaining, root.getBoundingClientRect().top - top);
+            const before = rows();
+            let dy = 0;
+            while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
+            if (dy <= limit) pane.scrollTop += dy;
+            // Read back actual positions after browser scroll clamping and rounding.
             const rootBox = root.getBoundingClientRect();
-            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
-            const cut: Array<{ text: string; left: number; right: number }> = [];
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (!node.textContent?.trim()) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const box = range.getBoundingClientRect();
-              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            const cut: string[] = [];
+            for (const { text, box } of rows()) {
+              if (crosses(box, top) || crosses(box, bottom)) cut.push(text);
+            }
+            for (const element of [root, tab]) {
+              const bounds = element.getBoundingClientRect();
+              if (!bounds.height || bounds.top < (pane === list ? 0 : top) || bounds.bottom > bottom ||
+                bounds.left < 0 || bounds.right > innerWidth) cut.push(element.tagName);
+              for (const { text, box } of labels(element)) {
+                if (box.left < bounds.left - 0.5 || box.right > bounds.right + 0.5 ||
+                  box.top < bounds.top - 0.5 || box.bottom > bounds.bottom + 0.5) cut.push(text);
+              }
             }
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
@@ -43395,12 +43433,16 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
               answers: root.querySelectorAll("[data-legatus-answer]").length,
               text: root.textContent ?? "",
-              cut,
+              cut, frame: { top, bottom, scrollTop: pane.scrollTop },
+              skipRows: [...list.querySelectorAll("[data-prototype-question-skip]")].map((row) => {
+                const { top, bottom } = row.getBoundingClientRect();
+                return { top, bottom };
+              }),
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
           });
-          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          /* Record how much of the form fits in the expanded capture. */
           const opened = await measureFit();
           readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
           if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
@@ -43410,7 +43452,7 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
           /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
           for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
-          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.cut.length) fail(`clipped labels or controls ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
           await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
