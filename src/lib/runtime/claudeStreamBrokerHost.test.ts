@@ -1,3 +1,4 @@
+import { defineVisualReplayCases } from "@/components/feed/visual/replayCases";
 import { once } from "node:events";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readNativeTiming } from "./attemptTiming";
@@ -11185,3 +11186,41 @@ describe("native evidence with admission contained", () => {
   });
 
 });
+
+/* docs/investigations/intelligent-ui.md, cases 6, 8 and 9: one turn streamed in
+   Claude's own shape (content-block events with their indices, one assistant
+   record per block) through this host's parser. */
+{
+  let turns = 0;
+  defineVisualReplayCases("claude", async (parts) => {
+    const turn = ++turns;
+    const sessionId = ["00000000", "0000", "4000", "8000", String(410000000000 + turn)].join("-");
+    const store = new MemoryEventStore();
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const host = await ClaudeStreamBrokerHost.start({
+      cwd: "/repo", sessionId, eventStore: store, deliveryLedger: ledger, readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      signalProcess: () => { throw new Error("fixture has no process group"); },
+      processIdentity: () => "fixture-identity", spawnProcess: fakeSpawn(child, {}),
+    });
+    const stream = (event: unknown) => child.emitJson({ type: "stream_event", session_id: sessionId, parent_tool_use_id: null, event });
+    const lines: string[] = [];
+    try {
+      const messageId = `msg_visual_replay_${turn}`;
+      stream({ type: "message_start", message: { role: "assistant", id: messageId } });
+      parts.forEach((deltas, index) => {
+        stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+        for (const text of deltas) stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+        stream({ type: "content_block_stop", index });
+        const record = { type: "assistant", session_id: sessionId, uuid: `visual-replay-${turn}-${index}`,
+          message: { role: "assistant", id: messageId, content: [{ type: "text", text: deltas.join("") }] } };
+        child.emitJson(record);
+        lines.push(JSON.stringify({ ...record, timestamp: "2026-11-30T16:40:00.000Z" }));
+      });
+      stream({ type: "message_stop" });
+      child.emitJson({ type: "result", subtype: "success", session_id: sessionId, is_error: false, uuid: `visual-replay-result-${turn}`, num_turns: 1 });
+      return { events: store.load(sessionId), lines };
+    } finally { await host.release(); }
+  });
+}

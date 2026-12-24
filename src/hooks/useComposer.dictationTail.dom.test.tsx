@@ -111,7 +111,7 @@ function BarHarness() {
   useLayoutEffect(() => { composer = result; });
   return (
     <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
-      leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" sendIdleClassName="bg-accent" />
+      leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" />
   );
 }
 function mount(which: string, bar = false, keepScope = false) {

@@ -8726,6 +8726,14 @@ export class AgentRegistry {
     });
   }
 
+  /** Whether the external relay launched this conversation to answer in
+      Telegram: its launch keeps the relay's own attempt name for good, while
+      the relay's ledger names only the runs it still holds. */
+  relayLaunchedConversation(conversationId: string): boolean {
+    return this.readKeyed(file => registryReceiptsForConversation(file, conversationId)
+      .some(receipt => receipt.clientAttemptId?.startsWith("relay-owner-") === true));
+  }
+
   /** Check the current capability and its launch history in one keyed read.
       Pending successor capabilities can identify a caller without holding a grant. */
   deployerLaunchForDigest(digest: string, callerId: ViewerConversationId): {

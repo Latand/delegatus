@@ -219,7 +219,7 @@ function order(host: HTMLElement): string[] {
   return [...content.children].flatMap((child) => {
     const element = child as HTMLElement;
     if (element.dataset.deputyBlock) return [`block:${element.dataset.deputyBlock}`];
-    if (element.hasAttribute("data-live-turn-group") || element.hasAttribute("data-live-turn")) return ["seat-live"];
+    if (element.hasAttribute("data-live-turn")) return ["seat-live"];
     const text = element.textContent ?? "";
     /* A resumed row quotes the head it continues, so its own words decide. */
     if (text.includes("Seat row written after")) return ["seat:a2"];
@@ -258,7 +258,7 @@ test("a live deputy's block sits at its head, streams its own rows, and the seat
   /* Its canonical answer, its live tool row, and no duplicate of the claimed live prose. */
   expect(block.textContent).toContain("Created the task and linked it to lane #2244.");
   expect(block.textContent?.split("Created the task and linked it").length).toBe(2);
-  expect(block.querySelector('[data-live-tool="mcp__viewer__list_pipelines"]')).not.toBeNull();
+  expect(block.querySelector('[data-live-call][data-call="tool-live"]')).not.toBeNull();
   /* The seat's own streaming row is outside the block. */
   expect(block.textContent).not.toContain("The seat is still answering");
   expect(recordReads).toBeGreaterThan(0);
@@ -281,7 +281,7 @@ test("a finished block collapses to one line with a chip per touched id, and exp
   flushSync(() => block.querySelector<HTMLButtonElement>("[data-deputy-toggle]")!.click());
   await settle();
   expect(block.dataset.deputyOpen).toBe("true");
-  expect(block.querySelectorAll("[data-deputy-row]").length).toBeGreaterThan(0);
+  expect(block.querySelectorAll("[data-deputy-body] [data-row-key]").length).toBeGreaterThan(0);
 });
 
 test("a block that ends while the pointer is inside waits for it to leave", async () => {
@@ -335,7 +335,7 @@ test("the ask is marked as sent to the parallel self, and the seat row after the
   const children = [...content.children] as HTMLElement[];
   const next = children[children.indexOf(block) + 1]!;
   expect(next.textContent).toContain("Seat row written after the ask.");
-  expect(next.querySelector('[data-seat-speaker="resumes"]')?.textContent).toBe("Orchestrator· continuing «Review the queue»");
+  expect(next.querySelector('[data-seat-speaker="resumes"]')?.textContent).toMatch(/^Claude\d\d:\d\d· continuing «Review the queue»$/);
   expect(content.querySelectorAll("[data-seat-speaker]").length).toBe(1);
 });
 
@@ -345,7 +345,7 @@ test("an ask the voice gateway wrote is its internal agent card, never the opera
   const head = host.querySelector<HTMLElement>('[data-deputy-block="deputy_1"] [data-deputy-head]')!;
   expect(head.dataset.deputyHeadAuthor).toBe("agent");
   expect(head.querySelector("[data-user-bubble]")).toBeNull();
-  expect(head.textContent).toContain("internal");
+  expect(head.querySelector("[data-agent-message]")).not.toBeNull();
   expect(head.querySelector("[data-agent-role]")?.getAttribute("data-agent-role")).toBe("gateway");
   expect(head.textContent).toContain("Gateway");
   expect(head.textContent).toContain("Add a task: reviewer for #2244");
@@ -357,38 +357,28 @@ test("an ask the voice gateway wrote is its internal agent card, never the opera
   expect(own.querySelector("[data-user-bubble]")).not.toBeNull();
 });
 
-test("while a parallel self streams, the seat's live turn names its participant and the two carets differ", async () => {
+test("while a parallel self streams, each live answer is named and only the seat's is set in the seat's ink", async () => {
   liveSessions.set("conversation_seat", { turn: "running", liveTurn: { turnId: "seat-turn", text: "", items: [
     { itemId: "seat-live", text: "The seat is still answering the queue", phase: "streaming", startedAt: at(42), completedAt: null },
   ] } });
   liveSessions.set("conversation_ghost", { turn: "running", liveTurn: { turnId: "ghost-turn", text: "", items: [
     { itemId: "ghost-live", text: "Linking the task to the lane", phase: "streaming", startedAt: at(39, 50), completedAt: null },
   ] } });
-  const { host } = mount([deputy()]);
-  await settle();
-  const seatLive = [...host.querySelector("[data-feed-state]")!.children].find((child) => child.hasAttribute("data-live-turn"))!;
-  expect(seatLive.querySelector('[data-seat-speaker="live"]')?.textContent).toBe("Orchestrator");
-  expect(seatLive.querySelector('[data-live-turn-caret="seat"]')?.className).toContain("bg-accent");
-  const ghostCaret = host.querySelector('[data-deputy-block] [data-live-turn-caret]')!;
-  expect(ghostCaret.getAttribute("data-live-turn-caret")).toBe("deputy");
-  expect(ghostCaret.className).toContain("bg-secondary");
-  expect(ghostCaret.className).not.toContain("bg-accent");
-  /* Live prose is set at the feed's prose size, as its settled row is. */
-  for (const row of host.querySelectorAll<HTMLElement>("[data-live-turn]:not([data-live-tool])")) {
-    expect((row.querySelector(".whitespace-pre-wrap") ?? row).className).toContain("text-body");
+  for (const phone of [false, true]) {
+    phoneLayout = phone;
+    const { host } = mount([deputy()]);
+    await settle();
+    const seatLive = [...host.querySelector("[data-feed-state]")!.children].find((child) => child.hasAttribute("data-live-turn"))!;
+    expect(seatLive.textContent).toContain("The seat is still answering the queue");
+    expect(seatLive.querySelector("[data-deputy-mark]")).toBeNull();
+    const ghostRow = [...host.querySelectorAll("[data-deputy-body] [data-answer]")].at(-1)!;
+    expect(ghostRow.textContent).toContain("Linking the task to the lane");
+    /* Every answer in the block is the parallel self's, and none is the seat's. */
+    const names = [...host.querySelectorAll("[data-answer-name]")];
+    expect(names.filter((name) => name.closest("[data-deputy-body]")).map((name) => name.textContent)).toEqual(["Orchestrator · parallel self"]);
+    expect(new Set(names.filter((name) => !name.closest("[data-deputy-block]")).map((name) => name.textContent))).toEqual(new Set(["Claude"]));
+    expect(ghostRow.querySelector("[data-tts-body]")!.className).not.toBe(seatLive.querySelector("[data-tts-body]")!.className);
   }
-});
-
-test("on the phone, a prose row inside the block is captioned as the parallel self, never with the bare engine name", async () => {
-  phoneLayout = true;
-  const { host } = mount([deputy()]);
-  await settle();
-  const speakers = [...host.querySelectorAll<HTMLElement>("[data-deputy-block] [data-mobile-message-speaker]")].map((speaker) => speaker.textContent);
-  expect(speakers.length).toBeGreaterThan(0);
-  expect(speakers.every((speaker) => speaker === "Orchestrator · parallel self")).toBe(true);
-  /* The seat's own rows keep the engine's name. */
-  const seatSpeakers = [...host.querySelectorAll<HTMLElement>("[data-mobile-message-speaker]")].filter((speaker) => !speaker.closest("[data-deputy-block]"));
-  expect(seatSpeakers.map((speaker) => speaker.textContent)).toContain("Claude");
 });
 
 test("a collapsed line keeps its result whole on the phone and draws its chips in the interface language", async () => {
@@ -419,39 +409,16 @@ test("an ended-early line is marked as the last step", async () => {
   expect(host.querySelector("[data-deputy-last-step]")?.className).toContain("text-muted");
 });
 
-test("on the phone, the seat row after a block carries one name: the continuation joins its own header", async () => {
+test("on the phone, the seat row after a block carries one name: the continuation stands in its own head", async () => {
   phoneLayout = true;
   const { host } = mount([deputy()]);
   await settle();
-  const content = host.querySelector("[data-feed-state]")!;
-  const children = [...content.children] as HTMLElement[];
-  const block = host.querySelector<HTMLElement>('[data-deputy-block="deputy_1"]')!;
-  const next = children[children.indexOf(block) + 1]!;
-  const headers = next.querySelectorAll("[data-seat-speaker], [data-mobile-message-header]");
-  expect(headers.length).toBe(1);
-  const header = next.querySelector<HTMLElement>('[data-seat-speaker="resumes"]')!;
-  expect(header.hasAttribute("data-mobile-message-header")).toBe(true);
-  expect(header.querySelector("[data-mobile-message-speaker]")?.textContent).toBe("Claude");
+  const children = [...host.querySelector("[data-feed-state]")!.children] as HTMLElement[];
+  const next = children[children.indexOf(host.querySelector<HTMLElement>('[data-deputy-block="deputy_1"]')!) + 1]!;
+  expect(next.querySelectorAll("[data-answer-head]").length).toBe(1);
+  const header = next.querySelector<HTMLElement>('[data-answer-head][data-seat-speaker="resumes"]')!;
+  expect(header.querySelector("[data-answer-name]")?.textContent).toBe("Claude");
   expect(header.querySelector("[data-seat-continues]")?.textContent).toBe("· continuing «Review the queue»");
-});
-
-test("on the phone, the seat's live turn beside a parallel self is named what its settled rows are, at their size", async () => {
-  phoneLayout = true;
-  liveSessions.set("conversation_seat", { turn: "running", liveTurn: { turnId: "seat-turn", text: "", items: [
-    { itemId: "seat-live", text: "The seat is still answering the queue", phase: "streaming", startedAt: at(42), completedAt: null },
-  ] } });
-  liveSessions.set("conversation_ghost", { turn: "running", liveTurn: { turnId: "ghost-turn", text: "", items: [
-    { itemId: "ghost-live", text: "Linking the task to the lane", phase: "streaming", startedAt: at(39, 50), completedAt: null },
-  ] } });
-  const { host } = mount([deputy()]);
-  await settle();
-  const seatLive = [...host.querySelector("[data-feed-state]")!.children].find((child) => child.hasAttribute("data-live-turn"))!;
-  expect(seatLive.querySelector('[data-seat-speaker="live"] [data-seat-speaker-name]')?.textContent).toBe("Claude");
-  for (const row of host.querySelectorAll<HTMLElement>("[data-live-turn]:not([data-live-tool])")) {
-    const text = row.querySelector(".whitespace-pre-wrap") ?? row;
-    expect(text.className).toContain("text-title");
-    expect(text.className).not.toContain("text-body");
-  }
 });
 
 test("a collapsed line names the parallel self: the full caption on the desktop, «Parallel self» on the phone", async () => {

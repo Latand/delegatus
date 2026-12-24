@@ -328,6 +328,11 @@ export function describeMcpCall(
     };
   }
 
+  if (toolName === "show_visual") {
+    const title = compact(string(args.title));
+    return { icon: "tool", verb: t("mcp.verb.showing"), title: title ? t("mcp.call.showVisualTitled", { title }) : t("mcp.call.showVisual"), subtitle: "", links: [] };
+  }
+
   if (toolName === "search_transcripts") {
     const query = compact(string(args.query));
     const total = typeof result.total === "number" ? `${result.total} ${result.order === "relevance" ? "conversations" : "matches"}` : "";

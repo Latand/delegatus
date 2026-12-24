@@ -1,5 +1,10 @@
 # Sign-in and team: members, message authorship, who did what
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Status: built. Written 2026-09-26 against `main` at `0f5dae610` as the
 design; the build lane that followed implemented all three slices of §13 in
 one pull request. Where building showed a better way, the change is recorded

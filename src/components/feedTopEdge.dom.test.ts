@@ -3,7 +3,7 @@ import { Window } from "happy-dom";
 
 const dom = new Window({ width: 390, height: 844 });
 Object.assign(globalThis, { window: dom, document: dom.document, Node: dom.Node, HTMLElement: dom.HTMLElement, getComputedStyle: dom.getComputedStyle.bind(dom) });
-const { inkEdgeCut, restingDelta, rowEdgeCut } = await import("./feedTopEdge");
+const { inkEdgeCut, restingDelta, rowEdgeCut, tailPlan } = await import("./feedTopEdge");
 
 const ROW_PX = 100;
 const VIEWPORT_PX = 400;
@@ -52,6 +52,16 @@ test("the ink reading also skips the rows above the edge", () => {
   expect(feed.reads()).toBeLessThan(40);
 });
 
+test("a followed feed never pays for a cut row with a blank taller than a line", () => {
+  Object.assign(document, { elementFromPoint: () => null });
+  /* Twenty pixels of the row are left: it leaves whole. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 80).scroller, 0)).toEqual({ spacer: 20 });
+  /* Seventy are left and no line of it is sliced: it stays. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 30).scroller, 0)).toBeNull();
+  /* The blank already under the last row covers what is hidden. */
+  expect(tailPlan(feedAt(500, 250 * ROW_PX + 30).scroller, 32)).toEqual({ back: 30 });
+});
+
 test("a feed with no feed rows still reads every row", () => {
   const scroller = document.createElement("div") as unknown as HTMLElement;
   Object.defineProperty(scroller, "scrollHeight", { value: 1_000 });
@@ -86,4 +96,65 @@ test("a rest on a row boundary reads the rows beside the edge, however many rows
   /* The bisection to the edge is logarithmic: ten times the rows costs a few
      more reads, not ten times as many. */
   expect(many).toBeLessThanOrEqual(few + 6);
+});
+
+test("an answer's text rests at the lower edge of the head that stays at the top", () => {
+  const box = (top: number, height: number) => ({ top, bottom: top + height, height, left: 0, right: 390, width: 390 }) as DOMRect;
+  const scroller = document.createElement("div") as unknown as HTMLElement;
+  Object.defineProperty(scroller, "scrollHeight", { value: 2_000 });
+  Object.defineProperty(scroller, "clientHeight", { value: VIEWPORT_PX });
+  scroller.getBoundingClientRect = () => box(0, VIEWPORT_PX);
+  const answer = document.createElement("div") as unknown as HTMLElement;
+  answer.setAttribute("data-feed-key", "answer");
+  answer.innerHTML = '<div data-answer-head=""><button>Copy</button></div><ul><li>one</li><li>two</li></ul>';
+  answer.getBoundingClientRect = () => box(-100, 1_200);
+  answer.querySelector<HTMLElement>("[data-answer-head]")!.getBoundingClientRect = () => box(0, 44);
+  answer.querySelector("button")!.getBoundingClientRect = () => box(0, 44);
+  const [one, two] = [...answer.querySelectorAll("li")];
+  /* The first bullet is half under the head, which would read as a cut line. */
+  one!.getBoundingClientRect = () => box(24, 40);
+  two!.getBoundingClientRect = () => box(64, 40);
+  scroller.append(answer);
+  expect(rowEdgeCut(scroller)).toEqual({ hidden: 20, shown: 20 });
+  /* With the bullet's top at the head's lower edge nothing is cut. */
+  one!.getBoundingClientRect = () => box(44, 40);
+  two!.getBoundingClientRect = () => box(84, 40);
+  expect(rowEdgeCut(scroller)).toEqual({ hidden: 0, shown: 0 });
+});
+
+/* A message still on its way ends in its state, a button as tall as a finger
+   needs around one line of words: the line above it stays a line of its own. */
+test("a status line is a line of text, whatever the height of its press target", () => {
+  const box = (top: number, height: number) => ({ top, bottom: top + height, height, left: 0, right: 390, width: 390 }) as DOMRect;
+  const lines: Record<string, DOMRect> = { "one ": box(-4, 22), "two ": box(18, 22), state: box(42, 16) };
+  const read = (mark: string) => {
+    const scroller = document.createElement("div") as unknown as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", { value: 2_000 });
+    Object.defineProperty(scroller, "clientHeight", { value: VIEWPORT_PX });
+    scroller.getBoundingClientRect = () => box(0, VIEWPORT_PX);
+    const row = document.createElement("div") as unknown as HTMLElement;
+    row.setAttribute("data-feed-key", "own");
+    row.innerHTML = `<p>one </p><p>two </p><button ${mark}>state</button>`;
+    row.getBoundingClientRect = () => box(-60, 120);
+    const [one, two] = [...row.querySelectorAll("p")];
+    one!.getBoundingClientRect = () => lines["one "]!;
+    two!.getBoundingClientRect = () => lines["two "]!;
+    row.querySelector("button")!.getBoundingClientRect = () => box(12, 44);
+    scroller.append(row);
+    return inkEdgeCut(scroller);
+  };
+  const range = document.createRange.bind(document);
+  const probe = document.elementFromPoint;
+  let node: Node | null = null;
+  document.createRange = () => ({ selectNodeContents: (next: Node) => { node = next; }, getClientRects: () => [lines[node!.textContent!]!] }) as unknown as Range;
+  document.elementFromPoint = () => null;
+  try {
+    /* The edge cuts the first line: the feed moves past that line only. */
+    expect(read('data-line-target=""')!.shown).toBe(18);
+    /* A control of its own is kept whole, so the move clears it as well. */
+    expect(read("")!.shown).toBe(56);
+  } finally {
+    document.createRange = range;
+    document.elementFromPoint = probe;
+  }
 });

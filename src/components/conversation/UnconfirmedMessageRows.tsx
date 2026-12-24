@@ -9,7 +9,7 @@ import { MessageDeliveryPresentation } from "@/hooks/useDeliveryProgress";
 import { useFullDeliveryText } from "@/hooks/useFullDeliveryText";
 import { useLocale } from "@/lib/i18n";
 
-import { MessageDeliveryMenu, type MessageMenuAction } from "./MessageDeliveryMenu";
+import { MessageDeliveryMenu, UnconfirmedDot, type MessageMenuAction } from "./MessageDeliveryMenu";
 import { usePaintUnconfirmedDeliveries, useReportUnconfirmedRow, type UnconfirmedDelivery } from "./unconfirmedDeliveries";
 
 /**
@@ -67,6 +67,7 @@ function UnconfirmedMessageRow({ conversation, item }: { conversation: string; i
       controls: (text) => (
         <MessageDeliveryMenu scope={conversation} messageKey={item.key} text={text}
           at={Number.isFinite(at) ? at : null} tone={item.failure ? "danger" : "warning"}
+          dot={<UnconfirmedDot failed={Boolean(item.failure)} />}
           state="unknown" label={item.status} detail={item.failure ?? undefined} actions={actions}
           indicatorAttrs={{ "data-unconfirmed-indicator": item.operationId }} />
       ),
