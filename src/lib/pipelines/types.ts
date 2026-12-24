@@ -595,6 +595,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     delivered?: boolean;
     answeredAt?: string;
+    producerUnavailable?: true;
+    replacement?: { epoch: number; summary: string };
   };
   /** A legacy terminal report remains local after an ordinary PR forge
       refusal; retry the PR against the published head without publishing this
@@ -1198,8 +1200,9 @@ export type PipelineDelivery = {
       and process restarts until the same PR is read back at the accepted head. */
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** Body refresh deferred while Git proved publication. A review pass can
-      replace only an existing marked result for an older head. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
+      replace only an existing marked result for an older head. A final-fix
+      body is reconstructed from this summary and the PR's later verified body. */
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; summarySource?: "stage-summary"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
@@ -1701,6 +1704,8 @@ export type PatchPipelineRequest = {
   expectedOwner?: string;
   expectedEpoch?: number;
   acceptedSha?: string;
+  /** publish: public replacement for a parked PR body, guarded by expectedRevision. */
+  prSummary?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
   reason?: string;

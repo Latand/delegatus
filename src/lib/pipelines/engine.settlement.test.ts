@@ -859,7 +859,14 @@ test.each([
   h.ports.exec = exec;
   box.setLocalHead(box.passedSha);
   box.setPushFails(false);
-  expect((await patchPipeline(pipeline.id, { action, expectedStageId: "build", expectedAttempt: 1 }, h.ports)).error).toBeUndefined();
+  const stageGuard = { expectedStageId: "build", expectedAttempt: 1 };
+  if (action === "publish") {
+    expect(await patchPipeline(pipeline.id, { action, ...stageGuard }, h.ports))
+      .toMatchObject({ status: 400, field: "expectedStageId" });
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toEqual(before);
+  }
+  const request = action === "publish" ? { action, acceptedSha: box.passedSha } : { action, ...stageGuard };
+  expect((await patchPipeline(pipeline.id, request, h.ports)).error).toBeUndefined();
   await tickPipelines([], h.ports);
   const resumed = loadPipelines()[0]!;
   expect(resumed).toMatchObject({ state: "running", lastPassedCommit: box.passedSha,

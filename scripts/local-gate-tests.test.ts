@@ -798,7 +798,7 @@ processTest("between-test errors match across private roots without hiding a cha
 });
 
 test("controller restart and isolated launch cases share a nested runner reservation", () => {
-  const files = ["mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
+  const files = ["cloud.deadline", "mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
     "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
     "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
     .map(name => `src/lib/pipelines/engine.${name}.test.ts`);

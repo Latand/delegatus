@@ -243,6 +243,7 @@ function isPublicationTextRepair(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const repair = value as Record<string, unknown>;
+  const replacement = repair.replacement as Record<string, unknown> | undefined;
   return typeof repair.sha === "string" && /^[0-9a-f]{40}$/i.test(repair.sha)
     && (repair.pullRequestHead === undefined || typeof repair.pullRequestHead === "string" && /^[0-9a-f]{40}$/i.test(repair.pullRequestHead))
     && typeof repair.stageId === "string" && typeof repair.detail === "string"
@@ -254,6 +255,9 @@ function isPublicationTextRepair(value: unknown): boolean {
     && (repair.reportSeq === null || Number.isSafeInteger(repair.reportSeq))
     && typeof repair.requestedAt === "string" && Number.isFinite(Date.parse(repair.requestedAt))
     && (repair.delivered === undefined || typeof repair.delivered === "boolean")
+    && (repair.producerUnavailable === undefined || repair.producerUnavailable === true)
+    && (replacement === undefined || Boolean(replacement && Number.isSafeInteger(replacement.epoch) && Number(replacement.epoch) > 0
+      && typeof replacement.summary === "string" && replacement.summary.trim() && replacement.summary.length <= 2000))
     && (repair.answeredAt === undefined || typeof repair.answeredAt === "string" && Number.isFinite(Date.parse(repair.answeredAt)));
 }
 
@@ -896,6 +900,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
       && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass")
+      && (delivery.pendingPullRequestRefresh.summarySource === undefined || delivery.pendingPullRequestRefresh.summarySource === "stage-summary")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
