@@ -216,19 +216,30 @@ retain their cancellation fences. Unknown message authorship stays external.
 A Claude stage whose turn had already ended when the restart came keeps its
 attempt and its conversation:
 
-- **It waited on a background task.** The task ends with the process that ran
-  it. Once that process is proven gone, or a newer process holds the
-  conversation, the lane stops waiting and resumes the conversation with a
-  message that names the lost task. A task whose process cannot be proven gone
-  is waited for as before.
+- **It waited on a background task.** No notification comes once the process
+  that started the task is gone. When that is proven, or a newer process holds
+  the conversation, the lane stops waiting and resumes the conversation with a
+  message that names the task and says how to check it. A task whose process
+  cannot be proven gone is waited for as before.
+- **A command outlived its host.** A background command is a process of its
+  own. While it runs, no report settles, no fresh attempt starts and
+  `retry-stage` is refused with the pid to wait for or stop. The wait is bounded
+  like any other on background work; a lane parked by it goes on once the
+  command ends.
+- **The host dies after every continuation.** After three continuations in a
+  row for lost background work, with none of that work finished in between, the
+  lane parks with that cause. A finished task, a message or a decision renews
+  the three.
 - **The restart continuation.** It has three windows of three minutes. A window
   the agent never took repeats the same delivery key, so the message arrives at
   most once. When all three pass, the lane parks and says so.
 - **A report on record.** A `stage_report` accepted before the restart settles
   the attempt, whatever the transcript looks like. A report refused with
-  `STAGE_REPORT_BACKGROUND_TASK_RUNNING` is kept on the attempt and used if the
-  task ends with its host. A completion notice for the task, or any message to
-  the conversation after the refusal, leaves the answer to the agent.
+  `STAGE_REPORT_BACKGROUND_TASK_RUNNING` is kept on the attempt. It counts if
+  the task and its host are both gone and it was the agent's last word: no tool
+  call, message or completion notice followed, the turn ended, and the head and
+  the uncommitted files are unchanged. Otherwise the resumed agent is shown it,
+  and so is any attempt that replaces this one, also after a pause.
 - **A parked stage without a verdict** takes a message, `resolve-decision`,
   `retry-stage` or its own late `stage_report` for as long as its attempt is the
   current one. A message the conversation takes puts the lane back to running.

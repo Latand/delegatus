@@ -1,6 +1,8 @@
 import { expect, test, fs, path, spawn, harness, idleStageHostFixture, stopFixtureProcess, defaultPipelinePorts,
   patchPipeline, pipelineRevision, tickPipelines, loadPipelines, savePipelines, durableStageTurnEvidence, engineModule } from "./engine.fixture";
 import type { PipelinePorts } from "./engine";
+import { runningBackgroundCommands } from "@/lib/runtime/backgroundCommandSpare";
+import { emptyBackgroundTaskLedger, foldBackgroundTaskRecord } from "./backgroundTasks";
 import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 
 /*
@@ -57,6 +59,7 @@ async function stage(options: { task?: string | null; closing?: string } = {}) {
     conversationDeliveryCompleted: () => state.completed,
     conversationHostProcess: production.conversationHostProcess,
     conversationHostLaunchedAt: () => state.launchedAt,
+    conversationBackgroundCommands: production.conversationBackgroundCommands,
     conversationGeneration: production.conversationGeneration,
     spawnReceipt: production.spawnReceipt,
     resumeSeveredTurn: async input => {
@@ -82,6 +85,27 @@ async function stage(options: { task?: string | null; closing?: string } = {}) {
   };
 }
 type Stage = Awaited<ReturnType<typeof stage>>;
+
+/** A background command as Claude runs one: a process of its own, its output
+    open on the session's task file. It outlives the host that started it. */
+async function survivingCommand(s: Stage, id = TASK) {
+  const tasks = path.join(path.dirname(s.f.transcriptPath), "claude-1000", "-cwd", s.f.key.sessionId, "tasks");
+  fs.mkdirSync(tasks, { recursive: true });
+  const output = fs.openSync(path.join(tasks, `${id}.output`), "a");
+  const child = spawn("sleep", ["120"], { detached: true, stdio: ["ignore", output, output] });
+  fs.closeSync(output);
+  await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+  // The rule reads the descriptor, which the child holds from its first instruction.
+  expect([...runningBackgroundCommands(s.f.key.sessionId, [id])]).toEqual([[id, child.pid!]]);
+  return { pid: child.pid!, end: () => stopFixtureProcess(child) };
+}
+
+/** The host dies and the runtime says so. */
+async function loseHost(s: Stage) {
+  await s.killHost();
+  s.state.interrupted = "dead";
+  s.state.active = false;
+}
 
 async function parkOnRestoreDeadline(s: Stage) {
   s.state.cut = s.iso();
@@ -385,6 +409,241 @@ test("a task that reported, or a message after the refusal, leaves the answer to
     expect(s.now().attempt.verdict).toBeFalsy();
     expect(s.now().attempt.report).toBeFalsy();
     expect(s.sends).toHaveLength(1);
+  } finally { await s.f.end(); }
+});
+
+// Shape 6: the command outlived the host that started it.
+test("a command that still runs is never called over: the resumed agent is told how to check it", async () => {
+  const s = await stage();
+  const command = await survivingCommand(s);
+  try {
+    await s.tick();
+    await loseHost(s);
+    s.advance(30_000);
+    await s.tick();
+    expect(s.sends).toHaveLength(1);
+    const text = s.sends[0]!.text;
+    expect(text).toContain(TASK);
+    expect(text).not.toContain(`${TASK} ended`);
+    // The transcript's fold reads the same message back as the end of its tracking.
+    const held = foldBackgroundTaskRecord({ ...emptyBackgroundTaskLedger(), running: { [TASK]: { id: TASK, kind: "command", startedAt: 1, expiresAt: null } } },
+      { type: "user", timestamp: s.iso(), message: { role: "user", content: text } });
+    expect(held.running).toEqual({});
+    expect(held.lastFinishedAt).toBeUndefined();
+    expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "running" }, attempt: { state: "running" } });
+    expect(s.now().attempt.verdict).toBeFalsy();
+  } finally { await command.end(); await s.f.end(); }
+});
+
+test("a refused report does not settle while its command runs, and the resumed agent is shown it", async () => {
+  const s = await stage();
+  const command = await survivingCommand(s);
+  try {
+    expect(await s.report("pass", "Waiting for the last check")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.say("I report again when the check completes.", 100);
+    s.advance(1_000);
+    await loseHost(s);
+    for (let round = 0; round < 3; round++) { await s.tick(); s.advance(5_000); }
+    expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "running" }, attempt: { state: "running" } });
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.now().attempt.report).toBeFalsy();
+    expect(s.sends).toHaveLength(1);
+    expect(s.sends[0]!.text).toContain("Waiting for the last check");
+  } finally { await command.end(); await s.f.end(); }
+});
+
+test("a filed report settles only once the command its host left behind has ended", async () => {
+  const s = await stage({ task: null });
+  let command: Awaited<ReturnType<typeof survivingCommand>> | null = null;
+  try {
+    expect(await s.report()).toHaveProperty("report.verdict.status", "pass");
+    s.startTask(500);
+    s.say("Done.", 600);
+    s.advance(1_000);
+    command = await survivingCommand(s);
+    await loseHost(s);
+    await s.tick();
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.now().lane.stateDetail).toContain(`process ${command.pid}`);
+
+    // Past the bound the lane parks naming the process, and still goes on by itself.
+    s.advance(61 * 60_000);
+    await s.tick();
+    expect(s.now().lane).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining(`process ${command.pid}`) });
+    await s.tick();
+    expect(s.now().lane.state).toBe("needs_decision");
+    await command.end();
+    await s.tick();
+    await s.tick();
+    expect(s.now()).toMatchObject({ attempts: 1, attempt: { verdict: { status: "pass" } } });
+    expect(s.sends).toEqual([]);
+  } finally { await command?.end(); await s.f.end(); }
+});
+
+test("no fresh attempt starts beside a command that still runs, by recovery or by retry-stage", async () => {
+  const s = await stage();
+  const command = await survivingCommand(s);
+  try {
+    // The turn was open when the host died, so its attempt is due a replacement.
+    s.write({ type: "assistant", timestamp: s.iso(), message: { role: "assistant", model: "claude-test", stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "open", name: "Bash", input: { command: "git status" } }] } });
+    s.advance(1_000);
+    await loseHost(s);
+    const since = s.iso();
+    s.ports.conversationHostUnavailableSince = async () => since;
+    for (let round = 0; round < 4; round++) { await s.tick(); s.advance(10 * 60_000); }
+    expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "running", stateDetail: expect.stringContaining(`process ${command.pid}`) } });
+    s.advance(60 * 60_000);
+    await s.tick();
+    expect(s.now().lane.state).toBe("needs_decision");
+    const retry = () => patchPipeline(loadPipelines()[0]!.id, { action: "retry-stage" }, s.ports, { kind: "operator" });
+    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining(`process ${command.pid}`) });
+    expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "needs_decision" } });
+    await command.end();
+    expect((await retry()).error).toBeUndefined();
+  } finally { await command.end(); await s.f.end(); }
+});
+
+// Shape 7: the agent moved on after its report was refused.
+test("a report its agent worked on after is never accepted: one continuation carries it instead", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("pass", "All done")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.advance(60_000);
+    s.write({ type: "assistant", timestamp: s.iso(), message: { role: "assistant", model: "claude-test", stop_reason: "tool_use", content: [
+      { type: "text", text: "The check shows a failure: the exporter drops rows. I am rewriting the exporter." },
+      { type: "tool_use", id: "edit-1", name: "Edit", input: { file_path: "exporter" } }] } },
+    { type: "user", timestamp: s.iso(50), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "edit-1", content: "ok" }] } });
+    s.advance(60_000);
+    await s.tick();
+    await loseHost(s);
+    for (let round = 0; round < 3; round++) { s.advance(5_000); await s.tick(); }
+    expect(s.now()).toMatchObject({ attempts: 1, attempt: { state: "running" } });
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.sends).toHaveLength(1);
+    expect(s.sends[0]!.text).toContain("All done");
+  } finally { await s.f.end(); }
+});
+
+test("a report followed by a new task is not accepted when both tasks end with the host", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("pass", "All done")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.advance(60_000);
+    s.say("The check failed. I pushed a rewrite and start the suite again.");
+    s.startTask(100, "bgtask002");
+    s.say("Waiting for the new suite.", 500);
+    s.advance(2_000);
+    await s.tick();
+    await loseHost(s);
+    for (let round = 0; round < 3; round++) { s.advance(5_000); await s.tick(); }
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.now().lane.state).toBe("running");
+    expect(s.sends).toHaveLength(1);
+    expect(s.sends[0]!.text).toContain("bgtask002");
+    expect(s.sends[0]!.text).toContain("All done");
+  } finally { await s.f.end(); }
+});
+
+test("a report is not accepted over a checkout that moved after it", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("pass", "All done")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.say("I report again when the check completes.", 100);
+    const exec = s.ports.exec;
+    s.ports.exec = (command, args, ...rest) => args[0] === "status" && args.includes("-z")
+      ? { code: 0, stdout: "?? exporter.ts\0", stderr: "" } : exec(command, args, ...rest);
+    s.advance(1_000);
+    await loseHost(s);
+    await s.tick();
+    expect(s.now().attempt.verdict).toBeFalsy();
+    expect(s.sends).toHaveLength(1);
+    expect(s.sends[0]!.text).toContain("All done");
+  } finally { await s.f.end(); }
+});
+
+// Shape 8: the host dies again after every continuation.
+async function dieAfterResume(s: Stage, round: number, finished = false) {
+  s.advance(30_000);
+  await s.tick();
+  if (s.now().lane.state !== "running") return;
+  s.prompt(s.sends.at(-1)!.text);
+  if (finished) s.write({ type: "user", timestamp: s.iso(500), origin: { kind: "task-notification" }, message: { role: "user",
+    content: `<task-notification>\n<task-id>done${round}</task-id>\n<status>completed</status>\n</task-notification>` } });
+  s.startTask(1_000, `again${round}`);
+  s.say("Started the check again; waiting.", 2_000);
+  s.advance(5_000);
+  await s.tick();
+}
+
+test("a host that dies after every continuation parks the lane, and a decision renews it", async () => {
+  const s = await stage();
+  try {
+    await s.tick();
+    await loseHost(s);
+    for (let round = 0; round < 8; round++) await dieAfterResume(s, round);
+    expect(s.sends).toHaveLength(3);
+    expect(new Set(s.sends.map(send => send.clientMessageId)).size).toBe(3);
+    const { lane, attempts } = s.now();
+    expect(attempts).toBe(1);
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.stateDetail).toContain("again2");
+    expect(lane.stateDetail).toContain("retry-stage");
+    // Nothing reopens it by itself.
+    s.advance(61 * 60_000);
+    await s.tick();
+    expect(s.now().lane.state).toBe("needs_decision");
+    expect((await s.answer("The machine is fixed; go on.")).error).toBeUndefined();
+    await s.tick();
+    expect(s.sends).toHaveLength(4);
+    expect(s.now().attempt.lostWorkContinuations).toBeUndefined();
+  } finally { await s.f.end(); }
+});
+
+test("background work that ran to its end renews the continuations", async () => {
+  const s = await stage();
+  try {
+    await s.tick();
+    await loseHost(s);
+    for (let round = 0; round < 5; round++) await dieAfterResume(s, round, true);
+    expect(s.now().lane.state).toBe("running");
+    expect(s.sends.length).toBeGreaterThan(3);
+  } finally { await s.f.end(); }
+});
+
+// Shape 9: the lane was paused right after the refusal, and the pause stopped the host.
+async function pauseAndResume(s: Stage) {
+  s.ports.resolveProjectSpawn = (() => ({ kind: "available", account: { accountId: "account-a" } })) as unknown as PipelinePorts["resolveProjectSpawn"];
+  const act = (action: "pause" | "resume") => patchPipeline(loadPipelines()[0]!.id, { action }, s.ports, { kind: "operator" });
+  s.advance(1_000);
+  expect((await act("pause")).error).toBeUndefined();
+  await loseHost(s);
+  s.advance(10 * 60_000);
+  expect((await act("resume")).error).toBeUndefined();
+  for (let round = 0; round < 4; round++) { s.advance(60_000); await s.tick(); }
+}
+
+test("a report refused as the lane was paused settles the attempt after the resume", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("fail", "Review: two findings")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.say("I report again when the check completes.", 100);
+    await pauseAndResume(s);
+    expect(s.now().lane.runs[0]!.attempts[0]).toMatchObject({ verdict: { status: "fail" }, report: { summary: "Review: two findings" } });
+  } finally { await s.f.end(); }
+});
+
+test("a paused stage whose agent moved on gives the kept report to the attempt that replaces it", async () => {
+  const s = await stage();
+  try {
+    expect(await s.report("fail", "Review: two findings")).toMatchObject({ code: "STAGE_REPORT_BACKGROUND_TASK_RUNNING" });
+    s.startTask(100, "bgtask002");
+    s.say("Checking one more thing.", 500);
+    await pauseAndResume(s);
+    const [first, second] = s.now().lane.runs[0]!.attempts;
+    expect(first!.verdict).toBeFalsy();
+    expect(second!.input).toContain("Review: two findings");
+    expect(second!.input!.split("Review: two findings")).toHaveLength(2);
   } finally { await s.f.end(); }
 });
 

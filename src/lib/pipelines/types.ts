@@ -668,13 +668,18 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
-    /** Background work that ended with the host that ran it, for the message
-        that tells the resumed agent no notification is coming. */
+    /** Background work whose host is gone, by the names its transcript's fold
+        reads back, for the message that says no notification is coming. */
     lostTasks?: string;
     /** The decision this continuation carries to a parked attempt's own
         conversation. Cleared once the conversation has it. */
     decisionAnswerId?: string;
   };
+  /** Continuations this attempt was given because its host went away while it
+      waited on background work, since a task last ran to its end or somebody
+      answered the parked stage. A host that dies again after every resume
+      spends it, whatever new work the agent starts in between. */
+  lostWorkContinuations?: { count: number; at: string };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {
     bootId: string;
@@ -874,9 +879,12 @@ export type PipelineStageAttempt = {
       that never called, which settles from its fenced JSON verdict. */
   report?: PipelineStageReport | null;
   /** The newest completion refused because the agent's background work was
-      still running. It becomes the report when that work ends with its host,
-      since no turn will follow to file it again; an accepted report clears it. */
-  refusedReport?: Pick<PipelineStageReport, "at" | "actor" | "verdict" | "summary" | "result" | "taskSummary">;
+      still running. It becomes the report when that work ends with its host
+      and nothing followed it; otherwise the resumed agent, or the attempt that
+      replaces this one, is shown it. An accepted report clears it. `worktree`
+      identifies the head and the uncommitted files it was filed over, null
+      when they could not be read. */
+  refusedReport?: Pick<PipelineStageReport, "at" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];

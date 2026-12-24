@@ -335,6 +335,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
     isRefusedStageReport(attempt.refusedReport) &&
+    isLostWorkContinuations(attempt.lostWorkContinuations) &&
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
@@ -573,7 +574,16 @@ function isRefusedStageReport(value: unknown): boolean {
     && stageVerdictFrom(report.verdict, { allowLegacySeverityOnly: true }) !== null
     && isNullableString(report.summary)
     && (report.result === undefined || typeof report.result === "string")
-    && (report.taskSummary === undefined || isTaskSummaryContent(report.taskSummary));
+    && (report.taskSummary === undefined || isTaskSummaryContent(report.taskSummary))
+    && (report.worktree === undefined || isNullableString(report.worktree));
+}
+
+function isLostWorkContinuations(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const spent = value as Record<string, unknown>;
+  return Number.isSafeInteger(spent.count) && Number(spent.count) >= 1
+    && typeof spent.at === "string" && Number.isFinite(Date.parse(spent.at));
 }
 
 function isStageReportEntry(value: unknown): boolean {

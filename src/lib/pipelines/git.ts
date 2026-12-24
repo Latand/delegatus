@@ -1246,6 +1246,34 @@ export async function pipelineWorktreeChanges(
   return { ok: true, paths: paths.slice(0, limit), truncated: paths.length > limit };
 }
 
+const WORKTREE_STAMP_PATHS = 5_000;
+
+/** Identifies the head and every uncommitted file as they are now, so a later
+    reading can tell whether anything moved. A file's size and write time stand
+    for its content. Null when the checkout cannot be read, or holds more
+    changes than one reading may walk. */
+export async function pipelineWorktreeStamp(pipeline: Pick<Pipeline, "worktreeDir">, exec: ExecPort): Promise<string | null> {
+  const head = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+  if (head.code !== 0) return null;
+  const status = await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS],
+    pipeline.worktreeDir, { GIT_OPTIONAL_LOCKS: "0" });
+  if (status.code !== 0) return null;
+  const names: string[] = [];
+  const fields = status.stdout.split("\0").filter(Boolean);
+  for (let index = 0; index < fields.length; index += 1) {
+    names.push(fields[index]!.slice(3));
+    // `-z` puts a rename's or copy's old path in its own field.
+    if (/^(?:[RC]|.[RC])/.test(fields[index]!)) index += 1;
+  }
+  if (names.length > WORKTREE_STAMP_PATHS) return null;
+  const files: string[] = [];
+  for (const name of names) {
+    const stat = await fs.promises.lstat(path.join(pipeline.worktreeDir, name), { bigint: true }).catch(() => null);
+    files.push(stat ? `${stat.size}:${stat.mtimeNs}` : "-");
+  }
+  return crypto.createHash("sha256").update(JSON.stringify([head.stdout.trim(), status.stdout, files])).digest("hex");
+}
+
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
