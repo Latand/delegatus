@@ -28333,6 +28333,106 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
 
+  browserTest("the operator's orders in the seat panel: listed, unfolded, struck out and saved at 1440 and 390, en and uk, light and dark", async () => {
+    /* docs/design/operator-decisions-table.md §3.9. Seven synthetic orders:
+       every reach and term, a two-word answer, and one more than the fold shows. */
+    const out = path.join(SHOTS, "orders");
+    fs.mkdirSync(out, { recursive: true });
+    const given = (day: number) => `2026-11-${String(day).padStart(2, "0")}T09:30:00.000Z`;
+    const base = { term: "changed" as const, about: "other" as const, givenBy: "operator" as const };
+    type Orders = NonNullable<NonNullable<import("@/lib/monitor/seatTickSettingsAnswer").SeatTickSettingsAnswer["orders"]>["items"]>;
+    const lists: Record<"en" | "uk", Orders> = {
+      en: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Paid credits?", decision: "Never", quote: "Never spend paid credits on any project without asking me first, even when a limit is close." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Rebuild the search index", givenAt: given(19), question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Posts?", decision: "None until the launch", quote: "No posts in the channel until the launch.", comment: "Answers to readers are fine." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Merge on Friday?", decision: "No merges on Friday afternoon", quote: "No merges on Friday afternoon." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Report ${n}?`, decision: `Send report ${n} to the board every Monday`, quote: `Send report ${n} to the board every Monday.` })),
+      ],
+      uk: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Платні кредити?", decision: "Ніколи", quote: "Не витрачай платні кредити в жодному проєкті, не спитавши мене, навіть коли ліміт майже вичерпано." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Перебудувати пошуковий індекс", givenAt: given(19), question: "Як швидко?", decision: "Швидко", quote: "Швидко, будь ласка" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Дописи?", decision: "Жодного до запуску", quote: "Жодних дописів у каналі до запуску.", comment: "Відповідати читачам можна." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Зливати в п'ятницю?", decision: "Після обіду в п'ятницю нічого не зливаємо", quote: "Після обіду в п'ятницю нічого не зливаємо." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Звіт ${n}?`, decision: `Надсилай звіт ${n} на дошку щопонеділка`, quote: `Надсилай звіт ${n} на дошку щопонеділка.` })),
+      ],
+    };
+    let items: Orders = [];
+    /* One set of stamps per case: a record that moves between two reads drops the draft. */
+    let frozen = tickAnswer();
+    const sent: Record<string, unknown>[] = [];
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async (request: Request) => {
+        if (request.method === "PUT") {
+          const body = await request.json() as { strikeOrders?: string[] };
+          sent.push(body);
+          items = items.filter(order => !body.strikeOrders?.includes(order.id));
+        }
+        return Response.json({ ...frozen, at: new Date().toISOString(), orders: { items } });
+      },
+      "/api/roles": rolesAnswer,
+    });
+    const browserHome = process.env.PLAYWRIGHT_BROWSERS_PATH ? path.dirname(process.env.PLAYWRIGHT_BROWSERS_PATH) : os.tmpdir();
+    const browserTmp = fs.mkdtempSync(path.join(browserHome, "orders-"));
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: browserTmp } });
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390, name = `${width}-${lang}-${theme}`;
+        items = lists[lang];
+        frozen = tickAnswer();
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const section = page.locator("[data-seat-tick-orders]");
+        const rows = page.locator("[data-seat-tick-order]");
+        const shoot = async (state: string) => {
+          const reading = await section.evaluate(node => {
+            node.scrollIntoView({ block: "start" });
+            const rects = [...node.querySelectorAll("p, button")].map(item => ({ name: item.textContent ?? "", rect: item.getBoundingClientRect() }));
+            const overlaps = rects.flatMap((left, a) => rects.slice(a + 1).filter(right => left.rect.left < right.rect.right - 0.5 && right.rect.left < left.rect.right - 0.5
+              && left.rect.top < right.rect.bottom - 0.5 && right.rect.top < left.rect.bottom - 0.5).map(right => `${left.name} × ${right.name}`));
+            return { overlaps, wide: rects.filter(({ rect }) => rect.left < -0.5 || rect.right > innerWidth + 0.5).map(item => item.name),
+              overflow: node.scrollWidth - node.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
+              buttons: [...node.querySelectorAll("button")].map(button => button.getBoundingClientRect()).map(rect => ({ width: rect.width, height: rect.height })) };
+          });
+          expect(reading.overlaps, `${name}-${state} overlaps`).toEqual([]);
+          expect(reading.wide, `${name}-${state} leaves the window`).toEqual([]);
+          expect(Math.max(reading.overflow, reading.page), `${name}-${state} width`).toBeLessThanOrEqual(0);
+          if (phone) expect(reading.buttons.every(button => button.width >= 44 && button.height >= 44), `${name}-${state} phone targets`).toBe(true);
+          await page.screenshot({ path: path.join(out, `${name}-${state}.png`) });
+        };
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (phone) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          await section.waitFor({ timeout: 10_000 });
+          expect(await rows.count()).toBe(5);
+          expect(await rows.first().locator("[data-seat-tick-order-words]").textContent()).toContain(lists[lang][0]!.quote!);
+          await shoot("list");
+          await rows.nth(0).locator("[data-seat-tick-strike-order]").click();
+          await rows.nth(1).locator("[data-seat-tick-strike-order]").click();
+          await shoot("struck");
+          await page.locator("[data-seat-tick-orders-more]").click();
+          expect(await rows.count()).toBe(7);
+          await shoot("all");
+          const before = sent.length;
+          await page.locator("[data-seat-tick-save]").click();
+          await page.locator("[data-seat-tick-save]").waitFor({ state: "detached" });
+          expect(sent.slice(before)).toEqual([{ project: "atlas", strikeOrders: ["o_000000000001", "o_000000000002"] }]);
+          expect(await rows.count()).toBe(5);
+          await shoot("saved");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
+  }, 300_000);
+
   browserTest("standing instructions fit the panel while edited, saved and reopened on desktop and phone", async () => {
     const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
     fs.mkdirSync(SHOTS, { recursive: true });

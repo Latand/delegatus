@@ -970,6 +970,44 @@ test("the operator browser edits lines with no known author and removes seat not
 });
 
 
+test("the operator browser strikes orders out, alone or with other changes, and a refused change ends none", async () => {
+  setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+  setCallerConversationResolverForTests(() => null);
+  writeSeatTickSettings(PROJECT, { ...readSeatTickSettings(PROJECT, settingsFile), monitorPrompt: "Fixture note." }, settingsFile);
+  const { Database } = await import("bun:sqlite");
+  const { statePath } = await import("@/lib/configDir");
+  const { recordChatDecision } = await import("@/lib/decisions/chatDecision");
+  const { recordOrder } = await import("@/lib/decisions/orders");
+  const at = "2026-10-01T11:00:00.000Z";
+  (await import("@/lib/state/sqliteStateStore")).initializeStateCollections(statePath("state.sqlite"), []);
+  const db = new Database(statePath("state.sqlite"));
+  const ids = ["one", "two", "three", "foreign"].map(name => {
+    const project = name === "foreign" ? "another-project" : PROJECT;
+    const { decisionId } = recordChatDecision(db, { project, conversationId: SEAT_CONVERSATION, answeredBy: "operator", question: `Order ${name}?`, decision: `Keep ${name}`,
+      message: { messageRef: `op-${name}`, clientMessageId: name, at, quote: `Keep ${name}`, voice: false } }, at);
+    return recordOrder(db, { decisionId, project, givenBy: "operator", givenAt: at, recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+      terms: { scope: "project", project, taskId: null, term: "changed", until: null, about: null } }).order!.id;
+  });
+  db.close();
+  const listed = async () => ((await (await get(`?project=${PROJECT}`)).json()) as { orders: { items: Array<{ id: string; quote?: string }> } }).orders.items;
+  expect((await listed()).map(order => order.id).sort()).toEqual(ids.slice(0, 3).sort());
+  expect((await listed()).map(order => order.quote)).toContain("Keep one");
+
+  setCallerConversationResolverForTests(() => SEAT_CONVERSATION);
+  expect((await put({ project: PROJECT, strikeOrders: [ids[0]] }, { ...browser, [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY })).status).toBe(403);
+  setCallerConversationResolverForTests(() => null);
+  expect((await put({ project: PROJECT, strikeOrders: "all" })).status).toBe(400);
+  expect((await put({ project: PROJECT, strikeOrders: [ids[1], ids[3]] })).status).toBe(409);
+  // Quieting the wakes without a reason is refused, and the order beside it stays.
+  expect((await put({ project: PROJECT, enabled: false, strikeOrders: [ids[0]] })).status).toBe(400);
+  expect(await listed()).toHaveLength(3);
+
+  expect((await put({ project: PROJECT, strikeOrders: [ids[0]] })).status).toBe(200);
+  expect((await put({ project: PROJECT, reason: "Wait for the release.", enabled: false, strikeOrders: [ids[1]] })).status).toBe(200);
+  expect((await listed()).map(order => order.id)).toEqual([ids[2]!]);
+  expect(readSeatTickSettings(PROJECT, settingsFile)).toMatchObject({ enabled: false, reason: "Wait for the release.", monitorPrompt: "Fixture note." });
+});
+
 test("the closed switch reads persisted state without any panel computation or episode history", async () => {
   setSystemTime(new Date("2026-11-12T10:00:00Z"));
   writeSeatTickSettings(PROJECT, { ...readSeatTickSettings(PROJECT), enabled: true, wakeIntervalMinutes: 10,
