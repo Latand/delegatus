@@ -40,7 +40,11 @@ const {
   resetFilesClientCacheForTests,
   revertPipelineSnapshot,
   useFiles,
+  usePipelineFullRecord,
+  useTaskRecord,
 } = await import("./useFiles");
+const { LaneReadNotice, TaskReadNotice } = await import("@/components/kanban/FullRecordReader");
+const { TASK_READ_TIMEOUT_MS } = await import("./boundedRead");
 const dom = new Window();
 Object.assign(globalThis, {
   window: dom,
@@ -719,4 +723,162 @@ test("a settled card becomes idle on its own timer without another catalog read 
     expect(container.querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("idle");
     expect(reads).toBe(1);
   } finally { flushSync(() => root.unmount()); globalThis.setTimeout = nativeTimer; Date.now = clock; }
+});
+
+/* An opened card reads its full record while the catalog row it was opened
+   from can be one revision behind (docs/design/board-cold-load-summary.md,
+   "Card open"): the task or the lane changed after the summary was built. The
+   server's answer is a successful read, so the surface waits for the catalog
+   instead of saying the record could not be read. */
+const recordRevision = (n: number) => `task-v1:rev-${n}`;
+const laneRevision = (n: number) => `lane-rev-${n}`;
+
+/** The board loads first; the records are opened from the rows it carries. */
+function RecordProbe({ open }: { open: boolean }) {
+  useFiles();
+  return open ? <OpenRecords /> : null;
+}
+
+function OpenRecords() {
+  const task = useTaskRecord("task", true);
+  const lane = usePipelineFullRecord("lane", true);
+  return <>
+    <section data-probe="task">
+      {task.read === "ready" ? <p data-details>{task.task?.details}</p> : <TaskReadNotice failed={task.read === "failed"} retry={task.retry} />}
+    </section>
+    <section data-probe="lane">
+      {lane.read === "ready" ? <p data-spec>{lane.pipeline?.spec}</p> : <LaneReadNotice id="lane" />}
+    </section>
+  </>;
+}
+
+/** A board whose summary stands at `catalog` while the stored records stand at
+    `stored`. `hold()` keeps every later catalog answer back until released. */
+function recordServer() {
+  const state = { catalog: 1, stored: 2 };
+  const asked = { catalog: 0, task: 0, lane: 0 };
+  let gate: Promise<void> | null = null;
+  const row = { id: "task", project: "project-a", status: "assigned", text: "Task", placement: "unplaced", assignments: [],
+    createdAt: "2030-01-01T00:00:00Z", updatedAt: "2030-01-01T00:00:00Z" };
+  const lane = { id: "lane", task: "Lane", project: "project-a", state: "draft", stages: [], runs: [], cursor: null, hiddenAt: null };
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/files") {
+      asked.catalog += 1;
+      await gate;
+      return Response.json({ files: [],
+        tasks: [{ ...row, revision: recordRevision(state.catalog), omitted: { details: true } }],
+        pipelines: [{ ...lane, boardRevision: laneRevision(state.catalog), omitted: { texts: true } }],
+      }, { headers: { ETag: `"board-${state.catalog}"` } });
+    }
+    if (url.pathname === "/api/tasks") {
+      asked.task += 1;
+      return Response.json({ tasks: [{ ...row, revision: recordRevision(state.stored), details: `Details ${state.stored}` }] });
+    }
+    if (url.pathname === "/api/pipelines/lane") {
+      asked.lane += 1;
+      return Response.json({ revision: laneRevision(state.stored), pipeline: { ...lane, spec: `Spec ${state.stored}` } });
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  return {
+    state, asked,
+    hold() {
+      let release!: () => void;
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { gate = null; release(); };
+    },
+  };
+}
+
+async function until(holds: () => boolean, ms = 2000): Promise<void> {
+  const deadline = performance.now() + ms;
+  while (!holds() && performance.now() < deadline) await Bun.sleep(5);
+  expect(holds()).toBe(true);
+}
+
+test("a record newer than its catalog row keeps loading with no alert, asks the catalog once per read, and is drawn when the catalog carries its revision", async () => {
+  const server = recordServer();
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const probe = (kind: "task" | "lane") => host.querySelector(`[data-probe="${kind}"]`)!;
+  try {
+    flushSync(() => root.render(<RecordProbe open={false} />));
+    await until(() => server.asked.catalog === 1);
+    await Bun.sleep(20);
+    // The answers to both reads ask the catalog to move; that answer is held back.
+    const release = server.hold();
+    flushSync(() => root.render(<RecordProbe open />));
+    await until(() => server.asked.task === 1 && server.asked.lane === 1 && server.asked.catalog === 2);
+    await Bun.sleep(30);
+    expect(probe("task").querySelector("[data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(probe("lane").querySelector("[data-lane-read]")?.getAttribute("data-lane-read")).toBe("loading");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector("button")).toBeNull();
+    // Neither read repeats while the catalog has not moved.
+    expect(server.asked).toEqual({ catalog: 2, task: 1, lane: 1 });
+
+    server.state.catalog = 2;
+    release();
+    await until(() => host.querySelector("[data-details]") !== null && host.querySelector("[data-spec]") !== null);
+    expect(host.querySelector("[data-details]")?.textContent).toBe("Details 2");
+    expect(host.querySelector("[data-spec]")?.textContent).toBe("Spec 2");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector("button")).toBeNull();
+    // One catalog question per overtaken read, shared by both readers of the lane; one read per revision.
+    await until(() => server.asked.catalog === 3);
+    await Bun.sleep(30);
+    expect(server.asked).toEqual({ catalog: 3, task: 2, lane: 2 });
+  } finally { flushSync(() => root.unmount()); }
+});
+
+test("a catalog that does not move within the read deadline ends the wait as a failed read, and Retry reads again and asks the catalog again", async () => {
+  const server = recordServer();
+  const nativeTimer = globalThis.setTimeout;
+  /* The deadline of the wait, fired by hand; every other timer runs. */
+  const deadlines: Array<() => void> = [];
+  const capture = (fn: () => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== TASK_READ_TIMEOUT_MS) return nativeTimer(fn, ms, ...args);
+    deadlines.push(fn);
+    return nativeTimer(() => {}, 0);
+  };
+  globalThis.setTimeout = Object.assign(capture, nativeTimer) as typeof setTimeout;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const probe = (kind: "task" | "lane") => host.querySelector(`[data-probe="${kind}"]`)!;
+  try {
+    flushSync(() => root.render(<RecordProbe open={false} />));
+    await until(() => server.asked.catalog === 1);
+    await Bun.sleep(20);
+    flushSync(() => root.render(<RecordProbe open />));
+    // The catalog answers each question and still carries the older rows.
+    await until(() => server.asked.task === 1 && server.asked.lane === 1 && server.asked.catalog === 3);
+    await Bun.sleep(30);
+    expect(probe("task").querySelector("[data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(probe("lane").querySelector("[data-lane-read]")?.getAttribute("data-lane-read")).toBe("loading");
+    expect(server.asked).toEqual({ catalog: 3, task: 1, lane: 1 });
+
+    flushSync(() => { for (const fire of deadlines.splice(0)) fire(); });
+    expect(probe("task").querySelector('[role="alert"][data-task-read="failed"] button')).not.toBeNull();
+    expect(probe("lane").querySelector('[role="alert"][data-lane-read="failed"] button')).not.toBeNull();
+
+    // Retry while the catalog is still behind: the record is read again and waits again.
+    flushSync(() => (probe("task").querySelector("[data-task-read=failed] button") as unknown as HTMLElement).click());
+    expect(probe("task").querySelector("[data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    await until(() => server.asked.task === 2 && server.asked.catalog === 4);
+    await Bun.sleep(30);
+    expect(probe("task").querySelector("[data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(probe("task").querySelector('[role="alert"]')).toBeNull();
+    expect(probe("lane").querySelector("[data-lane-read]")?.getAttribute("data-lane-read")).toBe("failed");
+
+    // The catalog moves: the waiting task and the failed lane both read under their new rows.
+    server.state.catalog = 2;
+    flushSync(() => (probe("lane").querySelector("[data-lane-read=failed] button") as unknown as HTMLElement).click());
+    await until(() => host.querySelector("[data-details]") !== null && host.querySelector("[data-spec]") !== null);
+    expect(host.querySelector("[data-details]")?.textContent).toBe("Details 2");
+    expect(host.querySelector("[data-spec]")?.textContent).toBe("Spec 2");
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  } finally { flushSync(() => root.unmount()); globalThis.setTimeout = nativeTimer; }
 });

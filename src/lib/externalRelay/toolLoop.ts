@@ -53,6 +53,8 @@ export type ToolProjection = {
   effect?: "action"; delivered?: true; execution_unknown?: true; summary?: string; expires_in_s?: number;
   outcome?: ActionOutcome;
   status: string; output: string; truncated: boolean; next_cursor?: string; audience?: string; code?: string;
+  /** The service's reason for a failed action and the platform's text for it, as sent. */
+  reason_code?: string; reason_text?: string;
 };
 export type ToolLoopRuntime = { pageRead?: boolean; pageReader?: PageReader; sleep?: (ms: number, signal: AbortSignal) => Promise<void>; now?: () => number; monotonicNow?: () => number; onUnknownFeature?: () => Promise<unknown>;
   /** Successful read-image downloads owned by this request's media collector. */
@@ -430,6 +432,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         } : {}),
         ...(!action && !withheld && raw?.cursor ? { next_cursor: raw.cursor } : {}),
         ...(!withheld && raw?.audience ? { audience: raw.audience } : {}), ...(code ? { code } : {}),
+        ...(!withheld && raw?.reason_code ? { reason_code: raw.reason_code } : {}),
+        ...(!withheld && raw?.reason_text ? { reason_text: redactRequesterCodeText(raw.reason_text) } : {}),
       };
       if (!duplicate) {
         projections.set(index, projection);

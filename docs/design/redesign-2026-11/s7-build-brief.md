@@ -105,7 +105,8 @@ line conflicts at merge, resolved by keeping both sides' other lines.
 
 ## 3. Real data → levels
 
-The window reads `GET /api/role-memory?project=` (`RoleMemoryProjectView`).
+The window as first built read `GET /api/role-memory?project=` (`RoleMemoryProjectView`).
+It now reads bounded pages of the same levels (`docs/design/role-memory-panel-reads.md`).
 `buildProjectView` (`roleStore.ts:776-797`) returns these scopes:
 
 - every role scope with a stored scope row: this project's (`role:<project>:<role>`)

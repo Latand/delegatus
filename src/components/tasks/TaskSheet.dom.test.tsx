@@ -99,6 +99,29 @@ test("a task in the list opens the task screen, and the sheet draws no editor of
   flushSync(() => root.unmount());
 });
 
+test("a row counts every assignment of its task, whether it draws the full record or the board summary's row", async () => {
+  const { boardSummary } = await import("@/lib/boardSummary");
+  const at = (minute: number) => `2026-07-12T00:0${minute}:00Z`;
+  const full: BoardTask = {
+    ...listedTask("t1", "Ship the limiter"),
+    assignments: [1, 2, 3, 4].map((index) => ({ conversationId: `conversation_archived_${index}`, state: "linked" as const, path: null, panePid: null, error: null, at: at(index) })),
+  };
+  /* The production summary of the same record: its conversations are not in
+     the feed, so it keeps the first and the newest row and counts the rest. */
+  const summary = boardSummary({ now: Date.parse("2026-07-12T01:00:00Z"), files: [], tasks: [full], flows: [], pipelines: [] }).tasks[0]!;
+  expect([summary.assignments.length, summary.omitted?.assignments]).toEqual([2, 2]);
+  const label = (task: BoardTask) => {
+    const { host, root } = mount(<TaskSheet project="orbit-api" tasks={[task]} files={[]} initialView="list" onClose={() => {}} onOpenTask={() => {}} />);
+    const text = host.querySelector('[data-task-sheet-row="t1"] [data-task-sheet-assigned]')?.textContent ?? null;
+    flushSync(() => root.unmount());
+    return text;
+  };
+  expect(label(full)).toBe("⤷ 4");
+  expect(label(summary)).toBe("⤷ 4");
+  // No assignment at all draws no count, in either form.
+  expect(label(listedTask("t1", "Ship the limiter"))).toBeNull();
+});
+
 test("task create view: the deadline pill is a 44px target", () => {
   const { host, root } = mount(
     <TaskSheet project="orbit-api" tasks={[]} files={[]} initialView="new" onClose={() => {}} onOpenTask={() => {}} />,
@@ -109,4 +132,62 @@ test("task create view: the deadline pill is a 44px target", () => {
   expect(pill).not.toBeNull();
   expect(meets44(pill!)).toBe(true);
   flushSync(() => root.unmount());
+});
+
+test("the Tasks list reaches finished tasks the board summary left out, leaving the seat's own task out, and opens them on the task screen", async () => {
+  const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
+  const realFetch = globalThis.fetch;
+  const asked: string[] = [];
+  const old = (id: string): BoardTask => ({ ...listedTask(id, `Finished ${id}`), status: "done", doneAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" });
+  globalThis.fetch = (async (url: string) => {
+    if (url.startsWith("/api/files")) return Response.json({ files: [], tasks: [], boardWindow: { retainedAt: "2026-12-14T00:00:00.000Z", textClip: 600, omitted: { "orbit-api": { tasks: 2 } } } });
+    asked.push(url);
+    return Response.json({ tasks: [old("week-old"), old("seat-own")], nextCursor: null });
+  }) as typeof fetch;
+  resetFilesClientCacheForTests();
+  const opened: Array<[string, string]> = [];
+  function Sheet() {
+    useFiles();
+    return <TaskSheet project="orbit-api" tasks={[]} olderHidden={(task) => task.id === "seat-own"} files={[]} initialView="list" onClose={() => {}} onOpenTask={(task, from) => opened.push([task.id, from])} />;
+  }
+  const { host, root } = mount(<Sheet />);
+  try {
+    const deadline = performance.now() + 2000;
+    while (!host.querySelector('[data-task-sheet-row="week-old"]')) {
+      if (performance.now() > deadline) throw new Error("the older task was never listed");
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    expect(asked).toHaveLength(1);
+    expect(new URL(asked[0]!, "http://localhost").searchParams.get("status")).toBe("done");
+    expect(host.querySelector('[data-task-sheet-row="seat-own"]')).toBeNull();
+    // With older tasks to list, the list is not the empty one.
+    expect(host.textContent).not.toContain("no tasks yet");
+    flushSync(() => (host.querySelector('[data-task-sheet-row="week-old"]') as HTMLButtonElement).click());
+    expect(opened).toEqual([["week-old", "list"]]);
+  } finally {
+    flushSync(() => root.unmount());
+    resetFilesClientCacheForTests();
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("the open Tasks list draws an older task only while the server's answer for it stands, and offers Retry when it does not answer", async () => {
+  const { CatalogFeed, olderListStaysConfirmed, scriptOlderTasks } = await import("@/hooks/olderTaskReads.fixture");
+  const board = scriptOlderTasks("orbit-api");
+  const opened: string[] = [];
+  const { host, root } = mount(<><CatalogFeed /><TaskSheet project="orbit-api" tasks={[]} files={[]} initialView="list" onClose={() => {}} onOpenTask={(task) => opened.push(task.id)} /></>);
+  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-task-sheet-row="${id}"]`)!;
+  try {
+    await olderListStaysConfirmed({
+      board, project: "orbit-api", opened: () => opened, text: () => host.textContent ?? "",
+      rows: () => [...host.querySelectorAll("[data-task-sheet-row]")].map((row) => row.getAttribute("data-task-sheet-row")),
+      hold: (id) => { const row = rowOf(id); return () => flushSync(() => row.click()); },
+      loading: () => host.querySelector("[data-task-sheet-older-more=loading]") !== null,
+      failed: () => host.querySelector("[data-task-sheet-older-failed]") !== null,
+      retry: () => flushSync(() => host.querySelector<HTMLElement>("[data-task-sheet-older-failed] button")!.click()),
+    });
+  } finally {
+    flushSync(() => root.unmount());
+    board.restore();
+  }
 });

@@ -130,6 +130,20 @@ test("connect requires a bot, stores the token owner-only, and never returns it"
   expect(serialized).not.toContain(String(BOT_ID));
 });
 
+test("the poller sends team sign-in replies with literal names and code", async () => {
+  const code = String(123456);
+  const names = "[Person](https://example.org) [Owner](tg://user?id=5)";
+  const reply = `Sign-in code ${code} for ${names} <b>Team</b>`;
+  service = newService({ signInHook: () => reply });
+  const privateChat = { id: 700000606, type: "private", first_name: "Person" };
+  transport.script("sendMessage", ok({ message_id: 2, date: T0 }));
+  await connectWithChats([said(privateChat, 1, 1, "/start fixture-code")]);
+
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([
+    { chat_id: privateChat.id, text: reply },
+  ]);
+});
+
 test("poll-loop sign-in refusal settles asynchronously while SQLite is busy", async () => {
   service = newService({ signInHook: () => "Sign-in refused" });
   transport.script("getMe", me());
@@ -497,7 +511,7 @@ test("a photo must come from under the document roots, like a document", async (
 /* A synthetic post: a lead photo, a collage and a slideshow, each photo
    referenced exactly once. Nothing here is real post content. */
 const richPost = (ids: readonly string[]) => [
-  "# Synthetic rich post", "", `![](tg://photo?id=${ids[0]})`, "", "<tg-collage>",
+  "# Synthetic rich post", "", "| Item | Count |", "| --- | ---: |", "| Frames | 3 |", "", `![](tg://photo?id=${ids[0]})`, "", "<tg-collage>",
   ...ids.slice(1, 3).map(id => `![](tg://photo?id=${id})`), "</tg-collage>", "", "<tg-slideshow>",
   ...ids.slice(3).map(id => `![](tg://photo?id=${id} "Frame ${id}")`), "</tg-slideshow>", "",
 ].join("\n");
@@ -529,7 +543,7 @@ test("rich markdown builds one sendRichMessage with attach:// uploads and passes
   });
   for (const item of media) expect(params[item.id]).toBeInstanceOf(Blob);
   expect((params.rich_message as { markdown: string }).markdown).toContain("<tg-collage>");
-  expect((params.rich_message as { markdown: string }).markdown).toContain("<tg-slideshow>");
+  expect((params.rich_message as { markdown: string }).markdown).toMatch(/^# [\s\S]*\| --- \| ---: \|[\s\S]*<tg-slideshow>\n(!\[\][^\n]*\n){2}<\/tg-slideshow>/);
   expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ messageId: 120, direction: "out", sentBy: { conversationId: "conversation_writer" }, topicId: 3 });
   expect(service.status().chats[0]!.lastPostBy).toEqual({ conversationId: "conversation_writer", title: "Weekly report writer" });
 });
@@ -560,6 +574,8 @@ test("rich markdown refuses a fourteenth photo, bad ids and mismatched reference
   expect((await send("unused", `![](tg://photo?id=${fewIds[0]})\n![](tg://photo?id=${fewIds[1]})`, few)).message).toContain(fewIds[2]!);
   expect((await send("duplicate", richPost(fewIds), [few[0], few[0], few[2]])).code).toBe("photo_invalid");
   expect((await send("bad-id", "![](tg://photo?id=a-b)", [{ id: "a-b", path: few[0]!.path }])).code).toBe("photo_invalid");
+  for (const id of ["chat_id", "message_thread_id", "rich_message", "reply_parameters", "disable_notification", "message"])
+    expect(await send(`reserved-${id}`, `![](tg://photo?id=${id})`, [{ id, path: few[0]!.path }])).toMatchObject({ code: "photo_invalid", message: expect.stringContaining("choose another id") });
   expect((await send("no-path", `![](tg://photo?id=${fewIds[0]})`, [{ id: fewIds[0] }])).code).toBe("photo_invalid");
   expect((await send("not-array", "text", "nope")).code).toBe("photo_invalid");
   expect((await send("empty", "  \n", [])).code).toBe("text_empty");
@@ -927,6 +943,69 @@ test("MP4 uses video rights and streams with the same caption and receipt across
     expect(Buffer.from(await video.arrayBuffer())).toEqual(mp4);
   }
   expect(transport.callsOf("sendDocument")).toHaveLength(0);
+});
+
+test.each([
+  ["a video", "clip.mp4", "sendVideo", { video: { file_id: "v" } }, "video"],
+  ["a document", "clip.mp4", "sendVideo", { document: { file_id: "d" } }, "document"],
+  ["an animation, which also carries document", "clip.mp4", "sendVideo", { animation: { file_id: "a" }, document: { file_id: "a" } }, "animation"],
+  ["nothing named", "clip.mp4", "sendVideo", {}, "video"],
+  ["a document", "summary.pdf", "sendDocument", { document: { file_id: "d" } }, "document"],
+  ["a video", "summary.pdf", "sendDocument", { video: { file_id: "v" } }, "video"],
+  ["nothing named", "summary.pdf", "sendDocument", {}, "document"],
+] as const)("a file that came back as %s (%s by %s) reads back under that kind", async (_label, name, method, media, kind) => {
+  await allowedTeam();
+  const file = documentFile(path.join(HANDOFF, name), method === "sendVideo" ? mp4 : "%PDF-1.7\n%fixture\n");
+  transport.script(method, ok({ message_id: 95, date: T0 + 100, ...media }));
+  await sendDocument({ path: file });
+  expect(service.readMessages({ chat: "team-reports" }).messages[0]).toMatchObject({ messageId: 95, direction: "out", kind, filename: name });
+});
+
+test("an MP4 stored as a document before this rule stays readable and unchanged", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("document:conversation_writer", "earlier", String(TEAM.id), NOW);
+    store.completeSend({ callerKey: "document:conversation_writer", clientRequestId: "earlier", chatId: String(TEAM.id), conversationId: "conversation_writer", now: NOW,
+      sent: [{ messageId: 60, date: T0 + 50, text: null, replyToMessageId: null, topicId: null, kind: "document", filename: "earlier.mp4" }] });
+  } finally { store.close(); }
+  transport.script("sendVideo", ok({ message_id: 95, date: T0 + 100, video: { file_id: "v" } }));
+  const file = documentFile(path.join(HANDOFF, "clip.mp4"), mp4);
+  await sendDocument({ path: file });
+  expect(await service.sendDocument({ conversationId: "conversation_writer", clientRequestId: "earlier", chat: "team-reports", document: { path: file } }))
+    .toMatchObject({ alreadySent: true, messageIds: [60] });
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 2)).toMatchObject([
+    { messageId: 95, kind: "video", filename: "clip.mp4" }, { messageId: 60, kind: "document", filename: "earlier.mp4" }]);
+});
+
+test("a photo and each album item read back as what Telegram made of them", async () => {
+  await allowedTeam();
+  const image = { path: await validImage("made-of.jpg", "jpeg"), caption: "" };
+  const send = (clientRequestId: string, count: number) => service.sendMedia({ conversationId: "conversation_writer", clientRequestId, chat: "team-reports", images: Array(count).fill(image) });
+  transport.script("sendPhoto", ok({ message_id: 70, date: T0 + 100, photo: [{ file_id: "p" }] }), ok({ message_id: 71, date: T0 + 101, document: { file_id: "d" } }));
+  await send("as-photo", 1);
+  await send("as-document", 1);
+  transport.script("sendMediaGroup", ok([{ message_id: 72, date: T0 + 102, photo: [{ file_id: "p" }] },
+    { message_id: 73, date: T0 + 103, document: { file_id: "d" } }, { message_id: 74, date: T0 + 104 }]));
+  await send("album", 3);
+  expect(service.readMessages({ chat: "team-reports" }).messages.slice(0, 5).map(message => [message.messageId, message.kind]))
+    .toEqual([[74, "photo"], [73, "document"], [72, "photo"], [71, "document"], [70, "photo"]]);
+});
+
+test("a retried legacy media claim that came back as a document stays apart from a text under the same key", async () => {
+  await allowedTeam();
+  const store = productionTelegramBotDependencies().openStore();
+  try {
+    store.claimSend("conversation_writer", "media:legacy", String(TEAM.id), NOW);
+    store.failSend("conversation_writer", "media:legacy", "telegram_failed", []);
+  } finally { store.close(); }
+  transport.script("sendPhoto", ok({ message_id: 80, date: T0 + 100, document: { file_id: "d" } }));
+  const photo = { conversationId: "conversation_writer", clientRequestId: "legacy", chat: "team-reports", images: [{ path: await validImage("legacy.jpg", "jpeg"), caption: "" }] };
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: false });
+  transport.script("sendMessage", ok({ message_id: 81, date: T0 + 101 }));
+  expect(await service.send({ conversationId: "conversation_writer", clientRequestId: "media:legacy", chat: "team-reports", text: "x" }))
+    .toMatchObject({ messageIds: [81], alreadySent: false });
+  expect(await service.sendMedia(photo)).toMatchObject({ messageIds: [80], alreadySent: true });
 });
 
 test("MP4 requires a signature and matching type, keeps caption guards and skips the text scan up to 20 MiB", async () => {
@@ -1759,9 +1838,19 @@ test("plain sends keep invalid web authorities visible and link an IPv6 destinat
 
 test("plain sends expose both addresses for a different host and link same-host and ordinary labels", async () => {
   await allowedTeam();
-  const literal = "[https://bank.example](https://other.example) [bank.example/path](https://other.example)";
-  const sameHost = "https://example.org/x";
   const url = "https://example.org";
+  const withUserInfo = new URL(url);
+  withUserInfo.username = "member";
+  const literal = [
+    "[https://bank.example](https://other.example)",
+    "[bank.example/path](https://other.example)",
+    "[Official site: bank.example](https://evil.example)",
+    `[Sources: example.org, www.bank.example](${url})`,
+    `[Visit https://bank.example/path](${url})`,
+    `[example.org](${withUserInfo.href})`,
+    `[site](${url.replace("://", "://@")})`,
+  ].join("\n");
+  const sameHost = "Official site: example.org “https://EXAMPLE.org/docs/file.md”、“https://example.org”";
   const text = `${literal} ${sameHost} site 1`;
   transport.script("sendMessage", ok({ message_id: 84, date: T0 }));
   await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "link-label-host",
@@ -1771,6 +1860,41 @@ test("plain sends expose both addresses for a different host and link same-host 
     { type: "text_link", offset: text.lastIndexOf("site"), length: 4, url },
     { type: "text_link", offset: text.length - 1, length: 1, url },
   ] });
+});
+
+test("plain sends keep quoted URLs with conflicting hosts literal", async () => {
+  await allowedTeam();
+  const text = "[Sources: “https://example.org/docs”、“https://bank.example”](https://example.org)";
+  transport.script("sendMessage", ok({ message_id: 85, date: T0 }));
+  await service.send({ chat: "team-reports", conversationId: null, clientRequestId: "quoted-link-host", text });
+  expect(transport.callsOf("sendMessage").map(call => call.params)).toEqual([{ chat_id: TEAM.id, text }]);
+});
+
+test("plain sends link indented list items and prose while keeping indented code literal", async () => {
+  await allowedTeam();
+  const url = "https://example.org";
+  const link = `[docs](${url})`;
+  const cases = [
+    { source: `- a\n    - ${link}`, text: "- a\n    - docs",
+      entities: [{ type: "text_link", offset: 10, length: 4, url }] },
+    { source: "Intro\n    [x](tg://user?id=5)", text: "Intro\n    x",
+      entities: [{ type: "text_mention", offset: 10, length: 1, user: { id: 5 } }] },
+    { source: "😀 Intro\n\t[𐐷x](tg://user?id=5)", text: "😀 Intro\n\t𐐷x",
+      entities: [{ type: "text_mention", offset: 10, length: 3, user: { id: 5 } }] },
+    { source: `1. a\n\n    - ${link}\nOutside\n\n    ${link}\n\t${link}`,
+      text: `1. a\n\n    - docs\nOutside\n\n    ${link}\n\t${link}`,
+      entities: [{ type: "text_link", offset: 12, length: 4, url }] },
+    { source: `    ${link}\n\t${link}`, text: `    ${link}\n\t${link}` },
+    { source: `Outside\n \t\n    ${link}`, text: `Outside\n \t\n    ${link}` },
+    { source: "* * *\n\n    [x](tg://user?id=5)", text: "* * *\n\n    [x](tg://user?id=5)" },
+    { source: `-\t- -\r\n\r\n\t${link}`, text: `-\t- -\r\n\r\n\t${link}` },
+  ];
+  for (const [index, { source, text, entities }] of cases.entries()) {
+    transport.script("sendMessage", ok({ message_id: 130 + index, date: T0 }));
+    await service.send({ chat: "team-reports", conversationId: null, clientRequestId: `indented-link-${index}`, text: source });
+    expect(transport.callsOf("sendMessage").at(-1)!.params)
+      .toEqual({ chat_id: TEAM.id, text, ...(entities ? { entities } : {}) });
+  }
 });
 
 test("splitting moves a whole linked label to the next part and keeps a surrogate pair together", async () => {

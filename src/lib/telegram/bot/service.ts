@@ -52,7 +52,7 @@ import {
 import type { SecretOrderVia } from "./store";
 import { assertSafeDocumentMetadataAt, checkPhotoBytes, defaultDocumentRoots, DocumentRefusal, loadDocument, normalizeDocumentRoots, readUnderRoots, type DocumentEnvironment } from "./documents";
 import { ensureGroupIntake, ownerGroupMembership, productionGroupIntakePorts, wakeGroupIntake } from "./groupIntake";
-import { TelegramBotStore, type BotRow, type ChatRow, type GroupIntakeState, type SendRow, type TgChat, type TgUpdate, type TgUser } from "./store";
+import { sentMediaKind, TelegramBotStore, type BotRow, type ChatRow, type GroupIntakeState, type SendRow, type TgChat, type TgUpdate, type TgUser } from "./store";
 import { admitReportReplies, drainReportReplies, productionReportReplyPorts, type ReportReplyPorts } from "./reportReplies";
 import { outboundPostingAllowed, recordOutbound, outboundState, type OutboundMessage, type PublicationTarget } from "./outbound";
 import { OutboundPublication } from "./outboundPublication";
@@ -227,6 +227,10 @@ export interface TelegramRichMarkdownSendInput {
   topicId?: unknown;
   silent?: unknown;
 }
+
+/** Each photo uploads as a form part named by its media id, beside these parts
+    of the Bot API request and the clone relay's own `message` part. */
+const RICH_RESERVED_IDS: ReadonlySet<string> = new Set(["chat_id", "message_thread_id", "rich_message", "reply_parameters", "disable_notification", "message"]);
 
 const GET_UPDATES_TIMEOUT_S = 50;
 const REPLY_RETRY_TIMEOUT_S = 5;
@@ -1225,13 +1229,12 @@ export class TelegramBotService {
         const selection = this.selection(chat, caller, key, "canPost", { owner: () => {
           if (signal.aborted || this.storedBotId() !== botId) throw new TelegramBotError("chat_not_allowed", "the sign-in source changed");
         } });
-        const body = plainTelegramText(reply);
-        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, ...body }, { signal });
+        const sent = await selection.transport.call<TgSent>("sendMessage", { chat_id: message.chat.id, text: reply }, { signal });
         if (!sent.ok) {
           if (sent.kind !== "network_failed" && sent.kind !== "timed_out") await store.failSendAsync(caller, key, sendFailure(sent).code, []);
           continue;
         }
-        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? body.text, { ...publication, target: selection.target });
+        await this.publishConfirmed(selection.botId, sent.result, chat.chatId, null, sent.result.text ?? reply, { ...publication, target: selection.target });
         await outboundState(store.filename, true, db => {
           db.query("UPDATE sends SET state='sent', message_ids=?, parts=1, sent_at=? WHERE caller_key=? AND client_request_id=?")
             .run(JSON.stringify([sent.result.message_id]), this.deps.now().toISOString(), caller, key);
@@ -1517,7 +1520,7 @@ export class TelegramBotService {
     const clientRequestId = input.clientRequestId.trim();
     const legacyRow = alertCallerKey ? null : store.sendRow(callerKey, clientRequestId);
     const legacyKind = legacyRow ? store.sendKind(callerKey, clientRequestId) : null;
-    const sendCallerKey = legacyRow && legacyKind !== "photo" ? callerKey : `text:${callerKey}`;
+    const sendCallerKey = legacyRow && legacyKind !== "media" ? callerKey : `text:${callerKey}`;
 
     const claim = store.claimSend(sendCallerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
     if (!claim.claimed) {
@@ -2067,7 +2070,7 @@ export class TelegramBotService {
       const confirmedOriginals = result.confirmedMessages.filter((message): message is TgSent => !!message && typeof message === "object"
         && Number.isSafeInteger((message as TgSent).message_id) && Number.isSafeInteger((message as TgSent).date))
       const confirmed = confirmedOriginals.map((message, index) => ({ messageId: message.message_id, date: message.date,
-          text: captions[index]?.caption ?? message.caption ?? "[Photo]", replyToMessageId: replyTo, topicId, kind: "photo" as const }));
+          text: captions[index]?.caption ?? message.caption ?? "[Photo]", replyToMessageId: replyTo, topicId, kind: sentMediaKind(message, "photo") }));
       if (confirmed.length) {
         for (const [index, message] of confirmed.entries()) {
           const original = confirmedOriginals[index]!;
@@ -2089,7 +2092,7 @@ export class TelegramBotService {
     if (received.length !== images.length || received.some((message) => !message || typeof message !== "object" || !Number.isSafeInteger((message as TgSent).message_id) || !Number.isSafeInteger((message as TgSent).date))) {
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete media receipt, so the send may already be posted", { refusals: selection.fields().refusals });
     }
-    const sent = (received as TgSent[]).map((message, index) => ({ messageId: message.message_id, date: message.date, text: captions[index]!.caption, replyToMessageId: replyTo, topicId, kind: "photo" as const }));
+    const sent = (received as TgSent[]).map((message, index) => ({ messageId: message.message_id, date: message.date, text: captions[index]!.caption, replyToMessageId: replyTo, topicId, kind: sentMediaKind(message, "photo") }));
     for (const [index, message] of (received as TgSent[]).entries()) {
       const caption = captions[index]!.caption;
       const readable = (message.caption ?? (format === "html" ? telegramHtmlText(caption) : caption)) || "[Photo]";
@@ -2148,6 +2151,7 @@ export class TelegramBotService {
         const { id, path: filename } = (item ?? {}) as Partial<TelegramBotRichMediaInput>;
         if (typeof id !== "string" || !/^[A-Za-z0-9_]{1,32}$/.test(id) || typeof filename !== "string")
           throw new TelegramBotError("photo_invalid", `media ${index + 1} needs an id of 1–32 letters, digits or underscores and a path`);
+        if (RICH_RESERVED_IDS.has(id)) throw new TelegramBotError("photo_invalid", `media id ${id} is a name the upload itself uses; choose another id`);
         if (ids.has(id)) throw new TelegramBotError("photo_invalid", `media id ${id} is used twice`);
         ids.add(id);
       }
@@ -2324,7 +2328,7 @@ export class TelegramBotService {
     if (!message || typeof message !== "object" || !Number.isSafeInteger(message.message_id) || !Number.isSafeInteger(message.date)) {
       throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete document receipt, so the send may already be posted", { refusals: selection.fields().refusals });
     }
-    const sent = [{ messageId: message.message_id, date: message.date, text: caption?.caption ?? null, replyToMessageId: replyTo, topicId, kind: "document" as const, filename: document.filename }];
+    const sent = [{ messageId: message.message_id, date: message.date, text: caption?.caption ?? null, replyToMessageId: replyTo, topicId, kind: sentMediaKind(message, video ? "video" : "document"), filename: document.filename }];
     await this.publishConfirmed(selection.botId, message, chatId, topicId, (message.caption ?? caption?.caption ?? "") || `[Document: ${document.filename}]`, { ...publication, target: selection.target });
     const now = this.deps.now();
     if (!order) store.completeSend({ callerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });

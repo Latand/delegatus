@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { fireTasksChanged } from "@/components/tasks/taskApi";
+import { acceptTaskEchoSnapshot } from "@/hooks/useFiles";
 import { admissionSnapshot } from "@/lib/tasks/groupHide";
 import { taskPriority, type BoardTask, type TaskBoardVisibility, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
 
@@ -443,7 +444,12 @@ export class TaskStatusMutations {
       return { kind: "failed", field, error, status, ...(code ? { code } : {}) };
     };
     let guard = fenced ? this.fenceFor(task, lineage) : this.guardFor(task);
-    if (!guard && !fenced) {
+    // A queued edit may outlive its render. A later poll cannot advance
+    // the details fence until the full value has been compared.
+    if (field === "details" && !fenced) {
+      const revision = revisionOf(task);
+      guard = revision ? { project: task.project, revision } : null;
+    } else if (!guard && !fenced) {
       const stored = await this.readSafely(id);
       if (!stored) return failed(404, "task not found");
       this.remember(stored);
@@ -663,7 +669,10 @@ export const browserTaskMutationPorts: TaskMutationPorts = {
       body: JSON.stringify(body),
     });
     const json = (await response.json().catch(() => null)) as { task?: BoardTask; error?: string; code?: string } | null;
-    if (response.ok && json?.task) return { ok: true, task: json.task };
+    if (response.ok && json?.task) {
+      acceptTaskEchoSnapshot(json.task);
+      return { ok: true, task: json.task };
+    }
     return { ok: false, status: response.status, error: json?.error ?? `HTTP ${response.status}`, ...(json?.code ? { code: json.code } : {}) };
   },
   async read(id) {

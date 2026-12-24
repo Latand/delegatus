@@ -12,6 +12,17 @@ test("transaction timing cannot conceal errors or failed child exits", () => {
   expect(() => assertStateChildSuccess(1, line(sample))).toThrow();
 });
 
+test("a slow registry retry is timing while an exhausted one stays an error", () => {
+  const retry = (name: string, elapsed: string) => `[registry] mutation ${name} retrying after ${elapsed}\n`;
+  assertStateChildSuccess(0, retry("mutateHostExit", "1179ms") + retry("anonymous", "1000ms"));
+  for (const stderr of [
+    "[registry] mutation upsert reached its retry ceiling after 2 lost revision\n",
+    retry("upsert", "999ms"), retry("upsert", "-1ms"), retry("upsert", "1200ms: failed"), retry("", "1200ms"),
+    `failed ${retry("upsert", "1200ms")}`, `${retry("upsert", "1200ms")}failed\n`,
+  ]) expect(() => assertStateChildSuccess(0, stderr)).toThrow();
+  expect(() => assertStateChildSuccess(1, retry("upsert", "1200ms"))).toThrow();
+});
+
 test("task preparation counts retain errors, malformed counts and failed exits", () => {
   const sample = { changedRows: 0, effects: { doneAt: 0, doneAdmissions: 0, findingKey: 0, finding: 0,
     accounting: 0, proactive: 0, project: 0, machine: 0, sync: 0, projection: 0 } };

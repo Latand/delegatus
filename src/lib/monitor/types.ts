@@ -233,7 +233,9 @@ export type SeatTickWakeReasonKind =
   | "legatus-question"
   | "capacity-critical"
   | "operator-launch"
-  | "legatus-message";
+  | "legatus-message"
+  /** A project's seat wakes stopped behind a provider refusal, or resumed. */
+  | "seat-wakes";
 
 export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
@@ -259,6 +261,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "capacity-critical",
   "operator-launch",
   "legatus-message",
+  "seat-wakes",
 ];
 
 export interface SeatTickWakeReason {
@@ -300,7 +303,7 @@ export interface SeatTickItem {
       same child again an hour later under the other heading is the repeat this
       exists to stop. Only child items have any. */
   stateTokens?: readonly string[];
-  /** The lane and settled state this visible line announces on delivery. */
+  /** The lane settlement key this visible line announces on delivery. */
   laneAnnouncement?: string;
   /** Only on a stall line: the stalled lane or child and the record it was
       stalled at. A landing records it, and the next wake lists that stall
@@ -625,6 +628,8 @@ export interface SeatTickOwnLaneInput {
    * carrying the reason in {@link detail}.
    */
   settled: "completed" | "failed" | "needs_decision" | "needs_review" | "provisioned" | "provisioning-failed";
+  /** Identity of the attempt behind a decision park, independent of lane edits. */
+  decisionAttempt?: { stageId: string; attempt: number };
   /** Newest movement instant, or null. The backlog bound is measured from it,
       so a lane the seat settled and left alone for days stops being a reason
       it can never discharge — the same rule an unstarted card lives under. */
@@ -639,6 +644,12 @@ export interface SeatTickOwnLaneInput {
       open pipelines on the task (#2187 §5.3), so a seat that marked the wrong
       lane sees it. */
   taskWaits?: number;
+}
+
+export function laneAnnouncementKey(lane: Pick<SeatTickOwnLaneInput, "id" | "settled" | "decisionAttempt">): string {
+  const key = `${lane.id}:${lane.settled}`;
+  return lane.settled === "needs_decision" && lane.decisionAttempt
+    ? `${key}:${lane.decisionAttempt.stageId}:${lane.decisionAttempt.attempt}` : key;
 }
 
 export interface SeatTickAgendaInput {
@@ -985,7 +996,7 @@ export interface SeatTickWakeCommit {
   /** Terminal children this wake names (#1465). A landing records them as
       harvested; a wake that never lands leaves them owed. */
   children: string[];
-  /** The lane settlement states this wake announces (#2081). Recorded by a
+  /** The lane settlement keys this wake announces (#2081). Recorded by a
       landing and by nothing else, exactly as the harvested children are: an
       announcement the delivery layer never delivered told the seat nothing,
       and the lane stays announceable. */
@@ -1231,6 +1242,37 @@ export interface SeatTickTelegramFailureShown {
 export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
 export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
 
+/** The provider refused the seat's own account, so its wakes are held. */
+export interface SeatProviderRefusal {
+  cause: "limit" | "sign-in";
+  conversationId: string;
+  /** The refused request; stable across checks and restarts. */
+  episode: string;
+  engine: "claude" | "codex";
+  accountId: string;
+  refusedAt: number;
+  /** Unix seconds, when the provider or a reading named one. */
+  resetsAt: number | null;
+}
+
+/** What quota recovery saw of the seat in one check: the refusal that holds its
+ * wakes, or how its latest turn ended (`answeredAt` is null unless the account
+ * answered it). */
+export type SeatWakeEvidence =
+  | { kind: "refused"; refusal: SeatProviderRefusal }
+  | { kind: "turn"; conversationId: string; accountId: string; answeredAt: number | null };
+
+/**
+ * One stretch of checks in which a refusal held a seat's wakes, and who has
+ * been told about its current phase (`seatWakeStop.ts`).
+ */
+export interface SeatWakeStop extends SeatProviderRefusal {
+  phase: "stopped" | "resumed";
+  phaseAt: string;
+  operatorTold: boolean;
+  legatusTold: boolean;
+}
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1271,6 +1313,10 @@ export interface SeatTickProjectState {
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
+  /** The provider refusal holding this project's wakes, and who knows. */
+  wakeStop?: SeatWakeStop;
+  /** The same for a failed sign-in; the operator has its own notice for it. */
+  authWakeStop?: SeatWakeStop;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */
@@ -1330,6 +1376,9 @@ export interface SeatTickProjectState {
       credit nothing; they are still asked after, still taken back where that
       is still possible, and still carried on the board. */
   retiredWakes: SeatTickRetiredWake[];
+  /** The retired attempt asked about last, by client message id. The next check
+      starts behind it, so a slow answer never holds up the others. */
+  retiredWakeCursor?: string;
   /**
    * The last attempt a check released as proven never executed (#1672), or
    * null. Its key is bound in the runtime journal to the operation the journal
@@ -1377,10 +1426,13 @@ export interface SeatTickProjectState {
    */
   childrenShown: string[];
   /**
-   * Lane and settlement-state pairs a delivered wake announced (#2081).
+   * Lane settlement keys a delivered wake announced (#2081). Decision keys
+   * include the stage and attempt. A newer decision landing replaces the
+   * earlier decision token for that lane.
    * Kept while the lane remains eligible, even when more than 64 settle.
    *
-   * Legacy bare lane ids mean provisioning only. A completed lane's automatic
+   * Legacy bare lane ids mean provisioning only. Unversioned decision keys
+   * do not identify a particular attempt. A completed lane's automatic
    * closedAt is not evidence that its creator heard it completed.
    */
   announcedLanes: string[];
@@ -1568,8 +1620,8 @@ export interface SeatTickCheckInput {
       owed the check ends `error` rather than quiet. The token names which
       condition stands (#1465); when several do, the most severe is carried. */
   childrenUnavailable: SeatTickChildrenGap | null;
-  /** Catch-up polling still has snapshot tickets to visit, independent of the
-      single highest-priority child source gap shown to the seat. */
+  /** Set while catching up when this check did not reach every owed child
+      outcome. The wake names it and still goes out. */
   childrenCatchUpPending?: boolean;
   /**
    * Digest of everything a wake could change, in two parts separated by a dot:

@@ -1,6 +1,8 @@
-import { expect, test, spyOn, harness, PROJECT, CONVERSATION, OPEN_LANE, FINISHED_LANE, OVERDUE, runSeatTickCheck, fs, path, spawn, SANDBOX } from "./seatTickController.fixture";
+import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { fixtureCommand } from "@/lib/testing/fixtureCommand";
+import { expect, test, spyOn, harness, PROJECT, CONVERSATION, OPEN_LANE, FINISHED_LANE, OVERDUE, RECENT, NOW, MINUTE, runSeatTickCheck, stopSeatTick, fs, path, spawn, SANDBOX } from "./seatTickController.fixture";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
-import { guardedSeatTickPort, seatTickWorkSignal } from "./seatTickWork";
+import { guardedSeatTickPort, seatTickOwedSources, seatTickWorkSignal } from "./seatTickWork";
 import type { DeadlineScheduler } from "@/lib/deadline";
 import { deepFreeze } from "@/lib/deepFreeze";
 
@@ -54,19 +56,29 @@ test.skipIf(!projectionCase)("retained board deadline subprocess", async () => {
 
 test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
   "a parent supervises an owed wake with retained board rows (%s)", async mode => {
-    const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
+    const child = ownFixtureTree(spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
       "--test-name-pattern", "^retained board deadline subprocess$"], {
       env: { ...process.env, LLV_TICK_PROJECTION_CASE: mode }, stdio: ["ignore", "pipe", "pipe"],
-    });
+    }));
     let output = "", entered = false, timedOut = false;
-    const started = performance.now();
-    const expire = () => { timedOut = true; child.kill("SIGKILL"); };
-    let timer = setTimeout(expire, 15_000);
+    let enteredAt = Infinity;
+    // The test preload re-enters through an owned runner. Capture the tree
+    // while the wrapper is still alive, including the blocked interpreter.
+    let stopping: Promise<void> | undefined;
+    const expire = () => {
+      timedOut = true;
+      stopping = stopFixtureTree(child);
+      void stopping.catch(() => {}); // joined below, including cleanup failures
+    };
+    // Startup loads the whole module graph; on a busy hosted runner it alone
+    // took more than 15 s. The seat deadline is measured from entry below.
+    let timer = setTimeout(expire, 60_000);
     child.stderr.on("data", chunk => { output = (output + chunk).slice(-16_000); });
     child.stdout.on("data", chunk => {
       output = (output + chunk).slice(-16_000);
-      if (!entered && output.includes("PROJECTION_ENTERED")) {
+      if (!timedOut && !entered && output.includes("PROJECTION_ENTERED")) {
         entered = true;
+        enteredAt = performance.now();
         clearTimeout(timer);
         timer = setTimeout(expire, 5_000);
       }
@@ -74,17 +86,18 @@ test.skipIf(!!projectionCase).each(["delivery", "stalled"] as const)(
     try {
       const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
         child.once("error", reject);
-        child.once("exit", (code, signal) => resolve({ code, signal }));
+        child.once("close", (code, signal) => resolve({ code, signal }));
       });
-      expect({ entered, timedOut, ...result, output }).toMatchObject(mode === "delivery"
-        ? { entered: true, timedOut: false, code: 0, signal: null }
-        : { entered: true, timedOut: true, code: null, signal: "SIGKILL" });
-      expect(performance.now() - started).toBeLessThan(25_000);
+      await stopping;
+      expect({ entered, timedOut, output }).toMatchObject({ entered: true, timedOut: mode === "stalled" });
+      if (mode === "delivery") expect(result).toEqual({ code: 0, signal: null });
+      else expect(result.code).not.toBe(0);
+      expect(performance.now() - enteredAt).toBeLessThan(25_000);
     } finally {
       clearTimeout(timer);
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await (stopping ?? stopFixtureTree(child));
     }
-  });
+  }, 95_000);
 
 test.each(["liveness", "workerAsks", "recordRuleReports"] as const)(
   "a slow %s yields its share and the owed wake still lands", async source => {
@@ -154,7 +167,11 @@ test("a repeatedly overflowing source leaves other sources a turn on every check
       rig.deps.writeState!(PROJECT, { ...rig.deps.readState!(PROJECT), ...OVERDUE });
       checking = runSeatTickCheck(PROJECT, rig.deps);
       await entered.promise;
-      time.advance(100);
+      // The first check cuts liveness at its eighth; every later check owes it
+      // and gives it a quarter, which still leaves the other sources a turn.
+      time.advance(check === 1 ? 100 : 199);
+      expect(signal?.aborted).toBe(check === 1);
+      time.advance(check === 1 ? 0 : 1);
       expect(signal?.aborted).toBe(true);
       expect((await checking)?.verdict).toBe("wake");
       expect(reads).toBe(check);
@@ -164,6 +181,85 @@ test("a repeatedly overflowing source leaves other sources a turn on every check
       expect(time.timers.size).toBe(0);
     }
   } finally { release.resolve(); time.advance(800); await checking; }
+});
+
+/* Busy seats lost their routed asks on about half their checks: the read waits
+   behind board builds in the shared worker queue and its five-second share ran
+   out there, check after check, ten checks in a row at worst. A source cut on
+   one check is owed on the next, which reads it first among the optional
+   sources with a quarter of the check. */
+test.each(["workerAsks", "liveness"] as const)("a %s read cut for budget is owed and read on the next check, never two in a row", async source => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  let reads = 0;
+  const ask = { id: "review-r1", key: "review-r1:verdict", label: "Review round 1 finished: read its verdict", sinceMs: NOW - MINUTE };
+  // Every read waits 150 ms in the queue: past the plain eighth (100 ms) and
+  // inside the owed quarter (200 ms).
+  const slow = async <T>(value: T): Promise<T> => { reads++; time.advance(150); return value; };
+  if (source === "workerAsks") rig.deps.sources!.workerAsks = () => slow([ask]);
+  // The seat's own liveness answers at once; the lanes' read is the slow one.
+  else rig.deps.sources!.liveness = query => query.project ? slow([]) : Promise.resolve([]);
+  const outcomes: string[] = [];
+  for (let check = 1; check <= 4; check++) {
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    const skipped = !!record?.detail?.includes(`Skipped sources (budget): ${source}`);
+    outcomes.push(skipped ? "skipped" : "read");
+    expect(seatTickOwedSources(PROJECT).has(source)).toBe(skipped);
+    if (source === "workerAsks" && check <= 2) {
+      // The ask the cut check could not see wakes the seat on the next check.
+      expect(record?.verdict).toBe(check === 1 ? "quiet" : "wake");
+      if (check === 2) expect(record?.reasons).toContain("worker-ask");
+    }
+    expect(time.timers.size).toBe(0);
+  }
+  expect(outcomes).toEqual(["skipped", "read", "skipped", "read"]);
+  expect(reads).toBeGreaterThanOrEqual(4);
+});
+
+test("a check that overflows before reaching an owed source keeps it owed", async () => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  rig.deps.sources!.workerAsks = async () => { time.advance(150); return []; };
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(seatTickOwedSources(PROJECT)).toEqual(new Set(["workerAsks"]));
+  const settings = rig.deps.sources!.settings;
+  rig.deps.sources!.settings = (...args) => { time.advance(900); return settings(...args); };
+  expect((await runSeatTickCheck(PROJECT, rig.deps))?.verdict).toBe("error");
+  expect(seatTickOwedSources(PROJECT)).toEqual(new Set(["workerAsks"]));
+  rig.deps.sources!.settings = settings;
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(record?.detail ?? "").not.toContain("Skipped sources");
+  expect(seatTickOwedSources(PROJECT).size).toBe(0);
+});
+
+test("the owed set belongs to the running process: a restarted tick starts without debt", async () => {
+  const rig = harness({ pipelines: OPEN_LANE, state: RECENT });
+  const time = clock();
+  Object.assign(rig.deps, { workBudgetMs: 800, workClock: time.now, workScheduler: time.scheduler });
+  rig.deps.sources!.workerAsks = async () => { time.advance(150); return []; };
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(seatTickOwedSources(PROJECT).has("workerAsks")).toBe(true);
+  stopSeatTick();
+  expect(seatTickOwedSources(PROJECT).size).toBe(0);
+  // Without the debt the read has its plain eighth again.
+  expect((await runSeatTickCheck(PROJECT, rig.deps))?.detail).toContain("Skipped sources (budget): workerAsks");
+});
+
+test.each([
+  ["stretched", 8, "Check interval stretched: 480 s since this project's previous check, interval 300 s"],
+  ["on time", 5, null],
+  ["first check", null, null],
+] as const)("a check reports a stretched interval on its own line (%s)", async (_case, minutesAgo, note) => {
+  const rig = harness({ pipelines: OPEN_LANE, state: { ...RECENT, lastCheckAt: minutesAgo === null ? null : new Date(NOW - minutesAgo * MINUTE).toISOString() } });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    if (note) expect(record?.detail).toContain(note);
+    else expect(record?.detail ?? "").not.toContain("interval stretched");
+    expect(errors.mock.calls.some(call => String(call[0]).includes("interval-stretched"))).toBe(!!note);
+  } finally { errors.mockRestore(); }
 });
 
 test("repeated liveness calls share one allocation within a check", async () => {
@@ -278,17 +374,10 @@ test.skipIf(!restartFile)("source share subprocess case", async () => {
 test.skipIf(!!restartFile)("a restarted controller gives the slow source a fresh share and still wakes", async () => {
   const filename = path.join(fs.mkdtempSync(path.join(SANDBOX, "source-share-restart-")), "state.json");
   for (let attempt = 0; attempt < 2; attempt++) {
-    const child = spawn(process.execPath, ["test", import.meta.path, "--test-name-pattern", "^source share subprocess case$"], {
-      env: { ...process.env, LLV_SOURCE_SHARE_RESTART_FILE: filename }, stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout.on("data", chunk => { output += chunk; });
-    child.stderr.on("data", chunk => { output += chunk; });
-    const timer = setTimeout(() => { child.kill("SIGKILL"); }, 15_000);
-    try {
-      const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
-      expect({ code, output }).toMatchObject({ code: 0 });
-    } finally { clearTimeout(timer); }
+    const { code, stdout, stderr } = await fixtureCommand(
+      ["test", import.meta.path, "--test-name-pattern", "^source share subprocess case$"],
+      { ...process.env, LLV_SOURCE_SHARE_RESTART_FILE: filename }, 25_000);
+    expect(code, stdout + stderr).toBe(0);
   }
 });
 
@@ -374,32 +463,25 @@ test.skipIf(!!dispatchRoot).each(["refusal", "operation", "throw", "uncertain"] 
     const root = fs.mkdtempSync(path.join(SANDBOX, "dispatch-deadline-"));
     fs.writeFileSync(path.join(root, "destination.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: "unrelated input" } }) + "\n");
     for (const recovering of [false, true]) {
-      const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path, "--test-name-pattern", "^real dispatch deadline subprocess$"], {
-        env: { ...process.env, LLV_DISPATCH_DEADLINE_ROOT: root, LLV_DISPATCH_DEADLINE_KIND: kind,
-          LLV_DISPATCH_DEADLINE_RECOVER: recovering ? "1" : "0" }, stdio: ["pipe", "pipe", "pipe"],
-      });
-      let output = "", timedOut = false, entered = 0, expired = 0;
-      child.stderr.on("data", chunk => { output = (output + chunk).slice(-16_000); });
-      let timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 30_000);
-      let control = "";
-      child.stdout.on("data", chunk => {
-        output = (output + chunk).slice(-16_000);
-        control += chunk;
-        if (!entered && control.includes("DISPATCH_ENTERED")) {
-          entered++;
-          clearTimeout(timer);
-          timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 10_000);
-        }
-        if (!expired && control.includes("DISPATCH_DEADLINE")) { expired++; child.stdin.end("release"); }
-      });
-      try {
-        const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
-        expect({ code, timedOut, output }).toMatchObject({ code: 0, timedOut: false });
-        expect(entered).toBe(recovering ? 0 : 1);
-        expect(expired).toBe(recovering ? 0 : 1);
-      } finally { clearTimeout(timer); }
+      let entered = false, expired = false;
+      const { code, stdout, stderr } = await fixtureCommand(
+        ["test", "--timeout=60000", import.meta.path, "--test-name-pattern", "^real dispatch deadline subprocess$"],
+        { ...process.env, LLV_DISPATCH_DEADLINE_ROOT: root, LLV_DISPATCH_DEADLINE_KIND: kind,
+          LLV_DISPATCH_DEADLINE_RECOVER: recovering ? "1" : "0" }, 30_000, (control, send, reset) => {
+          if (!entered && control.includes("DISPATCH_ENTERED")) {
+            entered = true;
+            reset(10_000);
+          }
+          if (!expired && control.includes("DISPATCH_DEADLINE")) {
+            expired = true;
+            send("release");
+          }
+        });
+      expect(code, stdout + stderr).toBe(0);
+      expect(entered).toBe(!recovering);
+      expect(expired).toBe(!recovering);
     }
-  });
+  }, 85_000);
 
 test("dispatch receipt bookkeeping retries an admission failure without losing the operation", async () => {
   const { spyOn } = await import("bun:test");

@@ -18,11 +18,11 @@ import { prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
 import { claudeCloudTaskFingerprint, codexCloudEnvironmentId, pipelineStageRuntime, reserveCloudStageAccount } from "@/lib/projects/settings";
 import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnvironmentChoiceFingerprint } from "@/lib/projects/codexCloudEnvironments";
-import { cloudEngine, cloudLabel, cloudPollDelay, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
+import { CLOUD_CODEX_TURN_LIMIT_MS, cloudObserveRetryDelay, cloudTaskDeadlineMs, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
-import { HostedCloudError } from "./cloudHostedErrors";
-import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
+import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
+import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
@@ -48,7 +48,7 @@ import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermin
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
 import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { resolveSendReceipt, SEND_LOST_REASON } from "@/lib/runtime/sendSettlement";
+import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
@@ -149,7 +149,8 @@ import type { FileEntry } from "@/lib/types";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 
 import { writeCompletedTaskSummary, clearEngineParkedTaskNote, parkedTaskNote, writeParkedTaskNote, type ParkedTaskReason } from "./taskStatusNote";
-import { operatorLocale } from "@/lib/operator/settings";
+import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
+import { claudeAccountWaitReason, requestClaudeAccountDecision, type ClaudeAccountProblem } from "@/lib/accounts/claudeAccountDecisions";
 import { hasLocalPipelineController, requestPipelineTick } from "./controllerSignal";
 import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCapabilities";
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
@@ -179,7 +180,8 @@ import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import { clampEffortToScale } from "@/lib/agent/efforts";
 import { isStagePromptContext, renderCutRetryInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
-import { composeStageInput } from "./stageInput";
+import { composeStageInput, composeStageMessage } from "./stageInput";
+import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
 import { composeCloudStageInput } from "./cloudStageInput";
 import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
@@ -419,6 +421,11 @@ export interface PipelinePorts {
   unpublishedLaunchRetrySafe?(launchId: string, signal?: AbortSignal): Promise<boolean>;
   retireInterruptedStageLaunch?(launchId: string, failure: string, eligible: () => boolean, signal: AbortSignal): Promise<string | null>;
   fencedFirstMessageRetrySafe?(launchId: string, conversationId: string, eligible: () => boolean): Promise<boolean>;
+  /** The durable delivery record of a launch's first message
+      (`spawn_message_<launchId>`): the record `message_receipt` answers from.
+      The spawn receipt can settle `failed` after that message was delivered,
+      so retirement and recovery read this record, never the receipt alone. */
+  firstMessageDelivery?(launchId: string): SendReceipt | null;
   drainHold?(): DrainLease | null;
   /** A held stage start waits in the shared bounded CPU queue; null admits. */
   cpuPressureHold?(key?: string, priority?: CpuPrioritySource, urgentStage?: UrgentStagePoll): CpuPressureHold | null;
@@ -1018,7 +1025,12 @@ async function spawnPipelineAgent(
       cwd: input.cwd,
       transport: "structured",
       accountId: account.accountId,
-      accountPin: input.role.engine !== "claude" || Boolean(input.requestedAccountId),
+      /* Only an account a person or the stage definition named pins a Claude
+         stage. One the controller kept for a relaunch follows the operator's
+         engine-wide switch like a fresh launch; a replay keeps its receipt's
+         answer, which the registry compares. */
+      accountPin: previousReceipt?.accountPin ?? (input.role.engine !== "claude"
+        || Boolean(input.requestedAccountId) && !input.accountChosenAutomatically),
       parentConversationId: parent.conversationId,
       parentSessionKey: parent.sessionKey,
       parentArtifactPath: parent.conversationId ? input.parentPath : null,
@@ -2595,6 +2607,10 @@ export function defaultPipelinePorts(
         delivery.command.operationId === messageId
           && (delivery.attempts !== 0 || delivery.state !== "failed" || deliveryMayHaveArrived(deliveryEvidence, delivery)));
     },
+    firstMessageDelivery: (launchId) => {
+      const operationId = `spawn_message_${launchId}`;
+      return sendReceiptFor(registry.deliverySnapshotForOperation(operationId), operationId);
+    },
     fencedFirstMessageRetrySafe: (launchId, conversationId, eligible) => withViewerOperation("pipelines.evidence", async () => {
       const before = registry.spawnReceipt(launchId);
       if (before?.state !== "failed" || before.conversationId !== conversationId || before.error !== SEND_LOST_REASON) return false;
@@ -3444,12 +3460,21 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
         || (projected?.roleMemoryRetrySafe === true || stopped) && JSON.stringify(ports.spawnReceipt(receipt.launchId)) !== JSON.stringify(projected)) {
         return "stage launch recovery cannot prove no dispatch began: evidence changed during reconciliation; original operations retained";
       }
-      const safelyRetired = receipt.state === "failed" && (claimed
+      // The spawn receipt's `failed` can postdate a delivered first message.
+      // The delivery record is the authority for what reached the agent.
+      const firstMessage = firstMessageBound(ports, receipt.launchId);
+      const safelyRetired = firstMessage.kind !== "arrived" && receipt.state === "failed" && (claimed
           || bound && receipt.launchId === attempt.launchId && !receipt.retryClaim && !projected?.retryClaimId)
         && projected?.state === "failed" && projected.launchId === receipt.launchId
         && projected.conversationId === receipt.conversationId && nonExecution;
       if (!safelyRetired) {
         if (!attempt.launchId) bindStageReservation(attempt, receipt);
+        if (firstMessage.kind === "arrived" || firstMessage.kind === "uncertain" && !journalProofRequired) {
+          const reason = `stage launch recovery cannot prove no dispatch began: ${deliveredLaunchParkDetail(receipt.launchId, firstMessage.receipt!)}`;
+          attempt.error = reason;
+          pipeline.stateDetail = reason;
+          return reason;
+        }
         if (interruptedStageLaunch(receipt.error ?? "")) {
           const refusal = unstartedStageLaunchRefusal(registry.readOnlySnapshot(), receipt, receipt.error!);
           return `stage launch recovery cannot prove no dispatch began: ${refusal ?? "the original launch and first-message journal could not prove a safe retirement"}; original launch retained`;
@@ -3525,6 +3550,196 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
     return `stage launch recovery cannot prove no dispatch began: durable spawn receipts could not be read (${cause}); retry-stage with the original launch ID when registry and journal reads recover`;
   }
   return null;
+}
+
+/**
+ * A launch whose first message the delivery record answers as possibly
+ * received (`arrived`, or `uncertain` outside a failure class with its own
+ * journal proof). Its agent may have run, so no-dispatch recovery can never
+ * replace it inside the attempt.
+ */
+function firstMessageMayHaveRun(ports: PipelinePorts, launchId: string, failure: string | null | undefined): FirstMessageBound | null {
+  const bound = firstMessageBound(ports, launchId);
+  if (bound.kind === "arrived") return bound;
+  const journalProof = failure === SEND_LOST_REASON || isPrepublicationSpawnFailure(failure ?? "")
+    || isUnverifiedDeliverySpawnFailure(failure ?? "");
+  return bound.kind === "uncertain" && !journalProof ? bound : null;
+}
+
+export const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
+
+/**
+ * The supported release of an attempt whose launch delivered its first
+ * message and whose agent then stopped. A delivered launch can never prove
+ * that no dispatch began, so the no-dispatch recovery refuses it forever. This
+ * path instead closes the attempt as failed, keeps the worktree as it is and
+ * starts a fresh attempt under new launch identities: the old agent is proven
+ * dead, so nothing can run twice.
+ *
+ * Applies only when some launch of this attempt settled failed or conflicted
+ * while its delivery record answers that its first message may have arrived. Each launch the attempt ever
+ * reserved must then have no pending delivery and no recorded check holding
+ * custody. A launch that staged a host must also have its host proven gone
+ * with no host tree, a released writer claim and a transcript idle for the
+ * quiet bound; a launch that failed before staging any host needs none of
+ * those, since no host of it can exist. The decision is the creator's, the
+ * project seat's or the operator's. Returns null when the path does not apply.
+ */
+async function releaseDeliveredStageAttempt(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts,
+  actor: PauseResumeActor | null, repeatReason: RepeatReason | undefined,
+  persist: (records?: readonly Pipeline[], withCommit?: (commit: () => void, stateFilename: string) => void) => Promise<void>,
+  assertAuthority?: () => void,
+): Promise<PipelinePatchResult | null> {
+  if (stage.kind !== "run" || pipeline.state !== "needs_decision" || attempt.report || attempt.verdict
+    || attempt.historical || attempt.cloud) return null;
+  const ids = new Set<string>();
+  if (attempt.launchId) ids.add(attempt.launchId);
+  for (const retired of attempt.retiredLaunches ?? []) if (retired.launchId) ids.add(retired.launchId);
+  // Every reservation the attempt made, including those never bound to it.
+  let historyError: string | null = null;
+  try {
+    for (const receipt of agentRegistry().pipelineSpawnHistory(clientAttemptId(pipeline, stage, attempt))) ids.add(receipt.launchId);
+  } catch (error) {
+    historyError = redactBounded(error instanceof Error ? error.message : String(error), 200);
+  }
+  // Only the defect's shape: the spawn receipt settled failed while the
+  // delivery record says its first message may have reached the agent. A
+  // launch that completed normally keeps the ordinary retry paths.
+  const arrived = [...ids].flatMap(id => {
+    const receipt = ports.spawnReceipt(id);
+    if (receipt?.state !== "failed" && receipt?.state !== "conflicted") return [];
+    const bound = firstMessageMayHaveRun(ports, id, receipt.error);
+    return bound ? [{ id, bound }] : [];
+  });
+  if (!arrived.length) return null;
+  const refuse = (error: string, status = 409): PipelinePatchResult => ({ error: `delivered stage launch release refused: ${error}`, status });
+  if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+    return refuse("only the lane creator, the project's current seat or the operator can release an attempt whose first message was delivered", 403);
+  }
+  if (attempt.activation || openRuntimeSwitch(attempt)) return refuse("the attempt's activation or runtime switch is still reconciling");
+  if (!pipeline.lastPassedCommit || !pipeline.worktreeDir || !ports.worktreePresent(pipeline.worktreeDir)) {
+    return refuse("the lane worktree is not present, so the delivered agent's work cannot be preserved");
+  }
+  if (historyError) return refuse(`the attempt's launch history could not be read (${historyError})`);
+  if (ids.size > 128) return refuse("the attempt's launch history exceeds 128 launches");
+  const launches = [...ids].map(id => {
+    const receipt = ports.spawnReceipt(id);
+    const retired = attempt.retiredLaunches?.find(row => row.launchId === id);
+    const conversationId = receipt?.conversationId ?? retired?.conversationId ?? (id === attempt.launchId ? attempt.conversationId : null);
+    const artifactPath = receipt?.transcript ?? receipt?.stagedTranscript ?? (id === attempt.launchId ? attempt.agentPath : null);
+    return { id, receipt, conversationId, artifactPath };
+  });
+  const stamp = () => JSON.stringify(launches.map(({ id }) => [ports.spawnReceipt(id), firstMessageBound(ports, id).receipt?.state ?? null]));
+  const before = stamp();
+  const evidenceFloor = attemptEvidenceFloor(attempt);
+  /* A launch whose spawn failed before it staged any host: no session
+     identity, transcript or pane on its receipt, its conversation never
+     registered (so no generation or native entry exists for a host to run
+     under), and no first-message record that could have reached an agent.
+     Host process evidence can never exist for it, so the strict proof below
+     would refuse it forever; nothing of it can run. */
+  const neverStaged = (launch: typeof launches[number], mayHaveRun: boolean) => {
+    const receipt = ports.spawnReceipt(launch.id);
+    return !mayHaveRun && !!launch.conversationId && (receipt?.state === "failed" || receipt?.state === "conflicted")
+      && receipt.staged !== true && !receipt.stagedTranscript && !receipt.transcript && !receipt.sessionId && !receipt.paneId
+      && !launch.artifactPath && ports.conversationRegistered?.(launch.conversationId) === false
+      && firstMessageBound(ports, launch.id).kind === "clear";
+  };
+  /* The old agent's custody beyond its host: a recorded check it handed off
+     keeps running and writing in the worktree after the host exits, and a
+     native writer claim can publish a new host or generation. The suspended
+     attempt release refuses on both; so does this one. */
+  const staged = new Set<string>();
+  for (const launch of launches) {
+    const mayHaveRun = arrived.some(item => item.id === launch.id);
+    if (firstMessageBound(ports, launch.id).receipt?.state === "in-flight") {
+      return refuse(`the first message of launch ${launch.id} is still in flight; retry once that delivery settles`);
+    }
+    if (launch.receipt?.state === "starting") return refuse(`launch ${launch.id} is still starting`);
+    if (!launch.conversationId) {
+      if (mayHaveRun || launch.receipt) return refuse(`launch ${launch.id} has no recorded conversation to prove stopped`);
+      continue;
+    }
+    const conversationId = launch.conversationId;
+    if (ports.conversationDeliveryOutstanding?.(conversationId) !== false) {
+      return refuse(`conversation ${conversationId} may still have a pending delivery; retry once it settles`);
+    }
+    if (recordedHostHeld(conversationId)) {
+      return refuse(`a recorded check of launch ${launch.id} still holds custody; retry once it settles`);
+    }
+    if (neverStaged(launch, mayHaveRun)) continue;
+    staged.add(launch.id);
+    if (ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) {
+      return refuse(`launch ${launch.id} has unresolved registry writer custody; retry once it settles`);
+    }
+    let host = await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true });
+    // A row without a recorded process identity still proves the exit when
+    // this exact launch durably recorded it and the row reads the host gone.
+    if (host?.state === "unknown" && ports.conversationHostExited?.(conversationId, launch.id) === true) {
+      host = await ports.conversationHostProcess?.(conversationId);
+    }
+    if (host?.state !== "gone") {
+      return refuse(host?.state === "alive"
+        ? `the agent of launch ${launch.id} is still running; it owns this attempt, so stop it or let it report first`
+        : `the host of launch ${launch.id} is not proven stopped`);
+    }
+    const tree = ports.stageHostTreeStillRunning?.([conversationId]);
+    if (tree) return refuse(`a process of launch ${launch.id} is still running (${redactBounded(tree, 200)})`);
+    if (!launch.artifactPath) {
+      if (mayHaveRun) return refuse(`launch ${launch.id} has no transcript to prove its agent idle`);
+      continue;
+    }
+    const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, launch.artifactPath, undefined, evidenceFloor);
+    if (!evidence) return refuse(`the transcript of launch ${launch.id} could not be read to prove its agent idle`);
+    if (liveBackgroundTasks(evidence.backgroundTasks ?? [], unixMs(ports.now())).length > 0) {
+      return refuse(`the agent of launch ${launch.id} still has live background work`);
+    }
+    if (!idleTurnSilent(evidence, ports)) {
+      return refuse(`the transcript of launch ${launch.id} is not idle yet; retry after ${Math.round(IDLE_TURN_QUIET_MS / 60_000)} quiet minutes`);
+    }
+  }
+  assertAuthority?.();
+  if (stamp() !== before || attempt.report || attempt.verdict) return refuse("launch or delivery evidence changed while it was read");
+  const now = ports.now();
+  const first = arrived[0]!;
+  attempt.state = "failed";
+  attempt.completedAt ??= now;
+  attempt.error = `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
+  for (const launch of launches) await retireStageGitGuard(launch.id);
+  if (attempt.effectiveRole.access === "read-write" && pipeline.cursor) {
+    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n, DELIVERED_RELEASE_REASON);
+  }
+  resetStageForRetry(pipeline, stage);
+  if (pipeline.cursor) pipeline.cursor.admittedAt = now;
+  recordHandLaunch(pipeline, actor, now);
+  await newAttempt(pipeline, stage, now, repeatReason ?? "unknown");
+  const changed = new Error("delivered launch evidence changed before the retry committed");
+  const unavailable = new Error("the registry writer was unavailable to fence the release");
+  try {
+    await persist([pipeline], (commit, stateFilename) => {
+      // Registry writes are fenced through the commit: a host, delivery or
+      // receipt that moved since the proof keeps the original attempt.
+      if (!ports.withRetryRegistryWriter?.(stateFilename, () => {
+        assertAuthority?.();
+        if (stamp() !== before) throw changed;
+        for (const launch of launches) {
+          if (!launch.conversationId) continue;
+          if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
+            || ports.stageHostTreeStillRunning?.([launch.conversationId])
+            || recordedHostHeld(launch.conversationId)) throw changed;
+          if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
+            : !neverStaged(launch, false)) throw changed;
+        }
+      }, commit)) throw unavailable;
+    });
+  } catch (error) {
+    if (error === changed) return refuse(changed.message);
+    if (error === unavailable) return refuse(unavailable.message);
+    throw error;
+  }
+  requestPipelineTick();
+  return { pipeline };
 }
 
 function currentStage(pipeline: Pipeline): PipelineStage | null {
@@ -4283,6 +4498,37 @@ function providerWaitDetail(attempt: PipelineStageAttempt, ports: PipelinePorts)
   return `waiting for ${condition.label}${wait.accountId ? ` on account ${ports.accountLabel?.(attempt.effectiveRole.engine, wait.accountId) ?? wait.accountId}` : ""}${wait.resetsAt ? ` to reset at ${new Date(wait.resetsAt * 1_000).toISOString()}` : condition.resetLabel ? ` (${condition.resetLabel})` : ""}; next try at ${wait.resumeAt}; keeping the current worktree`;
 }
 
+/** Operator decision, 2026-12-19 (docs/audits/claude-account-autoswitch-2026-12-18.md):
+    Claude work keeps the account it runs on. A limit or a failed sign-in makes
+    it wait there and asks the operator once per stuck attempt; nothing here
+    picks another Claude account for it. Codex keeps its automatic recovery. */
+function claudeStaysOnAccount(engine: FlowEngine): boolean {
+  return engine === "claude";
+}
+
+/** An automatic replacement of a Claude attempt (a lost host, a restart, an
+    out-of-memory retry) starts on the account its predecessor ran on. */
+function keepClaudeAccount(previous: PipelineStageAttempt, next: PipelineStageAttempt, accountId = previous.accountId): void {
+  if (!claudeStaysOnAccount(previous.effectiveRole.engine) || next.effectiveRole.engine !== previous.effectiveRole.engine) return;
+  const kept = accountId?.trim();
+  if (!kept) return;
+  next.accountId ??= kept;
+  next.claudeAccountKept = kept;
+}
+
+/** Records the decision form for a Claude stage that waits on its account and
+    answers the operator-language reason that names the account and its reset. */
+function askClaudeAccountDecision(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, accountId: string,
+  problem: ClaudeAccountProblem, resetsAt: number | null, ports: PipelinePorts): string {
+  requestClaudeAccountDecision({
+    work: { kind: "stage", project: pipeline.project, pipelineId: pipeline.id, stageId: stage.id, attempt: attempt.n,
+      title: pipeline.task.split(/\r?\n/, 1)[0]?.slice(0, 200) ?? "" },
+    accountId, problem, resetsAt, now: unixMs(ports.now()),
+  });
+  const locale = operatorLocale() === "en" ? "en" : "uk";
+  return claudeAccountWaitReason(problem, ports.accountLabel?.("claude", accountId) ?? accountId, resetsAt, locale, operatorTimeZone());
+}
+
 async function parkProviderCut(pipeline: Pipeline, attempt: PipelineStageAttempt, reason: string, ports: PipelinePorts, retryAt?: string): Promise<void> {
   const wait = attempt.providerWait!, condition = wait.condition;
   recordProviderRecovery(attempt, "park", condition, reason, ports.now());
@@ -4339,6 +4585,7 @@ async function recoverProviderCut(
   }
   const engine = attempt.effectiveRole.engine;
   const pinned = attemptAccountPin(stage, attempt)?.trim();
+  const claudeStays = claudeStaysOnAccount(engine);
   const refreshReset = async (candidate: number | null | undefined) => {
     const reset = knownReset(candidate);
     if (reset === null || reset * 1_000 + 60_000 <= time) return;
@@ -4361,7 +4608,7 @@ async function recoverProviderCut(
   if (!modelCapacity(condition) && migration?.retry && !wait.actionAt) {
     wait.failedAccounts = [...new Set([...(wait.failedAccounts ?? []), migration.targetId])];
     // Retry by launching a fresh stage there once, without copying conflicting history.
-    if (!pinned && !triedAccounts.includes(migration.targetId)) {
+    if (!pinned && !claudeStays && !triedAccounts.includes(migration.targetId)) {
       try {
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
           project: pipeline.project, model: attempt.effectiveRole.model, requestedId: migration.targetId,
@@ -4389,14 +4636,22 @@ async function recoverProviderCut(
         await refreshReset(resolution.resetsAt);
       }
       const pool = ports.allowedAccountIds?.(pipeline.project, engine);
-      if (resolution.kind === "available" && resolution.account.accountId !== wait.accountId
+      if (!claudeStays && resolution.kind === "available" && resolution.account.accountId !== wait.accountId
         && (!pool || pool.includes(resolution.account.accountId)) && !wait.failedAccounts?.includes(resolution.account.accountId)
         && !triedAccounts.includes(resolution.account.accountId)) target = resolution.account.accountId;
     } catch { /* No selection evidence: retain the bounded wait. */ }
   }
+  /* A Claude stage waits on its own account; the operator is asked once for
+     this attempt whether to wait, sign in again or move it by hand. */
+  let claudeReason: string | null = null;
+  if (claudeStays && !wait.actionAt && wait.accountId && (condition.kind === "usage_limit" || condition.kind === "auth_required")) {
+    claudeReason = askClaudeAccountDecision(pipeline, stage, attempt, wait.accountId,
+      condition.kind === "usage_limit" ? "limit" : "login", knownReset(wait.resetsAt, exhaustedReset), ports);
+  }
   const bounded = !wait.actionAt && (condition.kind === "transient" || condition.kind === "auth_required" || condition.kind === "usage_limit") && wait.tries >= 3
     || condition.kind === "usage_limit" && !wait.resetsAt && time - unixMs(wait.startedAt) >= 6 * 60 * 60_000;
-  const parkCut = (reason: string) => parkProviderCut(pipeline, attempt, reason, ports);
+  // A Claude park names the account it waits on, in the operator's language.
+  const parkCut = (reason: string) => parkProviderCut(pipeline, attempt, claudeReason ? `${reason}\n${claudeReason}` : reason, ports);
   if (engine === "claude" && condition.kind === "usage_limit" && wait.limitOnly) {
     const accountLimitRetrySpent = usageLimitsOn(attempt, engine).some(limited => limited.accountId !== wait.accountId
       && !providerAccountHasNewWindow(pipeline, attempt, engine, limited.accountId, ports));
@@ -4457,10 +4712,13 @@ async function recoverProviderCut(
   }
   if (wait.actionAt) return true; // This closing record belongs to an already resumed turn.
   if (condition.kind === "auth_required" && !target) {
-    await parkCut(`stage cut by authentication required; no other allowed account; last: ${wait.text}`);
+    await parkCut(claudeReason
+      ? `stage cut by authentication required; Claude work stays on its account; last: ${wait.text}`
+      : `stage cut by authentication required; no other allowed account; last: ${wait.text}`);
     return true;
   }
   pipeline.stateDetail = providerWaitDetail(attempt, ports);
+  if (claudeReason) pipeline.stateDetail = `${claudeReason} ${pipeline.stateDetail}`;
   if (wait.limitOnly && exhaustedReset !== null) {
     pipeline.stateDetail += `; earliest reset ${new Date(exhaustedReset * 1000).toISOString()}`;
   }
@@ -4771,6 +5029,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
           ? { switchedAccountId: attempt.providerWait.accountId } : target ? { switchedAccountId: target } : {}) };
     }
     if (!configuredRetry) retry.accountId = target ?? attempt.accountId;
+    if (!configuredRetry && !target) keepClaudeAccount(attempt, retry, attempt.providerWait?.accountId ?? attempt.accountId);
   }
   pipeline.state = "running";
   pipeline.stateDetail = `relaunching after ${condition.label}; keeping uncommitted work`;
@@ -6369,6 +6628,8 @@ async function sendStageCommitRepair(
   }
   const producerIdentity = publication ? repairProducerIdentity(worker.attempt) : null;
   const publicationOperationId = attempt.publicationRepair?.operationId;
+  const text = publication ? await stagePublicationRepairText(pipeline, worker.stage, worker.attempt, attempt.publicationRepair!, ports.exec)
+    : stageCommitRepairText(stage, attempt, repair.detail, repair.paths);
   const deliveryEpoch = pipeline.delivery?.epoch;
   /* A false answer leaves the request owed: the next tick asks again under the
      same id inside the same wait. Only an outright refusal proves the surface
@@ -6392,8 +6653,7 @@ async function sendStageCommitRepair(
         && current.delivery.epoch === deliveryEpoch
         && unixMs(ports.now()) < unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
     } } : {}),
-    text: publication ? stagePublicationRepairText(worker.stage, worker.attempt, attempt.publicationRepair!)
-      : stageCommitRepairText(stage, attempt, repair.detail, repair.paths),
+    text,
     project: pipeline.project,
     cwd: pipeline.repoDir,
     ...(worker.attempt.startedAt ? { cohortAt: worker.attempt.startedAt } : {}),
@@ -6672,16 +6932,16 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   if (metadataRewrite && (!metadataPublishedSha || !/^[0-9a-f]{40}$/i.test(metadataPublishedSha)))
     return "metadata repair requires a verified published ancestor";
   recordSettledPublicationFailure(pipeline, attempt, ports);
+  const refusal = await publicationRefusalHandoff(pipeline, attempt, detail);
   if (pipeline.delivery) delete pipeline.delivery.operation;
   if (!metadataRewrite) pipeline.publishedCommit = null;
   // A repair of reviewed content re-enters the producer's normal pass edge,
   // carrying its activation so the existing review budgets remain authoritative.
   setCursorState(pipeline, worker.stage.id, "pending");
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
-  pipeline.cursor!.input = [worker.attempt.input,
+  pipeline.cursor!.input = publicationRepairInput(worker.attempt.input, [
     `Publication repair round ${round} of ${PUBLICATION_PRODUCER_REPAIR_LIMIT}. The previous attempt passed; its committed work is preserved at the accepted head.`,
-    "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:",
-    hookOutputForRepair(detail)].filter(Boolean).join("\n\n");
+    "Repair the following publication refusal using this stage's current instructions, commit the fix on this branch, then report the result:"], publicationRefusalText(refusal));
   recordHandLaunch(pipeline, actor, ports.now());
   const replacement = await newAttempt(pipeline, worker.stage, ports.now(), "unknown");
   if (!replacement) return "the publication repair producer run is missing";
@@ -6721,14 +6981,15 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   return before !== JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
 }
 
-function stagePublicationRepairText(stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>): string {
+async function stagePublicationRepairText(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>, exec: ExecPort): Promise<string> {
   const readOnly = attempt.effectiveRole.access !== "read-write";
   const changeInstructions = readOnly
     ? `Change only your declared outputs (${(attemptStage(stage, attempt).outputs ?? []).join(", ")}); leave them uncommitted for the controller. Do not stage, commit or push.`
     : `Fix the files named by the refusal. Preserve all work through ${shortId(repair.baseSha)} and leave the repair uncommitted for the controller. If a privacy refusal requires changing unpublished commit metadata, report that it needs a fresh attempt so the refused metadata can be replaced before publication.`;
-  return [
+  const refusal = await publicationRefusalHandoff(pipeline, { publicationRepair: repair }, repair.detail);
+  return composeStageMessage((printed) => [
     `Your work was accepted at ${shortId(repair.sha)}, and its publication was refused. Repair that refusal on this pipeline's current branch.`,
-    `What the publication attempt printed:\n${hookOutputForRepair(repair.detail)}`,
+    `What the publication attempt printed:\n${printed}`,
     repair.preserveTree
       ? "Keep the accepted tree intact. Once the environment is ready, finish the turn to retry publication. If recovery needs a source change, report it for fresh independent review."
       : changeInstructions,
@@ -6736,7 +6997,7 @@ function stagePublicationRepairText(stage: PipelineStage, attempt: PipelineStage
     "Never bypass the hook: no --no-verify, skip variable, hook path change or disabled check. This is the only publication repair turn; a second refusal parks with its cause.",
     "If you cannot repair it within your scope, end with the reason in this fenced block. stage_report is closed for the accepted stage:",
     '```json\n{"status":"fail","blocked":true,"blockedReason":"<why this refusal cannot be repaired>"}\n```',
-  ].join("\n\n");
+  ].join("\n\n"), "publication refusal", refusal, pipeline.worktreeDir, exec);
 }
 
 async function requestStagePublicationRepair(
@@ -7770,6 +8031,7 @@ async function retryOutOfMemoryStage(pipeline: Pipeline, stage: PipelineStage, a
   setCursorState(pipeline, stage.id, "pending");
   const retry = await newAttempt(pipeline, stage, ports.now(), "unknown");
   if (!retry) return;
+  keepClaudeAccount(attempt, retry);
   retry.input = renderOutOfMemoryRetryInput(attempt.input, attempt.n, kill);
   retry.memoryWait = { startedAt: ports.now(), rounds: 0, retryAfter: new Date(unixMs(ports.now()) + 60_000).toISOString(), budgetMs: MEMORY_WAIT_BUDGET.budgetMs, retryMaxMs: MEMORY_WAIT_BUDGET.retryMaxMs };
   ports.scheduleTick?.(60_000);
@@ -8201,6 +8463,7 @@ async function startReplacementAttempt(
     replacement.effectiveRole = structuredClone(attempt.effectiveRole);
     replacement.definition = attempt.definition ? structuredClone(attempt.definition) : attempt.definition;
   }
+  keepClaudeAccount(attempt, replacement);
   replacement.input = attempt.input;
   replacement.activatedBy = attempt.activatedBy ? { ...attempt.activatedBy } : null;
   const lastReport = cutAttemptReport(durable);
@@ -9807,7 +10070,7 @@ async function spawnCorrelatedRunStage(
       attempt.providerRecoveryBudget = { ...attempt.providerRecoveryBudget, tries: wait.tries,
         startedAt: providerBackoffStartedAt(attempt, ports.now()), engine,
         failedAccounts: [...new Set([...providerFailedAccountsOn(attempt, engine), ...(wait.failedAccounts ?? [])])] };
-      if (!attemptStage(stage, attempt).account) {
+      if (!attemptStage(stage, attempt).account && !claudeStaysOnAccount(engine)) {
         const unavailableIds = usageLimitsOn(attempt, engine)
           .filter(item => !providerAccountRecovered(pipeline, attempt, item.accountId, item.limitedAt ?? null, item.resetsAt, ports))
           .map(item => item.accountId).concat(providerSpentAccountsOn(pipeline, attempt, engine, ports), wait.failedAccounts ?? []);
@@ -10424,6 +10687,9 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     if (!attempt.suspension?.retryRequestedAt) return !!attempt.suspension;
     blocked = null; // Explicit retry reads the target's binding below; old evidence cannot select it.
   }
+  /* A Claude stage is not stopped to move off an account that looks used up:
+     it runs until the provider cuts it, and then waits on that account. */
+  if (!attempt.suspension && blocked === USAGE_GUARD_DETAIL && claudeStaysOnAccount(attempt.effectiveRole.engine)) return false;
   if (!attempt.suspension && !blocked) {
     // Headroom seen while a healthy replacement runs ends its predecessors'
     // holds now; a later tick may see only that reading aged (issue #3158).
@@ -10477,9 +10743,12 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const committedSwitch = attempt.runtimeSwitches?.findLast(item => item.phase === "committed");
   const recoveredPin = attempt.runtimeAccountPin !== undefined ? attempt.runtimeAccountPin
     : committedSwitch ? committedSwitch.to.accountPinned ? committedSwitch.to.accountId : null : null;
+  /* A Claude suspension that nobody retried by hand stays on its own account. */
+  const claudeOwn = !configuredRetry && claudeStaysOnAccount(engine) && engine === attempt.effectiveRole.engine
+    && blocked !== "the stage account left the project binding" ? attempt.accountId?.trim() || null : null;
   const requestedAccountId = configuredRetry
     ? replacement.account?.trim() || null
-    : recoveredPin?.trim() || null;
+    : recoveredPin?.trim() || claudeOwn;
   const preserveAccountPin = requestedAccountId !== null;
   const targetAttempt = (accountId: string): PipelineStageAttempt => ({ ...attempt, effectiveRole: replacement.effectiveRole, accountId });
   let resolution: ProjectSpawnResolution;
@@ -10686,6 +10955,218 @@ function priorWriterStopKey(pipeline: Pipeline, waitingStageId: string, attempt:
   return `prior-writer-stop-${digest}-${tryNumber}`;
 }
 
+/** A Codex Cloud builder's edits live only in its hosted container until they are saved (#4797). */
+function savesCloudDiff(stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
+  return attemptCloudRuntime(stage, attempt) === "codex-cloud" && attempt.effectiveRole.access === "read-write";
+}
+
+/** Neither a retry nor a background watcher can repair these receipts. */
+function cloudDiffRefusal(cloud: CloudStageAttempt): string | null {
+  if (cloud.save?.headChanged) return cloud.save.ended ?? "Codex Cloud reviewed head changed during export";
+  if (cloud.patch?.source === "provider-record" && (cloud.patch.applying || cloud.patch.applied)) {
+    return "Incomplete provider record may already be applied, reconcile the lane manually";
+  }
+  return null;
+}
+
+/** The attempt still owns this task: the same receipt at the same head, neither
+ * given up nor closed. A pause or a park keeps custody. */
+function cloudTaskCustody(lane: Pipeline | null, stageId: string, n: number, cloud: CloudStageAttempt): PipelineStageAttempt | null {
+  if (!lane || lane.state === "closed" || lane.closedAt || lane.hiddenAt || lane.cursor?.stageId !== stageId) return null;
+  const current = currentAttempt(lane, stageId), held = current?.cloud;
+  return current?.n === n && !current.historical && held?.taskId === cloud.taskId && held.headSha === cloud.headSha
+    && held.thread?.threadId === cloud.thread?.threadId && held.thread?.turnId === cloud.thread?.turnId
+    && held.branch === cloud.branch && held.environmentId === cloud.environmentId
+    && (!cloud.accountId || (held.accountId ?? current.accountId) === cloud.accountId)
+    && !held.submissionAbandoned && !held.fallback ? current : null;
+}
+
+/** The subscription that submitted the task, still allowed on this project. */
+function cloudTaskAccount(pipeline: Pipeline, attempt: PipelineStageAttempt, cloud: CloudStageAttempt, ports: PipelinePorts): AccountContext {
+  const accountId = cloud.accountId ?? attempt.accountId;
+  const pool = ports.allowedAccountIds?.(pipeline.project, "codex");
+  if (!accountId || pool && !pool.includes(accountId)) throw new HostedCloudError("Codex Cloud task account is not available to this project", "unavailable");
+  const request = { project: pipeline.project, requestedId: accountId, model: attempt.effectiveRole.model, requireCapacity: false };
+  const resolution = ports.resolveProjectSpawn?.("codex", request) ?? accountManager.resolveProjectSpawn("codex", request);
+  if (resolution.kind !== "available" || resolution.account.accountId !== accountId) throw new HostedCloudError(`Codex Cloud account ${resolution.kind}`, "unavailable");
+  return resolution.account;
+}
+
+/** Record something about a held task without moving the lane. */
+async function updateCloudTask(pipelineId: string, stageId: string, n: number, cloud: CloudStageAttempt,
+  update: (held: CloudStageAttempt) => boolean): Promise<boolean> {
+  return withControllerPipelineScope([pipelineId], () => withAllPipelineControllerMutation(async (lanes, persist) => {
+    const lane = lanes.find(item => item.id === pipelineId);
+    const current = cloudTaskCustody(lane ?? null, stageId, n, cloud);
+    if (!lane || !current?.cloud || !update(current.cloud)) return false;
+    await persist([lane]);
+    return true;
+  }, undefined, true));
+}
+
+function cloudDiffJournal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) {
+  return pendingCloudDiff(cloudPatchDirectory(pipeline, stage, attempt), JSON.stringify([
+    pipeline.id, stage.id, attempt.n, cloud.taskId, cloud.thread?.threadId, cloud.thread?.turnId,
+    cloud.accountId ?? attempt.accountId, cloud.environmentId, cloud.branch, cloud.headSha,
+  ]));
+}
+
+/** A restart can finish the local checkpoint even before the next provider
+ * read. A busy writer costs neither another export nor a remote refusal. */
+async function recoverCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  cloud: CloudStageAttempt, ports: PipelinePorts): Promise<boolean> {
+  const receipt = await cloudDiffJournal(pipeline, stage, attempt, cloud).read().catch(error => {
+    // Never promote a damaged receipt. A fresh verified export may still
+    // be possible, under the ordinary offline and refusal bounds.
+    console.error("[pipelines] cannot recover prepared cloud diff", pipeline.id, error);
+    return null;
+  });
+  if (!receipt) return false;
+  await saveCloudDiff(pipeline, stage, attempt, cloud, ports, receipt);
+  return true;
+}
+
+/** Export a finished turn's diff from its live container, verify it against the
+ * accepted head and keep it. Nothing is applied: the fence here is custody of
+ * the task, so a pause or a park during the export does not discard it. */
+async function saveCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt,
+  ports: PipelinePorts, prepared?: PreparedCloudDiff): Promise<PreparedCloudDiff["patch"] | null> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), CLOUD_SAVE_MAX_MS);
+  try {
+    const account = cloudTaskAccount(pipeline, attempt, cloud, ports);
+    const credentials = cloudAccountVersion(account);
+    const reader = pipelineRecordReader(pipeline.id);
+    const assertCurrent = () => {
+      if (abort.signal.aborted) throw new HostedCloudError("Codex Cloud operation timed out", "unavailable");
+      const current = cloudTaskCustody(reader.read(), stage.id, attempt.n, cloud);
+      if (!current || (current.cloud?.accountId ?? current.accountId) !== account.accountId || cloudDiffRefusal(current.cloud!))
+        throw new Error("Codex Cloud task custody was withdrawn");
+      if (cloudTaskAccount(pipeline, attempt, cloud, ports).home !== account.home
+        || cloudAccountVersion(account) !== credentials) throw new Error("Codex Cloud account credentials changed");
+    };
+    const journal = cloudDiffJournal(pipeline, stage, attempt, cloud);
+    if (!prepared) {
+      const access: CloudTaskAccess = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
+        environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
+      const diff = await boundedCloudCall(() => { assertCurrent(); return ports.cloudClient!.readDiff(access); }, abort.signal);
+      const patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), diff, cloud.headSha, pipeline.worktreeDir,
+        async (command, args, cwd, env, options) => ports.exec(command, args, cwd, env, { ...options, signal: abort.signal }),
+        assertCurrent, "Codex Cloud");
+      prepared = { patch, observed: cloud.observed! };
+      await journal.save(prepared, assertCurrent);
+    }
+    const { patch, observed } = prepared;
+    // The controller takes a zero-wait lease. Never sleep inside a mutation,
+    // and re-read custody and credentials after each asynchronous wait.
+    const deadline = performance.now() + 2_000;
+    for (let delay = 25; ; delay = Math.min(400, delay * 2)) {
+      assertCurrent();
+      try {
+        const saved = await updateCloudTask(pipeline.id, stage.id, attempt.n, cloud, held => {
+          assertCurrent();
+          if (hasCloudDiff(held)) return false;
+          held.observed = observed;
+          held.patch = structuredClone(patch);
+          delete held.save;
+          return true;
+        });
+        if (!saved) return null;
+        break;
+      } catch (error) {
+        if (!(error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError)) throw error;
+        if (performance.now() + delay > deadline) {
+          console.warn("[pipelines] cloud diff checkpoint busy, prepared receipt retained", pipeline.id);
+          return null;
+        }
+        await withViewerOperation("pipelines.controller-checkpoint", () => new Promise<void>(resolve => setTimeout(resolve, delay)));
+      }
+    }
+    await journal.clear().catch(error => console.warn("[pipelines] could not retire cloud diff receipt", error));
+    return patch;
+  } catch (error) {
+    if (abort.signal.aborted) throw new HostedCloudError("Codex Cloud diff export timed out", "unavailable");
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+/** What a collect says when the turn's diff could not be saved. */
+function unsavedCloudDiff(taskId: string, error: unknown): Error {
+  const cause = error instanceof Error ? error.message : "Codex Cloud operation failed";
+  const message = `Codex Cloud task ${taskId}: no diff of the finished turn was saved${error instanceof HostedEnvironmentOffline
+    ? " and its hosted container is offline, so its changes cannot be collected" : ""}. ${cause}`;
+  return error instanceof HostedCloudError ? new HostedCloudError(message, error.category, error.diagnostic) : new Error(message);
+}
+
+/** One failed export. A container the provider keeps reporting offline is gone,
+ * and a refusal that is not an outage will not change; an outage or a timeout is
+ * retried for as long as the window lasts. */
+function failedCloudSave(previous: CloudStageAttempt["save"], error: unknown, taskId: string, now: number,
+  completed = previous?.completed): NonNullable<CloudStageAttempt["save"]> {
+  const failures = (previous?.failures ?? 0) + 1;
+  const offline = error instanceof HostedEnvironmentOffline ? (previous?.offline ?? 0) + 1 : 0;
+  const outage = error instanceof HostedSessionTimeout || error instanceof HostedCloudError && error.category === "unavailable"
+    || error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
+  const refusals = (previous?.refusals ?? 0) + (offline || outage ? 0 : 1);
+  return { failures, nextAt: new Date(now + cloudSaveDelay(failures)).toISOString(), ...(completed ? { completed } : {}),
+    ...(offline ? { offline } : {}), ...(refusals ? { refusals } : {}),
+    ...(error instanceof HostedHeadChanged ? { headChanged: true as const } : {}),
+    ...(error instanceof HostedHeadChanged || offline >= CLOUD_SAVE_OFFLINE_LIMIT || refusals >= 5
+      ? { ended: hardenedRedact(unsavedCloudDiff(taskId, error).message).slice(0, 2000) } : {}) };
+}
+
+const CLOUD_SAVING_DETAIL = "Codex Cloud turn finished; saving its diff";
+
+/** A paused or parked lane runs no stage job, so its task is watched here until
+ * the turn ends and the diff is saved (#4797). It never advances the lane. */
+function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone: Promise<void>): void {
+  if (pipeline.state !== "paused" && pipeline.state !== "needs_decision") return;
+  const stage = currentStage(pipeline), attempt = stage && currentAttempt(pipeline, stage.id);
+  const cloud = attempt?.cloud;
+  if (stage?.kind !== "run" || !attempt || !cloud?.taskId || hasCloudDiff(cloud) || cloudDiffRefusal(cloud) || cloud.save?.ended || !ports.cloudClient
+    || !savesCloudDiff(stage, attempt) || !cloudTaskCustody(pipeline, stage.id, attempt.n, cloud)) return;
+  const now = unixMs(ports.now());
+  if (cloud.save && now < unixMs(cloud.save.nextAt) || now > unixMs(cloud.deadlineAt) + CLOUD_SAVE_WINDOW_MS) return;
+  const held = structuredClone(cloud), id = pipeline.id;
+  startPipelineControllerJob(id, async () => {
+    await phaseDone;
+    if (!cloudTaskCustody(pipelineRecordReader(id).read(), stage.id, attempt.n, held)) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (await recoverCloudDiff(pipeline, stage, attempt, held, ports)) return;
+      timer = setTimeout(() => abort.abort(), 30_000);
+      const account = cloudTaskAccount(pipeline, attempt, held, ports);
+      const assertCurrent = () => {
+        if (!cloudTaskCustody(pipelineRecordReader(id).read(), stage.id, attempt.n, held)) throw new Error("Codex Cloud task custody was withdrawn");
+      };
+      const observed = await boundedCloudCall(() => { assertCurrent(); return ports.cloudClient!.poll({ taskId: held.taskId!,
+        ...(held.thread ? { thread: structuredClone(held.thread) } : {}), environmentId: held.environmentId, branch: held.branch,
+        headSha: held.headSha, account, signal: abort.signal, assertCurrent }); }, abort.signal);
+      clearTimeout(timer); // Only the poll uses this deadline. The export has its own.
+      held.observed = { state: observed.state, at: ports.now() };
+      if (observed.state !== "pending") {
+        await saveCloudDiff(pipeline, stage, attempt, held, ports);
+        return;
+      }
+      await updateCloudTask(id, stage.id, attempt.n, held, current => {
+        current.observed = held.observed;
+        current.save = { failures: 0, nextAt: new Date(unixMs(ports.now()) + CLOUD_POLL_MAX_MS).toISOString() };
+        return true;
+      });
+    } catch (error) {
+      // A poll that outlasted its own deadline is an outage like any other.
+      const failure = abort.signal.aborted ? new HostedCloudError("Codex Cloud operation timed out", "unavailable") : error;
+      await updateCloudTask(id, stage.id, attempt.n, held, current => {
+        if (hasCloudDiff(current)) return false;
+        current.observed = held.observed;
+        current.save = failedCloudSave(current.save, failure, held.taskId!, unixMs(ports.now()));
+        return true;
+      });
+    } finally { clearTimeout(timer); }
+  }, async () => controllerPipelineVersionNow(id), "cloud-export");
+}
+
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
  * Only this attempt's unchanged durable cloud intent may consume its result. */
 function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, phaseDone?: Promise<void>): boolean {
@@ -10700,7 +11181,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     return !!lane && lane.cursor?.stageId === stageId && current?.n === n && !current.historical
       && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(original);
   };
-  return startPipelineControllerJob(id, async () => {
+  return startPipelineControllerJob(id, async (_wait, takeExportSlot) => {
     await phaseDone;
     let expected = original;
     const checkpoint = async (next: CloudStageAttempt, accountId?: string, receiptOnly = false): Promise<boolean> =>
@@ -10726,10 +11207,12 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     const reader = pipelineRecordReader(id);
     if (!same(reader.read())) return;
     const recovering = runtime === "claude-cloud" && original.phase === "submitting";
-    const remaining = recovering ? CLAUDE_SUBMISSION_RECOVERY_MS : unixMs(original.deadlineAt) - unixMs(ports.now());
+    const remaining = recovering ? CLAUDE_SUBMISSION_RECOVERY_MS : cloudWaitLimit(original) - unixMs(ports.now());
     const abort = new AbortController();
     const submitting = !original.taskId;
-    const timer = setTimeout(() => abort.abort(), Math.max(1, recovering ? Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining) : submitting ? remaining : Math.min(30_000, remaining)));
+    // A held Codex task is read in full even past its deadline (#4773).
+    const observing = runtime === "codex-cloud" && !submitting;
+    let timer = setTimeout(() => abort.abort(), Math.max(1, recovering ? Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining) : submitting ? remaining : observing ? 30_000 : Math.min(30_000, remaining)));
     const execute: ExecPort = async (command, args, cwd, env, options) => {
       const current = reader.read();
       if (!sameCloudIntent(current, stageId, n, expected, authority) || abort.signal.aborted) throw new Error(`${label} operation superseded or timed out`);
@@ -10739,7 +11222,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     let submissionDispatched = false;
     let recordConnectFailure: ((code: NonNullable<CloudSubmissionNotStartedError["environmentFailure"]>) => Promise<void>) | undefined;
     try {
-      if (remaining <= 0) throw new Error(`${label} stage timed out`);
+      if (observing && savesCloudDiff(stage, attempt) && !hasCloudDiff(original)
+        && await recoverCloudDiff(pipeline, stage, attempt, original, ports)) return;
+      if (remaining <= 0 && !observing) throw new Error(`${label} stage timed out`);
       if (recovering) {
         cloud.submissionRecovery = { state: "running", deadlineAt: new Date(unixMs(ports.now()) + Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining)).toISOString() };
         if (!await checkpoint(cloud)) return;
@@ -10968,32 +11453,70 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           if (cloud.model && !modelMatches(cloud.model)) throw new Error(`${label} resolved model differs from the explicit stage model`);
         }
         cloud.phase = "polling"; cloud.nextPollAt = ports.now();
+        // The turn runs on the provider from here, so its limit starts now (#4773).
+        if (runtime === "codex-cloud") cloud.deadlineAt = new Date(unixMs(ports.now()) + CLOUD_CODEX_TURN_LIMIT_MS).toISOString();
         assertCurrent();
       } else {
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
           environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
         const observed = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.poll(access); }, abort.signal));
         assertCurrent();
+        if (runtime === "codex-cloud") cloud.observed = { state: observed.state, at: ports.now() };
         cloud.model = observed.model ?? cloud.model;
         if (cloud.model && !modelMatches(cloud.model)) throw new Error(`${label} task model differs from the explicit stage model`);
+        // Save the finished turn's diff before anything else can refuse: the
+        // container that holds it does not outlive the turn for long (#4797).
+        const saves = savesCloudDiff(stage, attempt);
+        let unsaved: unknown;
+        if (observed.state !== "pending" && saves && !hasCloudDiff(cloud)) {
+          if (!takeExportSlot()) { ports.scheduleTick?.(1000); return; }
+          clearTimeout(timer);
+          try {
+            const patch = await saveCloudDiff(pipeline, stage, attempt, cloud, ports);
+            if (!patch) return;
+            cloud.patch = structuredClone(patch); expected = { ...expected, observed: cloud.observed, patch };
+            delete cloud.save; delete expected.save;
+          } catch (error) {
+            unsaved = error;
+            cloud.save = failedCloudSave(cloud.save, error, cloud.taskId!, unixMs(ports.now()), observed.state === "completed" ? true : undefined);
+          }
+          if (cloud.save?.headChanged) throw unsavedCloudDiff(cloud.taskId!, unsaved);
+          timer = setTimeout(() => abort.abort(), 30_000);
+          assertCurrent();
+        }
         if (observed.state === "failed") { cloud.phase = "failed"; cloud.fallbackEligible = true; cloud.failureConfirmed = true; cloud.error = hardenedRedact(observed.error).slice(0, 2000); }
         else if (observed.state === "completed") {
-          const final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
-          assertCurrent();
-          cloud.model = final.model;
-          if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
+          // A retry that already holds the agent's final message keeps it: the
+          // thread record is read once (#4797).
+          const held = cloud.result;
+          let final: Awaited<ReturnType<CloudStageClient["readFinalMessage"]>> | undefined;
+          if (!held) {
+            final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
+            assertCurrent();
+            cloud.model = final.model;
+            if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
+          }
           const head = await currentPipelineBranchHead(pipeline, execute);
           const remote = await currentPipelineRemoteBranchHead(pipeline, execute);
           if (!head.ok || head.sha !== cloud.headSha || !remote.ok || remote.sha !== cloud.headSha) {
             throw new Error(`${label} reviewed head moved before completion`);
           }
           assertCurrent();
-          if (Buffer.byteLength(final.message, "utf8") > 1024 * 1024) throw new Error(`${label} final message exceeded its byte limit`);
-          const message = hardenedRedact(final.message);
-          const parsed = parsePipelineStageVerdict(message);
-          cloud.phase = "completed";
-          cloud.result = parsed ?? { failureReason: pipelineStageVerdictRejectionReason(message), output: "" };
-          if (bound.effectiveRole.access === "read-write" && parsed && !("failureReason" in parsed)) {
+          if (final) {
+            if (Buffer.byteLength(final.message, "utf8") > 1024 * 1024) throw new Error(`${label} final message exceeded its byte limit`);
+            const message = hardenedRedact(final.message);
+            const parsed = parsePipelineStageVerdict(message);
+            cloud.result = parsed ?? { failureReason: pipelineStageVerdictRejectionReason(message), output: "" };
+          }
+          // A finished turn waits for its export: the container still holds the work.
+          const retrying = saves && !hasCloudDiff(cloud) && !cloud.save?.ended;
+          cloud.phase = retrying ? "polling" : "completed";
+          if (retrying) cloud.nextPollAt = cloud.save!.nextAt;
+          else if (bound.effectiveRole.access === "read-write" && !hasCloudDiff(cloud) && cloud.result && !("failureReason" in cloud.result)) {
+            if (cloud.patch?.source === "provider-record") {
+              throw new Error(`Codex Cloud task ${cloud.taskId}: incomplete provider record, reconcile the changes manually. ${cloud.save?.ended ?? ""}`);
+            }
+            if (saves) throw unsavedCloudDiff(cloud.taskId!, unsaved);
             const patch = await boundedCloudCall(() => { assertCurrent(); return client.readDiff(access); }, abort.signal);
             assertCurrent();
             cloud.patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), patch, cloud.headSha,
@@ -11003,9 +11526,18 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         } else {
           cloud.nextPollAt = new Date(unixMs(ports.now()) + cloudPollDelay(cloud.polls)).toISOString();
           cloud.polls += 1;
+          delete cloud.save;
         }
       }
-      if (cloud.phase !== "failed" && unixMs(ports.now()) >= unixMs(cloud.deadlineAt)) throw new Error(`${label} stage timed out`);
+      // A turn collected in full is not discarded for how long collecting took.
+      // Only consecutive failed reads of a Codex task count against it (#4773).
+      if (runtime === "codex-cloud") delete cloud.failures;
+      if (cloud.phase !== "failed" && cloud.phase !== "completed" && unixMs(ports.now()) >= cloudWaitLimit(cloud)) {
+        if (runtime !== "codex-cloud" || !cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
+        // The read answered, so this is no failed round: park the record as it stands (#4773).
+        cloud.phase = "failed"; cloud.fallbackEligible = false;
+        cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote task ${cloud.taskId} may still be running. retry-stage observes the same task again`;
+      }
       if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; }
       await checkpoint(cloud);
     } catch (error) {
@@ -11026,14 +11558,30 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       const ambiguousSubmission = cloud.submissionUnresolved === true;
       // Read-only transport retries reuse the task receipt. Never replay an
       // ambiguous submit. Three durable failures exhaust the retry budget.
-      cloud.failures = Math.min(3, (cloud.failures ?? 0) + 1);
-      const retry = unavailable && error.category === "unavailable"
-        && (expected.phase !== "submitting" || error instanceof CloudSubmissionNotStartedError)
-        && cloud.failures < 3 && !abort.signal.aborted;
+      // Counted from the durable record: the success path above clears the count before its own checkpoint.
+      cloud.failures = Math.min(3, (original.failures ?? 0) + 1);
+      const outage = unavailable && error.category === "unavailable";
+      // A Codex task with a receipt can always be read again. An aborted read, a
+      // session deadline or this controller's own store moving under the job
+      // says nothing about the remote turn (#4773).
+      const held = runtime === "codex-cloud" && !!cloud.taskId;
+      const contended = runtime === "codex-cloud" && (error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError);
+      const retry = cloud.failures < 3 && (held
+        ? outage || contended || abort.signal.aborted || error instanceof HostedSessionTimeout
+        : contended && !submissionDispatched
+          || outage && (expected.phase !== "submitting" || error instanceof CloudSubmissionNotStartedError) && !abort.signal.aborted);
       if (recovering && cloud.submissionRecovery) cloud.submissionRecovery.state = "unknown";
+      // A failed round backs the diff watcher off too, so a park is not followed by an immediate replay.
+      if (cloud.taskId && !hasCloudDiff(cloud) && !cloud.save?.ended && savesCloudDiff(stage, attempt)) {
+        const failures = (cloud.save?.failures ?? 0) + 1;
+        cloud.save = { ...cloud.save, failures, nextAt: new Date(unixMs(ports.now()) + cloudSaveDelay(failures)).toISOString() };
+      }
       const recoverNext = runtime === "claude-cloud" && ambiguousSubmission && !cloud.submissionRecovery;
-      await checkpoint({ ...cloud, phase: recoverNext ? "submitting" : retry ? original.phase : "failed",
-        nextPollAt: retry ? new Date(unixMs(ports.now()) + cloudPollDelay(cloud.failures - 1)).toISOString() : cloud.nextPollAt,
+      // An outage while a finished turn's export is outstanding says nothing about the turn.
+      const exporting = !!cloud.save?.completed && !cloud.save.ended && !hasCloudDiff(cloud)
+        && (abort.signal.aborted || outage || contended || error instanceof HostedSessionTimeout);
+      await checkpoint({ ...cloud, phase: recoverNext ? "submitting" : retry || exporting ? (held ? "polling" : original.phase) : "failed",
+        nextPollAt: exporting ? cloud.save!.nextAt : retry ? new Date(unixMs(ports.now()) + (held ? cloudObserveRetryDelay(cloud.failures) : cloudPollDelay(cloud.failures - 1))).toISOString() : cloud.nextPollAt,
         fallbackEligible: !cloud.taskId && !ambiguousSubmission && cloud.submissionUnresolved === false
           && (unavailable || abort.signal.aborted || detail === `${label} stage timed out`),
         error: recovering ? "Claude Cloud submission could not be reconciled within its bound; outcome remains unknown. Use resolve-decision with a reason or override-stage runtime=local then retry-stage"
@@ -11219,6 +11767,14 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     cloud.headSha = acceptedSkipHead;
   }
   if (cloud.phase === "failed") return cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed) ? fallback(cloud.error ?? `${label} task failed`) : reject(cloud.error ?? `${label} task failed`);
+  const refusal = cloudDiffRefusal(cloud);
+  if (refusal) return reject(refusal);
+  if (cloud.phase === "completed" && cloud.patch?.source === "provider-record") {
+    // Resume an installed build between preparation and settlement.
+    cloud.phase = "polling";
+    cloud.nextPollAt = ports.now();
+    await persist();
+  }
   if (cloud.phase === "completed" && cloud.result) {
     if (pipeline.lastPassedCommit !== cloud.headSha) return reject(`${label} reviewed head moved before settlement`);
     if (bound.effectiveRole.access === "read-write" && !("failureReason" in cloud.result)) {
@@ -11241,7 +11797,11 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
           pipeline.worktreeDir, ports.exec, assertCurrent, persist, label);
         assertCurrent();
       }
-      catch (error) { return reject(hardenedRedact(error instanceof Error ? error.message : `${label} diff application failed`)); }
+      catch (error) {
+        // The apply is durable and re-entrant: a moved store snapshot defers it to the next pass (#4773).
+        if (error instanceof StateSnapshotChangedError) throw error;
+        return reject(hardenedRedact(error instanceof Error ? error.message : `${label} diff application failed`));
+      }
     }
     await settleStageVerdict(pipeline, stage, attempt, cloud.result, ports, persist); return;
   }
@@ -11256,12 +11816,21 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     if (!startCloudStageJob(pipeline, stage, attempt, ports.cloudJobContext?.ports ?? ports, ports.cloudJobContext?.phaseDone)) ports.scheduleTick?.(1000);
     return;
   }
-  if (unixMs(ports.now()) >= unixMs(cloud.deadlineAt)) {
+  const limit = cloudWaitLimit(cloud);
+  const saving = cloud.save?.completed && !hasCloudDiff(cloud) ? `${CLOUD_SAVING_DETAIL} (task ${cloud.taskId}, ${cloud.save.failures} failed exports)` : null;
+  if (saving ? pipeline.stateDetail !== saving : pipeline.stateDetail?.startsWith(CLOUD_SAVING_DETAIL)) {
+    pipeline.stateDetail = saving; await persist();
+  }
+  // A held Codex task is read once more however late, so a finished turn is
+  // collected. Only an answer that it still runs, or failed reads, park it (#4773).
+  const readsLate = runtime === "codex-cloud" && !!cloud.taskId && !saving;
+  if (unixMs(ports.now()) >= limit && !readsLate) {
+    if (saving) return reject(unsavedCloudDiff(cloud.taskId!, new Error("The export did not succeed within its window")).message);
     if (cloud.taskId) return reject(`${label} stage timed out; remote execution is unresolved, retry to reconcile the original task`);
     return fallback(`${label} stage timed out before submission`);
   }
   const delay = unixMs(cloud.nextPollAt) - unixMs(ports.now());
-  if (delay > 0) { ports.scheduleTick?.(Math.min(delay, unixMs(cloud.deadlineAt) - unixMs(ports.now()))); return; }
+  if (delay > 0) { ports.scheduleTick?.(unixMs(ports.now()) < limit ? Math.min(delay, limit - unixMs(ports.now())) : delay); return; }
   if (!startCloudStageJob(pipeline, stage, attempt, ports.cloudJobContext?.ports ?? ports, ports.cloudJobContext?.phaseDone)) ports.scheduleTick?.(1000);
 }
 
@@ -11388,32 +11957,33 @@ async function tickRunStage(
        since it was created is checked against that engine, and only limits
        hit on that engine exclude its accounts. */
     const engine = attempt.definition ? attempt.effectiveRole.engine : stage.effectiveRole.engine;
+    // A refusal before reservation records the first launch's admitted target
+    // with no turn or recovery action. Keep its stale pool excluded through
+    // both reads. Relaunches carry actionAt or the retained Claude account.
+    const claudeLaunchTarget = claudeStaysOnAccount(engine) && !attempt.claudeAccountKept
+      && attempt.providerWait?.turnTs === 0 && !attempt.providerWait.actionAt
+      && !attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
+      ? providerTargetAccountOn(attempt, engine) : undefined;
     const usageLimitedAccounts = usageLimitsOn(attempt, engine);
     if (usageLimitedAccounts.length > 0) {
       // Quota history survives a later capacity cut. Its pending relaunch must
       // retain that cut's source, even after another account's quota resets.
       const capacitySource = attempt.providerWait && modelCapacity(attempt.providerWait.condition)
         ? attempt.providerWait.accountId : null;
-      const requestedId = attemptStage(stage, attempt).account ?? capacitySource;
-      const unavailableIds = usageLimitedAccounts
+      const latestLimited = usageLimitedAccounts.at(-1)!;
+      /* A Claude retry returns to the account it was limited on, and waits
+         there; only an account a person set on the stage overrides that. */
+      const claudeSource = claudeStaysOnAccount(engine) && !claudeLaunchTarget ? latestLimited.accountId : null;
+      const requestedId = attemptStage(stage, attempt).account ?? capacitySource ?? claudeLaunchTarget ?? claudeSource;
+      const unavailableIds = claudeSource ? [] : usageLimitedAccounts
         .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
         .map((limited) => limited.accountId).concat(providerPendingSpentAccountsOn(pipeline, attempt, engine, ports));
-      const latestLimited = usageLimitedAccounts.at(-1)!;
       const accountLabel = ports.accountLabel?.(engine, latestLimited.accountId) ?? latestLimited.accountId;
       let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
       try {
         const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
-        resolution = ports.resolveProjectSpawn?.(engine, {
-          project: pipeline.project,
-          model,
-          requestedId,
-          unavailableIds,
-        }) ?? accountManager.resolveProjectSpawn(engine, {
-          project: pipeline.project,
-          model,
-          requestedId,
-          unavailableIds,
-        });
+        const request = { project: pipeline.project, model, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
+        resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         if (await holdCapacityAdmission(pipeline, stage, attempt, `account capacity lookup unavailable; last: ${redactBounded(reason, 300)}`, ports, persist)) return;
@@ -11422,7 +11992,7 @@ async function tickRunStage(
         return;
       }
       if (resolution.kind !== "available" || unavailableIds.includes(resolution.account.accountId)
-        || capacitySource && resolution.account.accountId !== requestedId) {
+        || (capacitySource || claudeLaunchTarget || claudeSource) && resolution.account.accountId !== requestedId) {
         if (await holdCapacityAdmission(pipeline, stage, attempt, "waiting for capacity source admission", ports, persist)) return;
         const resetCandidates = [
           ...usageLimitedAccounts.map((limited) => limited.resetsAt),
@@ -11449,6 +12019,9 @@ async function tickRunStage(
         const delay = untilReset > 0 ? Math.min(15 * 60_000, untilReset) : 15 * 60_000;
         attempt.providerWait.resumeAt = new Date(unixMs(activationNow) + delay).toISOString();
         pipeline.stateDetail = `waiting for ${condition.label} on account ${accountLabel}${untilReset > 0 ? ` to reset at ${new Date(resetsAt! * 1_000).toISOString()}` : ""}; next try at ${attempt.providerWait.resumeAt}`;
+        if (claudeSource && requestedId === claudeSource) {
+          pipeline.stateDetail = `${askClaudeAccountDecision(pipeline, stage, attempt, claudeSource, "limit", resetsAt, ports)} ${pipeline.stateDetail}`;
+        }
         ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
         ports.scheduleTick?.(delay);
         return;
@@ -11558,15 +12131,19 @@ async function tickRunStage(
       /* The retried attempt supersedes its predecessor's round (issue #383):
          the prior attempt of the SAME stage that carries a conversation. */
       const priorAttempt = runFor(pipeline, stage.id)?.attempts.filter((candidate) => !candidate.historical).at(-2) ?? null;
+      /* An automatic Claude relaunch (after a cut, a lost host or a restart)
+         starts on the account it kept; a fresh or explicitly retried attempt
+         is placed by launch-time selection. */
+      const claudeRetryAccount = claudeStaysOnAccount(attempt.effectiveRole.engine) ? attempt.claudeAccountKept ?? null : null;
       const spawnInput: Parameters<PipelinePorts["spawnAgent"]>[0] = {
         role: attempt.effectiveRole,
         runtimeProfile: pipelineStageRuntimeProfile(bound),
         cwd: pipeline.worktreeDir,
         project: pipeline.project,
-        requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? null,
+        requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? claudeRetryAccount ?? null,
         requireAccountCapacity: Boolean(providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
-        ...(!bound.account && providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ? { accountChosenAutomatically: true } : {}),
-        unavailableAccountIds: [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
+        ...(!bound.account && (providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || claudeRetryAccount) ? { accountChosenAutomatically: true } : {}),
+        unavailableAccountIds: claudeStaysOnAccount(attempt.effectiveRole.engine) && !claudeLaunchTarget ? [] : [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
           .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
           .map((limited) => limited.accountId).concat(((attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === attempt.effectiveRole.engine
             ? attempt.providerWait?.failedAccounts ?? [] : [])
@@ -13001,10 +13578,23 @@ function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage,
     ])].filter(id => !recovered(id));
     const pinned = attemptAccountPin(stage, attempt)?.trim();
     if (pinned && unavailableIds.includes(pinned)) return null;
+    const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
+    if (claudeStaysOnAccount(engine)) {
+      /* A parked Claude stage comes back only on its own account once that
+         account proves it recovered, or on an account a person set on the
+         stage. Its scheduled retry at the reset covers the rest. */
+      const own = pinned || wait.accountId;
+      if (!own || own === wait.accountId && unavailableIds.includes(own)) return null;
+      if (condition === "usage_limit" && own === wait.accountId && wait.resetsAt !== null
+        && wait.resetsAt * 1_000 + 60_000 <= unixMs(ports.now())) return null;
+      const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
+        project: pipeline.project, model: attempt.effectiveRole.model, requestedId: own, requireCapacity: true,
+      });
+      return resolution.kind === "available" && resolution.account.accountId === own && (!allowed || allowed.includes(own)) ? own : null;
+    }
     const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
       project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
     });
-    const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
     return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
       && (!allowed || allowed.includes(resolution.account.accountId))
       && (!pinned || pinned === resolution.account.accountId)
@@ -13043,7 +13633,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
       let failedAccounts: string[] = [];
       try {
         if (pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList())) return false;
-        const pinned = attemptAccountPin(stage, attempt)?.trim();
+        const pinned = attemptAccountPin(stage, attempt)?.trim() || (claudeStaysOnAccount(engine) ? attempt.claudeAccountKept : undefined);
         failedAccounts = authRefusal && attempt.accountId
           && ports.accountRecovered?.(engine, attempt.accountId, cutAt, attempt.effectiveRole.model, "auth_required") !== true
           ? [attempt.accountId] : [];
@@ -13231,6 +13821,9 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
           turnTs: 0, tries: 0, startedAt: ports.now(), resumeAt: ports.now(), actionAt: ports.now() };
       }
     }
+    /* A Claude retry with no chosen target returns to the account it was cut
+       on; launch-time selection never places it elsewhere. */
+    if (!target) keepClaudeAccount(attempt, next, wait.accountId ?? attempt.accountId);
   }
   await clearEngineTaskNote(pipeline);
   await persist();
@@ -13400,6 +13993,38 @@ function isRuntimeHostUnavailableSpawnFailure(failure: string): boolean {
 }
 
 /**
+ * What the durable delivery record says about a launch's first message, read
+ * from the same record `message_receipt` answers from. The spawn receipt can
+ * settle `failed` (for example on write-lock contention) after the message was
+ * delivered, so its state alone never proves that no agent ran.
+ *
+ * `arrived`: delivered, or still open and able to arrive. Nothing may retire,
+ * relaunch or count that launch as unstarted inside its attempt.
+ * `uncertain`: settled failed with duplicate risk. Only a failure class whose
+ * own journal proof establishes non-execution may replace it.
+ * `clear`: no record, or a failure the record proves never executed.
+ */
+type FirstMessageBound = { kind: "arrived" | "uncertain" | "clear"; receipt: SendReceipt | null };
+
+function firstMessageBound(ports: PipelinePorts, launchId: string): FirstMessageBound {
+  const receipt = ports.firstMessageDelivery?.(launchId) ?? null;
+  if (!receipt) return { kind: "clear", receipt };
+  if (receipt.state === "delivered" || receipt.state === "in-flight") return { kind: "arrived", receipt };
+  return { kind: receipt.duplicateRisk ? "uncertain" : "clear", receipt };
+}
+
+function firstMessageDeliveryLabel(receipt: SendReceipt): string {
+  return receipt.state === "failed" ? "failed with duplicate risk" : receipt.state;
+}
+
+/** The park a launch keeps when its first message may have reached its agent. */
+function deliveredLaunchParkDetail(launchId: string, receipt: SendReceipt): string {
+  return `stage first message may have reached its agent: delivery record for spawn_message_${launchId} answers ${firstMessageDeliveryLabel(receipt)}; `
+    + "the launch is retained and never relaunched inside this attempt. Once that agent has stopped, "
+    + "retry-stage (by the lane creator, the project seat or the operator) starts a fresh attempt on the preserved worktree; no resend";
+}
+
+/**
  * Retires a launch whose receipt settled `failed` and books the bounded wait
  * before the same attempt reserves a fresh one (#1678). The receipt is the only
  * authority consulted: it is the spawn layer's own retry-safe verdict, written
@@ -13427,6 +14052,23 @@ async function deferRetiredLaunchRetry(
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
   const fencedFirstMessage = failure === SEND_LOST_REASON;
+  const prepublicationInterruption = isPrepublicationSpawnFailure(failure);
+  const unverifiedDelivery = isUnverifiedDeliverySpawnFailure(failure);
+  /* The delivery record decides before any stop, claim or retirement, and
+     again after every await. A failure class with its own journal proof of
+     non-execution may still replace an uncertain record; nothing replaces a
+     delivered or open one. */
+  const arrivedBound = (): FirstMessageBound | null => {
+    const bound = firstMessageBound(ports, receipt.launchId);
+    return bound.kind === "arrived"
+      || bound.kind === "uncertain" && !fencedFirstMessage && !prepublicationInterruption && !unverifiedDelivery ? bound : null;
+  };
+  const keepArrived = async (bound: FirstMessageBound): Promise<"waiting"> => {
+    await park(pipeline, deliveredLaunchParkDetail(receipt.launchId, bound.receipt!), attempt);
+    return "waiting";
+  };
+  const arrivedFirst = arrivedBound();
+  if (arrivedFirst) return keepArrived(arrivedFirst);
   const claimId = `${pipeline.id}:${stage.id}:${receipt.launchId}`;
   const control = activationFence(findPipelineRecord(pipeline.id) ?? pipeline);
   const eligible = () => {
@@ -13451,12 +14093,10 @@ async function deferRetiredLaunchRetry(
     if (!await fencedRetrySafe()) return "delivered";
     if ((attempt.fencedMessageRetries ?? 0) >= FENCED_MESSAGE_RETRY_DELAYS_MS.length) return "exhausted";
   }
-  const prepublicationInterruption = isPrepublicationSpawnFailure(failure);
   const writerRefusal = isLaunchWriterRefusal(failure);
   if (writerRefusal && (attempt.spawnWriterRetried || attempt.retiredLaunches?.some(launch => isLaunchWriterRefusal(launch.error)))) {
     return "exhausted";
   }
-  const unverifiedDelivery = isUnverifiedDeliverySpawnFailure(failure);
   const safeToReplace = async () => {
     try { return eligible() && await ports.unpublishedLaunchRetrySafe?.(receipt.launchId) === true && eligible(); }
     catch (error) {
@@ -13485,6 +14125,8 @@ async function deferRetiredLaunchRetry(
     return "waiting";
   }
   if (claim !== "claimed" || !eligible()) return "settled";
+  const arrivedAfterClaim = arrivedBound();
+  if (arrivedAfterClaim) return keepArrived(arrivedAfterClaim);
   if (fencedFirstMessage && !await fencedRetrySafe()) return "delivered";
   const currentReceipt = ports.spawnReceipt(receipt.launchId);
   if (!currentReceipt || currentReceipt.state !== "failed" || currentReceipt.launchId !== receipt.launchId
@@ -13565,6 +14207,10 @@ async function deferRetiredLaunchRetry(
       return "waiting";
     }
   }
+  // Final guard after the last await: a delivery that landed while the host
+  // was stopped or the history was reconciled keeps the launch.
+  const arrivedBeforeRetirement = arrivedBound();
+  if (arrivedBeforeRetirement) return keepArrived(arrivedBeforeRetirement);
   const retired = attempt.retiredLaunches ?? [];
   if (!retired.some(launch => launch.launchId === receipt.launchId)) retired.push({
     launchId: receipt.launchId,
@@ -15463,6 +16109,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         if (scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));
         const lanePorts = controllerSnapshotPorts(controllerPorts, () => assertCurrent(pipeline));
+        watchHeldCloudTask(pipeline, ports, phaseDone);
         // Legacy finished lanes can predate delivery custody. Their host proof
         // is independent of publication admission and must still converge.
         if (publishesRemoteBranch(pipeline) && !pipeline.delivery) {
@@ -17812,9 +18459,14 @@ async function resolveDecision(
   // Custody refused before completion. Retire it only after the producer checks
   // above, so its decision successor can follow the durable receipt lineage.
   if (custodyDecision) attempt.completedAt ??= decision.at;
+  // The record keeps the bounded question. The attempt that acts on the answer
+  // gets the newest refusal whole, read before its operation is dropped below.
+  const refused = publicationDecision && !custodyDecision ? await publicationRefusalHandoff(pipeline, attempt, decision.question) : null;
   // Keep the original report and worktree. A fresh identity owns the continuation.
   setCursorState(pipeline, stage.id, "pending");
-  pipeline.cursor!.input = renderDecisionInput(attempt.input, decision);
+  pipeline.cursor!.input = refused?.refused
+    ? renderDecisionInput(withoutPublicationRefusals(attempt.input), { ...decision, question: publicationDecisionQuestion(decision.question, refused) })
+    : renderDecisionInput(attempt.input, decision);
   recordHandLaunch(pipeline, actor, decision.at);
   const next = (await newAttempt(pipeline, stage, ports.now()))!;
   next.accounting!.repeatReason = req.repeatReason ?? "unknown";
@@ -19035,6 +19687,18 @@ async function applyPipelinePatch(
         }
       }
       const terminalCloudRejection = attempt ? terminalCloudResultRejected(attempt) : false;
+      // The operator moved the stage off the runtime this attempt is bound to
+      // (override-stage). A known cloud task keeps custody only for the runtime
+      // that owns it, so an explicit retry on another runtime gives it up: the
+      // remote task is recorded as abandoned, its result is ignored, and the
+      // retry starts a new attempt on the stage's current runtime (#4797).
+      if (stage && attempt?.cloud?.taskId && !attempt.cloud.submissionAbandoned && !attempt.cloud.fallback && !attempt.verdict
+        && pipeline.state === "needs_decision" && !terminalCloudRejection
+        && (stage.runtime ?? "local") !== attemptCloudRuntime(stage, attempt)) {
+        const was = cloudLabel(attemptCloudRuntime(stage, attempt));
+        attempt.cloud.submissionAbandoned = { at: ports.now(),
+          reason: `Explicit retry on the ${stage.runtime ?? "local"} runtime; the ${was} task ${attempt.cloud.taskId} is abandoned and its result is ignored` };
+      }
       // A failed read or expired observation budget never releases Cloud
       // execution custody. Retry the original receipt, without a new attempt,
       // worktree reset, account rotation or paid submission. A completed result
@@ -19049,11 +19713,13 @@ async function applyPipelinePatch(
           return { error: `${cloudLabel(attemptCloudRuntime(stage, attempt))} submission outcome unknown; reconcile remote execution before retrying`, status: 409 };
         }
         if (cloud.taskId) {
-          cloud.phase = cloud.result && (attempt.effectiveRole.access === "read-only" || cloud.patch) ? "completed" : "polling";
+          const refusal = cloudDiffRefusal(cloud);
+          if (refusal) return { error: refusal, status: 409 };
+          cloud.phase = cloud.result && (attempt.effectiveRole.access === "read-only" || hasCloudDiff(cloud)) ? "completed" : "polling";
           cloud.failures = 0;
-          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudStageDeadlineMs(attemptCloudRuntime(stage, attempt), attempt.effectiveRole.access)).toISOString();
+          cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudTaskDeadlineMs(attemptCloudRuntime(stage, attempt), attempt.effectiveRole.access)).toISOString();
           cloud.nextPollAt = ports.now();
-          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed;
+          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.save;
           attempt.state = "running"; attempt.error = null; attempt.completedAt = null;
           setCursorState(pipeline, stage.id, "running");
           pipeline.state = "running"; pipeline.stateDetail = null;
@@ -19084,6 +19750,12 @@ async function applyPipelinePatch(
         }
         if (attempt.launchId) await persist();
       }
+      if (stage && attempt) {
+        // Before every no-dispatch path: a delivered launch can never prove
+        // that no dispatch began, so only this release can retry it.
+        const released = await releaseDeliveredStageAttempt(pipeline, stage, attempt, ports, actor, req.repeatReason, persist, assertAuthority);
+        if (released) return released;
+      }
       const launchToRetry = stage?.kind === "run" && attempt?.launchId && pipeline.state === "needs_decision"
         ? ports.spawnReceipt(attempt.launchId) : null;
       const boundSpawnRetry = stage?.kind === "run" && attempt?.launchId && !attempt.report && !attempt.verdict
@@ -19107,7 +19779,10 @@ async function applyPipelinePatch(
         }
         if (storedCalls === undefined && attempt.spawnCalls !== undefined) await persist();
       }
-      if (!unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict && ["running", "needs_decision"].includes(pipeline.state)
+      // A released cloud-only task never had a local host to suspend or recover.
+      const releasedCloudOnly = attempt?.cloud?.submissionAbandoned && !attempt.cloud.fallback
+        && !attempt.launchId && !attempt.conversationId && !attempt.sessionId && !attempt.agentPath && !attempt.paneId;
+      if (!releasedCloudOnly && !unreservedSpawnRetry && stage?.kind === "run" && attempt && !terminalCloudRejection && !attempt.report && !attempt.verdict && ["running", "needs_decision"].includes(pipeline.state)
         && (attempt.suspension || stageAccountBlocked(pipeline, attempt, ports))) {
         if (attempt.state === "failed" && attempt.suspension) {
           const { conversationId, launchId } = attempt;
@@ -19368,13 +20043,13 @@ async function applyPipelinePatch(
             return { error: "the publication is still settling", status: 409 };
           }
           recordSettledPublicationFailure(pipeline, attempt, ports);
+          const refusal = await publicationRefusalHandoff(pipeline, attempt, repair.detail);
           if (pipeline.delivery) delete pipeline.delivery.operation;
           pipeline.publishedCommit = null;
           setCursorState(pipeline, stage.id, "pending");
-          pipeline.cursor!.input = [attempt.input,
+          pipeline.cursor!.input = publicationRepairInput(attempt.input, [
             "The previous attempt passed and its committed work is preserved at the accepted head. Its producer could not complete publication repair.",
-            "Repair the following publication refusal using this stage's current instructions, then report the result:",
-            repair.detail].filter(Boolean).join("\n\n");
+            "Repair the following publication refusal using this stage's current instructions, then report the result:"], publicationRefusalText(refusal));
           recordHandLaunch(pipeline, actor, ports.now());
           await newAttempt(pipeline, stage, ports.now(), req.repeatReason ?? "unknown");
           pipeline.state = "running";
