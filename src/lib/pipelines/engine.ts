@@ -412,7 +412,7 @@ export interface PipelinePorts {
   recoverStagedLaunch?(launchId: string, eligible: () => boolean): Promise<void>;
   /** Confirms both original runtime operations still belong to this launch.
       The eligibility callback is checked after each read, outside the pipeline lease. */
-  originalLaunchOperations?(launchId: string, conversationId: string, eligible: () => boolean): Promise<"matched" | "rejected" | "conflict" | "unknown">;
+  originalLaunchOperations?(launchId: string, conversationId: string, eligible: () => boolean): Promise<"matched" | "delivered" | "rejected" | "conflict" | "unknown">;
   failStageLaunch?(launchId: string, conversationId: string, reason: string): boolean;
   /** After identity-confirmed termination, fence the original first delivery. */
   failStoppedStageLaunch?(launchId: string, conversationId: string, reason: string, eligible: () => boolean,
@@ -2423,8 +2423,9 @@ export function defaultPipelinePorts(
           || operation.receipt.conversationId !== conversationId);
       if (conflict(launch, launchId) || conflict(message, `spawn_message_${launchId}`)) return "conflict";
       if (!launch || !message || launch.receipt.kind !== "spawn" || message.receipt.kind !== "send") return "unknown";
-      if (message.receipt.status === "rejected" || message.receipt.status === "failed") return "rejected";
-      return eligible() ? "matched" : "unknown";
+      if (message.receipt.status === "rejected" || message.receipt.status === "failed" && !message.receipt.deliveryUnverified) return "rejected";
+      if (!eligible()) return "unknown";
+      return message.receipt.status === "delivered" || message.receipt.status === "turn-started" ? "delivered" : "matched";
     }),
     failStageLaunch: (launchId, conversationId, reason) => {
       // Refresh at the write boundary: a receipt that published meanwhile wins.
@@ -4247,9 +4248,41 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
         && ports.claudeAccountRecovered?.(accountId, limitedAt, attempt.effectiveRole.model) === true);
 }
 
+function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
+  const report = attempt.report;
+  if (!report) return false;
+  const cuts = (attempt.runtimeSwitches ?? []).filter(record => !!record.cutAt);
+  if (cuts.length === 0) return true;
+  const reportConversationId = report.actor.kind === "agent" ? report.actor.conversationId : null;
+  const handoffSuccessor = cuts.some(record => record.mode === "handoff"
+    && record.launch?.launchId === attempt.launchId
+    && record.launch.conversationId === reportConversationId
+    && reportConversationId === attempt.conversationId
+    && reportConversationId !== record.from.conversationId);
+  if (handoffSuccessor) return true;
+  // In-place switches reuse the conversation, so timestamps cannot identify
+  // which native turn filed a report. Once a confirmed cut exists, a legacy
+  // report without its captured turn start has no authority to settle either
+  // side of the cut; the successor's transcript verdict remains independently
+  // eligible below.
+  if (report.turnStartedAt == null) return false;
+  const crossedCut = cuts.some(record => {
+    if (!record.cutAt) return false;
+    const cutAt = Date.parse(record.cutAt);
+    if (!Number.isFinite(cutAt)) return false;
+    // Native turn identity survives clock ties between the report and the cut.
+    return report.turnStartedAt! <= cutAt;
+  });
+  if (crossedCut) return false;
+  return report.turnStartedAt == null || durable?.turnStartedAt == null
+    || report.turnStartedAt === durable.turnStartedAt;
+}
+
 function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
-  return Boolean(attempt.report && durable?.turn === "terminal"
-    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(attempt.report.at));
+  const report = attempt.report;
+  return Boolean(report && reportBelongsToTurn(attempt, durable)
+    && durable?.turn === "terminal"
+    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(report.at));
 }
 
 function stageRestartSurvivor(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
@@ -4371,12 +4404,13 @@ async function settleOnRecordedReport(
     ? false : projectedActive;
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
+  if (!reportBelongsToTurn(attempt, durable)) return false;
   if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
   if (durable?.backgroundTasks?.length) {
     const work = await stageBackgroundWork(attempt, durable.backgroundTasks, ports);
     if (work.running.length || active !== false && work.live.length) return false;
   }
-  const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse);
+  const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse, durable);
   if (!parsed) return false;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
@@ -8000,9 +8034,10 @@ function reportedStageVerdict(
   text: string,
   backgroundReportedAt: number | null | undefined,
   reportProse: string | null = null,
+  durable?: StageTurnEvidence | null,
 ): ParsedStageVerdict | null {
   const report = attempt.report;
-  if (!report) return null;
+  if (!report || !reportBelongsToTurn(attempt, durable)) return null;
   /* A report filed while background work was still out is interim (#1441):
      the answer that counts is the one given after the work reported. */
   if (backgroundReportedAt && unixMs(report.at) < backgroundReportedAt) return null;
@@ -8602,7 +8637,7 @@ async function replaceInterruptedStageAttempt(
   const ended = attempt.restartRecovery.stopped;
   if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
     const fenced = parsePipelineStageVerdict(latest.message.text);
-    const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+    const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
     if (parsed) {
       markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
       await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -8970,7 +9005,10 @@ async function settleOnRefusedReport(
   if (!kept.worktree || await pipelineWorktreeStamp(pipeline, ports.exec) !== kept.worktree) return false;
   // The checkout was read after the transcript; a resumed agent would have moved it.
   if (attempt.refusedReport !== kept || attempt.report || durable.snapshot && stageTurnEvidenceCurrent(durable) !== true) return false;
-  recordStageReport(pipeline, stage.id, attempt, newStageReport(pipeline, stage.id, attempt, kept, kept.actor, kept.at));
+  // A turn a runtime switch cut has no say in the one that followed it.
+  const report = newStageReport(pipeline, stage.id, attempt, kept, kept.actor, kept.at);
+  if (!reportBelongsToTurn({ ...attempt, report }, durable)) return false;
+  recordStageReport(pipeline, stage.id, attempt, report);
   await persist();
   return await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable);
 }
@@ -10739,6 +10777,14 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           const live = pipelines.find(item => item.id === pipeline.id);
           const current = live && runFor(live, stage.id)?.attempts.find(item => item.n === attempt.n);
           if (!live || !current || activationFence(live) !== fence || JSON.stringify(current) !== expectedAttempt) throw new RuntimeSwitchSuperseded();
+          if (parked && record.inPlace && record.phase === "committed" && !record.cutAt && !record.continuationDispatch) {
+            const generation = ports.conversationGeneration?.(record.from.conversationId);
+            const allowed = ports.allowedAccountIds?.(pipeline.project, record.to.engine);
+            if (!generation || generation.sessionId !== record.from.sessionId || generation.agentPath !== record.from.agentPath
+              || !runtimeTargetsEqual(generation, { ...record.to,
+                serviceTier: record.appliedServiceTier === undefined ? record.to.serviceTier : record.appliedServiceTier })
+              || allowed && (!generation.accountId || !allowed.includes(generation.accountId))) throw new RuntimeSwitchSuperseded();
+          }
           if (record.retry && JSON.stringify(attempt) === expectedAttempt && live.state === pipeline.state && live.stateDetail === pipeline.stateDetail) return;
           for (const key of Object.keys(current)) if (!(key in attempt)) Reflect.deleteProperty(current, key);
           Object.assign(current, structuredClone(attempt));
@@ -10902,7 +10948,14 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
       };
       let switchFailed = false;
       if (parked && record.phase !== "cutting" && record.phase !== "requested") {
-        if (record.mode === "fork") {
+        if (record.inPlace && !record.cutAt && !record.continuationDispatch) {
+          const cut = await ports.runtimeSwitchTierCut?.(record.from.conversationId, switchOperationKey(record, "tier"), record.cutTurnId);
+          if (cut !== "turn-ended" && cut !== "cancelled") continue;
+          const generation = ports.conversationGeneration?.(record.from.conversationId);
+          if (!generation || generation.sessionId !== record.from.sessionId || generation.agentPath !== record.from.agentPath
+            || !runtimeTargetsEqual(generation, { ...record.to,
+            serviceTier: record.appliedServiceTier === undefined ? record.to.serviceTier : record.appliedServiceTier })) continue;
+        } else if (record.mode === "fork") {
           const outcome = await runtimeSwitchReconfigureOutcome(record, ports);
           const delivery = record.continuationDispatch
             ? await ports.runtimeSwitchDelivery?.(record.from.conversationId, record.continuationDispatch.key)
@@ -12869,7 +12922,7 @@ async function tickRunStage(
     if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, latest)) return;
     if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
       const fenced = parsePipelineStageVerdict(latest.message.text);
-      const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+      const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
       if (parsed) {
         markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
         await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -12966,7 +13019,7 @@ async function tickRunStage(
   // A persisted provider wait owns recovery even when startup restores an idle
   // host behind a stale open-turn scan. Let its controller inspect durable progress.
   if (!attempt.providerWait && restored !== "terminal" && !survivingNativeHost && entry && structuredActive !== false && paneActive !== false
-    && scanProjectsOpenTurn && !hostUnavailablePastGrace) return;
+    && scanProjectsOpenTurn && !hostUnavailablePastGrace && !(attempt.report && !reportBelongsToTurn(attempt, null))) return;
 
   if (!canSpendRecoveryCheck()) return;
 
@@ -12990,9 +13043,13 @@ async function tickRunStage(
   if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist, durable)) return;
   // Native transcript publication can lag a live turn that already filed its report.
   if (attempt.report && !reportTurnFinished(attempt, durable) && structuredActive !== false && !hostUnavailablePastGrace) {
-    // A quiet engine nobody owns cannot end the reported turn.
-    if (survivingNativeHost && durable && idleTurnSilent(durable, ports)) await stopQuietSurvivor(pipeline, stage, attempt, ports, persist);
-    return;
+    const ownReport = reportBelongsToTurn(attempt, durable);
+    // A quiet engine nobody owns cannot end its turn, whichever turn filed the report.
+    if (survivingNativeHost && (ownReport || durable?.turn !== "terminal")) {
+      if (durable && idleTurnSilent(durable, ports)) await stopQuietSurvivor(pipeline, stage, attempt, ports, persist);
+      return;
+    }
+    if (ownReport) return;
   }
   /* A recorded service cut owns its fresh attempt even if provider recovery
      observed the abort first. Real operator cancellation retains its fence.
@@ -13140,7 +13197,7 @@ async function tickRunStage(
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
   if (durable && durableTerminal) {
     const fenced = parsePipelineStageVerdict(durable.message!.text);
-    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse)
+    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse, durable)
       ?? fenced;
     if (parsed && (!hostUnavailablePastGrace || "verdict" in parsed)) {
       markVerdictRecoverySucceeded(attempt, ports.now(), durable.message!.ts);
@@ -13192,7 +13249,7 @@ async function tickRunStage(
     pipeline.stateDetail = null;
     /* The report was filed and no later answer can come: background work that
        reported after it no longer makes it interim. */
-    const reported = reportedStageVerdict(attempt, null, "", null);
+    const reported = reportedStageVerdict(attempt, null, "", null, null, durable);
     if (reported) {
       markVerdictRecoverySucceeded(attempt, ports.now(), unixMs(attempt.report!.at));
       await settleStageVerdict(pipeline, stage, attempt, reported, ports, persist);
@@ -13266,7 +13323,7 @@ async function tickRunStage(
     return;
   }
   const fenced = parsePipelineStageVerdict(message.text);
-  const parsed = reportedStageVerdict(attempt, fenced, message.text, durable?.backgroundReportedAt, durable?.reportProse)
+  const parsed = reportedStageVerdict(attempt, fenced, message.text, durable?.backgroundReportedAt, durable?.reportProse, durable)
     ?? fenced;
   if (!parsed) {
     if (!canSpendRecoveryCheck()) return;
@@ -13821,8 +13878,13 @@ async function deliveredAttemptPath(pipeline: Pipeline, attempt: PipelineStageAt
   return (await attemptTurnTranscript(pipeline, currentStage(pipeline)!.id, attempt, ports))?.pathname ?? null;
 }
 
+function stagedDeliveryPathPending(receipt: PipelineSpawnReceipt | null, pathname: string): boolean {
+  return receipt?.staged === true && receipt.currentGeneration === true
+    && pathname === receipt.stagedTranscript && absentStagedTranscriptAllowed(pathname);
+}
+
 /** The attempt's own transcript, once it holds a native turn this attempt
-    started. Its launch receipt names it before the receipt completes. */
+    started or the journal confirms its first send. */
 async function attemptTurnTranscript(
   pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt, ports: PipelinePorts, claimedRetryClaimId?: string,
   checkNonExecution = !!attempt.roleMemoryDispatchWait,
@@ -13832,18 +13894,21 @@ async function attemptTurnTranscript(
   const recovery = stagedLaunchRecovery(receipt);
   const claimedGenerationMatches = (candidate: PipelineSpawnReceipt | null) => !!candidate && !!claimedRetryClaimId
     && candidate.staged === true && candidate.generationMatches === true && candidate.retryClaimId === claimedRetryClaimId;
-  if (receipt && (receipt.conversationId !== attempt.conversationId || receipt.currentGeneration === false && !claimedGenerationMatches(receipt)
+  if (receipt && (receipt.launchId !== attempt.launchId || receipt.conversationId !== attempt.conversationId || receipt.currentGeneration === false && !claimedGenerationMatches(receipt)
     || recovery?.stopped && !recovery.reason.startsWith(STAGED_RECOVERY_EXHAUSTED))) return null;
   const pathname = attempt.agentPath ?? ports.pathForConversation(attempt.conversationId)
     ?? receipt?.transcript ?? receipt?.stagedTranscript;
   if (!pathname) return null;
   if (receipt?.currentGeneration !== undefined && pathname !== receipt.stagedTranscript && pathname !== receipt.transcript) return null;
+  const deliveryPark = deliveryUnverifiedAttempt(pipeline, attempt);
+  const pathAllowed = ports.sourcePathAllowed(pathname);
+  const deliveryPathPending = !pathAllowed && deliveryPark && stagedDeliveryPathPending(receipt, pathname);
   const beforeRead = checkNonExecution ? stageArtifactStamp(pathname) : null;
   const ownAbsentArtifact = checkNonExecution && beforeRead === null
     && receipt?.state === "failed" && receipt.staged === true && receipt.generationMatches === true
     && pathname === receipt.stagedTranscript;
-  if (!ports.sourcePathAllowed(pathname) && !(ownAbsentArtifact && absentStagedTranscriptAllowed(pathname))) return null;
-  const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname);
+  if (!pathAllowed && !deliveryPathPending && !(ownAbsentArtifact && absentStagedTranscriptAllowed(pathname))) return null;
+  const evidence = deliveryPathPending ? null : await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname);
   // An unstarted host may never create its staged transcript. Only its own
   // artifact, proven absent across the read, can supply that missing no-turn
   // proof; unreadable or partial artifacts keep the original launch fenced.
@@ -13857,10 +13922,12 @@ async function attemptTurnTranscript(
       && (current.currentGeneration !== false || claimedGenerationMatches(current))
       && current.stagedTranscript === receipt.stagedTranscript && current.state === receipt.state && current.error === receipt.error };
   }
-  // Metadata alone proves no prompt delivery. Require a native turn from this attempt.
+  // The native turn or the original send's delivered journal entry proves arrival.
   const nativeWorkAt = Math.max(evidence?.turnStartedAt ?? 0, evidence?.lastAgentEventAt ?? 0);
-  if (!evidence || evidence.launchOnly || evidence.turn === "unknown"
-    || nativeWorkAt < unixMs(attemptEvidenceFloor(attempt))) return null;
+  const nativeTurn = !!evidence && !evidence.launchOnly && evidence.turn !== "unknown"
+    && nativeWorkAt >= unixMs(attemptEvidenceFloor(attempt));
+  if (!nativeTurn && !deliveryPark) return null;
+  if (!nativeTurn && (!receipt || pathname !== receipt.transcript && pathname !== receipt.stagedTranscript)) return null;
   const stillCurrent = () => {
     const latest = findPipelineRecord(pipeline.id);
     const currentAttempt = latest?.runs.find(run => run.stageId === stageId)?.attempts.find(item => item.n === attempt.n);
@@ -13874,11 +13941,13 @@ async function attemptTurnTranscript(
   const operations = await ports.originalLaunchOperations?.(attempt.launchId!, attempt.conversationId, stillCurrent) ?? "unknown";
   if (operations === "conflict") return { pathname: null, operationConflict: true };
   if (operations === "rejected") return { pathname: null, operationRejected: true };
-  if (operations !== "matched" || !stillCurrent()) return null;
+  if ((operations !== "matched" && operations !== "delivered") || !stillCurrent()) return null;
+  if (!nativeTurn && operations !== "delivered") return null;
   const current = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  if (receipt && (!current || current.conversationId !== receipt.conversationId
+  if (receipt && (!sameSpawnReceiptFence(current, receipt) || !current
     || current.currentGeneration === false && !claimedGenerationMatches(current)
     || current.stagedTranscript !== receipt.stagedTranscript || current.state !== receipt.state || current.error !== receipt.error)) return null;
+  if (deliveryPathPending && !ports.sourcePathAllowed(pathname) && !stagedDeliveryPathPending(current, pathname)) return null;
   return { pathname, operationConflict: false };
 }
 
@@ -20674,7 +20743,7 @@ async function applyPipelinePatch(
           : await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, undefined, attempt.startedAt);
         if (latest?.turn === "terminal" && latest.message && latest.message.ts > unixMs(attemptEvidenceFloor(attempt))) {
           const fenced = parsePipelineStageVerdict(latest.message.text);
-          const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse) ?? fenced;
+          const parsed = reportedStageVerdict(attempt, fenced, latest.message.text, latest.backgroundReportedAt, latest.reportProse, latest) ?? fenced;
           if (parsed) {
             markVerdictRecoverySucceeded(attempt, ports.now(), latest.message.ts);
             await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist);
@@ -21410,6 +21479,10 @@ async function applyPipelinePatch(
           ...(inPlace ? { inPlace: true as const, cut: req.applyNowCut ?? "boundary" } : {}),
           ...(typeof req.turbo === "string" && req.turbo ? { turbo: req.turbo.slice(0, 80) } : {}),
           from: { ...(nativeGeneration ?? currentRuntimeSeat(live)), conversationId: live.conversationId, launchId: live.launchId, sessionId: nativeGeneration?.sessionId ?? live.sessionId, agentPath: nativeGeneration?.agentPath ?? live.agentPath }, to };
+        if (live.runtimeEvidenceSince && (live.runtimeSwitches?.length ?? 0) >= 8) {
+          // Reconcile a legacy uncut tier marker while its switch is still available.
+          live.runtimeEvidenceSince = attemptEvidenceFloor(live) ?? undefined;
+        }
         live.runtimeSwitches = [...(live.runtimeSwitches ?? []).slice(-7), runtimeSwitch];
       }
       // All target validation and switch replay/conflict checks precede the
@@ -21864,6 +21937,24 @@ async function verifiedForkContinuation(target: StageCompletionTarget, ports: Pi
   return evidence?.turnStartedAt != null && evidence.turnStartedAt >= Date.parse(delivery.at);
 }
 
+/** Tier changes apply to the next turn. Until a native cut actually happens,
+ * this conversation's running turn retains completion authority (#3976). */
+async function uncutTierReportable(target: StageCompletionTarget, ports: PipelinePorts): Promise<boolean> {
+  const record = openRuntimeSwitch(target.attempt);
+  if (!record?.inPlace || record.mode !== "fork" || record.phase !== "switching"
+    || !REPORTABLE_ATTEMPT_STATES.has(target.attempt.state) || target.attempt.completedAt || target.attempt.verdict
+    || record.tierCut !== "armed" || record.cutAt || record.continuationDispatch
+    || record.from.conversationId !== target.attempt.conversationId) return false;
+  const state = await ports.runtimeSwitchTierCut?.(record.from.conversationId, switchOperationKey(record, "tier"), record.cutTurnId);
+  if (state !== "armed" && state !== "turn-ended" && state !== "cancelled") return false;
+  const generation = ports.conversationGeneration?.(record.from.conversationId);
+  if (!generation || generation.sessionId !== record.from.sessionId || generation.agentPath !== record.from.agentPath
+    || !runtimeTargetsEqual(generation, { ...record.to,
+      serviceTier: record.appliedServiceTier === undefined ? record.to.serviceTier : record.appliedServiceTier })) return false;
+  const allowed = ports.allowedAccountIds?.(target.pipeline.project, generation.engine);
+  return !allowed || !!generation.accountId && allowed.includes(generation.accountId);
+}
+
 /** Which attempt a completion call is about, decided from the conversation the
     server attributed the call to. Nothing the caller says takes part beyond
     `stageId`, which only narrows the attempts it already holds. */
@@ -21906,6 +21997,7 @@ async function resolveStageCompletionTarget(
   const handoffSuccessors = new Set<StageCompletionTarget>();
   const unverifiedHandoffSuccessors = new Set<StageCompletionTarget>();
   for (const target of named) if (await verifiedForkContinuation(target, ports)) forkSuccessors.add(target);
+  for (const target of named) if (await uncutTierReportable(target, ports)) forkSuccessors.add(target);
   for (const target of named) {
     const pending = openRuntimeSwitch(target.attempt);
     const successor = pending?.mode === "handoff" && pending.cutAt && pending.launch?.conversationId === conversationId
@@ -21954,7 +22046,11 @@ async function resolveStageCompletionTarget(
         && stageId === recoveryEvidence.stageId && attempt.n === recoveryEvidence.attempt
         && stageCompletionRuntimeFence(attempt) === recoveryEvidence.runtimeFence);
       if (target?.attempt.launchId === recoveryEvidence.launchId
-        && sameSpawnReceiptFence(ports.spawnReceipt(target.attempt.launchId), recoveryEvidence.receipt)) {
+        && target.pipeline.state === recoveryEvidence.pipelineState
+        && (target.pipeline.controlGeneration ?? null) === recoveryEvidence.controlGeneration
+        && deliveryUnverifiedAttempt(target.pipeline, target.attempt)
+        && sameSpawnReceiptFence(ports.spawnReceipt(target.attempt.launchId), recoveryEvidence.receipt)
+        && (ports.sourcePathAllowed(recoveryEvidence.path) || stagedDeliveryPathPending(recoveryEvidence.receipt, recoveryEvidence.path))) {
         recoverable.set(target, recoveryEvidence.path);
       }
     }
@@ -22011,6 +22107,8 @@ type StageCompletionRecoveryEvidence = {
   attempt: number;
   launchId: string;
   runtimeFence: string;
+  pipelineState: Pipeline["state"];
+  controlGeneration: string | null;
   path: string;
   receipt: ReturnType<PipelinePorts["spawnReceipt"]>;
 };
@@ -22022,6 +22120,7 @@ function sameSpawnReceiptFence(
   const fingerprint = (receipt: typeof current) => receipt && JSON.stringify([
     receipt.launchId, receipt.conversationId, receipt.state, receipt.sessionId, receipt.transcript,
     receipt.stagedTranscript, receipt.staged, receipt.error, receipt.currentGeneration,
+    receipt.accountId, receipt.paneId, receipt.generationMatches, receipt.retryClaimId, receipt.successorTranscript,
   ]);
   return fingerprint(current) === fingerprint(expected);
 }
@@ -22067,14 +22166,23 @@ function stageCompletionRuntimeFence(attempt: PipelineStageAttempt): string {
     attempt.agentPath, attempt.launchId, attempt.conversationId, attempt.state, attempt.error]);
 }
 
+/** When the native turn that files a report started, if its transcript says. */
+async function reportTurnStart(attempt: PipelineStageAttempt, pathname: string | null, ports: PipelinePorts): Promise<number | null> {
+  if (!pathname || !ports.sourcePathAllowed(pathname)) return null;
+  try {
+    return (await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname, undefined, attemptEvidenceFloor(attempt)))?.turnStartedAt ?? null;
+  } catch { return null; /* Older transcript readers keep timestamp-based report recovery. */ }
+}
+
 /** The report an accepted completion becomes, its provenance still to be read. */
 function newStageReport(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt,
-  completion: { verdict: PipelineStageReport["verdict"]; summary: string | null; result?: string | null; taskSummary?: PipelineStageReport["taskSummary"] | null },
+  completion: { verdict: PipelineStageReport["verdict"]; summary: string | null; result?: string | null; taskSummary?: PipelineStageReport["taskSummary"] | null; turnStartedAt?: number | null },
   actor: PauseResumeActor, at: string): PipelineStageReport {
   const stage = pipeline.stages.find((candidate) => candidate.id === stageId);
   return {
     seq: (pipeline.stageReports?.at(-1)?.seq ?? 0) + 1,
     at,
+    ...(completion.turnStartedAt != null ? { turnStartedAt: completion.turnStartedAt } : {}),
     actor,
     verdict: completion.verdict,
     summary: completion.summary,
@@ -22169,12 +22277,15 @@ export async function reportStageCompletion(
   const recoveryEvidence: StageCompletionRecoveryEvidence | null = previewed.recoveryPath && preview.attempt.launchId && recoveryReceipt
     ? { pipelineId: preview.pipeline.id, stageId: preview.stageId, attempt: preview.attempt.n,
       launchId: preview.attempt.launchId, runtimeFence: previewRuntimeFence,
+      pipelineState: preview.pipeline.state, controlGeneration: preview.pipeline.controlGeneration ?? null,
       path: previewed.recoveryPath, receipt: recoveryReceipt }
     : null;
   const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
-    ? { ...preview, attempt: { ...preview.attempt, agentPath: previewed.recoveryPath } }
+    ? { ...preview, attempt: { ...preview.attempt,
+      agentPath: ports.sourcePathAllowed(previewed.recoveryPath) ? previewed.recoveryPath : null } }
     : preview, ports);
   const heldWorktree = heldWork ? await pipelineWorktreeStamp(preview.pipeline, ports.exec).catch(() => null) : null;
+  const heldTurnStartedAt = heldWork ? await reportTurnStart(preview.attempt, previewed.recoveryPath ?? preview.attempt.agentPath, ports) : null;
   return withPipelineMutation(async (pipelines, persist) => {
     const resolved = await resolveStageCompletionTarget(pipelines, conversationId, requestedStageId, ports, recoveryEvidence);
     if ("refusal" in resolved) return heldWork ?? resolved.refusal;
@@ -22182,7 +22293,7 @@ export async function reportStageCompletion(
     if (heldWork) {
       if (pipeline.id === preview.pipeline.id && stageId === preview.stageId && attempt.n === preview.attempt.n
         && stageCompletionRuntimeFence(attempt) === previewRuntimeFence && !attempt.report && !pendingSummaryRewrite(pipeline, attempt)) {
-        attempt.refusedReport = { at: ports.now(), worktree: heldWorktree, actor, verdict: normalized.verdict, summary: normalized.summary,
+        attempt.refusedReport = { at: ports.now(), ...(heldTurnStartedAt !== null ? { turnStartedAt: heldTurnStartedAt } : {}), worktree: heldWorktree, actor, verdict: normalized.verdict, summary: normalized.summary,
           ...(normalized.result ? { result: normalized.result } : {}), ...(normalized.taskSummary ? { taskSummary: normalized.taskSummary } : {}) };
         await persist();
       }
@@ -22211,7 +22322,8 @@ export async function reportStageCompletion(
     if (rewriteOwner && (normalized.verdict.status !== "pass" || normalized.verdict.findings?.length || !normalized.summary))
       return { error: "a summary rewrite requires pass, no findings and a non-empty summary; the accepted verdict is unchanged", status: 409, code: "STAGE_REPORT_SUMMARY_ONLY" };
     const prior = attempt.report ?? null;
-    const report = newStageReport(pipeline, stageId, attempt, normalized, actor, ports.now());
+    const turnStartedAt = await reportTurnStart(attempt, attempt.agentPath, ports);
+    const report = newStageReport(pipeline, stageId, attempt, { ...normalized, turnStartedAt }, actor, ports.now());
     if (rewriteOwner) {
       if (prior) {
         if (request.result === undefined && prior.result) report.result = prior.result;

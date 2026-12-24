@@ -346,6 +346,8 @@ export type PipelineStageReport = {
   /** Shared with the pipeline's attributed journal entry for this call. */
   seq: number;
   at: string;
+  /** Native turn that owned this report when its transcript exposed one. */
+  turnStartedAt?: number | null;
   /** The calling conversation, resolved by the server from the call itself. */
   actor: PauseResumeActor;
   verdict: StageVerdict;
@@ -891,7 +893,7 @@ export type PipelineStageAttempt = {
       replaces this one, is shown it. An accepted report clears it. `worktree`
       identifies the head and the uncommitted files it was filed over, null
       when they could not be read. */
-  refusedReport?: Pick<PipelineStageReport, "at" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
+  refusedReport?: Pick<PipelineStageReport, "at" | "turnStartedAt" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];
@@ -1158,6 +1160,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** Role memory stayed busy under another state writer through the
+      publisher's bounded wait, so the privacy gate's learned-rule values were
+      never read and nothing was sent. Retried like any other unfinished push. */
+  roleMemoryBusy?: true;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
