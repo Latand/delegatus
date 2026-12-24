@@ -652,6 +652,9 @@ interface HeldAdmissionWait {
     spawn admission refuses that account, so reseating onto it would fail the
     message. An unreadable accounts registry keeps the routing as it is. */
 function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
+  // The delivery-only drain has no successor provider. A lazy switch
+  // would hold this send indefinitely, even on an idle structured host.
+  if (process.env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return null;
   const routed = registry.engineRouting(engine).activeAccountId;
   if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
   const retired = readRetiredAccountIds(engine);
