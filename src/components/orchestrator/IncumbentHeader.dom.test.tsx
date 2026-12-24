@@ -48,7 +48,7 @@ afterEach(async () => {
   resetLocaleForTests();
 });
 
-async function render(model: string, effort: string, engine: "claude" | "codex" = "claude", context: IncumbentContext | null = null): Promise<HTMLElement> {
+async function render(model: string, effort: string, engine: "claude" | "codex" = "claude", context: IncumbentContext | null = null, observed = model): Promise<HTMLElement> {
   globalThis.fetch = (async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -59,7 +59,7 @@ async function render(model: string, effort: string, engine: "claude" | "codex" 
       projectName="Alpha"
       incumbent={{ designated: true, engine, model, effort, accountId: null, context } as never}
       promptVersion={null}
-      file={{ path: "/tmp/seat.jsonl", engine, model } as FileEntry}
+      file={{ path: "/tmp/seat.jsonl", engine, model: observed } as FileEntry}
       catalog={null}
       predecessorConversationId={null}
       rotating={false}
@@ -71,6 +71,18 @@ async function render(model: string, effort: string, engine: "claude" | "codex" 
 }
 
 const modelNode = (scope: HTMLElement) => scope.querySelector("[data-orchestrator-model]") as HTMLElement;
+
+test.each([
+  ["an alias the CLI now runs as a newer release", "opus", "opus-5-6", "Opus 5.6"],
+  ["an alias with the full transcript id", "opus", "claude-opus-5-6", "Opus 5.6"],
+  ["a pinned launch the transcript has not reached yet", "claude-opus-5-6", "claude-opus-5-5", "Opus 5.6"],
+  ["an alias of another family than the last answer", "opus", "claude-sonnet-5-6", "Opus 5.5"],
+])("the header names the release the seat runs: %s", async (_case, launched, observed, name) => {
+  setLocale("en");
+  const scope = await render(launched, "high", "claude", null, observed);
+  expect(modelNode(scope).textContent).toBe(`${name} · ${translate("en", "reasoningTier.high")}`);
+  expect(modelNode(scope).getAttribute("data-orchestrator-model")).toBe(launched);
+});
 
 test("the header names the alias by its catalogue label and the tier by the English word", async () => {
   setLocale("en");

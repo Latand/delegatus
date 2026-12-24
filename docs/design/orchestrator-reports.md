@@ -1013,13 +1013,16 @@ Both answers are tested at the tool; the ask line is tested at the tick.
   precedes chat titles and generic advice so the bound retains the cause. Both
   receipt replays and report-key replays retain it; a successful retry clears it.
 - **Failure and retry**: a retryable code (`rate_limited`, `network_failed`,
-  `timed_out`, `telegram_failed`) leaves `state: "failed"`, and calling
+  `timed_out`, `telegram_failed`, and the control ingress's
+  `mcp_evidence_unavailable`; `src/lib/bridge/reportRetry.ts`) leaves `state: "failed"`, and calling
   `bridge_report` again with the same key, still a replay for the log, re-sends
   the row's stored `telegram.html`, byte for byte, under the same bot receipt
   key. The bot service re-admits a confirmed refusal with no posted messages.
   `telegram.receiptAttempt` freezes the key's suffix separately from the
   bookkeeping attempt count; an older row keeps its existing `:r<n>` suffix.
-  A pending copy also recovers through that receipt. Once the row is stored,
+  An ingress 503 with `admission: "refused"` never reached the route and counts
+  no attempt; one without it may have posted, and the unchanged key answers from
+  the bot receipt. A pending copy also recovers through that receipt. Once the row is stored,
   the tool acknowledges its sequence even if Telegram bookkeeping is deferred;
   `destinations.telegram.bookkeeping.state: "pending"` identifies that deferral.
   The replay's own arguments are ignored:

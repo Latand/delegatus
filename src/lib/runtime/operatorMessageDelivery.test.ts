@@ -13,7 +13,7 @@ import { runtimeJournalPath } from "./deploymentLedger";
 import { composeBatch } from "./inboxBatch";
 import { operatorMessageDelivery } from "./operatorMessageDelivery";
 import { SEND_LOST_REASON } from "./sendSettlement";
-import { structuredContent } from "./structuredContent";
+import { structuredContent, structuredContentDigest } from "./structuredContent";
 
 const at = "2026-12-10T12:00:00Z";
 const input = structuredContent("Check the queue", []);
@@ -180,6 +180,18 @@ test("both lookups survive reservation compaction and reopening, deny mismatches
       return new Map([["ordinary", "codex-rollout"]]);
     },
   })).toMatchObject([{ state: "unknown" }]);
+});
+
+test("the text read answers an agent's whole message, and nothing for an operation it does not know", async () => {
+  const { id: conversationId } = registry.ensureConversation("claude", history, null);
+  const words = "A long report. ".repeat(40);
+  const held = registry.holdDelivery(conversationId, words, "key-agent", "text", [], structuredContentDigest({ text: words, images: [] }), {
+    operationId: "from-agent", origin: { kind: "agent" }, policy: "queue",
+  });
+  registry.recordDeliveryOutcome(held.id, "failed", "fixture receipt unreadable", "unverified");
+  const texts = async (params: string) => (await (await get(params)).json()).texts;
+  expect(await texts("operationId=from-agent&operationId=unrecorded&text=1")).toEqual([{ operationId: "from-agent", text: words }]);
+  expect(await texts("operationId=from-agent")).toBeUndefined();
 });
 
 test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {

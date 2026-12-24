@@ -96,7 +96,7 @@ Summary (each row condenses the labelled section below it; line numbers are on `
 | C13 | Recorded-check holds on scratch roots | `recordedChecks/store.ts:243` | 68 roots, 98 GB at passes 10 and 11 | acknowledgement, or retention at lane expiry (`store.ts:368-387`) | lane never finishes; EACCES before acknowledgement |
 | C14 | Container images, build cache, stopped containers, anonymous volumes | stages and agents in other projects | 53 GB images, 10 GB cache; 669 containers and 2,816 volumes once | nothing | no pruning code exists |
 | C15 | Keep-marked roots (`.delegatus-keep`) | agents (the five present markers read as agent-written) | 3 roots 13.9 GB (11-04) → 5 roots 13.5 GB (11-11) | nothing, by design | kept forever; the card does not show them |
-| C16 | The product's own state backups (`backups/sqlite` in the state directory) | `backupDatabase` (`state/durability.ts:833`), run by `runBackupPass` (`:1056-1101`) | ~15 GB, tracking three times the size of three databases | `pruneBackups` (`durability.ts:910-943`): per-database retention, then a 2 GiB budget | the three newest generations of each database are never evicted (`:50`, `:933`) and alone exceed the budget; recovery data, by design |
+| C16 | The product's own state backups (`backups/sqlite` in the state directory) | `backupDatabase` (`state/durability.ts:833`), run by `runBackupPass` (`:1056-1101`) | ~10 GB, tracking twice the size of three databases | `pruneBackups` (`durability.ts:910-943`): per-database retention, then a 2 GiB budget | the two newest generations of each database are never evicted (`:50`, `:933`) and alone exceed the budget; recovery data, by design |
 
 ### C1. Stage scratch roots of finished and closed lanes
 
@@ -388,11 +388,11 @@ Summary (each row condenses the labelled section below it; line numbers are on `
   It applies each database's retention: the newest three for the receipts database; for the
   two hourly stores the newest three, up to six four-hourly within a day and up to three daily
   within four days (`retained`, `:946-970`). Then it evicts the oldest generations until the total
-  is within `BACKUP_BUDGET_BYTES`, 2 GiB (`:48`), but never one of the three newest of a database
+  is within `BACKUP_BUDGET_BYTES`, 2 GiB (`:48`), but never one of the two newest of a database
   (`PROTECTED_GENERATIONS`, `:50`; `evictable: index >= PROTECTED_GENERATIONS`, `:933`).
-- **Why it stays [O].** The protected floor alone is about 15 GB, far over the 2 GiB budget, so the
-  budget evicts every generation it may and the folder settles at exactly three generations per
-  database, as the listing shows. This is the rule working as written: the backups are the
+- **Why it stays [O].** The protected floor alone is about 10 GB, far over the 2 GiB budget, so the
+  budget evicts every generation it may and the folder settles at exactly two generations per
+  database (three when the listing was taken). This is the rule working as written: the backups are the
   recovery copies of the product's own databases. The disk card has no row for them
   (`diskPressure.ts` has no backup category). This document proposes no new lifetime for them;
   [I] the budget constant predates databases of this size (the comment at `:51-53` measured the two

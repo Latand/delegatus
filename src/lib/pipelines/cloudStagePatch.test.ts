@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { realExec } from "@/lib/workflows/provision";
-import { prepareCloudPatch, applyCloudPatch } from "./cloudStagePatch";
+import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff } from "./cloudStagePatch";
 
 const diff = ["diff --git a/file.txt b/file.txt", "--- a/file.txt", "+++ b/file.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
 async function fixture() {
@@ -26,6 +26,27 @@ async function fixture() {
     return { root, cwd, directory, git, head };
   } catch (error) { await fs.rm(root, { recursive: true, force: true }); throw error; }
 }
+
+test("pending receipts bind the terminal observation and verified bytes to one task", async () => {
+  const f = await fixture();
+  try {
+    const patch = await prepareCloudPatch(f.directory, diff, f.head, f.cwd, realExec, () => {});
+    const journal = pendingCloudDiff(f.directory, "first");
+    const receipt = { patch, observed: { state: "failed" as const, at: "2026-12-20T12:00:00Z" } };
+    expect(await journal.read()).toBeNull();
+    await expect(journal.save(receipt, () => { throw new Error("withdrawn"); })).rejects.toThrow("withdrawn");
+    expect(await journal.read()).toBeNull();
+    await journal.save(receipt, () => {});
+    expect(await journal.read()).toEqual(receipt);
+    await expect(pendingCloudDiff(f.directory, "other").read()).rejects.toThrow("receipt mismatch");
+    await fs.writeFile(path.join(f.directory, patch.digest + ".patch"), "changed");
+    await expect(journal.read()).rejects.toThrow("bytes mismatch");
+    await fs.writeFile(path.join(f.directory, "pending.json"), "{");
+    await expect(journal.read()).rejects.toThrow("unreadable");
+    await journal.clear();
+    expect(await journal.read()).toBeNull();
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
 
 test("an interrupted patch application is reconciled in a fresh process without applying twice", async () => {
   const f = await fixture();

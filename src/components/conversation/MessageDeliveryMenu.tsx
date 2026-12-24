@@ -33,9 +33,10 @@ export interface MessageMenuAction {
 }
 
 /**
- * The one indicator inside an operator message's bubble, and the short menu
- * it opens (variant 1 of the unconfirmed-delivery prototype, chosen
- * 2026-12-19). A desktop gets a menu at the indicator that covers no words of
+ * The status line at the foot of an operator message's bubble, the time and the
+ * state in words, and the short menu it opens (variant 1 of the
+ * unconfirmed-delivery prototype, chosen 2026-12-19). The line is the
+ * indicator: no glyph stands for a state. A desktop gets a menu at the indicator that covers no words of
  * any message (`messageMenuPlacement.ts`); a phone gets a
  * sheet drawn at the document root, with the message's first line pinned so
  * the operator sees which message the actions belong to. Every menu ends
@@ -46,20 +47,23 @@ export interface MessageMenuAction {
  * that has no such row (`UnconfirmedMessageRows`). The composer's counter
  * opens the oldest one's menu through `requestMessageMenu`.
  */
-export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconClassName = "", state, label, detail, actions, indicatorAttrs }: {
+export function MessageDeliveryMenu({ scope, messageKey, text, at = null, tone, state, label, words = label, detail, actions, indicatorAttrs }: {
   /** The conversation the menu request is filed under (the composer's card). */
   scope?: string;
   messageKey: string;
   text: string;
-  icon: LucideIcon;
-  iconClassName?: string;
+  /** When the message was sent, in ms. */
+  at?: number | null;
+  tone?: "warning" | "danger";
   state: string;
   label: string;
+  /** What the line says, when the detail reads better than the label. */
+  words?: string;
   detail?: string;
   actions: readonly MessageMenuAction[];
   indicatorAttrs?: Record<`data-${string}`, string | undefined>;
 }) {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const phone = useIsMobile();
   const hint = [label, detail].filter(Boolean).join(" · ");
   const menuId = useId();
@@ -142,15 +146,18 @@ export function MessageDeliveryMenu({ scope, messageKey, text, icon: Icon, iconC
   ) : entry.label;
 
   return (
-    <div data-operator-delivery={state} className="absolute bottom-0 right-0 text-primary">
+    <div data-operator-delivery={state} className="-mb-[9px] -mr-3 flex justify-end whitespace-normal text-primary sm:-mb-2.5 sm:-mr-4">
       <button ref={indicator} type="button" popoverTarget={phone ? undefined : menuId} title={hint} aria-label={hint}
         aria-haspopup={phone ? "dialog" : "menu"} aria-expanded={open} {...indicatorAttrs}
-        className="flex size-11 items-center justify-center rounded-xl text-secondary hover:text-accent focus-visible:ring-2 focus-visible:ring-accent sm:size-9"
+        className="flex min-h-11 min-w-11 items-center justify-end rounded-surface px-3 text-right text-caption text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:min-h-7 sm:px-4"
         onClick={() => {
           if (phone) setOpen(true);
           else if (!menu.current?.matches(":popover-open")) { mode.current = null; place(); }
         }}>
-        <Icon aria-hidden size={15} className={iconClassName} />
+        <span aria-hidden data-delivery-line>
+          {at ? <><time dateTime={new Date(at).toISOString()} className="tabular-nums">{sentAt(at, locale)}</time> · </> : null}
+          <span className={tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : ""}>{words}</span>
+        </span>
       </button>
       <span role="status" className="sr-only"><strong data-outbox-status>{label}</strong>
         {detail && <span data-delivery-evidence> · {detail}</span>}</span>
@@ -287,6 +294,13 @@ function placeMenu(panel: HTMLElement, button: HTMLElement, room: HTMLElement | 
     right: "auto", bottom: "auto",
   });
   return chosen;
+}
+
+/** The time a message was sent; with the day once that day is over. */
+function sentAt(at: number, locale: string): string {
+  const today = new Date(at).toDateString() === new Date().toDateString();
+  return new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit",
+    ...(today ? {} : { day: "numeric", month: "short" }) }).format(new Date(at));
 }
 
 function firstLine(text: string): string {

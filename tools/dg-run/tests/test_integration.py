@@ -2,8 +2,9 @@
 
 Runs only with DG_RUN_INTEGRATION=1 on a machine with an installed release and SSH access to the runner.
 DG_RUN_INSTALLED names the installed release directory (default: the current release under
-~/.local/share/dg-run). The repository copy gets the installed release's `origin`, the SSH alias from
-DG_RUN_SSH or ~/.config/delegatus/gate-runner.json, and the host identity the runner reports itself.
+~/.local/share/dg-run). The repository copy gets the installed release's `origin` and `runner.json`. For a
+release older than runner.json it gets the SSH alias from DG_RUN_SSH or
+~/.config/delegatus/gate-runner.json, and the host identity the runner reports itself.
 Nothing is installed: the copy runs from a temporary directory.
 """
 import json
@@ -40,15 +41,17 @@ class InstalledAndRepositoryCopiesAgree(unittest.TestCase):
         (cls.project / "selftest.txt").write_text("dg-run self test\n")
         status = cls.dg(cls.installed, "status")
         assert status.returncode == 0, status.stderr
-        host = receipts(status.stderr)[-1]["host"]
-        alias = os.environ.get("DG_RUN_SSH") or json.loads(
-            Path("~/.config/delegatus/gate-runner.json").expanduser().read_text())["ssh"]
         cls.copy = root / "release"
         cls.copy.mkdir()
         for name in ("dg-run", "snapshot.py", "wire.py"):
             shutil.copy2(SOURCE / name, cls.copy / name)
         shutil.copy2(cls.installed / "origin", cls.copy / "origin")
-        (cls.copy / "runner.json").write_text(json.dumps({"ssh": alias, "host": host}))
+        if (cls.installed / "runner.json").exists():
+            shutil.copy2(cls.installed / "runner.json", cls.copy / "runner.json")
+        else:
+            alias = os.environ.get("DG_RUN_SSH") or json.loads(
+                Path("~/.config/delegatus/gate-runner.json").expanduser().read_text())["ssh"]
+            (cls.copy / "runner.json").write_text(json.dumps({"ssh": alias, "host": receipts(status.stderr)[-1]["host"]}))
 
     @classmethod
     def tearDownClass(cls):

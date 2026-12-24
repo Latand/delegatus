@@ -48,6 +48,7 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
+import { rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -4938,7 +4939,7 @@ describe("swarm release rules", () => {
         return Response.json({ enabled: false, locked: false, noticeDismissed: true, swarmRules: receiving });
       },
       "/api/subscription-api-consent": { version: 1, enabled: false, source: "operator" },
-      "/api/role-memory": () => Response.json({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm", roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }),
+      "/api/role-memory": (request: Request) => rolePanelAnswer({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm" as const, roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }, request),
       "/api/role-memory/profile": { project: "garden", enabled: true, model: "haiku", ruleCount: 6, stale: false, changes: { added: 0, rewritten: 0, removed: 0 }, overall: null, slices: [], run: null },
     });
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
@@ -5000,7 +5001,7 @@ describe("swarm release rules", () => {
           expect(order).toBe(true);
           await page.locator('[data-profile-level="swarm:builder"]').click();
           const swarm = page.locator('[data-rules-section="swarm"]');
-          await swarm.waitFor(); await swarm.scrollIntoViewIfNeeded();
+          await swarm.waitFor(); await rulesRead(page); await swarm.scrollIntoViewIfNeeded();
           expect(await swarm.innerText()).toContain(publicRule.rule);
           expect(await swarm.innerText()).toContain(translate(lang, "roleMemory.swarmPublic"));
           expect(await swarm.locator("[data-learned-rule-delete]").count()).toBe(0);
@@ -5027,7 +5028,7 @@ describe("memory profile", () => {
     const rows = new Map<string, ProfileRow>();
     const service = createProfileService({ rules: () => input.rules, read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: MEMORY_PROFILE_MODEL, prepare: prepareProfileCaller });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(input.rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(input.rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         if (request.method === "GET") return Response.json(service.read(input.rules.project, new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en"));
         const body = await request.json(); const run = service.start(input.rules.project, body.locale);
@@ -5088,7 +5089,7 @@ describe("memory profile", () => {
     } });
     let state: "none" | "ready" | "running" | "error" | "stale" | "empty" = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(state === "empty" ? { ...rules, scopes: [] } : rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(state === "empty" ? { ...rules, scopes: [] } : rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5142,7 +5143,7 @@ describe("memory profile", () => {
           if (width === 390) await page.locator("[data-level-back]").click();
           await page.locator("[data-profile-level]").last().scrollIntoViewIfNeeded();
           await page.locator("[data-profile-level]").last().click();
-          await page.locator("[data-rules-section]").waitFor();
+          await page.locator("[data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `rules-${width}-${scheme}-${lang}.png`) });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -5188,7 +5189,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     type State = "none" | "ready" | "stale" | "error";
     let state: State = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5231,7 +5232,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
               expect(names[0]).toContain(translate(lang, "memoryProfile.thisProject")); expect(names[1]).toContain(translate(lang, "memoryProfile.everyProject"));
               /* A topic names itself once, over one section per level. */
               await page.locator('[data-profile-topic="0"]').scrollIntoViewIfNeeded();
-              await page.locator('[data-profile-topic="0"]').click();
+              await page.locator('[data-profile-topic="0"]').click(); await rulesRead(page);
               const heading = await page.locator('[data-level-pane="topic"] h3').first().innerText();
               expect(heading).toBe(lang === "uk" ? "Ізольовані тести" : "Isolated tests");
               expect(await page.locator('[data-level-pane="topic"]').innerText()).toContain(heading);
@@ -5241,7 +5242,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             /* A level's rules: one pane beside the list, or one screen behind a row. */
             await page.locator("[data-profile-level]").first().click();
-            await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
             const rulesPage = await measureWindow(page);
             seen.push({ state: `${next}:level`, top: rulesPage.top, header: rulesPage.header });
             if (!phone) {
@@ -5250,6 +5251,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             await page.locator("[data-learned-rule]").first().locator("button").first().click();
             await page.locator("[data-rule-versions] summary").first().click();
+            await page.locator("[data-rule-revert]").first().waitFor();
             /* With a rule and its earlier text open, the pane shows its rows whole from the top, and nothing inside it scrolls on its own. */
             const sliced = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-level-pane]")].flatMap(scroller => {
               scroller.scrollTop = 0;
@@ -5269,6 +5271,9 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     } finally { await browser.close(); server.stop(); }
   });
 });
+
+/** The open pane holds every rule it asked for. */
+const rulesRead = (page: Page) => page.waitForFunction(() => document.querySelector("[data-level-pane]") && !document.querySelector("[data-level-pane] [data-rules-more]"));
 
 /* The opening case's memory: builder keeps the sample's scopes and gains a swarm level, revisions by an agent role and by the curator with an earlier text each, and curator passes; merger and orchestrator hold this-project and every-project scopes. */
 function richMemory(): RoleMemoryProjectView {
@@ -5294,7 +5299,7 @@ describe("memory profile window: opening under slow data", () => {
     let rulesAnswered = 0, profileReads = 0, posts = 0;
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => { await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
         profileReads++;
@@ -5329,7 +5334,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await page.locator("[data-profile-summarize]").count()).toBe(1);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-after-rules.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
         } finally { releaseRules(); await context.close(); }
@@ -5343,14 +5348,15 @@ describe("memory profile window: opening under slow data", () => {
     let answeredFirst!: () => void;
     let began!: () => void;
     let started = Promise.resolve();
-    let reads = 0, posts = 0;
+    let reads = 0, overviews = 0, posts = 0;
     const pending: Array<() => void> = [];
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => {
-        reads++;
-        const wait = new Promise<void>(resolve => { pending.push(resolve); if (reads === 1) answeredFirst = resolve; });
-        began(); await wait; return Response.json(rules);
+      "/api/role-memory": async (request: Request) => {
+        /* The first read is the slow one; the chosen level's rules follow it at once. */
+        if (++reads === 1) { const wait = new Promise<void>(resolve => { pending.push(resolve); answeredFirst = resolve; }); began(); await wait; }
+        if (new URL(request.url).searchParams.get("panel") === "overview") overviews++;
+        return rolePanelAnswer(rules, request);
       },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
@@ -5360,7 +5366,7 @@ describe("memory profile window: opening under slow data", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        reads = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
+        reads = 0; overviews = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
         try {
           await page.clock.install({ time: new Date("2026-01-02T12:00:00.000Z") });
@@ -5371,11 +5377,11 @@ describe("memory profile window: opening under slow data", () => {
           answeredFirst();
           await page.locator("[data-memory-profile]").waitFor({ timeout: 5000 });
           await page.locator('[data-memory-profile][aria-busy="false"]').waitFor({ timeout: 5000 });
-          expect(reads).toBe(1);
+          expect(overviews).toBe(1);
           expect(await page.locator("[data-rules-window-loading]").count()).toBe(0);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-rules.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -5393,7 +5399,7 @@ describe("memory profile window: opening under slow data", () => {
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
       /* The first read answers at once (the menu row's count); the window's refresh and the profile wait for the test to release them. */
-      "/api/role-memory": async () => { if (++rulesReads > 1) await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { if (++rulesReads > 1) await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": async (request: Request) => {
         profileReads.push(request.method);
         await gate; profileAnswered++;
@@ -5437,7 +5443,7 @@ describe("memory profile window: opening under slow data", () => {
           const openLevel = async (scope: string) => {
             if (await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           };
           await openLevel("role:garden:builder");
           /* The curator's history summary and each pass wear the curator. */
@@ -5446,6 +5452,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await costumes(page, "[data-curation-pass]")).toEqual(["curator", "curator"]);
           for (const row of await page.locator("[data-learned-rule] button[aria-expanded]").all()) await row.click();
           for (const summary of await page.locator("[data-rule-versions] summary").all()) await summary.click();
+          await page.waitForFunction(() => [...document.querySelectorAll("[data-rule-versions]")].every(list => list.querySelector("li")));
           const provenance = await page.locator("[data-rule-provenance]").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           const earlierLines = await page.locator("[data-rule-versions] li").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           /* Rules by another role than their scope's own also wear their author, so the revisions are checked by inclusion. */
@@ -5470,7 +5477,7 @@ describe("memory profile window: opening under slow data", () => {
 type S7Data = "rich" | "many" | "empty" | "paused-source" | "paused-override";
 type S7Profile = "ready" | "none" | "running" | "error" | "stale" | "reading";
 type S7State = {
-  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; endScroll?: boolean; edge?: boolean; wide?: boolean;
+  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; reads?: (panel: string, target: string) => "hold" | "fail" | undefined; endScroll?: boolean; edge?: boolean; wide?: boolean;
   /* Elements that name the state: each is whole inside the window and inside its scroller on the first screen. `last:` takes the last match. */
   define: (phone: boolean) => string[];
   act?: (page: Page, helpers: { phone: boolean; openLevel: (scope: string) => Promise<void> }) => Promise<void>;
@@ -5534,6 +5541,10 @@ const S7_STATES: S7State[] = [
   { id: "profile-paused-source", data: "paused-source", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-paused-override", data: "paused-override", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-cold", coldRules: true, define: () => ["[data-rules-window-loading]", "[data-profile-ready] h3", "[data-profile-level]"] },
+  /* One level at a time: a level still read, a level that could not be read beside the levels that were, and the list of levels itself refused. */
+  { id: "level-loading", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "hold" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-more]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); } },
+  { id: "level-failed", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "fail" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-read-failed] span", "[data-level-pane] [data-rules-retry]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); await page.locator("[data-level-pane] [data-rules-retry]").waitFor(); } },
+  { id: "levels-failed", edge: true, reads: panel => panel === "overview" ? "fail" : undefined, define: () => ["[data-rules-read-failed] span", "[data-rules-retry]", "[data-profile-ready] h3"] },
 ];
 
 /** Reads one frame: every violation the variant's gates name, as short strings. */
@@ -5758,15 +5769,18 @@ describe("memory profile window: levels on the left, rules on the right", () => 
       if (kind === "stale") { view2.stale = true; view2.changes = { added: 2, rewritten: 1, removed: 1 }; }
       return view2;
     };
-    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve() };
+    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve(), reads: undefined as S7State["reads"], held: Promise.resolve() };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
         await mode.rulesGate;
         if (request.method === "POST") {
           const body = await request.json() as { action: string; ruleId: string };
           if (body.action === "delete") mode.rules = { ...mode.rules, scopes: mode.rules.scopes.map(entry => { const found = entry.active.find(item => item.id === body.ruleId); return found ? { ...entry, active: entry.active.filter(item => item !== found), left: [{ ...found, state: "archived" as const, reason: "deleted" as const }, ...entry.left] } : entry; }) };
+          return Response.json({ rule: { id: body.ruleId } });
         }
-        return Response.json(mode.rules);
+        const query = new URL(request.url).searchParams, fate = mode.reads?.(query.get("panel") ?? "", query.get("target") ?? "");
+        if (fate === "hold") await mode.held;
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(mode.rules, request);
       },
       "/api/role-memory/profile": async (request: Request) => {
         await mode.profileGate;
@@ -5798,10 +5812,12 @@ describe("memory profile window: levels on the left, rules on the right", () => 
         mode.profileGate = Promise.resolve(); mode.rulesGate = Promise.resolve();
         if (state.profile === "reading") mode.profileGate = new Promise<void>(resolve => { release = resolve; });
         if (state.coldRules) mode.rulesGate = new Promise<void>(resolve => { release = resolve; });
+        mode.reads = state.reads; mode.held = state.reads ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1${state.focus ? `&focus=${state.focus}` : ""}`, { width, height }, scheme, lang, "reduce", phone);
         try {
           await page.locator("[data-rules-window]").waitFor();
           if (state.coldRules) await page.locator("[data-rules-window-loading]").waitFor();
+          else if (state.id === "levels-failed") await page.locator("[data-rules-retry]").waitFor();
           else if (state.profile === "reading") await page.locator("[data-memory-profile] h3[role=status]").waitFor();
           /* A phone opened on a rule lands on that level's screen, with no list mounted. */
           else if (phone && state.focus) await page.locator("[data-level-pane] [data-rules-section]").waitFor();
@@ -5809,12 +5825,14 @@ describe("memory profile window: levels on the left, rules on the right", () => 
           const openLevel = async (scope: string) => {
             if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
+            await page.locator(`[data-level-pane="${scope}"]`).waitFor(); if (!state.reads) await rulesRead(page);
           };
+          if (!state.coldRules && !state.reads && (!phone || state.focus)) await rulesRead(page);
           await state.act?.(page, { phone, openLevel });
           await page.waitForTimeout(250);
+          const unread = !!state.coldRules || state.id === "levels-failed";
           const scopes = Object.fromEntries(mode.rules.scopes.map(entry => [entry.scope, { active: entry.active.map(item => item.id), left: entry.left.map(item => item.id) }]));
-          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: !!state.coldRules, expectCurrent: !state.coldRules });
+          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: unread, expectCurrent: !unread });
           const defining = await page.evaluate((selectors) => selectors.map(selector => {
             const last = selector.startsWith("last:"), query = last ? selector.slice(5) : selector;
             const found = [...document.querySelectorAll<HTMLElement>(query)], element = last ? found.at(-1) : found[0];
@@ -6495,7 +6513,7 @@ describe("memory profile kept on this machine", () => {
     let mode = base;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rulesView(mode.uk, mode.paused)),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
       "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
       "/api/memory-profile": async (request: Request) => {
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
@@ -24307,14 +24325,14 @@ describe("blocked seat recovery alarm on the desktop", () => {
    * Legatus's own alarm, on the delegatus project's board and on the Overview, over
    * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
    * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
-   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
-   * review's rest past its rows: none kept, one kept beside one gone, and two
-   * kept but not listed, and Legatus's screen with an incident open beside its
-   * lost recovery, in uk and en. Each frame is read (exact
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and Legatus's screen with an
+   * incident open beside its lost recovery, in uk and en. `recovered`, a seat
+   * that responds with messages left unconfirmed, must draw no panel at all.
+   * Each other frame is read (exact
    * text, the seat's status word, control labels, whole on the first screen, no
    * text cut or under the button) and the action is clicked: Replace must leave
-   * the rotate draft drawn and uncovered on the screen, Review must list exactly
-   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * the rotate draft drawn and uncovered on the screen, and the page writes
+   * nothing.
    * Frames and `readings.json` go to
    * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
    * narrows a run to the frames whose name holds one of its comma-separated terms.
@@ -24581,6 +24599,132 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /*
+   * An offline, unused voice companion on a project's board and on Legatus's screen, whose head leaves gaps
+   * between its controls: at 1280, 1440 and 1920 px, uk and en, light and dark. It covers no header, control,
+   * composer, form, line of text or picture where it stands by itself, nor after it was dragged onto the head,
+   * onto the forms and onto the messages.
+   * Frames go to `$LLV_EVIDENCE_DIR/voice-place/desktop/`.
+   */
+  browserTest("an unused voice companion stands clear of the head, the composer and the forms", async () => {
+    const { openFixture, readVoiceOverlap } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "desktop");
+    const work = path.resolve(".artifacts/voice-place-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed`, { width, height }, theme, lang, "reduce");
+        try {
+          const read = async (frame: string) => {
+            await page.waitForTimeout(900);
+            const reading = await readVoiceOverlap(page);
+            readings[`${name}-${frame}`] = reading;
+            await page.screenshot({ path: path.join(out, `${name}-${frame}.png`) });
+            if (Object.values(reading.over).some((area) => area > 0)) failures.push(`${name}-${frame}: ${JSON.stringify(reading)}`);
+            return reading;
+          };
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForSelector("[data-voice-companion][data-placed]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await read("board");
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await read("legatus");
+          /* A wake nobody confirmed holds nothing on this screen. */
+          const tick = await page.locator("[data-legatus-tick]").first().getAttribute("data-legatus-tick");
+          if (tick !== "healthy") failures.push(`${name}: the tick reads ${tick}`);
+          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"], ["dragged-to-messages", "[data-legatus-seat] [data-log-feed-scroller]"]] as const) {
+            const grip = page.locator("[data-voice-companion] .vc-figure, [data-voice-companion] .vc-shape").first();
+            const from = await grip.boundingBox();
+            const to = await page.locator(target).first().boundingBox();
+            if (!from || !to) { failures.push(`${name}-${frame}: nothing to drag`); continue; }
+            await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(to.x + to.width * 0.6, to.y + Math.min(to.height / 2, 300), { steps: 12 });
+            await page.mouse.up();
+            const reading = await read(frame);
+            if (!reading.parts.length) failures.push(`${name}-${frame}: a companion the operator placed left the screen`);
+          }
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * An agent's `request_attention` reaches this very view as a move still owed, over the project it names and over
+   * Legatus's screen, while the operator has words in a field. The screen, the scroll, the field and the address
+   * stay as they were, and the request shows as the caption a press follows. At 1280, 1440 and 1920 px the caption
+   * stands over no field, answer or button.
+   * Frames go to `$LLV_EVIDENCE_DIR/agent-ask/desktop/`.
+   */
+  browserTest("an agent's request leaves the screen where it is and shows as a notice", async () => {
+    const { openFixture } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "agent-ask", "desktop");
+    const work = path.resolve(".artifacts/agent-ask-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const screen of ["board", "legatus"] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}-${screen}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&agentAsk=1`, { width, height }, theme, lang, "reduce");
+        try {
+          const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null, windows: document.querySelectorAll("[data-task-workspace], [role='dialog']").length,
+            scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-decision-list], .kb .board-frame")].map((node) => [Math.round(node.scrollLeft), Math.round(node.scrollTop)]),
+            words: (document.activeElement as HTMLTextAreaElement | null)?.value ?? null }));
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          if (screen === "legatus") {
+            await page.click("[data-attention-count]");
+            await page.waitForSelector("[data-legatus-screen] [data-composer-field]", { timeout: 20_000 });
+            await page.locator("[data-legatus-screen] [data-composer-field]").first().fill(lang === "uk" ? "Пишу відповідь" : "Writing an answer");
+          }
+          await page.waitForTimeout(1_500);
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-sound-caption="your-move"]', { timeout: 15_000 }).catch(() => failures.push(`${name}: no notice is shown`));
+          await page.waitForTimeout(700);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          const notice = await page.evaluate(() => {
+            const caption = document.querySelector<HTMLElement>('[data-sound-caption="your-move"]');
+            if (!caption) return null;
+            const box = caption.getBoundingClientRect();
+            /* The parts of a control a pointer reaches with the caption left out: a press there must meet the control. */
+            const under = [...document.querySelectorAll<HTMLElement>("button, a[href], textarea, input, select, [role='radio'], [role='checkbox']")].filter((control) => {
+              if (caption.contains(control) || control.contains(caption)) return false;
+              const rect = control.getBoundingClientRect();
+              const left = Math.max(box.left, rect.left), right = Math.min(box.right, rect.right), top = Math.max(box.top, rect.top), bottom = Math.min(box.bottom, rect.bottom);
+              if (right - left < 1 || bottom - top < 1) return false;
+              const hit = document.elementsFromPoint((left + right) / 2, (top + bottom) / 2).find((node) => !node.closest("[data-sound-captions]"));
+              return !!hit && control.contains(hit);
+            }).map((control) => (control.getAttribute("aria-label") ?? control.textContent ?? control.tagName).trim().slice(0, 60));
+            return { box: { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) }, placement: caption.closest("[data-sound-captions]")?.getAttribute("data-placement"), under };
+          });
+          readings[name] = notice;
+          if (notice?.under.length) failures.push(`${name}: the notice covers ${JSON.stringify(notice)}`);
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          if (await page.locator("[data-testid='focus-return-chip']").count()) failures.push(`${name}: a way back is offered from a move nobody asked for`);
+          const posted = await page.evaluate(() => (window as unknown as { __fixtureAsk?: string[] }).__fixtureAsk ?? []);
+          if (posted.some((kind) => kind !== "stand-down")) failures.push(`${name}: the view answered ${JSON.stringify(posted)}`);
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
 
   browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -33255,6 +33399,8 @@ describe("floating voice companion", () => {
     /** Run in the page before its own scripts, from the navigation on. */
     init?: () => void;
     clock?: number;
+    /** Leave an unused companion as the tile it waits as. */
+    tile?: boolean;
   }) => {
     const context = await browser.newContext({
       ...(options.phone ? { isMobile: true, hasTouch: true } : {}),
@@ -33274,6 +33420,13 @@ describe("floating voice companion", () => {
     if (!options.surface && !(options.product && options.viewport.width === 390)) await page.waitForSelector(card("t-search"), { timeout: 20_000 }).catch(() => undefined);
     /* The board arrives after the first placement; the companion re-reads the page 250 ms after it changes. */
     await page.waitForTimeout(1_400);
+    /* An unused companion waits as its tile where only a feed leaves it room. The scenes start with it open, as a
+       press on the tile leaves it. */
+    const waiting = page.locator('[data-voice-companion][data-phase="offline"][data-yielded] [data-companion-expand]');
+    if (!options.product && !options.tile && await waiting.count()) {
+      await waiting.click();
+      if (options.clock !== undefined) await page.clock.runFor(1_000); else await page.waitForTimeout(500);
+    }
     return { context, page, pageErrors };
   };
 
@@ -34265,19 +34418,28 @@ describe("floating voice companion", () => {
   }, 900_000);
 
   browserTest("moved by hand over the page's text, the companion stands on no surface of its own", async () => {
+    const { readVoiceOverlap } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(OUT);
     const { browser, close } = await launchOwned();
     try {
       const { context, page, pageErrors } = await openVoice(browser, server.base, "", { viewport: VIEWPORT, scheme: "light", lang: "en", motion: "reduce", surface: "underlay" });
       try {
         await page.evaluate(() => { const line = document.createElement("p"); line.textContent = "A line of the page's own text, for the operator to move the companion over."; line.style.cssText = "position: fixed; left: 300px; top: 400px; width: 800px; margin: 0"; document.body.append(line); });
-        const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
-        await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(800, 410, { steps: 24 });
-        await page.mouse.up();
-        await page.waitForTimeout(800);
-        expect(await page.locator(".vc-lane[data-over-page]").count(), "the place the hand chose lies over the text").toBe(1);
+        const dropOnText = async () => {
+          const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
+          await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(800, 410, { steps: 24 });
+          await page.mouse.up();
+          await page.waitForTimeout(800);
+        };
+        await dropOnText();
+        const { over } = await readVoiceOverlap(page);
+        expect([over.text, over.pictures], "before any conversation a drop leaves the page's text clear").toEqual([0, 0]);
+        await page.locator("[data-companion-talk]").click();
+        await page.waitForSelector('[data-voice-companion]:not([data-phase="offline"])', { timeout: 20_000 });
+        await dropOnText();
+        expect(await page.locator(".vc-lane[data-over-page]").count(), "in a conversation the place the hand chose lies over the text").toBe(1);
         expect(await page.locator("[data-companion-veil]").count(), "what stays in view around it is the operator's").toBe(0);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
@@ -56135,13 +56297,15 @@ describe("relay target project choice in the relay card", () => {
     // Invented projects and bots per language; a long project name tests the select's width.
     const names = {
       uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
-        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот", "Бот доставки"] },
       en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
-        targets: ["Support bot", "Sales bot", "Old bot"] },
+        targets: ["Support bot", "Sales bot", "Old bot", "Delivery bot"] },
     } as const;
     const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
       .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
     const readings: Record<string, unknown>[] = [];
+    // Cut values and unnamed projects are reported together at the end, so a failing run still leaves every frame.
+    const failures: string[] = [];
     try {
       for (const { lang, width, scheme } of combos) {
         const phone = width <= 440;
@@ -56164,6 +56328,7 @@ describe("relay target project choice in the relay card", () => {
               unset: { project: null, grantStatus: "none" },
               granted: { project: "repo-atlas", grantStatus: "active" },
               retired: { project: "repo-retired", grantStatus: "suspended" },
+              long: { project: "repo-beacon", grantStatus: "suspended" },
             };
             const target = (id: string, name: string) => ({
               id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
@@ -56173,7 +56338,7 @@ describe("relay target project choice in the relay card", () => {
               id: "relay", origin: "https://relay.example", name: words.relay, description: "",
               owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
               pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
-              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2]), target("long", words.targets[3])],
             };
             const writes: string[] = [];
             let refusing = false;
@@ -56193,7 +56358,7 @@ describe("relay target project choice in the relay card", () => {
                 const id = url.searchParams.get("target") ?? "";
                 const own = relay.targets.find(item => item.id === id)!;
                 const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
-                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                  project: own.project, addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
                 return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
                   entries, pending: null, otherSession: null, history: [] });
               }
@@ -56234,11 +56399,12 @@ describe("relay target project choice in the relay card", () => {
             const box = element.getBoundingClientRect();
             return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
           });
-          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"], ["long", "long"]] as const) {
             const row = await open(id);
             const select = row.locator("[data-external-relay-project]");
-            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            const chosenName = id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas
+              : id === "long" ? names[lang].beacon : translate(lang, "externalRelay.target.projectUnavailable");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text)).toBe(chosenName);
             expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
             // No caption: the trusted requesters follow the project row directly.
             expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
@@ -56255,12 +56421,38 @@ describe("relay target project choice in the relay card", () => {
               });
               const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
                 && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              // A select's scrollWidth never shows a value it cuts, so each is measured against itself sized to that value alone.
+              const values = [...element.querySelectorAll("select")].filter(node => node.getClientRects().length > 0).map(node => {
+                const text = node.selectedOptions[0]?.text ?? "";
+                const probe = node.cloneNode(false) as HTMLSelectElement;
+                probe.append(new Option(text));
+                probe.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                node.parentElement!.append(probe);
+                const wanted = probe.getBoundingClientRect().width;
+                probe.remove();
+                return { text, title: node.getAttribute("title"), wider: wanted > node.getBoundingClientRect().width + 0.5,
+                  ellipsis: getComputedStyle(node).textOverflow === "ellipsis" };
+              });
+              cutText.push(...values.filter(value => value.wider && !value.ellipsis).map(value => value.text));
+              const untitled = values.filter(value => value.wider && value.title !== value.text).map(value => value.text);
+              const ellipsised = values.filter(value => value.wider && value.ellipsis).map(value => value.text);
+              const requesters = [...element.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")].map(node => node.textContent ?? "");
               const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
               const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
-              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, untitled, ellipsised, requesters, defects,
                 labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
             }, phone);
-            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            expect(geometry).toMatchObject({ overflow: false, defects: [], labelBesideSelect: true });
+            const at = `${lang}-${width}-${scheme}-${state}`;
+            if (geometry.cutText.length) failures.push(`${at}: cut with no ellipsis: ${geometry.cutText.join(" | ")}`);
+            if (geometry.untitled.length) failures.push(`${at}: cut value missing from the title: ${geometry.untitled.join(" | ")}`);
+            // The long name is wider than its select at every width here, so the check above has something to read.
+            if (id === "long" && !geometry.ellipsised.includes(chosenName)) failures.push(`${at}: the long project name has no ellipsis`);
+            // On the phone every other value fits, the effort default among them: the ellipsis must not take room from it.
+            const crowded = phone ? geometry.ellipsised.filter(text => text !== names[lang].beacon) : [];
+            if (crowded.length) failures.push(`${at}: a value that fits is cut: ${crowded.join(" | ")}`);
+            expect(geometry.requesters).toHaveLength(id === "unset" ? 0 : 1);
+            if (id !== "unset" && !geometry.requesters[0]!.endsWith(`· ${chosenName}`)) failures.push(`${at}: the requester line reads «${geometry.requesters[0]}»`);
             const file = `${lang}-${width}-${scheme}-${state}.png`;
             await row.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });
@@ -56311,6 +56503,7 @@ describe("relay target project choice in the relay card", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
     } finally {
       await browser.close();
       sockets.close();

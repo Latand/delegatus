@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { emptyLaunchProfile, type SuccessorProviderPort, type TurnState } from "@/lib/accounts/migration/contracts";
@@ -39,7 +40,17 @@ function registryWithConversation(
     turn: { state: turnState, source: turnSource, terminalAt: null },
     observedAt: "2026-07-21T00:00:00.000Z",
   }]);
+  /* These suites follow a message through an account move. For Codex a message
+     starts one when the conversation's own account is full; a Claude
+     conversation stays there until the operator switches the engine. */
+  recordFullAccount(registry, engine, accountId);
   return { registry, conversation: registry.conversationForPath(artifactPath)! };
+}
+
+/** The operator's engine-wide switch: this inactive conversation moves with its next message. */
+function operatorSwitch(registry: AgentRegistry, engine: "codex" | "claude", targetId: string): void {
+  registry.commitMigrationIntent({ engine, targetId, origin: "manual", scope: "active",
+    requestId: `switch-${engine}-${targetId}`, expectedRevision: registry.engineRouting(engine).revision });
 }
 
 function snapshot(
@@ -792,7 +803,7 @@ test("synchronization terminal replays leave mismatched-account migration state 
 
 test("a dead structured send is durable before predecessor recovery", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  registry.setEngineRouting("claude", "seat-active");
+  operatorSwitch(registry, "claude", "seat-active");
   const imageRef: StructuredImageRef = { sha256: "d".repeat(64), mime: "image/png", bytes: 67 };
   let republishes = 0;
   let recoveries = 0;
@@ -845,7 +856,7 @@ test("a dead structured send is durable before predecessor recovery", async () =
 
 test("runtime synchronization without published ownership durably admits a selected-account handoff", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  registry.setEngineRouting("claude", "seat-active");
+  operatorSwitch(registry, "claude", "seat-active");
   let migrationTicks = 0;
 
   const result = await enqueueStructuredMessage({
@@ -1295,7 +1306,8 @@ test("restart preserves one Viewer conversation and delivers its held input once
 test("controller startup retry publishes one selected-account successor and delivers held input once for both engines", async () => {
   for (const engine of ["claude", "codex"] as const) {
     const { registry, conversation } = registryWithConversation("seat-source", engine);
-    registry.setEngineRouting(engine, "seat-active");
+    if (engine === "claude") operatorSwitch(registry, engine, "seat-active");
+    else registry.setEngineRouting(engine, "seat-active");
     const clientMessageId = `${engine}-controller-startup-reseat`;
     expect(await enqueueStructuredMessage({
       path: artifactPath,
