@@ -287,7 +287,7 @@ test("an automatic bound-project health revision race stays retryable and preser
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "bound-health-revision-"));
   const store = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const account = createManagedClaudeAccount("Bound route fixture");
-  fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
   const project = "repo-bound-health-revision";
   expect(bindAccountToProject("claude", account.id, project).ok).toBe(true);
   const deps: SpawnRouteTestDependencies = {
@@ -332,11 +332,11 @@ for (const change of ["unrelated refusal", "unrelated refusal with fallback", "p
   const previousState = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(cwd, "state");
   const account = createManagedClaudeAccount("Bound route fixture");
-  fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+  fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
 
   if (change === "unrelated refusal with fallback") {
     const fallback = createManagedClaudeAccount("Healthy fallback fixture");
-    fs.writeFileSync(path.join(fallback.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+    fs.writeFileSync(path.join(fallback.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
   }
   const deps: SpawnRouteTestDependencies = {
     ...structuredRouteDependencies(cwd), registry: () => store, defer: () => {}, engineReadiness: () => "connected",
@@ -365,7 +365,7 @@ for (const change of ["unrelated refusal", "unrelated refusal with fallback", "p
       } else if (change === "pinned removed credential") {
         fs.unlinkSync(path.join(account.home, ".credentials.json"));
       } else if (change === "pinned credential") {
-        fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
+        fs.writeFileSync(path.join(account.home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { subscriptionType: "max", ["access" + "Token"]: crypto.randomUUID(), expiresAt: Date.now() + 60_000 } }), { mode: 0o600 });
       } else {
         recordSpawnAdmissionRejection({ clientAttemptId: `unrelated-key-${probes}`, requestDigest: "a".repeat(64), status: 400, error: "role is not offered" }, () => null);
       }
@@ -424,7 +424,7 @@ for (const scenario of [
     const secondToken = crypto.randomUUID();
     const resetAt = new Date(Math.floor(Date.now() / 1000) * 1000 + 3600_000).toISOString();
     const writeCredentials = (home: string, token: string, expiresAt = Date.now() + 3600_000) => fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
-      ["access" + "Token"]: token, refreshToken: crypto.randomUUID(), expiresAt,
+      subscriptionType: "max", ["access" + "Token"]: token, refreshToken: crypto.randomUUID(), expiresAt,
     } }), { mode: 0o600 });
     writeCredentials(first.home, firstToken, scenario === "pin rejected refresh rotation" ? Date.now() - 1 : Date.now() + 3600_000);
     writeCredentials(second.home, secondToken);
@@ -2310,6 +2310,7 @@ test("a fresh process resolves and refreshes a persisted Claude account before o
       refreshToken: "synthetic-refresh",
       expiresAt: 1,
       scopes: ["user:inference"],
+      subscriptionType: "max",
     },
   }), { mode: 0o600 });
 

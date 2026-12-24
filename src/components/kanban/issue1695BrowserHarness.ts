@@ -7136,3 +7136,90 @@ export async function readVoiceOverlap(page: Page) {
     };
   });
 }
+
+/**
+ * Runs in the page: what is wrong with the project's accounts panel as drawn. The dialog inside the window, one row per
+ * account, no cut or overlapping text, 44 px targets on the phone, even row spacing, a status popover that leaves the
+ * panel's text alone, no account that cannot work shown as working or next, no scrolling while the window has room, a
+ * barred box dimmer than a live one, its reason said once, and two labels of one row standing apart from its quota.
+ */
+export function measureProjectAccountsPanel(): string[] {
+  const panel = document.querySelector<HTMLElement>("[data-project-accounts-panel]")!;
+  const phone = innerWidth === 390;
+  const bounds = panel.getBoundingClientRect();
+  const errors: string[] = [];
+  if (bounds.left < 0 || bounds.right > innerWidth || bounds.top < 0 || bounds.bottom > innerHeight || panel.scrollWidth > panel.clientWidth) {
+    errors.push(`the dialog leaves the window or scrolls sideways: ${[bounds.left, bounds.top, bounds.right, bounds.bottom, panel.scrollWidth, panel.clientWidth].join(" ")}`);
+  }
+  if (!phone && panel.scrollHeight > panel.clientHeight + 1 && bounds.height < innerHeight - 17) errors.push(`rows are out of sight while the window has room: ${panel.scrollHeight}/${panel.clientHeight} in ${innerHeight}`);
+  for (const box of panel.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+    /* The light theme's own disabled box is already pale; the dark one keeps a live box's fill. */
+    const dimmed = Number(getComputedStyle(box).opacity) < 0.6;
+    if (dimmed !== (box.disabled && matchMedia("(prefers-color-scheme: dark)").matches)) errors.push(`a ${box.disabled ? "barred" : "live"} box is drawn as the other kind: ${box.getAttribute("aria-label")}`);
+  }
+  if (panel.querySelectorAll("[data-account-barred]").length > 1) errors.push("the workspace's reason is repeated");
+  const names = [...panel.querySelectorAll("[data-account-name]")];
+  if (new Set(names.map((name) => name.textContent)).size !== names.length) errors.push("an account is drawn twice");
+  if (new Set(names.map((name) => getComputedStyle(name).fontSize)).size > 1) errors.push("names differ in size");
+  const rects = (node: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    return [...range.getClientRects()].filter((rect) => rect.width && rect.height);
+  };
+  const header = panel.querySelector("header")!.getBoundingClientRect();
+  const sticky = [...panel.querySelectorAll<HTMLElement>("[data-project-accounts-alert]")].filter((item) => getComputedStyle(item).position === "sticky").map((item) => item.getBoundingClientRect().bottom);
+  const top = Math.max(header.bottom, ...sticky);
+  const above: number[] = [];
+  const below: number[] = [];
+  for (const row of panel.querySelectorAll<HTMLElement>("[data-account-row]")) {
+    const id = row.dataset.accountRow;
+    if (row.querySelector('[data-account-reason]:not([data-account-reason="no_data"])') && (row.dataset.current || row.dataset.next)) errors.push(`${id} cannot work and is marked`);
+    const name = rects(row.querySelector("[data-account-name]")!.firstChild!);
+    const line = row.querySelector("[data-limit-row] > span:first-child, [data-account-reason]");
+    const assignment = row.querySelector("[data-account-assignment]");
+    if (!line || !name.length) { errors.push(`${id} says nothing under its name`); continue; }
+    const words = assignment ? rects(assignment.lastElementChild!) : [];
+    above.push(name[0]!.top - row.getBoundingClientRect().top);
+    below.push(rects(line)[0]!.top - Math.max(name.at(-1)!.bottom, words.at(-1)?.bottom ?? 0));
+    if (!phone && assignment?.childElementCount === 2) {
+      const middle = (rect: DOMRect) => (rect.top + rect.bottom) / 2;
+      const step = middle(rects(line)[0]!) - middle(words[0]!);
+      if (step < 24) errors.push(`${id}: its labels run into its quota, ${step.toFixed(1)} px apart`);
+    }
+    const tick = row.querySelector("[data-account-choice]")?.closest("label")?.getBoundingClientRect();
+    const dot = row.querySelector("[data-account-status]")!.getBoundingClientRect();
+    const toggle = row.querySelector("[data-account-toggle]")!.getBoundingClientRect();
+    if ((tick && dot.left < tick.right - 0.5) || toggle.left < dot.right - 0.5) errors.push(`${id}: the row's targets overlap`);
+  }
+  for (const [what, values] of [["above names", above], ["below names", below]] as const) {
+    if (values.length && Math.max(...values) - Math.min(...values) > (phone ? 5 : 8)) errors.push(`uneven spacing ${what}: ${values.map((value) => value.toFixed(1)).join(", ")}`);
+  }
+  const drawn: { rect: DOMRect; text: string }[] = [];
+  const text = document.createTreeWalker(panel, NodeFilter.SHOW_TEXT);
+  while (text.nextNode()) {
+    const node = text.currentNode;
+    if (!node.textContent?.trim() || !node.parentElement || node.parentElement.closest("svg")) continue;
+    /* The panel's own: on the board it hangs inside the bar, which is a header too. */
+    const pin = node.parentElement.closest("header, [data-project-accounts-alert]");
+    const pinned = pin !== null && panel.contains(pin);
+    for (const rect of rects(node)) {
+      /* Rows scrolled under the header or past the foot are not on screen. */
+      if (!pinned && panel.scrollHeight > panel.clientHeight + 1 && (rect.bottom > bounds.bottom || rect.top < top)) continue;
+      if (rect.left < bounds.left || rect.right > bounds.right || rect.top < bounds.top || rect.bottom > bounds.bottom) errors.push(`cut: ${node.textContent} at ${rect.top.toFixed(1)}–${rect.bottom.toFixed(1)} in ${bounds.top.toFixed(1)}–${bounds.bottom.toFixed(1)}, scrolls ${panel.scrollHeight}/${panel.clientHeight}`);
+      const other = drawn.find((item) => Math.min(rect.right, item.rect.right) - Math.max(rect.left, item.rect.left) > 1 && Math.min(rect.bottom, item.rect.bottom) - Math.max(rect.top, item.rect.top) > 1);
+      if (other) errors.push(`overlap: ${node.textContent} over ${other.text}`);
+      drawn.push({ rect, text: node.textContent });
+    }
+  }
+  for (const item of panel.querySelectorAll<HTMLElement>("[data-account-line], h2, h3, p, button, label")) {
+    if (item.scrollWidth > item.clientWidth + 1 && item.clientWidth > 0 && getComputedStyle(item).overflowX !== "visible") errors.push(`clipped: ${item.textContent}`);
+  }
+  if (phone) for (const target of panel.querySelectorAll<HTMLElement>("button, label")) {
+    const rect = target.getBoundingClientRect();
+    if (rect.width && (rect.height < 43.5 || rect.width < 43.5)) errors.push(`small target ${rect.width.toFixed(0)}×${rect.height.toFixed(0)}: ${target.outerHTML.slice(0, 90)}`);
+  }
+  const popover = document.querySelector("[data-account-status-popover]")?.getBoundingClientRect();
+  if (popover && (popover.left < 0 || popover.right > innerWidth || popover.top < 0 || popover.bottom > innerHeight)) errors.push("the status popover leaves the window");
+  if (panel.querySelectorAll(".bg-brand").length > 1) errors.push("two filled buttons");
+  return errors;
+}

@@ -3078,7 +3078,7 @@ type MenuReading = ReturnType<typeof readMenu>;
  */
 function readOnTop(which: string) {
   const element = which === "menu" ? document.querySelector("[data-bar-more-menu]")
-    : which === "accounts" ? [...document.querySelectorAll('[role="dialog"]')].find((node) => /Claude/.test(node.getAttribute("aria-label") ?? "")) ?? null
+    : which === "accounts" ? document.querySelector('[data-project-accounts-panel="claude"]')
     : document.querySelector(which);
   if (!element) return { found: false, points: 0, covered: [] as string[], overlapsIsland: false, inWindow: false, rect: null as Rect | null };
   const r = element.getBoundingClientRect();
@@ -3297,12 +3297,12 @@ async function headerMain(): Promise<void> {
         }
         await page.waitForTimeout(800);
         const accounts = await page.evaluate(() => {
-          const dialog = [...document.querySelectorAll('[role="dialog"]')].find((element) => /Claude/.test(element.getAttribute("aria-label") ?? ""));
+          const dialog = document.querySelector('[data-project-accounts-panel="claude"]');
           return dialog ? dialog.textContent?.replace(/\s+/g, " ").trim() ?? "" : null;
         });
         must(accounts !== null && ["Main", "Account B", "Account C"].every((label) => accounts.includes(label)) && /\d+\s?%/.test(accounts), `${tag}: the Claude accounts panel does not list three accounts with usage`);
-        /* The panel is as tall as its accounts and may run past a 900 px window's foot, as it did before. */
-        entry.accountsOnTop = await surface("the accounts panel", "accounts", false);
+        /* The panel ends inside the window and scrolls its rows. */
+        entry.accountsOnTop = await surface("the accounts panel", "accounts");
         await pressOutside();
         /* Hidden opens its tray under ⋯. */
         await page.click(`${barSelector} [data-bar-more]`);
@@ -3686,10 +3686,8 @@ async function accountRemovalMain(): Promise<void> {
       await page.waitForSelector(`[data-account-row="${id}"] [data-account-remove], [data-account-row="${id}"] [data-account-remove-armed]`);
     };
     const openPanel = async (page: Page) => {
-      await page.click("[data-bar-more]");
-      await page.waitForSelector("[data-bar-more-menu]");
-      await page.click('[data-bar-more-menu] [data-bar-menu-head="accounts"]');
-      await page.click('[data-bar-more-menu] [data-account-switch-engine="claude"] > button');
+      /* Removing and hiding are the accounts screen's: the rail's footer opens it. The project's own panel only chooses. */
+      await page.click('[data-engine-limits="claude"] [data-footer-account-active="true"] > button:not([data-footer-chart])');
       await page.waitForSelector('[role="dialog"] [data-account-row]');
       await page.waitForTimeout(400);
     };

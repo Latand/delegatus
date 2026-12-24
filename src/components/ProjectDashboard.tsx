@@ -21,7 +21,8 @@ import { activeDeliveryConversations } from "./runtime/activeDeliveries";
 import { createCatalogReading } from "@/lib/client/catalogOverlay";
 import { useRuntimeSelector } from "@/hooks/useRuntime";
 import { DelegatusBadge } from "@/components/brand/BrandMark";
-import { ProjectAccounts } from "@/components/ProjectAccounts";
+import { MobileProjectAccountsSheet, ProjectAccounts } from "@/components/ProjectAccounts";
+import { useIsMember } from "@/components/team/projectAccountsClient";
 import { projectTitle } from "@/lib/displayNames";
 import { cachedProjectName } from "@/lib/client/projectNameCache";
 import { reachLineText, useServerReach } from "@/hooks/serverReach";
@@ -393,6 +394,7 @@ function ProjectDashboardView({
 }: Props) {
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
+  const isMember = useIsMember();
   const reach = useServerReach();
   const reachText = reachLineText(t, locale, reach);
   /* The phone's navigation (mobile v2 lane 1): which screen is on top and which
@@ -2117,6 +2119,12 @@ function ProjectDashboardView({
         { kind: "row", key: "view-catalog", icon: <LayoutGrid className="h-[18px] w-[18px]" aria-hidden />, label: t("mobile2.menu.catalog"), trailing: inlineCatalog.catalog.known ? t("mobile.catalog.count", { count: inlineCatalog.catalog.total }) : undefined, checked: projectView === "list", onSelect: () => { mobileNav.closeSheet(); chooseEmptyView("list"); } },
       );
     }
+    /* The project's own accounts, one row per engine; the row after them is the
+       accounts themselves. Only an owner chooses, as on the desktop. */
+    if (!isMember) for (const engine of ["claude", "codex"] as const) {
+      const sheet = `accounts-${engine}` as const;
+      entries.push({ kind: "row", key: sheet, icon: <Users className="h-[18px] w-[18px]" aria-hidden />, label: t("projectAccounts.menuRow", { engine: engine === "claude" ? "Claude" : "Codex" }), opens: sheet, onSelect: () => mobileNav.openSheet(sheet) });
+    }
     entries.push(
       { kind: "row", key: "accounts", icon: <UserRound className="h-[18px] w-[18px]" aria-hidden />, label: t("mobile2.menu.accounts"), go: "accounts", onSelect: () => mobileNav.push({ kind: "accounts" }) },
       {
@@ -2293,6 +2301,9 @@ function ProjectDashboardView({
 
   const renderMobileSheet = (name: MobileSheetName, close: () => void) => {
     if (name === "menu") return <HeaderMenuSheet title={projectName} project={project} nav={mobileNav} {...mobileMenuEntries()} onClose={close} />;
+    if (name === "accounts-claude" || name === "accounts-codex") {
+      return <MobileProjectAccountsSheet project={project} engine={name === "accounts-claude" ? "claude" : "codex"} onClose={close} />;
+    }
     /* Host details (mobile v2 lane 2): the background processes with their PIDs
        and a Kill that acts on the tap, the runtime connection, and the quiet
        conversations — the one place any of it appears on the phone. */

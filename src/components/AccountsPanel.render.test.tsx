@@ -5,7 +5,7 @@ import { Window } from "happy-dom";
 import type { ClaudeLoginView, EngineAccountsState } from "@/hooks/useEngineAccounts";
 import { translate } from "@/lib/i18n";
 
-import { AccountsPanel, type ProjectAccountContext } from "./AccountsPanel";
+import { AccountsPanel } from "./AccountsPanel";
 import { formatResetClock } from "./rateLimit";
 
 /** A note starts a line, so its first letter is a capital. */
@@ -51,8 +51,8 @@ const base = (over: Partial<EngineAccountsState> = {}): EngineAccountsState => (
   ...over,
 });
 
-const render = (state: EngineAccountsState, placement?: "footer" | "header", projectContext?: ProjectAccountContext) =>
-  renderToStaticMarkup(<AccountsPanel state={state} onClose={() => {}} placement={placement} projectContext={projectContext} />);
+const render = (state: EngineAccountsState, placement?: "footer" | "header") =>
+  renderToStaticMarkup(<AccountsPanel state={state} onClose={() => {}} placement={placement} />);
 
 test("titles the panel per engine and keeps the mobile-only backdrop before the dialog", () => {
   expect(render(base())).toContain("Codex accounts");
@@ -90,27 +90,6 @@ test("lists every window on the account's row, and dims the stale one", () => {
   // The plan is the status popover's, and the caption names the percentage once.
   expect(html).not.toContain("Team");
   expect(html.split(translate("en", "accounts.limitsCaption"))).toHaveLength(2);
-});
-
-test("the expanded toolbar panel retains project pool, carrier, and outside-pool detail", () => {
-  const projectContext: ProjectAccountContext = {
-    project: "project-atlas",
-    restricted: true,
-    allowed: [
-      { accountId: "account-north", label: "North star" },
-      { accountId: "account-harbor", label: "Harbor light" },
-    ],
-    carrying: [{ accountId: "account-harbor", label: "Harbor light" }],
-    outsidePool: [{ accountId: "account-south", label: "South ridge", at: "2026-08-30T09:00:00.000Z", actor: "operator" }],
-  };
-  const html = render(base(), "header", projectContext);
-  expect(html).toContain('data-project-account-detail="project-atlas"');
-  expect(html).toContain("North star");
-  expect(html).toContain('data-project-account-carrying="account-harbor"');
-  expect(html).toContain("Harbor light · carrying");
-  expect(html).toContain('data-project-account-outside-pool="account-south"');
-  expect(html).toContain("South ridge · outside the pool");
-  expect(html).not.toContain("truncate rounded-full");
 });
 
 test("names each account's sign-in state on its status dot and offers Sign in on a signed-out row", () => {

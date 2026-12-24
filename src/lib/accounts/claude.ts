@@ -8,7 +8,7 @@ import path from "node:path";
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
 import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, inactiveIdsOf, readAccountSource, writeAccountSource } from "./accountsStore";
-import { claudeCredentialFileState, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
+import { claudeCredentialFileState, claudeCredentialGap, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialGap, type ClaudeCredentialRead } from "./claudeCredentials";
 import { AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { providerSecretsAtHome, retainProviderRedactionSecrets } from "./providerSecretRedaction";
 import { AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountHistoryInventory, accountRemovalBlockers, accountRemovalInFlight, cleanupAccountProviderSidecars, normalizeAccountRemovalJournal, recoverManagedAccountRemoval, removeHistoryFreeAccountHome, removeManagedAccountIntoArchive, AccountArchiveUnavailableError, retireAccountInPlace, retiredAccountArchive, withAccountRemovalJournal, type AccountArchiveRemovalReport, type AccountHistoryInventoryReport, type AccountOrphanCleanupReport, type AccountRemovalJournalEntry, type AccountRemovalJournalPhase } from "./removal";
@@ -32,6 +32,8 @@ export type ClaudeAccount = {
   projectsDir: string;
   authPresent: boolean;
   credentialState?: ClaudeCredentialRead["state"];
+  /** Present when the readable sign-in is known to lack what work needs. */
+  credentialGap?: ClaudeCredentialGap;
   /** Secret-free configuration for an Anthropic Messages compatible endpoint. */
   provider?: ClaudeProviderConfig;
   createdAt: number;
@@ -320,11 +322,11 @@ export function managedClaudeCredentialIsSafe(home: string, required = false): b
   const state = claudeCredentialFileState(home);
   return state === "safe" || (!required && state === "absent");
 }
-function credentialPresence(home: string): Pick<ClaudeAccount, "authPresent" | "credentialState"> {
-  const read = readClaudeCredentials(home);
-  return { authPresent: read.state === "present", credentialState: read.state };
+function credentialPresence(read: ClaudeCredentialRead): Pick<ClaudeAccount, "authPresent" | "credentialState" | "credentialGap"> {
+  const gap = claudeCredentialGap(read);
+  return { authPresent: read.state === "present", credentialState: read.state, ...(gap ? { credentialGap: gap } : {}) };
 }
-type ClaudeAccountLocation = Omit<ClaudeAccount, "authPresent" | "credentialState">;
+type ClaudeAccountLocation = Omit<ClaudeAccount, "authPresent" | "credentialState" | "credentialGap">;
 
 function accountLocation(stored?: StoredAccount): ClaudeAccountLocation {
   if (stored) {
@@ -337,12 +339,11 @@ function accountLocation(stored?: StoredAccount): ClaudeAccountLocation {
 
 function withCredentialState(item: ClaudeAccountLocation): ClaudeAccount {
   return { ...item, ...(item.provider
-    ? { authPresent: readClaudeProviderToken(item.home) !== null } : credentialPresence(item.home)) };
+    ? { authPresent: readClaudeProviderToken(item.home) !== null } : credentialPresence(readClaudeCredentials(item.home))) };
 }
 async function withCredentialStateAsync(item: ClaudeAccountLocation): Promise<ClaudeAccount> {
   if (item.provider) return { ...item, authPresent: readClaudeProviderToken(item.home) !== null };
-  const credentials = await readClaudeCredentialsAsync(item.home);
-  return { ...item, authPresent: credentials.state === "present", credentialState: credentials.state };
+  return { ...item, ...credentialPresence(await readClaudeCredentialsAsync(item.home)) };
 }
 
 function account(stored: StoredAccount): ClaudeAccount {

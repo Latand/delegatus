@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -3705,7 +3706,7 @@ test("a started replacement waits on unverified capacity for as long as it lasts
   try {
     const [target, fallback] = ["unverified-primary", "unverified-fallback"].map(id => {
       const account = createManagedClaudeAccount(id, undefined, { id });
-      fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+      fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn(), { mode: 0o600 });
       expect(bindAccountToProject("claude", account.id, "proj-a", () => AT, id === "unverified-fallback").ok).toBe(true);
       return account.id;
     });

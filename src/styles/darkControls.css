@@ -243,6 +243,10 @@
   /* On the raised surfaces (sheet, popover, menu) the press keeps the well the
      hover shows: raised on raised would lift the button off its hover. */
   :root:not([data-theme="light"]) .kb :is(.gsheet, .popover, .menu) .icon-btn:active:not(:disabled) { background: var(--surface-well); box-shadow: inset 0 0 0 1px var(--color-strong); }
+
+  /* A project account's box that cannot be pressed: the browser draws it with
+     the fill of a live one in the dark theme. */
+  :root:not([data-theme="light"]) input:is([data-account-choice], [data-account-any]):disabled { opacity: 0.45; }
 }
 
 /* `data-theme="dark"` pins dark whatever the OS asks. */
@@ -474,3 +478,7 @@
 /* On the raised surfaces (sheet, popover, menu) the press keeps the well the
    hover shows: raised on raised would lift the button off its hover. */
 :root[data-theme="dark"] .kb :is(.gsheet, .popover, .menu) .icon-btn:active:not(:disabled) { background: var(--surface-well); box-shadow: inset 0 0 0 1px var(--color-strong); }
+
+/* A project account's box that cannot be pressed: the browser draws it with
+   the fill of a live one in the dark theme. */
+:root[data-theme="dark"] input:is([data-account-choice], [data-account-any]):disabled { opacity: 0.45; }

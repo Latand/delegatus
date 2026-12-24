@@ -57,7 +57,8 @@ import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
+import { admitAutomaticAccountTarget, placedAccountHolds, type SelectionAccount } from "@/lib/accounts/projectSelection";
+import { rowsForTarget } from "@/lib/accounts/selectionCatalog";
 import {
   emptyLaunchProfile,
   DELIVERY_ATTEMPT_LIMIT,
@@ -1721,8 +1722,8 @@ function routeEngineTo(route: EngineRoute, accountId: string | null): void {
 }
 
 /** Whether the operator's engine-wide switch still owes this conversation its move. */
-function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryConversation): boolean {
-  const awaited = file.engineRouting[conversation.engine].switchOnMessage;
+function engineSwitchAwaitsMessage(route: EngineRoute, conversation: Pick<RegistryConversation, "stopsSettledThrough">): boolean {
+  const awaited = route.switchOnMessage;
   return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
@@ -2312,13 +2313,15 @@ function migrationEnrollmentAdmission(
   }
   const project = conversationProjectKey(conversation.projectOwnership, source.launchProfile);
   try {
+    const bindings = accountProjectBindings();
     const resolution = admitAutomaticAccountTarget({
       project,
       engine: conversation.engine,
       targetId: intent.targetId,
+      accounts: rowsForTarget(conversation.engine, intent.targetId, bindings),
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings: accountProjectBindings(),
+      bindings,
     });
     return resolution.kind === "available"
       ? { kind: "accepted" }
@@ -13441,12 +13444,13 @@ export class AgentRegistry {
       }
       return Object.values(file.conversations).flatMap((row): CarrierSource[] => {
         const latest = row.generations.at(-1);
-        if (row.turn.state !== "busy" || !latest?.accountId || (row.engine !== "claude" && row.engine !== "codex")) return [];
+        if (row.turn.state !== "busy" || !latest || (row.engine !== "claude" && row.engine !== "codex")) return [];
         return [{
           engine: row.engine,
           busy: true,
+          conversationId: row.id,
           path: latest.path,
-          accountId: latest.accountId,
+          accountId: latest.accountId || null,
           ownership: row.projectOwnership,
           launchProfile: latest.launchProfile,
         }];
@@ -13643,6 +13647,7 @@ export class AgentRegistry {
        carried out — outside the pool included — and an unreadable record does
        not veto it, so it reads no bindings at all. */
     const bindings = input.origin === "auto" ? accountProjectBindings() : null;
+    const accounts = bindings ? rowsForTarget(input.engine, input.targetId, bindings) : undefined;
     return withAccountMutationLock(() => this.mutate((file) => {
       const repeated = Object.values(file.migrationIntents).find((intent) =>
         intent.engine === input.engine && intent.requestIds.includes(input.requestId));
@@ -13736,6 +13741,7 @@ export class AgentRegistry {
           project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
           engine: input.engine,
           targetId: input.targetId,
+          accounts,
           model: source.launchProfile.model,
           observations: Object.values(file.quotaObservations[input.engine]),
           bindings,
@@ -13770,11 +13776,12 @@ export class AgentRegistry {
 
   /**
    * What a send does about the account (#1279): this conversation runs on one
-   * account and the engine's routing names another. While its own account is
-   * allowed for the project and has room, the send stays there, with a project
-   * binding or without one. It follows routing in two cases: the account can
-   * no longer serve the work, or the operator switched the whole engine while
-   * the conversation was inactive ({@link EngineRoute.switchOnMessage}).
+   * account and the engine's routing names another. While its own account holds
+   * it ({@link placedAccountHolds}), the send stays there, whatever the
+   * project's list names. It follows routing in two cases: the account no
+   * longer holds the work (hidden, or for Codex full or signed out), or the
+   * operator switched the whole engine while the conversation was inactive
+   * ({@link EngineRoute.switchOnMessage}).
    * Nobody named this conversation and nobody named its project, so the target
    * obeys the automatic rule in both.
    *
@@ -13796,7 +13803,25 @@ export class AgentRegistry {
     options: { launchId?: string | null } = {},
   ): RegistryConversation {
     const bindings = accountProjectBindings();
-    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings));
+    const accounts = this.activeAccountRows(id, bindings);
+    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings, accounts));
+  }
+
+  /** The rows a move onto the engine's routed account is judged with, for a
+      conversation that runs on another one. Read before the writer, and only
+      when something can move the conversation: Claude work stays put unless its
+      account is hidden or the operator switched the engine, so an ordinary send
+      reads no credentials. */
+  private activeAccountRows(id: ViewerConversationId, bindings: ReturnType<typeof accountProjectBindings>): SelectionAccount[] | undefined {
+    const conversation = this.conversation(id);
+    if (conversation?.engine !== "claude" && conversation?.engine !== "codex") return undefined;
+    const route = this.engineRouting(conversation.engine);
+    const targetId = route.activeAccountId;
+    const accountId = conversation.generations.at(-1)?.accountId;
+    if (!accountId || accountId === targetId) return undefined;
+    if (conversation.engine === "claude" && !engineSwitchAwaitsMessage(route, conversation)
+      && placedAccountHolds({ project: null, engine: "claude", accountId, observations: [] })) return undefined;
+    return rowsForTarget(conversation.engine, targetId, bindings);
   }
 
   private requestConversationMigrationToActiveAccountInFile(
@@ -13804,6 +13829,7 @@ export class AgentRegistry {
     id: ViewerConversationId,
     options: { launchId?: string | null },
     bindings: ReturnType<typeof accountProjectBindings>,
+    accounts?: readonly SelectionAccount[],
   ): RegistryConversation {
     const canonicalId = resolveConversationAlias(file, id);
     const conversation = file.conversations[canonicalId];
@@ -13827,25 +13853,29 @@ export class AgentRegistry {
        held continuation on the chosen account. */
     if (file.migrationIntents[conversation.migration?.intentId ?? ""]?.scope === "conversation"
       && migrationTargetWithPendingDelivery(file, conversation)) return clone(conversation);
+    const operatorSwitch = engineSwitchAwaitsMessage(file.engineRouting[conversation.engine], conversation);
     if (admitAutomaticAccountTarget({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       targetId,
+      accounts,
+      operatorSwitch,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
     }).kind !== "available") return clone(conversation);
     /* Past its first message the same holds: the thread was placed by room, in
-       a bound project and in an unbound one, and while that account is still
-       allowed and still has room a send keeps it there. Only the operator's
-       own engine-wide switch, by its record, moves it from there. */
-    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
+       a bound project and in an unbound one, and while that account still
+       holds it a send keeps it there, also when the project's list has dropped
+       the account since: a list decides new launches. Claude work holds
+       without room too. Beyond that only the operator's own engine-wide
+       switch, by its record, moves it. */
+    if (!operatorSwitch && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings,
     })) return clone(conversation);
     /* A failed-recoverable migration stays parked (#708). Re-arming it from a
        lazy active-account request minted a fresh operation identity on every
@@ -14663,6 +14693,7 @@ export class AgentRegistry {
     assertStructuredTextEnvelope(text);
     const recoveryIntent = admission.recoveryIntent ?? null;
     const bindings = admission.reseatToActiveAccount ? accountProjectBindings() : null;
+    const accounts = bindings ? this.activeAccountRows(conversationId, bindings) : undefined;
     return this.mutate((file) => {
       /* A send that arrives after a stop is not held behind the migration the
          stop ended: the rollback is written first, as it stood when the stop
@@ -14688,7 +14719,7 @@ export class AgentRegistry {
       // A later reservation failure rolls back the executable migration too.
       if (!existing) admission.admissionGuard?.();
       if (admission.reseatToActiveAccount && bindings) {
-        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings);
+        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings, accounts);
       }
       /* The stale terminal failed record stays for audit but releases the
          client message id: the new reservation below owns the key from now on

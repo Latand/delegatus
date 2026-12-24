@@ -44,7 +44,7 @@ Gaps, measured edge to edge between visible controls: 8 px inside a group, 16 px
 Groups, top to bottom, each drawn only when it has a row, with one rule between two groups that both drew one (none at the top, none at the bottom):
 
 1. Search your messages ( / ) — Пошук моїх повідомлень ( / ) (Board only; on Conversations it is the bar's find slot).
-2. Below 1700 px: one row per engine account switch (`Claude · <account>`, `Codex · <account>`), each opening the existing account panel.
+2. Below 1700 px: one row per engine account switch (`Claude · <account>`, `Codex · <account>`), each opening the project's accounts panel (`docs/design/project-accounts.md`).
 3. Mute sound / Sound levels (existing labels).
 4. Archive project or Restore from archive · Delete project (danger row, existing confirm). Both stand down while anything in the project runs, as before; the group then draws nothing.
 

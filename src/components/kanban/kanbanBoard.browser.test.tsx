@@ -57403,3 +57403,303 @@ describe("Year in Delegatus", () => {
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 360_000);
 });
+
+/* The accounts of one project in the engine popover (docs/design/project-accounts.md): the header's real switch and
+   panel over the real stores. Frames go to `LLV_EVIDENCE_DIR/frames`, or to `.artifacts` without it. */
+describe("project accounts", () => {
+  browserTest("the panel holds its layout and its controls in every state, width, scheme and language", async () => {
+    const { FIXTURE_NOW, projectAccountsFixture } = await import("@/components/projectAccountsFixture");
+    const { measureProjectAccountsPanel } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const fixture = projectAccountsFixture();
+    const { control } = fixture;
+    const server = await serveEvidenceFixture(scratch, undefined, fixture.routes);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [390, 900, 1440]) for (const theme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
+        const phone = width === 390;
+        const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date(FIXTURE_NOW * 1000));
+        const text = (key: Parameters<typeof translate>[1], params?: Record<string, string>) => translate(lang, key, params);
+        const row = (id: string) => page.locator(`[data-account-row="${id}"]`);
+        const box = (id: string) => row(id).locator("[data-account-choice]");
+        const order = () => page.locator("[data-account-group], [data-account-row]").evaluateAll((items) => items.map((item) => (item as HTMLElement).dataset.accountGroup ?? (item as HTMLElement).dataset.accountRow));
+        /* A tick is drawn before its save reaches the server. */
+        const savesOnServer = async (count: number) => {
+          for (const until = Date.now() + 5_000; control.saves.length < count && Date.now() < until;) await Bun.sleep(10);
+          return control.saves;
+        };
+        const visit = async (state: Parameters<typeof control.reset>[0], engine: "claude" | "codex" = "claude") => {
+          control.reset(state, engine);
+          await page.goto(`${server.base}?scenario=project-accounts&state=${state}-${engine}`);
+          await page.locator(`[data-account-switch-engine="${engine}"] > button`).click();
+          await page.locator(`[data-project-accounts-panel="${engine}"]`).waitFor();
+          await page.waitForFunction(() => !document.querySelector("[data-skeleton-account]"));
+        };
+        const frame = async (state: string) => {
+          await page.mouse.move(0, 0);
+          await page.waitForTimeout(60);
+          const name = `v1-${state}-${width}-${theme}-${lang}.png`;
+          failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${name}: ${issue}`));
+          await page.screenshot({ path: path.join(out, name) });
+        };
+        const openRow = async (id: string) => {
+          await row(id).locator("[data-account-toggle]").click();
+          await row(id).locator('[data-account-week="line"], [data-account-week="empty"], [data-account-week="failed"]').waitFor();
+        };
+        try {
+          await visit("open");
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          expect(await page.locator("[data-next]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["kite"]);
+          expect(await page.locator("[data-current]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["sun"]);
+          expect(await page.locator("[data-account-any]").isChecked()).toBe(false);
+          await frame("open");
+
+          /* A press opens and closes the row, and saves nothing. */
+          await openRow("kite");
+          expect(await row("kite").locator("[data-account-make-default]").isVisible()).toBe(true);
+          await frame("row");
+          await row("kite").locator("[data-account-toggle]").click();
+          expect(await row("kite").getAttribute("data-open")).toBeNull();
+          expect(control.saves).toEqual([]);
+
+          /* A tick saves at once, moves the row and keeps the focus on its box. */
+          await box("sun").click();
+          await page.waitForFunction(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row") === "sun");
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "sun"], expected: ["kite", "moss"] }]);
+          expect(await order()).toEqual(["here", "kite", "moss", "sun", "elsewhere", "snow", "sky"]);
+          await openRow("sun");
+          await frame("change");
+          if (phone) expect(await page.locator("[data-project-accounts-panel]").evaluate((panel) => panel.scrollHeight - panel.clientHeight)).toBeLessThanOrEqual(0);
+
+          await visit("any");
+          expect(await page.locator("[data-account-any]").isChecked()).toBe(true);
+          expect(await order()).toEqual(["here", "kite", "moss", "sun", "snow", "sky"]);
+          await frame("any");
+          for (const id of ["snow", "sky"]) {
+            await row(id).locator("[data-account-status]").click();
+            await page.locator("[data-account-status-popover]").waitFor();
+            await frame(`dot-${id}`);
+            await page.keyboard.press("Escape");
+          }
+          expect(await page.locator("[data-project-accounts-panel]").count()).toBe(1);
+          await page.locator("[data-project-accounts-hidden]").click();
+          await row("bay").scrollIntoViewIfNeeded();
+          expect(await row("bay").locator("[data-account-show]").isVisible()).toBe(true);
+          await frame("hidden");
+
+          /* An account another device added has its row once the panel opens, and unticking another one keeps it. */
+          await visit("any");
+          await page.keyboard.press("Escape");
+          await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          control.rows.push({ id: "newer", label: "Cloudberry", health: "ready" });
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("newer").waitFor();
+          await box("sun").click();
+          await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=sun]"));
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "snow", "sky", "newer", "bay"], expected: null }]);
+          expect(await order()).toEqual(["here", "kite", "moss", "snow", "sky", "newer", "elsewhere", "sun"]);
+          await frame("added-elsewhere");
+          /* The workspace set its list after the panel was read: the tick goes back and the list is shown. */
+          await visit("any");
+          control.workspace = ["kite", "sun"];
+          await box("sun").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor();
+          expect(await page.locator("[data-project-accounts-inherited]").innerText()).toBe(text("projectAccounts.inherited"));
+          expect(await order()).toEqual(["here", "kite", "sun", "elsewhere", "moss", "snow", "sky"]);
+          expect(control.bound).toBeNull();
+          await frame("workspace-changed");
+
+          /* A failed save puts the tick back and says why. */
+          await visit("open");
+          control.refuse = { status: 503, error: "BUSY" };
+          await box("sun").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor();
+          expect(await box("sun").isChecked()).toBe(false);
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          await frame("save-failed");
+          control.refuse = null;
+          await box("moss").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor({ state: "detached" });
+          await box("kite").click();
+          await page.locator('[data-project-accounts-alert="last"]').waitFor();
+          expect(await box("kite").isChecked()).toBe(true);
+          await frame("last");
+
+          await visit("inherited");
+          expect(await page.locator("[data-project-accounts-inherited]").innerText()).toBe(text("projectAccounts.inherited"));
+          expect(await page.locator("[data-account-choice]:enabled").count()).toBe(0);
+          await frame("inherited");
+          for (const state of ["within", "failed", "unavailable", "exhausted", "idle", "same"] as const) {
+            await visit(state);
+            await page.locator(state === "failed" ? '[data-project-accounts-alert="load"]' : state === "within" ? "[data-project-accounts-inherited]" : state === "idle" ? "[data-project-accounts-idle]" : state === "same" ? "[data-current][data-next]" : "[data-project-accounts-none]").waitFor();
+            await frame(state);
+            if (state === "within") {
+              /* A barred box says why once its row is open. */
+              await openRow("moss");
+              expect(await row("moss").locator("[data-account-barred]").innerText()).toBe(text("projectAccounts.barred"));
+              await frame("within-row");
+            }
+            if (state === "idle") expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Claude" }));
+          }
+          await visit("open");
+          control.actor = "agent";
+          await page.reload();
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("sun").locator("[data-account-named]").waitFor();
+          await frame("by-agent");
+          await visit("idle", "codex");
+          expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Codex" }));
+          await frame("codex-idle");
+          await visit("open", "codex");
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          await frame("codex");
+
+          if (!phone) {
+            /* The keyboard alone: the switch, the "any" box, a row's box, the row, then out one step at a time. */
+            await visit("open");
+            await page.keyboard.press("Escape");
+            expect(await page.evaluate(() => document.activeElement?.closest("[data-account-switch-engine]") !== null)).toBe(true);
+            await page.keyboard.press("Enter");
+            await page.locator("[data-project-accounts-panel]").waitFor();
+            for (let step = 0; step < 12 && !(await page.evaluate(() => document.activeElement?.matches("[data-account-any]"))); step++) await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.closest("label")?.textContent)).toBe(text("projectAccounts.anyAccount"));
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row"))).toBe("kite");
+            await page.keyboard.press("Space");
+            await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=kite]"));
+            expect((await savesOnServer(1)).at(-1)).toEqual({ accountIds: ["moss"], expected: ["kite", "moss"] });
+            expect(await page.evaluate(() => document.activeElement?.matches("[data-account-row=kite] [data-account-choice]"))).toBe(true);
+            await frame("keyboard");
+            await page.keyboard.press("Tab");
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.getAttribute("data-account-toggle"))).toBe("kite");
+            await page.keyboard.press("Enter");
+            expect(await row("kite").getAttribute("data-open")).toBe("true");
+            await page.keyboard.press("Escape");
+            expect(await row("kite").getAttribute("data-open")).toBeNull();
+            await page.keyboard.press("Escape");
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          }
+          const box1 = page.getByRole("checkbox", { name: text("projectAccounts.tick", { label: "Lichen" }) });
+          await visit("open");
+          expect(await box1.isChecked()).toBe(true);
+          failures.push(...pageErrors.map((error) => `${width}-${theme}-${lang}: ${error}`));
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-${width}-${theme}-${lang}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 600_000);
+
+  browserTest("Sign in opens the accounts screen on that account with the system block folded and with the rail hidden", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const server = await serveEvidenceFixture(scratch);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts&signedout=account-g`, { width: 1440, height: 900 }, theme, lang, "reduce");
+        const screen = page.locator(`aside [role="dialog"][aria-label="${translate(lang, "accounts.titleFor", { engine: "Claude" })}"]`);
+        try {
+          for (const rail of ["shown", "hidden"] as const) {
+            await page.locator("[data-rail-footer=open] [data-rail-footer-toggle]").click();
+            await page.locator("[data-rail-footer=folded]").waitFor();
+            if (rail === "hidden") await page.locator("[data-rail-hide]").click();
+            await page.locator('header.bar [data-account-switch-engine="claude"] > button').click();
+            await page.locator('[data-account-toggle="account-g"]').click();
+            await page.locator('[data-account-sign-in="account-g"]').click();
+            await screen.waitFor();
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(out, `sign-in-rail-${rail}-folded-1440x900-${theme}-${lang}.png`) });
+            const place = (await screen.boundingBox())!;
+            expect(place.x).toBeGreaterThanOrEqual(0);
+            expect(place.y).toBeGreaterThanOrEqual(0);
+            expect(place.y + place.height).toBeLessThanOrEqual(900);
+            await page.keyboard.press("Escape");
+            await screen.waitFor({ state: "detached" });
+          }
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-sign-in-${theme}-${lang}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 120_000);
+
+  browserTest("the board opens the same panel from its bar, its ⋯ menu and the phone's menu", async () => {
+    const { measureProjectAccountsPanel } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const server = await serveEvidenceFixture(scratch);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const [width, height] of [[390, 844], [1000, 700], [1000, 900], [1440, 900], [2254, 900]] as const) for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
+        const phone = width === 390;
+        const at = `${width}x${height}-${theme}-${lang}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts`, { width, height }, theme, lang, "reduce", phone);
+        try {
+          for (const engine of ["claude", "codex"] as const) {
+            if (phone) {
+              await page.locator('[data-mobile2-open="menu"]').first().click();
+              await page.locator(`[data-mobile2-menu-row="accounts-${engine}"]`).click();
+            } else {
+              const bar = page.locator("header.bar");
+              await bar.locator("[data-bar-more]").waitFor();
+              await page.waitForTimeout(1_000);
+              /* A row out of room keeps its switches undrawn and lists them in ⋯. */
+              let switches = bar;
+              if (!(await bar.locator(`[data-account-switch-engine="${engine}"] > button`).first().isVisible())) {
+                switches = page.locator("[data-bar-more-menu]");
+                if (!(await switches.isVisible())) await bar.locator("[data-bar-more]").click();
+                if (!(await switches.locator(`[data-account-switch-engine="${engine}"] > button`).isVisible())) await switches.locator('[data-bar-menu-head="accounts"]').click();
+              }
+              await switches.locator(`[data-account-switch-engine="${engine}"] > button`).click();
+            }
+            const panel = page.locator(`[data-project-accounts-panel=${engine}]`);
+            await panel.locator("[data-account-row]").first().waitFor();
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `board-${engine}-${at}.png`) });
+            failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${engine} ${at}: ${issue}`));
+            /* The board shows agents of both engines at work, so neither panel may deny it. */
+            expect(await panel.locator("[data-project-accounts-idle]").count()).toBe(0);
+            expect(await panel.locator("[data-current]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["default"]);
+            if (engine === "claude") expect(await panel.locator("[data-account-choice]:checked").count()).toBe(3);
+            expect(await panel.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+            if (!phone && engine === "claude") {
+              /* An opened row makes the list taller: the panel lifts with it, and comes back. */
+              const top = () => panel.evaluate((element) => element.getBoundingClientRect().top);
+              const before = await top();
+              const toggle = panel.locator('[data-account-toggle="account-g"]');
+              await toggle.click();
+              await panel.locator('[data-account-details="account-g"] [data-account-make-default]').waitFor();
+              await page.waitForTimeout(100);
+              expect(await top()).toBeLessThanOrEqual(before);
+              await page.screenshot({ path: path.join(out, `board-row-${at}.png`) });
+              failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `row ${at}: ${issue}`));
+              await toggle.click();
+              await page.waitForTimeout(100);
+              expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1);
+            }
+            await page.keyboard.press("Escape");
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          }
+          failures.push(...pageErrors.map((error) => `${at}: ${error}`));
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-board-${at}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 300_000);
+});
