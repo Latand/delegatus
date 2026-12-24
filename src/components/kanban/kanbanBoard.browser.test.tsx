@@ -3293,7 +3293,7 @@ describe("project default stage runtime", () => {
       for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         const { context, page } = await openFixture(browser, `${server.base}?scenario=merge-states`, { width, height: width === 390 ? 844 : 700 }, theme, lang, "reduce", width === 390);
         try {
-          await page.locator(width === 390 ? '[data-phone-card="task:t-merge-stop"]' : '[data-id="task:t-merge-stop"] [data-merge-stop]').waitFor();
+          await page.locator(width === 390 ? '[data-phone-card="task:t-merge-stop"]' : card("t-merge-stop")).waitFor();
           const clickControl = async (selector: string) => {
             const target = page.locator(selector).first();
             await target.waitFor({ state: "visible" });
@@ -36163,7 +36163,7 @@ describe("idle seat interval eligibility", () => {
           let node = page.locator(width === 390 ? '[data-phone-card="task:t-tick-notice"]' : card("t-tick-notice"));
           await node.waitFor();
           if (width === 390) {
-            await node.click();
+            await openPhoneTask(page, "t-tick-notice");
             await page.locator('[data-phone-task-description]').click();
             node = page.locator('[data-phone-task-editor="description"] textarea');
             await node.waitFor();
