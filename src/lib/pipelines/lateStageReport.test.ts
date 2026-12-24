@@ -97,6 +97,13 @@ const parks = {
       until: f.h.ports.now(), silentSince: null, tasks: [{ id: "check", kind: "command" }] } });
     return f;
   },
+  "a host found gone on resume": async () => {
+    const f = await providerRecoveryHarness("codex", "other", "unused");
+    controllerPark("stage host exit confirmed on resume; signal SIGKILL", { completedAt: f.h.ports.now(),
+      verdict: { status: "needs_decision" }, pausedHostExit: "stage host exit confirmed on resume; signal SIGKILL" });
+    record(pipeline => { pipeline.cursor!.state = "pending"; });
+    return f;
+  },
   "a runtime switch that failed": async () => {
     const f = await providerRecoveryHarness("codex", "other", "unused");
     record((pipeline, current) => {

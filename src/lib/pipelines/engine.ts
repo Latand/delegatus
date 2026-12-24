@@ -42,7 +42,7 @@ import { pipelineRuntimeReads } from "./runtimeReads";
 import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
 import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
-import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
+import { StateSnapshotChangedError, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import { controllerSnapshotPorts, SpawnAdmissionSnapshotRefused } from "./controllerSnapshot";
 import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawalRefusal, idleStopReceiptMatches, markIdleStopDispatchSkipped, readIdleStop, readWithdrawal, recordWithdrawalRefusal, settleDeadWithdrawal, terminalIdleStopKey, terminalIdleStopOwner, withdrawalSettledDead, type IdleStopBinding, type WithdrawalBinding } from "./stageControlCustody";
 import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermination, type HostTerminationInput, type HostTerminationProbe } from "./hostTermination";
@@ -101,7 +101,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -538,6 +538,8 @@ export interface PipelinePorts {
   conversationHostEnded?(conversationId: string, launchId?: string | null): string | null;
   /** A durable exit for this launch, independent of turn-state verification. */
   conversationHostExited?(conversationId: string, launchId?: string | null): boolean;
+  /** Read the original exit and current custody together for a paused structured attempt. */
+  pausedStageHostExit?(attempt: PipelineStageAttempt): { detail: string; custodyClear: boolean } | null;
   /** The newest turn a Viewer release or restart cut for this conversation, as
       its interruption obligation records it (#1835). Null when none was
       recorded, which is the answer for every conversation no deploy cut. */
@@ -3149,6 +3151,48 @@ export function defaultPipelinePorts(
         ? host.launchedAt : null;
     },
     conversationHostExited: (conversationId, launchId) => Boolean(hostEndEvidence(conversationId, launchId)?.evidence?.exit),
+    pausedStageHostExit: (attempt) => {
+      const { launchId, conversationId } = attempt;
+      if (!launchId || !conversationId?.startsWith("conversation_") || attempt.paneId) return null;
+      const receipt = registry.spawnReceipt(launchId);
+      if (!receipt?.key) return null;
+      const current = currentSnapshot();
+      const ownerId = resolveConversationAlias(current, conversationId as ViewerConversationId);
+      if (resolveConversationAlias(current, receipt.conversationId) !== ownerId) return null;
+      const conversation = current.conversations[ownerId];
+      const generation = conversation?.generations.at(-1);
+      const entry = current.entries[sessionKeyId(receipt.key)];
+      const pendingExit = entry?.pendingHostExits?.find(item => item.launchId === launchId);
+      const currentProcess = entry?.structuredHost?.process;
+      const exitProcess = pendingExit?.process ?? entry?.hostExitProcess ?? entry?.structuredHost?.exitProcess ?? currentProcess;
+      const evidence = receipt.hostExit ?? readHostExit(exitProcess);
+      const exit = evidence?.exit;
+      if (!evidence?.process.startIdentity || !exit || (!exit.signal && !Number.isInteger(exit.code))
+        || !Number.isFinite(Date.parse(exit.at)) || unixMs(exit.at) < unixMs(attemptEvidenceFloor(attempt))) return null;
+
+      const conversationIds = conversationIdsResolvingTo(current, ownerId);
+      const competingLaunches = [
+        ...registryRowsMatching(current, "receipts", "conversationId", conversationIds),
+        ...registryRowsMatching(current, "receipts", "supersedes.conversationId", conversationIds),
+      ];
+      const custodyClear = !!conversation && !conversation.supersededBy && !!generation
+        && (!conversation.migration || ["committed", "rolled-back"].includes(conversation.migration.phase))
+        && stageLaunchGenerationMatches(receipt, { ...generation, engine: conversation.engine }, entry)
+        && receipt.key.engine === attempt.effectiveRole.engine && receipt.key.sessionId === attempt.sessionId
+        && receipt.artifactPath === attempt.agentPath && !receipt.pane && !receipt.verifiedHost
+        && entry?.claimOwner === null && entry.pendingAction === null
+        && (!currentProcess || sameRecordedProcessIdentity(currentProcess, evidence.process))
+        && (!exitProcess || sameRecordedProcessIdentity(exitProcess, evidence.process))
+        && !processIdentityMayRun(evidence.process)
+        && !conversation.generations.some(item => {
+          const row = current.entries[sessionKeyId({ engine: conversation.engine, sessionId: item.id })];
+          return row && (row.claimOwner !== null || row.pendingAction !== null || engineProcessMayRun(row) || capturedTreeMayRun(row));
+        })
+        && !competingLaunches.some(item => item.launchId !== launchId
+          && item.state !== "completed" && item.state !== "failed" && item.state !== "conflicted")
+        && conversationIds.every(id => outstandingDeliverySince(current, id) === null);
+      return { detail: `stage host exit confirmed on resume; ${hostExitText(evidence)}`, custodyClear };
+    },
     conversationHostEnded: (conversationId, launchId) => {
       const result = hostEndEvidence(conversationId, launchId);
       return result ? [hostExitText(result.evidence), result.ended ? claudeHostEndText(result.ended) : null].filter(Boolean).join("; ") : null;
@@ -8506,6 +8550,47 @@ function deployCutHoldsAttempt(cut: StageInterruption | null, ports: PipelinePor
   return cut !== null
     && (cut.state === "owed" || cut.state === "submitted")
     && unixMs(ports.now()) - unixMs(cut.recordedAt) < DEPLOY_CUT_HOLD_MS;
+}
+
+/** Keep interruption and registry writers fenced through the lane write. The
+ * pipeline mutation already protects the current attempt and delivery epoch. */
+async function persistPausedHostExitDecision(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts,
+  persist: (records: readonly Pipeline[], withCommit: StateCommitFence) => Promise<void>,
+  assertAuthority?: () => void): Promise<PipelinePatchResult | null> {
+  const { conversationId, pausedHostExit } = attempt;
+  const { withRetryCut, withRetryRegistryWriter } = ports;
+  if (!conversationId || !withRetryCut || !withRetryRegistryWriter) {
+    return { error: "the paused attempt's custody fence is unavailable", status: 409 };
+  }
+  const custodyRefusal = (cut: StageInterruption | null): string | null => {
+    const exit = ports.pausedStageHostExit?.(attempt);
+    if (!exit?.custodyClear || exit.detail !== pausedHostExit) return "the paused attempt's host exit or current custody could not be verified";
+    if ((cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports))
+      || recordedHostHeld(conversationId) || pipelineHasActivation(pipeline) || pipelineSurvivorRefusal(pipeline)
+      || openRuntimeSwitch(attempt) || pipelinePublicationHoldsHost(pipeline)) {
+      return "the paused attempt still has pending work or continuation custody";
+    }
+    return pipeline.delivery?.disposition === "owner"
+      ? deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true })) : null;
+  };
+  return withRetryCut(conversationId, async cut => {
+    const refusal = custodyRefusal(cut);
+    if (refusal) return { error: refusal, status: 409 };
+    const changed = new Error("the paused attempt's custody changed during commit");
+    try {
+      await persist([pipeline], (commit, stateFilename) => {
+        if (!withRetryRegistryWriter(stateFilename, () => {
+          assertAuthority?.();
+          const currentRefusal = custodyRefusal(cut);
+          if (currentRefusal) { changed.message = currentRefusal; throw changed; }
+        }, commit)) throw changed;
+      });
+    } catch (error) {
+      if (error === changed) return { error: changed.message, status: 409 };
+      throw error;
+    }
+    return null;
+  });
 }
 
 const MEMORY_WAIT_BUDGET = { budgetMs: 30 * 60_000, retryBaseMs: 60_000, retryMaxMs: 5 * 60_000 };
@@ -15118,7 +15203,7 @@ async function reconcileExhaustedVerdictRecovery(
   if (!stage || stage.kind !== "run") return false;
   const attempt = currentAttempt(pipeline, stage.id);
   const recovery = attempt?.verdictRecovery;
-  if (!attempt?.agentPath || recovery?.state !== "exhausted") return false;
+  if (!attempt?.agentPath || attempt.pausedHostExit || recovery?.state !== "exhausted") return false;
   // Retry permanently withdrew this attempt's verdict authority, including recovery.
   if (attempt.runtimeSwitches?.some(record => record.retry)) return false;
 
@@ -19739,7 +19824,8 @@ async function resolveDecision(
   const decision: PipelineDecisionAnswer = {
     clientRequestId: req.clientRequestId, expectedRevision: answeredRevision,
     stageId: stage.id, attempt: attempt.n, nextAttempt: runFor(pipeline, stage.id)!.attempts.length + 1,
-    question: providerError ?? (publicationDecision ? pipeline.stateDetail! : attempt.output ?? attempt.report?.summary ?? ""), answer: req.answer,
+    question: attempt.pausedHostExit ?? providerError ?? (publicationDecision ? pipeline.stateDetail! : attempt.output ?? attempt.report?.summary ?? ""),
+    answer: req.answer,
     actor: structuredClone(actor!), at: ports.now(),
   };
   if (unanswered) return answerParkedAttempt(pipeline, stage, attempt, { ...decision, question: pipeline.stateDetail ?? attempt.error ?? "" }, req, actor!, ports);
@@ -20064,7 +20150,7 @@ export async function patchPipeline(
       pipeline => { before = briefTextSnapshot(pipeline); });
     return result.pipeline ? withBriefWarnings(result, before ?? briefTextSnapshot(result.pipeline)) : result;
   } catch (error) {
-    if (req.action !== "retry-stage" || !(error instanceof InterruptionJournalBusyError)) throw error;
+    if (!["retry-stage", "resume", "resolve-decision"].includes(req.action) || !(error instanceof InterruptionJournalBusyError)) throw error;
     return { error: error.message, status: 503 };
   }
 }
@@ -20542,8 +20628,15 @@ async function applyPipelinePatch(
       return { pipeline };
     }
     if (req.action === "resolve-decision") {
+      const stage = currentStage(pipeline);
+      const attempt = stage && currentAttempt(pipeline, stage.id);
       const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence);
-      if (result.pipeline && !result.replayed) await persist();
+      if (result.pipeline && !result.replayed) {
+        if (attempt?.pausedHostExit) {
+          const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
+          if (refusal) return refusal;
+        } else await persist();
+      }
       return result;
     }
     if (req.action === "accept-head") {
@@ -20926,14 +21019,19 @@ async function applyPipelinePatch(
         // A resident writer can still launch tools even if the runtime
         // reports no active turn. Do not wait on a remote read to stop it.
         let working = true;
+        let resident = false;
         try {
-          working = !!attempt.suspension || await ports.stageHostResident({ stageId: stage.id, attempt: attempt.n,
-            launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId })
+          resident = await ports.stageHostResident({ stageId: stage.id, attempt: attempt.n,
+            launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: attempt.paneId });
+          working = !!attempt.suspension || resident
             || (attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
               : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null) !== false;
         } catch { /* Unknown liveness still requires confirmed termination. */ }
         if (working) {
           attempt.suspension ??= { reason: "pause", detail: "pipeline paused", requestedAt: pipeline.pausedAt ?? ports.now() };
+          // Stored before the first signal, so a crash during the stop still
+          // tells resume that this pause ended the host.
+          if (resident) attempt.suspension.hostResident = true;
           await stopSuspendedStage(pipeline, stage, attempt, ports, persist);
         }
       }
@@ -20943,12 +21041,36 @@ async function applyPipelinePatch(
       if (resumedHead && (!passed || remoteActionFence(pipeline) !== remoteActionFence(paused!))) {
         return { error: "the lane changed during passed-head verification; read it again", status: 409 };
       }
+      if ((pipeline.pausedState ?? "running") === "running" && pipeline.cursor?.state === "running"
+        && stage?.kind === "run" && attempt?.state === "running" && !attempt.report && !attempt.verdict && !attempt.completedAt
+        && !attempt.historical && !attempt.flowId && (!attempt.cloud || attempt.cloud.fallback)
+        // A host the pause itself stopped continues on resume. Only one that
+        // had already exited when the lane was paused needs a decision.
+        && !attempt.suspension?.hostResident) {
+        const exit = ports.pausedStageHostExit?.(attempt);
+        if (exit) {
+          attempt.pausedHostExit = exit.detail;
+          attempt.completedAt = ports.now();
+          attempt.verdict = { status: "needs_decision" };
+          if (attempt.providerWait) attempt.providerWait.retryCancelled = true;
+          delete pipeline.pause;
+          pipeline.resumedAt = attempt.completedAt;
+          pipeline.controlGeneration = crypto.randomUUID();
+          setCursorState(pipeline, stage.id, "pending");
+          parkPipelineState(pipeline, exit.detail, attempt);
+          const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
+          if (refusal) return refusal;
+          try { await writeEngineParkedTaskNote(pipeline, exit.detail, attempt); }
+          catch (error) { console.error("[pipelines] paused host exit decision note not delivered", shortId(id), redactBounded(String(error), 300)); }
+          return { pipeline };
+        }
+      }
       pipeline.state = pipeline.pausedState ?? "running";
       pipeline.pausedState = null;
       delete pipeline.pause;
       pipeline.resumedAt = ports.now();
       pipeline.controlGeneration = crypto.randomUUID();
-      if (attempt?.suspension) {
+      if (attempt?.suspension && !attempt.pausedHostExit) {
         attempt.suspension.requestedAt = pipeline.resumedAt;
         delete attempt.suspension.stoppedAt;
         delete attempt.suspension.operatorStoppedAt;
@@ -20958,7 +21080,7 @@ async function applyPipelinePatch(
         pipeline.stateDetail = reviewPendingDetail(pipeline.reviewPending);
       } else {
         const timeout = pipeline.state === "needs_decision" && stage && attempt ? restoreDeliveryTimeoutError(stage.id, attempt) : null;
-        pipeline.stateDetail = timeout ?? pauseResumeDetail("resumed", actor);
+        pipeline.stateDetail = timeout ?? attempt?.pausedHostExit ?? pauseResumeDetail("resumed", actor);
       }
       if (resumedHead && passed) await parkMovedPassedPublication(pipeline, passed, resumedHead, ports);
       if (flow?.state === "paused") ports.patchFlow(flow.id, "resume", undefined, actor);
@@ -20987,6 +21109,20 @@ async function applyPipelinePatch(
       const retryDirtyPass = !explicitReceiptRetry && dirtyPublicationRetry(pipeline);
       const expectation = expectedStageRefusal(pipeline, req, retryPublishedPass || retryDirtyPass);
       if (expectation) return expectation;
+      if (pipeline.state === "needs_decision" && stage?.kind === "run" && attempt?.pausedHostExit) {
+        if (explicitReceiptRetry || req.expectedStageId === undefined || req.expectedAttempt === undefined) {
+          return { error: "retry-stage requires expectedStageId and expectedAttempt for the paused host exit decision", status: 409 };
+        }
+        const now = ports.now();
+        resetStageForRetry(pipeline, stage);
+        pipeline.cursor!.admittedAt = now;
+        recordHandLaunch(pipeline, actor, now);
+        await newAttempt(pipeline, stage, now, req.repeatReason ?? "host-lost");
+        const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
+        if (refusal) return refusal;
+        requestPipelineTick();
+        return { pipeline };
+      }
       if (explicitReceiptRetry && stage?.id !== req.stageId) {
         return { error: "the clicked launch belongs to a different pipeline stage", status: 409 };
       }
@@ -21837,7 +21973,7 @@ async function applyPipelinePatch(
         }
         if (req.runtime !== undefined || req.role !== undefined || req.prompt !== undefined || req.access !== undefined || req.agentMemoryMaxBytes !== undefined) return { error: "role, prompt, access and memory cap apply from the next attempt; send a separate override-stage", status: 400 };
         if (req.applyNowCut !== undefined && req.applyNowCut !== "boundary" && req.applyNowCut !== "none") return { error: "applyNowCut must be boundary or none", status: 400 };
-        const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report
+        const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report && !live.pausedHostExit
           && (pendingRuntimeSwitchRetry(live) || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
             || await ports.conversationTurnInterrupted?.(live.conversationId) === "dead"));
         // A pending switch retry takes the choice as a stage edit, including
@@ -22509,8 +22645,10 @@ function lateStageReport({ pipeline, stageId, attempt }: StageCompletionTarget, 
   if (pipeline.decisionAnswers?.some((answer) => answer.stageId === stageId && answer.attempt === attempt.n && !answer.sameConversation)) {
     return refused("resolve-decision already answered it");
   }
-  /* A failed runtime switch settles with a placeholder verdict nobody wrote. */
-  const placeholder = !!attempt.verdict && !attempt.verdict.findings?.length && !!recoverableRuntimeSwitch(attempt);
+  /* A failed runtime switch, or a host found gone on resume, settles with a
+     placeholder verdict nobody wrote. */
+  const placeholder = !!attempt.verdict && !attempt.verdict.findings?.length
+    && (!!recoverableRuntimeSwitch(attempt) || !!attempt.pausedHostExit);
   if (attempt.report || attempt.decisionRequested || attempt.verdict && !placeholder) {
     return refused(`its agent already answered ${(attempt.report?.verdict ?? attempt.verdict)?.status ?? "needs_decision"}`);
   }
@@ -22560,6 +22698,7 @@ function reopenForLateReport(pipeline: Pipeline, attempt: PipelineStageAttempt,
   if (paused !== undefined) Object.assign(pipeline, { state: "paused", pausedState: "running", stateDetail: paused });
   Object.assign(attempt, identity, { verdict: null });
   delete attempt.severedTurn;
+  delete attempt.pausedHostExit;
   settleAttemptAccounting(attempt, pipeline.id);
 }
 
