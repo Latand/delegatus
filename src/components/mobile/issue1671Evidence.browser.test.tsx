@@ -13213,7 +13213,7 @@ describe("phone voice head", () => {
               }
               await page.evaluate(() => { (document.querySelector("[data-phone-voice]") as unknown as { voiceMark: number }).voiceMark = 1; });
               const atA = await read(page);
-              await page.locator('[data-phone-card^="task:"]').first().click();
+              await openPhoneTask(page, (await page.locator('[data-phone-card^="task:"]').first().getAttribute("data-phone-card"))!.slice("task:".length));
               await page.waitForSelector("[data-mobile2-bar] [data-mobile2-back]", { timeout: 10_000 });
               await pause(page, 700);
               const overTask = await read(page);
