@@ -420,7 +420,9 @@ export type PipelineRuntimeSwitch = {
   /** The Turbo episode that asked for this switch, when it did. */
   turbo?: string;
   from: PipelineRuntimeSeat & { conversationId: string; launchId: string | null; sessionId: string | null; agentPath: string | null };
-  to: PipelineRuntimeSeat & { accountPinned: boolean };
+  to: PipelineRuntimeSeat & { accountPinned: boolean;
+    /** The account is one the project keeps as a fallback. */
+    accountFallback?: true };
   phase: "requested" | "cutting" | "switching" | "continuing" | "committed" | "rolled-back" | "failed" | "superseded";
   cutAt?: string; continuedAt?: string; settledAt?: string; outcome?: string;
   /** handoff only: written before the switch asks the runtime to stop its
@@ -429,7 +431,11 @@ export type PipelineRuntimeSwitch = {
   rollback?: boolean;
   reconfigureNoop?: boolean;
   /** Withdraws this attempt's execution authority before any teardown. */
-  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string };
+  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string;
+    /** Cleanup could not be proven within its budget, or an operator stop
+        withdrew it. The old attempt stays fenced and nothing polls it; only an
+        explicit retry-stage opens a fresh cleanup window. */
+    blockedAt?: string };
   continuationKey?: string;
   continuationDispatch?: { key: string; at: string };
   launch?: { clientAttemptId: string; launchId: string | null; conversationId: string | null };
@@ -514,6 +520,9 @@ export type PipelineStageAttempt = {
   paneId: string | null;
   /** Account that owns this launch. Optional for records written before #1371. */
   accountId?: string | null;
+  /** Set to `accountId` when the launch landed on an account the project keeps
+      as a fallback; stale once `accountId` differs. */
+  fallbackAccountId?: string;
   /** Usage-limit history for this attempt. Claude checks each account's fresh
       capacity before excluding it again; `limitedAt` dates that observation and
       `turnId` keeps one delivery key per terminal limit turn. `engine` names
