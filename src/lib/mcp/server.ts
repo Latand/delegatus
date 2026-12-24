@@ -5874,7 +5874,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     action: z.enum(["list", "undo"]),
     changeId: z.string().regex(/^chg_[a-f0-9]{40}$/).optional().describe("The change to undo."),
     project: z.string().trim().min(1).optional(),
-    cursor: z.string().regex(/^chg_[a-f0-9]{40}$/).optional().describe("nextCursor of the previous page."),
+    cursor: z.string().min(1).max(400).optional().describe("nextCursor of the previous page."),
     limit: z.number().int().min(1).max(50).optional(),
   }).strict(),
   account_limits: z.object({

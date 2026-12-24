@@ -184,6 +184,7 @@ const families = [
   ["agent_fleet", "nextCursor"], ["agent_activity", "nextCursor"],
   ["dismiss_attention", "nextCursor"], ["curate_rules", "cursor"],
   ["telegram_bot_messages", "nextCursor"], ["relay_owner_history", "nextCursor"],
+  ["legatus_changes", "nextCursor"],
 ] as const;
 
 for (const [tool, field] of families) test(`${tool}/${field}: round-trip, caller/tool/filter refusal, expiry and FIFO eviction`, async () => {
