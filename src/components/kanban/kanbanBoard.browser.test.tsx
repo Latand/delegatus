@@ -120,6 +120,11 @@ const laneGraph = async (page: Page, selector: string, pipelineId?: string) => {
   await laneStages(page, selector, pipelineId);
   await press(page, ".gsheet [data-sheet-graph]");
 };
+/** The whole-task screen of the seat tick's own notice in the phone's Inbox. */
+const openPhoneTickNotice = async (page: Page) => {
+  const notice = page.locator('[data-phone-kanban-column="inbox"] [data-phone-card^="task:"]', { hasText: /Tick|Тікер/ }).first();
+  await openPhoneTask(page, (await notice.getAttribute("data-phone-card"))!.slice("task:".length));
+};
 /** A stage of one lane on the opened card, a finished lane unfolded first. */
 const openLaneStage = async (page: Page, selector: string, pipelineId: string, stageId: string) => {
   await openCard(page, selector);
@@ -23533,7 +23538,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
       const phone = await page.locator('[data-phone-kanban-tab="inbox"]').count() > 0;
       if (phone) {
         await page.locator('[data-phone-kanban-tab="inbox"]').click();
-        await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+        await openPhoneTickNotice(page);
         await page.locator("[data-phone-task-tick-open]").click();
         await page.waitForSelector('[data-testid="mobile-seat-tick-sheet"]', { timeout: 10_000 });
       } else {
@@ -23705,7 +23710,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     async function openPanel(page: Page, phone: boolean) {
       if (phone) {
         await page.locator('[data-phone-kanban-tab="inbox"]').click();
-        await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+        await openPhoneTickNotice(page);
         const control = page.locator("[data-phone-task-tick-open]");
         await control.waitFor();
         await control.click();
@@ -23936,7 +23941,7 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
                  tick sheet over it, through the nav the seat sheet's row uses. */
               await page.locator('[data-phone-kanban-tab="inbox"]').click();
               await page.waitForTimeout(400);
-              await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+              await openPhoneTickNotice(page);
               const control = page.locator("[data-phone-task-tick-open]");
               await control.waitFor({ timeout: 10_000 });
               await page.waitForTimeout(500);
@@ -24066,7 +24071,7 @@ describe("#2577 automatic rotation board cards: a short title and one sentence, 
                 columns[tab] = await page.locator(`[data-phone-kanban-column="${tab}"]`).innerText();
               }
               expect(columns.inbox).toContain(failedTitle!); expect(columns.done).toContain(doneTitle!);
-              /* Opened, the task screen shows the sentence; the record stays folded. */
+              /* Opened in place, the card shows the sentence; the record stays folded. */
               await page.locator('[data-phone-kanban-tab="inbox"]').click();
               await page.waitForTimeout(400);
               await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: failedTitle! }).first().click();
@@ -24076,7 +24081,7 @@ describe("#2577 automatic rotation board cards: a short title and one sentence, 
               expect(screen).toContain(failedBody!);
               for (const hidden of HIDDEN) {
                 expect(columns.inbox, `${label} inbox shows no ${hidden}`).not.toContain(hidden);
-                expect(screen, `${label} task screen shows no ${hidden}`).not.toContain(hidden);
+                expect(screen, `${label} opened card shows no ${hidden}`).not.toContain(hidden);
               }
               readings.push({ label, phone: true, columns, pageErrors });
               expect(pageErrors, `${label} page errors`).toEqual([]);
@@ -35509,7 +35514,7 @@ describe("sidebar and board count working agents by one rule", () => {
               rowTitle: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("title") ?? null,
               overview: text(rail.querySelector("[data-rail-overview] [data-rail-live]")),
               rows,
-              header: text(document.querySelector("[data-bar-working]")),
+              header: document.querySelector("[data-bar-working]")?.getAttribute("aria-label") ?? "",
               column: Number(document.querySelector("[data-kanban-board] [data-status='assigned'] [data-share='run']")?.getAttribute("data-count") ?? 0),
             };
           });
