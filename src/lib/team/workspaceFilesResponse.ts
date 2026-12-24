@@ -3,13 +3,15 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 
 import { memberAccountsRevision } from "./memberAccounts";
 import type { workspaceScope } from "./workspaceAccess";
-import { workspaceFiles } from "./workspaceProjection";
+import { workspaceFilesInSlices } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type AfterResponse = (work: () => Promise<void>) => void;
 /** `accounts`: the account lists the bytes were projected with. */
 type Entry = { sourceEtag: string; accounts: string; etag: string; bytes: Uint8Array };
+/** Lets waiting work run between two parts of an answer. */
+const breathe = () => new Promise<void>(resolve => setImmediate(resolve));
 const MAX_ENTRIES = 16;
 const MAX_BYTES = 32 * 1024 * 1024;
 
@@ -48,10 +50,14 @@ export function createWorkspaceFilesResponder(
       if (cached && sourceEtag && sourceEtag === cached.sourceEtag) await source.body?.cancel();
       else {
         const data = await source.json();
+        await breathe();
         const latest = refresh(request);
         if (!latest || signature(latest) !== authority) return workspaceDenied();
         const accounts = accountLists();
-        const bytes = new TextEncoder().encode(JSON.stringify(workspaceFiles(latest, data)));
+        const board = await workspaceFilesInSlices(latest, data);
+        await breathe();
+        const bytes = new TextEncoder().encode(JSON.stringify(board));
+        await breathe();
         entry = { sourceEtag, accounts, bytes, etag: `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"` };
         // Another request may have replaced or evicted our starting entry
         // while the source read was pending. Account only for what is held now.
@@ -101,7 +107,7 @@ export function createWorkspaceFilesResponder(
         controller.enqueue(bytes.subarray(offset, end));
         offset = end;
         if (offset === bytes.byteLength) controller.close();
-        else await new Promise<void>(resolve => setImmediate(resolve));
+        else await breathe();
       },
     }), { headers: responseHeaders });
   };

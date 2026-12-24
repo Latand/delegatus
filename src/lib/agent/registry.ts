@@ -6429,6 +6429,75 @@ export class RegistryWriterBusyError extends Error {
 
 const UUID_SESSION_ENGINES = ["claude", "codex", "copilot", "antigravity"] as const;
 
+interface UuidOwner { launch: boolean; conversationId: ViewerConversationId | null; artifactPath: string | null }
+
+function uuidOwnerIn(file: RegistryFile, id: string): UuidOwner | null {
+  const launch = Boolean(file.receipts[id]);
+  const conversationId = launch ? null : file.conversations[`conversation_${id}`]?.id ?? null;
+  const artifactPath = launch || conversationId ? null
+    : UUID_SESSION_ENGINES.map(engine => file.entries[`${engine}:${id}`]?.artifactPath).find(Boolean) ?? null;
+  return launch || conversationId || artifactPath ? { launch, conversationId, artifactPath } : null;
+}
+
+/** The rows a transcript path names, in collection order. */
+interface PathRows {
+  conversations(artifactPath: string): readonly RegistryConversation[];
+  receipt(artifactPath: string): SpawnReceipt | undefined;
+}
+
+const storedPathRows = (file: RegistryFile): PathRows => ({
+  conversations: artifactPath => registryConversationsForPath(file, artifactPath),
+  receipt: artifactPath => registryRowsMatching(file, "receipts", "artifactPath", artifactPath)[0],
+});
+
+/** The same for a registry read whole from its JSON file, which has no index. */
+function pathRows(file: RegistryFile): PathRows {
+  if (registryHasLookupIndex(file)) return storedPathRows(file);
+  const conversations = new Map<string, RegistryConversation[]>(), receipts = new Map<string, SpawnReceipt>();
+  for (const row of Object.values(file.conversations)) {
+    for (const named of new Set([...row.generations.map(generation => generation.path), ...row.continuityPaths])) {
+      const rows = conversations.get(named);
+      if (rows) rows.push(row); else conversations.set(named, [row]);
+    }
+  }
+  for (const row of Object.values(file.receipts)) if (row.artifactPath && !receipts.has(row.artifactPath)) receipts.set(row.artifactPath, row);
+  return { conversations: artifactPath => conversations.get(artifactPath) ?? [], receipt: artifactPath => receipts.get(artifactPath) };
+}
+
+function launchProfileAt(rows: PathRows, artifactPath: string, conversations = rows.conversations(artifactPath)): LaunchProfile | null {
+  for (const conversation of conversations) {
+    const generation = conversation.generations.find(item => item.path === artifactPath);
+    if (generation) return generation.launchProfile;
+    const current = conversation.continuityPaths.includes(artifactPath) ? conversation.generations.at(-1) : undefined;
+    if (current) return current.launchProfile;
+  }
+  return rows.receipt(artifactPath)?.launchProfile ?? null;
+}
+
+/** What places a conversation: its recorded owner, then its launch. */
+export interface ConversationPlacement { ownership: string | null; project: string | null; cwd: string | null }
+
+function placementIn(file: RegistryFile, rows: PathRows, identity: string): ConversationPlacement | null {
+  const byId = (id: string) => file.conversations[resolveConversationAlias(file, id as ViewerConversationId)];
+  const placement = (conversation: RegistryConversation | undefined, profile: LaunchProfile | null | undefined): ConversationPlacement =>
+    ({ ownership: conversation?.projectOwnership?.project ?? null, project: profile?.project ?? null, cwd: profile?.cwd ?? null });
+  if (identity.startsWith("spawn:")) {
+    const receipt = file.receipts[identity.slice(6)];
+    return receipt ? placement(byId(receipt.conversationId), receipt.launchProfile) : null;
+  }
+  if (identity.startsWith("conversation_")) {
+    const conversation = byId(identity);
+    return conversation ? placement(conversation, conversation.generations.at(-1)?.launchProfile) : null;
+  }
+  const named = rows.conversations(identity);
+  const profile = named[0]?.generations.at(-1)?.launchProfile ?? launchProfileAt(rows, identity, named);
+  return named[0] || profile ? placement(named[0], profile) : null;
+}
+
+/** What {@link AgentRegistry.withPlacementView} keeps at most. */
+const KEPT_PLACEMENTS = 50_000;
+export type PlacementView = Pick<AgentRegistry, "conversationPlacement" | "uuidOwner">;
+
 export class AgentRegistry {
   private readonly sqliteMode: AgentRegistrySqliteMode;
   private readonly writerDeadlineMs: number | undefined;
@@ -8609,13 +8678,41 @@ export class AgentRegistry {
 
   /** What a bare uuid names here, in one read: a launch, a conversation by the
       id without its prefix, or the transcript of a native session. */
-  uuidOwner(id: string): { launch: boolean; conversationId: ViewerConversationId | null; artifactPath: string | null } | null {
+  uuidOwner(id: string): UuidOwner | null {
+    return this.readKeyed(file => uuidOwnerIn(file, id));
+  }
+
+  /** What the registry records of the project of a conversation, by its id,
+      `spawn:<launch id>` or a transcript path. */
+  conversationPlacement(identity: string, options?: { skipColdKeyInitialization?: boolean }): ConversationPlacement | null {
+    return this.readKeyed(file => placementIn(file, storedPathRows(file), identity), options);
+  }
+
+  private placements: { version: unknown; placed: Map<string, ConversationPlacement | null>; owners: Map<string, UuidOwner | null> } | null = null;
+
+  /** The same lookups over one registry view. A board names thousands of
+      conversations, and each read on its own checks the store again. What was
+      found is kept until a row that can place a conversation changes. The view
+      is valid only while the synchronous callback runs. */
+  withPlacementView<T>(read: (view: PlacementView) => T): T {
     return this.readKeyed(file => {
-      const launch = Boolean(file.receipts[id]);
-      const conversationId = launch ? null : file.conversations[`conversation_${id}`]?.id ?? null;
-      const artifactPath = launch || conversationId ? null
-        : UUID_SESSION_ENGINES.map(engine => file.entries[`${engine}:${id}`]?.artifactPath).find(Boolean) ?? null;
-      return launch || conversationId || artifactPath ? { launch, conversationId, artifactPath } : null;
+      const version = this.sqliteStore && this.sqliteMode === "sqlite" ? this.sqliteStore.placementStamp() : file;
+      if (version === null || this.placements?.version !== version || this.placements.placed.size + this.placements.owners.size > KEPT_PLACEMENTS)
+        this.placements = { version, placed: new Map(), owners: new Map() };
+      const { placed, owners } = this.placements;
+      let rows: PathRows | null = null;
+      return read({
+        conversationPlacement: identity => {
+          let found = placed.get(identity);
+          if (found === undefined) placed.set(identity, found = placementIn(file, rows ??= pathRows(file), identity));
+          return found;
+        },
+        uuidOwner: id => {
+          let found = owners.get(id);
+          if (found === undefined) owners.set(id, found = uuidOwnerIn(file, id));
+          return found;
+        },
+      });
     });
   }
 
@@ -13113,17 +13210,9 @@ export class AgentRegistry {
   }
 
   launchProfileForPath(artifactPath: string, options?: { skipColdKeyInitialization?: boolean }): LaunchProfile | null {
-    return this.readKeyed(snapshot => {
-      for (const conversation of registryConversationsForPath(snapshot, artifactPath)) {
-        const generation = conversation.generations.find((item) => item.path === artifactPath);
-        if (generation) return clone(generation.launchProfile);
-        if (conversation.continuityPaths.includes(artifactPath)) {
-          const current = conversation.generations.at(-1);
-          if (current) return clone(current.launchProfile);
-        }
-      }
-      const receipt = registryRowsMatching(snapshot, "receipts", "artifactPath", artifactPath)[0];
-      return receipt ? clone(receipt.launchProfile) : null;
+    return this.readKeyed(file => {
+      const profile = launchProfileAt(storedPathRows(file), artifactPath);
+      return profile ? clone(profile) : null;
     }, options);
   }
 

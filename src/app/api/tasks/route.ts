@@ -61,10 +61,12 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<{ tasks: Tas
     const records = workspaceRecords(req);
     const tasks = records.tasks(rows).filter((task) => (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status)));
-    const projected = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks.map(records.task), records.lanes(loadPipelinesForList())));
+    const rowsRead = withPrototypeReviewSummaries(projectTaskPipelineIds(tasks, records.lanes(loadPipelinesForList())));
     // Agents read prototype contents through the project-scoped review tool.
-    if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of projected) delete task.prototypeReview;
-    return NextResponse.json({ tasks: projected });
+    if (req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) for (const task of rowsRead) delete task.prototypeReview;
+    /* The caller's own reading comes last: whatever was joined to the row above
+       names other conversations too. */
+    return NextResponse.json({ tasks: records.taskRows(rowsRead) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "task read model unavailable" }, { status: 500 });
   }

@@ -5,6 +5,7 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 
 import * as board from "@/app/api/files/operatorProjection";
+import { POST as dismissPOST } from "@/app/api/attention/dismissals/route";
 import { GET as doneGET, POST as donePOST } from "@/app/api/attention/done/route";
 import { POST as needsYouPOST } from "@/app/api/attention/needs-you/route";
 import { GET as attachGET } from "@/app/api/attach-command/route";
@@ -24,6 +25,8 @@ import { POST as rotatePOST } from "@/app/api/orchestrator/rotate/route";
 import { GET as provenanceGET } from "@/app/api/log/provenance/route";
 import { GET as snapshotGET } from "@/app/api/runtime/snapshot/route";
 import { GET as streamGET } from "@/app/api/runtime/stream/route";
+import { DELETE as assignmentDELETE } from "@/app/api/tasks/[id]/assignment/route";
+import { GET as prototypesGET, POST as prototypesPOST } from "@/app/api/tasks/[id]/prototypes/route";
 import { PATCH as taskPATCH } from "@/app/api/tasks/[id]/route";
 import { GET as tasksGET } from "@/app/api/tasks/route";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
@@ -31,6 +34,7 @@ import * as migrationCommand from "@/lib/accounts/migration/conversationCommand"
 import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import * as attachCommand from "@/lib/agent/attachCommand";
 import { AgentRegistry, agentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { dismissAttention } from "@/lib/attention/dismissals";
 import { resetDoneCollectionsForTests, writeDoneProjection } from "@/lib/done/store";
 import type { DoneItemV1 } from "@/lib/done/types";
 import * as lifecycle from "@/lib/lifecycle/journal";
@@ -46,6 +50,8 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import * as cloudTasks from "@/lib/projects/claudeCloudTasks";
 import * as cloudEnvironments from "@/lib/projects/codexCloudEnvironments";
 import * as aliases from "@/lib/projects/aliases";
+import * as deliveryWorker from "@/lib/prototypeReview/deliveryWorker";
+import { readPrototypeReviews, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
 import { agentMessageOrigin, delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import * as runtimeClient from "@/lib/runtime/client";
@@ -57,7 +63,7 @@ import { scanRootEntries } from "@/lib/scanner/roots";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { readableAlbumDeps } from "@/lib/taskAlbum/world";
 import type { BoardTask } from "@/lib/tasks/types";
-import { saveTasks } from "@/lib/tasks/store";
+import { loadTasksForList, saveTasks } from "@/lib/tasks/store";
 import type { FileEntry, FilesResponse } from "@/lib/types";
 
 import type { Member } from "./contract";
@@ -65,7 +71,9 @@ import { MEMBER_COOKIE, mintSession } from "./sessions";
 import { resetTeamStoreForTests, teamStore, type TeamStore } from "./store";
 import { workspaceScope } from "./workspaceAccess";
 import { workspaceEventReader, workspaceFiles, workspaceRuntime } from "./workspaceProjection";
+import { createWorkspaceFilesResponder } from "./workspaceFilesResponse";
 import { workspaceRecordsFor } from "./workspaceRecords";
+import { workspaceRoute } from "./workspaceRoute";
 import { createWorkspace } from "./workspaces";
 
 /*
@@ -83,6 +91,7 @@ let root: string, store: TeamStore, owner: Member, member: Member, conversation:
 let catalog: ReturnType<typeof conversationCatalogSnapshot>;
 
 const at = () => new Date().toISOString();
+const STAMP = "2026-12-24T00:00:00.000Z";
 const at_ = { params: Promise.resolve({ id: "lane-alpha" }) }, atTask = { params: Promise.resolve({ id: "task-alpha" }) };
 const role = { roleId: null, engine: "claude", model: "claude-opus-5-6", effort: "high", access: "read-write", promptScaffold: null };
 
@@ -476,13 +485,15 @@ test("every account-switch answer names a listed account and no other", async ()
 
 const PICTURE = { src: "/api/image?done=x&media=y", caption: "beta picture" };
 /** A Done row as the projector stores it: its words, icon and picture come from the lane's first task. */
-const doneRow = (key: string, kind: DoneItemV1["kind"], taskIds: string[], refs: DoneItemV1["refs"] = {}): DoneItemV1 => ({ key, kind, look: "visible", project: "repo-alpha", at: at(), createdAt: at(),
-  title: taskIds[0] === "task-beta" ? "words of beta" : "words of alpha", icon: "beta-icon", refs: { ...refs, taskIds }, frame: PICTURE, frameCheckedAt: at(), acknowledgedAt: null, acknowledgedBy: null });
+const doneRow = (key: string, kind: DoneItemV1["kind"], taskIds: string[], refs: DoneItemV1["refs"] = {}): DoneItemV1 => ({ key, kind, look: "visible", project: "repo-alpha", at: STAMP, createdAt: STAMP,
+  title: taskIds[0] === "task-beta" ? "words of beta" : "words of alpha", icon: "beta-icon", refs: { ...refs, taskIds }, frame: PICTURE, frameCheckedAt: STAMP, acknowledgedAt: null, acknowledgedBy: null });
 
-test("a Done row says nothing of a task out of reach, and serves no picture of it", async () => {
+for (const order of ["oldest", "newest"]) test(`a Done row says nothing of a task out of reach, and serves no picture of it, the lane's row ${order}`, async () => {
+  const noon = Date.now() - 3_600_000;
   const rows = [doneRow("pipeline:lane-alpha:passed", "pipeline", ["task-beta", "task-alpha"], { pipelineId: "lane-alpha" }),
     doneRow("pr:example/alpha#7", "pr", ["task-beta"], { pr: { repository: "example/alpha", number: 7, url: "https://github.com/example/alpha/pull/7" } }),
-    doneRow("task:task-beta", "task", ["task-beta"]), doneRow("task:task-alpha", "task", ["task-alpha"])];
+    doneRow("task:task-beta", "task", ["task-beta"]), doneRow("task:task-alpha", "task", ["task-alpha"])]
+    .map((row, minute) => ({ ...row, at: new Date(noon + (order === "oldest" ? minute : -minute) * 60_000).toISOString() }));
   writeDoneProjection({ upserts: rows, limitEpisodes: {} } as never, Date.now());
   type Answer = { items?: DoneItemV1[]; changed?: DoneItemV1[] };
   const items = async (who: Member) => (JSON.parse(await read(await call(doneGET, who, "/api/attention/done"))) as Answer).items!;
@@ -491,8 +502,8 @@ test("a Done row says nothing of a task out of reach, and serves no picture of i
     expect(row(rows[0]!.key)).toMatchObject({ title: "task-alpha", icon: null, frame: null, refs: { pipelineId: "lane-alpha", taskIds: ["task-alpha"] } });
     expect(row(rows[1]!.key)).toMatchObject({ title: "#7", icon: null, frame: null });
     expect(row(rows[2]!.key)).toBeUndefined();
-    expect(row(rows[3]!.key)).toMatchObject({ title: "words of alpha", frame: PICTURE });
-    expect(JSON.stringify(seen)).not.toMatch(/task-beta|words of beta|beta-icon.*lane-alpha/);
+    expect(row(rows[3]!.key)).toMatchObject({ title: "words of alpha", icon: "beta-icon", frame: PICTURE });
+    expect(JSON.stringify(seen)).not.toMatch(/task-beta|words of beta/);
   };
   check(await items(member));
   expect((await items(owner)).map(row => [row.key, row.title, row.icon, row.frame, row.refs]).sort()).toEqual(rows.map(row => [row.key, row.title, row.icon, row.frame, row.refs]).sort() as never);
@@ -551,7 +562,6 @@ test("what waits on the owner and the event feed name a listed account and no ot
  * created a lane, wrote a note or launched a conversation. Each record below is
  * built twice, naming a conversation of either project in every field that can.
  */
-const STAMP = "2026-12-24T00:00:00.000Z";
 type Named = { conversationId: string; path: string; launchId: string };
 const said = (named: Named) => [named.conversationId, named.path, named.launchId];
 const actor = (named: Named) => ({ kind: "agent", role: "orchestrator", conversationId: named.conversationId, via: { deputy: named.conversationId } });
@@ -1004,4 +1014,141 @@ test("the seat's answers name who triggered it and what its parallel self touche
       expect(await post(owner), name).toEqual(body);
     }
   } finally { for (const spy of spies) spy.mockRestore(); }
+});
+
+/*
+ * A review form names conversations too: who published it, and who hid it. The
+ * summary and the rounds are joined to a task's answer from their own stores.
+ */
+let review = "", reviews = 0;
+const PROTOTYPES = "/api/tasks/task-alpha/prototypes";
+/** The shared task with one waiting form, published and hidden by these two. */
+async function formOn(source: Named, hiddenBy: Named, assigned: Named[] = []): Promise<string> {
+  // The first to hide a form stays the one who hid it, so each form is its own.
+  review = `pr_${String(++reviews).padStart(32, "0")}`;
+  const variant = (number: number) => ({ number, name: `Option ${number}`, description: "d", frames: [], videos: [] });
+  const row = { ...task("task-alpha", "repo-alpha"), assignments: assigned.map(({ conversationId, path: file }) => ({ conversationId, path: file, panePid: null, state: "handoff", error: null, at: STAMP })),
+    prototypeReviews: [{ id: review, title: "Pick one", taskId: "task-alpha", project: "repo-alpha", createdAt: STAMP, publicationKey: "k", inputDigest: "d", variants: [variant(1), variant(2)],
+      source: { conversationId: source.conversationId, pipelineId: "lane-alpha", stageId: "build", attempt: 1 } }] } as unknown as BoardTask;
+  for (const file of [undefined, path.join(root, "tasks.json")]) saveTasks([row, task("task-beta", "repo-beta")], file);
+  const { at: hiddenAt } = await dismissAttention({ kind: "prototype", taskId: "task-alpha", reviewId: review }, { kind: "gateway", conversationId: hiddenBy.conversationId, role: null } as never);
+  return hiddenAt;
+}
+const list = async (who: Member) => JSON.parse(await read(await call(tasksGET, who, "/api/tasks?project=repo-alpha"))).tasks[0];
+const FORM_ANSWERS: [string, (who: Member, own: Named) => Promise<{ prototypeReview?: unknown; summary?: unknown; rounds?: unknown[] }>][] = [
+  ["the list", list],
+  ["an edit", async who => JSON.parse(await read(await call(taskPATCH, who, "/api/tasks/task-alpha", atTask, { text: "renamed" }))).task],
+  ["a detached assignment", async (who, own) => JSON.parse(await read(await call(assignmentDELETE, who, "/api/tasks/task-alpha/assignment", atTask, { path: own.path }, "DELETE"))).task],
+  ["the rounds", async who => JSON.parse(await read(await call(prototypesGET, who, PROTOTYPES, atTask)))],
+  ["an agent's read of them", async who => JSON.parse(await read(await call(workspaceRoute("/api/prototype-reviews/read", async () => Response.json(readPrototypeReviews(loadTasksForList()[0]!))), who,
+    "/api/prototype-reviews/read", undefined, { taskId: "task-alpha" }, "POST")))],
+];
+for (const [name, answer] of FORM_ANSWERS) test(`a review form names who published and hid it only in reach: ${name}`, async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  const summaryOf = (seen: Awaited<ReturnType<typeof answer>>) => (seen.prototypeReview ?? seen.summary) as { waitingDismissal?: unknown };
+  let hiddenAt = await formOn(beta, beta, [alpha]);
+  const seen = await answer(member, alpha);
+  withoutBeta(seen, beta, name);
+  expect(summaryOf(seen).waitingDismissal).toEqual({ at: hiddenAt, by: { kind: "gateway", conversationId: null, role: null } });
+  if (seen.rounds) expect(seen.rounds[0]).toMatchObject({ id: review, title: "Pick one", hidden: { at: hiddenAt, by: { kind: "gateway", conversationId: null } }, source: { conversationId: null, pipelineId: "lane-alpha" } });
+
+  hiddenAt = await formOn(beta, beta, [alpha]);
+  expect(JSON.stringify(await answer(owner, alpha))).toContain(beta.conversationId);
+
+  hiddenAt = await formOn(alpha, alpha, [alpha]);
+  const near = await answer(member, alpha);
+  expect(summaryOf(near).waitingDismissal).toEqual({ at: hiddenAt, by: { kind: "gateway", conversationId: alpha.conversationId, role: null } });
+  if (near.rounds) expect(near.rounds[0]).toMatchObject({ source: { conversationId: alpha.conversationId } });
+});
+
+test("a decision's answer names no conversation out of reach", async () => {
+  const beta = spawn("repo-beta");
+  const delivery = spyOn(deliveryWorker, "deliverPrototypeDecision").mockResolvedValue(undefined);
+  try {
+    for (const who of [member, owner]) {
+      await formOn(beta, beta);
+      const seen = await read(await call(prototypesPOST, who, PROTOTYPES, atTask, { reviewId: review, chosen: [1], comment: "this one" }, "POST"));
+      expect(JSON.parse(seen).rounds[0]).toMatchObject({ id: review, decision: { chosen: [1], comment: "this one" } });
+      if (who === member) withoutBeta(JSON.parse(seen), beta, "decision"); else expect(seen).toContain(beta.conversationId);
+    }
+    expect(delivery).toHaveBeenCalledTimes(2);
+  } finally { delivery.mockRestore(); }
+});
+
+test("the board and the task list say the same of a hidden form", async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  for (const by of [alpha, beta]) {
+    await formOn(by, by);
+    const source = { files: [], tasks: withPrototypeReviewSummaries(loadTasksForList()), flows: [], workflows: [], pipelines: [], projectCatalog: [], systemHealth: {} } as unknown as FilesResponse;
+    for (const who of [member, owner]) {
+      const drawn = JSON.parse(JSON.stringify(workspaceFiles(workspaceScope(store, who.id), source))).tasks.find((row: BoardTask) => row.id === "task-alpha").prototypeReview;
+      expect(drawn.waitingDismissal.by.conversationId).toBe(who === owner || by === alpha ? by.conversationId : null);
+      expect((await list(who)).prototypeReview).toEqual(drawn);
+    }
+  }
+});
+
+test("clearing a task's attention names no conversation or lane out of reach", async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta");
+  for (const who of [member, owner]) {
+    await formOn(alpha, alpha, [alpha, beta]);
+    const seen = await read(await call(dismissPOST, who, "/api/attention/dismissals", undefined, { target: { kind: "task", taskId: "task-alpha" } }, "POST"));
+    for (const named of [alpha.conversationId, "lane-alpha", review]) expect(seen).toContain(named);
+    for (const foreign of [beta.conversationId, "lane-beta"]) if (who === member) expect(seen).not.toContain(foreign); else expect(seen).toContain(foreign);
+  }
+});
+
+/** A board of the shared project whose rows, tasks and lanes name both sides. */
+function wideBoard(alpha: Named, beta: Named, count: number): FilesResponse {
+  const rows = Array.from({ length: count }, (_, i) => ({ path: path.join(root, `row-${i}.jsonl`), conversationId: conversation, project: "repo-alpha", engine: "claude",
+    parent: i % 2 ? alpha.path : beta.path, laterRow: `row-${i}`, durableLineage: { kind: "spawn", role: "builder", parentConversationId: i % 2 ? alpha.conversationId : beta.conversationId, reviewsConversationId: null, memberships: [] } }));
+  return { files: rows, tasks: [taskNaming(beta)], flows: [], workflows: [], pipelines: [laneNaming(beta)], projectCatalog: [], systemHealth: {} } as unknown as FilesResponse;
+}
+
+for (const sqliteMode of ["off", "sqlite"] as const) test(`a board places its conversations over one view of the registry (${sqliteMode})`, () => {
+  setAgentRegistryForTests(new AgentRegistry(path.join(root, `wide-${sqliteMode}.json`), undefined, undefined, { sqliteMode }));
+  ({ conversationId: conversation, launchId: launch } = spawn("repo-alpha"));
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta"), registry = agentRegistry();
+  const single = spyOn(registry, "conversationPlacement"), views = spyOn(registry, "withPlacementView");
+  try {
+    for (const count of [10, 200]) {
+      single.mockClear(); views.mockClear();
+      const seen = workspaceFiles(workspaceScope(store, member.id), wideBoard(alpha, beta, count));
+      withoutBeta(seen, beta, "wide board");
+      expect(seen.files.map(row => row.parent)).toEqual(Array.from({ length: count }, (_, i) => i % 2 ? alpha.path : null));
+      expect([single.mock.calls.length, views.mock.calls.length]).toEqual([0, 1]);
+    }
+  } finally { single.mockRestore(); views.mockRestore(); }
+});
+
+test("a member's board is read in slices that let other work run, and is refused when access ends between two", async () => {
+  const alpha = spawn("repo-alpha"), beta = spawn("repo-beta"), source = wideBoard(alpha, beta, 400);
+  const views = spyOn(agentRegistry(), "withPlacementView");
+  // Every look at the clock takes a millisecond, so the slices are the same on any machine.
+  let ms = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => ms++);
+  let between: (() => void) | null = null;
+  const respond = createWorkspaceFilesResponder(async () => Response.json(source), () => workspaceScope(store, member.id));
+  const answer = async () => {
+    views.mockClear();
+    let ran = 0, over = false;
+    const other = () => { ran++; if (views.mock.calls.length >= 2) between?.(); if (!over) setImmediate(other); };
+    setImmediate(other);
+    const response = await respond(new Request("http://localhost/api/files"), workspaceScope(store, member.id), () => undefined);
+    const text = await response.text();
+    over = true;
+    return { status: response.status, text, slices: views.mock.calls.length, ran };
+  };
+  try {
+    const seen = await answer();
+    expect(seen.status).toBe(200);
+    expect(seen.slices).toBeGreaterThan(3);
+    expect(seen.ran).toBeGreaterThanOrEqual(seen.slices);
+    expect(JSON.parse(seen.text)).toEqual(JSON.parse(JSON.stringify(workspaceFiles(workspaceScope(store, member.id), source))));
+    withoutBeta(seen.text, beta, "sliced");
+    between = () => { store.removeWorkspaceMember(SHARED, member.id); between = null; };
+    const refused = await answer();
+    expect(refused.status).toBe(403);
+    expect(refused.text).not.toContain("row-1");
+  } finally { clock.mockRestore(); views.mockRestore(); }
 });

@@ -7,10 +7,10 @@ import { senderProjectNames } from "@/lib/runtime/agentMessageAuthor";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { admissionKeys } from "@/lib/tasks/groupHide";
 import { loadTasksForList } from "@/lib/tasks/store";
-import type { BoardTask } from "@/lib/tasks/types";
+import type { BoardTask, TaskHold } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
-import { conversationProjectOf, conversationReader, recordIdShaped, type RecordAbout, type RecordKind } from "./conversationProjects";
+import { conversationProjectOf, conversationReader, inOnePlacementView, recordIdShaped, type RecordAbout, type RecordKind } from "./conversationProjects";
 import { memberAccounts, type MemberAccounts } from "./memberAccounts";
 import type { workspaceScope } from "./workspaceAccess";
 import { requestWorkspaceScope } from "./workspaceRoute";
@@ -46,6 +46,8 @@ export interface WorkspaceRecords {
   laneIds(ids: readonly string[]): string[];
   /** A task as the caller reads it. */
   task<T extends BoardTask>(task: T): T;
+  /** A list of them, their conversations placed over one view of the registry. */
+  taskRows<T extends BoardTask>(tasks: readonly T[]): T[];
   /** A lane as the caller reads it, the server's own evidence left out. */
   lane(lane: Pipeline): Pipeline;
   /** A board row as the caller reads it. `placed` answers for a conversation
@@ -66,7 +68,11 @@ export const storedRecords: WorkspaceRecordSources = { tasks: () => loadTasksFor
 
 /** The project of each conversation a board lists, by its path and its id. */
 export function listedConversations(files: readonly Pick<FileEntry, "path" | "conversationId" | "project">[]): (identity: string) => string | null {
-  const projects = new Map(files.flatMap(row => [[row.path, row.project], ...(row.conversationId ? [[row.conversationId, row.project]] : [])] as [string, string][]));
+  const projects = new Map<string, string>();
+  for (const row of files) {
+    projects.set(row.path, row.project);
+    if (row.conversationId) projects.set(row.conversationId, row.project);
+  }
   return identity => projects.get(identity) ?? null;
 }
 
@@ -78,6 +84,7 @@ const unrestricted: WorkspaceRecords = {
   lanes: rows => rows,
   laneIds: ids => [...ids],
   task: task => task,
+  taskRows: tasks => [...tasks],
   lane: publicProvisioningPipeline,
   file: row => row,
   accounts: () => EVERY_ACCOUNT,
@@ -141,18 +148,29 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     lanes: rows => rows.filter(lane => reads(lane.project)),
     laneIds: ids => ids.filter(readableLane),
     task(task) {
-      const assignments = task.assignments.filter(conversations.assignment);
-      // The admission lists keep every identifier of an assignment, its launch keys too.
-      const left = new Set(task.assignments.filter(row => !assignments.includes(row)).flatMap(admissionKeys));
-      const admitted = (keys: string[]) => keys.filter(key => !left.has(key));
-      const seen = conversations.project({ ...task, assignments: accounts(task.project).project(assignments) }, { id: task.id });
-      if (seen.doneAdmissions) seen.doneAdmissions = admitted(seen.doneAdmissions);
-      if (seen.groupHidden?.admitted) seen.groupHidden.admitted = admitted(seen.groupHidden.admitted);
-      for (const held of [seen, ...seen.steps ?? []]) {
-        if ("ref" in held && (!held.ref || refOut(held.ref, task))) delete held.ref;
-        if (held.hold && "ref" in held.hold && (!held.hold.ref || refOut(held.hold.ref, task))) delete held.hold.ref;
+      const assignments = task.assignments.every(conversations.assignment) ? task.assignments : task.assignments.filter(conversations.assignment);
+      const shown = accounts(task.project).project(assignments);
+      let seen = conversations.project(shown === task.assignments ? task : { ...task, assignments: shown }, { id: task.id });
+      if (assignments.length < task.assignments.length) {
+        // The admission lists keep every identifier of an assignment, its launch keys too.
+        const left = new Set(task.assignments.filter(row => !assignments.includes(row)).flatMap(admissionKeys));
+        const admitted = (keys: string[]) => keys.filter(key => !left.has(key));
+        seen = { ...seen };
+        if (seen.doneAdmissions) seen.doneAdmissions = admitted(seen.doneAdmissions);
+        if (seen.groupHidden?.admitted) seen.groupHidden = { ...seen.groupHidden, admitted: admitted(seen.groupHidden.admitted) };
       }
-      return seen;
+      const referred = <H extends { ref?: string; hold?: TaskHold }>(held: H): H => {
+        const out = (part: { ref?: string } | undefined) => Boolean(part) && "ref" in part! && (!part!.ref || refOut(part!.ref, task));
+        const own = out(held), hold = out(held.hold);
+        if (!own && !hold) return held;
+        const copy = { ...held, ...(hold ? { hold: { ...held.hold! } } : {}) };
+        if (own) delete copy.ref;
+        if (hold) delete copy.hold!.ref;
+        return copy;
+      };
+      const steps = seen.steps?.map(referred);
+      if (steps?.some((step, at) => step !== seen.steps![at])) seen = { ...seen, steps };
+      return referred(seen);
     },
     lane(lane) {
       const view = accounts(lane.project);
@@ -174,12 +192,13 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     file(row, placed) {
       const { spawn, launch, rateLimit, switchHold, migration, predecessorLabel } = row;
       const view = accounts(row.project);
-      const shown = spawn || launch || rateLimit || switchHold || migration
-        ? { ...row, ...view.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) } : { ...row };
+      let shown = spawn || launch || rateLimit || switchHold || migration
+        ? { ...row, ...view.project({ spawn, launch, rateLimit, switchHold, migration }, row.engine) } : row;
       // This label is an account id.
-      if (predecessorLabel && !view.shows(row.engine, predecessorLabel)) delete shown.predecessorLabel;
+      if (predecessorLabel && !view.shows(row.engine, predecessorLabel)) { shown = { ...shown }; delete shown.predecessorLabel; }
       return conversations.project(shown, { own: [row.path, row.conversationId], placed });
     },
+    taskRows(tasks) { return inOnePlacementView(() => tasks.map(task => this.task(task))); },
     answer,
   };
 }

@@ -1,5 +1,6 @@
 import { productionSources, type NeedsYouReadSources } from "@/lib/attention/needsYouRead";
 
+import { inOnePlacementView } from "./conversationProjects";
 import { listedConversations, restricted, type WorkspaceRecords } from "./workspaceRecords";
 
 /** What «needs you» is composed from for one reader: a member's rows are read
@@ -10,10 +11,10 @@ export function needsYouSources(records: WorkspaceRecords): NeedsYouReadSources 
     board: async signal => {
       const body = await productionSources.board(signal);
       const placed = listedConversations(body.files);
-      return { ...body, files: body.files.filter(row => records.reads(row.project)).map(row => records.file(row, placed)),
-        tasks: records.tasks(body.tasks ?? []).map(records.task), pipelines: records.lanes(body.pipelines).map(records.lane) };
+      return inOnePlacementView(() => ({ ...body, files: body.files.filter(row => records.reads(row.project)).map(row => records.file(row, placed)),
+        tasks: records.taskRows(records.tasks(body.tasks ?? [])), pipelines: records.lanes(body.pipelines).map(records.lane) }));
     },
-    tasks: async signal => records.tasks(await productionSources.tasks(signal)).map(records.task),
+    tasks: async signal => records.taskRows(records.tasks(await productionSources.tasks(signal))),
     pipelines: async signal => records.lanes(await productionSources.pipelines(signal)).map(records.lane),
   };
 }

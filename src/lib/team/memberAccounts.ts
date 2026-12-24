@@ -25,6 +25,25 @@ export const AUTHORED = new Set(["report", "verdict", "stageReports", "decisionA
 /** Sentences the controller composes, some of them around an account. */
 export const CONTROLLER_TEXT = new Set(["stateDetail", "detail", "parkDetail", "summary", "error", "failure", "reason", "pendingReason", "outcome", "lastFailure", "lastWriterFailure"]);
 
+/** A field the member's record does not have. */
+const GONE = Symbol();
+
+/** `plain`: no rule here speaks of it. */
+interface Field { plain: boolean; id: boolean; ids: boolean; label: boolean; reset: boolean; authored: boolean; controller: boolean }
+const NAMED_HERE = new Set(["authCredentialBaseline", "targetId", "accountRef", "hold", "providerWait"]);
+const fields = new Map<string, Field>();
+/** What a field's name says, read once per name; a map keyed by ids has names without end. */
+function fieldOf(name: string): Field {
+  let field = fields.get(name);
+  if (!field) {
+    field = { plain: false, id: ACCOUNT_ID.test(name), ids: ACCOUNT_IDS.test(name), label: ACCOUNT_LABEL.test(name), reset: RESETS.has(name),
+      authored: AUTHORED.has(name), controller: CONTROLLER_TEXT.has(name) };
+    field.plain = !(field.id || field.ids || field.label || field.reset || field.authored || field.controller || NAMED_HERE.has(name));
+    if (fields.size < 4096 && /^[A-Za-z]+$/.test(name)) fields.set(name, field);
+  }
+  return field;
+}
+
 const engineOf = (row: Row): string | null => {
   // An answer about one conversation or seat speaks of that one's engine.
   for (const holder of [row, row.effectiveRole, row.sessionKey, row.role, row.conversation, row.seat] as (Row | null | undefined)[]) {
@@ -93,45 +112,69 @@ export function memberAccounts(project: string | null | undefined): MemberAccoun
     return out;
   };
 
+  /** One field as the member reads it, or GONE. `own` is the engine its row
+      speaks of, and `conceals` says that its reset times are another account's. */
+  const shown = (row: Row, key: string, field: Field, own: string | null, conceals: boolean): unknown => {
+    const item = row[key];
+    const hides = (id: unknown) => typeof id === "string" && !shows(own, id);
+    // A seat keeps a fingerprint of the login it started on; no member reads it.
+    if (key === "authCredentialBaseline") return GONE;
+    if (field.authored) return item;
+    // A reseat's answer names the account it chose as `targetId`.
+    if (key === "targetId" && "targetLabel" in row) return hides(item) ? null : item;
+    if (typeof item === "string") {
+      if (field.label) return named(own, item) ? item : GONE;
+      // The one id its readers take as text: they show no name for "".
+      if (field.id) return !hides(item) ? item : key === "targetAccountId" ? "" : null;
+      if (key === "accountRef") return item === "unknown" || !hides(item.replace(/^managed:/, "")) ? item : "unknown";
+      if (conceals && field.reset) return null;
+      return field.controller ? sentence(item, own) : item;
+    }
+    if (conceals && field.reset) return null;
+    if (Array.isArray(item) && field.ids) {
+      return item.filter(entry => typeof entry === "string" ? !hides(entry)
+        : !(entry && typeof entry === "object") || typeof (entry as Row).accountId !== "string"
+          || shows(engineOf(entry as Row) ?? own, (entry as Row).accountId as string)).map(entry => walk(entry, own, conceals));
+    }
+    if (key === "hold" && item && typeof item === "object" && hides((item as Row).accountId)) return GONE;
+    if (key === "providerWait" && item && typeof item === "object") {
+      const wait = item as Row;
+      const seen = walk(wait, own, conceals) as Row;
+      /* The provider's own refusal says when that account resets. */
+      const hidden = typeof wait.accountId === "string" ? hides(wait.accountId) : pool(own) === null;
+      return hidden && typeof wait.text === "string" ? { ...seen, text: (wait.condition as Row | undefined)?.label ?? "" } : seen;
+    }
+    return walk(item, own, conceals);
+  };
+  /* A part that names no account out of reach is handed on as it stands. */
   const walk = (value: unknown, engine: string | null, concealed: boolean): unknown => {
-    if (Array.isArray(value)) return value.map(item => walk(item, engine, concealed));
     if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      const seen = value.map(item => walk(item, engine, concealed));
+      return seen.some((item, at) => item !== value[at]) ? seen : value;
+    }
     const row = value as Row;
     const own = engineOf(row) ?? engine;
-    const ids = Object.keys(row).filter(key => ACCOUNT_ID.test(key));
-    const hides = (id: unknown) => typeof id === "string" && !shows(own, id);
-    const primary = row.accountId ?? ids.map(key => row[key]).find(id => typeof id === "string");
-    // A reset time belongs to the account beside it, else to the one around it.
-    const conceals = typeof primary === "string" ? hides(primary) : ids.length ? pool(own) === null : concealed;
-    const out: Row = {};
-    for (const [key, item] of Object.entries(row)) {
-      // A seat keeps a fingerprint of the login it started on; no member reads it.
-      if (key === "authCredentialBaseline") continue;
-      if (AUTHORED.has(key)) out[key] = item;
-      // A reseat's answer names the account it chose as `targetId`.
-      else if (key === "targetId" && "targetLabel" in row) out[key] = hides(item) ? null : item;
-      else if (typeof item === "string") {
-        if (ACCOUNT_LABEL.test(key)) { if (named(own, item)) out[key] = item; }
-        // The one id its readers take as text: they show no name for "".
-        else if (ACCOUNT_ID.test(key)) out[key] = !hides(item) ? item : key === "targetAccountId" ? "" : null;
-        else if (key === "accountRef") out[key] = item === "unknown" || !hides(item.replace(/^managed:/, "")) ? item : "unknown";
-        else if (conceals && RESETS.has(key)) out[key] = null;
-        else out[key] = CONTROLLER_TEXT.has(key) ? sentence(item, own) : item;
-      } else if (conceals && RESETS.has(key)) out[key] = null;
-      else if (Array.isArray(item) && ACCOUNT_IDS.test(key)) {
-        out[key] = item.filter(entry => typeof entry === "string" ? !hides(entry)
-          : !(entry && typeof entry === "object") || typeof (entry as Row).accountId !== "string"
-            || shows(engineOf(entry as Row) ?? own, (entry as Row).accountId as string)).map(entry => walk(entry, own, conceals));
-      } else if (key === "hold" && item && typeof item === "object" && hides((item as Row).accountId)) continue;
-      else if (key === "providerWait" && item && typeof item === "object") {
-        const wait = item as Row;
-        const seen = walk(wait, own, conceals) as Row;
-        /* The provider's own refusal says when that account resets. */
-        const hidden = typeof wait.accountId === "string" ? hides(wait.accountId) : pool(own) === null;
-        out[key] = hidden && typeof wait.text === "string" ? { ...seen, text: (wait.condition as Row | undefined)?.label ?? "" } : seen;
-      } else out[key] = walk(item, own, conceals);
+    const names = Object.keys(row);
+    let primary = row.accountId ?? null, lists = false;
+    for (const key of names) if (fieldOf(key).id) {
+      lists = true;
+      if (primary === null && typeof row[key] === "string") primary = row[key];
     }
-    return out;
+    // A reset time belongs to the account beside it, else to the one around it.
+    const conceals = typeof primary === "string" ? !shows(own, primary) : lists ? pool(own) === null : concealed;
+    let out: Row | null = null;
+    for (let at = 0; at < names.length; at++) {
+      const key = names[at]!, field = fieldOf(key);
+      const item = field.plain ? row[key] : shown(row, key, field, own, conceals);
+      const seen = field.plain && item && typeof item === "object" ? walk(item, own, conceals) : item;
+      if (out === null && seen !== row[key]) {
+        out = {};
+        for (let before = 0; before < at; before++) out[names[before]!] = row[names[before]!];
+      }
+      if (out !== null && seen !== GONE) out[key] = seen;
+    }
+    return out ?? value;
   };
   return { shows, sentence, project: (value, engine = null) => walk(value, engine, pool(engine) === null) as typeof value };
 }

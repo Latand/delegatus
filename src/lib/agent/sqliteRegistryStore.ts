@@ -3550,6 +3550,13 @@ export class SqliteAgentRegistryStore {
     return statement.get(...collections)?.seq ?? 0;
   }
 
+  /** Changes with every row that can place a conversation in a project; null
+      when the journal cannot say so. */
+  placementStamp(): string | null {
+    const newest = this.latestChangeIn(["conversations", "conversationAliases", "receipts", "entries"]);
+    return newest ? `${this.databaseReopens}:${newest}` : null;
+  }
+
   /** A monotone cursor for delivery compaction; unrelated registry rows do not
       make the expensive pass run again. */
   deliveryCompactionChangeId(): number {

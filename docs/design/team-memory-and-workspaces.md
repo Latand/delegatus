@@ -837,7 +837,13 @@ names: its creator, an author, a parent, a successor, a source, a membership.
 It knows a reference by its value: a conversation id, a transcript path,
 `spawn:<launch id>`, a launch or native session id, the id of a stored lane or
 task, a project key. The value counts alone, inside a composed key and inside a
-sentence, so a field added later is judged without being listed. A reference out
+sentence, so a field added later is judged without being listed. The projection
+is the last step of an answer: whatever a route joins from another store, such
+as a review form's summary, its rounds and who hid it, is joined first. An
+answer with many references resolves them over one view of the registry
+(`inOnePlacementView`), and places already read are kept until the registry
+changes. A member's board is projected in slices of about 5 ms, with other work
+let in between them, so a long board does not hold the event loop. A reference out
 of reach reads as null, a sentence loses the word that carries it, and an object
 that is nothing but the reference (a removed parent, a membership) is left out,
 so a row whose parent is out of reach draws as a root without the mark of a

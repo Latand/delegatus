@@ -1,5 +1,6 @@
 import type { FilesResponse } from "@/lib/types";
 import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
+import { inOnePlacementView } from "./conversationProjects";
 import { listedConversations, storedRecords, workspaceRecordsFor } from "./workspaceRecords";
 import { workspaceConversationResolver } from "./workspaceRoute";
 import type { workspaceScope } from "./workspaceAccess";
@@ -9,13 +10,49 @@ type Scope = ReturnType<typeof workspaceScope>;
 /** Explicit fields keep incidental installation metadata out of a member's board. */
 export function workspaceFiles(scope: Scope, source: FilesResponse): FilesResponse {
   if (scope.owner) return source;
+  return inOnePlacementView(() => {
+    const rows = memberFiles(scope, source);
+    for (;;) { const step = rows.next(); if (step.done) return step.value; }
+  });
+}
+
+/** How long one slice of a member's board may hold the event loop. */
+const SLICE_MS = 5;
+
+/** The same board, a slice at a time: everyone's requests, the owner's too,
+    wait on this process while a member's rows are read. */
+export async function workspaceFilesInSlices(scope: Scope, source: FilesResponse): Promise<FilesResponse> {
+  if (scope.owner) return source;
+  const rows = memberFiles(scope, source);
+  for (;;) {
+    const done = inOnePlacementView(() => {
+      const until = performance.now() + SLICE_MS;
+      do { const step = rows.next(); if (step.done) return step; } while (performance.now() < until);
+      return null;
+    });
+    if (done) return done.value;
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
+const ROWS_PER_STEP = 16;
+function* stepped<T, R>(rows: readonly T[], read: (row: T) => R): Generator<void, R[]> {
+  const seen: R[] = [];
+  for (const row of rows) {
+    seen.push(read(row));
+    if (seen.length % ROWS_PER_STEP === 0) yield;
+  }
+  return seen;
+}
+
+function* memberFiles(scope: Scope, source: FilesResponse): Generator<void, FilesResponse> {
   const allowed = (project: string | null | undefined) => scope.access(project) !== "none";
   const records = workspaceRecordsFor(scope, {
     // The payload leaves out hidden, closed and archived records.
     tasks: () => [...source.tasks, ...storedRecords.tasks()], lanes: () => [...source.pipelines, ...storedRecords.lanes()],
   });
   const placed = listedConversations(source.files);
-  const files = source.files.filter(row => allowed(row.project)).map(row => records.file(row, placed));
+  const files = yield* stepped(source.files.filter(row => allowed(row.project)), row => records.file(row, placed));
   const paths = new Set(files.map(row => row.path));
   const ids = new Set(files.flatMap(row => row.conversationId ? [row.conversationId] : []));
   const keyed = <T>(rows: Record<string, T> | undefined) => Object.fromEntries(Object.entries(rows ?? {}).filter(([project]) => allowed(project)));
@@ -31,13 +68,14 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
       }
     }
   }
-  const tasks = records.tasks(source.tasks).map(records.task);
+  const tasks = yield* stepped(records.tasks(source.tasks), records.task);
+  const pipelines = yield* stepped(records.lanes(source.pipelines), records.lane);
   const taskIds = new Set(tasks.map(row => row.id));
   return {
     files,
     tasks,
     flows: source.flows.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
-    pipelines: records.lanes(source.pipelines).map(records.lane),
+    pipelines,
     workflows: source.workflows.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
     projectCatalog,
     projectCwds: keyed(source.projectCwds),
@@ -68,7 +106,7 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
   const records = workspaceRecordsFor(scope);
   const seen = <T extends { conversationId: string }>(rows: readonly T[]): T[] => rows.filter(row => admitted.has(row.conversationId))
     .map(row => records.answer(projects.get(row.conversationId), row, { own: [row.conversationId] }));
-  return {
+  return inOnePlacementView(() => ({
     ...snapshot,
     sessions: seen(snapshot.sessions),
     attentions: seen(snapshot.attentions),
@@ -78,7 +116,7 @@ export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, 
     flows: snapshot.flows.filter(row => records.reads(row.value.project)).map(row => records.answer(row.value.project, row)),
     workflows: snapshot.workflows.filter(row => records.reads(row.value.project)).map(row => records.answer(row.value.project, row)),
     deployments: [],
-  };
+  }));
 }
 
 /** Reads one batch of live events for a caller: the event as they may see it,
