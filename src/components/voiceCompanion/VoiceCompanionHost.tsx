@@ -1,25 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
-import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { FailureToast, onDemand } from "@/components/onDemand/onDemand";
 import { useVoiceCompanionSettings } from "@/hooks/useVoiceCompanionSettings";
-import { useLocale } from "@/lib/i18n";
-import type { VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
-import { OfficialVoiceCompanionAdapter } from "@/lib/voiceCompanion/liveAdapter";
 
-import { COMPANION_HEAD, COMPANION_KEEP_OFF, COMPANION_OVER, COMPANION_PROTECT, COMPANION_ROWS, COMPANION_SETTINGS_EVENT, companionReserved, companionShellReady } from "./hostSurfaces";
-import { PhoneVoiceCompanion } from "./PhoneVoiceCompanion";
+import { COMPANION_SETTINGS_EVENT } from "./hostSurfaces";
 import { setPhoneVoiceAvailable, usePhoneVoice } from "./phoneVoiceStore";
-import { VoiceCompanion } from "./VoiceCompanion";
-import { VOICE_TIMERS_EVENT, VoiceTimerToasts } from "./VoiceTimerToasts";
-import { openVoiceCompanionSettings } from "./VoiceCompanionSetting";
+import { VoiceTimerToasts } from "./VoiceTimerToasts";
 
-/* The voice every mount talks through. The phone's rendered-evidence fixture puts a simulator here; no setting does. */
-let createAdapter: () => VoiceCompanionAdapter = () => new OfficialVoiceCompanionAdapter();
-export function setVoiceCompanionAdapterForTests(factory: (() => VoiceCompanionAdapter) | null) {
-  createAdapter = factory ?? (() => new OfficialVoiceCompanionAdapter());
-}
+export { setVoiceCompanionAdapterForTests } from "./adapterSource";
+
+/* The companion and the voice it talks through download once it is on. It opens
+   by itself, so nothing stands in for it meanwhile; only a failure shows. */
+const MountedCompanion = onDemand(() => import("./MountedCompanion").then((file) => file.MountedCompanion), FailureToast);
 
 /**
  * The voice companion on the shell (#2519). Off by default: nothing is
@@ -72,41 +66,4 @@ function PhoneCompanion(props: { project: string | null; keyMissing: boolean; ca
   }, [hidden, onSessionEnd]);
   if (hidden) return null;
   return <MountedCompanion {...props} mobile />;
-}
-
-function MountedCompanion({ project, mobile, keyMissing, capReached, onSessionEnd }: { project: string | null; mobile: boolean; keyMissing: boolean; capReached: boolean; onSessionEnd: () => Promise<void> }) {
-  const { locale } = useLocale();
-  const speech = locale === "uk" ? "uk" as const : "en" as const;
-  const seatRead = useOrchestratorSeat(project).status;
-  const seat = seatRead?.seat && seatRead.exists && seatRead.seat.conversationId ? seatRead.seat : null;
-  /* Unknown until the seat was read: nothing is said about an orchestrator that may well be there. */
-  const hasSeat = project === null || seatRead === null ? undefined : seat !== null;
-  const [adapter] = useState<VoiceCompanionAdapter>(() => createAdapter());
-  useEffect(() => { void adapter.setProject?.(project).catch(() => undefined); }, [adapter, project]);
-  /* The month's usage is read again when a conversation ends. */
-  useEffect(() => adapter.subscribe((event) => {
-    if (event.type !== "session.closed") return;
-    void onSessionEnd();
-    window.dispatchEvent(new Event(VOICE_TIMERS_EVENT));
-  }), [adapter, onSessionEnd]);
-  /* With no key it says that a key is needed, and with the cap reached that the month is spent, before any microphone or session. */
-  const preflight = useCallback(() => (keyMissing ? "NO_KEY" : capReached ? "CAP_REACHED" : null), [keyMissing, capReached]);
-  if (mobile) return <PhoneVoiceCompanion adapter={adapter} project={project} locale={speech} seat={hasSeat} preflight={preflight} onOpenSettings={openVoiceCompanionSettings} />;
-  return (
-    <VoiceCompanion
-      adapter={adapter}
-      project={project}
-      locale={speech}
-      seat={hasSeat}
-      preflight={preflight}
-      onOpenSettings={openVoiceCompanionSettings}
-      protect={COMPANION_PROTECT}
-      over={COMPANION_OVER}
-      keepOff={COMPANION_KEEP_OFF}
-      head={COMPANION_HEAD}
-      rows={COMPANION_ROWS}
-      reserve={companionReserved}
-      ready={companionShellReady}
-    />
-  );
 }

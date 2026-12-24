@@ -50,7 +50,7 @@ import { openProjectReviewHistory } from "./flows/ReviewHistory";
 import { isDirectReviewFlow } from "./flows/directReviewGroups";
 import { claimedReviewerDescendantPaths, isActiveFlow, resolveFlowMemberPaths } from "./flows/flowModel";
 import { compactPipelineArtifactPaths, compactPipelineLayoutFlows, createDraftPipeline, excludeCompactPipelineArtifacts, patchPipeline, pipelineFullPanePaths, pipelinesForProject, replaceCompactPipelineEphemeral, resolvePipelineMemberPaths, type PipelineDraftSource, type PipelineTemplate } from "./pipelines/pipelineModel";
-import { PipelineTemplatePicker } from "./pipelines/PipelineTemplatePicker";
+import { PipelineTemplatePicker } from "./onDemand/dialogs";
 import { createProjectDashboardDerivation } from "./projectDashboardDerivation";
 import { buildSubagentTrays, subagentTraySignature } from "./scheme/subagentTray";
 import type { SubagentTrayApi } from "./scheme/subagentTray";
@@ -117,7 +117,7 @@ import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
 import { ShareProjectRow } from "./links/ShareProjectRow";
-import { LearnedRulesRow } from "./roleMemory/LearnedRules";
+import { LearnedRulesRow } from "./roleMemory/rulesEntry";
 import { SoundToggle } from "./SoundToggle";
 import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggles, DashboardBar, type BarFitStep } from "./ProjectBar";
 

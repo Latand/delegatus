@@ -13,6 +13,26 @@ import configureNext from "../../next.config";
  */
 const LATE: Record<string, readonly string[]> = {
   languages: ["src/lib/i18n/en.ts", "src/lib/i18n/uk.ts"],
+  dialogs: [
+    "src/components/settings/SettingsWindow.tsx",
+    "src/components/onboarding/OnboardingDialog.tsx",
+    "src/components/selfUpdate/SelfUpdateDialog.tsx",
+    "src/components/roleMemory/LearnedRules.tsx",
+    "src/components/links/LinkedSettingsDialog.tsx",
+    "src/components/externalRelay/ExternalRelaySettingsDialog.tsx",
+    "src/components/externalRelay/ExternalRelaySection.tsx",
+    "src/components/AccountsPanel.tsx",
+    "src/components/prototypeReview/PrototypeReview.tsx",
+    "src/components/laneReview/LaneReviewSheet.tsx",
+    "src/components/laneReview/LaneReviewPhoneSheet.tsx",
+    "src/components/pipelines/PipelineTemplatePicker.tsx",
+  ],
+  voice: [
+    "src/components/voiceCompanion/VoiceCompanion.tsx",
+    "src/components/voiceCompanion/PhoneVoiceCompanion.tsx",
+    "src/lib/voiceCompanion/liveAdapter.ts",
+    "src/components/voice/VoicePipHost.tsx",
+  ],
 };
 
 const root = path.resolve(import.meta.dir, "../..");

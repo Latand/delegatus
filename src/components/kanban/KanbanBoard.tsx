@@ -82,7 +82,7 @@ import { pipelineTitle, stageNames } from "./PipelineSection";
 import { stageDraftKey, StageDrafts } from "./stageDrafts";
 import { StagesSheet, type SheetPane } from "./StagesSheet";
 import { StageDraftPanel } from "./StageDraft";
-import { LaneReviewSheet } from "@/components/laneReview/LaneReviewSheet";
+import { LaneReviewSheet } from "@/components/onDemand/dialogs";
 import { clipTitle, textField, withField } from "./taskText";
 import { BoardHistory, type HistoryEntry } from "./boardHistory";
 import { currentStageId, draftOutcome, pipelineActionOptions, pipelineEnded, shownAttempt, stageDraftable, stageNotStarted, type PipelineActionOption } from "./stagesModel";

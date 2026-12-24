@@ -460,7 +460,7 @@ test("the settings dialog explains what a relay is until one is paired, then ope
 });
 
 test("a refusal made by this install, or its own failure, never reads as the relay service's refusal", async () => {
-  const { relayErrorText } = await import("./ExternalRelaySection");
+  const { relayErrorText } = await import("./relayWords");
   const { translate } = await import("@/lib/i18n");
   for (const locale of ["en", "uk"] as const) {
     const t: TFunction = (key, params) => translate(locale, key, params);
@@ -621,7 +621,7 @@ test("a service that is not available over https yet reads as that, in English a
   expect(win.closed).toBe(true);
   expect(block.querySelector("[role=alert]")?.textContent).not.toMatch(/http_public|refused \(/);
   expect(knownButton(host)?.disabled).toBe(false);
-  const { relayErrorText } = await import("./ExternalRelaySection");
+  const { relayErrorText } = await import("./relayWords");
   const { translate } = await import("@/lib/i18n");
   expect(relayErrorText((key, params) => translate("uk", key, params), "http_public")).toBe("Сервіс поки що недоступний через захищене з’єднання. Спробуйте пізніше.");
 });

@@ -8,7 +8,6 @@ import { useLocale } from "@/lib/i18n";
 
 import { TrustedRequesterProposal } from "./TrustedRequesters";
 import { ExternalRelaySection } from "./ExternalRelaySection";
-import { OPEN_EXTERNAL_RELAY_SETTINGS_EVENT } from "./openExternalRelaySettings";
 
 /** The external relay's settings (docs/design/relay.md §B.9), in the shell the linked-installs settings use. */
 export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }: { onClose: () => void; proposal?: string; clearProposal?: () => void }) {
@@ -36,28 +35,4 @@ export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }
       </section>
     </div>
   );
-}
-
-export function ExternalRelaySettingsHost() {
-  const [open, setOpen] = useState(false);
-  const [proposal, setProposal] = useState<string>();
-  useEffect(() => {
-    const onOpen = () => setOpen(true);
-    const openProposal = () => {
-      const match = /^#relay-requester=([a-f0-9]{48})$/.exec(window.location.hash);
-      if (!match) return;
-      setProposal(match[1]);
-      setOpen(true);
-      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-    };
-    openProposal();
-    window.addEventListener(OPEN_EXTERNAL_RELAY_SETTINGS_EVENT, onOpen);
-    window.addEventListener("hashchange", openProposal);
-    return () => {
-      window.removeEventListener(OPEN_EXTERNAL_RELAY_SETTINGS_EVENT, onOpen);
-      window.removeEventListener("hashchange", openProposal);
-    };
-  }, []);
-  return open ? <ExternalRelaySettingsDialog proposal={proposal} clearProposal={() => setProposal(undefined)}
-    onClose={() => { setOpen(false); setProposal(undefined); }} /> : null;
 }

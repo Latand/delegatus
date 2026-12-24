@@ -1734,7 +1734,7 @@ async function openHostOnOrchestrator(read: () => Promise<Response>, status: "pe
   rolesBody = { roles: [] };
   answerAccounts({ claude: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, codex: { active: "default", cli: "found", accounts: [signedIn("default", "Main")] }, copilot: { active: "", accounts: [] } });
   onboardingRead = read;
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2552,7 +2552,7 @@ test("while the accounts are still being read the Accounts footer claims neither
 test("host: a first run opens the guide on its welcome, and the same guide opened by hand starts on Accounts", async () => {
   claudeSignedIn();
   onboardingRead = () => json({ marker: null, hostPlatform: "linux" });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2575,7 +2575,7 @@ test("host: a first run opens the guide on its welcome, and the same guide opene
 test("host: on a Windows host the Accounts rows read the system from the marker read", async () => {
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] }, copilot: { active: "", accounts: [] } });
   onboardingRead = () => json({ marker: null, hostPlatform: "win32" });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");
   document.body.appendChild(host);
@@ -2599,7 +2599,7 @@ test("host: on a Windows host the Accounts rows read the system from the marker 
 test("host: the WSL welcome and Accounts explain where to install and sign in in both languages", async () => {
   answerAccounts({ claude: { active: "", cli: "missing", accounts: [] }, codex: { active: "", cli: "missing", accounts: [] }, copilot: { active: "", accounts: [] } });
   onboardingRead = () => json({ marker: null, hostPlatform: "linux", hostWsl: true });
-  const { OnboardingHost } = await import("./OnboardingDialog");
+  const { OnboardingHost } = await import("./OnboardingHost");
   const { setLocale } = await import("@/lib/i18n");
   const { openOnboarding } = await import("./useOnboarding");
   const host = document.createElement("div");

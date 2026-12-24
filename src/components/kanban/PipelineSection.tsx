@@ -12,7 +12,7 @@ import { attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLab
 /* The stage-name rule lives beside `stageChipLabel` so the phone reads it
    without pulling a kanban component (#1865). */
 export { stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
-import { StageLessonLine } from "@/components/roleMemory/LearnedRules";
+import { StageLessonLine } from "@/components/roleMemory/rulesEntry";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import { pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { fmtAge } from "@/components/utils";

@@ -63,21 +63,20 @@ import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
 import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
-import { OnboardingHost } from "./onboarding/OnboardingDialog";
+import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
 import { useSelfUpdateFeed } from "./selfUpdate/useSelfUpdateFeed";
 import { openSelfUpdate } from "./selfUpdate/openSelfUpdate";
-import { SelfUpdateHost } from "./selfUpdate/SelfUpdateDialog";
+import { SelfUpdateHost } from "./selfUpdate/SelfUpdateHost";
 import { useDrainDecisionsLeaving } from "./selfUpdate/AutoDrainDecision";
-import { SettingsWindowHost } from "./settings/SettingsWindow";
+import { LateSettingsWindow } from "./settings/LateSettingsWindow";
 import { TelemetrySettingsHost } from "./telemetry/TelemetrySettings";
-import { LearnedRulesWindowHost } from "./roleMemory/LearnedRules";
-import { LinkedSettingsHost } from "./links/LinkedSettingsDialog";
-import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsDialog";
-import { VoiceBridgeRelayHost } from "./voice/VoiceBridgeRelayHost";
+import { LearnedRulesWindowHost } from "./roleMemory/rulesEntry";
+import { LinkedSettingsHost } from "./links/LinkedSettingsHost";
+import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsHost";
+import { LateCallHosts } from "./voice/LateCallHosts";
 import { VoiceComposerHost } from "./voice/VoiceComposerHost";
-import { VoicePipHost } from "./voice/VoicePipHost";
 import { VoiceCompanionHost } from "./voiceCompanion/VoiceCompanionHost";
 import { focusHandoffBus } from "./attention/focusHandoffBus";
 import { expandKanbanSeat } from "./kanban/kanbanSeatStore";
@@ -1985,18 +1984,17 @@ function ViewerApp() {
       <LinkedSettingsHost />
       <TelemetrySettingsHost />
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
-      <SettingsWindowHost project={project === OVERVIEW ? null : project} />
+      <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
       <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card
           because the card unmounts on board navigation while the call keeps
-          running. Renders nothing until a call starts. */}
-      <VoicePipHost mobile={isMobile} />
-      {/* #691 §4: the manager→call report relay, on its own mount because its
-          lifetime is the call's, never the floating window's. */}
-      <VoiceBridgeRelayHost />
+          running. With it, #691 §4: the manager→call report relay, on its own
+          mount because its lifetime is the call's, never the floating window's.
+          Neither is downloaded before a call starts. */}
+      <LateCallHosts mobile={isMobile} />
       {/* #691 hoist: the owner of every conversation card's composer machinery.
           Cards publish a place; the composer's lifetimes (dictation, attachment
           object URLs, outbox) live here and survive the card unmounting mid-call. */}

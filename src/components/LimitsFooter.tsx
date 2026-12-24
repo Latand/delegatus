@@ -9,7 +9,7 @@ import { type Locale, type TFunction, translate, useLocale } from "@/lib/i18n";
 import { LIMITS_FRESHNESS_S, quotaAsEngineLimits, quotaReadingFromAccountLimits, quotaReadingFromEngineLimits, reconcileQuotaReadings, type ReconciledQuota, weeklyQuota } from "@/lib/rateLimit";
 import { LIMITS_RATE_LIMITED_REASON, LIMITS_REAUTH_REQUIRED_REASON, type EngineLimits, type LimitsPayload, type LimitsProvenance, type LimitWindow } from "@/lib/types";
 
-import { AccountsPanel } from "./AccountsPanel";
+import { AccountsPanel } from "./onDemand/dialogs";
 import { AntigravityFooterRow } from "./AntigravityFooterRow";
 import { CopilotFooterRow } from "./CopilotFooterRow";
 import { BurndownPanel } from "./BurndownPanel";

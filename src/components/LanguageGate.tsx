@@ -2,8 +2,7 @@
 
 import type { ReactNode } from "react";
 
-import { Z } from "@/components/layers";
-import { LoadFailure } from "@/components/onDemand/LoadFailure";
+import { FailureToast } from "@/components/onDemand/onDemand";
 import { useLanguage } from "@/lib/i18n";
 
 /** Holds a page back until the reader's language is here, so its first words
@@ -15,10 +14,5 @@ export function LanguageGate({ children }: { children: ReactNode }) {
 /** Mounted once for every page: a language that did not download, on opening
     the page or on the switch, says so and is asked for again. */
 export function LanguageFailure() {
-  const { failure } = useLanguage();
-  return failure ? (
-    <div className={`fixed inset-x-0 top-16 ${Z.toast} px-4`}>
-      <LoadFailure failure={failure} className="shadow-2" />
-    </div>
-  ) : null;
+  return <FailureToast failure={useLanguage().failure} />;
 }

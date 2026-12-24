@@ -139,6 +139,8 @@ export function MobileSheet({
   const [expanded, setExpanded] = useState(false);
   const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressedAt = useRef<number | null>(null);
+  /* A sheet that replaces one of its own name (its frame, while it downloaded) is already up: it does not slide in again. */
+  const [arrives] = useState(() => typeof document === "undefined" || !document.querySelector(`[data-mobile2-sheet="${name}"]`));
   useModalLayer({ containerRef: sheetRef, onClose: onEscape ?? onClose });
   useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
   const detent: SheetDetent = expandable && expanded ? "expanded" : "collapsed";
@@ -285,7 +287,7 @@ export function MobileSheet({
         tabIndex={-1}
         data-mobile2-sheet={name}
         data-mobile2-detent={expandable ? detent : undefined}
-        className={`flex flex-col bg-raised shadow-2 outline-none transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.2,0,0,1)] starting:translate-y-6 starting:opacity-0 motion-reduce:transition-none ${
+        className={`flex flex-col bg-raised shadow-2 outline-none transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.2,0,0,1)] ${arrives ? "starting:translate-y-6 starting:opacity-0" : ""} motion-reduce:transition-none ${
           full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : "max-h-[88%] rounded-t-[16px]"
         } pb-[calc(6px+env(safe-area-inset-bottom))]`}
       >
