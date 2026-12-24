@@ -258,7 +258,7 @@ test("an edit to a stage that has not started yet is applied to its first attemp
 });
 
 test("after an engine override the board's projection, as the client patches it in, draws the new engine on an unlaunched stage and names it as next on a launched one", async () => {
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const { BoardEncoder } = await import("@/lib/boardEncoding");
   const { applyBoardDelta } = await import("@/lib/boardDelta");
   const { stageIdentity } = await import("@/components/kanban/stageIdentity");
@@ -268,7 +268,7 @@ test("after an engine override the board's projection, as the client patches it 
   /* The board read: the summary projection of every stored lane, encoded the
      way /api/files sends it, and the client's copy patched from the delta. */
   const encoder = new BoardEncoder();
-  const read = (at: number) => encoder.encode("summary", "epoch", { ...filesReadSummary([], loadPipelinesForProjection()), readProjection: "board-summary" }, at);
+  const read = (at: number) => encoder.encode("summary", "epoch", { ...boardSummaryLanes([], loadPipelinesForProjection()), readProjection: "board-summary" }, at);
   const before = read(1);
   const seen = JSON.parse(before.body) as Record<string, unknown>;
   const lane = (board: Record<string, unknown>) => (board.pipelines as Pipeline[]).find((pipeline) => pipeline.id === id)!;

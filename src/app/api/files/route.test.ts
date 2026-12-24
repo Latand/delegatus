@@ -118,7 +118,11 @@ beforeEach(() => {
   setFileCatalogMembershipProbeForTests(async () => null);
   setFilesResponseDependenciesForTests({
     loadFlows: () => flowsStore() as never,
-    loadPipelinesForProjection: () => pipelinesStore() as never,
+    loadPipelinesForProjection: onSource => {
+      const rows = pipelinesStore() as Pipeline[];
+      if (onSource) for (const row of rows) onSource(row);
+      return rows;
+    },
     loadArchivedPipelinesForOwnership: (ids) => archivedOwnershipStore(ids),
     filterPipelinesForFileScan: (pipelines: readonly Pipeline[]) => pipelineVisibility([...pipelines]) as Pipeline[],
     /* Frozen as production hands it out: the shared task list. A files read
@@ -1524,7 +1528,9 @@ test("production-sized SQLite registry answers cold and warm files probes beside
   /* Reported, never asserted: how fast a shared runner reads 18 000 rows says
      nothing about the route (#1761). */
   console.log(JSON.stringify({ probe: "production-sqlite-files", coldMs: Math.round(coldDuration), warmMs: Math.round(warmDuration) }));
-});
+  /* Seeding 18 000 rows and the writer child pass Bun's 5 s default on a
+     loaded runner, so the time is bounded like the file's other heavy cases. */
+}, 60_000);
 
 test("concurrent cold files reads share one scan and one projection", async () => {
   const registry = agentRegistry();
@@ -1904,8 +1910,9 @@ test("a fresh resource snapshot fences a pre-kill refresh before reading hosts",
     return payload;
   });
 
-  expect(filesFresh).toBeTrue();
+  // The system memory sample completes asynchronously before readFiles.
   for (let attempt = 0; attempt < 20 && scans < 2; attempt += 1) await Promise.resolve();
+  expect(filesFresh).toBeTrue();
   expect(scans).toBe(2);
   const payload = await payloadPromise;
   expect(resourceSettled).toBeTrue();
@@ -4101,7 +4108,7 @@ test("full and summary files representations never share ETags or cached bodies"
   expect((await fullAgain.json()).readProjection).toBeUndefined();
 });
 
-test("summary clears only attempt scaffolds while full reads retain frozen provenance", async () => {
+test("summary clears scaffolds and attempt bodies while full reads retain frozen provenance", async () => {
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
@@ -4122,7 +4129,12 @@ test("summary clears only attempt scaffolds while full reads retain frozen prove
     });
     const summary = await GET(request());
     const data = await summary.json();
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages);
+    /* The board summary (docs/design/board-cold-load-summary.md): stage
+       scaffolds have no browser reader, and an editable lane keeps its prompt. */
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    const { pipelineRevision } = await import("@/lib/pipelines/store");
+    expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
+    expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,
       effectiveRole: { ...full.pipelines[0].runs[0].attempts[0].effectiveRole, promptScaffold: null },
@@ -4472,7 +4484,7 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   scannedFiles = retainedHistory(200);
   const global = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
   const globalEtag = global.headers.get("etag")!;
-  expect(global.headers.get("vary")).toBe("accept-encoding, x-llv-files-delta, x-llv-board-protocol");
+  expect(global.headers.get("vary")).toBe("accept-encoding, cookie, authorization, sec-fetch-site, x-llv-files-delta, x-llv-board-protocol");
   const full = await GET(new Request("http://127.0.0.1/api/files"));
   const fullEtag = full.headers.get("etag")!;
   scannedFiles = retainedHistory(200, 9);
