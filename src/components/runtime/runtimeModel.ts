@@ -200,6 +200,8 @@ export interface AttentionRequest {
 }
 
 export interface RuntimeAttention {
+  answerDigest?: string;
+  requestBinding?: string;
   codexReceipt?: import("@/lib/runtime/codexRequestReceipt").CodexRequestReceipt;
   id: string;
   conversationId: string;
@@ -807,7 +809,10 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
       // Codex IDs include their owner and request identity. Once resolved,
       // a replay of that ID cannot reopen the operator's controls.
       if (att.codexReceipt && store.attentions[att.id]?.codexReceipt?.serverResolution) break;
-      writes.previousOwner = store.attentions[att.id]?.conversationId;
+      const prior = store.attentions[att.id];
+      if (prior?.state === "resolved" && prior.answerDigest && prior.requestBinding === att.requestBinding
+        && prior.conversationId === att.conversationId) break;
+      writes.previousOwner = prior?.conversationId;
       store.attentions = { ...store.attentions, [att.id]: att };
       updateSession(att.conversationId, revision, (s) =>
         s.attentionIds.includes(att.id) ? s : { ...s, attentionIds: [...s.attentionIds, att.id] },
@@ -815,15 +820,17 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
       break;
     }
     case "attention-resolved": {
-      const p = env.payload as { attentionId?: string; id?: string; conversationId?: string; state?: AttentionState; codexReceipt?: RuntimeAttention["codexReceipt"] };
+      const p = env.payload as { attentionId?: string; id?: string; conversationId?: string; state?: AttentionState; requestBinding?: string; answerDigest?: string; codexReceipt?: RuntimeAttention["codexReceipt"] };
       /* Engine-host projections carried the attention id only as `id` before
          #765; accept both so replayed ledger events still retire the card. */
       const attentionId = p.attentionId ?? p.id;
       if (!attentionId) break;
       const existing = store.attentions[attentionId];
+      if (existing && ((p.conversationId && p.conversationId !== existing.conversationId)
+        || (existing.requestBinding !== p.requestBinding && !(p.codexReceipt && !existing.requestBinding)))) break;
       if (existing) {
         writes.previousOwner = existing.conversationId;
-        store.attentions = { ...store.attentions, [attentionId]: { ...existing, state: p.state ?? "resolved", unowned: false, ...(p.codexReceipt ? { codexReceipt: p.codexReceipt } : {}) } };
+        store.attentions = { ...store.attentions, [attentionId]: { ...existing, state: p.state ?? "resolved", unowned: false, ...(p.answerDigest ? { answerDigest: p.answerDigest } : {}), ...(p.codexReceipt ? { codexReceipt: p.codexReceipt } : {}) } };
       }
       const convId = p.conversationId ?? existing?.conversationId;
       if (convId) {

@@ -1,3 +1,6 @@
+import type { AnswerDispatch } from "./engineHost";
+import { codexRequestDigest } from "./codexRequestReceipt";
+import { acpAnswerBinding } from "./answerBinding";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
 import { readNativePromptAnchor } from "@/lib/agentState/transcript";
@@ -364,7 +367,7 @@ export class CopilotAcpHost implements EngineHost {
   private readonly pending = new Map<number, PendingRequest>();
   /** Open `session/request_permission` requests by attention id, with the
       JSON-RPC id the answer has to carry. */
-  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject }>();
+  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject; requestBinding: string }>();
   /** Turns this host cancelled. A cancelled prompt answers `end_turn` in CLI
       1.0.87, so the host remembers the cancel instead of trusting the reply. */
   private readonly cancelledTurns = new Set<string>();
@@ -671,7 +674,7 @@ export class CopilotAcpHost implements EngineHost {
        session runs one turn, so every open request belongs to this one. */
     for (const [attentionId, open] of this.attentions) {
       this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "cancelled" } } });
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "turn-ended" });
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: open.requestBinding, resolution: "turn-ended" });
     }
     this.attentions.clear();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -694,7 +697,7 @@ export class CopilotAcpHost implements EngineHost {
   }
 
   /** Answers an open `session/request_permission` with the chosen option. */
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     const open = this.attentions.get(attentionRef);
     if (!open) throw new Error("Copilot attention is not open");
     const optionId = typeof value === "string"
@@ -712,9 +715,10 @@ export class CopilotAcpHost implements EngineHost {
     if (options.length > 0 && !options.some((option) => stringField(option, "optionId") === chosen)) {
       throw new Error("Copilot permission answer names an option the request did not offer");
     }
+    dispatch?.beforeWrite();
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
-    this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
+    this.emit({ kind: "attention-resolved", id: attentionRef, requestBinding: open.requestBinding, answerDigest: codexRequestDigest(value), resolution: "answered" });
   }
 
   async health(): Promise<HostState> { return this.currentState(); }
@@ -779,8 +783,8 @@ export class CopilotAcpHost implements EngineHost {
       return;
     }
     this.emit({ kind: "turn-ended", turnId: running.turnId, status });
-    for (const attentionId of this.attentions.keys()) {
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "turn-ended" });
+    for (const [attentionId, open] of this.attentions) {
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: open.requestBinding, resolution: "turn-ended" });
     }
     this.attentions.clear();
     this.emit({ kind: "session-status", status: "idle" });
@@ -813,6 +817,32 @@ export class CopilotAcpHost implements EngineHost {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: `stdio:${pid}` } : null };
+  }
+
+  republishAttention(id: string): void {
+    const open = this.attentions.get(id);
+    if (!open || !this.running) return;
+    const { request: params, requestBinding } = open;
+    const toolCall = record(params.toolCall);
+    this.emit({
+      kind: "attention",
+      id,
+      method: "session/request_permission",
+      requestBinding,
+      attention: {
+        /* `title` and `tool` are what the attention projection reads for
+           every engine; the raw ACP request stays beside them. */
+        ...(stringField(toolCall, "title") ? { title: stringField(toolCall, "title") } : {}),
+        ...(stringField(toolCall, "kind") ? { tool: stringField(toolCall, "kind") } : {}),
+        toolCall: params.toolCall ?? null,
+        options: params.options ?? [],
+        turnId: this.running?.turnId,
+      },
+    });
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    return this.attentions.get(id)?.requestBinding;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -856,11 +886,11 @@ export class CopilotAcpHost implements EngineHost {
       this.options.onEventCursorRecovery,
     );
     let restoredTurn: string | null = null;
-    const restoredAttention = new Set<string>();
+    const restoredAttention = new Map<string, string | undefined>();
     for (const event of stored) {
       if (event.kind === "turn-started") restoredTurn = event.turnId;
       if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
-      if (event.kind === "attention") restoredAttention.add(event.id);
+      if (event.kind === "attention") restoredAttention.set(event.id, event.requestBinding);
       if (event.kind === "attention-resolved") restoredAttention.delete(event.id);
       if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
         restoredTurn = null;
@@ -869,8 +899,8 @@ export class CopilotAcpHost implements EngineHost {
     }
     /* A turn the previous process left running died with that process. */
     if (restoredTurn) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
-    for (const attentionId of restoredAttention) {
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
+    for (const [attentionId, requestBinding] of restoredAttention) {
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding, resolution: "host-restarted" });
     }
   }
 
@@ -981,23 +1011,11 @@ export class CopilotAcpHost implements EngineHost {
         this.write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
         return;
       }
-      const attentionId = `copilot-permission:${String(id)}`;
-      this.attentions.set(attentionId, { rpcId: id, request: params });
+      const attentionId = `copilot-permission:${encodeURIComponent(this.identity.sessionId)}:${typeof id}:${String(id)}`;
       const toolCall = record(params.toolCall);
-      this.emit({
-        kind: "attention",
-        id: attentionId,
-        method: "session/request_permission",
-        attention: {
-          /* `title` and `tool` are what the attention projection reads for
-             every engine; the raw ACP request stays beside them. */
-          ...(stringField(toolCall, "title") ? { title: stringField(toolCall, "title") } : {}),
-          ...(stringField(toolCall, "kind") ? { tool: stringField(toolCall, "kind") } : {}),
-          toolCall: params.toolCall ?? null,
-          options: params.options ?? [],
-          turnId: this.running.turnId,
-        },
-      });
+      const requestBinding = acpAnswerBinding("copilot", this.identity.sessionId, id, this.running.turnId, stringField(toolCall, "toolCallId"), this.cursor + 1);
+      this.attentions.set(attentionId, { rpcId: id, request: params, requestBinding });
+      this.republishAttention(attentionId);
       return;
     }
     /* The client advertises no fs or terminal capability, so any other agent

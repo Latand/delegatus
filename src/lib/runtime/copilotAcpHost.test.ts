@@ -603,9 +603,37 @@ describe("CopilotAcpHost", () => {
     expect(await host.health()).toMatchObject({ status: "idle", pendingAttention: [], activeTurnRef: null });
     const events = (opts.eventStore as MemoryEventStore).events.get(child.sessionId)!;
     expect(events.filter((event) => event.kind === "attention-resolved")).toEqual([
-      expect.objectContaining({ id: "copilot-permission:9", resolution: "turn-ended" }),
+      expect.objectContaining({ id: `copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:9`, resolution: "turn-ended" }),
     ]);
     await host.release();
+  });
+
+  test("two sessions can answer the same native permission ID independently", async () => {
+    const hosts: CopilotAcpHost[] = [];
+    const children: FakeCopilot[] = [];
+    try {
+      for (const sessionId of ["permission-session-one", "permission-session-two"]) {
+        const child = new FakeCopilot();
+        child.sessionId = sessionId;
+        child.sessionNewResult = { sessionId };
+        const host = await CopilotAcpHost.start(options(child));
+        children.push(child);
+        hosts.push(host);
+        await host.send({ id: "turn-entry", text: "Open the request" });
+        await until(() => child.prompts.length === 1, "prompt");
+        child.send({ jsonrpc: "2.0", id: 1, method: "session/request_permission", params: {
+          sessionId, toolCall: {}, options: [{ optionId: "once", kind: "allow_once" }],
+        } });
+        await until(async () => (await host.health()).status === "attention", "permission");
+      }
+      const [first, second] = await Promise.all(hosts.map(async host => (await host.health()).pendingAttention[0]!));
+      expect(first).not.toBe(second);
+      await expect(hosts[1]!.answer(first!, "once")).rejects.toThrow("not open");
+      await hosts[0]!.answer(first!, "once");
+      expect((await hosts[1]!.health()).pendingAttention).toEqual([second!]);
+      await hosts[1]!.answer(second!, "once");
+      for (const child of children) expect(child.inputs.filter(frame => frame.id === 1 && "result" in frame)).toHaveLength(1);
+    } finally { for (const host of hosts) await host.release(); }
   });
 
   test("a permission request becomes attention and the answer carries the chosen option", async () => {
@@ -629,16 +657,28 @@ describe("CopilotAcpHost", () => {
     });
     await until(async () => (await host.health()).status === "attention", "attention");
     const state = await host.health();
-    expect(state.pendingAttention).toEqual(["copilot-permission:77"]);
-    await expect(host.answer("copilot-permission:77", { optionId: "not-offered" })).rejects.toThrow("did not offer");
-    await host.answer("copilot-permission:77", { decision: "accept" });
+    expect(state.pendingAttention).toEqual([`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`]);
+    await expect(host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`, { optionId: "not-offered" })).rejects.toThrow("did not offer");
+    const first = host.agentAttentionBinding(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`);
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    child.send({ jsonrpc: "2.0", id: 77, method: "session/request_permission", params: {
+      sessionId: child.sessionId, toolCall: { toolCallId: "second" }, options: [{ optionId: "allow_once", kind: "allow_once" }],
+    } });
+    await until(() => host.agentAttentionBinding(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`) !== first, "replacement");
+    await expect(host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`, { decision: "accept" }, {
+      operationId: "previous", eventSeq: 1, beforeWrite: () => {
+        if (host.agentAttentionBinding(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`) !== first) throw new Error("request changed");
+      },
+    })).rejects.toThrow("request changed");
+    expect(child.inputs.some(frame => frame.id === 77 && "result" in frame)).toBe(false);
+    await host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`, { decision: "accept" });
     expect(child.inputs.at(-1)).toEqual({ jsonrpc: "2.0", id: 77, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
     expect(await host.health()).toMatchObject({ status: "active", pendingAttention: [] });
     child.finishPrompt();
     await until(async () => (await host.health()).status === "idle", "idle");
     const events = (opts.eventStore as MemoryEventStore).events.get(child.sessionId)!;
     expect(events.find((event) => event.kind === "attention")).toMatchObject({
-      id: "copilot-permission:77",
+      id: `copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`,
       method: "session/request_permission",
       attention: { toolCall: { title: "echo hi", kind: "execute" } },
     });
@@ -657,7 +697,7 @@ describe("CopilotAcpHost", () => {
     child.finishPrompt("end_turn");
     await until(async () => (await host.health()).status === "idle", "idle");
     const events = (opts.eventStore as MemoryEventStore).events.get(child.sessionId)!;
-    expect(events.find((event) => event.kind === "attention-resolved")).toMatchObject({ id: "copilot-permission:5", resolution: "turn-ended" });
+    expect(events.find((event) => event.kind === "attention-resolved")).toMatchObject({ id: `copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:5`, resolution: "turn-ended" });
     await host.release();
   });
 
@@ -1057,8 +1097,8 @@ test("an owned Copilot permission holds silence until its answer", async () => {
       toolCall: {}, options: [{ optionId: "allow_once", kind: "allow_once" }] } });
     await Promise.resolve();
     now += 30 * 60_000; await deadline!();
-    expect(await host.health()).toMatchObject({ status: "attention", pendingAttention: ["copilot-permission:92"] });
-    await host.answer("copilot-permission:92", "allow_once");
+    expect(await host.health()).toMatchObject({ status: "attention", pendingAttention: [`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:92`] });
+    await host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:92`, "allow_once");
     now += 15 * 60_000 - 1; await deadline!();
     expect(await host.health()).toMatchObject({ status: "active" });
     now++; await deadline!();

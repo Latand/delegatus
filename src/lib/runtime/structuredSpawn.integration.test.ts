@@ -1,3 +1,4 @@
+import { projectEngineHostEvent } from "./engineHostEvents";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1511,6 +1512,13 @@ class RoundTripHost implements SpawnedStructuredHost {
     this.notify();
   }
 
+  agentAttentionBinding(id: string): string | undefined {
+    const event = this.events.findLast(event => event.kind === "attention" && event.id === id);
+    if (!this.pendingAttention.includes(id) || event?.kind !== "attention") return undefined;
+    const sessionId = "sessionId" in this.identity ? this.identity.sessionId : this.identity.threadId;
+    return projectEngineHostEvent("conversation", `${this.engine}:${sessionId}`, event)?.payload.requestBinding as string | undefined;
+  }
+
   ask(attentionId: string): void {
     this.status = "attention";
     this.pendingAttention = [attentionId];
@@ -1518,18 +1526,25 @@ class RoundTripHost implements SpawnedStructuredHost {
       kind: "attention",
       id: attentionId,
       method: this.engine === "codex" ? "item/tool/requestUserInput" : "control_request",
+      ...(this.engine === "claude" ? { requestBinding: "b".repeat(64) } : {}),
+      ...(this.engine === "codex" ? { codexReceipt: {
+        identity: { generation: "round-trip", threadId: "threadId" in this.identity ? this.identity.threadId : null,
+          turnId: this.activeTurnRef, itemId: "question", approvalId: null, requestId: attentionId, method: "item/tool/requestUserInput" },
+        receivedAt: "2026-07-14T12:00:00Z", requestDigest: "a".repeat(64),
+      } } : {}),
       attention: this.engine === "codex"
         ? { turnId: this.activeTurnRef, questions: [{ id: "scope", header: "Scope", question: "Continue?", options: [{ label: "Yes" }] }] }
-        : { tool_name: "AskUserQuestion", input: { questions: [{ header: "Scope", question: "Continue?", options: [{ label: "Yes" }] }] } },
+        : { tool_name: "AskUserQuestion", tool_use_id: "native-question", input: { questions: [{ header: "Scope", question: "Continue?", options: [{ label: "Yes" }] }] } },
     });
     this.notify();
   }
 
   async answer(attentionRef: string, value: unknown): Promise<void> {
+    const requestBinding = this.agentAttentionBinding(attentionRef);
     this.answers.push({ id: attentionRef, value });
     this.pendingAttention = [];
     this.status = this.activeTurnRef ? "active" : "idle";
-    this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
+    this.emit({ kind: "attention-resolved", id: attentionRef, requestBinding, resolution: "answered" });
     this.notify();
   }
 

@@ -2049,6 +2049,7 @@ test("answer and interrupt operations update projected attention and turn axes",
     kind: "attention",
     payload: {
       id: "attention-one",
+      requestBinding: "a".repeat(64),
       conversationId: "conv-one",
       kind: "question",
       state: "open",
@@ -2073,6 +2074,10 @@ test("answer and interrupt operations update projected attention and turn axes",
     idempotencyKey: "interrupt-one",
     turnId: "turn-one",
   });
+  for (const [conversationId, requestBinding] of [["conv-other", "a".repeat(64)], ["conv-one", "b".repeat(64)]]) {
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "attention-resolved",
+      payload: { id: "attention-one", conversationId, requestBinding, resolution: "answered" } });
+  }
   const snapshot = journal.snapshot();
   expect(snapshot.attentions[0]?.state).toBe("resolving");
   expect(snapshot.sessions[0]?.attentionIds).toEqual(["attention-one"]);
@@ -2097,11 +2102,22 @@ test("answer and interrupt operations update projected attention and turn axes",
     resolution: { option: "yes" },
   });
   expect(terminalAnswer.receipt.status).toBe("answered");
+  expect(journal.executeOperation({
+    kind: "answer", conversationId: "conv-one", attentionId: "attention-one",
+    operationId: "opposite", idempotencyKey: "opposite", resolution: { option: "no" },
+  }).receipt.status).toBe("rejected");
   expect(journal.effectBatch().some((effect) => effect.id === "effect:op-answer-two")).toBe(false);
   const completedDatabase = new Database(filename);
   const completedPayload = completedDatabase.query<{ payload_json: string }, [string]>("SELECT payload_json FROM outbox WHERE id = ?").get("effect:op-answer-one");
   completedDatabase.close();
   expect(completedPayload?.payload_json).toBe("{}");
+  journal.compact(0);
+  journal.append({ scope: runtimeScope("session", "conv-one"), kind: "attention",
+    payload: { id: "attention-one", conversationId: "conv-one", requestBinding: "b".repeat(64), state: "open" } });
+  expect(journal.executeOperation({ kind: "answer", conversationId: "conv-one", attentionId: "attention-one",
+    operationId: "op-answer-one", idempotencyKey: "answer-one", resolution: { option: "yes" } }))
+    .toMatchObject({ replayed: true, receipt: { status: "answered", requestBinding: "a".repeat(64) } });
+  expect(journal.effectBatch(100, ["runtime.answer-bound"])).toEqual([]);
   journal.close();
 });
 

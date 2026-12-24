@@ -34,6 +34,7 @@ export type ConversationActionRequest = {
   /** `permission`: the request to answer; the oldest pending one when absent.
       `answer`: the pending question or plan's id, required. */
   requestId?: string;
+  requestBinding?: string | null;
   /** `answer` only: the chosen options, a free answer, or a plan's approval. */
   answer?: NativeAnswerInput;
 };
@@ -172,7 +173,7 @@ export async function applyConversationAction(
       ...(request.action === "kill" && request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
       ...(request.action === "kill" && request.providerRecovery ? { providerRecovery: request.providerRecovery } : {}),
       ...(request.action === "kill" && request.admissionGuard ? { admissionGuard: request.admissionGuard } : {}),
-      ...(request.action === "permission" ? { decision: request.decision, requestId: request.requestId } : {}),
+      ...(request.action === "permission" ? { decision: request.decision, requestId: request.requestId, requestBinding: request.requestBinding } : {}),
     });
     if (structured) return structured;
   }
@@ -233,6 +234,7 @@ async function answerNativeQuestion(
         action: "answer",
         operationId: request.operationId,
         requestId,
+        ...(request.requestBinding !== undefined ? { requestBinding: request.requestBinding } : {}),
         resolution: answer.resolution,
         ...(request.actor ? { actor: request.actor } : {}),
       })

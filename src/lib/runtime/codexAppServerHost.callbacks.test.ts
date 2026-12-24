@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,7 @@ import { CodexAppServerHost } from "./codexAppServerHost";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { projectEngineHostEvent } from "./engineHostEvents";
 import { codexHostColumns } from "./registry";
+import { parseRuntimeCommand } from "./commands";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
 import { bindStructuredDeliveryQueue } from "./structuredDeliveryController";
@@ -74,16 +76,24 @@ describe("durable Codex callbacks", () => {
       // Restart the journal/controller while the callback owner survives.
       await bindStructuredDeliveryQueue([], { registry, client: null });
       journal.close();
+      const legacy = new Database(filename);
+      try {
+        legacy.query("UPDATE entities SET state_json = json_remove(state_json, '$.requestBinding') WHERE kind = 'attention' AND id = ?").run(id);
+      } finally { legacy.close(); }
       journal = new RuntimeJournal(filename, { structuredHosts: true });
+      expect(attention().requestBinding).toBe(host.agentAttentionBinding(id));
       await bindStructuredDeliveryQueue([{ key, host }], { registry, client });
       const restored = attention();
       expect(restored.id).toBe(id);
       const resolution = scenario === "long-label" ? questionsResolution(restored as RuntimeAttention, [[0]])
         : restored.request.protocol!.actions![scenario === "permission-scope" ? 1 : 0]!.response;
       expect(Buffer.byteLength(JSON.stringify(resolution))).toBeLessThan(256);
-      const command = { kind: "answer" as const, conversationId: conversation.id, attentionId: id, resolution,
-        operationId: "large-answer", idempotencyKey: "large-answer" };
-      expect(journal.executeOperation(command).receipt.status).toBe("pending");
+      expect(restored.requestBinding).toBe(host.agentAttentionBinding(id));
+      expect(restored.requestBinding).toMatch(/^[a-f0-9]{64}$/);
+      const command = parseRuntimeCommand("answer", { conversationId: conversation.id, attentionId: id, resolution,
+        requestBinding: restored.requestBinding, operationId: "large-answer", idempotencyKey: "large-answer" });
+      expect(journal.executeOperation(command).receipt).toMatchObject({ status: "pending", requestBinding: restored.requestBinding });
+      expect(journal.effectBatch(100, ["runtime.answer-bound"])[0]?.payload.requestBinding).toBe(restored.requestBinding);
       await kickStructuredDeliveryQueue();
       await waitForCondition(() => {
         const receipt = journal.operationResult("large-answer")?.receipt;
@@ -93,6 +103,7 @@ describe("durable Codex callbacks", () => {
       const writes = () => server.requests.filter(message => message.id === "large-request" && "result" in message);
       expect(writes()).toHaveLength(1);
       expect(writes()[0]!.result).toEqual(expected);
+      expect(journal.executeOperation(command)).toMatchObject({ replayed: true, receipt: { status: "answered" } });
       await host.answer(id, resolution);
       await host.answer(id, expected);
       expect(writes()).toHaveLength(1);
@@ -249,6 +260,8 @@ describe("durable Codex callbacks", () => {
     const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new FileRuntimeEventStore(metadataState), spawnProcess: fakeSpawn(server) });
     server.request("same-rpc", method, {});
     const id = (await host.health()).pendingAttention[0]!;
+    const binding = host.agentAttentionBinding(id);
+    expect(binding).toMatch(/^[a-f0-9]{64}$/);
     const pending = dispatched ? host.answer(id, response).catch(error => error as Error) : Promise.resolve(null);
     await host.release();
     if (dispatched) expect(await pending).toBeInstanceOf(Error);
@@ -261,10 +274,42 @@ describe("durable Codex callbacks", () => {
       successor.request("same-rpc", method, {});
       const newId = (await replacement.health()).pendingAttention.find(value => value !== id)!;
       expect(newId).toBeTruthy();
+      expect(replacement.agentAttentionBinding(id)).toBeUndefined();
+      expect(replacement.agentAttentionBinding(newId)).toMatch(/^[a-f0-9]{64}$/);
+      expect(replacement.agentAttentionBinding(newId)).not.toBe(binding);
+      expect(successor.requests.filter(message => message.id === "same-rpc" && "result" in message)).toEqual([]);
       await replacement.answer(newId, response);
       expect(successor.requests.filter(message => message.id === "same-rpc")).toHaveLength(1);
       expect(rows(new FileRuntimeEventStore(metadataState), thread).filter(event => event.kind === "attention-resolved" && event.id === id)).toHaveLength(0);
     } finally { await replacement.release(); }
+  });
+
+  test.each(["changed parameters", "changed identity"])("a conflicting callback blocks writes on the disputed RPC ID (%s)", async conflict => {
+    const server = new FakeAppServer("disputed-callback");
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server) });
+    try {
+      server.request(17, method, { approvalId: "first" });
+      const id = (await host.health()).pendingAttention[0]!;
+      expect(host.agentAttentionBinding(id)).toBeDefined();
+      server.request(17, method, conflict === "changed identity" ? { approvalId: "second" } : { approvalId: "first", command: "different" });
+      expect(host.agentAttentionBinding(id)).toBeUndefined();
+      await expect(host.answer(id, response)).rejects.toThrow("ambiguous");
+      expect(server.requests.filter(frame => frame.id === 17 && "result" in frame)).toEqual([]);
+    } finally { await host.release(); }
+  });
+
+  test("a pre-write deferral releases the dispatch receipt for the same callback", async () => {
+    const server = new FakeAppServer("deferred-callback");
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server) });
+    try {
+      server.request(18, method, {});
+      const id = (await host.health()).pendingAttention[0]!;
+      await expect(host.answer(id, response, { operationId: "answer", eventSeq: 1,
+        beforeWrite: () => { throw new Error("writer changed"); } })).rejects.toThrow("writer changed");
+      expect(server.requests.filter(frame => frame.id === 18 && "result" in frame)).toEqual([]);
+      await host.answer(id, response);
+      expect(server.requests.filter(frame => frame.id === 18 && "result" in frame)).toHaveLength(1);
+    } finally { await host.release(); }
   });
 
   test("malformed ingress is visible and cannot write a raw answer", async () => {

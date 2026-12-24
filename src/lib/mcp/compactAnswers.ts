@@ -334,7 +334,7 @@ function compactLivenessRow(row: AgentLivenessRecord) {
     ...(row.reason === "permission_request" && row.permission
       ? {
           reason: row.reason,
-          permission: { tool: row.permission.tool, command: row.permission.command, reason: row.permission.reason, since: row.permission.since },
+          permission: { requestId: row.permission.id, requestBinding: row.permission.requestBinding, tool: row.permission.tool, command: row.permission.command, reason: row.permission.reason, since: row.permission.since },
         }
       : row.reason === "question" && row.question
         ? { reason: row.reason, question: row.question }

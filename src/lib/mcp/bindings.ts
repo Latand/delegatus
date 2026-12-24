@@ -8310,9 +8310,10 @@ async function conversationAction(
     path: transcriptPath,
     action,
     ...(action === "speed" ? { serviceTier: args.serviceTier } : {}),
-    ...(action === "permission" ? { decision: text(args.decision), requestId: text(args.requestId) } : {}),
+    ...(action === "permission" ? { decision: text(args.decision), requestId: text(args.requestId), requestBinding: text(args.requestBinding) || null } : {}),
     ...(action === "answer" ? {
       requestId: text(args.requestId),
+      requestBinding: text(args.requestBinding) || null,
       answer: {
         ...(args.answers !== undefined ? { answers: args.answers } : {}),
         ...(args.text !== undefined ? { text: args.text } : {}),

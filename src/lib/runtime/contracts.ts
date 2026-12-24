@@ -248,6 +248,8 @@ export interface RuntimeAttentionRequest {
 }
 
 export interface RuntimeAttention {
+  answerDigest?: string;
+  requestBinding?: string;
   codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt;
   id: string;
   conversationId: string;
@@ -280,6 +282,9 @@ export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDelivery
 }
 
 export interface RuntimeOperationReceipt {
+  answerDigest?: string;
+  /** Provider callback selected in the admission transaction. */
+  requestBinding?: string;
   redirectedTo?: { operationId: string; conversationId: string };
   /** Exclusive automatic teardown authority, held until actuation ends. */
   retirementClaim?: RuntimeRetirementClaim | null;
@@ -616,6 +621,8 @@ export function runtimeCompactCapability(engine: RuntimeEngine): RuntimeControlC
 
 export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
+  /** When supplied by a card or checkpoint, the journal must see the same request. */
+  requestBinding?: string | null;
   attentionId: string;
   resolution: unknown;
 }
@@ -1240,7 +1247,7 @@ export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */
   keepAlive?: boolean;
   id: string;
-  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
+  method: "runtime-host-health" | "files-revision" | "session-read" | "launch-dispatch-evidence" | "startup-session-evidence" | "snapshot" | "events" | "wait" | "append" | "append-session-fenced" | "operation" | "command" | "guarded-command" | "bound-answer-command" | "staged-launch-command" | "operation-status" | "operation-delivery-action" | "operation-retry" | "effect-batch" | "operation-transition" | "operation-transition-pristine" | "operation-transition-pristine-recipient" | "operation-confirm-delivery" | "operation-projection-ack" | "producer-cursor" | "viewer-deployment-request" | "viewer-deployment-tracked" | "viewer-deployment-reconcile" | "viewer-deployment-read" | "viewer-deployment-list" | "viewer-deployment-find" | "viewer-deployment-cancel" | "mcp-health-probe-admission" | "native-queue-read" | "native-queue-transition" | "native-queue-settle-compacted";
   params?: Record<string, unknown>;
 }
 

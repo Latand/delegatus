@@ -6072,7 +6072,7 @@ describe("ClaudeStreamBrokerHost", () => {
         const queued = ids.map(id => admit(id));
         const written = users().length;
         if (pathway.startsWith("permission")) child.emitJson({ type: "control_request", request_id: `permission-${batch}`,
-          request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
+          request: { subtype: "can_use_tool", tool_use_id: `tool-${batch}`, tool_name: "Bash", input: { command: "true" } } });
         await queue.drain(); await queue.drain();
         // No native queue writes means early/coalesced echoes cannot be created.
         expect(users()).toHaveLength(written);
@@ -6934,9 +6934,9 @@ describe("ClaudeStreamBrokerHost", () => {
     expect(pending.providerRetry).toBeNull();
     expect(pending.pendingAttention).toEqual(["permission-safety", "question"]);
     /* The question is bound to the transcript tool use it answers; a permission is not. */
-    expect(pending.pendingToolUses).toEqual([{ id: "question", toolUseId: "toolu_question" }]);
+    expect(pending.pendingToolUses).toEqual([{ id: "question", toolUseId: "toolu_question", requestBinding: host.agentAttentionBinding("question") }]);
     expect(pending.pendingQuestions).toEqual([{
-      id: "question", toolUseId: "toolu_question", tool: "AskUserQuestion", questions: [{ prompt: "Continue?", options: [] }], since: expect.any(String),
+      id: "question", toolUseId: "toolu_question", requestBinding: host.agentAttentionBinding("question"), tool: "AskUserQuestion", questions: [{ prompt: "Continue?", options: [] }], since: expect.any(String),
     }]);
     // Exercise the production serializer and the reader used after a restart.
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-question-registry-"));
@@ -7010,6 +7010,78 @@ describe("ClaudeStreamBrokerHost", () => {
     });
     expect((await host.health()).pendingAttention).toEqual([]);
     await host.release();
+  });
+
+  test.each(["before write", "before confirmation"])("replacement %s retains its own Claude request", async phase => {
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const store = new MemoryEventStore();
+    const raise = (toolUseId: string) => child.emitJson({ type: "control_request", request_id: "route",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: toolUseId } });
+    const host = await ClaudeStreamBrokerHost.start({
+      cwd: "/repo", sessionId: FIXTURE_SESSION, readTranscript: () => [], deliveryLedger: ledger,
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(child, {}),
+      eventStore: { load: id => store.load(id), append: (id, event) => {
+        store.append(id, event);
+        if (phase === "before write" && event.kind === "attention" && event.answerDispatch && !event.answerDispatch.deferred) {
+          raise("second");
+        }
+      } },
+    });
+    try {
+      raise("first");
+      const admitted = host.agentAttentionBinding("route");
+      expect(admitted).toBeDefined();
+      const answered = host.answer("route", { behavior: "allow" }, {
+        operationId: "answer", eventSeq: 1, beforeWrite: () => {
+          if (host.agentAttentionBinding("route") !== admitted) throw new Error("request changed");
+        },
+      });
+      if (phase === "before write") await expect(answered).rejects.toThrow("request changed");
+      else {
+        raise("second");
+        child.emitJson({ type: "control_response", response: { subtype: "success", request_id: "route" } });
+        await expect(answered).rejects.toThrow("before confirming");
+      }
+      expect(host.agentAttentionBinding("route")).toBeDefined();
+      expect(host.agentAttentionBinding("route")).not.toBe(admitted);
+      expect(child.inputs.filter(frame => frame.type === "control_response")).toHaveLength(phase === "before write" ? 0 : 1);
+    } finally { await host.release(); }
+  });
+
+  test("a writer handoff after the dispatch marker permits one unchanged answer on adoption", async () => {
+    const ledger = new RecordingDeliveryLedger();
+    const store = new MemoryEventStore();
+    const start = (child: FakeClaude, adopt: boolean) => {
+      const options = { cwd: "/repo", sessionId: FIXTURE_SESSION, readTranscript: () => [], deliveryLedger: ledger,
+        eventStore: store, spawnProcess: fakeSpawn(child, {}),
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }) };
+      return adopt ? ClaudeStreamBrokerHost.adopt(FIXTURE_SESSION, options) : ClaudeStreamBrokerHost.start(options);
+    };
+    const request = { type: "control_request", request_id: "handoff",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "tool-first", input: {} } };
+    let child = new FakeClaude(ledger);
+    let host = await start(child, false);
+    try {
+      child.emitJson(request);
+      const binding = host.agentAttentionBinding("handoff");
+      let checks = 0;
+      const dispatch = { operationId: "answer", eventSeq: 1, beforeWrite: () => {
+        if (++checks === 2) throw new Error("writer changed");
+      } };
+      await expect(host.answer("handoff", { behavior: "allow" }, dispatch)).rejects.toThrow("writer changed");
+      expect(child.inputs.filter(frame => frame.type === "control_response")).toEqual([]);
+      await host.release();
+      child = new FakeClaude(ledger);
+      host = await start(child, true);
+      child.emitJson(request);
+      expect(host.agentAttentionBinding("handoff")).toBe(binding);
+      const written = host.answer("handoff", { behavior: "allow" }, dispatch);
+      child.emitJson({ type: "control_response", response: { subtype: "success", request_id: "handoff" } });
+      await written;
+      expect(child.inputs.filter(frame => frame.type === "control_response")).toHaveLength(1);
+    } finally { await host.release(); }
   });
 
   test("a turn ending retires the question it left unanswered (#765)", async () => {

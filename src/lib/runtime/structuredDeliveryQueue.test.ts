@@ -38,6 +38,7 @@ afterEach(() => {
  * port that cannot answer for one records: nothing to compare against, so the
  * row is never read as abandoned.
  */
+const requestBinding = "a".repeat(64);
 const deliveringOwner = expect.stringContaining("delivering-owner:");
 
 function idleState(sessionKey = "session-one"): HostState {
@@ -63,6 +64,7 @@ function host(send: (entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, a
     send,
     interrupt: async () => {},
     answer: async () => {},
+    agentAttentionBinding: () => requestBinding,
     health: async () => idleState(),
     release: async () => {},
   };
@@ -111,7 +113,7 @@ test.each(["current", "antigravity", "turn", "writer", "engine", "session", "att
     let sessionId = "session-one";
     const initialEngine = replacement === "antigravity" ? "antigravity" : "codex";
     let engine: "codex" | "claude" | "antigravity" = initialEngine;
-    let request = {};
+    let binding = requestBinding;
     const adapter = host(async (_entry, _dispatch, authorize) => {
       authorize?.();
       writes.push("send");
@@ -121,7 +123,7 @@ test.each(["current", "antigravity", "turn", "writer", "engine", "session", "att
     adapter.agentControlState = () => hostControlFactsFromHealth({
       ...idleState(sessionId), activeTurnRef: turn, status: "active",
     });
-    adapter.agentAttentionRequest = () => request;
+    adapter.agentAttentionBinding = () => binding;
     adapter.answer = async () => { writes.push("answer"); };
     adapter.interrupt = async () => { writes.push("interrupt"); };
     const accepted = replacement === "current" || replacement === "antigravity";
@@ -131,7 +133,7 @@ test.each(["current", "antigravity", "turn", "writer", "engine", "session", "att
       effects: async () => [{ id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
         payload: { operationId: "control", conversationId: "conversation-one",
           controlBinding: { engine: initialEngine, sessionId: "session-one", writerClaim: "writer:1" },
-          ...(answer ? { attentionId: "request-one", resolution: { behavior: "allow" } } : { turnId: "turn-one" }) } }],
+          ...(answer ? { requestBinding, attentionId: "request-one", resolution: { behavior: "allow" } } : { turnId: "turn-one" }) } }],
       status: async () => ({ status, revision: 1 }),
       currentHostClaim: () => writer,
       currentHostSessionKey: () => ({ engine, sessionId }),
@@ -149,7 +151,7 @@ test.each(["current", "antigravity", "turn", "writer", "engine", "session", "att
         if (replacement === "writer" || replacement === "engine" || replacement === "session") writer = "writer:2";
         if (replacement === "engine") engine = "claude";
         if (replacement === "session") sessionId = "session-two";
-        if (replacement === "attention") request = {};
+        if (replacement === "attention") binding = "b".repeat(64);
       },
     }, () => adapter);
 
@@ -201,7 +203,7 @@ test.each([
         id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
         payload: { operationId: "control", conversationId: "conversation-one",
           controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" },
-          ...(kind === "answer" ? { attentionId: "question-one", resolution } : { turnId: "turn-one" }) },
+          ...(kind === "answer" ? { requestBinding, attentionId: "question-one", resolution } : { turnId: "turn-one" }) },
       }],
       status: async () => ({ status: "pending", revision: 1 }),
       currentHostClaim: () => "writer:1",
@@ -369,7 +371,6 @@ for (const kind of ["interrupt", "answer"] as const) {
       let held = heldAtAdmission;
       let writer = "writer:1";
       let targetPending = true;
-      const request = {};
       const resolution = { behavior: "allow" };
       const writes: unknown[][] = [];
       const adapter = Object.assign(host(async () => { throw new Error("expected a control"); }), {
@@ -378,7 +379,7 @@ for (const kind of ["interrupt", "answer"] as const) {
           activeTurnRef: kind === "answer" || targetPending ? "turn-one" : null,
           pendingAttention: targetPending ? ["permission-one"] : [],
         }),
-        agentAttentionRequest: (id: string) => targetPending && id === "permission-one" ? request : undefined,
+        agentAttentionBinding: (id: string) => targetPending && id === "permission-one" ? requestBinding : undefined,
         interrupt: async (turnId: string) => { writes.push(["interrupt", turnId]); },
         answer: async (id: string, value: unknown) => { writes.push(["answer", id, value]); },
       });
@@ -388,7 +389,7 @@ for (const kind of ["interrupt", "answer"] as const) {
         activeTurnId: kind === "answer" || targetPending ? "turn-one" : null,
         writerClaim: writer, provenance: "structured", capabilities: { steer: true, structuredAttention: true },
       } });
-      const effects = () => journal.effectBatch(100, [`runtime.${kind}`]);
+      const effects = () => journal.effectBatch(100, [kind === "answer" ? "runtime.answer-bound" : "runtime.interrupt"]);
       const port: StructuredDeliveryQueuePort = {
         effects: async () => effects(),
         status: async id => journal.operationResult(id)?.receipt ?? null,
@@ -410,7 +411,7 @@ for (const kind of ["interrupt", "answer"] as const) {
       try {
         publishHost();
         journal.append({ scope: { type: "session", id: conversationId }, kind: "attention", payload: {
-          id: "permission-one", conversationId, kind: "question", state: "open", unowned: false,
+          id: "permission-one", requestBinding, conversationId, kind: "question", state: "open", unowned: false,
           createdAt: new Date().toISOString(), request: { question: { prompt: "Proceed?" } }, turnId: "turn-one",
         } });
         const command = { conversationId, operationId, idempotencyKey: operationId };
@@ -448,7 +449,7 @@ for (const kind of ["interrupt", "answer"] as const) {
         await successor.drain();
         expect(journal.operationResult(operationId)?.receipt).toMatchObject(pending
           ? { status: kind === "interrupt" ? "interrupted" : "answered" }
-          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "attention changed before dispatch" });
+          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "Answer was not delivered because the original request was withdrawn or replaced." });
         expect(writes).toEqual(!pending ? [] : kind === "interrupt"
           ? [["interrupt", "turn-one"]] : [["answer", "permission-one", resolution]]);
       } finally {
@@ -1407,6 +1408,7 @@ test("unrelated outbox effects cannot starve structured message delivery", async
        effect, so it cannot be starved by control traffic either. */
     "runtime.inject",
     "runtime.answer",
+    "runtime.answer-bound",
     "runtime.interrupt",
     "runtime.kill",
     "runtime.kill-boundary",
@@ -2466,7 +2468,7 @@ test("an answer reaches the host command channel before queued messages", async 
   const queue = new StructuredDeliveryQueue({
     effects: async () => [
       { id: "send", kind: "runtime.send", eventSeq: 1, payload: { operationId: "send", conversationId: "conversation-one", text: "resume" } },
-      { id: "answer", kind: "runtime.answer", eventSeq: 2, payload: { operationId: "answer", conversationId: "conversation-one", attentionId: "question-one", resolution: { answer: "yes" } } },
+      { id: "answer", kind: "runtime.answer", eventSeq: 2, payload: { operationId: "answer", conversationId: "conversation-one", attentionId: "question-one", requestBinding, resolution: { answer: "yes" } } },
     ],
     transition: async (operationId, status) => { transitions.push([operationId, status]); },
   }, () => target);
@@ -2569,21 +2571,20 @@ for (const kind of ["answer", "interrupt"] as const) {
       let pending = fence !== "gone";
       const transitions: string[] = [];
       const actuations: string[] = [];
-      const request = {};
       const adapter = host(async () => ({ outcome: "turn-started", turnId: "turn-next" }));
       adapter.agentControlState = () => hostControlFactsFromHealth({
         ...idleState(fence === "different session" ? "session-two" : "session-one"), status: "attention",
         activeTurnRef: pending || kind === "answer" ? "turn-one" : "turn-two",
         pendingAttention: pending ? ["permission-one"] : ["different-permission"],
       });
-      adapter.agentAttentionRequest = id => pending && id === "permission-one" ? request : undefined;
+      adapter.agentAttentionBinding = id => pending && id === "permission-one" ? requestBinding : undefined;
       adapter.answer = async id => { actuations.push(id); };
       adapter.interrupt = async id => { actuations.push(id); };
       const queue = new StructuredDeliveryQueue({
         effects: async () => [{
           id: "effect:control", kind: `runtime.${kind}`, eventSeq: 1,
           payload: { operationId: "control", conversationId: "conversation-one",
-            ...(kind === "answer" ? { attentionId: "permission-one", resolution: { behavior: "allow" } }
+            ...(kind === "answer" ? { ...(owner === "legacy" ? {} : { requestBinding }), attentionId: "permission-one", resolution: { behavior: "allow" } }
               : { turnId: "turn-one" }),
             ...(owner === "previous writer" ? {
               controlBinding: { engine: "codex", sessionId: "session-one", writerClaim: "writer:1" },
@@ -2611,9 +2612,9 @@ for (const kind of ["answer", "interrupt"] as const) {
         await queue.drain();
         expect(queue.lastTargetError("conversation-one")).toBeNull();
         const held = owner === "live writer" || owner === "unreadable writer";
-        const delivered = !held && fence === "pending";
+        const delivered = !held && fence === "pending" && (owner !== "legacy" || kind !== "answer");
         const completed = kind === "answer" ? "answered" : "interrupted";
-        const expected = held ? [] : fence === "pending" ? ["queued", "delivering", completed]
+        const expected = held ? [] : delivered ? ["queued", "delivering", completed]
           : fence === "gone during claim" ? ["queued", "delivering", "uncertain"]
           : fence === "gone while requeuing" || fence === "writer changes while requeuing"
             ? ["queued", "uncertain"] : ["uncertain"];
@@ -4203,6 +4204,7 @@ test("an unreadable host state after a failed control never issues the control a
       eventSeq: 61,
       payload: {
         operationId: "op-answer-unreadable",
+        requestBinding,
         conversationId: "conversation-one",
         attentionId: "question-one",
         resolution: { answer: "yes" },
@@ -4225,14 +4227,15 @@ test("an unreadable host state after a failed control never issues the control a
 });
 
 test("an unreadable host state issues no control at all", async () => {
-  /* The other half of the same call site: an answer and an interrupt are engine
-     writes, so a host whose state could not be read is not written to in the
-     first place, exactly as a message is not handed over on one. */
   const answers: string[] = [];
-  const transitions: Array<[string, string]> = [];
+  const transitions: Array<[string, string | null | undefined]> = [];
   const target = host(async () => ({ outcome: "turn-started", turnId: "turn-unused" }));
   target.answer = async (attentionId) => { answers.push(attentionId); };
-  target.health = async () => { throw new Error("structured host socket timed out"); };
+  let healthRead = false;
+  target.health = async () => {
+    healthRead = true;
+    throw new Error("structured host socket timed out");
+  };
   const queue = new StructuredDeliveryQueue({
     effects: async () => [{
       id: "effect:op-answer-unreadable-state",
@@ -4240,18 +4243,34 @@ test("an unreadable host state issues no control at all", async () => {
       eventSeq: 62,
       payload: {
         operationId: "op-answer-unreadable-state",
+        requestBinding,
         conversationId: "conversation-one",
         attentionId: "question-one",
         resolution: { answer: "yes" },
       },
     }],
-    transition: async (operationId, status) => { transitions.push([operationId, status]); },
+    transition: async (_id, status, details) => { transitions.push([status, details?.reason]); },
   }, () => target);
 
-  await queue.drain();
+  try {
+    await queue.drain();
+    expect(healthRead).toBe(true);
+    expect(answers).toEqual([]);
+    expect(transitions).toEqual([]);
 
-  expect(answers).toEqual([]);
-  expect(transitions).toEqual([]);
+    // The host recovers with a new request under the same routing ID.
+    target.agentAttentionBinding = id => id === "question-one" ? "b".repeat(64) : undefined;
+    target.health = async () => idleState();
+    await queue.drain();
+
+    expect(answers).toEqual([]);
+    expect(transitions).toEqual([
+      ["delivering", deliveringOwner],
+      ["failed", expect.stringContaining("withdrawn or replaced")],
+    ]);
+  } finally {
+    queue.retire();
+  }
 });
 
 test("unsupported active steering refuses before the Claude broker can write or interrupt", async () => {
@@ -4747,7 +4766,7 @@ test.each(["uncertain", "unavailable"] as const)("a %s Codex callback outcome is
   target.health = async () => ({ ...idleState(), ...(writes ? { status: "dead" as const } : {}) });
   const queue = new StructuredDeliveryQueue({
     effects: async () => terminal ? [] : [{ id: "effect:callback-loss", kind: "runtime.answer", eventSeq: 1, payload: {
-      operationId: "callback-loss", conversationId: "conversation-one", attentionId: "callback", resolution: { decision: "accept" },
+      operationId: "callback-loss", requestBinding, conversationId: "conversation-one", attentionId: "callback", resolution: { decision: "accept" },
     } }],
     transition: async (_id, status) => { transitions.push(status); if (status === "uncertain" || status === "failed") terminal = true; },
   }, () => target);

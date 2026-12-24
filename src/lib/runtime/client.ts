@@ -322,7 +322,8 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
       }
       return this.call("staged-launch-command", { command, admissionDeadline }, this.timeoutMs, undefined, false, authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
     }
-    return this.call(guarded ? "guarded-command" : "command", { command }, this.timeoutMs, undefined, false, authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
+    const method = command.kind === "answer" ? "bound-answer-command" : guarded ? "guarded-command" : "command";
+    return this.call(method, { command }, this.timeoutMs, undefined, false, authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
   }
   operationStatus(operationId: string, options: RuntimeReadOptions & { currentRetryLeaf?: boolean } = {}): Promise<RuntimeOperationResult | null> {
     return this.call("operation-status", {

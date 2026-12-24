@@ -94,7 +94,7 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
   const runtime = useRuntimeSession(conversationIdentity(file));
   /* The answer is drawn on its card at once, by attention id, until the host
      projects the resolution and the card leaves; a refusal takes it back. */
-  const [answered, setAnswered] = useState<Readonly<Record<string, string>>>({});
+  const [answered, setAnswered] = useState<Readonly<Record<string, { label: string; operationId: string }>>>({});
   const [error, setError] = useState<string | null>(null);
   /* Ids dismissed in this mount; the storage read below covers earlier ones. */
   const [dismissedIds, setDismissedIds] = useState<readonly string[]>([]);
@@ -111,18 +111,21 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
   const archived = isDeadHostSession(runtime);
 
   const answer = async (attention: RuntimeAttention, resolution: unknown, label: string) => {
-    if (answered[attention.id] !== undefined) return;
-    setAnswered((current) => ({ ...current, [attention.id]: label }));
+    const key = attention.requestBinding ?? attention.id;
+    if (answered[key] !== undefined) return;
+    const operationId = mintIdempotencyKey();
+    setAnswered((current) => ({ ...current, [key]: { label, operationId } }));
     setError(null);
     const result = await answerRuntime(
       runtime.session.conversationId,
       attention.id,
       resolution,
-      mintIdempotencyKey(),
+      operationId,
+      attention.requestBinding ?? null,
     );
-    if (result.ok) return;
-    setAnswered((current) => { const next = { ...current }; delete next[attention.id]; return next; });
-    setError(result.error ?? t("common.failedSend"));
+    if (result.ok && !["rejected", "failed", "uncertain"].includes(result.receipt?.status ?? "")) return;
+    setAnswered((current) => { const next = { ...current }; delete next[key]; return next; });
+    setError(result.receipt?.reason ?? result.error ?? t("common.failedSend"));
   };
   const optionLabel = (attention: RuntimeAttention, questionIndex: number, optionIndex: number) => {
     const questions = attention.request.questions ?? (attention.request.question ? [attention.request.question] : []);
@@ -139,6 +142,9 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
     rememberAttentionDismissed(browserStorage(), attention);
     setDismissedIds((current) => [...current, attention.id]);
   };
+  const submitted = new Set(Object.values(answered).map(value => value.operationId));
+  const failed = runtime.receipts.find(receipt => submitted.has(receipt.operationId) && ["failed", "rejected", "uncertain"].includes(receipt.status));
+  const failureReason = error ?? failed?.reason;
   const visible = runtime.attentions.filter((attention) =>
     !dismissedIds.includes(attention.id) && !isAttentionDismissed(browserStorage(), attention));
 
@@ -146,11 +152,11 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
     <>
       {visible.map((attention) => (
         <AttentionCard
-          key={attention.id}
+          key={attention.requestBinding ?? attention.id}
           attention={attention}
           archived={archived}
           busy={attention.state === "resolving"}
-          answered={answered[attention.id]}
+          answered={answered[attention.requestBinding ?? attention.id]?.label}
           onAction={!archived && !attention.unowned && attention.request.protocol?.actions
             ? (response, label) => void answer(attention, response, label) : undefined}
           onApprove={!archived && !attention.unowned && !attention.request.protocol?.actions && (attention.kind === "approval" || attention.kind === "permission")
@@ -169,7 +175,7 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
           onDismiss={!archived && attention.kind === "question" ? () => dismiss(attention) : undefined}
         />
       ))}
-      {error ? <div role="alert" className="my-2 text-[12px] font-semibold text-danger">{error}</div> : null}
+      {failureReason ? <div role="alert" className="my-2 text-[12px] font-semibold text-danger">{failureReason}</div> : null}
     </>
   );
 }

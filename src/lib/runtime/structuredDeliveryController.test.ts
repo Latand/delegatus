@@ -114,7 +114,7 @@ for (const kind of ["interrupt", "answer"] as const) test.each([
         capabilities: { steer: true, structuredAttention: true }, activeTurnId: turnId,
       } });
       f.journal.append({ scope, kind: "attention", payload: {
-        id: attentionId, conversationId: f.conversation.id, kind: "question", state: "open", unowned: false,
+        id: attentionId, requestBinding: "a".repeat(64), conversationId: f.conversation.id, kind: "question", state: "open", unowned: false,
         createdAt: observedAt, request: { question: { prompt: "Proceed?" } }, turnId,
       } });
       const operation = { operationId: kind, idempotencyKey: kind, conversationId: f.conversation.id };
@@ -122,7 +122,7 @@ for (const kind of ["interrupt", "answer"] as const) test.each([
         ? { ...operation, kind, attentionId, resolution: { behavior: "allow" } }
         : { ...operation, kind, turnId });
       expect(receipt.status).toBe("pending");
-      const effects = () => f.journal.effectBatch(100, [`runtime.${kind}`]);
+      const effects = () => f.journal.effectBatch(100, [kind === "answer" ? "runtime.answer-bound" : "runtime.interrupt"]);
       const pending = effects();
       expect(pending).toHaveLength(1);
 

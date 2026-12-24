@@ -362,6 +362,7 @@ const STRUCTURED_HOST_OPERATION_EFFECT_KINDS = [
   "runtime.inject",
   "runtime.interrupt",
   "runtime.answer",
+  "runtime.answer-bound",
   "runtime.spawn",
   "runtime.reconfigure",
   "runtime.compact",
