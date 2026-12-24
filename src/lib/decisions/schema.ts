@@ -32,7 +32,8 @@ export const OPERATOR_DECISION_PROJECTION_TRIGGERS = [
   "operator_decision_task_insert", "operator_decision_task_update", "operator_decision_task_replaced", "operator_decision_task_delete",
 ] as const;
 
-export const OPERATOR_DECISION_TABLES = ["operator_decisions", "operator_decision_revisions", "operator_decision_imports", "operator_decision_import_archive"] as const;
+export const OPERATOR_DECISION_TABLES = ["operator_decisions", "operator_decision_revisions", "operator_decision_imports", "operator_decision_import_archive",
+  "operator_orders", "operator_order_ended_notes"] as const;
 
 /** Source tags of revisions written by the import; the only rows a later
     import version may delete, after copying them to the archive table. */
@@ -309,6 +310,23 @@ export const operatorDecisionSchema = [
     archived_version INTEGER NOT NULL, kind TEXT NOT NULL, row_key TEXT NOT NULL,
     row_json TEXT NOT NULL, archived_at TEXT NOT NULL,
     PRIMARY KEY (archived_version, kind, row_key)
+  )`,
+  // §3.9: a chat decision that stands as an order, how far it reaches and how
+  // long it holds. Its words stay in the decision's revisions. An older
+  // release never reads these two tables and keeps their rows.
+  `CREATE TABLE IF NOT EXISTS operator_orders (
+    id TEXT PRIMARY KEY,
+    decision_id TEXT NOT NULL UNIQUE,
+    scope TEXT NOT NULL, project TEXT NOT NULL, task_id TEXT,
+    term TEXT NOT NULL, until TEXT,
+    about TEXT NOT NULL,
+    given_by TEXT NOT NULL, given_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    ended_at TEXT, ended_by TEXT, ended_by_decision TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS operator_orders_in_force ON operator_orders(scope, project) WHERE ended_at IS NULL`,
+  // The standing-note lines an order ended, so that a wrong ending can be undone by hand.
+  `CREATE TABLE IF NOT EXISTS operator_order_ended_notes (
+    decision_id TEXT NOT NULL, project TEXT NOT NULL, line TEXT NOT NULL, ended_at TEXT NOT NULL
   )`,
   // §3.4: a seat round projects when its decision time changes; a retry that
   // only re-attributes the saved answer keeps that time and adds nothing.

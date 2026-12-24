@@ -89,7 +89,7 @@ test("every mark of the previous release is carried with its time and author, al
     mark(1, 20, { kind: "operator" });
     mark(2, 21, { kind: "member", memberId: "m_fixture" });
     await startupImport(file);
-    const first = [[roundId(3), null], [roundId(2), { at: at(21), by: { kind: "member", memberId: "m_fixture" } }], [roundId(1), { at: at(20), by: { kind: "operator" } }]];
+    const first: ReturnType<typeof read> = [[roundId(3), null], [roundId(2), { at: at(21), by: { kind: "member", memberId: "m_fixture" } }], [roundId(1), { at: at(20), by: { kind: "operator" } }]];
     expect(read()).toEqual(first);
     // The previous release ran again and took a mark; the next start brings it over and repeats nothing.
     mark(3, 30, { kind: "member", memberId: "m_other" });
