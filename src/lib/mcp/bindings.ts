@@ -260,11 +260,13 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { changeRoleMapping, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { changeProjectRoleMapping, changeRoleMapping, loadRoleDefinitions, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { projectRoleRows } from "@/lib/roles/projectRows";
+import { plannedStagesNamingAnotherRuntime } from "@/lib/pipelines/tableRuntime";
 import { conversationRuntime } from "@/lib/agent/conversationRuntime";
 import type { RoleDefinition, RoleParameter } from "@/lib/roles/types";
 import { conversationAgentRole, isSpawnDeniedRole, readSpawnAdmissionFence, reviewerOriginSpawnGuidance, spawnTaskProjectError, type SpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
@@ -1725,7 +1727,7 @@ function validateExplicitMcpLaunchModel(args: McpToolArgs, fallbackRole?: string
   if (!model) return;
   if (args.engine !== undefined && args.engine !== "claude" && args.engine !== "codex" && args.engine !== "copilot" && args.engine !== "antigravity") return;
   const roleId = text(args.role) || fallbackRole;
-  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm }) : null;
+  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm, project: args.project, cwd: args.cwd }) : null;
   let engine: "claude" | "codex" | "copilot" | "antigravity" | null = null;
   if (args.engine === "claude" || args.engine === "codex" || args.engine === "copilot" || args.engine === "antigravity") engine = args.engine;
   else if (role?.ok && role.value) engine = role.value.config.engine;
@@ -1884,7 +1886,7 @@ export function requestAttentionOperationKey(clientRequestId: string): string {
 function refuseMcpSpawnSizing(args: McpToolArgs, dependencies: Pick<ViewerMcpDomainDependencies, "callerAttribution" | "attentionAuthority" | "registrySnapshot">): void {
   const roleId = text(args.role);
   const role = roleId
-    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort })
+    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd })
     : null;
   /* An unresolvable role is the route's to refuse, with its own words. */
   if (role && !role.ok) return;
@@ -1935,7 +1937,7 @@ function requireMcpDeployerConfirmation(args: McpToolArgs): void {
   if (text(args.role) !== "deployer") return;
   const role = resolveSpawnRole({
     role: "deployer", roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams,
-    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort,
+    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd,
   });
   if (!role.ok) throw new McpToolRefusal(role.error, { status: 400 });
 }
@@ -6137,6 +6139,10 @@ function seatTickFenceAnswer(project: string, wakeIntervalMs: number, now: numbe
  *   the launch catalogue, a shape the store would refuse, or a stale
  *   `expectedRevision`. The refusal names the valid choices, or carries the
  *   current registry, and nothing is written.
+ * - **Whose row.** With `project` the write sets or clears that project's own
+ *   rows, optionally until a date; without it, the machine's.
+ * - **What it does not reach.** A planned stage whose creator named a runtime
+ *   keeps it; the answer lists those stages for `override-stage`.
  * - **What is recorded.** Every write appends who wrote it and each row's before
  *   and after to `role-presets-audit.jsonl` beside role-presets.json.
  */
@@ -6157,12 +6163,16 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   if (args.overrides === undefined && args.workerLimit === undefined) {
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
+    if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
     const { own, counts } = workerContext();
     const stored = readWorkerLimits();
     const machine = effectiveWorkerLimit("");
     const project = own ? canonicalOrchestratorProject(own) : null;
-    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(), { detail }), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
+    const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
+    /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
+    const ownRows = !named && project ? projectRowsAnswer(project) : null;
+    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
       here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
       runningMachine: counts.machine, bounds: [1, 64],
@@ -6201,6 +6211,11 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     );
   }
 
+  if (args.until != null && (typeof args.until !== "string" || !Number.isFinite(Date.parse(args.until)))) throw new Error("until must be an ISO date and time, or null for no end");
+  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
+  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
+  if (project === null && args.until !== undefined) throw new Error("until ends a project's row; name the project");
+
   const confirmedAntigravity = args.confirmAntigravity;
   if (confirmedAntigravity !== undefined && (!Array.isArray(confirmedAntigravity) || confirmedAntigravity.some((row) => typeof row !== "string" || !row.trim() || row.length > 64))) {
     throw new Error("confirmAntigravity must be a list of row keys such as builder or builder:frontend");
@@ -6213,11 +6228,13 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   let change: RoleMappingChange;
   try {
-    change = changeRoleMapping(patch, {
+    const options = {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       writer: { actor, clientRequestId: text(args.clientRequestId) || null },
       ...(confirmedAntigravity !== undefined ? { confirmedAntigravity: confirmedAntigravity as string[] } : {}),
-    });
+    };
+    change = project === null ? changeRoleMapping(patch, options)
+      : changeProjectRoleMapping(project, patch, { ...options, until: args.until == null ? null : new Date(args.until as string).toISOString() });
   } catch (error) {
     if (error instanceof RoleStoreError || error instanceof FileTransactionBusyError) throw error;
     /* The store rolled the SQLite transaction back when the record failed. */
@@ -6226,6 +6243,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_audit_unavailable" },
     );
   }
+  if (change.state === "invalid") throw new McpToolRefusal(change.error, { code: "role_presets_invalid" });
   if (change.state === "antigravity_unconfirmed") {
     const named = change.rows.map((row) => row.row);
     throw new McpToolRefusal(
@@ -6239,14 +6257,50 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_stale_revision", ...roleRegistryAnswer(change.current, { detail: true }), choices: roleLaunchChoices() },
     );
   }
-  const rows: RoleMappingAuditRow[] = changedMappingRows(change.before.roles, change.merged);
+  const { rows } = change;
   return redactPayload({
     changed: rows.length > 0,
+    ...(project !== null ? { project, projectRows: change.after.projectRows ?? {} } : {}),
     revision: change.after.revision,
     previousRevision: change.before.revision,
     health: change.after.health,
     rows,
+    ...plannedStagesAnswer(new Set(Object.entries(patch).flatMap(([id, entry]) => [
+      ...(entry?.config !== undefined ? [id] : []), ...Object.keys(entry?.variants ?? {}).map((variant) => `${id}:${variant}`)])), project, dependencies),
   });
+}
+
+/** A project's own rows as an agent reads them. An unreadable file reads as unknown. */
+function projectRowsAnswer(project: string): Record<string, unknown> {
+  try {
+    return { project, rows: Object.fromEntries(Object.entries(projectRoleRows(project)).map(([row, { changedBy: _by, ...held }]) => [row, held])) };
+  } catch (error) {
+    return { project, rows: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const PLANNED_STAGES_SHOWN = 50;
+
+/** The planned stages a write does not reach, because their creator named
+    another runtime: override-stage changes each. The table is already written,
+    so a board that cannot be read is said here and refuses nothing. */
+function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, dependencies: ViewerMcpDomainDependencies): Record<string, unknown> {
+  if (!rows.size) return {};
+  try {
+    const pipelines = (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines)
+      .filter((pipeline) => project === null || canonicalProject(pipeline.project) === canonicalProject(project));
+    const tables = new Map<string, { roles: RoleDefinition[]; own: ReadonlySet<string> }>();
+    const stages = plannedStagesNamingAnotherRuntime(pipelines, rows, (laneProject, row) => {
+      const key = canonicalProject(laneProject);
+      if (!tables.has(key)) tables.set(key, { roles: loadRoleDefinitions(key), own: new Set(Object.keys(projectRoleRows(key))) });
+      const table = tables.get(key)!;
+      /* A machine row does not reach a project that holds its own. */
+      return project === null && table.own.has(row) ? null : roleMappingRow(table.roles, row);
+    });
+    return { plannedStages: stages.slice(0, PLANNED_STAGES_SHOWN), plannedStagesTotal: stages.length };
+  } catch (error) {
+    return { plannedStages: null, plannedStagesError: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**

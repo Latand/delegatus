@@ -1392,7 +1392,7 @@ browserTest("onboarding v2 roles step on a phone: one row per role and the More 
       return { id: rowId(row), engine: (row.variant ? role.variants![row.variant]! : role.config).engine, shipped: (row.variant ? role.shipped.variants![row.variant]! : role.shipped.config).engine };
     });
   };
-  const { base, stop } = await serveFixture({ "/api/roles": (request: Request) => request.method === "PUT" ? roles.PUT(new NextRequest(request)) : roles.GET() });
+  const { base, stop } = await serveFixture({ "/api/roles": (request: Request) => request.method === "PUT" ? roles.PUT(new NextRequest(request)) : roles.GET(new NextRequest(request)) });
   const sockets = ownedBrowserSocketEnvironment();
   const launched = await chromium.launchServer({ env: sockets.env, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"],
     ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) }).catch(error => {
