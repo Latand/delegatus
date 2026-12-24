@@ -215,15 +215,18 @@ import { mergeOnReviewEnabled } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
-import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
+import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge, type ExplicitMergeAdmission } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatIn, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
+  MergeAdmissionAudit,
   PatchPipelineRequest,
   Pipeline,
   PipelineBoundedWait,
@@ -326,6 +329,8 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
 /** What the pipeline reads of a conversation's interruption obligation: the
     continuation a Viewer release owes the turn it cut (#1835). */
 export type StageInterruption = Pick<InterruptionObligation, "state" | "recordedAt" | "resolvedAt">;
+
+type SeparateReviewSource = { project: string; build: string; path: string; engine: "claude" | "codex" };
 
 export interface PipelinePorts {
   executeProjectSetup?: import("./setupExecution").SetupExecution;
@@ -481,6 +486,7 @@ export interface PipelinePorts {
       merge is a tidy close, not an unreadable worktree. */
   worktreePresent(dir: string): boolean;
   conversationAgentActive(conversationId: string): Promise<boolean | null>;
+  separateReview?(conversationId: string): SeparateReviewSource | null;
   /** False means the durable registry has never registered this conversation. */
   conversationRegistered?(conversationId: string): boolean;
   /** The runtime a registered conversation runs on, null when unknown. The
@@ -2879,6 +2885,17 @@ export function defaultPipelinePorts(
         const liveness = await conversationTurnLiveness(registry, conversationId as ViewerConversationId, dependencies.liveness);
         return liveness?.state === "severed" ? "stalled" : null;
       } catch { return null; }
+    },
+    separateReview: conversationId => {
+      const file = registry.livenessConversationSnapshot(conversationId);
+      const conversation = file.conversations[conversationId as ViewerConversationId];
+      const edge = file.lineageEdges[conversationId];
+      const generation = conversation?.generations.at(-1);
+      if (!generation || !conversation || (conversation.engine !== "claude" && conversation.engine !== "codex")
+        || edge?.source !== "viewer-spawn" || edge.kind !== "review" || edge.role !== "reviewer"
+        || edge.childConversationId !== conversationId || !edge.reviewsConversationId || edge.reviewsConversationId === conversationId) return null;
+      const project = conversationProjectKey(conversation.projectOwnership, generation.launchProfile);
+      return project ? { project, build: edge.reviewsConversationId, path: generation.path, engine: conversation.engine } : null;
     },
     conversationRegistered: (conversationId) => conversationId.startsWith("conversation_")
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
@@ -18808,6 +18825,24 @@ async function applyPipelinePatch(
   const legacyAction = (pipeline: Pipeline | null) => hasRetiredStage(pipeline?.stages)
     && !["preview-legacy-review", "convert-legacy-review", "revert-legacy-review", "remove-stage", "attach-link", "detach-link"].includes(req.action);
   if (req.action !== "close" && legacyAction(await withViewerOperation("pipelines.revalidate", () => waitForStateLock("pipelines.retired-definition", () => findPipelineRecord(id))))) return STAGE_RETIREMENT;
+  // Read the native transcript outside the pipeline write lock. Recheck
+  // lineage, transcript identity, actor and publication inside the mutation.
+  if (req.admitBeforeSetting !== undefined && (req.action !== "retry-merge" || typeof req.admitBeforeSetting !== "boolean"))
+    return { error: "admitBeforeSetting requires retry-merge and a boolean", status: 400 };
+  let reviewProof: { source: SeparateReviewSource; evidence: StageTurnEvidence } | undefined;
+  if (req.reviewConversationId !== undefined) {
+    if (req.action !== "retry-merge" || typeof req.reviewConversationId !== "string" || !req.reviewConversationId.startsWith("conversation_"))
+      return { error: "reviewConversationId requires retry-merge and a reviewer conversation", status: 400 };
+    const lane = findPipelineRecord(id);
+    if (!lane || workspaceMemberId || !mergeRetryActor(lane, actor)) return { error: "only the project seat or operator may attach a review", status: 403 };
+    const source = ports.separateReview?.(req.reviewConversationId);
+    if (!source || source.project !== canonicalOrchestratorProject(lane.project) || !ports.sourcePathAllowed(source.path))
+      return { error: "no linked reviewer in this project", status: 409 };
+    const evidence = await ports.durableTurnEvidence(source.engine, source.path);
+    if (!evidence || evidence.turn !== "terminal" || evidence.terminalProviderMessage || !evidence.message)
+      return { error: "no terminal reviewer answer", status: 409 };
+    reviewProof = { source, evidence };
+  }
   let draftRepository: string | undefined;
   if (req.action === "update-draft" && typeof req.repoDir === "string" && req.repoDir.trim()) {
     const remote = (await ports.exec("git", ["remote", "get-url", "origin"], req.repoDir.trim()));
@@ -19196,7 +19231,28 @@ async function applyPipelinePatch(
       return result;
     }
     if (req.action === "retry-merge") {
-      const refused = retryMerge(pipeline, ports.now(), pipelines);
+      const explicit = req.admitBeforeSetting === true || !!reviewProof;
+      const by = explicit && !workspaceMemberId ? mergeRetryActor(pipeline, actor) : null;
+      if (explicit && !by) return { error: "only the project seat or operator may explicitly admit a merge", status: 403 };
+      if (explicit && pipeline.merge) return { error: "explicit admission requires a missing merge record", status: 409 };
+      const now = ports.now();
+      let review: MergeAdmissionAudit["review"];
+      if (reviewProof && req.reviewConversationId) {
+        const { source, evidence } = reviewProof;
+        const message = evidence.message!;
+        const lines = message.text.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const head = lines.at(-2)?.match(/^Reviewed head: ([0-9a-f]{40})$/i)?.[1];
+        if (!pipeline.delivery || source.project !== canonicalOrchestratorProject(pipeline.project)
+          || JSON.stringify(ports.separateReview?.(req.reviewConversationId)) !== JSON.stringify(source)
+          || evidence.snapshot?.path !== source.path || stageTurnEvidenceCurrent(evidence) !== true
+          || !head || head !== pipeline.lastPassedCommit || !/^Verdict: pass$/i.test(lines.at(-1) ?? "")
+          || lines.slice(0, -2).some(line => /^(?:[*_#]*\s*verdict\b|reviewed head:)/i.test(line))
+          || !(message.ts > 0 && message.ts <= Date.parse(now)))
+          return { error: "a current, unambiguous reviewer pass on this published head is required before admission", status: 409 };
+        review = { conversationId: req.reviewConversationId, buildConversationId: source.build,
+          at: new Date(message.ts).toISOString(), head, epoch: pipeline.delivery.epoch };
+      }
+      const refused = retryMerge(pipeline, now, pipelines, by ? { actor: by, review, admitBeforeSetting: req.admitBeforeSetting === true } : undefined);
       if (refused) return refused;
       await persist();
       return { pipeline };
@@ -20886,6 +20942,13 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
   report.notes = [...report.notes.filter(note => closeHostIdentity(note) !== closeHostIdentity(target)), { ...target, detail }];
 }
 
+function mergeRetryActor(lane: Pipeline, actor: PauseResumeActor | null): MergeAdmissionAudit["actor"] | null {
+  if (actor?.kind === "operator") return { kind: "operator" };
+  if (!actor?.conversationId) return null;
+  const { active } = orchestratorSeatSlotFor(canonicalOrchestratorProject(lane.project));
+  return active?.conversationId === actor.conversationId ? { kind: "seat", conversationId: actor.conversationId } : null;
+}
+
 /**
  * Try a stopped merge again (#2187 §4.6): the merge runner takes the lane back
  * into its repository's queue at its place in completion order. The head chain
@@ -20893,11 +20956,16 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
  * attempt is counted. Refused while the project's setting is off, because the
  * runner would cancel it again at once.
  */
-function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[], visited = new Set<string>()): PipelinePatchResult | null {
+function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[],
+  explicit?: ExplicitMergeAdmission, visited = new Set<string>()): PipelinePatchResult | null {
   if (visited.has(pipeline.id)) return { error: "refresh lineage contains a cycle", status: 409 };
   visited.add(pipeline.id);
   if (!pipeline.merge) {
-    const admission = mergeAdmission(pipeline, Date.parse(now));
+    const admission = mergeAdmission(pipeline, Date.parse(now), undefined, explicit);
+    if ("merge" in admission && admission.merge.explicitAdmission) {
+      const withdrawal = mergeWithdrawalReason(pipeline, indexMergeSuccessors(pipelines, true));
+      if (withdrawal) return { error: withdrawal, status: 409 };
+    }
     if ("reason" in admission) return { error: admission.reason, status: 409 };
     pipeline.merge = admission.merge;
     nudgeAutoMerge();
@@ -20922,7 +20990,7 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
       // Keep review authority on the successor's head. Retry its stopped or
       // missing record in this same transaction; a running merge only needs a nudge.
       if (!successor.merge || ["blocked", "cancelled", "refreshing"].includes(successor.merge.state)) {
-        const refused = retryMerge(successor, now, pipelines, visited);
+        const refused = retryMerge(successor, now, pipelines, undefined, visited);
         if (refused) return refused;
       }
       merge.state = successor.merge!.state === "merged" ? "refreshing" : successor.merge!.state;

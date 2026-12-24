@@ -1510,7 +1510,15 @@ export type PipelineRefresh = {
   pipelineId: string | null;
 };
 
+export type MergeAdmissionAudit = {
+  actor: { kind: "operator" } | { kind: "seat"; conversationId: string };
+  at: string;
+  beforeSetting: boolean;
+  review?: { conversationId: string; buildConversationId: string; head: string; at: string; epoch: number };
+};
+
 export type PipelineMerge = {
+  explicitAdmission?: MergeAdmissionAudit;
   /** No PR was created; landing is a guarded Git fast-forward of the exact
       reviewed publication and is confirmed from the remote base ref. */
   gitOnly?: true;
@@ -1641,6 +1649,8 @@ export const PIPELINE_ACTIONS = [
 export type PipelineAction = (typeof PIPELINE_ACTIONS)[number];
 
 export type PatchPipelineRequest = {
+  admitBeforeSetting?: boolean;
+  reviewConversationId?: string;
   repeatReason?: import("./accounting").RepeatReason;
   /** Required for resolve-decision, continue-review and accept-head, preserved as its durable receipt key. */
   clientRequestId?: string;
