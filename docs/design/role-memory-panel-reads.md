@@ -22,7 +22,7 @@ The cursor for active membership or versions becomes invalid when the underlying
 
 SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503 with `reason`, the error's code or text.
 
-A busy event loop delays a read without failing it. A read waits for its turns for up to 45 seconds, below the window's own 60. The `schedule` read may also spend at most five seconds in its own slices of about 8 ms each; turns held by other work do not count toward those five.
+A busy event loop delays a read without failing it. A read waits for its turns for up to 45 seconds, below the window's own 60. The `schedule` read may also spend at most five seconds in its own slices of about 8 ms each; turns held by other work do not count toward those five. Requests for the same project, under any alias, wait on one pending `schedule` read. A closed window ends its own wait, and the read stops when no window waits on it. At most 32 such reads run at once, one per project.
 
 ## The rules window
 

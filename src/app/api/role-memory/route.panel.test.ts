@@ -13,6 +13,7 @@ import { ROLE_PANEL_BYTES, ROLE_PANEL_RULE_IDS, type PanelActivePage, type Panel
 import { deleteRule, leaveLessons, projectView, recordLessonRequest, revertRule, roleMemoryCollection } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule, RoleMemoryScopeRow } from "@/lib/memory/roleTypes";
 import * as cooperative from "@/lib/cooperative";
+import * as currentDatabase from "@/lib/state/currentDatabase";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { readAttribution } from "@/lib/readAttribution";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
@@ -452,4 +453,157 @@ test("a loop held past five seconds as the pages are asked for cancels none of t
       expect([kind, (await answer).status]).toEqual([kind, 200]);
     }
   } finally { limits.mockRestore(); }
+});
+
+/** Three levels whose histories make each a read of several slices, with every
+ * connection this process opens to them counted. The caches and the long-lived
+ * readers are warm, so each later `change` costs one history read per level. */
+async function scheduleReads() {
+  const LEVELS = ["builder", "reviewer", "merger"].map(role => "role:" + PROJECT + ":" + role);
+  const memory = roleMemoryCollection(true)!;
+  let revision = 1024;
+  const change = () => {
+    revision++;
+    memory.boundedPatch(6, tx => {
+      LEVELS.forEach((key, index) => {
+        tx.put(rule(index + 1, key));
+        tx.put({ ...scope(key, [id(index + 1)]), revision,
+          history: range(revision, 1).map(revision => ({ revision, at: AT, by: "agent" as const, added: [id(index + 1)], merged: [], archived: [] })) });
+      });
+    });
+  };
+  change();
+  expect(persistProjectAliases([{ source: ALIAS, target: PROJECT, displayName: "Fixture" }])).toBe(true);
+  await json(await panel("schedule"));
+  const opened = { total: 0, open: 0 };
+  const original = currentDatabase.openCurrentDatabase;
+  const connections = spyOn(currentDatabase, "openCurrentDatabase").mockImplementation(((file: string, open: () => Database, options?: object) => original(file, () => {
+    const db = open(), close = db.close.bind(db);
+    opened.total++; opened.open++;
+    db.close = (...args) => { opened.open--; db.close = close; close(...args); };
+    return db;
+  }, options)) as typeof original);
+  const pending = (globalThis as typeof globalThis & { __llvCurationNextReads: Map<string, unknown> }).__llvCurationNextReads;
+  const ask = (signal?: AbortSignal, project = PROJECT) => GET(new NextRequest(request(project, "schedule"), { signal }));
+  return { levels: LEVELS.length, change, opened, pending, ask, restore: () => connections.mockRestore() };
+}
+/** Lets the pending reads take turns until one holds a history connection. */
+async function untilReading(opened: { open: number }) {
+  for (let turn = 0; turn < 1_000 && !opened.open; turn++) await new Promise(resolve => setTimeout(resolve, 0));
+  expect(opened.open).toBe(1);
+}
+
+test("simultaneous next-pass requests of one project, by any alias, share one read", async () => {
+  const { levels, change, opened, pending, ask, restore } = await scheduleReads();
+  try {
+    change();
+    await json(await ask());
+    expect(opened).toEqual({ total: levels, open: 0 });
+    change();
+    opened.total = 0;
+    const answers = range(8, 0).map(index => ask(undefined, index === 3 ? ALIAS : PROJECT));
+    expect(pending.size).toBe(1);
+    const bodies = await Promise.all(answers.map(async answer => json<{ nextAt: string | null }>(await answer)));
+    expect(bodies[0]!.nextAt).toMatch(/^\d{4}-.*Z$/);
+    expect(new Set(bodies.map(body => body.nextAt)).size).toBe(1);
+    expect(opened).toEqual({ total: levels, open: 0 });
+    expect(pending.size).toBe(0);
+  } finally { restore(); }
+});
+
+test("a next-pass request that leaves, the first one included, leaves the others their answer", async () => {
+  const { levels, change, opened, pending, ask, restore } = await scheduleReads();
+  try {
+    change();
+    const leaving = [new AbortController(), new AbortController()];
+    const answers = [ask(leaving[0]!.signal), ask(), ask(leaving[1]!.signal), ask(undefined, ALIAS)];
+    await untilReading(opened);
+    leaving[0]!.abort(new Error("the first window closed"));
+    leaving[1]!.abort(new Error("another window closed"));
+    expect(await reasonOf(await answers[0]!)).toEqual([503, "the first window closed"]);
+    expect(await reasonOf(await answers[2]!)).toEqual([503, "another window closed"]);
+    expect(pending.size).toBe(1);
+    await json(await answers[1]!);
+    await json(await answers[3]!);
+    expect(opened).toEqual({ total: levels, open: 0 });
+    expect(pending.size).toBe(0);
+  } finally { restore(); }
+});
+
+test("a next-pass read stops with its last request, and the next request starts a new one", async () => {
+  const { levels, change, opened, pending, ask, restore } = await scheduleReads();
+  try {
+    change();
+    const windows = range(3, 0).map(() => new AbortController());
+    const answers = windows.map(window => ask(window.signal));
+    await untilReading(opened);
+    const stopped = [...pending.values()][0];
+    for (const window of windows) window.abort(new Error("closed"));
+    // Gone at once: a request made in this same turn cannot join the stopped read.
+    expect(pending.size).toBe(0);
+    const next = ask();
+    expect(pending.size).toBe(1);
+    expect([...pending.values()][0]).not.toBe(stopped);
+    for (const answer of answers) expect(await reasonOf(await answer)).toEqual([503, "closed"]);
+    await json(await next);
+    expect(opened.open).toBe(0);
+    expect(pending.size).toBe(0);
+    /* With nobody else asking, the read ends before it reaches the other levels. */
+    change();
+    opened.total = 0;
+    const last = new AbortController(), answer = ask(last.signal);
+    await untilReading(opened);
+    last.abort(new Error("closed"));
+    expect((await answer).status).toBe(503);
+    for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(opened).toEqual({ total: 1, open: 0 });
+    expect(levels).toBeGreaterThan(1);
+    /* One that had left before it asked starts nothing. */
+    expect((await ask(AbortSignal.abort(new Error("closed")))).status).toBe(503);
+    expect(pending.size).toBe(0);
+    await json(await ask());
+  } finally { restore(); }
+});
+
+test("a finished or failed next-pass read is not answered from again", async () => {
+  const { levels, change, opened, pending, ask, restore } = await scheduleReads();
+  try {
+    change();
+    await json(await ask());
+    change();
+    opened.total = 0;
+    await json(await ask());
+    expect(opened).toEqual({ total: levels, open: 0 });
+    change();
+    const failing = spyOn(cooperative, "yieldToRuntime").mockRejectedValue(new Error("history read failed"));
+    try {
+      for (const answer of await Promise.all([ask(), ask(undefined, ALIAS)])) expect(await reasonOf(answer)).toEqual([503, "history read failed"]);
+    } finally { failing.mockRestore(); }
+    expect(opened.open).toBe(0);
+    expect(pending.size).toBe(0);
+    await json(await ask());
+  } finally { restore(); }
+});
+
+test("pending next-pass reads are capped across projects", async () => {
+  const { change, pending, ask, restore } = await scheduleReads();
+  try {
+    change();
+    /* Turns wait until every request is in. */
+    const original = cooperative.yieldToRuntime;
+    const gate = Promise.withResolvers<void>();
+    const held = spyOn(cooperative, "yieldToRuntime").mockImplementation(async signal => { await gate.promise; await original(signal); });
+    try {
+      const window = new AbortController();
+      const answer = ask(window.signal);
+      for (const index of range(31, 0)) pending.set("other-project-" + index, {});
+      expect(await reasonOf(await ask(undefined, FOREIGN))).toEqual([503, "too many curation status reads are pending"]);
+      const joined = ask(undefined, ALIAS);
+      gate.resolve();
+      expect((await answer).status).toBe(200);
+      expect((await joined).status).toBe(200);
+    } finally { held.mockRestore(); for (const index of range(31, 0)) pending.delete("other-project-" + index); }
+    expect(pending.size).toBe(0);
+    await json(await ask(undefined, FOREIGN));
+  } finally { restore(); }
 });

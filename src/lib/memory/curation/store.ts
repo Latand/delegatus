@@ -5,7 +5,7 @@ import { effectiveCurationSetting, readSeatTickSettings } from "@/lib/monitor/se
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
-import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { ROLE_IDS } from "@/lib/roles/types";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, roleScope } from "../roleStore";
@@ -379,7 +379,12 @@ type CurationSummary = { active: boolean; pressure: boolean; urgent: boolean; ne
 const shared = globalThis as typeof globalThis & {
   __llvCurationSummaries?: Map<string, { stamp: string; rowStamp: string; projectStamp: string; scopeKeys: string[]; sourceVersion: string; ruleKeys: string[]; summary: CurationSummary }>;
   __llvCurationSweep?: { stamp: string; pending: boolean; owners?: Map<string, boolean> };
+  __llvCurationNextReads?: Map<string, NextAtRead>;
 };
+/** One pending next-pass read and how many requests wait on it. */
+type NextAtRead = { answer: Promise<string | null>; controller: AbortController; readers: number };
+const MAX_NEXT_READS = 32;
+const nextReads = shared.__llvCurationNextReads ??= new Map();
 const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries", "memory/curation/store");
 function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
   const collection = roleMemoryCollection();
@@ -587,10 +592,41 @@ export async function curationStatusCooperatively(project: string, now = Date.no
 /** The time of the next pass, for the rules window. It is an estimate the
  * window asks for again once the rules moved, so one pass over the rows
  * answers it: every level as it stood when it was read. Restarting on each
- * write would never finish while agents keep leaving rules. */
+ * write would never finish while agents keep leaving rules.
+ *
+ * Every window of one project, under any of its aliases, waits on one pending
+ * read. A caller's signal ends that caller's wait only; the read itself stops
+ * when the last of them has left. */
 export async function curationNextAt(project: string, signal?: AbortSignal): Promise<string | null> {
-  const now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project)));
-  return (await curationReadCooperatively(() => curationStatusSteps(project, now, setting), signal, "memory.curation-status", true)).nextAt;
+  signal?.throwIfAborted();
+  const family = projectAliasKeys(project), canonical = family[0]!;
+  const setting = effectiveCurationSetting(readSeatTickSettings(canonical));
+  // The setting is an input of the answer, so a changed one is not answered from before.
+  const key = JSON.stringify([statePath("state.sqlite"), family, setting]);
+  let entry = nextReads.get(key);
+  if (!entry) {
+    if (nextReads.size >= MAX_NEXT_READS) throw Error("too many curation status reads are pending");
+    const now = Date.now(), controller = new AbortController();
+    const started: NextAtRead = entry = { readers: 0, controller, answer: curationReadCooperatively(
+      () => curationStatusSteps(canonical, now, setting), controller.signal, "memory.curation-status", true,
+    ).then(status => status.nextAt).finally(() => { if (nextReads.get(key) === started) nextReads.delete(key); }) };
+    nextReads.set(key, started);
+  }
+  const read = entry;
+  read.readers++;
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      signal?.removeEventListener("abort", cancelled);
+      if (--read.readers) return;
+      // Nobody waits any more. A request that comes now starts a new read.
+      if (nextReads.get(key) === read) nextReads.delete(key);
+      read.controller.abort();
+    };
+    const cancelled = () => { leave(); reject(signal!.reason); };
+    signal?.addEventListener("abort", cancelled, { once: true });
+    read.answer.then(value => { if (!signal?.aborted) { leave(); resolve(value); } },
+      error => { if (!signal?.aborted) { leave(); reject(error); } });
+  });
 }
 /** `asRead` accepts rows written during the read, and charges the five seconds
  * to the read's own slices: turns other work holds count toward the longer
