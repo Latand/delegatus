@@ -50,7 +50,7 @@ import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntim
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
-import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
+import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, SETUP_WRITER_BUSY, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
@@ -99,7 +99,7 @@ import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/mi
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
-import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, setupProcessesGone, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, structuredTreeExitConfirmed, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -137,7 +137,7 @@ import {
   type StructuredHostTerminationDependencies,
 } from "@/lib/runtime/structuredHostControl";
 import { redactBounded } from "@/lib/monitor/redact";
-import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { bootEpochProvesExit, captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -299,6 +299,7 @@ export type PipelineSpawnReceipt = PipelineStageSpawn & {
   staged?: boolean;
   /** Durable pre-dispatch failure with no host or conversation generation. */
   neverBegan?: boolean;
+  abandonedAdmission?: boolean;
   /** Exact pre-dispatch role-memory refusal, no user-authored transcript, and every recorded
       host owner proven gone by the registry evidence read. */
   roleMemoryRetrySafe?: boolean;
@@ -409,7 +410,7 @@ export interface PipelinePorts {
   /** Confirms both original runtime operations still belong to this launch.
       The eligibility callback is checked after each read, outside the pipeline lease. */
   originalLaunchOperations?(launchId: string, conversationId: string, eligible: () => boolean): Promise<"matched" | "rejected" | "conflict" | "unknown">;
-  failStageLaunch?(launchId: string, conversationId: string, reason: string): boolean;
+  failStageLaunch?(launchId: string, conversationId: string, reason: string, abandonedAdmission?: boolean): boolean;
   /** After identity-confirmed termination, fence the original first delivery. */
   failStoppedStageLaunch?(launchId: string, conversationId: string, reason: string, eligible: () => boolean,
     options?: { manualRetry?: boolean; retryClaimId?: string }): Promise<boolean>;
@@ -483,6 +484,9 @@ export interface PipelinePorts {
   conversationAgentActive(conversationId: string): Promise<boolean | null>;
   /** False means the durable registry has never registered this conversation. */
   conversationRegistered?(conversationId: string): boolean;
+  /** The missing proof that a failed launch left no process and no transcript,
+      null once proven, undefined while its transcript exists. */
+  transcriptlessLaunchRefusal?(launchId: string): string | null | undefined;
   /** The runtime a registered conversation runs on, null when unknown. The
       sizing rules judge the agent that briefed a launch by it
       (docs/design/model-sizing-tiers.md §2). */
@@ -1055,7 +1059,7 @@ async function spawnPipelineAgent(
       assertAdmissionCurrent();
       // A writer retry must recheck the drain before creating its receipt.
       if (activeDrain() && !registry.spawnReceiptForClientAttempt(input.clientAttemptId)) throw new PipelineAdmissionHeld();
-    }, { deadline });
+    }, { deadline, failOnWriterRefusal: true });
   if (begun.kind === "conflict") throw new Error("pipeline spawn attempt conflicts with its original request");
   try {
     await onReserved({
@@ -2084,6 +2088,55 @@ function stageLaunchGenerationMatches(receipt: RegistryFile["receipts"][string] 
   return !receipt?.retryClaim && stageLaunchGenerationIdentityMatches(receipt, generation, entry);
 }
 
+/**
+ * Proof that a failed structured launch left no process and no transcript.
+ * Null means proven, undefined means the transcript exists and its own idle
+ * rules apply, and a string names the proof that is missing.
+ */
+export function transcriptlessLaunchRefusal(file: RegistryFile, launchId: string): string | null | undefined {
+  const receipt = file.receipts[launchId];
+  if (!receipt) return "its spawn receipt is missing";
+  if (receipt.state !== "failed" && receipt.state !== "conflicted") return `its spawn receipt is still ${receipt.state}`;
+  if (receipt.transport !== "structured" || receipt.purpose !== "launch" || receipt.pane || receipt.verifiedHost) {
+    return "its receipt does not name a structured stage launch";
+  }
+  const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
+  const generations = conversation?.generations ?? [];
+  for (const pathname of new Set([receipt.artifactPath, ...generations.map(generation => generation.path)])) {
+    const stamp = stageArtifactStamp(pathname);
+    if (stamp === undefined) return "its staged transcript could not be read";
+    if (stamp !== null) return undefined;
+  }
+  if (!receipt.key || !receipt.artifactPath) {
+    return !generations.length && failedUnstagedLaunchSetup(receipt) ? null : "the exit of its setup process tree is not confirmed";
+  }
+  if (!absentStagedTranscriptAllowed(receipt.artifactPath)) return "the absence of its staged transcript could not be verified";
+  const entry = file.entries[sessionKeyId(receipt.key)];
+  const generation = generations.at(-1);
+  if (!entry || generations.length !== 1 || generation!.id !== receipt.key.sessionId
+    || !stageLaunchGenerationIdentityMatches(receipt, { engine: conversation!.engine, path: generation!.path }, entry)) {
+    return "its registry row no longer matches the launch";
+  }
+  const running = recordedHostTreeStillRunning(entry);
+  if (running) return running;
+  if (entry.status !== "dead" && entry.status !== "unhosted" || entry.claimOwner || entry.pendingAction) return "its host is not recorded as stopped";
+  const host = entry.structuredHost;
+  if (host?.scope || host?.memory?.unit || host?.signalDomain && host.signalDomain.retired !== true) return "the process scope of its host is not released";
+  const exited = entry.hostExitProcess;
+  if (!exited) return "no exited host process is recorded for it";
+  if ([exited, ...(entry.pendingHostExits ?? []).map(exit => exit.process)].some(identity => processIdentityMayRun(identity))) {
+    return `its host process ${exited.pid} is not proven exited`;
+  }
+  // A reboot ends every process of the launch. Otherwise a stop must have
+  // captured the tree of this exact root and confirmed that none of it
+  // remained; an empty survivor list alone does not say so.
+  if (bootEpochProvesExit(exited.bootEpoch, systemBootEpoch())) return null;
+  if (!structuredTreeExitConfirmed(entry)) return "the exit of its whole process tree was never confirmed";
+  const setup = receipt.hostSetup;
+  return setup && (setup.cleanupIncomplete || setup.cleanupTreeUnverified || !setupProcessesGone(setup))
+    ? "the exit of its setup process tree is not confirmed" : null;
+}
+
 export function defaultPipelinePorts(
   dependencies: { liveness?: TurnLivenessDependencies; termination?: StructuredHostTerminationDependencies;
     spawnRecoveryClient?: () => RuntimeHostClient | null;
@@ -2336,6 +2389,7 @@ export function defaultPipelinePorts(
         accountId: receipt.accountId,
         error: receipt.error,
         staged: receipt.key !== null,
+        abandonedAdmission: registry.abandonedStageAdmission(receipt) && !evidence.generation,
         neverBegan: receipt.state === "failed" && !receipt.rejection
           && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
@@ -2404,7 +2458,7 @@ export function defaultPipelinePorts(
       if (message.receipt.status === "rejected" || message.receipt.status === "failed") return "rejected";
       return eligible() ? "matched" : "unknown";
     }),
-    failStageLaunch: (launchId, conversationId, reason) => {
+    failStageLaunch: (launchId, conversationId, reason, abandonedAdmission) => {
       // Refresh at the write boundary: a receipt that published meanwhile wins.
       const receipt = registry.readOnlySnapshot().receipts[launchId];
       if (!receipt || receipt.conversationId !== conversationId
@@ -2417,7 +2471,7 @@ export function defaultPipelinePorts(
       /* The engine's tick is synchronous here: a non-waiting write, and a
          lock held elsewhere answers false, which the next tick asks again
          (docs/design/delivery-progress-and-drain.md, C5). */
-      const failed = registry.failNeverStartedStageSpawnNow(launchId, conversationId, reason);
+      const failed = registry.failNeverStartedStageSpawnNow(launchId, conversationId, reason, abandonedAdmission);
       invalidateRegistryProjection();
       return failed;
     },
@@ -2522,7 +2576,7 @@ export function defaultPipelinePorts(
         !signal.aborted && eligible() && custody(current) === custody(before)
           && unstartedStageLaunchRefusal(currentFile, current, failure, true) === null;
       if (before.state === "starting") {
-        // End admission before releasing the dead owner's lease. A restart
+        // End admission before releasing the owner's lease. A restart
         // after this write can still reconcile setup on the failed receipt.
         const failed = await registry.failStructuredSpawnOffLoop(launchId, failure, { announce: false,
           recoveryFence: safe });
@@ -2534,11 +2588,13 @@ export function defaultPipelinePorts(
       if (owner) {
         // The interrupted owner could not write its cleanup receipt. Record
         // the proven exit while holding the same writer as the ownership release.
+        // The failed receipt already refuses any later exec permit.
         const reconciled = await registry.deliveryWriteBatchOrBusy({ label: "pipeline.setup-recovery", operationId: launchId }, () => {
           const currentFile = registry.readOnlySnapshot();
           const current = currentFile.receipts[launchId];
           if (!current || !safe(currentFile, current)) return false;
-          if (current.hostSetup && !current.hostSetup.cleanupConfirmed) registry.confirmStructuredHostSetupCleanup(launchId, owner);
+          if (current.hostSetup && !current.hostSetup.cleanupConfirmed
+            && !registry.confirmStructuredHostSetupCleanup(launchId, owner)) return false;
           return registry.releaseStructuredSpawnAdmissionOwner(launchId, owner).released;
         });
         if (!reconciled) return "the original setup reservation or its ownership changed";
@@ -2880,6 +2936,7 @@ export function defaultPipelinePorts(
         return liveness?.state === "severed" ? "stalled" : null;
       } catch { return null; }
     },
+    transcriptlessLaunchRefusal: launchId => transcriptlessLaunchRefusal(registry.readOnlySnapshot(), launchId),
     conversationRegistered: (conversationId) => conversationId.startsWith("conversation_")
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
@@ -3313,8 +3370,12 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
   }
   const cutFailure = interruptedStageLaunchFailure(attempt.error, pipeline.stateDetail);
   const originalLaunch = bound && attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
+  // An earlier refused retry replaced the writer failure on the attempt with
+  // its own reason. The receipt and the runtime journal still have to prove it.
+  const lostCut = !cutFailure && originalLaunch?.state === "starting"
+    && attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:") === true;
   const interrupted = interruptedStageLaunch(originalLaunch?.error ?? "")
-    || originalLaunch?.state === "starting" && cutFailure !== null;
+    || originalLaunch?.state === "starting" && (cutFailure !== null || lostCut);
   if (interrupted && (attempt.sessionId || attempt.agentPath || attempt.paneId || attempt.activation || attempt.historical
     || openRuntimeSwitch(attempt) || attempt.cloud)) {
     return "stage launch recovery cannot prove no dispatch began: the attempt retains session, transcript or execution evidence";
@@ -3384,7 +3445,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
   try {
     const registry = agentRegistry();
     const original = bound && attempt.launchId ? registry.spawnReceipt(attempt.launchId) : null;
-    const interruption = original?.error ?? cutFailure;
+    const interruption = original?.error ?? cutFailure ?? (lostCut && original?.hostSetup ? SETUP_WRITER_BUSY : null);
     if (original && !stopHosts && interruption && interruptedStageLaunch(interruption) && ports.retireInterruptedStageLaunch
       && (original.state === "starting" || original.state === "failed" && original.admissionOwner)) {
       if (!original?.clientAttemptId || original.conversationId !== attempt.conversationId
@@ -3394,7 +3455,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
       if (original.retryClaim && original.retryClaim.claimId !== `${pipeline.id}:${stage.id}:${original.launchId}`) {
         return "stage launch recovery cannot prove no dispatch began: the original reservation belongs to another retry";
       }
-      const failure = interruption.replace(PREPUBLICATION_RETRY_REFUSAL_SUFFIX, "");
+      const failure = interruption.split(PREPUBLICATION_RETRY_REFUSAL_SUFFIX, 1)[0]!;
       const refusal = await ports.retireInterruptedStageLaunch(original.launchId, failure, currentAttemptMatches, deadline);
       if (refusal) return `stage launch recovery cannot prove no dispatch began: ${refusal}; original launch retained`;
     }
@@ -3567,6 +3628,7 @@ function firstMessageMayHaveRun(ports: PipelinePorts, launchId: string, failure:
 }
 
 export const DELIVERED_RELEASE_REASON = "its agent stopping after the first message was delivered";
+export const TRANSCRIPTLESS_RELEASE_REASON = "its launch failing without a transcript";
 
 /**
  * The supported release of an attempt whose launch delivered its first
@@ -3584,12 +3646,16 @@ export const DELIVERED_RELEASE_REASON = "its agent stopping after the first mess
  * quiet bound; a launch that failed before staging any host needs none of
  * those, since no host of it can exist. The decision is the creator's, the
  * project seat's or the operator's. Returns null when the path does not apply.
+ *
+ * With `transcriptless` it is the last resort of a retry that no-dispatch
+ * recovery refused. Every launch must then be proven to have left neither a
+ * process nor a transcript, whatever its delivery record answers.
  */
 async function releaseDeliveredStageAttempt(
   pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts,
   actor: PauseResumeActor | null, repeatReason: RepeatReason | undefined,
   persist: (records?: readonly Pipeline[], withCommit?: (commit: () => void, stateFilename: string) => void) => Promise<void>,
-  assertAuthority?: () => void,
+  assertAuthority?: () => void, transcriptless = false,
 ): Promise<PipelinePatchResult | null> {
   if (stage.kind !== "run" || pipeline.state !== "needs_decision" || attempt.report || attempt.verdict
     || attempt.historical || attempt.cloud) return null;
@@ -3612,10 +3678,11 @@ async function releaseDeliveredStageAttempt(
     const bound = firstMessageMayHaveRun(ports, id, receipt.error);
     return bound ? [{ id, bound }] : [];
   });
-  if (!arrived.length) return null;
-  const refuse = (error: string, status = 409): PipelinePatchResult => ({ error: `delivered stage launch release refused: ${error}`, status });
+  if (!arrived.length && (!transcriptless || !ids.size)) return null;
+  const refuse = (error: string, status = 409): PipelinePatchResult => ({
+    error: `${transcriptless ? "release of a launch without a transcript" : "delivered stage launch release"} refused: ${error}`, status });
   if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
-    return refuse("only the lane creator, the project's current seat or the operator can release an attempt whose first message was delivered", 403);
+    return refuse(`only the lane creator, the project's current seat or the operator can release an attempt ${transcriptless ? "whose launch failed" : "whose first message was delivered"}`, 403);
   }
   if (attempt.activation || openRuntimeSwitch(attempt)) return refuse("the attempt's activation or runtime switch is still reconciling");
   if (!pipeline.lastPassedCommit || !pipeline.worktreeDir || !ports.worktreePresent(pipeline.worktreeDir)) {
@@ -3651,6 +3718,7 @@ async function releaseDeliveredStageAttempt(
      native writer claim can publish a new host or generation. The suspended
      attempt release refuses on both; so does this one. */
   const staged = new Set<string>();
+  const gone = new Set<string>();
   for (const launch of launches) {
     const mayHaveRun = arrived.some(item => item.id === launch.id);
     if (firstMessageBound(ports, launch.id).receipt?.state === "in-flight") {
@@ -3667,6 +3735,15 @@ async function releaseDeliveredStageAttempt(
     }
     if (recordedHostHeld(conversationId)) {
       return refuse(`a recorded check of launch ${launch.id} still holds custody; retry once it settles`);
+    }
+    const missing = ports.transcriptlessLaunchRefusal?.(launch.id);
+    if (missing === null && (launch.artifactPath || !mayHaveRun)) {
+      gone.add(launch.id);
+      continue;
+    }
+    if (transcriptless) {
+      return refuse(`launch ${launch.id}: ${missing ?? (missing === null ? "its first message may have run without a staged transcript"
+        : "its staged transcript is not proven absent")}`);
     }
     if (neverStaged(launch, mayHaveRun)) continue;
     staged.add(launch.id);
@@ -3691,7 +3768,7 @@ async function releaseDeliveredStageAttempt(
       continue;
     }
     const evidence = await ports.durableTurnEvidence(attempt.effectiveRole.engine, launch.artifactPath, undefined, evidenceFloor);
-    if (!evidence) return refuse(`the transcript of launch ${launch.id} could not be read to prove its agent idle`);
+    if (!evidence) return refuse(`the transcript of launch ${launch.id} could not be read to prove its agent idle${missing ? ` (${missing})` : ""}`);
     if (liveBackgroundTasks(evidence.backgroundTasks ?? [], unixMs(ports.now())).length > 0) {
       return refuse(`the agent of launch ${launch.id} still has live background work`);
     }
@@ -3702,13 +3779,18 @@ async function releaseDeliveredStageAttempt(
   assertAuthority?.();
   if (stamp() !== before || attempt.report || attempt.verdict) return refuse("launch or delivery evidence changed while it was read");
   const now = ports.now();
-  const first = arrived[0]!;
+  const first = arrived[0];
   attempt.state = "failed";
   attempt.completedAt ??= now;
-  attempt.error = `released by retry-stage: launch ${first.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
+  attempt.error = transcriptless
+    ? `released by retry-stage: launch ${attempt.launchId ?? [...gone].at(-1)} failed without a transcript and its host and process tree are gone; a fresh attempt continues on the preserved worktree`
+    : `released by retry-stage: launch ${first!.id} received its first message (delivery record: ${firstMessageDeliveryLabel(first!.bound.receipt!)}) and its agent stopped; a fresh attempt continues on the preserved worktree`;
+  delete attempt.roleMemoryDispatchWait;
+  delete attempt.controllerWait;
   for (const launch of launches) await retireStageGitGuard(launch.id);
   if (attempt.effectiveRole.access === "read-write" && pipeline.cursor) {
-    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n, DELIVERED_RELEASE_REASON);
+    pipeline.cursor.input = renderCutRetryInput(attempt.input, attempt.n,
+      transcriptless ? TRANSCRIPTLESS_RELEASE_REASON : DELIVERED_RELEASE_REASON);
   }
   resetStageForRetry(pipeline, stage);
   if (pipeline.cursor) pipeline.cursor.admittedAt = now;
@@ -3728,7 +3810,8 @@ async function releaseDeliveredStageAttempt(
           if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
             || ports.stageHostTreeStillRunning?.([launch.conversationId])
             || recordedHostHeld(launch.conversationId)) throw changed;
-          if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
+          if (gone.has(launch.id) ? ports.transcriptlessLaunchRefusal?.(launch.id) !== null
+            : staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
             : !neverStaged(launch, false)) throw changed;
         }
       }, commit)) throw unavailable;
@@ -9063,6 +9146,25 @@ function activationFence(pipeline: Pipeline): string {
     ...(pipeline.controlGeneration === undefined ? [] : [pipeline.controlGeneration])]);
 }
 
+/** The part of the controls and the graph one stage's launch depends on. An
+ * edit of another stage must not cancel it. */
+function stageLaunchFence(pipeline: Pipeline, stageId: string): string {
+  return JSON.stringify([stageId, pipeline.state, pipeline.cursor?.stageId, pipeline.stages.find(stage => stage.id === stageId),
+    (pipeline.graphEdits ?? []).filter(edit => edit.stageId === stageId), pipeline.pausedAt, pipeline.resumedAt, pipeline.closedAt,
+    pipeline.controlGeneration]);
+}
+
+/** Activations reserved by an earlier release stored the whole-graph fence. */
+function launchFenceHolds(pipeline: Pipeline, stageId: string, fence: string): boolean {
+  return stageLaunchFence(pipeline, stageId) === fence || activationFence(pipeline) === fence;
+}
+
+/** What a stage's input is prepared from: the record without other stages' definitions. */
+function launchInputRecord(pipeline: Pipeline | null, stageId: string): string {
+  return JSON.stringify(pipeline && { ...pipeline, stages: pipeline.stages.filter(stage => stage.id === stageId),
+    graphEdits: (pipeline.graphEdits ?? []).filter(edit => edit.stageId === stageId) });
+}
+
 function unstartedPendingAttempt(attempt: PipelineStageAttempt | null | undefined): boolean {
   return !!attempt && attempt.state === "pending" && !attempt.startedAt && !attempt.launchId
     && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
@@ -9153,13 +9255,13 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
               await withPipelineMutation(async (pipelines, persist) => {
                 const live = pipelines.find((item) => item.id === claimed.id);
                 const current = live && runFor(live, run.stageId)?.attempts.find((item) => item.n === attempt.n);
-                if (!live || hasRetiredStage(live.stages) || !current || activationFence(live) !== activation.fence
+                if (!live || hasRetiredStage(live.stages) || !current || !launchFenceHolds(live, run.stageId, activation.fence)
                   || JSON.stringify(current) !== expectedAttempt) throw new ActivationSuperseded();
                 if (activation.phase !== "dispatching" && activation.phase !== "settled") assertProactivePipelineExecution(live);
                 live.state = claimed.state;
                 live.stateDetail = claimed.stateDetail;
                 live.cursor = structuredClone(claimed.cursor);
-                activation.fence = activationFence(live);
+                activation.fence = stageLaunchFence(live, run.stageId);
                 for (const key of Object.keys(current)) if (!(key in attempt)) Reflect.deleteProperty(current, key);
                 Object.assign(current, structuredClone(attempt));
                 adoptPipelineFallbackTask(live, tasksForBinding());
@@ -9183,7 +9285,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
                 if (claimed.cursor?.stageId === run.stageId) claimed.cursor.state = attempt.state;
                 finished = true;
               } else {
-                if (!stage || activation.cancelRequested || activationFence(claimed) !== activation.fence) throw new ActivationSuperseded();
+                if (!stage || activation.cancelRequested || !launchFenceHolds(claimed, run.stageId, activation.fence)) throw new ActivationSuperseded();
                 spawnsThisProcess.add(attemptKey(claimed, stage, attempt));
                 await spawnRunStage(claimed, stage, attempt, activation.input, ports, checkpoint);
                 finished = true;
@@ -9213,7 +9315,7 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
                 }
                 close = current.activation.closeRequested === true;
                 if (close) live.activationCloseRequested = true;
-                const unchanged = activationFence(live) === activation.fence && JSON.stringify(current) === expectedAttempt;
+                const unchanged = launchFenceHolds(live, run.stageId, activation.fence) && JSON.stringify(current) === expectedAttempt;
                 if (unchanged) {
                   for (const key of Object.keys(current)) if (!(key in attempt)) Reflect.deleteProperty(current, key);
                   Object.assign(current, structuredClone(attempt));
@@ -9568,7 +9670,7 @@ async function spawnCorrelatedRunStage(
       const current = findPipelineRecord(pipeline.id);
       if (attempt.activation) {
         const currentAttempt = current?.runs.find(run => run.stageId === stage.id)?.attempts.at(-1);
-        if (!current || activationFence(current) !== attempt.activation.fence
+        if (!current || !launchFenceHolds(current, stage.id, attempt.activation.fence)
           || current.repoDir !== pipeline.repoDir || current.worktreeDir !== pipeline.worktreeDir || current.branch !== pipeline.branch
           || currentAttempt?.n !== attempt.n || currentAttempt.activation?.id !== attempt.activation.id
           || currentAttempt.activation.cancelRequested) throw new ActivationSuperseded();
@@ -9686,10 +9788,10 @@ async function spawnCorrelatedRunStage(
       }
       if (attempt.activation?.prepareInput || prepareInput) {
         if (restartStagePrompt(renderStagePrompt(pipeline, bound, attempt.effectiveRole, previousOutput, effectiveWorkerLimit(pipeline.project).value, resolveStageTestGuidance()), attempt) !== spawnInput.prompt) throw new ActivationSuperseded();
-        const expected = JSON.stringify(pipeline);
+        const expected = launchInputRecord(pipeline, stage.id);
         const abort = new AbortController();
         const revalidate = pipelineRecordRevalidator(pipeline.id, (current) => {
-          if (attempt.activation && JSON.stringify(current) !== expected) abort.abort();
+          if (attempt.activation && launchInputRecord(current, stage.id) !== expected) abort.abort();
         });
         assertInputCurrent = () => {
           revalidate();
@@ -12171,7 +12273,7 @@ async function tickRunStage(
         attempt.activation = {
           id: crypto.randomUUID(), phase: "reserved", input: spawnInput,
           clientAttemptId: spawnInput.clientAttemptId, startedAt: activationNow,
-          fence: activationFence(pipeline),
+          fence: stageLaunchFence(pipeline, stage.id),
           prepareInput: true,
         };
         spawnsThisProcess.delete(attemptKey(pipeline, stage, attempt));
@@ -13062,11 +13164,24 @@ async function replaceUnansweredStageLaunch(
   return true;
 }
 
+/** The failure write can itself lose admission. Repair only a parked,
+ * unconsumed reservation, before retry checks its entire launch history. */
+function settleAbandonedAdmission(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
+  if (pipeline.state !== "needs_decision" || !attempt.launchId || !attempt.conversationId
+    || attempt.activation || attempt.report || attempt.verdict || attempt.completedAt || attempt.agentPath
+    || attempt.sessionId || attempt.paneId || openRuntimeSwitch(attempt) || pipelineSurvivorRefusal(pipeline)) return false;
+  const receipt = ports.spawnReceipt(attempt.launchId);
+  return receipt?.abandonedAdmission === true && receipt.conversationId === attempt.conversationId
+    && ports.failStageLaunch?.(attempt.launchId, attempt.conversationId,
+      attempt.error ?? "stage admission ended before membership was recorded", true) === true;
+}
+
 /** Reconcile old never-started parks through the same bounded replacement. */
 async function settleAbandonedLaunch(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
   if (pipeline.state !== "closed" && attempt.state === "running") return false;
   const stage = currentStage(pipeline);
   if (pipeline.state !== "closed" && stage?.kind === "run" && currentAttempt(pipeline, stage.id) === attempt) {
+    if (settleAbandonedAdmission(pipeline, attempt, ports)) return true;
     const recovery = unansweredLaunchRecovery(attempt, attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null);
     if (recovery && await replaceUnansweredStageLaunch(pipeline, stage, attempt, recovery, ports)) return true;
   }
@@ -14296,8 +14411,7 @@ function isPreHostWriterRefusal(failure: string): boolean {
 }
 
 function isLaunchWriterRefusal(failure: string): boolean {
-  const setup = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
-  return failure === setup || failure.startsWith(`${setup}; `) || isPreHostWriterRefusal(failure);
+  return failure === SETUP_WRITER_BUSY || failure.startsWith(`${SETUP_WRITER_BUSY}; `) || isPreHostWriterRefusal(failure);
 }
 
 function isPrepublicationSpawnFailure(failure: string): boolean {
@@ -19659,6 +19773,13 @@ async function applyPipelinePatch(
       }
       const survivorRefusal = pipelineSurvivorRefusal(pipeline);
       if (survivorRefusal) return survivorRefusal;
+      // The refused recovery keeps its reason. A launch that left no process and
+      // no transcript can still be released, and otherwise the missing proof is named.
+      const releaseTranscriptless = async (refusal: string): Promise<PipelinePatchResult> => {
+        const released = stage && attempt
+          ? await releaseDeliveredStageAttempt(pipeline, stage, attempt, ports, actor, req.repeatReason, persist, assertAuthority, true) : null;
+        return released?.pipeline ? released : { error: released ? `${refusal}; ${released.error}` : refusal, status: 409 };
+      };
       if (stage?.kind === "run" && attempt?.launchId && !attempt.verdict && !attempt.completedAt
         && ["running", "needs_decision"].includes(pipeline.state)
         && (attempt.roleMemoryDispatchWait || roleMemoryDispatchFailed(ports.spawnReceipt(attempt.launchId)))) {
@@ -19668,7 +19789,7 @@ async function applyPipelinePatch(
         const held = await reconcileRoleMemoryDispatch(pipeline, stage, attempt, ports, true);
         if (held) {
           if (!priorWait) delete attempt.roleMemoryDispatchWait;
-          return { error: held, status: 409 };
+          return releaseTranscriptless(held);
         }
         if (held !== undefined) {
           await persist(); requestPipelineTick();
@@ -19756,11 +19877,13 @@ async function applyPipelinePatch(
         const released = await releaseDeliveredStageAttempt(pipeline, stage, attempt, ports, actor, req.repeatReason, persist, assertAuthority);
         if (released) return released;
       }
+      if (stage?.kind === "run" && attempt) settleAbandonedAdmission(pipeline, attempt, ports);
       const launchToRetry = stage?.kind === "run" && attempt?.launchId && pipeline.state === "needs_decision"
         ? ports.spawnReceipt(attempt.launchId) : null;
       const boundSpawnRetry = stage?.kind === "run" && attempt?.launchId && !attempt.report && !attempt.verdict
         && pipeline.state === "needs_decision"
         && (attempt.error?.startsWith("stage launch recovery cannot prove no dispatch began:")
+          || attempt.restartContext && launchToRetry?.neverBegan === true && launchToRetry.state === "failed" && !attempt.completedAt
           || launchToRetry?.state === "starting" && launchCut !== null
           || attempt.retiredLaunches?.length && launchToRetry?.state === "failed"
           || isUnverifiedDeliverySpawnFailure(launchToRetry?.error ?? "")
@@ -19775,7 +19898,7 @@ async function applyPipelinePatch(
           attempt.error = launchCut ?? refusal;
           pipeline.stateDetail = refusal;
           await persist();
-          return { error: refusal, status: 409 };
+          return releaseTranscriptless(refusal);
         }
         if (storedCalls === undefined && attempt.spawnCalls !== undefined) await persist();
       }
@@ -19858,7 +19981,7 @@ async function applyPipelinePatch(
         && isStructuredSpawnPark(pipeline, attempt) && !attempt.report
         && ["running", "paused", "needs_decision"].includes(pipeline.state)) {
         const recovery = unansweredLaunchRecovery(attempt, attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null);
-        if (!recovery) return { error: "stage launch recovery could not verify that the first message remains unanswered", status: 409 };
+        if (!recovery) return releaseTranscriptless("stage launch recovery could not verify that the first message remains unanswered");
         if (await replaceUnansweredStageLaunch(pipeline, stage, attempt, recovery, ports, true)) {
           await persist(); requestPipelineTick();
           return currentAttempt(pipeline, stage.id)?.n !== attempt.n ? { pipeline }
@@ -19870,7 +19993,7 @@ async function applyPipelinePatch(
           await persist(); requestPipelineTick();
           return { pipeline };
         }
-        return { error: "stage launch recovery could not verify that the first message remains unanswered", status: 409 };
+        return releaseTranscriptless("stage launch recovery could not verify that the first message remains unanswered");
       }
       if (!restoreRetry && pipeline.state === "needs_decision" && stage && attempt?.restartRecovery && !attempt.verdict) {
         /* The retained recovery belongs to the old launch. An exit receipt

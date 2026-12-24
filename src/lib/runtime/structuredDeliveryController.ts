@@ -1804,9 +1804,9 @@ export async function bindStructuredDeliveryQueue(
             controllerCapture = null;
             capturedRetirement = null;
           },
-          retireRegistryEntry: (key, expected, confirmed, custody, confirmedScope) =>
+          retireRegistryEntry: (key, expected, confirmed, custody, confirmedScope, treeConfirmed) =>
             registry.deliveryWriteOrBusy(stopWrite("registry.controller-stop-settle"),
-              () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope)),
+              () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope, treeConfirmed)),
         });
         if (!outcome.ok) {
           if (outcome.terminationStarted && outcome.survivors.length > 0) {

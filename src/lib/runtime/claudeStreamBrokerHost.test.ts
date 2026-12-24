@@ -20,7 +20,7 @@ import { statePath } from "@/lib/configDir";
 import type { RegistryFile } from "@/lib/agent/registry";
 import { readConfirmedSendEvidence } from "./confirmedSend";
 
-import { AgentRegistry, setAgentRegistryForTests, type AgentRegistryStorageOptions } from "@/lib/agent/registry";
+import { AgentRegistry, setAgentRegistryForTests, structuredTreeExitConfirmed, type AgentRegistryStorageOptions } from "@/lib/agent/registry";
 import { registryLockHolder, type RegistryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -7964,7 +7964,7 @@ describe("ClaudeStreamBrokerHost", () => {
      identities the host read before its first signal until each is proven
      gone; only then may a successor claim the session. */
   async function streamHostOverWriterTree(
-    treeOptions: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean },
+    treeOptions: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; nextStep?: string },
     persistence: StructuredHostPersistenceOptions = {},
     hostOptions: (tree: Awaited<ReturnType<typeof orphanWriterTree>>) => Partial<ClaudeStreamBrokerHostOptions> = () => ({}),
     prepareRegistry: (registry: AgentRegistry) => void | Promise<void> = () => {},
@@ -8068,6 +8068,52 @@ describe("ClaudeStreamBrokerHost", () => {
       expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
     } finally {
       await fixture.stop();
+    }
+  }, 20_000);
+
+  test("a released host's row proves its tree gone, a host that died on its own does not", async () => {
+    for (const released of [true, false]) {
+      const fixture = await streamHostOverWriterTree({});
+      try {
+        if (released) await fixture.host.release();
+        else process.kill(fixture.tree.engine.pid, "SIGKILL");
+        for (let attempt = 0; attempt < 500 && fixture.row().claimOwner !== null; attempt += 1) await Bun.sleep(10);
+        expect(fixture.row()).toMatchObject({ claimOwner: null });
+        expect(fixture.row().structuredTerminationSurvivors).toBeUndefined();
+        expect(fixture.tree.toolAlive()).toBe(!released);
+        expect(structuredTreeExitConfirmed(fixture.row())).toBe(released);
+      } finally {
+        await fixture.stop();
+      }
+    }
+  }, 20_000);
+
+  test("a process a detached tool starts while the host is stopping is stopped before the row proves the tree gone", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-next-step-"));
+    const nextStep = path.join(directory, "step");
+    const fixture = await streamHostOverWriterTree({ engineIgnoresTerm: true, nextStep }, {}, () => ({ shutdownGraceMs: 600 }));
+    let started: ReturnType<typeof captureProcessIdentity> | null = null;
+    try {
+      const release = fixture.host.release();
+      await Bun.sleep(200);
+      expect(fixture.tree.engineAlive()).toBe(true);
+      fs.writeFileSync(nextStep, "");
+      for (let attempt = 0; attempt < 200 && !started; attempt += 1) {
+        await Bun.sleep(10);
+        const pid = fs.existsSync(`${nextStep}.pid`) ? Number(fs.readFileSync(`${nextStep}.pid`, "utf8")) : 0;
+        if (pid > 0) started = captureProcessIdentity(pid);
+      }
+      expect(started?.startIdentity).toBeString();
+      await release;
+      for (let attempt = 0; attempt < 500 && fixture.row().claimOwner !== null; attempt += 1) await Bun.sleep(10);
+      expect(fixture.row()).toMatchObject({ claimOwner: null });
+      expect(captureProcessIdentity(started!.pid).startIdentity).not.toBe(started!.startIdentity);
+      expect(fixture.tree.toolAlive()).toBe(false);
+      expect(structuredTreeExitConfirmed(fixture.row())).toBe(true);
+    } finally {
+      if (started && captureProcessIdentity(started.pid).startIdentity === started.startIdentity) process.kill(started.pid, "SIGKILL");
+      await fixture.stop();
+      fs.rmSync(directory, { recursive: true, force: true });
     }
   }, 20_000);
 

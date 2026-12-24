@@ -38,6 +38,9 @@ const EXECUTION_MS = 360_000;
 const RETRY_MS = 180_000;
 const ADD_ROLLBACK_DEFERRAL_MS = 300_000;
 const METADATA_STEPS = new Set<ProvisionStep>(["startingToolchain", "checkingDependencies", "validatingSealedGraph"]);
+// Concurrent lanes can make every metadata check outlast its first budget, so
+// each retry round doubles it. The retry window still bounds the rounds.
+const METADATA_BUDGET_MAX_MS = 60_000;
 const instance = randomUUID();
 let stopped = false;
 
@@ -135,6 +138,8 @@ export async function settleProvisioningJobsForTests(): Promise<void> {
 }
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const metadataScale = (wait?: PipelineBoundedWait) =>
+  Math.min(2 ** (wait?.rounds ?? 0), METADATA_BUDGET_MAX_MS / PROVISION_STEPS.startingToolchain);
 const asDate = (ms: number) => new Date(ms).toISOString();
 const due = (value?: string) => value ? Date.parse(value) : 0;
 // An admitted add uses the ordinary wait as a rollback deferral.
@@ -216,7 +221,8 @@ function observeForeignClaim(pool: Pool, id: string, slot: ProvisioningRecord, c
   if (observed?.token === slot.token && observed.step === slot.step && observed.since === slot.since
     && observed.deadlineAt === slot.deadlineAt) return observed.stopAt;
   const { token, step, since, deadlineAt } = slot;
-  const stopAt = clock.monotonicMs() + Math.min(PROVISION_STEPS[step], Math.max(0, deadlineAt - clock.wallMs()));
+  const limit = METADATA_STEPS.has(step) ? Math.min(METADATA_BUDGET_MAX_MS, Math.max(0, deadlineAt - since)) : PROVISION_STEPS[step];
+  const stopAt = clock.monotonicMs() + Math.min(limit, Math.max(0, deadlineAt - clock.wallMs()));
   // A release owns at most four executing claims. Keep a bounded observation
   // set even if a restored store contains unverified owners from many releases.
   if (!observed && pool.foreign.size >= MAX_EXECUTORS * 16) {
@@ -595,7 +601,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
             waitReason: "provision-retry-window-exhausted",
             interruption: saved.interruption ?? { step: saved.step, since: saved.since, deadlineAt: saved.deadlineAt,
               observedAt: wall, reason: "provision-retry-window-exhausted" } };
-        if (!remaining) current.state = "needs_decision";
+        if (remaining <= 0) current.state = "needs_decision";
         current.stateDetail = remaining > 0 ? `provisioning deferred: ${reason}`
           : `${reason}; provision-retry-window-exhausted; inspect the last provisioning step and retry-stage`;
         tx.put(current);
@@ -707,10 +713,11 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     if (slot.step === name) return;
     const now = clock.wallMs(), monotonic = clock.monotonicMs();
     if (name === "startingToolchain") {
+      // The saved remainder stays in first-round units, which every release accepts.
       const remaining = slot.cacheMetadataRemainingMs ?? PROVISION_STEPS.startingToolchain;
-      metadataStop = monotonic + remaining;
+      metadataStop = monotonic + remaining * metadataScale(row!.provisioningWait);
     }
-    const bound = Math.min(executionStop, monotonic + PROVISION_STEPS[name], METADATA_STEPS.has(name) ? metadataStop : Infinity);
+    const bound = Math.min(executionStop, METADATA_STEPS.has(name) ? metadataStop : monotonic + PROVISION_STEPS[name]);
     let cutoff = bound;
     if (name === "applyingCheckout" && previous?.status === "awaitingApply") {
       cutoff = Math.min(bound, monotonic + Math.max(0, previous.deadlineAt - now));
@@ -1006,7 +1013,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
           const cutoff = since + PROVISION_STEPS.waitingForCache;
           const reason = holderDeadline === undefined ? "cache-holder-unclaimed"
             : now >= cutoff ? "cache-wait-expired" : "waiting-for-cache-holder";
-          const metadataRemainingMs = Math.ceil(Math.max(0, metadataStop - clock.monotonicMs()));
+          const metadataRemainingMs = Math.ceil(Math.max(0, metadataStop - clock.monotonicMs()) / metadataScale(row!.provisioningWait));
           throw new Deferred("waitingForCache", since, cutoff, reason, undefined,
             { identity, metadataRemainingMs, holderDeadline: holderDeadline !== undefined && holderDeadline > now ? holderDeadline : undefined });
         },

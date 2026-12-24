@@ -26,8 +26,11 @@ const LIFETIME = path.resolve(import.meta.dir, "../../testing/fixtureLifetime.ts
  * Claude does for a command it runs in the background
  * (`…/<session id>/tasks/<task id>.output`), and the tool also writes ticks
  * there.
+ *
+ * `nextStep` names a file that makes the tool act like a shell script: once it
+ * exists the tool starts another process and writes its pid to `<file>.pid`.
  */
-export async function orphanWriterTree(options: { engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; stream?: boolean; backgroundTaskOutput?: string } = {}) {
+export async function orphanWriterTree(options: { nextStep?: string; engineIgnoresTerm?: boolean; toolIgnoresTerm?: boolean; stream?: boolean; backgroundTaskOutput?: string } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-orphan-writer-"));
   const written = path.join(directory, "worktree-file.txt");
   fs.writeFileSync(written, "");
@@ -39,6 +42,9 @@ export async function orphanWriterTree(options: { engineIgnoresTerm?: boolean; t
     `const fs = await import("node:fs");`,
     `setInterval(() => fs.appendFileSync(${JSON.stringify(written)}, "x"), 20);`,
     options.backgroundTaskOutput ? `setInterval(() => process.stdout.write("tick\\n"), 20);` : "",
+    options.nextStep ? `const asked = ${JSON.stringify(options.nextStep)}; const steps = await import("node:child_process");
+      const step = setInterval(() => { if (!fs.existsSync(asked)) return; clearInterval(step);
+        fs.writeFileSync(asked + ".pid", String(steps.spawn("sleep", ["60"], { stdio: "ignore" }).pid)); }, 10);` : "",
   ].join(" ");
   const engine = [
     `await import(${JSON.stringify(LIFETIME)});`,

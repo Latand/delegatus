@@ -18,6 +18,8 @@ interface SetupCustody {
   execAckWithheld?(roots: readonly ProcessIdentity[]): void;
   /** Roots whose whole tree the adapter stopped and verified gone. */
   cleanupCovered?(roots: readonly ProcessIdentity[]): void;
+  /** Last moment the process trees of a started engine can still be read. */
+  beforeStartupStop?(): void;
   /** An adapter that already awaits readiness retains the same process while
    * a writer is busy; synchronous exec fences still use record(). */
   recordOffLoop?(process: ProcessIdentity, unit?: string | null): Promise<void>;
@@ -57,6 +59,10 @@ export function recordStructuredSetupExecAckWithheld(roots: readonly ProcessIden
 export function recordStructuredSetupCleanupCovered(roots: readonly ProcessIdentity[]): void {
   if (roots.length) activeCustody()?.cleanupCovered?.(roots);
 }
+
+/** A host whose startup failed is about to stop an engine that already ran.
+ * Once its root exits, nothing can name the descendants it leaves behind. */
+export function captureStructuredSetupBeforeStop(): void { activeCustody()?.beforeStartupStop?.(); }
 
 export function retainStructuredSetupProcess(pid: number | undefined): void {
   if (pid && pid > 1) activeCustody()?.record(captureProcessIdentity(pid));
