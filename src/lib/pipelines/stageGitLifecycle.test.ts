@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
-import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { reopenStageGitGuard, retireStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { installPipelineControllerIndex } from "@/lib/state/pipelineControllerIndex";
+import { realExec } from "@/lib/workflows/provision";
 import { closeAndDrain, engineModule, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
 
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
@@ -160,6 +161,26 @@ test("the legacy /dev/null owner marker reports retirement with the lane recover
     expect(result.stderr).toContain("run or retry the stage");
     expect(result.stderr).toContain("skip-stage accepts an existing head");
     expect(result.stderr).toContain("Do not set LLV_STAGE_GIT_RECEIPT or LLV_STAGE_GIT_WORKTREE by hand");
+  } finally { f.cleanup(); }
+});
+
+test("a reopened binding takes commits again until a successor owns the worktree", async () => {
+  const f = await lane();
+  try {
+    const launchId = f.attempt().launchId!;
+    await retireStageGitGuard(launchId);
+    expect((await f.agentGit(commit)).stderr).toContain("binding is retired");
+    expect(await reopenStageGitGuard(launchId, f.worktree, realExec)).toBe(true);
+    const committed = await f.agentGit(commit);
+    expect(committed.code, committed.stderr).toBe(0);
+    expect(f.markers()).toEqual([await f.head()]);
+
+    await retireStageGitGuard(launchId);
+    const gitDirectory = await f.git(f.worktree, "rev-parse", "--absolute-git-dir");
+    fs.writeFileSync(path.join(gitDirectory, "delegatus-stage-owner"), stageGitReceiptDirectory("fixture-successor"));
+    expect(await reopenStageGitGuard(launchId, f.worktree, realExec)).toBe(false);
+    expect((await f.agentGit(commit)).code).not.toBe(0);
+    expect(f.markers()).toEqual([await f.head()]);
   } finally { f.cleanup(); }
 });
 
