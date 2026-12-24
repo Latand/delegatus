@@ -353,7 +353,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "settings.privacy.commitAttribution": "Delegatus як співавтор комітів агентів",
   "settings.privacy.commitAttributionHint": "Показувати Delegatus як співавтора нових комітів агентів у репозиторіях користувача на GitHub.",
   "settings.privacy.commitAccountResolved": "Коміти агентів використовують адресу GitHub noreply облікового запису {login}.",
-  "settings.privacy.commitAccountUnresolved": "Обліковий запис GitHub недоступний. Щоб дозволити коміти агентів, виконайте gh auth login --hostname github.com.",
+  "settings.privacy.commitAccountUnresolved": "Облікового запису GitHub немає. Коміти агентів беруть автора з налаштувань Git user.name і user.email. Щоб публікувати на GitHub, виконайте gh auth login --hostname github.com.",
   "settings.privacy.commitAttributionError": "Не вдалося зберегти або прочитати налаштування співавторства.",
   "settings.privacy.swarmHint": "Публічні правила ролей із випусків Delegatus. Також вмикає анонімні лічильники корисності, без тексту.",
   "settings.privacy.leaves": "Що йде з цього комп’ютера",

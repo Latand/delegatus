@@ -13,6 +13,7 @@ const RETRY_MS = 60_000;
 const LOGIN = /^[a-z0-9][a-z0-9-]{0,38}$/i;
 
 export const COMMIT_ACCOUNT_REFUSAL = "GitHub commit identity is unavailable. Sign in with gh auth login --hostname github.com and retry.";
+const NO_ACCOUNT = "No GitHub account is signed in. Commits that stay off GitHub use the Git settings user.name and user.email. Work published to GitHub needs gh auth login --hostname github.com.";
 
 interface Account {
   schemaVersion: 1;
@@ -30,7 +31,12 @@ function accountFields(value: unknown): { id: number; login: string } | null {
   return { id, login };
 }
 
-function decodeAccount(raw: string | null): Account | null {
+/** The stored `null` records GitHub's answer that nobody is signed in. A
+ * missing or damaged file records no answer at all. */
+const SIGNED_OUT = "signed-out";
+
+function decodeAccount(raw: string | null): Account | typeof SIGNED_OUT | null {
+  if (raw?.trim() === "null") return SIGNED_OUT;
   try {
     const record = JSON.parse(raw ?? "null") as Partial<Account> | null;
     const account = accountFields(record);
@@ -42,6 +48,10 @@ function decodeAccount(raw: string | null): Account | null {
 }
 
 const cache = cachedJsonFile(decodeAccount, "git/forgeCommitAccount");
+const readAccount = (file: string): Account | null => {
+  const stored = cache.read(file);
+  return stored === SIGNED_OUT ? null : stored;
+};
 const accountFile = () => statePath("forge-commit-account.json");
 let pending: { file: string; result: Promise<Account | null> } | null = null;
 let retry: { file: string; after: number } | null = null;
@@ -67,7 +77,7 @@ async function refresh(file: string, held: Account | null, checkedAt: number,
     const answer = body?.type === "User" && accountFields(body);
     if (!answer) throw new SyntaxError("Invalid GitHub user response");
     return withFileTransactionAttempt(file, "GitHub commit account cache is busy", () => {
-      const previous = cache.read(file);
+      const previous = readAccount(file);
       // Another state owner can finish a later request while this one waits for gh.
       if (previous && previous.checkedAt > checkedAt && previous.checkedAt !== held?.checkedAt) return previous;
       const resolvedAt = previous?.id === answer.id && previous.login === answer.login
@@ -80,7 +90,8 @@ async function refresh(file: string, held: Account | null, checkedAt: number,
     retry = { file, after: now() + RETRY_MS };
     const diagnostic = githubReadDiagnostic(error);
     console.warn(`[git commit account] GitHub account refresh failed (${diagnostic.cause})`);
-    if (diagnostic.cause === "unauthenticated") {
+    // Without gh there is no login to read. A held account outlives a PATH fault.
+    if (diagnostic.cause === "unauthenticated" || (diagnostic.cause === "gh-not-found" && !held)) {
       try {
         withFileTransactionAttempt(file, "GitHub commit account cache is busy", () => {
           writeJsonDurably(file, null);
@@ -98,7 +109,7 @@ export async function resolveForgeCommitAccount({
   run = runGithubCliRead, now = Date.now, forceRefresh = false,
 }: { run?: typeof runGithubCliRead; now?: () => number; forceRefresh?: boolean } = {}): Promise<Account | null> {
   const file = accountFile();
-  const account = cache.read(file);
+  const account = readAccount(file);
   const owner = stateOwner();
   // An injected runner lets tests exercise the resolver without using gh.
   if (!owner || owner === "deploy-adapter" || (guardedContext() && run === runGithubCliRead)) return account;
@@ -113,9 +124,15 @@ export async function resolveForgeCommitAccount({
   return forceRefresh ? pending.result : account ?? pending.result;
 }
 
+/** Whether the missing account is a known answer. False means the login was
+ * never read, so an account may exist that this installation publishes with. */
+export function forgeCommitAccountSignedOut(): boolean {
+  return cache.read(accountFile()) === SIGNED_OUT;
+}
+
 export type CommitAccountStatus = { state: "resolved"; login: string } | { state: "unresolved"; reason: string };
 
 export function forgeCommitAccountStatus(): CommitAccountStatus {
-  const account = cache.read(accountFile());
-  return account ? { state: "resolved", login: account.login } : { state: "unresolved", reason: COMMIT_ACCOUNT_REFUSAL };
+  const account = readAccount(accountFile());
+  return account ? { state: "resolved", login: account.login } : { state: "unresolved", reason: NO_ACCOUNT };
 }

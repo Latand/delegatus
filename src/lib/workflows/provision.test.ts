@@ -1,4 +1,4 @@
-import { seedForgeCommitAccount, fixtureNoreply, fixtureForgeAccount } from "@/test-helpers/forgeCommitAccount";
+import { seedForgeCommitAccount, seedForgeSignedOut, fixtureNoreply, fixtureForgeAccount } from "@/test-helpers/forgeCommitAccount";
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -380,6 +380,28 @@ test("finishMerge uses repository user identity despite inherited identities", a
   expect((await box.run("rev-parse", "HEAD^2"))).toBe(agentHead);
   expect((await box.run("config", "--local", "--get", "user.email"))).toBe(email);
   expect((await box.run("config", "--local", "--get", "user.name"))).toBe("Configured Test");
+});
+
+test.each(["configured", "no Git identity"] as const)("a local merge beside a GitHub remote needs no GitHub account (%s)", async setup => {
+  const box = (await makeIdentityIsolatedRepo());
+  const email = ["configured", "example.invalid"].join("@");
+  try {
+    seedForgeSignedOut();
+    await box.run("remote", "add", "origin", "https://github.com/example/project.git");
+    if (setup === "configured") {
+      await box.run("config", "user.name", "Configured Test");
+      await box.run("config", "user.email", email);
+    }
+    const before = await box.run("rev-parse", "HEAD");
+    const result = await finishMerge(box.wf, box.exec);
+    if (setup === "configured") {
+      expect(result).toEqual({ ok: true, prUrl: null });
+      expect((await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce"))).toBe(["Configured Test", email, "Configured Test", email].join("\n"));
+    } else {
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("user.name and user.email") });
+      expect(await box.run("rev-parse", "HEAD")).toBe(before);
+    }
+  } finally { seedForgeCommitAccount(); }
 });
 
 async function completedSetup(wf: Workflow): Promise<Workflow> {

@@ -6,7 +6,7 @@ import path from "node:path";
 import { COMMIT_ACCOUNT_REFUSAL } from "@/lib/git/forgeCommitAccount";
 import { DELEGATUS_COAUTHOR } from "@/lib/git/repositoryCommitIdentity";
 import { updateOperatorSettings } from "@/lib/operator/settings";
-import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
+import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount, seedForgeSignedOut } from "@/test-helpers/forgeCommitAccount";
 
 /* The merge runner's base update against real Git: a local bare remote, a
    publishing clone and the project checkout the runner works in. No network. */
@@ -108,7 +108,12 @@ test("base updates honor opt-out and refuse an unresolved account", async () => 
     expect(git(repoDir, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", plan.commit))
       .toBe(["Update Fixture", fixtureNoreply, "Update Fixture", fixtureNoreply].join("\n"));
     expect(git(repoDir, "log", "-1", "--format=%(trailers:only)", plan.commit)).toBe("");
-    fs.unlinkSync(path.join(root, "state", "forge-commit-account.json"));
+    // Signed out, the same update still works for a remote that is not GitHub.
+    seedForgeSignedOut();
+    const local = await planBaseUpdate(request);
+    if (local.kind !== "commit") throw new Error(`expected a commit, got ${local.kind}`);
+    expect(git(repoDir, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", local.commit)).toBe(["Update Fixture", email, "Update Fixture", email].join("\n"));
+    git(repoDir, "remote", "set-url", "--push", "origin", "https://github.com/example/project.git");
     expect(await planBaseUpdate(request)).toEqual({ kind: "refused", reason: COMMIT_ACCOUNT_REFUSAL });
     expect(git(remote, "rev-parse", "refs/heads/topic")).toBe(head);
     expect(git(repoDir, "config", "user.email")).toBe(email);

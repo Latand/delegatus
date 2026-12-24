@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fixtureForgeAccount, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
-import { forgeCommitAccountStatus, resolveForgeCommitAccount } from "./forgeCommitAccount";
+import { forgeCommitAccountSignedOut, forgeCommitAccountStatus, resolveForgeCommitAccount } from "./forgeCommitAccount";
 
 const now = Date.parse("2026-11-26T16:10:00Z");
 const user = { ...fixtureForgeAccount, type: "User" };
@@ -117,4 +117,35 @@ test("an earlier lookup cannot replace an account written during its GitHub requ
     return JSON.stringify({ id: user.id + 1, login: "fixture-old", type: "User" });
   } });
   expect(result).toMatchObject({ ...fixtureForgeAccount, checkedAt: now + 1 });
+});
+
+test.each([
+  ["nobody signed in", { code: 4, stderr: "To get started with GitHub CLI, please run:  gh auth login" }, true],
+  ["no gh installed", { code: "ENOENT" }, true],
+  ["GitHub unreachable", { stderr: "connect: network is unreachable" }, false],
+  ["a slow answer", { code: "ETIMEDOUT" }, false],
+] as const)("only a real answer counts as signed out: %s", async (_cause, fault, signedOut) => {
+  const run = async () => { throw Object.assign(new Error("request failed"), fault); };
+  expect(forgeCommitAccountSignedOut()).toBe(false);
+  expect(await resolveForgeCommitAccount({ forceRefresh: true, now: () => now, run })).toBeNull();
+  expect(forgeCommitAccountSignedOut()).toBe(signedOut);
+});
+
+test("a held account survives an unreadable login and a missing gh", async () => {
+  seedForgeCommitAccount(sandbox);
+  for (const fault of [{ code: "ENOENT" }, { code: "ETIMEDOUT" }]) {
+    const run = async () => { throw Object.assign(new Error("request failed"), fault); };
+    expect(await resolveForgeCommitAccount({ forceRefresh: true, now: () => now, run })).toMatchObject(fixtureForgeAccount);
+    expect(forgeCommitAccountSignedOut()).toBe(false);
+  }
+});
+
+test("a damaged account record is no answer, and signing in again replaces the signed-out one", async () => {
+  const file = path.join(sandbox, "forge-commit-account.json");
+  fs.writeFileSync(file, "{broken");
+  expect(forgeCommitAccountSignedOut()).toBe(false);
+  fs.writeFileSync(file, "null\n");
+  expect(forgeCommitAccountSignedOut()).toBe(true);
+  expect(await resolveForgeCommitAccount({ now: () => now, run: async () => JSON.stringify(user) })).toMatchObject(fixtureForgeAccount);
+  expect(forgeCommitAccountSignedOut()).toBe(false);
 });

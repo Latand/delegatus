@@ -241,7 +241,7 @@ export async function finishPr(wf: Workflow, body: string, exec: ExecPort): Prom
   const forge = engineForgeWriteEnv();
   const account = await resolveForgeCommitAccount({ forceRefresh: true });
   if (!account) return { ok: false, error: COMMIT_ACCOUNT_REFUSAL };
-  const identity = await repositoryCommitIdentity(wf.worktreeDir, exec, undefined, "lane");
+  const identity = await repositoryCommitIdentity(wf.worktreeDir, exec, undefined, "lane", "origin");
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const email = ownerNoreplyAddress(account);
   const unsafe = await verifyRepositoryCommitRange(wf.worktreeDir, `${wf.baseBranch}..${wf.branch}`, email, exec);
@@ -291,7 +291,7 @@ export async function finishMerge(wf: Workflow, exec: ExecPort, cleanupExec: Exe
   if (!/^[0-9a-f]{40}$/i.test(expectedTree)) {
     return { ok: false, error: "the workflow merge could not be previewed safely; inspect the repo before retrying" };
   }
-  const identity = await repositoryCommitIdentity(wf.repoDir, exec, undefined, "lane");
+  const identity = await repositoryCommitIdentity(wf.repoDir, exec, undefined, "lane", null);
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const merge = (await exec("git", ["merge", "--no-ff", wf.branch, "-m", `Merge ${wf.branch}: ${prTitle(wf)}`,
     ...(identity.coauthor ? ["-m", identity.coauthor] : [])], wf.repoDir, identity.env));

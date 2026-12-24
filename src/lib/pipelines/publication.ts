@@ -1,4 +1,5 @@
 import type { Pipeline } from "./types";
+import type { CommitDestination } from "@/lib/git/stageAttemptGuard";
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import { publicationFailurePhase, publicationPrivacyRefusal, publicationRemoteRefusalLine } from "./publicationHistory";
 
@@ -46,6 +47,11 @@ export function publicationApp403(output: string): boolean {
 export function pipelinePublishesRemoteBranch(pipeline: Pick<Pipeline, "publication" | "delivery">): boolean {
   return pipeline.publication === "remote-branch"
     || (pipeline.publication === undefined && pipeline.delivery?.disposition === "owner" && !!pipeline.delivery.target.remote);
+}
+
+/** Where this lane sends its commits, for the choice of their author. */
+export function pipelineCommitDestination(pipeline: Pick<Pipeline, "publication" | "delivery">): CommitDestination {
+  return pipelinePublishesRemoteBranch(pipeline) ? pipeline.delivery?.target.remote || undefined : null;
 }
 
 export const MISSING_DELIVERY_REMOTE = "this lane publishes its branch (publication remote-branch), but its delivery target has no remote. Add a remote to the repository and run pipeline_action set-delivery-remote, or close the lane.";

@@ -34,7 +34,7 @@ import { redactBounded, redactMonitorText } from "@/lib/monitor/redact";
 import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifactsDir, pipelineDeliveryLookup, withDeliveryMutationAsync } from "./store";
 
 import { clipPublicationText, keepPublicationRefusal, publicationRecordText } from "./publicationRefusal";
-import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
+import { decisiveRefusal, pipelineCommitDestination, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
 import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
@@ -1019,7 +1019,7 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
       return { ok: false, error: "the stage commit tree differs from its declared output paths; preserve the index and worktree" };
     }
   }
-  const identity = await repositoryCommitIdentity(cwd, exec, undefined, "lane");
+  const identity = await repositoryCommitIdentity(cwd, exec, undefined, "lane", pipelineCommitDestination(pipeline));
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
@@ -1583,7 +1583,7 @@ export async function reconcilePipelineStageHead(pipeline: Pipeline, head: strin
   const local = (await currentPipelineBranchHead(pipeline, exec));
   if (!local.ok) return local;
   if (local.sha !== head) return { ok: false, error: "the stage head moved before history reconciliation" };
-  const repositoryIdentity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane");
+  const repositoryIdentity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane", pipelineCommitDestination(pipeline));
   if (repositoryIdentity.refusal) return { ok: false, error: repositoryIdentity.refusal };
   const hasPrivacyPolicy = await repositoryHasPrivacyPolicy(pipeline.worktreeDir);
   // Check every commit this parent would reintroduce, including an unsafe

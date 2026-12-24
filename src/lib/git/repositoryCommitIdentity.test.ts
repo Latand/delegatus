@@ -3,10 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { updateOperatorSettings } from "@/lib/operator/settings";
-import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
+import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount, seedForgeSignedOut } from "@/test-helpers/forgeCommitAccount";
 import { realExec } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryCommitRange } from "./repositoryCommitIdentity";
+import { COMMIT_ACCOUNT_REFUSAL } from "./forgeCommitAccount";
+import { COMMIT_CONFIG_REFUSAL, DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, repositoryCommitIdentity, repositoryPublicationSource, verifyRepositoryCommitRange } from "./repositoryCommitIdentity";
 import { prepareStageGitGuard } from "./stageAttemptGuard";
 import { agentCodexPublicationPolicy, agentPublicationIdentityEnv } from "./agentPublicationIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
@@ -37,6 +38,7 @@ async function fixture(repositoryName = "renamed-project") {
   } };
 }
 const email = ["fixture", "example.invalid"].join("@");
+const githubRemote = "https://github.com/example/project.git";
 
 const attributionAddress = ["noreply", "openai.com"].join("@");
 const attribution = `Co-Authored-By: Build Agent <${attributionAddress}>`;
@@ -204,6 +206,7 @@ test.each([true, false])("a stage uses owner noreply in a repository with a priv
     expect(await f.run(["log", "-1", "--format=%(trailers:only)"], f.source, lane)).toBe(attribution ? DELEGATUS_COAUTHOR : "");
     expect(fs.readFileSync(f.source.GIT_CONFIG_GLOBAL!, "utf8")).toBe(before);
     fs.unlinkSync(path.join(f.source.LLV_STATE_DIR!, "forge-commit-account.json"));
+    await f.run(["remote", "add", "origin", githubRemote]);
     const unresolved = await repositoryPublicationSource(lane, { ...f.source, ...guard });
     const failed = await realExec("git", ["commit", "--allow-empty", "-qm", "cannot commit"], lane, {
       ...unresolved, ...agentPublicationIdentityEnv(unresolved),
@@ -389,7 +392,8 @@ test.each(["commit", "merge", "cherry-pick", "am", "am --no-verify"])("unresolve
     await f.run(["format-patch", "-1", "-o", f.root]);
     fs.renameSync(path.join(f.root, "0001-change.patch"), patch);
     await f.run(["checkout", "main"]);
-    fs.unlinkSync(path.join(process.env.LLV_STATE_DIR!, "forge-commit-account.json"));
+    await f.run(["remote", "add", "origin", githubRemote]);
+    seedForgeSignedOut();
     const env = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, f.source)) };
     const args = operation === "commit" ? ["commit", "--allow-empty", "-m", "change"]
       : operation === "merge" ? ["merge", "--no-ff", "--no-edit", "other"]
@@ -399,5 +403,210 @@ test.each(["commit", "merge", "cherry-pick", "am", "am --no-verify"])("unresolve
     expect(result.stderr).toContain("gh auth login --hostname github.com");
     expect(result.stderr).not.toContain(email);
     expect(await f.run(["rev-parse", "HEAD"])).toBe(before);
+  } finally { f.close(); }
+});
+
+const person = { GIT_AUTHOR_NAME: "Repository Fixture", GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: "Repository Fixture", GIT_COMMITTER_EMAIL: email };
+const configured = { policy: "repository", env: person, coauthor: DELEGATUS_COAUTHOR, configured: true };
+const refusedAccount = { policy: "repository", env: controllerCommitIdentityEnv(), refusal: COMMIT_ACCOUNT_REFUSAL };
+const elsewhere = "https://git.example.invalid/example/project.git";
+
+async function accountless(login: "signed out" | "never read" = "signed out") {
+  const f = await fixture();
+  await f.run(["config", "user.name", "Repository Fixture"]);
+  await f.run(["config", "user.email", email]);
+  if (login === "signed out") seedForgeSignedOut();
+  else fs.unlinkSync(path.join(process.env.LLV_STATE_DIR!, "forge-commit-account.json"));
+  return f;
+}
+
+/** Answers `ssh -G` for one alias the way a person's SSH config would. */
+function sshAlias(root: string, alias: string, host: string): string {
+  const bin = path.join(root, "bin"); fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\n[ "$1" = -G ] || exit 64\n[ "$2" = ${alias} ] && printf 'user git\\nhostname ${host}\\n' || printf 'hostname %s\\n' "$2"\n`, { mode: 0o700 });
+  return bin + path.delimiter + process.env.PATH;
+}
+
+test.each([
+  ["rule 2: no remote", null, undefined, "configured"],
+  ["rule 2: a remote on another host", elsewhere, "origin", "configured"],
+  ["rule 2: a remote on another host, destination unknown", elsewhere, undefined, "configured"],
+  ["rule 2: a folder whose path names github.com", "/srv/github.com/example/project.git", "origin", "configured"],
+  ["rule 2: a host that only starts like github.com", "https://github.com.example.invalid/example/project.git", "origin", "configured"],
+  ["rule 3: a GitHub remote and nothing published", githubRemote, null, "configured"],
+  ["rule 4: publishes to GitHub over HTTPS", githubRemote, "origin", "refused"],
+  ["rule 4: the destination is the URL itself", elsewhere, githubRemote, "refused"],
+  ["rule 4: a GitHub remote, destination unknown", githubRemote, undefined, "refused"],
+  ["rule 4: the short SSH form", ["git", "github.com:example/project.git"].join("@"), "origin", "refused"],
+  ["rule 4: SSH over the HTTPS port", "ssh://" + ["git", "ssh.github.com:443/example/project.git"].join("@"), "origin", "refused"],
+  ["rule 4: letter case and a trailing dot", "HTTPS://GitHub.com./example/project.git", "origin", "refused"],
+] as const)("without an account %s", async (_rule, remote, destination, expected) => {
+  const f = await accountless();
+  try {
+    if (remote) await f.run(["remote", "add", "origin", remote]);
+    for (const purpose of ["launch", "lane"] as const) {
+      expect(await repositoryCommitIdentity(f.repo, realExec, f.source, purpose, destination))
+        .toEqual((expected === "configured" ? configured : refusedAccount) as never);
+    }
+  } finally { f.close(); }
+});
+
+test.each(["push URL", "URL rewrite", "SSH alias"] as const)("rule 4: a GitHub destination behind a %s is still refused", async disguise => {
+  const f = await accountless();
+  try {
+    await f.run(["remote", "add", "origin", elsewhere]);
+    if (disguise === "push URL") await f.run(["remote", "set-url", "--push", "origin", githubRemote]);
+    if (disguise === "URL rewrite") await f.run(["config", "--global", "url.https://github.com/.pushInsteadOf", "https://git.example.invalid/"]);
+    if (disguise === "SSH alias") await f.run(["remote", "set-url", "origin", "work_forge:example/project.git"]);
+    const source = { ...f.source, PATH: sshAlias(f.root, "work_forge", "github.com") };
+    expect(await repositoryCommitIdentity(f.repo, realExec, source, "lane", "origin")).toEqual(refusedAccount as never);
+    expect(await repositoryCommitIdentity(f.repo, realExec, source, "lane", null)).toEqual(configured as never);
+  } finally { f.close(); }
+});
+
+test("rule 4: a login that could not be read never falls back to the mailbox in a GitHub repository", async () => {
+  const f = await accountless("never read");
+  try {
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null)).toEqual(configured as never);
+    await f.run(["remote", "add", "origin", githubRemote]);
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null)).toEqual(refusedAccount as never);
+    seedForgeSignedOut();
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null)).toEqual(configured as never);
+  } finally { f.close(); }
+});
+
+test("rule 1: a resolved account decides the mailbox whatever the destination", async () => {
+  const f = await fixture();
+  try {
+    await f.run(["config", "user.name", "Repository Fixture"]); await f.run(["config", "user.email", email]);
+    const owner = { policy: "repository", env: { ...person, GIT_AUTHOR_EMAIL: fixtureNoreply, GIT_COMMITTER_EMAIL: fixtureNoreply }, coauthor: DELEGATUS_COAUTHOR };
+    for (const destination of [undefined, null, "origin", elsewhere]) {
+      expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", destination)).toEqual(owner as never);
+    }
+  } finally { f.close(); }
+});
+
+test.each(["global", "worktree"] as const)("rule 2: without an account both settings come from %s config", async scope => {
+  const f = await fixture();
+  try {
+    seedForgeSignedOut();
+    await f.run(["commit", "--allow-empty", "-qm", "base"]);
+    let cwd = f.repo;
+    if (scope === "worktree") {
+      cwd = path.join(f.root, "lane");
+      await f.run(["worktree", "add", "-qb", "lane", cwd]);
+      await f.run(["config", "extensions.worktreeConfig", "true"]);
+      await f.run(["config", "user.name", "Shared Fixture"]);
+      await f.run(["config", "user.email", ["shared", "example.invalid"].join("@")]);
+    }
+    await f.run(["config", `--${scope}`, "user.name", "Repository Fixture"], f.source, cwd);
+    await f.run(["config", `--${scope}`, "user.email", email], f.source, cwd);
+    const inherited = { ...f.source, GIT_AUTHOR_EMAIL: ["other", "example.invalid"].join("@"),
+      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.email", GIT_CONFIG_VALUE_0: ["injected", "example.invalid"].join("@") };
+    expect(await repositoryCommitIdentity(cwd, realExec, inherited)).toEqual(configured as never);
+  } finally { f.close(); }
+});
+
+test.each(["user.name", "user.email", "both"] as const)("rule 5: missing %s names both settings and commits nothing", async missing => {
+  const f = await accountless();
+  try {
+    await f.run(["commit", "--allow-empty", "-qm", "base"]);
+    for (const key of missing === "both" ? ["user.name", "user.email"] : [missing]) await f.run(["config", "--unset", key]);
+    const identity = await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null);
+    expect(identity).toEqual({ policy: "repository", env: controllerCommitIdentityEnv(), refusal: COMMIT_CONFIG_REFUSAL });
+    expect(COMMIT_CONFIG_REFUSAL).toContain("user.name");
+    expect(COMMIT_CONFIG_REFUSAL).toContain("user.email");
+    const before = await f.run(["rev-parse", "HEAD"]);
+    const env = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, f.source)) };
+    const refused = await realExec("git", ["commit", "--allow-empty", "--no-verify", "-m", "agent work"], f.repo, env);
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain(COMMIT_CONFIG_REFUSAL);
+    expect(refused.stderr).not.toContain(email);
+    expect(await f.run(["rev-parse", "HEAD"])).toBe(before);
+  } finally { f.close(); }
+});
+
+test("rule 6: a repository with the machine policy keeps it for a stage without an account", async () => {
+  const f = await accountless();
+  try {
+    fs.writeFileSync(path.join(f.repo, "package.json"), JSON.stringify({ scripts: { "privacy:check": "bun scripts/privacy-publication-gate.ts" } }));
+    fs.mkdirSync(path.join(f.repo, "scripts"));
+    fs.writeFileSync(path.join(f.repo, "scripts/privacy-known-value-fingerprints.json"), "{}");
+    const machine = { policy: "machine", env: controllerCommitIdentityEnv() };
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null)).toEqual(machine as never);
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source)).toEqual(machine as never);
+    await f.run(["remote", "add", "origin", githubRemote]);
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", null)).toEqual(machine as never);
+    expect(await repositoryCommitIdentity(f.repo, realExec, f.source, "lane", "origin")).toEqual(refusedAccount as never);
+  } finally { f.close(); }
+});
+
+test("an accountless author is committed under Git's own spelling of the name", async () => {
+  const f = await accountless();
+  try {
+    await f.run(["config", "user.name", "\"Repository Fixture, Inc\","]);
+    const env = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, f.source)) };
+    await f.run(["commit", "--allow-empty", "-qm", "agent work"], env);
+    expect(await f.run(["log", "-1", "--format=%an%n%ae"])).toBe(`Repository Fixture, Inc\n${email}`);
+  } finally { f.close(); }
+});
+
+test("rules 2 to 4: a local stage's agent commits and merges through the guard, and its commits cannot be pushed to GitHub", async () => {
+  const f = await accountless();
+  try {
+    await f.run(["commit", "--allow-empty", "-qm", "base"]);
+    await f.run(["branch", "other"]);
+    await f.run(["remote", "add", "origin", githubRemote]);
+    const local = await prepareStageGitGuard("local-launch", f.repo, realExec, "2026-11-26T16:10:00Z", () => {}, null, null);
+    const env: NodeJS.ProcessEnv = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, { ...f.source, ...local })) };
+    await f.run(["commit", "--allow-empty", "-qm", "agent work"], env);
+    const own = await f.run(["rev-parse", "HEAD"]);
+    await f.run(["commit", "--amend", "--allow-empty", "-qm", "agent work, reworded"], env);
+    await f.run(["checkout", "-q", "other"], env);
+    await f.run(["commit", "--allow-empty", "-qm", "side work"], env);
+    await f.run(["merge", "--no-ff", "-qm", "join", "main"], env);
+    expect(own).not.toBe(await f.run(["rev-parse", "main"]));
+    expect(await f.run(["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])).toBe(["Repository Fixture", email, "Repository Fixture", email].join("\n"));
+    expect(await f.run(["log", "-1", "--format=%(trailers:only)"])).toBe(DELEGATUS_COAUTHOR);
+    const other = await realExec("git", ["commit", "--allow-empty", "--no-verify", "-m", "overridden"], f.repo,
+      { ...env, GIT_AUTHOR_EMAIL: ["other", "example.invalid"].join("@") });
+    expect(other.code).not.toBe(0);
+
+    // The same lane once it publishes: its next launch refuses the commit itself.
+    const publishing = await prepareStageGitGuard("local-launch", f.repo, realExec, "2026-11-26T16:10:00Z", () => {}, null, githubRemote).catch(() => null);
+    expect(publishing).toBeNull(); // the head moved, so the attempt cannot be prepared twice
+    const next = await prepareStageGitGuard("publishing-launch", f.repo, realExec, "2026-11-26T16:11:00Z", () => {}, null, githubRemote);
+    const bound = await repositoryPublicationSource(f.repo, { ...f.source, ...next });
+    expect(JSON.parse(bound[REPOSITORY_IDENTITY]!)).toEqual(refusedAccount);
+  } finally { f.close(); }
+});
+
+test("rule 4: the guard refuses a push to GitHub under every address and admits another host", async () => {
+  const f = await accountless();
+  try {
+    const remote = path.join(f.root, "remote.git");
+    await f.run(["init", "-q", "--bare", remote], f.source, f.root);
+    const env: NodeJS.ProcessEnv = { ...f.source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, f.source)) };
+    await f.run(["commit", "--allow-empty", "-qm", "agent work"], env);
+    // Stands in for the network: whatever the address, the peer is a local repository.
+    const transport = path.join(f.root, "transport");
+    fs.writeFileSync(transport, `#!/bin/sh\nexec git receive-pack '${remote}'\n`, { mode: 0o700 });
+    const push = { ...env, GIT_SSH_COMMAND: transport, GIT_SSH_VARIANT: "simple", PATH: sshAlias(f.root, "work-forge", "github.com") };
+    for (const address of [["git", "github.com:example/project.git"].join("@"), "ssh://" + ["git", "ssh.github.com/example/project.git"].join("@"),
+      ["git", "GitHub.com:example/project.git"].join("@"), "work-forge:example/project.git"]) {
+      const refused = await realExec("git", ["push", address, "HEAD:refs/heads/topic"], f.repo, push);
+      expect(refused.code, address).not.toBe(0);
+      expect(refused.stderr).toContain("push to GitHub refused");
+      expect(refused.stderr).not.toContain(email);
+      expect(await f.run(["for-each-ref"], f.source, remote)).toBe("");
+    }
+    await f.run(["push", "-q", ["git", "git.example.invalid:example/project.git"].join("@"), "HEAD:refs/heads/topic"], push);
+    await f.run(["push", "-q", remote, "HEAD:refs/heads/second"], push);
+    expect((await f.run(["for-each-ref", "--format=%(refname:short)"], f.source, remote)).split("\n")).toEqual(["second", "topic"]);
+    // HTTPS has no local peer here, so the hook is asked with Git's own arguments.
+    const hook = path.join(env.LLV_AGENT_GIT_GUARD_DIR!, "pre-push");
+    for (const [address, code] of [[githubRemote, 1], ["https://" + ["user", "github.com/example/project.git"].join("@"), 1], [elsewhere, 0]] as const) {
+      expect((await realExec("sh", [hook, "origin", address], f.repo, push)).code, address).toBe(code);
+    }
   } finally { f.close(); }
 });

@@ -12,6 +12,22 @@ export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
 }
 
+/** Where the work sends its commits: a remote name or URL, null when it
+ * publishes nothing, undefined when the caller cannot tell. */
+export type CommitDestination = string | null | undefined;
+
+const DESTINATION_FILE = "commit-destination";
+
+/** The lane's destination, recorded at launch beside the attempt's receipts so
+ * a runtime host in another process, or after a restart, reads the same one.
+ * An unreadable record is unknown, which counts every remote. */
+export async function stageCommitDestination(receipt: string): Promise<CommitDestination> {
+  try {
+    const { destination } = JSON.parse(await fs.readFile(path.join(receipt, DESTINATION_FILE), "utf8"));
+    return destination === null || typeof destination === "string" ? destination : undefined;
+  } catch { return undefined; }
+}
+
 /** One merge batch whose gate passed inside this attempt: the branch it may be
  * pushed to, the main it was built on and its members in commit order. */
 export type StageBatchGate = { branch: string; main: string; tip: string; members: { number: number; head: string }[] };
@@ -83,7 +99,7 @@ export async function restoreStageGitGuard(launchId: string | null | undefined, 
   return { LLV_STAGE_GIT_RECEIPT: directory, LLV_STAGE_GIT_WORKTREE: worktree };
 }
 
-export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null): Promise<Record<string, string>> {
+export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null, destination?: CommitDestination): Promise<Record<string, string>> {
   const directory = stageGitReceiptDirectory(launchId);
   const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
   if (gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) throw new Error("stage Git guard cannot read the worktree Git directory");
@@ -128,6 +144,7 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
   }
   // Plain files let the native hooks run without starting another interpreter.
   await fs.writeFile(path.join(directory, "base"), start.head, { mode: 0o600 });
+  await fs.writeFile(path.join(directory, DESTINATION_FILE), JSON.stringify({ destination }), { mode: 0o600 });
   if (start.releaseTag) {
     const binding = start.releaseTag;
     await fs.writeFile(path.join(directory, "release-mode"), "refused" in binding ? binding.refused : "", { mode: 0o600 });

@@ -518,6 +518,10 @@ turn on **Merge when the review passes**; see
   pipelines](#prepare-a-project-for-pipelines).
 - **The pipeline is refused because an engine is not connected.** See [If only
   one engine is connected](#if-only-one-engine-is-connected).
+- **A commit is refused because Git does not know who makes it.** Without a
+  GitHub account commits carry your own Git identity. Set it with
+  `git config --global user.name` and `git config --global user.email`, then
+  retry. Work that publishes to GitHub asks for `gh auth login` instead.
 - **No pull request, or no merge.** Pull requests and merging need a GitHub
   `origin` and a signed-in `gh`. Run `gh auth login` and check
   `git remote -v`.

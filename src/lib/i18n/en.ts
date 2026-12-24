@@ -353,7 +353,7 @@ export const en = {
   "settings.privacy.commitAttribution": "Delegatus co-author in agent commits",
   "settings.privacy.commitAttributionHint": "Show Delegatus as a co-author on GitHub for new agent commits in user repositories.",
   "settings.privacy.commitAccountResolved": "Agent commits use the GitHub noreply address for {login}.",
-  "settings.privacy.commitAccountUnresolved": "GitHub account unavailable. Run gh auth login --hostname github.com to enable agent commits.",
+  "settings.privacy.commitAccountUnresolved": "No GitHub account. Agent commits use the Git settings user.name and user.email. To publish to GitHub, run gh auth login --hostname github.com.",
   "settings.privacy.commitAttributionError": "Could not save or read the commit attribution setting.",
   "settings.privacy.swarmHint": "Public role rules shipped with Delegatus releases. Also turns on anonymous usefulness counts, with no text.",
   "settings.privacy.leaves": "What leaves this computer",

@@ -795,6 +795,38 @@ to land: <branch> (PR <url> where one exists)", and the merger's procedure
 gains the Git push path. Text-only edits; no prompt-phrase tests (project
 rule).
 
+### 4.9 Who a commit names without a GitHub account (added 2026-12-24)
+
+The evidence map in §1 predates #4516, which made the GitHub account's noreply
+address the only author and so refused every commit on an installation without
+an account. This slice removes that dependency. One function chooses the
+author, `repositoryCommitIdentity`
+(`src/lib/git/repositoryCommitIdentity.ts`); its callers only pass where the
+work sends its commits.
+
+| GitHub account | Where the commits go | Author and committer |
+|---|---|---|
+| resolved, or held through a failed read | anywhere | the account's noreply address, as before |
+| signed out, or no `gh` | nowhere, or a remote that is not GitHub | Git's `user.name` and `user.email`; a refusal that names both settings when one is missing |
+| signed out, or no `gh` | GitHub, or unknown in a repository with a GitHub remote | refused with the sign-in instruction |
+| never read (GitHub unreachable, no held account) | any work in a repository with a GitHub remote | refused with the sign-in instruction |
+
+- A lane is local when its publication policy pushes nothing. The stage's
+  launch records that beside its Git receipts, so the runtime host reads the
+  same answer after a restart. An agent started outside a lane states no
+  destination, so in a repository with a GitHub remote it still needs the
+  account.
+- GitHub is recognised behind a push URL, a URL rewrite and an SSH host alias.
+- An agent that commits under the Git settings gets a pre-push guard that
+  refuses GitHub. The publication check still admits only noreply mailboxes.
+- A repository that opted into the machine identity keeps it. Its stages use
+  the account while there is one and the machine identity for local work
+  without one.
+
+Publishing to a Git remote that is not GitHub, the pull request and the branch
+protection answer stay with S2 and S5: a lane with such a remote now commits,
+and its publication check still asks for the account.
+
 ## 5. GitHub as an adapter
 
 ### 5.1 One seam
