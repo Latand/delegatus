@@ -2319,6 +2319,8 @@ describe("seat authentication recovery through production seams", () => {
     await authFixture(true, async (f) => {
       await f.check();
       expect(f.row().authIncident?.rotation).toMatchObject({ state: "rotated" });
+      // The seat moved before its wakes stopped, so Legatus has nothing to hear.
+      expect(f.row().authWakeStop).toBeUndefined();
       expect(f.spawns).toHaveLength(1); expect(f.spawns[0]!.accountId).toBe(f.b.id);
       expect(f.spawns[0]!.prompt).toContain("Automatic rotation after authentication failure");
       expect(f.seat().seatEpoch).toBe(f.original.seatEpoch + 1);
@@ -2943,12 +2945,16 @@ describe("seat authentication recovery through production seams", () => {
 
   test("a lost final state write replays the real bridge, bot and board receipts without another notice", async () => {
     await authFixture(false, async (f) => {
-      let failOnce = true;
+      // The first check loses every write that carries the finished notice.
+      let lost = true;
       f.rig.deps.writeState = (project, row) => {
-        if (failOnce && row.authIncident?.notice?.card) { failOnce = false; throw new Error("lost state write"); }
+        if (lost && row.authIncident?.notice?.card) throw new Error("lost state write");
         writeSeatTickState(project, row);
       };
-      await f.check(); await f.check();
+      await f.check();
+      expect(f.row().authIncident?.notice?.card).not.toBe(true);
+      lost = false;
+      await f.check();
       expect(f.reports()).toHaveLength(1); expect(f.cloneSends).toHaveLength(1); expect(f.cards()).toHaveLength(1);
       expect(f.row().authIncident?.notice?.card).toBe(true);
       expect(f.sendRequests).toHaveLength(2); expect(new Set(f.sendRequests).size).toBe(1);
