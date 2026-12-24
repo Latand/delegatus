@@ -876,6 +876,37 @@ interface BrowserPhaseResult {
   browserStartupError?: CandidateBrowserStartupError;
 }
 
+/** One read of the learned rules window. A failure names the read, its status and what the server said stopped it. */
+export async function readRulesWindow<T>(baseUrl: string, query: string): Promise<T> {
+  const started = performance.now();
+  try {
+    const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}&${query}`, { signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    return await response.json() as T;
+  } catch (error) {
+    throw new Error(`rules-window read ${query} failed after ${Math.round(performance.now() - started)}ms: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The window's own reads: the levels, then every level it can open, then the
+ * next pass. The list times are logged before the next pass is asked for, so a
+ * slow or refused one neither adds to them nor hides them. Answers the whole time. */
+export async function readRulesWindowHistory(baseUrl: string, note: (line: string) => void): Promise<number> {
+  const started = performance.now();
+  const elapsed = (from = started) => Math.round(performance.now() - from);
+  const body = await readRulesWindow<{ scopes: { scope: string; revision: number }[]; curation: { passes: unknown[] } }>(baseUrl, "panel=overview");
+  if (body.scopes.filter(scope => scope.revision > 0).length !== 100 || body.curation.passes.length !== 50) throw new Error("rules-window history view was incomplete");
+  for (const [index, { scope }] of body.scopes.entries()) {
+    await readRulesWindow(baseUrl, `panel=active&target=${encodeURIComponent(scope)}`);
+    if (index === 0) note(`rules list appeared after ${elapsed()}ms`);
+  }
+  note(`rules of all ${body.scopes.length} levels read after ${elapsed()}ms`);
+  const scheduleStarted = performance.now();
+  await readRulesWindow(baseUrl, "panel=schedule");
+  note(`rules next-pass time read in ${elapsed(scheduleStarted)}ms`);
+  return elapsed();
+}
+
 /**
  * The candidate's own production build (`next start` from the image's `.next`)
  * over the registry the release phases left, opened in eight browser views
@@ -925,13 +956,10 @@ async function browserPhase(input: {
           input.servingHistory.curatorReads = 1;
           input.servingHistory.curatorMs = Number(outcome.report.ms);
           input.servingHistory.curatorLoopMaxMs = Number(outcome.report.loopMaxMs);
-          const started = performance.now();
           const rulesStartedAt = Date.now();
-          const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}`, { signal: AbortSignal.timeout(60_000) });
-          const body = await response.json() as { scopes?: { revision: number }[]; curation?: { passes?: unknown[] } };
-          if (!response.ok || body.scopes?.filter(scope => scope.revision > 0).length !== 100 || body.curation?.passes?.length !== 50) throw new Error("rules-window history view was incomplete");
+          const rulesMs = await readRulesWindowHistory(baseUrl, input.note);
           input.servingHistory.rulesViews = 1;
-          input.servingHistory.rulesMs = Math.round(performance.now() - started);
+          input.servingHistory.rulesMs = rulesMs;
           rulesWindow = { from: rulesStartedAt, to: Date.now() };
           readsDoneAt = Date.now();
         })();

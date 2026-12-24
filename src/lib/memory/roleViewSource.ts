@@ -601,28 +601,35 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
         cache.rows.delete(rowKey); cache.rows.set(rowKey, cached);
         result.push({ ...cached.row, active: [...cached.row.active], calls: yield* passCalls(cached.calls, pass) }); settled = true; yield null; continue;
       }
-      // json_each parses the scope once. CASE never materializes the history
-      // value; its type still validates the same persisted boundary.
-      const fields = reader("__llvCurationVersionReader").query<{ key: string; type: string; value: string | number | null }, [string]>(
-        "SELECT h.key,h.type,CASE WHEN h.key='history' THEN NULL ELSE h.value END AS value " +
-        "FROM state_rows s,json_each(s.value_json) h WHERE s.collection='role_memory' AND s.row_key=? " +
-        "AND h.key IN ('kind','scope','revision','revisionScope','active','curatedAt','history','historyRows')"
-      ).all(rowKey);
-      if (!fields.length) continue;
-      const header = new Map(fields.map(field => [field.key, field]));
-      const scope = header.get("scope")?.value as string;
-      const activeField = header.get("active");
-      if (header.get("kind")?.value !== "scope" || activeField?.type !== "array" || header.get("history")?.type !== "array") throw Error("invalid projected memory scope");
-      const active = JSON.parse(activeField.value as string) as string[];
-      const rev = header.get("revision")?.value as number;
-      const revisionScope = header.get("revisionScope")?.value as string | null | undefined;
-      const curatedAt = header.get("curatedAt")?.value as string | null | undefined;
-      const stored = header.get("historyRows")?.type === "object" ? JSON.parse(header.get("historyRows")!.value as string) as HistoryRows : null;
-      yield null;
-      const curated = new Map<string, number>(), facts: LessonFact[] = [], calls: ScopeCalls = new Map();
-      let callBytes = 0, changed = false;
-      const db = curationHistoryReader();
+      const db = curationHistoryReader(), calls: ScopeCalls = new Map();
+      let row: CurationScopeInput, read = version, callBytes = 0;
       try {
+        // The header and the history rows come from one snapshot of this scope,
+        // so writes that land while the caller yields cannot tear them apart.
+        db.exec("BEGIN");
+        // json_each parses the scope once. CASE never materializes the history
+        // value; its type still validates the same persisted boundary.
+        const headerRows = db.prepare<{ row_revision: number; key: string; type: string; value: string | number | null }, [string]>(
+          "SELECT s.row_revision,h.key,h.type,CASE WHEN h.key='history' THEN NULL ELSE h.value END AS value " +
+          "FROM state_rows s,json_each(s.value_json) h WHERE s.collection='role_memory' AND s.row_key=? " +
+          "AND h.key IN ('kind','scope','revision','revisionScope','active','curatedAt','history','historyRows')"
+        );
+        let fields: ReturnType<typeof headerRows.all>;
+        try { fields = headerRows.all(rowKey); } finally { headerRows.finalize(); }
+        if (!fields.length) continue;
+        read = fields[0]!.row_revision;
+        const header = new Map(fields.map(field => [field.key, field]));
+        const scope = header.get("scope")?.value as string;
+        const activeField = header.get("active");
+        if (header.get("kind")?.value !== "scope" || activeField?.type !== "array" || header.get("history")?.type !== "array") throw Error("invalid projected memory scope");
+        const active = JSON.parse(activeField.value as string) as string[];
+        const rev = header.get("revision")?.value as number;
+        const revisionScope = header.get("revisionScope")?.value as string | null | undefined;
+        const curatedAt = header.get("curatedAt")?.value as string | null | undefined;
+        const stored = header.get("historyRows")?.type === "object" ? JSON.parse(header.get("historyRows")!.value as string) as HistoryRows : null;
+        yield null;
+        const curated = new Map<string, number>(), facts: LessonFact[] = [];
+        let changed = false;
         const note = (fields: string | null) => {
           if (!fields) throw Error("invalid projected memory history");
           const [revision, revisionScope, at, by, added, merged, rewritten, passId, counts] = JSON.parse(fields);
@@ -661,19 +668,22 @@ export function* curationScopeInputs(rowKeys: readonly string[], claim: Curation
         try {
           if (!changed) for (const item of history.iterate(rowKey)) { note(item.fields); yield null; }
         } finally { history.finalize(); }
+        if (changed) continue;
+        const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
+        row = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
+          reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
       } finally { db.close(); }
-      if (changed) continue;
-      const since = [curatedAt, claim.lastClaimAt].filter((at): at is string => !!at).sort().at(-1) ?? "";
-      const row: CurationScopeInput = { scope, revision: rev, ...(revisionScope == null ? {} : { revisionScope }), active,
-        reviewedRevision: curated.get(revisionScope ?? scope) ?? 0, newLessons: yield* countLessons(facts, curated, since, claim) };
-      if (revision() !== version || databaseFileIdentity(file) !== identity) continue;
-      result.push({ ...row, active: [...active], calls: yield* passCalls(calls, pass) }); settled = true;
-      const bytes = Buffer.byteLength(rowKey + stamp + JSON.stringify(row)) + callBytes;
+      // A caller that observes rows wants the scope as it is now. Without an
+      // observer the snapshot is the answer, however often writers move on.
+      if (databaseFileIdentity(file) !== identity || observe && revision() !== version) continue;
+      const readStamp = `${read}:${boundary}`;
+      result.push({ ...row, active: [...row.active], calls: yield* passCalls(calls, pass) }); settled = true;
+      const bytes = Buffer.byteLength(rowKey + readStamp + JSON.stringify(row)) + callBytes;
       if (bytes <= 128 * 1024) {
         // Another independent reader may have completed while this one yielded.
         const previous = cache.rows.get(rowKey);
         if (previous) { cache.rows.delete(rowKey); cache.bytes -= previous.bytes; }
-        cache.rows.set(rowKey, { stamp, row, calls, bytes }); cache.bytes += bytes;
+        cache.rows.set(rowKey, { stamp: readStamp, row, calls, bytes }); cache.bytes += bytes;
         while (cache.rows.size > 64 || cache.bytes > 1024 * 1024) {
           const oldest = cache.rows.keys().next().value!;
           cache.bytes -= cache.rows.get(oldest)!.bytes; cache.rows.delete(oldest);
@@ -1164,14 +1174,17 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
 }
 
 
-/** Saved profile freshness needs active membership and revision stamps only.
+export type ProfileRule = Pick<RoleMemoryRule, "id" | "changedAt" | "rule" | "why">;
+/** The saved profile needs active membership, revision stamps and the texts a
+ * new summary is written from.
  * Preserve each scope's active order without decoding histories or provenance. */
-export function activeProfileBasis(scopes: readonly string[]): Map<string, Array<Pick<RoleMemoryRule, "id" | "changedAt">>> {
-  const basis = new Map(scopes.map(scope => [scope, [] as Array<Pick<RoleMemoryRule, "id" | "changedAt">>]));
+export function activeProfileBasis(scopes: readonly string[]): Map<string, Array<ProfileRule>> {
+  const basis = new Map(scopes.map(scope => [scope, [] as Array<ProfileRule>]));
   if (!scopes.length || !roleMemoryCollection()) return basis;
-  const rows = reader("__llvProfileBasisReader").query<{ scope: string; id: string; changedAt: string }, [string]>(`
+  const rows = reader("__llvProfileBasisReader").query<{ scope: string } & ProfileRule, [string]>(`
     SELECT wanted.value AS scope, json_extract(r.value_json, '$.id') AS id,
-      json_extract(r.value_json, '$.changedAt') AS changedAt
+      json_extract(r.value_json, '$.changedAt') AS changedAt,
+      json_extract(r.value_json, '$.rule') AS rule, json_extract(r.value_json, '$.why') AS why
     FROM json_each(?) wanted CROSS JOIN state_rows s
     CROSS JOIN json_each(s.value_json, '$.active') a CROSS JOIN state_rows r
     WHERE s.collection='role_memory' AND s.row_key='s:' || wanted.value
@@ -1180,7 +1193,7 @@ export function activeProfileBasis(scopes: readonly string[]): Map<string, Array
       AND json_extract(r.value_json, '$.kind')='rule'
     ORDER BY CAST(wanted.key AS INTEGER), CAST(a.key AS INTEGER)
   `).all(JSON.stringify(scopes));
-  for (const row of rows) basis.get(row.scope)!.push({ id: row.id, changedAt: row.changedAt });
+  for (const { scope, ...rule } of rows) basis.get(scope)!.push(rule);
   return basis;
 }
 

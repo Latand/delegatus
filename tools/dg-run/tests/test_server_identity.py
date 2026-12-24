@@ -55,6 +55,21 @@ class ServerIdentity(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), ["test-runner-host", "test-account"])
 
+    def disk(self):
+        code = PROBE.replace('print(json.dumps([names["HOST"], names["ACCOUNT"]]))',
+                             'print(json.dumps([names["MIN_FREE"], names["IDLE_HOURS"]]))').format(path=str(self.release / "serve.py"))
+        return subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=self.env(), timeout=60)
+
+    def test_disk_defaults_and_overrides(self):
+        self.write({"host": "h", "account": "a"})
+        done = self.disk()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), [32 * 1024**3, 6])
+        self.write({"host": "h", "account": "a", "min_free_gib": 120, "idle_hours": 48})
+        done = self.disk()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), [120 * 1024**3, 48])
+
     def test_missing_or_invalid_identity_stops_at_import(self):
         cases = {
             "missing file": None,
@@ -73,6 +88,15 @@ class ServerIdentity(unittest.TestCase):
                 done = self.load()
                 self.assertEqual(done.returncode, 1)
                 self.assertIn("dg-run runner has no valid host and account in runner.json", done.stderr)
+                self.assertEqual(done.stdout, "")
+
+    def test_invalid_disk_settings_stop_at_import(self):
+        for key, value in (("min_free_gib", 8), ("min_free_gib", "64"), ("idle_hours", 0), ("idle_hours", 1.5)):
+            with self.subTest(key=key, value=value):
+                self.write({"host": "h", "account": "a", key: value})
+                done = self.load()
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(f"dg-run runner has an invalid {key} in runner.json", done.stderr)
                 self.assertEqual(done.stdout, "")
 
     def test_wrong_machine_is_refused_before_the_request_is_read(self):

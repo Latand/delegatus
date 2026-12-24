@@ -10,7 +10,7 @@ import { bindMergerContract } from "./mergerContract.fixture";
 import { git as batchGit } from "../../../scripts/merge-batch";
 import { START, NOW, nextFixture, fixture } from "./stageAttemptPush.fixture";
 
-test.each(["batch", "earlier producer", "pull ref only", "tracking ref"] as const)("merger contract native boundary: %s", async mode => {
+test.each(["hand-made batch", "earlier producer", "pull ref only", "tracking ref"] as const)("merger contract native boundary: %s", async mode => {
   const f = await fixture(true);
   let contract: Awaited<ReturnType<typeof bindMergerContract>> | undefined;
   try {
@@ -51,7 +51,9 @@ test.each(["batch", "earlier producer", "pull ref only", "tracking ref"] as cons
     if (mode === "tracking ref") git(work, "fetch", "origin", "+refs/heads/topic-13:refs/remotes/origin/topic-13");
     const ref = resolution ? "refs/heads/topic-13" : "refs/heads/merge-batch/fixture";
     const push = () => git(work, "push", resolution ? f.remote : "origin", `${tip}:${ref}`);
-    const refused = mode === "earlier producer" || mode === "pull ref only";
+    // A batch branch takes only a gated batch, whatever history the lane has;
+    // scripts/merge-batch.stage.test.ts holds the admitted side.
+    const refused = mode !== "tracking ref";
     if (refused) {
       expect(push).toThrow("stage push refused");
       expect(await fs.readFile(path.join(contract.receipt, "refused"), "utf8")).toContain("stage push refused");
