@@ -1004,7 +1004,9 @@ export function isPipelineMerge(value: unknown): boolean {
     && Array.isArray(merge.updates) && merge.updates.every((update) => Boolean(update) && typeof update === "object"
       && typeof (update as Record<string, unknown>).requestedAt === "string" && isNullableString((update as Record<string, unknown>).head)
       && [(update as Record<string, unknown>).commit, (update as Record<string, unknown>).base]
-        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha))))
+        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha)))
+      && ((update as Record<string, unknown>).attempt === undefined
+        || (Number.isSafeInteger((update as Record<string, unknown>).attempt) && ((update as Record<string, unknown>).attempt as number) >= 0)))
     && isStringList(merge.seenChecks)
     && (merge.optionalFailedChecks === undefined || isStringList(merge.optionalFailedChecks))
     && isNullableString(merge.head) && isNullableString(merge.headSeenAt)

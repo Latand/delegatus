@@ -1543,8 +1543,10 @@ export type PipelineMerge = {
   /** One entry per base update: an older runner's `update-branch`, or the
       runner's own merge of the base tip `base` into the chain tip, the exact
       `commit` it recorded before pushing. `head` stays null until the update's
-      commit is seen on the PR and admitted to the chain. */
-  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string }>;
+      commit is seen on the PR and admitted to the chain. `attempt` is the value
+      of `attempts` that issued it: a red check on its head is final only within
+      that attempt. Records from an older runner lack it until their next read. */
+  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string; attempt?: number }>;
   /** Every check name seen on any head of this PR, a union. */
   seenChecks: string[];
   /** Optional red checks on the last observed open head; retained after landing. */
