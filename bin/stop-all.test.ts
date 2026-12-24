@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { formatStopReport, processProbe, registryTargets, stopEverything, stopSucceeded } from "./stop-all.mjs";
+import { formatStopReport, processProbe, registryTargets, stopEverything, stopLauncherAgents, stopSucceeded } from "./stop-all.mjs";
 
 /* `delegatus stop --all` against processes this file starts and a registry the
    real store writes, in a private state directory. Nothing else is signalled:
@@ -118,6 +118,158 @@ async function writeRegistry(state: string, entries: ReturnType<typeof hostEntry
 }
 
 const quick = { graceMs: 1_000, killMs: 2_000, pollMs: 20, launcherWaitMs: 3_000 };
+
+test.skipIf(!probe)("a full stop reads the persisted installation and covers detached transport helpers", async () => {
+  const state = stateDirectory();
+  const installId = "aaaaaaaaaaaaaaaa";
+  const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
+  const host = await startHost();
+  const helper = await startHost();
+  const row = hostEntry("transport", identity(host.root.pid, host.root.identity));
+  Object.assign(row.structuredHost, { installId, supportProcesses: [identity(helper.root.pid, helper.root.identity)] });
+  await writeRegistry(state, [row]);
+  expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+  expect([host.root, host.leaf, helper.root, helper.leaf].some(alive)).toBe(false);
+});
+
+test.skipIf(!probe)("a full stop preserves the native exit receipt when an engine ignores SIGTERM", async () => {
+  const { nativeWaitOwnerSource } = await import("@/lib/runtime/nativeWaitOwner");
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const ready = path.join(state, "ready");
+  const engine = `
+    process.on("SIGTERM", () => {});
+    require("node:fs").writeFileSync(process.argv[1], "ready");
+    setInterval(() => {}, 1000);
+  `;
+  const waiter = spawn(process.execPath, ["-e", nativeWaitOwnerSource, "--",
+    JSON.stringify([state, process.execPath, "-e", engine, ready])], { detached: true, stdio: "ignore" });
+  handles.push(waiter);
+  const helper = { pid: waiter.pid!, identity: probe!.identity(waiter.pid!)! };
+  owned.push(helper);
+  const native = await reported(path.join(state, "native.json"));
+  for (let i = 0; i < 200 && !fs.existsSync(ready); i++) await Bun.sleep(10);
+  expect(fs.existsSync(ready)).toBe(true);
+  const row = hostEntry("stubborn", identity(native.pid, native.identity));
+  const writer = identity(helper.pid, helper.identity);
+  Object.assign(row.structuredHost, { installId: config.installId, supportProcesses: [writer] });
+  const receipt = { key: row.key, hostSetup: { processes: [writer, row.structuredHost.process] } };
+  fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({
+    entries: { "codex:stubborn": row }, receipts: { launch: receipt },
+  }));
+  expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+  expect([native, helper].some(alive)).toBe(false);
+  expect(JSON.parse(fs.readFileSync(path.join(state, "native-exit.json"), "utf8"))).toMatchObject({
+    code: null, signal: "SIGKILL",
+  });
+}, 15_000);
+
+test.skipIf(!probe?.bootEpoch())("an unverified launch setup counts only while it can name a process of this boot", async () => {
+  const state = stateDirectory();
+  const config = { stateDirectory: state, installId: "aaaaaaaaaaaaaaaa", socketPath: path.join(state, "fixture.sock") };
+  const epoch = probe!.bootEpoch()!;
+  // Exited identities: nothing is signalled in any case below.
+  const setup = (bootEpoch: string | null, createdAt: string) => ({
+    launchId: "setup", engine: "codex", state: "completed", createdAt,
+    admissionOwner: bootEpoch ? { pid: 999_999_998, startIdentity: "999999998:1", bootEpoch } : null,
+    hostSetup: {
+      phase: "executing", execPermitGranted: true, cleanupTreeUnverified: true,
+      processes: bootEpoch ? [{ pid: 999_999_997, startIdentity: "999999997:1", bootEpoch }] : [],
+    },
+  });
+  const stop = async (receipt: ReturnType<typeof setup>) => {
+    fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: {}, receipts: { setup: receipt } }));
+    return stopLauncherAgents(config, undefined, async () => {});
+  };
+  const now = new Date().toISOString();
+  expect(await stop(setup(otherBoot(epoch), now))).toEqual({ stopped: 0, unverified: 0 });
+  expect(await stop(setup(epoch, now))).toEqual({ stopped: 0, unverified: 1 });
+  // A setup that recorded no identity is judged by when it started.
+  expect(await stop(setup(null, "2000-01-01T00:00:00.000Z"))).toEqual({ stopped: 0, unverified: 0 });
+  expect(await stop(setup(null, now))).toEqual({ stopped: 0, unverified: 1 });
+});
+
+test.skipIf(!probe)("a full stop leaves a recorded host claimed by another live Viewer during shutdown", async () => {
+  const state = stateDirectory();
+  const installId = "aaaaaaaaaaaaaaaa";
+  const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
+  const host = await startHost();
+  const otherViewer = await startHost();
+  const row = hostEntry("transferred", identity(host.root.pid, host.root.identity));
+  Object.assign(row.structuredHost, { installId });
+  await writeRegistry(state, [row]);
+  const result = await stopLauncherAgents(config, undefined, async () => {
+    const db = new (await import("bun:sqlite")).Database(path.join(state, "agent-registry.sqlite"));
+    try {
+      const owner = identity(otherViewer.root.pid, otherViewer.root.identity);
+      db.query("UPDATE registry_rows SET value_json = json_set(value_json, '$.claimOwner', ?) WHERE collection = 'entries'")
+        .run(`structured-host:${JSON.stringify(owner)}`);
+    } finally { db.close(); }
+  });
+  expect(result).toEqual({ stopped: 0, unverified: 0 });
+  expect([host.root, host.leaf, otherViewer.root].every(alive)).toBe(true);
+});
+
+test.skipIf(!probe)("a full stop opens the published JSON registry while a stale SQLite mirror exists", async () => {
+  const state = stateDirectory();
+  const installId = "aaaaaaaaaaaaaaaa";
+  const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
+  const host = await startHost();
+  const stale = await startHost();
+  await writeRegistry(state, [hostEntry("stale", identity(stale.root.pid, stale.root.identity))]);
+  fs.writeFileSync(path.join(state, "agent-registry.backend.json"), JSON.stringify({ schemaVersion: 1, mode: "off", sqliteFile: null }));
+  fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: {
+    "codex:current": hostEntry("current", identity(host.root.pid, host.root.identity)),
+  } }));
+  expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+  expect([host.root, host.leaf, stale.root, stale.leaf].map(alive)).toEqual([false, false, true, true]);
+});
+
+test.if(process.platform === "linux")("a full stop retires the exact recorded scope after its native root has exited", async () => {
+  const state = stateDirectory();
+  const installId = "aaaaaaaaaaaaaaaa";
+  const config = { stateDirectory: state, installId, socketPath: path.join(state, "fixture.sock") };
+  const unit = "delegatus-agent-fixture.scope";
+  const row = hostEntry("scope", identity(4_000_100, "4000100:1"));
+  Object.assign(row.structuredHost, { process: null, scope: { unit, bootEpoch: probe!.bootEpoch() } });
+  await writeRegistry(state, [row]);
+  const bin = path.join(state, "bin");
+  fs.mkdirSync(bin);
+  const calls = path.join(state, "scope.calls");
+  fs.writeFileSync(path.join(bin, "systemctl"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$LLV_SCOPE_TEST_CALLS"
+case "$2" in
+  show) if [ -e "$LLV_SCOPE_TEST_CALLS.done" ]; then printf 'not-found\\n'; exit 1; else printf 'loaded\\n'; fi ;;
+  stop) : > "$LLV_SCOPE_TEST_CALLS.done" ;;
+esac
+`, { mode: 0o700 });
+  const originalPath = process.env.PATH;
+  const originalCalls = process.env.LLV_SCOPE_TEST_CALLS;
+  process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
+  process.env.LLV_SCOPE_TEST_CALLS = calls;
+  try {
+    expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 1, unverified: 0 });
+    // The same scope name with conflicting host and scope boot records
+    // must not reach the service manager, even for an existence check.
+    fs.writeFileSync(path.join(state, "agent-registry.backend.json"), JSON.stringify({ schemaVersion: 1, mode: "off", sqliteFile: null }));
+    Object.assign(row.structuredHost, { exitProcess: { pid: 4_000_100, startIdentity: "4000100:1", bootEpoch: "previous" } });
+    fs.writeFileSync(path.join(state, "agent-registry.json"), JSON.stringify({ entries: { "codex:scope": row } }));
+    expect(await stopLauncherAgents(config, undefined, async () => {})).toEqual({ stopped: 0, unverified: 1 });
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalCalls === undefined) delete process.env.LLV_SCOPE_TEST_CALLS;
+    else process.env.LLV_SCOPE_TEST_CALLS = originalCalls;
+  }
+  expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual([
+    `--user show --value -p LoadState ${unit}`,
+    `--user kill --kill-who=all --signal=SIGTERM ${unit}`,
+    `--user show --value -p LoadState ${unit}`,
+    `--user kill --kill-who=all --signal=SIGKILL ${unit}`,
+    `--user stop --no-block ${unit}`,
+    `--user show --value -p LoadState ${unit}`,
+  ]);
+});
 
 test.skipIf(!probe)("only recorded hosts stop: a same-named foreign process, a reused pid and an unproven record stay running", async () => {
   const state = stateDirectory();
