@@ -42,7 +42,7 @@ import path from "node:path";
 import { stopFixtureIdentity, stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
 import { captureProcessIdentity } from "../src/lib/processIdentity";
 import { candidatePerformanceDetail, parseCandidatePerformanceReport } from "../src/runtime-host/candidatePerformance";
-import { candidateLoadSignals } from "../src/runtime-host/candidateLoadSampler";
+import { assessCandidateLoad, candidateMissingLoadDetail } from "../src/runtime-host/candidateLoadSampler";
 import { candidateArtifactAttemptBreaches } from "../src/runtime-host/candidateArtifactEvidence";
 
 const USAGE = "usage: bun scripts/verify-viewer-runtime.ts [--load-modules | --codex-socket | --performance [--scale <0..1>]]";
@@ -698,17 +698,24 @@ if (import.meta.main) {
     ], { cwd: process.cwd(), stdio: ["ignore", "pipe", "inherit"] });
     let output = "";
     gate.stdout?.on("data", (chunk) => { output += String(chunk); });
-    await new Promise((resolve) => gate.once("exit", resolve));
+    await new Promise<void>((resolve, reject) => {
+      gate.once("close", () => resolve());
+      gate.once("error", reject);
+    });
     const performance = parseCandidatePerformanceReport(output);
-    const signals = candidateLoadSignals(performance.load, "ci");
-    const spoiled = signals.length > 0 && !candidateArtifactAttemptBreaches(performance).some(
+    const { missingSensors, signals } = assessCandidateLoad(performance.load, "ci");
+    const decisive = candidateArtifactAttemptBreaches(performance).some(
       ({ kind }) => kind === "state" || kind === "scenario",
     );
-    console.log(JSON.stringify({ ...performance, spoiled, loadSignals: signals }, null, 2));
-    console.error(spoiled ? `viewer performance measurement spoiled: ${signals.join(", ")}` : performance.ok
-      ? `viewer performance verified under ${performance.runtime} against ${performance.measurements?.dataset.rows} registry rows`
-      : `viewer performance failed under ${performance.runtime}: ${candidatePerformanceDetail(performance)}`);
-    process.exit(performance.ok && !spoiled ? 0 : 1);
+    const spoiled = !decisive && signals.length > 0;
+    const missing = !decisive && missingSensors.length > 0;
+    console.log(JSON.stringify({ ...performance, spoiled, loadSignals: signals, missingSensors }, null, 2));
+    if (missing) console.error(`viewer performance measurement inconclusive: ${candidateMissingLoadDetail(missingSensors)}`);
+    else if (spoiled) console.error(`viewer performance measurement spoiled by outside load: ${signals.join(", ")}`);
+    else if (performance.ok) {
+      console.error(`viewer performance verified under ${performance.runtime} against ${performance.measurements?.dataset.rows} registry rows`);
+    } else console.error(`viewer performance failed under ${performance.runtime}: ${candidatePerformanceDetail(performance)}`);
+    process.exit(performance.ok && !spoiled && !missing ? 0 : 1);
   }
 
   const report = await verifyViewerRuntime(process.cwd());
