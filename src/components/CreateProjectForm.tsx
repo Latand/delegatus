@@ -169,6 +169,8 @@ export function CreateProjectForm({
   const shape = inWindow ? "rounded-control text-ui" : "rounded-[9px] text-[12px]";
   const buttonClass = `${shape} border border-border bg-card font-semibold hover:bg-canvas ${FOCUS} disabled:opacity-60 ${height}`;
   const filledClass = `${shape} bg-brand font-semibold text-on-brand hover:opacity-90 ${FOCUS} disabled:opacity-60 ${height} ${inWindow ? "px-3.5" : "flex-1"}`;
+  /* The folder control stands in the window as tall and as round as the name field above it. */
+  const spacing = inWindow ? "gap-3 [&_[data-directory-trigger]]:min-h-9 [&_[data-directory-trigger]]:rounded-control [&_[data-directory-trigger]]:bg-canvas [&_[data-directory-trigger]]:px-3" : "gap-1.5";
   const draft: CreateDraft = twin ? "taken" : name.trim() ? "name" : "none";
   useEffect(() => {
     onDraftChange?.(draft);
@@ -217,7 +219,7 @@ export function CreateProjectForm({
   return (
     <form
       data-create-project-form=""
-      className={`${className} flex flex-col ${inWindow ? "gap-3" : "gap-1.5"}`}
+      className={`${className} flex flex-col ${spacing}`}
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
