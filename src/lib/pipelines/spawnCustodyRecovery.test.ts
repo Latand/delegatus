@@ -117,8 +117,10 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
             ? { state: host.exitCode === null && host.signalCode === null ? "alive" : "gone", pid: host.pid }
             : await hostProcess?.(conversationId) ?? { state: "unknown", pid: null };
         };
+        // The fixture cannot prove whose writer this is, so the retry stops nothing and refuses.
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports))
-          .toMatchObject({ error: expect.stringContaining("live stage host") });
+          .toMatchObject({ status: 409, error: expect.stringContaining("delivery evidence changed; retry was cancelled") });
+        expect(host.exitCode === null && host.signalCode === null).toBe(true);
         host.kill();
         await host.exited;
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports)).not.toHaveProperty("error");

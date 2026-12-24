@@ -5,6 +5,7 @@ import path from "node:path";
 import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { chooseSource } from "./fixtures/source";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
+import { storedLeftOutLine } from "./leftOutRules";
 import { activeRoleRuleRows } from "./roleViewSource";
 import { memorySelection, prepareRoleSelection, roleSelectionCollection, selectionCandidate } from "./roleSelection";
 import { applyCuration } from "./curation/apply";
@@ -532,7 +533,11 @@ test.each([["shadow", 0], ["oversized", 60]])("a stored %s row keeps the lines i
     expect(Object.keys(next).length).toBeLessThan(Object.keys(first).length);
     for (const id of chosen) expect(next[id]).toBe(first[id]);
     for (const [id, line] of Object.entries(next)) expect(line).toBe(first[id]);
-    expect(notices(resumed)).toEqual(notices(whole.block));
+    // The first notices stay; the one new line counts the rules this smaller start leaves out.
+    const left = Object.keys(first).length - Object.keys(next).length;
+    expect(storedLeftOutLine(whole.block)).toBe("");
+    expect(storedLeftOutLine(resumed)).toStartWith(`Left out of this block: ${left} more active rule`);
+    expect(notices(resumed).filter(line => line !== storedLeftOutLine(resumed))).toEqual(notices(whole.block));
     expect(Buffer.byteLength(resumed)).toBeLessThanOrEqual(24_000);
     expect(memorySelection(key)).toMatchObject({ shadow: false, block: resumed });
   } finally { warn.mockRestore(); }

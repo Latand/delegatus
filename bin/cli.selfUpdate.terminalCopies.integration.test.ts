@@ -24,7 +24,8 @@ async function waitingTerminalUpdate(layout: "checkout" | "standalone") {
   const worker = path.join(candidate.dir, layout === "checkout" ? "" : "dist/standalone", ".next/server/state-backup-worker.js");
   mkdirSync(path.dirname(worker), { recursive: true });
   writeFileSync(worker, await bundle.outputs[0]!.text());
-  symlinkSync(path.resolve("node_modules/next"), path.join(candidate.dir, "node_modules/next"), "dir");
+  // Bun.build does not split, so the lazy parts of the worker load their packages at once.
+  for (const name of ["next", "sharp"]) symlinkSync(path.resolve("node_modules", name), path.join(candidate.dir, "node_modules", name), "dir");
   const backups = path.join(fixture.state, "backups", "sqlite");
   const started = path.join(fixture.root, "copies-at-start.json");
   const entry = path.join(candidate.dir, "bin", "cli.mjs");

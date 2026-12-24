@@ -239,7 +239,8 @@ test("every revalidation timer labels its synchronous row read and refusal", asy
     const ports = {
       pipelineRecordRevalidator: revalidator,
       withViewerOperation: h.operation, matches: () => true,
-      pipeline: record, preview: record, attempt: { activation: true }, expected: JSON.stringify(record), abort,
+      pipeline: record, preview: record, attempt: { activation: true }, stage: { id: "fixture" }, abort,
+      launchInputRecord: (current: unknown) => JSON.stringify(current), expected: JSON.stringify(record),
       admission: null, budgetRefusal: () => null, receiptMatches: () => true,
       reviewIngressFence: () => "fixture", fence: "fixture",
       version: () => { read(); return "fixture"; }, rowVersion: "fixture",
