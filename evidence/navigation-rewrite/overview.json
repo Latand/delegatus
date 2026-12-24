@@ -2,6 +2,46 @@
  "values": "invented",
  "readings": [
   {
+   "frame": "overview-1000-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-1000-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-1000-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-1000-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
    "frame": "overview-1280-dark-en",
    "rail": {
     "width": 240,
@@ -320,6 +360,46 @@
     "rows": 16
    },
    "main": 1200
+  },
+  {
+   "frame": "overview-crowd-stopped-1000-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-crowd-stopped-1000-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-crowd-stopped-1000-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-crowd-stopped-1000-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
   },
   {
    "frame": "overview-crowd-stopped-1280-dark-en",
@@ -1560,6 +1640,46 @@
     "rows": 16
    },
    "main": 1200
+  },
+  {
+   "frame": "overview-stopped-1000-dark-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-stopped-1000-dark-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-stopped-1000-light-en",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
+  },
+  {
+   "frame": "overview-stopped-1000-light-uk",
+   "rail": {
+    "width": 240,
+    "listHeight": 383,
+    "systemHeight": 141,
+    "rows": 16
+   },
+   "main": 760
   },
   {
    "frame": "overview-stopped-1280-dark-en",
