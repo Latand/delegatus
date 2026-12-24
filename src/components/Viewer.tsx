@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronRight, Folders, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -16,7 +16,8 @@ import { useProjectCuration } from "@/hooks/useProjectCuration";
 import { ReviewHistoryHost } from "@/components/flows/ReviewHistory";
 import { useEffectiveFlows } from "@/components/flows/flowModel";
 import { WorkLinksProvider } from "@/components/workLinks/workLinksContext";
-import { useFiles } from "@/hooks/useFiles";
+import { TaskReadNotice } from "./kanban/FullRecordReader";
+import { readBoardAuthority, readFilesBoardWindow, useFiles, useTaskRecord } from "@/hooks/useFiles";
 import { ServerReachProvider, useDerivedServerReach } from "@/hooks/serverReach";
 import { publishConversationAvailability } from "@/lib/mcp/availability";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -94,7 +95,7 @@ import { OrchestratorDock, dockOpenFor, rememberDockOpen } from "./orchestrator/
 import { OverviewBoard } from "./OverviewBoard";
 import { BarIslandProvider, BarNeedsFilterProvider, BoardPaneProvider, type BarNeedsFilter } from "./ProjectBar";
 import { GlobalSearch, transcriptFocusHash } from "./search/GlobalSearch";
-import { ProjectDashboard, queueColumnOpen } from "./ProjectDashboard";
+import { ProjectDashboard, queueColumnOpen, TASK_FOCUS_EVENT } from "./ProjectDashboard";
 import { TaskToastHost } from "./tasks/taskToast";
 import { buildProjectSummaries, isChildConversation, OVERVIEW, projectKey, railProjectOrder } from "./projectModel";
 import { workingAgentCounts } from "./workingAgents";
@@ -155,6 +156,34 @@ export function recognizedFragment(hash: string, { phone = false }: { phone?: bo
   if (hash === "" || /^#(?:c|f|p|a|task)=./.test(hash)) return true;
   return phone && /^#(?:pipeline=.|(?:pipelines|accounts)$)/.test(hash);
 }
+
+type ConversationTaskLink = { seq: number; named: string; id: string; authority: number; project: string; place: string | null };
+
+/**
+ * The read behind the shell's task-link notice. It is mounted for one link
+ * (the caller keys it by the link and the id it reads), so the answer it shows
+ * is that link's own: an answer to an earlier link, also one that named the
+ * same id, is never read as this one's, and a link that was retired takes its
+ * read's outcome with it. `onAbsent` is offered while another form of the id
+ * remains to be tried: it is called once the server answered that this id is
+ * no task, and never after a refused, unanswered or superseded read, nor for
+ * a task the server answered in a project this reader's catalog does not
+ * show. Until it has moved the link on, the notice keeps reading.
+ */
+function TaskLinkRead({ id, onAbsent }: { id: string; onAbsent: (() => void) | null }) {
+  const { t } = useLocale();
+  const linked = useTaskRecord(id, true);
+  const absentRef = useRef(onAbsent);
+  useLayoutEffect(() => { absentRef.current = onAbsent; });
+  useLayoutEffect(() => { if (linked.absent) absentRef.current?.(); }, [linked.absent]);
+  /* A task that cannot be shown here says so. One the server says is no task
+     keeps reading while another form of its id is on its way to be asked. */
+  if (linked.read === "missing" && !(linked.absent && onAbsent)) return <span role="status" data-phone-task-gone="" className="min-w-0">{t("mobile2.task.gone")}</span>;
+  return <TaskReadNotice failed={linked.read === "failed"} retry={linked.retry} />;
+}
+
+/** Hand a task link to the board that is drawn, by the id of a task the catalog now carries. */
+const sendTaskLink = (id: string) => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); };
 
 function taskLinkId(hash: string): string | null {
   const screen = screenFromFragment(hash);
@@ -264,6 +293,15 @@ function ViewerApp() {
     return initial.filePath || initial.conversationId ? initial : null;
   });
   const [pendingTaskLink, setPendingTaskLink] = useState(() => taskLinkId(location.hash));
+  /* A task link inside a conversation (an MCP call card, a report, a seat
+     tick) whose task the catalog does not hold. It stands for the reader, the
+     project and the phone screen it was tapped under: `authority` is the
+     catalog reader then, `place` the phone's top screen. `named` is the id as
+     the link carries it and `id` the one being read: `named` first, and its
+     trimmed form only after the server answered that `named` is no task.
+     `seq` numbers the link, so a read belongs to one link and to none after it. */
+  const [conversationTaskLink, setConversationTaskLink] = useState<ConversationTaskLink | null>(null);
+  const conversationTaskLinkSeq = useRef(0);
   const [catalogPin, dispatchCatalogPin] = useReducer(reduceCatalogPin, null);
   /* The link whose target the plain catalog could not resolve, and which
      therefore asks for the exact transcript. Held by identity: a new link is a
@@ -273,7 +311,7 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -573,6 +611,9 @@ function ViewerApp() {
          intent from the bare hash would drop the project and path support. */
       if (traversalFenceRef.current.swallows(location.hash)) return;
       setPendingTaskLink(taskLinkId(location.hash));
+      /* The address moved on: a conversation's task link still being read is
+         no longer where the operator is going. */
+      setConversationTaskLink(null);
       /* A traversal onto an entry the phone wrote (#2105): its popstate half
          already restored the place and the project the entry names, and a
          screen's own URL never opens anything else. A conversation link on an
@@ -634,6 +675,11 @@ function ViewerApp() {
         traversalFenceRef.current.arm(location.hash);
         return;
       }
+      /* Back and Forward are the operator going somewhere else: a
+         conversation's task link still being read does not follow them there.
+         On the phone the link stands for the screen it was tapped on, and a
+         traversal that leaves that screen retires it below. */
+      if (!phoneRef.current.mobile) setConversationTaskLink(null);
       const phone = landing?.kind === "phone" ? landing : null;
       const phoneProject = phone?.entry.project ?? null;
       const projectMoved = phoneProject !== null && phoneProject !== phoneRef.current.project;
@@ -697,6 +743,7 @@ function ViewerApp() {
     setProject(nextProject);
     setLegatusOpen(false);
     setPendingTaskLink(null);
+    setConversationTaskLink(null);
     /* Explicit project navigation replaces the hash without a hashchange
        event, so any unresolved conversation intent is cancelled here — and a
        deliberate navigation retires the durable not-found notice. */
@@ -716,6 +763,69 @@ function ViewerApp() {
     applyProject(nextProject);
     recordProjectNavigation(projectUrl(nextProject));
   }, [applyProject]);
+  /* A link to a task the board summary left out (an older finished one):
+     its full record is read and this document treats it as carried, so the
+     link lands where the full catalog would have put it
+     (docs/design/board-cold-load-summary.md). */
+  const stackedTask = overviewStackScreens(liftKey).findLast(screen => screen.kind === "task");
+  /* A conversation's task link reads the same way while it is current: the
+     reader, the project and (on the phone) the screen it was tapped on still
+     stand. A reader replaced meanwhile leaves it inert, so an answer that
+     arrives late opens nothing. Only a summary leaves tasks out: against a
+     complete catalog a task it lacks is gone, and the link does nothing. */
+  const conversationLinkId = conversationTaskLink && boardWindow && conversationTaskLink.authority === readBoardAuthority()
+    && conversationTaskLink.project === project && (conversationTaskLink.place === null || conversationTaskLink.place === phoneTopKey)
+    ? conversationTaskLink.id : null;
+  const linkId = conversationLinkId ?? (isMobile ? (stackedTask?.kind === "task" && !liftedProject ? stackedTask.id : null) : pendingTaskLink);
+  // An older server may still return the complete catalog. In that case the
+  // phone can immediately return home for a deleted task, as for other lost screens.
+  const linkMissing = Boolean(linkId && loaded && (!isMobile || boardWindow) && !tasks.some(row => row.id === linkId));
+  const linkTasks = useRef(tasks);
+  useEffect(() => { linkTasks.current = tasks; }, [tasks]);
+  /* The board hands over a link whose id, exactly as the link carries it, the
+     catalog lacks. Only a summary leaves tasks out, so only under one is there
+     a record to ask for: the answer says whether this reader took the link.
+     A link taken here is the newest place the operator asked to go, so it
+     replaces a `#task` link still waiting under the same notice. */
+  const openConversationTaskLink = useCallback((named: string): boolean => {
+    /* Asked only about a task the catalog lacks, so the link that comes back
+       below can never ask again. */
+    if (!readFilesBoardWindow() || linkTasks.current.some(row => row.id === named)) return false;
+    conversationTaskLinkSeq.current += 1;
+    setConversationTaskLink({ seq: conversationTaskLinkSeq.current, named, id: named, authority: readBoardAuthority(), project: phoneRef.current.project,
+      place: isMobile ? screenKey(topScreen(mobileNav.getState())) : null });
+    if (!isMobile) setPendingTaskLink(null);
+    return true;
+  }, [isMobile, mobileNav]);
+  /* The record is here: the link goes to the board again, which opens the task
+     as it opens one the catalog always carried, in its own project. */
+  useEffect(() => {
+    if (!conversationTaskLink) return;
+    const landed = conversationLinkId !== null && tasks.some(row => row.id === conversationLinkId);
+    if (conversationLinkId !== null && !landed) return;
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the link is done: its task is here, or its reader, project or screen is gone */
+    setConversationTaskLink(null);
+    if (landed) sendTaskLink(conversationLinkId);
+  }, [conversationTaskLink, conversationLinkId, tasks]);
+  /* The server answered that the id the link carries is no task. Links written
+     before ids were compared exactly named a task by an id with whitespace
+     around it, so the trimmed id is tried next, and only now: a refused read,
+     one nobody answered and one a newer reader replaced say nothing about the
+     task, and each keeps the notice with its Retry. The trimmed task opens
+     from the catalog when it is carried and is read like the first otherwise. */
+  const conversationLinkFallback = conversationTaskLink !== null && conversationLinkId === conversationTaskLink.named
+    && conversationTaskLink.named.trim() !== "" && conversationTaskLink.named.trim() !== conversationTaskLink.named;
+  const tryTrimmedTaskLink = () => {
+    if (!conversationTaskLink || !conversationLinkFallback) return;
+    const trimmed = conversationTaskLink.named.trim();
+    if (!linkTasks.current.some(row => row.id === trimmed)) {
+      setConversationTaskLink({ ...conversationTaskLink, id: trimmed });
+      return;
+    }
+    setConversationTaskLink(null);
+    sendTaskLink(trimmed);
+  };
+
   const openLegatus = useCallback(() => {
     applyProject(OVERVIEW);
     recordProjectNavigation(projectUrl(OVERVIEW));
@@ -736,6 +846,10 @@ function ViewerApp() {
     sessionStorage.setItem("llvTaskFocus", task.id);
     /* eslint-disable-next-line react-hooks/set-state-in-effect -- follow a task link after the catalog arrives */
     applyProject(task.project);
+    /* A dashboard reads that focus when it renders. The board of the task's
+       own project may already be drawn, with nothing here to render it again:
+       it is told, so the link does not wait there for the next catalog update. */
+    window.dispatchEvent(new Event(TASK_FOCUS_EVENT));
   }, [isMobile, pendingTaskLink, tasks, applyProject]);
   /* A project row's menu (the rail, the phone's project sheet): the board's own
      archive and restore, and the display name, through the project settings. */
@@ -1226,12 +1340,25 @@ function ViewerApp() {
      per tab, so per device, and it survives every re-render and poll. */
   const [needsOnly, setNeedsOnly] = useState(false);
 
-  const cancelPendingIntent = useCallback(() => setPendingHash(null), []);
+  /* The operator went somewhere on the board: nothing still being looked up
+     for them may take them elsewhere afterwards. That is the conversation link
+     waiting for its transcript, and either task link waiting for its record,
+     the one a conversation carried and the one the address named (`#task`):
+     each would otherwise open its task, in its own project, whenever the
+     answer came. A link that has landed is already cleared by then, so the
+     board's own arrival at its task retires nothing. */
+  const cancelPendingIntent = useCallback(() => {
+    setPendingHash(null);
+    setPendingTaskLink(null);
+    setConversationTaskLink(null);
+  }, []);
   const requestFocus = useCallback((path: string) => {
     /* A user-driven focus (N/Shift-N cycle, attention jump) supersedes any
        unresolved deep-link intent; a stale pin must never re-steal focus when
        its target shows up in a later poll. */
     setPendingHash(null);
+    setPendingTaskLink(null);
+    setConversationTaskLink(null);
     /* On the phone a focus opens the conversation's screen over the place the
        operator is (#2105), so Back returns there: an attention jump, an
        accepted handoff and an in-app link each push one entry. */
@@ -1739,12 +1866,50 @@ function ViewerApp() {
     renderSheet: renderViewerSheet,
   } : null, [isMobile, waitingCount, phoneNotices.unseen, phoneNotices.notices.length, filterActive, mobileArrival, workspaceEyebrow]);
 
-  const shell = (
-    <div className="flex h-full">
-      {reloadTo ? <div data-release-reload="" role="status" className="fixed left-1/2 top-16 z-50 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
+  /* The shell's notices share one column, so neither draws over the other.
+     The release notice comes first; the task-link notice sits under it in the
+     same type, border and shape. On a desktop the column floats under the top
+     bar, where the release notice always was, at most half the viewport wide.
+     A phone has its column tabs right there, under a bar and a seat card of
+     varying height, so there the column is part of the page: it stands above
+     the top bar and pushes the screen down, and covers no control of it. */
+  const shellNotices = reloadTo || linkMissing ? (
+    <div
+      data-shell-notices=""
+      className={isMobile
+        ? "flex shrink-0 flex-col items-center gap-2 border-b border-border bg-canvas px-3 py-2"
+        : "pointer-events-none fixed inset-x-0 top-16 z-50 flex flex-col items-center gap-2 px-3"}
+    >
+      {reloadTo ? <div data-release-reload="" role="status" className={`pointer-events-auto flex flex-wrap items-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2 ${isMobile ? "w-full max-w-md justify-center" : "max-w-[50vw]"}`}>
         <span>{t("selfUpdate.reconnect.newVersion", { sha: reloadTo })}</span>
         <button type="button" className="rounded-[8px] bg-brand px-3 py-1.5 font-semibold text-on-brand pointer-coarse:min-h-11" onClick={() => window.location.reload()}>{t("selfUpdate.reconnect.reload")}</button>
       </div> : null}
+      {linkMissing ? (
+        <div data-task-link-notice="" className="pointer-events-auto flex w-full max-w-md flex-wrap items-center justify-center gap-2 rounded-[8px] border border-accent bg-card px-3 py-2 text-ui text-primary shadow-2">
+          <TaskLinkRead
+            key={conversationLinkId !== null && conversationTaskLink ? `link:${conversationTaskLink.seq}:${linkId}` : `place:${linkId}`}
+            id={linkId!}
+            onAbsent={conversationLinkFallback ? tryTrimmedTaskLink : null}
+          />
+          <button
+            type="button"
+            data-task-link-close=""
+            className="shrink-0 rounded-[8px] border border-border bg-card px-3 py-1.5 font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+            onClick={() => {
+              /* A conversation's link is dismissed where the operator stands. */
+              if (conversationLinkId !== null) setConversationTaskLink(null);
+              else if (isMobile) mobileNav.home();
+              else setPendingTaskLink(null);
+            }}
+          >{t("common.close")}</button>
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  const shell = (
+    <div className="flex h-full">
+      {isMobile ? null : shellNotices}
       {isMobile || railHidden ? null : (
         <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} system={railSystem} />
       )}
@@ -1790,6 +1955,7 @@ function ViewerApp() {
           empty band stayed under its composer. Clipping the slide here keeps the
           page the phone's width. */}
       <main ref={mainRef} data-needs-only={needsOnly && needsOnlyAvailable ? "" : undefined} className={`flex min-w-0 flex-1 flex-col${isMobile ? " overflow-x-clip" : ""}`}>
+        {isMobile ? shellNotices : null}
         {/* Desktop: the corner attention anchor — the badge pill sits where the
             toast appears, so a new toast visually docks into it (D7). On the
             phone the badge lives in the board header and the toast docks in flow
@@ -1873,7 +2039,7 @@ function ViewerApp() {
             flows={flows}
             loaded={loaded}
             cached={cached}
-            placesKnown={loaded && scopeCertified && !pendingHash}
+            placesKnown={loaded && scopeCertified && !pendingHash && !linkMissing}
             now={clock}
             needsYouCounts={needsYouByProject}
             catalogFailures={catalogFailures}
@@ -1918,6 +2084,7 @@ function ViewerApp() {
             onOpenCatalogFile={openCatalogFile}
             onCloseFile={releaseCatalogFile}
             onOpenElsewhere={isMobile ? openPhoneScreenElsewhere : undefined}
+            onOpenTaskLink={openConversationTaskLink}
           />
         )}
         </BarIslandProvider>

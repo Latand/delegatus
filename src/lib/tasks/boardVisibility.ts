@@ -42,6 +42,17 @@ export type BoardVisibilityContext = Partial<Parameters<typeof groupHideState>[1
  * reaches the task store and stays server-side.
  */
 
+/**
+ * Whether a finished task is past the board's retention. From then on the
+ * stored `board` preference cannot draw it: {@link taskShowsOnBoard} answers
+ * from the resurfacing signals alone. A surface that offers Show for such a
+ * task stands its card with the task's record for the document and writes
+ * nothing. `now` is epoch milliseconds, on the clock the board is drawn by.
+ */
+export function finishedPastRetention(task: Pick<BoardTask, "status" | "doneAt" | "updatedAt">, now: number): boolean {
+  return task.status === "done" && now > Date.parse(task.doneAt ?? task.updatedAt) + DONE_TASK_BOARD_RETENTION_MS;
+}
+
 /** Name recorded in the tasks file once the migration has run. */
 export const EMPTY_BOARD_VISIBILITY_MIGRATION = "emptyTaskBandsHidden";
 
