@@ -32,8 +32,7 @@ export const OPERATOR_DECISION_PROJECTION_TRIGGERS = [
   "operator_decision_task_insert", "operator_decision_task_update", "operator_decision_task_replaced", "operator_decision_task_delete",
 ] as const;
 
-export const OPERATOR_DECISION_TABLES = ["operator_decisions", "operator_decision_revisions", "operator_decision_imports", "operator_decision_import_archive",
-  "operator_orders", "operator_order_ended_notes"] as const;
+export const OPERATOR_DECISION_TABLES = ["operator_decisions", "operator_decision_revisions", "operator_decision_imports", "operator_decision_import_archive"] as const;
 
 /** Source tags of revisions written by the import; the only rows a later
     import version may delete, after copying them to the archive table. */
@@ -257,7 +256,9 @@ export const operatorDecisionSchema = [
     asked_at TEXT NOT NULL,
     superseded_by TEXT,
     form_title TEXT,
-    question_index INTEGER
+    question_index INTEGER,
+    order_scope TEXT, order_task_id TEXT, order_term TEXT, order_until TEXT, order_about TEXT, order_given_by TEXT,
+    order_struck_at TEXT, order_ended_notes TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS operator_decision_revisions (
     revision_key TEXT PRIMARY KEY,
@@ -311,23 +312,6 @@ export const operatorDecisionSchema = [
     row_json TEXT NOT NULL, archived_at TEXT NOT NULL,
     PRIMARY KEY (archived_version, kind, row_key)
   )`,
-  // §3.9: a chat decision that stands as an order, how far it reaches and how
-  // long it holds. Its words stay in the decision's revisions. An older
-  // release never reads these two tables and keeps their rows.
-  `CREATE TABLE IF NOT EXISTS operator_orders (
-    id TEXT PRIMARY KEY,
-    decision_id TEXT NOT NULL UNIQUE,
-    scope TEXT NOT NULL, project TEXT NOT NULL, task_id TEXT,
-    term TEXT NOT NULL, until TEXT,
-    about TEXT NOT NULL,
-    given_by TEXT NOT NULL, given_at TEXT NOT NULL, recorded_at TEXT NOT NULL,
-    ended_at TEXT, ended_by TEXT, ended_by_decision TEXT
-  )`,
-  `CREATE INDEX IF NOT EXISTS operator_orders_in_force ON operator_orders(scope, project) WHERE ended_at IS NULL`,
-  // The standing-note lines an order ended, so that a wrong ending can be undone by hand.
-  `CREATE TABLE IF NOT EXISTS operator_order_ended_notes (
-    decision_id TEXT NOT NULL, project TEXT NOT NULL, line TEXT NOT NULL, ended_at TEXT NOT NULL
-  )`,
   // §3.4: a seat round projects when its decision time changes; a retry that
   // only re-attributes the saved answer keeps that time and adds nothing.
   trigger("operator_decision_seat_insert", "INSERT", `NEW.collection = 'seat-decisions' AND json_valid(NEW.value_json)
@@ -354,21 +338,24 @@ export const operatorDecisionSchema = [
       AND json_type(OLD.value_json, '$.prototypeReviews') = 'array'`, [taskRounds("OLD")]),
 ];
 
-/** Columns the Legatus log reads (S3), absent from tables S2 created. */
-const LOG_COLUMNS = {
-  operator_decisions: { form_title: "TEXT", question_index: "INTEGER" },
+/** Columns the Legatus log reads (S3) and those of an order (§3.9: a chat
+    decision that stands beyond its turn), absent from tables S2 created. */
+const LATER_COLUMNS = {
+  operator_decisions: { form_title: "TEXT", question_index: "INTEGER",
+    order_scope: "TEXT", order_task_id: "TEXT", order_term: "TEXT", order_until: "TEXT", order_about: "TEXT", order_given_by: "TEXT",
+    order_struck_at: "TEXT", order_ended_notes: "TEXT" },
   operator_decision_revisions: { answered_by_conversation_id: "TEXT", cited_rule_hash: "TEXT", adopted_by_member_id: "TEXT" },
 } as const;
 
-function missingLogColumns(db: Database): Array<{ table: string; column: string; type: string }> {
-  return Object.entries(LOG_COLUMNS).flatMap(([table, columns]) => {
+function missingColumns(db: Database): Array<{ table: string; column: string; type: string }> {
+  return Object.entries(LATER_COLUMNS).flatMap(([table, columns]) => {
     const held = db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(row => row.name);
     return Object.entries(columns).filter(([column]) => !held.includes(column)).map(([column, type]) => ({ table, column, type }));
   });
 }
 
 /** Whether both tables exist and hold every column the projection writes. */
-export const operatorDecisionColumnsCurrent = (db: Database): boolean => !missingLogColumns(db).length;
+export const operatorDecisionColumnsCurrent = (db: Database): boolean => !missingColumns(db).length;
 
 /** Runs before the schema statements, in their transaction: tables S2 created
     gain the columns, and the projection triggers leave so that the statements
@@ -376,7 +363,7 @@ export const operatorDecisionColumnsCurrent = (db: Database): boolean => !missin
     result, because it names its columns and finds every trigger name. */
 export function upgradeOperatorDecisionTables(db: Database): void {
   if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operator_decisions'").get()) return;
-  const missing = missingLogColumns(db);
+  const missing = missingColumns(db);
   if (!missing.length) return;
   for (const { table, column, type } of missing) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   for (const name of OPERATOR_DECISION_PROJECTION_TRIGGERS) db.exec(`DROP TRIGGER IF EXISTS ${name}`);

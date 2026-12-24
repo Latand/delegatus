@@ -985,7 +985,7 @@ test("the operator browser strikes orders out, alone or with other changes, and 
     const project = name === "foreign" ? "another-project" : PROJECT;
     const { decisionId } = recordChatDecision(db, { project, conversationId: SEAT_CONVERSATION, answeredBy: "operator", question: `Order ${name}?`, decision: `Keep ${name}`,
       message: { messageRef: `op-${name}`, clientMessageId: name, at, quote: `Keep ${name}`, voice: false } }, at);
-    return recordOrder(db, { decisionId, project, givenBy: "operator", givenAt: at, recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+    return recordOrder(db, { decisionId, givenBy: "operator", recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
       terms: { scope: "project", project, taskId: null, term: "changed", until: null, about: null } }).order!.id;
   });
   db.close();

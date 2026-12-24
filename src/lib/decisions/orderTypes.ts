@@ -1,8 +1,7 @@
 /* The vocabulary of an order (orders.ts), free of any store so that a tool schema and the panel can load it. */
 export const ORDER_SCOPES = ["task", "project", "machine"] as const;
 export const ORDER_TERMS = ["task", "date", "changed"] as const;
-/** What the order is about. The first four come first wherever orders are cut
-    to a bound; `runtime` (engine, model, effort, account) is only a pointer to
+/** What the order is about. The first four head a seat's list; `runtime` (engine, model, effort, account) is only a pointer to
     the role table, which holds what applies. */
 export const ORDER_SUBJECTS = ["money", "deletion", "publication", "production", "runtime", "other"] as const;
 export type OrderScope = typeof ORDER_SCOPES[number];

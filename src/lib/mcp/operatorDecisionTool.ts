@@ -4,7 +4,8 @@ import type { DeliveryOperationOwner } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
 import { statePath } from "@/lib/configDir";
 import { ChatDecisionRefusal, findQuotedMessage, recordChatDecision, type AgentText } from "@/lib/decisions/chatDecision";
-import { orderTask, readOrdersInForce } from "@/lib/decisions/orderReads";
+import { orderBound } from "@/lib/decisions/orderBlock";
+import { openOrderTasks, orderTask, readOrdersInForce } from "@/lib/decisions/orderReads";
 import { clipped, mayEnd, noteLineId, orderTerms, orderText, ordersReadable, recordOrder, sameSubject, type OrderRecord, type OrderRequest, type OrderTerms, type OperatorOrder } from "@/lib/decisions/orders";
 import { readSeatTickSettings, readSeatTickSettingsFile, removeSeatNoteLines, seatNotesIn, type SeatTickSettingsActor } from "@/lib/monitor/seatTickSettings";
 import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
@@ -146,13 +147,16 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
       const recordedAt = new Date().toISOString();
       const write = (db: Database, endedNotes: readonly NoteLine[]) => {
         assert(project);
-        if ((terms || ends.length) && !ordersReadable(db)) throw new ChatDecisionRefusal("decisions_table_unavailable", "Delegatus has not prepared the orders table yet; retry shortly");
+        const readable = ordersReadable(db);
+        if ((terms || ends.length) && !readable) throw new ChatDecisionRefusal("decisions_table_unavailable", "Delegatus has not prepared the order columns yet; retry shortly");
+        const withinBound = readable ? orderBound(db, project, Date.parse(recordedAt), openOrderTasks, seat.reaches) : null;
         const recorded = recordChatDecision(db, { project, conversationId, message, answeredBy, question: String(args.question), decision: String(args.decision),
           options: args.options as string[] | undefined, recommendation: optional(args.recommendation), comment: optional(args.comment), replaces: optional(args.replaces),
           separateFrom: args.separateFrom as string[] | undefined }, recordedAt);
-        const order: OrderRecord = ordersReadable(db) ? recordOrder(db, { decisionId: recorded.decisionId, project, terms, ends: ends.filter(id => !id.startsWith("note:")), replaces: optional(args.replaces),
+        const order: OrderRecord = readable ? recordOrder(db, { decisionId: recorded.decisionId, terms, ends: ends.filter(id => !id.startsWith("note:")),
           // The installation's owner signs in as a member; their words are the operator's.
-          givenBy: author && store?.member(author.memberId)?.role !== "owner" ? "member" : "operator", givenAt: message.at, recordedAt, endedNotes, reaches: seat.reaches }) : { order: null, ended: [] };
+          givenBy: author && store?.member(author.memberId)?.role !== "owner" ? "member" : "operator", recordedAt, endedNotes, reaches: seat.reaches }) : { order: null, ended: [] };
+        withinBound?.();
         return { recorded, order };
       };
       const endedLineIds = ends.filter(id => id.startsWith("note:"));
@@ -162,7 +166,7 @@ export function recordOperatorDecisionBinding(ports: OperatorDecisionPorts): Mcp
         : await stateTransactionAsync(filename, "operator-decisions.chat", db => write(db, []), undefined, commit => { assert(project); commit(); });
       const answer = { ...recorded, project, message: { conversationId, messageRef: message.messageRef, at: message.at } };
       if (!request && !ends.length) return { ...answer, order: null, ...(order.ended.length ? { ended: order.ended } : {}), next: "Recorded as a settled decision; the next seat does not start with it. When the operator meant it to hold for later work too, call again with order." };
-      const inForce = readOrdersInForce(project) ?? [];
+      const inForce = readOrdersInForce(project);
       const related = relatedTo(inForce.find(held => held.id === order.order?.id) ?? null, terms, [args.question, args.decision, args.comment, message.quote].filter(Boolean).join("\n"),
         inForce, noteLines(project, terms?.scope === "machine", seat.reaches));
       const open = related.orders.some(held => !held.holdsOn) || related.noteLines.length > 0;

@@ -4,7 +4,9 @@
  * project, this machine) and a term (the task, a date, until changed). It ends
  * in three ways only: its term passes, the operator's later words end it
  * by name, or the operator strikes it out. Nothing an agent learned ends one,
- * and an older order nobody named stays in force.
+ * and an older order nobody named stays in force. An order is its decision's
+ * row: a later decision ends it through superseded_by, a strike through
+ * order_struck_at.
  *
  * Pure over an open database. orderReads.ts reads the running installation.
  */
@@ -26,7 +28,7 @@ export const orderId = (decisionId: string) => `o_${createHash("sha256").update(
 /** One line of a project's standing note, named by its text: an edited line has another id. */
 export const noteLineId = (project: string, line: string) => `note:${createHash("sha256").update(`${project}\0${line}`).digest("hex").slice(0, 12)}`;
 
-export const ordersReadable = (db: Database) => Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operator_orders'").get());
+export const ordersReadable = (db: Database) => Boolean(db.query("SELECT 1 FROM pragma_table_info('operator_decisions') WHERE name = 'order_scope'").get());
 
 /** A date alone means through that day, by this machine's clock. */
 function orderInstant(until: string): number {
@@ -103,26 +105,31 @@ export const orderText = (order: Pick<OperatorOrder, "question" | "decision" | "
   [order.question, order.decision, order.comment, order.quote].filter(Boolean).join("\n");
 
 interface OrderRow {
-  id: string; decision_id: string; scope: OrderScope; project: string; task_id: string | null; term: OrderTerm; until: string | null; about: OrderSubject;
-  given_by: OperatorOrder["givenBy"]; given_at: string; ended_at: string | null; ended_by_decision: string | null;
+  decision_id: string; scope: OrderScope; project: string; task_id: string | null; term: OrderTerm; until: string | null; about: OrderSubject;
+  given_by: OperatorOrder["givenBy"]; given_at: string; superseded_by: string | null; struck_at: string | null;
   question: string; choice: string; comment: string | null; quote: string | null;
 }
-const ORDER = `SELECT o.id, o.decision_id, o.scope, o.project, o.task_id, o.term, o.until, o.about, o.given_by, o.given_at, o.ended_at, o.ended_by_decision,
-    d.question, r.choice_json AS choice, r.comment, r.quote
-  FROM operator_orders o JOIN operator_decisions d ON d.id = o.decision_id JOIN operator_decision_revisions r ON r.revision_key =
-    (SELECT revision_key FROM operator_decision_revisions WHERE decision_id = o.decision_id ORDER BY revision_key DESC LIMIT 1)`;
-const orderOf = (row: OrderRow): OperatorOrder => ({ id: row.id, decisionId: row.decision_id, scope: row.scope, project: row.project, taskId: row.task_id,
+const ORDER = `SELECT d.id AS decision_id, d.order_scope AS scope, d.project, d.order_task_id AS task_id, d.order_term AS term, d.order_until AS until, d.order_about AS about,
+    d.order_given_by AS given_by, d.asked_at AS given_at, d.superseded_by, d.order_struck_at AS struck_at, d.question, r.choice_json AS choice, r.comment, r.quote
+  FROM operator_decisions d JOIN operator_decision_revisions r ON r.revision_key =
+    (SELECT revision_key FROM operator_decision_revisions WHERE decision_id = d.id ORDER BY revision_key DESC LIMIT 1)
+  WHERE d.order_scope IS NOT NULL`;
+const orderOf = (row: OrderRow): OperatorOrder => ({ id: orderId(row.decision_id), decisionId: row.decision_id, scope: row.scope, project: row.project, taskId: row.task_id,
   term: row.term, until: row.until, about: row.about, givenBy: row.given_by, givenAt: row.given_at,
   question: row.question, decision: (JSON.parse(row.choice) as string[]).join(", "), comment: row.comment, quote: row.quote });
 
-/** Orders nobody ended and whose date has not passed, newest first: those of
-    the project (every key it had) and of the machine. A task's order holds
+/** Which of these tasks are still open. */
+export type OpenTasks = (ids: ReadonlySet<string>) => ReadonlySet<string>;
+
+/** The one read of the orders in force: nobody replaced or struck them out and
+    their date has not passed, newest first; those of the project (every key it
+    had) and of the machine. A task's order holds
     while `openTasks` names the task, so a finished task takes its orders with
     it and a reopened one brings them back. */
-export function ordersInForce(db: Database, projects: readonly string[], now: number, openTasks: (ids: ReadonlySet<string>) => ReadonlySet<string>): OperatorOrder[] {
+export function ordersInForce(db: Database, projects: readonly string[], now: number, openTasks: OpenTasks): OperatorOrder[] {
   if (!ordersReadable(db)) return [];
-  const orders = db.query<OrderRow, [string, string]>(`${ORDER} WHERE o.ended_at IS NULL AND (o.until IS NULL OR o.until > ?1)
-      AND (o.scope = 'machine' OR o.project IN (SELECT value FROM json_each(?2))) ORDER BY o.given_at DESC, o.id`)
+  const orders = db.query<OrderRow, [string, string]>(`${ORDER} AND d.superseded_by IS NULL AND d.order_struck_at IS NULL AND (d.order_until IS NULL OR d.order_until > ?1)
+      AND (d.order_scope = 'machine' OR d.project IN (SELECT value FROM json_each(?2))) ORDER BY d.asked_at DESC, d.id`)
     .all(new Date(now).toISOString(), JSON.stringify(projects)).map(orderOf);
   const ids = new Set(orders.flatMap(order => order.taskId ? [order.taskId] : []));
   const open = ids.size ? openTasks(ids) : ids;
@@ -142,13 +149,11 @@ export function mayEnd(next: OrderTerms, held: Pick<OperatorOrder, "scope" | "pr
 }
 
 export interface OrderWrite {
-  decisionId: string; project: string; givenBy: OperatorOrder["givenBy"]; givenAt: string; recordedAt: string;
+  decisionId: string; givenBy: OperatorOrder["givenBy"]; recordedAt: string;
   /** Null when the operator's words only lift what `ends` names. */
   terms: OrderTerms | null;
   /** Orders the operator's words end, by id. */
   ends: readonly string[];
-  /** The earlier decision these words replace; an order standing on it ends too. */
-  replaces?: string;
   endedNotes: ReadonlyArray<{ project: string; line: string }>;
   reaches(project: string): boolean;
 }
@@ -158,54 +163,60 @@ export interface OrderRecord { order: { id: string } & Omit<OrderTerms, "project
     refusal leaves the decision, the orders and the note as they were. */
 export function recordOrder(db: Database, write: OrderWrite): OrderRecord {
   const { decisionId, terms } = write;
-  const standing = write.replaces ? db.query<{ id: string }, [string]>("SELECT id FROM operator_orders WHERE decision_id = ? AND ended_at IS NULL").get(write.replaces)?.id : undefined;
-  const ends = [...new Set([...write.ends, ...(standing ? [standing] : [])])];
+  // The few orders ever given, by their short ids.
+  const orders = new Map(db.query<OrderRow, []>(ORDER).all().map(row => [orderId(row.decision_id), row]));
+  // What this decision ended before, or ends now through replaces, answers to the terms as they stand now.
+  const replaced = [...orders].filter(([, row]) => row.superseded_by === decisionId).map(([id]) => id);
+  const ends = [...new Set([...write.ends, ...replaced])];
   if (!terms && !ends.length && !write.endedNotes.length) return { order: null, ended: [] };
-  const decision = db.query<{ question: string; superseded_by: string | null; choice: string; quote: string | null }, [string]>(`SELECT d.question, d.superseded_by, r.choice_json AS choice, r.quote
-    FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id WHERE d.id = ? ORDER BY r.revision_key DESC LIMIT 1`).get(decisionId)!;
   const id = orderId(decisionId);
-  const held = db.query<{ ended_at: string | null }, [string]>("SELECT ended_at FROM operator_orders WHERE id = ?").get(id);
-  if (decision.superseded_by || held?.ended_at) {
+  const decision = db.query<{ question: string; superseded_by: string | null; struck_at: string | null; notes: string | null; choice: string; quote: string | null }, [string]>(`SELECT d.question, d.superseded_by,
+      d.order_struck_at AS struck_at, d.order_ended_notes AS notes, r.choice_json AS choice, r.quote
+    FROM operator_decisions d JOIN operator_decision_revisions r ON r.decision_id = d.id WHERE d.id = ? ORDER BY r.revision_key DESC LIMIT 1`).get(decisionId)!;
+  if (decision.superseded_by || decision.struck_at) {
     throw refuse("order_ended", "this order already ended: a later decision replaced it or the operator struck it out. It holds again only when the operator says so in a new message");
   }
   if (terms?.scope === "machine" && write.givenBy === "member") throw refuse("order_scope_refused", "only the operator gives orders for the whole machine; record a member's words with scope project or task");
   if (ends.includes(id)) throw refuse("order_ends_itself", "ends names the order this call records; list only older orders");
+  if (terms && terms.term !== "changed" && decision.notes) throw refuse("order_outlives", "this order ended lines of the standing note, which held until changed; it cannot become shorter than them");
 
   for (const ended of ends) {
-    const row = db.query<OrderRow, [string]>(`${ORDER} WHERE o.id = ?`).get(ended);
+    const row = orders.get(ended);
     if (!row || (row.scope !== "machine" && !write.reaches(row.project))) throw refuse("order_not_found", `ends names ${ended}, which is no order this seat can see; take ids from related or from seat_tick_settings verbose:true`);
-    if (row.ended_by_decision === decisionId) continue;
-    if (row.ended_at) throw refuse("order_already_ended", `${ended} already ended; leave it out of ends`);
+    if (row.struck_at || (row.superseded_by && row.superseded_by !== decisionId)) throw refuse("order_already_ended", `${ended} already ended; leave it out of ends`);
     if (row.given_by === "operator" && write.givenBy === "member") throw refuse("order_of_operator", `${ended} is the operator's own order; a member's words cannot end it`);
-    if (terms && !mayEnd(terms, orderOf(row))) {
-      throw refuse("order_outlives", `${ended} reaches further or holds longer than the new order, so it stays in force and holds again afterwards. Record the exception without it in ends${write.replaces === row.decision_id ? " and without replaces" : ""}`);
+    const passed = row.until !== null && row.until <= write.recordedAt;
+    if (terms && !passed && !mayEnd(terms, orderOf(row))) {
+      throw refuse("order_outlives", `${ended} reaches further or holds longer than the new order, so it stays in force and holds again afterwards. Record the exception without it in ends${write.ends.includes(ended) ? "" : " and without replaces"}`);
     }
-    db.query("UPDATE operator_orders SET ended_at = ?, ended_by = 'decision', ended_by_decision = ? WHERE id = ?").run(write.recordedAt, decisionId, ended);
-    if (canonicalProject(row.project) === canonicalProject(write.project)) {
-      db.query("UPDATE operator_decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(decisionId, row.decision_id);
-    }
+    db.query("UPDATE operator_decisions SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL").run(decisionId, row.decision_id);
   }
-  for (const { project, line } of write.endedNotes) {
-    db.query("INSERT INTO operator_order_ended_notes(decision_id, project, line, ended_at) VALUES (?, ?, ?, ?)").run(decisionId, project, line, write.recordedAt);
+  if (write.endedNotes.length) {
+    // The removed lines stay readable, so that a wrong ending can be undone by hand.
+    const notes = [...JSON.parse(decision.notes ?? "[]") as unknown[], ...write.endedNotes.map(({ project, line }) => ({ project, line, at: write.recordedAt }))];
+    db.query("UPDATE operator_decisions SET order_ended_notes = ? WHERE id = ?").run(JSON.stringify(notes), decisionId);
   }
   if (!terms) return { order: null, ended: ends };
   const said = subjectOf([decision.question, ...(JSON.parse(decision.choice) as string[]), decision.quote ?? ""].join("\n"));
   // A pointer the seat named stays one; an order about money is never filed under "other".
   const about = terms.about === null || terms.about === "other" ? said : terms.about;
-  db.query(`INSERT INTO operator_orders(id, decision_id, scope, project, task_id, term, until, about, given_by, given_at, recorded_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-    ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, task_id = excluded.task_id, term = excluded.term, until = excluded.until, about = excluded.about`)
-    .run(id, decisionId, terms.scope, terms.project, terms.taskId, terms.term, terms.until, about, write.givenBy, write.givenAt, write.recordedAt);
+  db.query("UPDATE operator_decisions SET order_scope = ?, order_task_id = ?, order_term = ?, order_until = ?, order_about = ?, order_given_by = ? WHERE id = ?")
+    .run(terms.scope, terms.taskId, terms.term, terms.until, about, write.givenBy, decisionId);
   return { order: { id, scope: terms.scope, taskId: terms.taskId, term: terms.term, until: terms.until, about }, ended: ends };
 }
+
+/** Every project that has an order of its own, struck and ended ones aside. */
+export const projectsWithOrders = (db: Database) =>
+  db.query<{ project: string }, []>("SELECT DISTINCT project FROM operator_decisions WHERE order_scope IS NOT NULL AND superseded_by IS NULL AND order_struck_at IS NULL").all().map(row => row.project);
 
 /** The operator strikes orders out of the seat panel. An order that ended
     meanwhile is no error; one of another project is. */
 export function strikeOrders(db: Database, ids: readonly string[], projects: readonly string[], at: string): void {
+  const orders = new Map(ordersReadable(db) ? db.query<OrderRow, []>(ORDER).all().map(row => [orderId(row.decision_id), row]) : []);
   for (const id of new Set(ids)) {
-    const row = ordersReadable(db) ? db.query<{ scope: string; project: string }, [string]>("SELECT scope, project FROM operator_orders WHERE id = ?").get(id) : null;
+    const row = orders.get(id);
     if (!row || (row.scope !== "machine" && !projects.includes(row.project))) throw refuse("order_not_found", "an order to strike out is not in this project's list");
-    db.query("UPDATE operator_orders SET ended_at = ?, ended_by = 'operator' WHERE id = ? AND ended_at IS NULL").run(at, id);
+    if (!row.superseded_by) db.query("UPDATE operator_decisions SET order_struck_at = ? WHERE id = ? AND order_struck_at IS NULL").run(at, row.decision_id);
   }
 }
 

@@ -1,22 +1,25 @@
 /*
- * What a seat reads of the operator's orders when its engine starts
- * (docs/design/operator-decisions-table.md §3.9). The text goes into the
- * instructions the engine keeps through compaction, beside the learned rules
- * and outside their selection and their switch.
+ * What a seat reads of the operator's orders, at its start and in its wakes
+ * (docs/design/operator-decisions-table.md §3.9). A start and a wake always
+ * show the list whole: its size is bounded where an order is saved.
  */
-import { clipped, orderText, type OperatorOrder } from "./orders";
+import { createHash } from "node:crypto";
+import type { Database } from "bun:sqlite";
+import { canonicalProject, projectAliasKeys } from "@/lib/projects/aliases";
+import { ChatDecisionRefusal } from "./chatDecision";
+import { ordersInForce, orderText, projectsWithOrders, type OpenTasks, type OperatorOrder } from "./orders";
 
-/** The whole block, in characters: room for more than twenty shortened orders. */
+/** The start block of any one seat, in characters. */
 export const ORDER_BLOCK_LIMIT = 6_000;
-const FULL = { decision: 300, comment: 240, quote: 240 }, SHORT = { decision: 120, comment: 0, quote: 0 };
 
 const GUARDED: ReadonlySet<OperatorOrder["about"]> = new Set(["money", "deletion", "publication", "production"]);
 const FORBIDS = /(?<!\p{L})(?:not|never|no|don't|do not|without|only|stop|не|ні|ніколи|нічого|без|лише|тільки|заборон\p{L}*|нет|никогда|нельзя|только|запре\p{L}*)(?!\p{L})/iu;
-/** Money, deletion, publication and production first, then other prohibitions,
-    then the rest; standing before passing; runtime pointers last. */
+/** Standing restrictions first, however old, with money, deletion, publication
+    and production at their head; then other standing orders, then passing
+    ones; pointers to the role table last. */
 function rank(order: OperatorOrder): number {
   if (order.about === "runtime") return 6;
-  return (GUARDED.has(order.about) ? 0 : FORBIDS.test(orderText(order)) ? 2 : 4) + (order.term === "changed" ? 0 : 1);
+  return (GUARDED.has(order.about) ? 0 : FORBIDS.test(orderText(order)) ? 1 : 2) + (order.term === "changed" ? 0 : 3);
 }
 
 const HOLDS = (order: OperatorOrder) => [
@@ -24,34 +27,54 @@ const HOLDS = (order: OperatorOrder) => [
   order.until ? `until ${order.until.slice(0, 16)}Z` : order.scope === "task" ? "ends with it" : order.taskId ? `until task ${order.taskId} is done` : "until changed",
 ].join(", ");
 
-function line(order: OperatorOrder, size: typeof FULL): string {
-  const head = `- ${order.id} (${HOLDS(order)}; ${order.givenAt.slice(0, 10)}${order.givenBy === "member" ? ", from a member" : ""})`;
-  if (order.about === "runtime") return `${head}: ${clipped(order.question, 120)} This is a pointer: role_presets holds the engine, model, effort and account that apply.`;
-  const words = order.quote && size.quote && !clipped(order.quote, 2_000).includes(clipped(order.decision, 2_000)) ? ` Their words: "${clipped(order.quote, size.quote)}"` : "";
-  return `${head}: ${clipped(`${order.question} ${order.decision}`, size.decision)}${order.comment ? size.comment ? ` ${clipped(order.comment, size.comment)}` : " It has conditions." : ""}${words}`;
+const flat = (text: string) => text.replace(/\s+/gu, " ").trim();
+function line(order: OperatorOrder): string {
+  const quote = flat(order.quote ?? ""), question = flat(order.question), decision = flat(order.decision);
+  const said = question === decision ? decision : `${question} ${decision}`;
+  const words = !quote || said.includes(quote) ? "" : ` Their words: "${quote}"`;
+  const comment = order.comment ? ` ${flat(order.comment)}` : "";
+  return `- ${order.id} (${HOLDS(order)}; ${order.givenAt.slice(0, 10)}${order.givenBy === "member" ? ", from a member" : ""}): ${said}${comment}${words}`
+    + (order.about === "runtime" ? " (A pointer: role_presets holds the engine, model, effort and account that apply.)" : "");
 }
 
-const HEAD = "## Orders of the operator in force when this session started";
-const RULES = "They stand above the standing note and learned rules, and no lesson ends one. Of two orders on one subject the narrower or time-limited one applies where it reaches; the wider one holds everywhere else and again afterwards. Record a new order with record_operator_decision, field order; name in ends the orders and note lines the operator's words end.";
-const READ = "seat_tick_settings verbose:true lists every order in force now as operatorOrders";
-const SHORTENED = `The lines below are shortened to fit; the operator's words and conditions are in the full list: ${READ}.`;
-const LATER = `Orders given after this start are not listed here. After a compaction, read them: ${READ}.`;
+/** Every order whole, one line each, in the order a seat should weigh them. */
+export const orderLines = (orders: readonly OperatorOrder[]): string[] =>
+  orders.map((order, index) => ({ order, index })).sort((a, b) => rank(a.order) - rank(b.order) || a.index - b.index).map(entry => line(entry.order));
 
-/** Null orders mean the list could not be read. */
+/** The version of the list: another text, order or term is another version. */
+export const orderListVersion = (orders: readonly OperatorOrder[]): string =>
+  createHash("sha256").update(orderLines(orders).join("\n")).digest("hex").slice(0, 8);
+
+const HEAD = "## Orders of the operator in force when this session started";
+export const ORDER_RULES = "They stand above the standing note and learned rules, and no lesson ends one. Of two orders on one subject the narrower or time-limited one applies where it reaches; the wider one holds everywhere else and again afterwards.";
+const RECORD = "Record a new order with record_operator_decision, field order; name in ends the orders and note lines the operator's words end.";
+const READ = "seat_tick_settings verbose:true lists every order in force now as operatorOrders";
+/** Said at a start and in a wake whose list could not be read. */
+export const ORDERS_UNREADABLE = "The operator's orders could not be read. Read them before you launch an agent, deploy or change roles, and before anything that spends money, deletes or publishes: seat_tick_settings verbose:true, operatorOrders.";
+const LATER = `Orders given after this start are not in this block; every wake names the version of the list. After a compaction, read it again: ${READ}.`;
+
+/** The block of a seat's start. Null orders mean the list could not be read. */
 export function orderBlock(orders: readonly OperatorOrder[] | null): string {
-  if (!orders) return `${HEAD}\nThe list could not be read at this start. Read it before anything that spends money, deletes, publishes or touches production: ${READ}.`;
-  if (!orders.length) return `${HEAD}\nNone. ${LATER} Record a new one with record_operator_decision, field order.`;
-  const ranked = orders.map((order, index) => ({ order, index })).sort((a, b) => rank(a.order) - rank(b.order) || a.index - b.index).map(entry => entry.order);
-  const left = (rest: readonly OperatorOrder[]) => {
-    const forbidding = rest.filter(order => rank(order) < 4).length;
-    return `NOT SHOWN: ${rest.length} more ${rest.length === 1 ? "order" : "orders"} in force, ${forbidding} of them ${forbidding === 1 ? "a restriction" : "restrictions"}. This list is limited to ${ORDER_BLOCK_LIMIT} characters. ${READ}; read it before you act on a subject this list does not settle.`;
+  if (!orders) return `${HEAD}\n${ORDERS_UNREADABLE}`;
+  return [HEAD, ...(orders.length ? [`${ORDER_RULES} ${RECORD}`, `${orders.length} in force, list ${orderListVersion(orders)}:`, ...orderLines(orders)] : [`None. ${RECORD}`]), LATER].join("\n");
+}
+
+/** Taken before a decision is written and called after it, in the same
+    transaction: refuses a write that leaves some seat's list above the bound
+    and larger than it was. A list that is already above it can still shrink. */
+export function orderBound(db: Database, project: string, now: number, openTasks: OpenTasks, reaches: (project: string) => boolean): () => void {
+  const read = (of: string) => ordersInForce(db, projectAliasKeys(of), now, openTasks);
+  const lists = () => new Map([...new Set([project, ...projectsWithOrders(db)].map(canonicalProject))].map(of => [of, read(of)]));
+  const before = lists();
+  return () => {
+    for (const [of, orders] of lists()) {
+      const size = orderBlock(orders).length;
+      if (size <= ORDER_BLOCK_LIMIT || size <= orderBlock(before.get(of) ?? []).length) continue;
+      // The list as it stands without this write, and never one of a project the seat does not reach.
+      const held = before.get(reaches(of) ? of : canonicalProject(project)) ?? [];
+      throw new ChatDecisionRefusal("orders_full", `nothing was recorded: the orders ${reaches(of) ? `in force for ${of}` : "of another project together with this one"} would take ${size} characters, and a list holds ${ORDER_BLOCK_LIMIT} characters. `
+        + "Join orders on one subject into this one or end those that no longer hold: ask the operator where their words do not settle it, then call again with their ids in ends. The operator can also strike orders out in the seat panel",
+      { size, limit: ORDER_BLOCK_LIMIT, orders: held.map(order => ({ id: order.id, scope: order.scope, term: order.term, givenAt: order.givenAt, order: line(order) })) });
+    }
   };
-  const full = ranked.map(order => line(order, FULL));
-  const whole = [HEAD, RULES, ...full, LATER].join("\n");
-  if (whole.length <= ORDER_BLOCK_LIMIT) return whole;
-  const compose = (shown: readonly string[], rest: readonly OperatorOrder[]) => [HEAD, RULES, SHORTENED, ...shown, ...(rest.length ? [left(rest)] : []), LATER].join("\n");
-  const short = ranked.map(order => line(order, SHORT));
-  let shown = short.length;
-  while (compose(short.slice(0, shown), ranked.slice(shown)).length > ORDER_BLOCK_LIMIT) shown -= 1;
-  return compose(short.slice(0, shown), ranked.slice(shown));
 }

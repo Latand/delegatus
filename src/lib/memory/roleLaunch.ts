@@ -66,8 +66,9 @@ export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, 
 
 const SEAT_ROLES: ReadonlySet<string | null> = new Set(["orchestrator", "maintainer", "legatus"]);
 /** The operator's orders in force, for a seat only: a pipeline stage may carry
-    a seat's role name, and a clean start reads nothing. Neither the selection
-    nor the learned-memory switch applies (docs/design/operator-decisions-table.md §3.9). */
+    a seat's role name, and a clean start reads nothing. The list comes whole
+    from the decisions table: no curator, selection or learned-memory switch
+    has a part in it (docs/design/operator-decisions-table.md §3.9). */
 async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart): Promise<string | undefined> {
   const marker = profile?.learnedRules;
   if (!marker || marker.reader === "operator" || profile.cleanMemory || start?.attempt || !SEAT_ROLES.has(marker.roleId)) return undefined;
@@ -75,7 +76,7 @@ async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfil
   try {
     const { readOrdersInForce } = await import("@/lib/decisions/orderReads");
     const orders = await waitForStateLock("operator-orders.start", () => readOrdersInForce(marker.project), { waitMs: 5_000 });
-    return orders ? orderBlock(orders) : undefined;
+    return orderBlock(orders);
   } catch {
     // The order texts are private; the seat learns that the list is missing.
     console.warn("[operator-orders] orders unavailable at engine start; the seat is told to read them");

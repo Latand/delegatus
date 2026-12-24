@@ -9,7 +9,9 @@ import path from "node:path";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
 import type { AttentionCallerAuthority } from "@/lib/attention/callerAuthority";
+import { recordChatDecision } from "@/lib/decisions/chatDecision";
 import { ORDER_BLOCK_LIMIT } from "@/lib/decisions/orderBlock";
+import { recordOrder } from "@/lib/decisions/orders";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
 import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
 import { defaultSeatTickSettings, readSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
@@ -101,7 +103,7 @@ async function give(words: string, args: Record<string, unknown>, caller = seat)
 const standing = (scope: "project" | "machine" = "project") => ({ order: { scope, term: "changed" } });
 /** What the engine of a project's seat gets in the channel it keeps through compaction. */
 const start = async (project = PROJECT, roleId = "orchestrator") => await learnedRulesForLaunchProfile({ learnedRules: { project, roleId } }) ?? "";
-const inForce = (project = PROJECT) => readOrdersInForce(project)!.map(order => order.decision);
+const inForce = (project = PROJECT) => readOrdersInForce(project).map(order => order.decision);
 
 test("an order given to one seat reaches the next seat's instructions, with learned memory off too", async () => {
   const words = "Never spend paid credits on this project.";
@@ -116,7 +118,7 @@ test("an order given to one seat reaches the next seat's instructions, with lear
   }
   // The replaced seat no longer records; the next one still ends what it inherited.
   expect(await record(seat)({ quote: words, question: words, decision: words })).toMatchObject({ ok: false, code: "decision_seat_required" });
-  const [held] = readOrdersInForce(PROJECT)!;
+  const [held] = readOrdersInForce(PROJECT);
   const lifted = await give("You may spend paid credits here again.", { ends: [held!.id] }, nextSeat);
   expect(lifted).toMatchObject({ order: null, ended: [held!.id] });
   expect(await start()).not.toContain(words);
@@ -151,7 +153,10 @@ test("the opposite order ends the old one and its note line in one write, and an
   expect(block).toContain(words);
   expect(block).not.toContain("без моєї згоди");
   const db = new Database(path.join(sandbox, "state.sqlite"), { readonly: true });
-  try { expect(db.query("SELECT project, line FROM operator_order_ended_notes").all()).toEqual([{ project: PROJECT, line: "Релізи публікуємо тільки після згоди оператора." }]); } finally { db.close(); }
+  try {
+    const kept = db.query<{ notes: string }, []>("SELECT order_ended_notes AS notes FROM operator_decisions WHERE order_ended_notes IS NOT NULL").all();
+    expect(kept.map(row => JSON.parse(row.notes))).toEqual([[{ project: PROJECT, line: "Релізи публікуємо тільки після згоди оператора.", at: expect.any(String) }]]);
+  } finally { db.close(); }
 });
 
 test("a refused ending writes neither the decision nor the note", async () => {
@@ -216,26 +221,100 @@ test("an order until a date holds through that day, and the standing one holds a
   expect(inForce()).toEqual(["Post nothing in the channel."]);
 });
 
-test("an older restriction survives twenty newer orders, and what does not fit is counted", async () => {
-  // Learned rules have a bound of their own; this one is the orders' alone.
+/** Orders written as an earlier release's list may stand: past the bound that a save checks today. */
+function seed(project: string, orders: ReadonlyArray<{ words: string; at: string; until?: string }>): void {
+  const db = new Database(path.join(sandbox, "state.sqlite"));
+  try {
+    for (const { words, at, until } of orders) {
+      const { decisionId } = recordChatDecision(db, { project, conversationId: seat, answeredBy: "operator", question: words, decision: words,
+        message: { messageRef: `seed-${++requests}`, clientMessageId: `seed-${requests}`, at, quote: words, voice: false } }, at);
+      recordOrder(db, { decisionId, givenBy: "operator", recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+        terms: { scope: "project", project, taskId: null, term: until ? "date" : "changed", until: until ?? null, about: null } });
+    }
+  } finally { db.close(); }
+}
+const long = " and describe the result with every step you took, in full sentences".repeat(3);
+
+test("an older restriction survives twenty newer orders, every one whole, and stands before them", async () => {
   process.env.LLV_ROLE_MEMORY = "off";
   const old = "Never delete customer backups.";
   await give(old, standing());
-  const long = " and describe the result with every step you took, in full sentences".repeat(3);
-  for (let n = 1; n <= 20; n += 1) await give(`Name report ${n} after its week${long}`.slice(0, 290), standing());
-  let block = await start();
+  const words = Array.from({ length: 20 }, (_, n) => `Name report ${n + 1} after its week and send it to the board on Monday.`);
+  for (const next of words) await give(next, standing());
+  const block = await start();
+  for (const held of [old, ...words]) expect(block).toContain(held);
+  expect(block).toContain("21 in force");
+  expect(block.match(/^- o_.*$/gmu)![0]).toContain(old);
   expect(block.length).toBeLessThanOrEqual(ORDER_BLOCK_LIMIT);
-  expect(block).toContain(old);
-  expect(block.match(/^- o_/gmu)).toHaveLength(21);
-  // Twenty newer restrictions of the same rank do not push it out either.
-  for (let n = 1; n <= 20; n += 1) await give(`Never spend money on tool ${n}${long}`.slice(0, 290), standing());
-  block = await start();
+});
+
+test("a save above the bound is refused with the list, writes nothing, and fits once something ends", async () => {
+  process.env.LLV_ROLE_MEMORY = "off";
+  const held = [await give("Never delete customer backups.", standing())];
+  let refused: Answer | null = null, words = "";
+  for (let n = 1; !refused; n += 1) {
+    words = `Never spend money on tool ${n}${long}`.slice(0, 290).trim();
+    say(seat, words);
+    const answer = await record(seat)({ quote: words, question: words, decision: words, ...standing() });
+    if (answer.ok) held.push(answer); else refused = answer;
+  }
+  expect(refused).toMatchObject({ code: "orders_full", details: { limit: ORDER_BLOCK_LIMIT } });
+  expect((refused as unknown as { details: { orders: Array<{ id: string }> } }).details.orders.map(order => order.id).sort()).toEqual(held.map(answer => answer.order!.id).sort());
+  expect(inForce()).toHaveLength(held.length);
+  const block = await start();
   expect(block.length).toBeLessThanOrEqual(ORDER_BLOCK_LIMIT);
-  expect(block).toContain(old);
-  const shown = block.match(/^- o_[0-9a-f]{12} /gmu)!.length;
-  expect(inForce()).toHaveLength(41);
-  expect(shown).toBeGreaterThanOrEqual(21);
-  expect(block).toContain(`${41 - shown} more orders`);
+  expect(block).toContain("Never delete customer backups.");
+  expect(block.match(/^- o_/gmu)).toHaveLength(held.length);
+  const db = new Database(path.join(sandbox, "state.sqlite"), { readonly: true });
+  try { expect(db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM operator_decisions WHERE question = ?").get(words)!.n).toBe(0); } finally { db.close(); }
+  // An order for the whole machine would overflow the same list, whoever records it.
+  const everywhere = `Never publish a report before noon${long}`.slice(0, 290);
+  say(otherSeat, everywhere);
+  const foreign = await record(otherSeat)({ quote: everywhere, question: everywhere, decision: everywhere, ...standing("machine") });
+  expect(foreign).toMatchObject({ ok: false, code: "orders_full", details: { orders: [] } });
+  expect(foreign.error).not.toContain(PROJECT);
+  // Joined with one it ends, the new order fits.
+  expect(await record(seat)({ quote: words, question: words, decision: words, ...standing(), ends: [held[1]!.order!.id] })).toMatchObject({ ok: true, ended: [held[1]!.order!.id] });
+  expect(inForce()).toHaveLength(held.length);
+});
+
+test("a list already above the bound is delivered whole, and may only shrink", async () => {
+  process.env.LLV_ROLE_MEMORY = "off";
+  const words = Array.from({ length: 40 }, (_, n) => `Never spend money on tool ${n}${long}`.slice(0, 200).trim());
+  seed(PROJECT, words.map((text, n) => ({ words: text, at: new Date(Date.parse(AT) - (n + 1) * 86_400_000).toISOString() })));
+  const block = await start();
+  expect(block.length).toBeGreaterThan(9_000);
+  for (const text of words) expect(block).toContain(text);
+  const next = "Post nothing.";
+  say(seat, next);
+  const call = (args: Record<string, unknown>) => record(seat)({ quote: next, question: next, decision: next, ...args });
+  expect(await call(standing())).toMatchObject({ ok: false, code: "orders_full" });
+  const [oldest] = readOrdersInForce(PROJECT).slice(-1);
+  expect(await call({ ...standing(), ends: [oldest!.id] })).toMatchObject({ ok: true, ended: [oldest!.id] });
+  expect(inForce()).toHaveLength(40);
+});
+
+test("an order of a minute ago and one of last week hold with learning off, and an expired or foreign one is absent", async () => {
+  process.env.LLV_ROLE_MEMORY = "off";
+  seed(PROJECT, [{ words: "Never publish without a review.", at: "2026-11-20T10:00:00.000Z" }, { words: "Work through the weekend.", at: "2026-11-20T11:00:00.000Z", until: "2026-11-30T00:00:00.000Z" }]);
+  seed(OTHER, [{ words: "Never call the other customer.", at: "2026-11-21T10:00:00.000Z" }]);
+  await give("Answer in short sentences.", standing());
+  setSystemTime(new Date(Date.now() + 60_000));
+  designate(PROJECT, nextSeat);
+  const block = await start();
+  for (const held of ["Never publish without a review.", "Answer in short sentences."]) expect(block).toContain(held);
+  for (const gone of ["weekend", "other customer"]) expect(block).not.toContain(gone);
+  // No learned rule was written on the way: the list is the decisions table's alone.
+  const db = new Database(path.join(sandbox, "state.sqlite"), { readonly: true });
+  try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM state_rows WHERE collection = 'role_memory'").get()!.n).toBe(0); } finally { db.close(); }
+});
+
+test("terms made shorter later cannot leave an ended standing order without a successor", async () => {
+  const old = await give("Never post at night.", standing());
+  const words = "Post at night too.";
+  expect(await give(words, { ...standing(), ends: [old.order!.id] })).toMatchObject({ ended: [old.order!.id] });
+  expect(await record(seat)({ quote: words, question: words, decision: words, order: { scope: "project", until: "2026-12-20" } })).toMatchObject({ ok: false, code: "order_outlives" });
+  expect(readOrdersInForce(PROJECT)).toMatchObject([{ decision: words, term: "changed" }]);
 });
 
 test("what an order may say about its reach and its term", async () => {
@@ -273,7 +352,7 @@ test("a machine order reaches every project, and Legatus ends the note lines of 
   expect(inForce()).toEqual([words]);
   expect(inForce(OTHER)).toEqual([words, "Spend up to ten paid runs a day here."]);
   // A project seat cannot see, and so cannot end, an order of another project.
-  const foreign = readOrdersInForce(OTHER)!.find(order => order.project === OTHER)!;
+  const foreign = readOrdersInForce(OTHER).find(order => order.project === OTHER)!;
   const narrower = "Five paid runs are fine here.";
   say(seat, narrower);
   const base = { quote: narrower, question: narrower, decision: narrower, ...standing() };
@@ -322,9 +401,9 @@ test("an order about an engine is a pointer to the role table", async () => {
 test("a list that cannot be read is said to be missing, never empty", async () => {
   await give("Never delete a branch.", standing());
   const db = new Database(path.join(sandbox, "state.sqlite"));
-  db.exec("ALTER TABLE operator_orders RENAME COLUMN given_at TO broken_at");
+  db.exec("DROP TRIGGER operator_decision_revisions_append_only; UPDATE operator_decision_revisions SET choice_json = '['");
   db.close();
   const block = await start();
   expect(block).toContain("could not be read");
-  expect(block).toContain("verbose:true");
+  expect(await call(seat, "seat_tick_settings")({ project: PROJECT, verbose: true })).toMatchObject({ ok: true, operatorOrders: null });
 });
