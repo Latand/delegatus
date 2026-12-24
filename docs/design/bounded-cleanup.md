@@ -593,7 +593,10 @@ a missing report.
 The sweep worker writes `worktree-drilldown.sqlite` beside its JSON report.
 This derived artifact is built in a fresh file and atomically renamed over its
 predecessor after closing it, so concurrent readers keep their snapshot and a
-damaged artifact is replaced. A projection failure is logged without failing
+damaged artifact is replaced. The build directory's name records its writer
+(pid, start time and boot). The next sweep removes a directory whose writer the
+kernel shows gone, and one from a release without that record a day after its
+last change. A projection failure is logged without failing
 the sweep or skipping its cache persistence; the next sweep retries it.
 Each replacement has a fresh generation
 even when report times coincide. `GET /api/resources/worktrees` uses the existing
