@@ -127,41 +127,25 @@ async function mountTask(payload: unknown, subject: BoardTask) {
   return host as unknown as HTMLElement;
 }
 
-test("the board card of a remote task stays one button, draws the lane's card line, and names the host on a passive line", async () => {
+test("the board card of a remote task draws the peer's chain, names its host, and offers no answer", async () => {
   const host = await mountBoard(feed([lane("needs_decision")]), [remoteTask(), task(LOCAL_ID, "A local task")]);
   const card = q(host, `[data-phone-card="task:${REMOTE_ID}"]`)!;
-  expect(card).not.toBeNull();
-  expect(card.tagName).toBe("BUTTON");
   expect(card.classList.contains("remote-surface")).toBe(true);
-  expect(card.style.boxShadow).toContain("var(--remote-edge)");
+  expect(card.dataset.remote).toBe(STAGE);
   expect(card.getAttribute("aria-label")).toContain("Runs on Stage");
-  expect(card.querySelector("button, a")).toBeNull();
-  const line = card.querySelector<HTMLElement>("[data-phone-card-host]")!;
-  expect(line.textContent).toBe("Managed on Stage");
-  expect(line.dataset.phoneCardHost).toBe(STAGE);
-  expect([...card.querySelectorAll(".pb-pill[data-stage]")].map((pill) => (pill as HTMLElement).dataset.stage)).toEqual(["build", "review", "fix"]);
-  /* The reason line leaves the host to the line below it. */
-  expect(card.querySelector("[data-pipeline-reason]")?.textContent).toContain("Waiting for a decision on Review · 1 finding");
-  expect(card.querySelector("[data-pipeline-reason]")?.textContent).not.toContain("Stage");
+  expect(card.querySelector("[data-remote-line]")?.textContent).toBe("Managed on Stage");
+  /* Closed, a remote card is its title and nothing to press beside it. */
+  expect([...card.querySelectorAll("button, a")].map((node) => (node as HTMLElement).dataset.phoneCardTitle)).toEqual([""]);
   const local = q(host, `[data-phone-card="task:${LOCAL_ID}"]`)!;
   expect(local.classList.contains("remote-surface")).toBe(false);
-  expect(local.querySelector("[data-phone-card-host]")).toBeNull();
+  expect(local.querySelector("[data-remote-line]")).toBeNull();
 });
 
-test("a remote card with no local conversation does not say it has no agents, and a local card still does", async () => {
-  const host = await mountBoard(feed([lane("running")]), [remoteTask(), task(LOCAL_ID, "A local task")]);
-  const noAgents = translate("en", "mobile2.kanban.noAgents");
-  const remote = q(host, `[data-phone-card="task:${REMOTE_ID}"]`)!;
-  expect(remote.textContent).not.toContain(noAgents);
-  const local = q(host, `[data-phone-card="task:${LOCAL_ID}"]`)!;
-  expect(local.querySelector("[data-phone-card-agents]")?.textContent).toContain(noAgents);
-});
-
-test("an older peer's card is marked remote from the task alone, with no lane line and no error", async () => {
+test("an older peer's card is marked remote from the task alone, with no chain and no error", async () => {
   const host = await mountBoard({ agents: [], lanes: [], self: SELF, hosts: { [STAGE]: { label: "Stage", linked: true } } }, [remoteTask()]);
   const card = q(host, `[data-phone-card="task:${REMOTE_ID}"]`)!;
-  expect(card.querySelector("[data-phone-card-host]")?.textContent).toBe("Managed on Stage");
-  expect(card.querySelector("[data-pipeline]")).toBeNull();
+  expect(card.querySelector("[data-remote-line]")?.textContent).toBe("Managed on Stage");
+  expect(card.querySelector("[data-phone-card-lane]")).toBeNull();
 });
 
 test("the task screen draws each remote lane in a remote frame with no control, and a passive pill where + Agent was", async () => {

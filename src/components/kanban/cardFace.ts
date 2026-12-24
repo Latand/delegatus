@@ -1,4 +1,5 @@
 import { browserZone, clockText, intlLocale } from "@/components/activity/format";
+import { accountWallText } from "@/components/rateLimit";
 import { humanizeDuration } from "@/components/turnDuration";
 import { laneMergeWord, mergeReasonText, pendingCheckNames, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { laneQuestion } from "@/components/pipelines/laneQuestion";
@@ -15,7 +16,7 @@ import type { KanbanCard } from "./kanbanModel";
 import { laneChain, type ChainPlace } from "./laneChain";
 import type { KanbanPipeline } from "./pipelineSummary";
 import { motionLabel } from "./motionWords";
-import { progressLine } from "./TaskProgressBar";
+import { progressLine } from "./progressLine";
 
 /*
  * What a board card says about its state (docs/design/board-rewrite/README.md):
@@ -185,7 +186,7 @@ export function stopNote(task: KanbanCard["task"], lane: Pick<LaneState, "owner"
   return note?.author.kind === "orchestrator" && !note.author.conversationId ? note.text.trim().replace(/\.$/, "") : null;
 }
 
-type FaceInput = Pick<KanbanCard, "pipelines" | "motion" | "task" | "working" | "workingSinceMs" | "origin" | "holdTarget" | "priority">;
+type FaceInput = Pick<KanbanCard, "pipelines" | "motion" | "task" | "working" | "workingSinceMs" | "origin" | "holdTarget" | "priority"> & Partial<Pick<KanbanCard, "members">>;
 
 /** Which lane the chain draws: the one the state is about, else the one still under way, else the newest that ended. */
 function leadLane(card: FaceInput, state: CardState | null): LaneState | null {
@@ -225,12 +226,15 @@ function motionDoing(card: FaceInput): CardDoing {
 function motionWords(words: FaceWords, card: FaceInput): string {
   const { t, locale, nowMs } = words;
   const { key, since } = card.motion;
-  if (key === "not-started") return t("boardCard.notStarted");
   if (key === "done") return t("cardState.done.plain");
   if (key === "working") {
     const who = t("boardCard.agentsWorking", { count: Math.max(1, card.working) });
     return card.workingSinceMs ? `${who}, ${spanText(words, nowMs - card.workingSinceMs)}` : who;
   }
+  /* An account's limit lifts by its own clock, so the card says when. */
+  const wall = card.members?.find((member) => member.file.rateLimit)?.file.rateLimit;
+  if (wall && (key === "stopped" || key === "not-started") && !card.motion.reason) return accountWallText(t, { account: wall.accountId ?? null, resetAt: wall.resetAt ?? null }, nowMs / 1000);
+  if (key === "not-started") return t("boardCard.notStarted");
   const target = card.holdTarget?.title;
   const label = motionLabel(t, locale, card.motion, card.working, target);
   const age = since && Number.isFinite(Date.parse(since)) ? spanText(words, nowMs - Date.parse(since)) : null;
@@ -296,4 +300,30 @@ export function cardFace(words: FaceWords, card: FaceInput, state: CardState | n
     due ? t("boardCard.due", { date: due }) : null,
   ].filter((fact): fact is string => Boolean(fact)).slice(0, 3);
   return { doing, lane, line: speaks ? null : line, facts };
+}
+
+const LANES_DRAWN = 3;
+
+export interface CardLanes {
+  /** Every pipeline that is not over, in the card's order (the newest work first), at most three; the card's own is always among them. With none, the one the state is about. */
+  chains: LaneFace[];
+  /** Unfinished ones left out. */
+  more: number;
+  /** Pipelines that are over, where several chains stand and none of them says so. */
+  finished: number;
+}
+
+/** The chains of a closed card with room for each of them: the phone's. */
+export function cardLanes(words: FaceWords, card: Pick<KanbanCard, "pipelines">, face: Pick<CardFace, "lane">): CardLanes {
+  const { lane } = face;
+  if (!lane) return { chains: [], more: 0, finished: 0 };
+  const open = card.pipelines.map((summary) => ({ summary, state: laneState(summary.pipeline) })).filter(({ summary, state }) => summary === lane.summary || (state.owner !== "done" && summary.pipeline.stages.length > 0));
+  if (open.length < 2) return { chains: [lane], more: 0, finished: 0 };
+  const drawn = open.slice(0, LANES_DRAWN);
+  if (!drawn.some(({ summary }) => summary === lane.summary)) drawn[LANES_DRAWN - 1] = open.find(({ summary }) => summary === lane.summary)!;
+  return {
+    chains: drawn.map(({ summary, state }) => (summary === lane.summary ? lane : laneFace(words, summary, state))),
+    more: open.length - drawn.length,
+    finished: card.pipelines.length - open.length,
+  };
 }

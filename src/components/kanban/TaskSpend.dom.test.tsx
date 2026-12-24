@@ -92,7 +92,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
   return new Response("{}", { status: 404 });
 }) as unknown as typeof fetch;
 
-const { TaskSpendMarks, PhoneTaskSpend } = await import("./TaskSpend");
+const { PhoneTaskSpend } = await import("./TaskSpend");
 const { SpendFlap, SpendTokens, spendRows, useSpendFlap } = await import("./TaskSpendFlap");
 const { resetTaskSpend, flushTaskSpend, pendingTaskSpendRefresh, setTaskSpendClock, useTaskSpend } = await import("./taskSpendSummaries");
 /* A clock that never fires: each read runs when a test flushes it. */
@@ -278,13 +278,9 @@ test("Ukrainian phone and desktop name the same models, prices and missing histo
   expect(phone.querySelector("h2")!.textContent!.replace(/\s/g, " ")).toContain("1,3 млрд токенів");
 });
 
-test("the phone's face is passive, and its task screen lists the numbers; a refused read draws nothing", async () => {
-  const host = await mount(<><TaskSpendMarks taskId="two" /><PhoneTaskSpend taskId="two" headingClass="h" /></>);
-  const face = host.querySelector("[data-spend='two']")!;
-  expect(face.getAttribute("role")).toBeNull();
-  expect(face.getAttribute("aria-hidden")).toBe("true");
+test("the phone's task screen lists the numbers; a refused read draws nothing", async () => {
+  const host = await mount(<PhoneTaskSpend taskId="two" headingClass="h" />);
   expect(host.querySelector("[data-phone-task-spend='two'] h2")!.textContent).toBe("Task usage · 226m tokens");
-  expect(host.querySelector(".phone-spend")!.textContent).not.toContain("226m");
   expect(host.querySelectorAll("[data-phone-task-spend='two'] .pop-row").length).toBe(2);
 
   for (const root of roots.splice(0)) act(() => root.unmount());

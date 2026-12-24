@@ -3,6 +3,7 @@
 import { Check, ChevronDown } from "lucide-react";
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
+import { Z } from "@/components/layers";
 import { BranchName } from "@/components/pipelines/BranchName";
 
 import type { MenuGroup, MenuRow } from "./cardMenu";
@@ -16,7 +17,7 @@ import { edgeAbove, edgeBelow, inkUnder } from "./wholeLines";
  * sheet; `GroupMenu` floats it beside the card, which stays in view.
  */
 
-function Row({ row, depth = 0, expanded, onPress }: { row: MenuRow; depth?: number; expanded?: boolean; onPress: () => void }) {
+function Row({ row, depth = 0, expanded, onPress, onRefused }: { row: MenuRow; depth?: number; expanded?: boolean; onPress: () => void; onRefused?: (why: string) => void }) {
   const why = useId();
   const swatch = row.swatch !== undefined;
   const choice = row.checked !== undefined;
@@ -36,7 +37,7 @@ function Row({ row, depth = 0, expanded, onPress }: { row: MenuRow; depth?: numb
       title={row.why ?? (swatch ? row.label : undefined)}
       data-none={swatch && !row.swatch ? "" : undefined}
       style={row.swatch ? ({ "--c": row.swatch } as React.CSSProperties) : undefined}
-      onClick={() => { if (!row.disabled) onPress(); }}
+      onClick={() => { if (!row.disabled) onPress(); else if (row.why) onRefused?.(row.why); }}
     >
       {swatch ? null : <>
         {row.icon ? <row.icon aria-hidden /> : null}
@@ -48,7 +49,13 @@ function Row({ row, depth = 0, expanded, onPress }: { row: MenuRow; depth?: numb
   );
 }
 
-export function MenuRows({ groups, onDone }: { groups: readonly MenuGroup[]; /** Closes the menu; true hands focus back to what opened it. */ onDone: (refocus: boolean) => void }) {
+export function MenuRows({ groups, onDone, onRefused }: {
+  groups: readonly MenuGroup[];
+  /** Closes the menu; true hands focus back to what opened it. */
+  onDone: (refocus: boolean) => void;
+  /** Says why a row cannot be chosen, where no pointer rests on it to read its tooltip. */
+  onRefused?: (why: string) => void;
+}) {
   const [section, setSection] = useState<string | null>(null);
   const pick = (row: MenuRow) => { onDone(!row.keepFocus); row.onSelect?.(); };
   return groups.map((group) => (
@@ -59,11 +66,11 @@ export function MenuRows({ groups, onDone }: { groups: readonly MenuGroup[]; /**
         const swatches = row.inside?.filter((entry) => entry.swatch !== undefined) ?? [];
         return (
           <div key={row.id} role="none">
-            <Row row={row} expanded={open} onPress={() => (row.inside ? setSection(open ? null : row.id) : pick(row))} />
+            <Row row={row} expanded={open} onRefused={onRefused} onPress={() => (row.inside ? setSection(open ? null : row.id) : pick(row))} />
             {open ? (
               <div className="gm-inside" role="group" aria-label={row.label} data-menu-section={row.id}>
-                {swatches.length ? <div className="gm-swatches">{swatches.map((entry) => <Row key={entry.id} row={entry} depth={1} onPress={() => pick(entry)} />)}</div> : null}
-                {row.inside!.filter((entry) => entry.swatch === undefined).map((entry) => <Row key={entry.id} row={entry} depth={1} onPress={() => pick(entry)} />)}
+                {swatches.length ? <div className="gm-swatches">{swatches.map((entry) => <Row key={entry.id} row={entry} depth={1} onRefused={onRefused} onPress={() => pick(entry)} />)}</div> : null}
+                {row.inside!.filter((entry) => entry.swatch === undefined).map((entry) => <Row key={entry.id} row={entry} depth={1} onRefused={onRefused} onPress={() => pick(entry)} />)}
               </div>
             ) : null}
           </div>
@@ -71,6 +78,16 @@ export function MenuRows({ groups, onDone }: { groups: readonly MenuGroup[]; /**
       })}
     </div>
   ));
+}
+
+/** The arrow keys, Home and End walk the rows of the menu they were pressed in. */
+export function menuKeys(event: React.KeyboardEvent<HTMLElement>): void {
+  const rows = [...event.currentTarget.querySelectorAll<HTMLElement>('[role^="menuitem"]')];
+  const now = rows.indexOf(document.activeElement as HTMLElement);
+  const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+  if (step) { event.preventDefault(); rows[(now + step + rows.length) % rows.length]?.focus(); }
+  else if (event.key === "Home") { event.preventDefault(); rows[0]?.focus(); }
+  else if (event.key === "End") { event.preventDefault(); rows.at(-1)?.focus(); }
 }
 
 interface Box { left: number; right: number; top: number; bottom: number }
@@ -149,17 +166,11 @@ export function GroupMenu({ anchor, label, groups, kind, onClose }: {
     card?.setAttribute("data-menu-open", "");
     return () => { anchor.setAttribute("aria-expanded", "false"); card?.removeAttribute("data-menu-open"); };
   }, [anchor, kind]);
-  const onKeyDown = (event: React.KeyboardEvent) => {
-    const rows = [...(ref.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
-    const now = rows.indexOf(document.activeElement as HTMLElement);
-    const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
-    if (step) { event.preventDefault(); rows[(now + step + rows.length) % rows.length]?.focus(); }
-    else if (event.key === "Home") { event.preventDefault(); rows[0]?.focus(); }
-    else if (event.key === "End") { event.preventDefault(); rows.at(-1)?.focus(); }
-    else if (event.key === "Tab") { event.preventDefault(); onClose(true); }
+  const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key === "Tab") { event.preventDefault(); onClose(true); } else menuKeys(event);
   };
   return (
-    <div ref={ref} className="gm" role="menu" aria-label={label} data-group-menu={kind} onKeyDown={onKeyDown}
+    <div ref={ref} className={`gm ${Z.popover}`} role="menu" aria-label={label} data-group-menu={kind} onKeyDown={onKeyDown}
       style={at ? { left: at.left, top: at.top, width: at.width } : { left: 0, top: 0, visibility: "hidden" }}>
       <MenuRows groups={groups} onDone={onClose} />
     </div>

@@ -32,6 +32,8 @@ export interface CardTechnicalProps {
   title: string;
   /** Events too ordinary for the news. */
   routine: number;
+  /** The estimate in words, on a board whose dot opens no facts. */
+  progress?: string | null;
   lead: Pipeline | null;
   editing: { field: CardEditField; draft: string } | null;
   nowMs: number;
@@ -65,7 +67,7 @@ export function CardTechnical(props: CardTechnicalProps) {
 }
 
 function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
-  const { card, title, routine, lead, editing, nowMs, onWorkLinks } = props;
+  const { card, title, routine, progress, lead, editing, nowMs, onWorkLinks } = props;
   const { t, locale } = useLocale();
   const linkIndex = useWorkLinks();
   const words = { t, locale, nowMs };
@@ -87,6 +89,7 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
   const helpers = card.past.filter((row) => row.kind === "helper");
   return (
     <div id={id} className="bc-technical-body">
+      {progress ? <p data-technical-progress="">{progress}</p> : null}
       {line ? <p data-technical-line="">{line}</p> : null}
       {task?.summary && card.description && editing?.field !== "description" ? (
         <button type="button" className="bc-text" data-describe={card.id} aria-label={t("kanban.editDescription")} onClick={() => props.onStartEdit(card, "description")}>{card.description}</button>

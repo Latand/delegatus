@@ -91,3 +91,10 @@ export function formatResetClock(resetsAt: number, now: number): string {
   if (d.toDateString() === new Date(now * 1000).toDateString()) return time;
   return d.toLocaleDateString(localeBcp47(), { day: "numeric", month: "short" }) + " " + time;
 }
+
+/** What a conversation at its account's limit waits for: the account and the time its window reopens, as far as the read names them. `now` is Unix seconds. */
+export function accountWallText(t: TFunction, { account, resetAt }: { account: string | null; resetAt: number | null }, now: number): string {
+  if (resetAt === null) return account ? t("mobile2.board.limitAccount", { account }) : t("mobile2.board.limit");
+  const time = formatResetClock(resetAt, now);
+  return account ? t("mobile2.board.limitAccountResets", { account, time }) : t("mobile2.board.limitResets", { time });
+}

@@ -1819,11 +1819,10 @@ test("operator-held steps retain attention across paused and running references"
     expect(card.stepSummary).toMatchObject({ open: 1, needsYou: 1, working: 0 });
     expect(board.columns.blocked.needsYou).toBe(1);
     expect(board.totals.needsYou).toBe(1);
-    const phone = buildPhoneKanban({ model: board, now: NOW });
+    const phone = buildPhoneKanban({ model: board });
     expect(phone.columns.blocked.needsYou).toBe(1);
     expect(phone.columns.blocked.pinned).toHaveLength(1);
     expect(phone.columns.blocked.pinned[0]!.card.id).toBe(card.id);
-    expect(phone.columns.blocked.pinned[0]!.edge).toBe("warning");
   }
 });
 
@@ -1894,7 +1893,7 @@ test.each(malformedChecklists)("persisted %s checklist retains its task and proj
       expect(rows[0]!.steps).toBeUndefined();
       expect(board.columns.blocked.cards).toHaveLength(1);
       expect(board.columns.blocked.cards[0]!.stepSummary).toBeNull();
-      const phone = buildPhoneKanban({ model: board, now: NOW });
+      const phone = buildPhoneKanban({ model: board });
       expect(phone.columns.blocked.cards).toHaveLength(1);
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -1912,7 +1911,7 @@ test("a mixed persisted checklist keeps valid entries through both board project
       expect(rows[0]!.steps).toEqual(valid);
       const board = model(rows, []);
       expect(board.columns.blocked.cards[0]!.stepSummary).toMatchObject({ done: 1, total: 2, open: 1 });
-      const phone = buildPhoneKanban({ model: board, now: NOW });
+      const phone = buildPhoneKanban({ model: board });
       expect(phone.columns.blocked.cards[0]!.card.stepSummary).toMatchObject({ done: 1, total: 2, open: 1 });
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -1949,7 +1948,7 @@ test("finished lanes leave In progress and dead asks stop counting on desktop an
   expect(board.columns.inbox.cards).toHaveLength(1);
   expect(board.columns.inbox.cards[0]!.needsYou).toBe(false);
   expect(board.columns.inbox.working).toBe(0);
-  const phone = buildPhoneKanban({ model: board, now: NOW });
+  const phone = buildPhoneKanban({ model: board });
   expect(phone.columns.assigned.count).toBe(0);
   expect(phone.columns.inbox.needsYou).toBe(0);
   const done = model([{ ...owned, status: "done", doneAt: endedAt }], [dead], { pipelines: [lane] });

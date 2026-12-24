@@ -108,6 +108,7 @@ export function MobileSheet({
   expandable = false,
   full = false,
   titleHidden = false,
+  wholeTitle = false,
   onClose,
   onEscape,
   children,
@@ -126,6 +127,8 @@ export function MobileSheet({
   full?: boolean;
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
+  /** The title runs over as many lines as it needs: a card's sheet stands over the card it names. */
+  wholeTitle?: boolean;
   onClose: () => void;
   /** Escape alone, for a sheet whose page steps back on it; the ×, the scrim and the drag stay `onClose`. */
   onEscape?: () => void;
@@ -306,8 +309,8 @@ export function MobileSheet({
             <div className="mx-auto h-1 w-9 rounded-sm bg-strong" aria-hidden />
           </div>
         )}
-        <div className="flex min-h-12 shrink-0 touch-none items-center gap-1 pl-4 pr-1" data-mobile2-sheet-header {...handle}>
-          <h2 className={titleHidden ? "sr-only" : "min-w-0 flex-1 truncate text-title font-semibold text-primary"}>{title}</h2>
+        <div className={`flex min-h-12 shrink-0 touch-none gap-1 pl-4 pr-1 ${wholeTitle ? "items-start" : "items-center"}`} data-mobile2-sheet-header {...handle}>
+          <h2 className={titleHidden ? "sr-only" : wholeTitle ? "min-w-0 flex-1 pb-2 pt-3 text-title font-semibold leading-5 text-primary [overflow-wrap:anywhere]" : "min-w-0 flex-1 truncate text-title font-semibold text-primary"}>{title}</h2>
           {titleHidden ? <span className="flex-1" aria-hidden /> : null}
           {extra}
           <button type="button" className={CLOSE_BUTTON} aria-label={t("mobile2.sheet.close")} data-mobile2-close onClick={onClose}>

@@ -15,7 +15,7 @@ import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
 import { seatKey } from "@/lib/seatWords";
-import { formatResetClock } from "../rateLimit";
+import { accountWallText } from "../rateLimit";
 import { clockDuration, humanizeDuration } from "../turnDuration";
 import { fileModelLabel, fmtAgeWith } from "../utils";
 
@@ -129,16 +129,8 @@ export function statePhrase(t: TFunction, state: MobileRowState, now: number): s
       return t("mobile2.board.killedAge", { age: fmtAgeWith(t, seconds) });
     case "stalled":
       return t("mobile2.board.stalled", { age: fmtAgeWith(t, seconds) });
-    case "limit": {
-      /* The wall the operator is actually waiting on is WHEN it lifts, and on
-         which account. A read that names neither still says the row is at a
-         limit — the badge beside it says «limit» either way. */
-      if (state.resetAt === null) return state.account ? t("mobile2.board.limitAccount", { account: state.account }) : t("mobile2.board.limit");
-      const resets = formatResetClock(state.resetAt, now);
-      return state.account
-        ? t("mobile2.board.limitAccountResets", { account: state.account, time: resets })
-        : t("mobile2.board.limitResets", { time: resets });
-    }
+    case "limit":
+      return accountWallText(t, state, now);
     case "held":
       return t("mobile2.board.heldQueued", { count: state.held });
     case "waiting":

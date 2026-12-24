@@ -97,25 +97,19 @@ test("the phone board skeleton draws the board's sections, a seat and its rows",
 
 test("the phone's columns skeleton draws the seat, the real column tabs with Assigned open, and cards in the card's anatomy, in en and uk (#2072 slice 4)", () => {
   const host = render(<PhoneKanbanSkeleton />);
-  const labels = () => [...host.querySelectorAll("[data-skeleton-tabs] > span > span:first-child")].map((node) => node.textContent);
-  expect(labels()).toEqual([en["kanban.status.inbox"], en["kanban.status.assigned"], en["kanban.status.blocked"], en["kanban.status.done"]]);
-  /* Counts are not known yet: a dimmed bar where each will be. */
-  for (const tab of host.querySelectorAll("[data-skeleton-tabs] > span")) expect(tab.querySelectorAll(".skeleton-pulse").length).toBe(1);
-  /* The board opens on Assigned: its tab is the selected surface with the underline. */
-  const tabs = [...host.querySelectorAll("[data-skeleton-tabs] > span")];
-  expect(tabs.map((tab) => tab.className.includes("bg-card"))).toEqual([false, true, false, false]);
-  expect(tabs[1]!.querySelector(".bg-accent")).not.toBeNull();
+  const labels = () => [...host.querySelectorAll("[data-skeleton-tabs] > span")].map((node) => node.textContent);
+  expect(labels()).toEqual([en["kanban.status.inbox"], en["kanban.status.assigned"], en["kanban.status.blocked"], en["kanban.status.done"], en["timeline.title"]]);
+  /* What a column holds is not known yet: a dimmed bar where each column's own will be. */
+  const tabs = [...host.querySelectorAll<HTMLElement>("[data-skeleton-tabs] > span")];
+  expect(tabs.map((tab) => tab.querySelectorAll(".skeleton-pulse").length)).toEqual([1, 1, 1, 1, 0]);
+  /* The board opens on Assigned. */
+  expect(tabs.map((tab) => tab.dataset.selected)).toEqual([undefined, "", undefined, undefined, undefined]);
   expect(host.querySelector("[data-skeleton-seat]")).not.toBeNull();
   const cards = [...host.querySelectorAll("[data-skeleton-card]")];
   expect(cards.length).toBeGreaterThanOrEqual(5);
-  for (const card of cards) {
-    expect(card.className).toContain("rounded-[12px]");
-    expect(card.className).toContain("min-h-14");
-  }
-  /* Pill shapes where a stage chain will be, on most cards. */
-  expect(cards.filter((card) => card.querySelector(".rounded-full[style*='height: 22px']")).length).toBeGreaterThanOrEqual(3);
+  for (const card of cards) expect(card.classList.contains("phone-card")).toBe(true);
   flushSync(() => setLocale("uk"));
-  expect(labels()).toEqual([translate("uk", "kanban.status.inbox"), translate("uk", "kanban.status.assigned"), translate("uk", "kanban.status.blocked"), translate("uk", "kanban.status.done")]);
+  expect(labels()).toEqual([translate("uk", "kanban.status.inbox"), translate("uk", "kanban.status.assigned"), translate("uk", "kanban.status.blocked"), translate("uk", "kanban.status.done"), translate("uk", "timeline.title")]);
   flushSync(() => setLocale("en"));
 });
 

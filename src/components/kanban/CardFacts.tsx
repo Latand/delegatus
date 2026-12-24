@@ -58,17 +58,17 @@ export function useStamp(nowMs: number): (atMs: number) => string {
 const THUMBS = 3;
 
 /** The newest pictures' files, read when the card opens and again when their number changes. Reading them marks nothing as seen. */
-function useThumbs(taskId: string, count: number): AlbumItem[] {
+export function useThumbs(taskId: string, count: number, limit = THUMBS): AlbumItem[] {
   const [items, setItems] = useState<AlbumItem[]>([]);
   useEffect(() => {
     if (!count) return;
     const stop = new AbortController();
-    void fetch(`/api/tasks/${encodeURIComponent(taskId)}/album?limit=${THUMBS}`, { cache: "no-store", signal: stop.signal })
+    void fetch(`/api/tasks/${encodeURIComponent(taskId)}/album?limit=${limit}`, { cache: "no-store", signal: stop.signal })
       .then((answer) => (answer.ok ? answer.json() as Promise<AlbumPage> : null))
-      .then((page) => { if (page && !stop.signal.aborted) setItems(page.items.slice(0, THUMBS)); })
+      .then((page) => { if (page && !stop.signal.aborted) setItems(page.items.slice(0, limit)); })
       .catch(() => undefined);
     return () => stop.abort();
-  }, [taskId, count]);
+  }, [taskId, count, limit]);
   return count ? items : [];
 }
 

@@ -17514,3 +17514,196 @@ browserTest("folder picker above System on first open at 390 px", async () => {
     }
   } finally { await browser.close(); sockets.close(); server.stop(); }
 }, 120_000);
+
+/* The phone's half of docs/design/board-rewrite/README.md, on the scenes the
+   design was drawn with (invoiceBoard.fixture.ts): the tabs with their bars,
+   the closed cards with every chain, the opened card, the held finger's sheet,
+   the spend and the timeline tab. Every frame is read for what the design
+   rules out: text cut, pale or lying on text, a card that something narrows, a
+   bare age on a line of its own, a target under 44 px, a sideways scroll.
+   `LLV_CHAIN_PHONE_ONLY=390-uk-dark` reruns one surface. */
+describe("the stage chain board on the phone", () => {
+  const readScreen = (page: Page) => page.evaluate(() => {
+    type Box = { left: number; right: number; top: number; bottom: number };
+    type Line = Box & { text: string; holder: Element };
+    const problems: string[] = [];
+    const shown = (element: Element) => element.checkVisibility({ visibilityProperty: true });
+    const lines = (root: Element): Line[] => {
+      const found: Line[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode, holder = node.parentElement!;
+        if (!node.textContent?.trim() || holder.closest(".sr-only, caption, svg") || !shown(holder)) continue;
+        const range = document.createRange(); range.selectNodeContents(node);
+        for (const { left, right, top, bottom } of range.getClientRects()) if (right - left > 1 && bottom - top > 1) found.push({ left, right, top, bottom, holder, text: node.textContent.trim().slice(0, 40) });
+      }
+      return found;
+    };
+    const meet = (a: Box, b: Box, by = 1.5) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > by && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > by;
+    const rgb = (value: string) => {
+      const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data;
+      return { r: r!, g: g!, b: b!, a: a! / 255 };
+    };
+    const ground = (element: Element): { r: number; g: number; b: number } => {
+      const layers = [];
+      for (let node: Element | null = element; node; node = node.parentElement) { const fill = rgb(getComputedStyle(node).backgroundColor); if (fill.a > 0) layers.push(fill); if (fill.a > 0.99) break; }
+      return layers.reverse().reduce((under, fill) => ({ r: fill.r * fill.a + under.r * (1 - fill.a), g: fill.g * fill.a + under.g * (1 - fill.a), b: fill.b * fill.a + under.b * (1 - fill.a) }), { r: 255, g: 255, b: 255 });
+    };
+    const light = ({ r, g, b }: { r: number; g: number; b: number }) => [r, g, b].map((part) => { const share = part / 255; return share <= 0.04045 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4; }).reduce((sum, part, index) => sum + part * [0.2126, 0.7152, 0.0722][index]!, 0);
+    const contrast = (element: Element) => { const back = ground(element), ink = rgb(getComputedStyle(element).color); const front = { r: ink.r * ink.a + back.r * (1 - ink.a), g: ink.g * ink.a + back.g * (1 - ink.a), b: ink.b * ink.a + back.b * (1 - ink.a) }; const [high, low] = [light(front), light(back)].sort((a, b) => b - a); return (high! + 0.05) / (low! + 0.05); };
+
+    const sheet = document.querySelector<HTMLElement>("[data-mobile2-sheet]");
+    const cards = sheet ? [] : [...document.querySelectorAll<HTMLElement>("[data-phone-kanban] .phone-card")].filter((card) => shown(card) && card.getBoundingClientRect().left > -10 && card.getBoundingClientRect().left < innerWidth);
+    const tabs = document.querySelector<HTMLElement>("[data-phone-kanban-tabs]");
+    /* What the bars at the top and the bottom leave in view; the sheet's own title stays while its rows scroll under it. */
+    const pinned = sheet?.querySelector<HTMLElement>("[data-mobile2-sheet-header]") ?? (sheet ? null : tabs);
+    const dock = sheet ? null : document.querySelector<HTMLElement>("[data-mobile2-dock]");
+    const top = pinned?.getBoundingClientRect().bottom ?? 0, bottom = dock?.getBoundingClientRect().top ?? innerHeight;
+    const inView = (box: Box, holder: Element) => Boolean(pinned?.contains(holder)) || (box.top >= top - 0.5 && box.bottom <= bottom + 0.5);
+    for (const root of [...(sheet ? [sheet] : [...cards, ...(tabs ? [tabs] : [])])]) {
+      const name = root.querySelector("[data-phone-card-title], h2")?.textContent?.slice(0, 30) ?? "tabs";
+      const own = root.getBoundingClientRect();
+      const text = lines(root).filter((line) => !sheet || inView(line, line.holder));
+      for (const line of text) {
+        if (line.left < own.left - 1 || line.right > own.right + 1) problems.push(`${name}: «${line.text}» leaves its box`);
+        if (/^\d+\s?(хв|год|дн|міс|m|min|h|d|s|с|д)\.?$/i.test(line.holder.closest("p, li, div")?.textContent?.trim() ?? "")) problems.push(`${name}: a bare age «${line.text}» has a line of its own`);
+      }
+      for (const holder of new Set(text.map((line) => line.holder))) if (contrast(holder) < 4.5 && !holder.closest("[aria-disabled=true], :disabled")) problems.push(`${name}: «${holder.textContent!.trim().slice(0, 30)}» is pale, ${contrast(holder).toFixed(2)}`);
+      for (const element of root.querySelectorAll<HTMLElement>("*:not(.sr-only, .sr-only *)")) if (element.scrollWidth > element.clientWidth + 1 && getComputedStyle(element).overflowX !== "visible" && element.innerText?.trim()) problems.push(`${name}: «${element.innerText.slice(0, 40)}» is cut`);
+      const marks: Line[] = [...root.querySelectorAll(".bc-dot, .bc-node, .bc-capsule, .pc-pictures img")].filter(shown).map((mark) => { const { left, right, top, bottom } = mark.getBoundingClientRect(); return { left, right, top, bottom, holder: mark, text: `<${mark.classList[0] ?? mark.tagName}>` }; });
+      const all = [...text, ...marks];
+      all.forEach((a, index) => { for (const b of all.slice(index + 1)) if (a.holder !== b.holder && !a.holder.contains(b.holder) && !b.holder.contains(a.holder) && meet(a, b)) problems.push(`${name}: «${a.text}» lies on «${b.text}»`); });
+      /* A finger's worth around every control, the neighbours in their places. The card itself answers beside its title. */
+      for (const button of root.querySelectorAll<HTMLElement>("button, a, [role=tab]")) {
+        const box = button.getBoundingClientRect();
+        if (!shown(button) || button.matches("[data-phone-card-title]") || box.width === 0 || !inView({ left: box.left, right: box.right, top: box.top - 13, bottom: box.bottom + 13 }, button)) continue;
+        const x = box.left + box.width / 2, y = box.top + box.height / 2;
+        const reach = (dx: number, dy: number) => { const hit = document.elementFromPoint(Math.min(innerWidth - 1, Math.max(0, x + dx)), y + dy); return Boolean(hit && (button.contains(hit) || hit === button)); };
+        if (!reach(0, 0)) { problems.push(`${name}: «${(button.ariaLabel ?? button.innerText).slice(0, 30)}» is covered`); continue; }
+        const across = box.width >= 44 || (reach(-21, 0) && reach(21, 0)), down = box.height >= 44 || (reach(0, -21) && reach(0, 21));
+        if (!across || !down) problems.push(`${name}: «${(button.ariaLabel || button.innerText || button.className).slice(0, 30)}» is a ${Math.round(box.width)}×${Math.round(box.height)} target`);
+      }
+    }
+    const edges = new Set(cards.map((card) => { const { left, right } = card.getBoundingClientRect(); return `${Math.round(left)}..${Math.round(innerWidth - right)}`; }));
+    if (edges.size > 1) problems.push(`the cards stand at different edges: ${[...edges].join(", ")}`);
+    for (const edge of edges) { const [left, right] = edge.split("..").map(Number); if (left! > 16 || right! > 16) problems.push(`something narrows the cards: ${edge}`); }
+    if (document.documentElement.scrollWidth > innerWidth) problems.push(`the page scrolls sideways by ${document.documentElement.scrollWidth - innerWidth}px`);
+    return {
+      problems: [...new Set(problems)],
+      cards: cards.map((card) => ({
+        id: card.dataset.phoneCard!, doing: card.dataset.doing!, height: Math.round(card.getBoundingClientRect().height), lanes: card.querySelectorAll("[data-phone-card-lane]").length,
+        live: card.querySelectorAll('[data-stage-live], .bc-dot[data-doing="run"]').length, buttons: [...card.querySelectorAll("button")].filter((button) => !button.matches("[data-phone-card-title], [data-spend], [data-phone-card-pictures]")).map((button) => button.innerText.trim()),
+        says: [...card.querySelectorAll<HTMLElement>(".bc-say")].filter(shown).map((line) => line.innerText.replace(/\s+/g, " ").trim()),
+      })),
+      tabs: [...document.querySelectorAll<HTMLElement>("[data-phone-kanban-tab]")].map((tab) => ({ text: tab.innerText.replace(/\s+/g, " ").trim(), whole: tab.getBoundingClientRect().left >= 0 && tab.getBoundingClientRect().right <= innerWidth + 0.5 })),
+    };
+  });
+
+  /** A finger that stays down, as Chromium's own recognizer gets it. */
+  const holdFinger = async (page: Page, selector: string) => {
+    const box = (await page.locator(selector).boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touchPoints = [{ x: box.x + box.width / 2, y: Math.max(box.y, 120) + 12 }];
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints });
+    await pause(page, 650);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await cdp.detach();
+  };
+
+  for (const [width, height, themes] of [[390, 844, ["light", "dark"]], [320, 568, ["light"]], [430, 932, ["dark"]]] as const) browserTest(`${width}×${height}: tabs, closed cards, the opened card, its sheet, the spend and the timeline, in both languages`, async () => {
+    const { INVOICE_NOW, INVOICE_PROJECT, invoiceRoutes } = await import("@/components/kanban/invoiceBoard.fixture");
+    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "stage-chain-phone");
+    fs.mkdirSync(out, { recursive: true });
+    let lang: "en" | "uk" = "en";
+    const server = await serveEvidenceFixture(path.resolve(`.artifacts/stage-chain-phone/${width}`), "src/components/kanban/issue1695Evidence.fixture.tsx", invoiceRoutes(() => lang, (pipelines) => filesReadSummary([], pipelines).pipelines));
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"], env: sockets.env, ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+    const failures: string[] = [];
+    const readings: Record<string, unknown> = {};
+    const only = process.env.LLV_CHAIN_PHONE_ONLY;
+    try {
+      for (const locale of ["en", "uk"] as const) for (const theme of themes) {
+        const surface = `${width}-${locale}-${theme}`;
+        if (only && !surface.includes(only)) continue;
+        lang = locale;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline&scene=invoices&cards=closed#p=${INVOICE_PROJECT}`, { width, height }, theme, locale, "reduce", true, 2, new Date(INVOICE_NOW));
+        const card = (id: string) => `[data-phone-card="task:${id}"]`;
+        const read = async (name: string) => {
+          await pause(page, 150);
+          const reading = await readScreen(page);
+          readings[`${surface}/${name}`] = reading;
+          for (const problem of reading.problems) failures.push(`${surface}/${name}: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${surface}-${name}.png`) });
+          return reading;
+        };
+        const tab = async (status: string) => { await page.locator(`[data-phone-kanban-tab="${status}"]`).tap(); await pause(page, 450); };
+        try {
+          await page.locator(card("webhook")).waitFor({ timeout: 30_000 });
+          await page.locator(`${card("webhook")} [data-spend]`).waitFor();
+          await page.locator(`${card("webhook")} [data-phone-card-pictures]`).waitFor();
+          await page.locator(card("webhook")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await page.locator(`${card("webhook")} [data-phone-card-pictures] img`).waitFor();
+          await page.locator('[data-phone-card="task:signature"]').evaluate((element) => element.scrollIntoView({ block: "end" }));
+          const closed = await read("board");
+          for (const one of closed.cards) {
+            if (!one.says.some(Boolean)) failures.push(`${surface}: ${one.id} says nothing of its state`);
+            if (one.live && !["run"].includes(one.doing) && one.lanes < 2) failures.push(`${surface}: ${one.id} is ${one.doing} and a mark on it works`);
+            const wanted = one.id === "task:signature" ? [translate(locale, "cardState.answer")] : [];
+            if (JSON.stringify(one.buttons) !== JSON.stringify(wanted)) failures.push(`${surface}: ${one.id} has buttons ${JSON.stringify(one.buttons)}`);
+          }
+          if (closed.cards.find((one) => one.id === "task:prices")?.lanes !== 3) failures.push(`${surface}: a card with three open pipelines draws other than three chains`);
+          if (closed.cards[0]?.id !== "task:signature") failures.push(`${surface}: the card that needs an answer is not first`);
+          if (closed.tabs.length !== 5 || closed.tabs.some((one) => !one.whole)) failures.push(`${surface}: the tabs do not all show: ${JSON.stringify(closed.tabs)}`);
+          await page.locator(card("prices")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await read("several-pipelines");
+          await page.locator(card("overdue")).evaluate((element) => element.scrollIntoView({ block: "start" }));
+          await read("failed-and-paused");
+          await tab("inbox"); await read("inbox");
+          await tab("blocked"); await read("empty");
+          await tab("done"); await read("done");
+          await tab("timeline"); await page.locator("[data-timeline-strip], [data-timeline-task]").first().waitFor(); await pause(page, 300);
+          await page.screenshot({ path: path.join(out, `${surface}-timeline.png`) });
+          await tab("assigned");
+          await page.locator(card("webhook")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+          await page.locator(`${card("webhook")} [data-spend]`).tap();
+          await page.locator(`${card("webhook")} [data-spend-pop]`).waitFor();
+          await read("spend");
+          await page.locator(`${card("webhook")} [data-spend]`).tap();
+          await holdFinger(page, card("webhook"));
+          await page.locator("[data-phone-card-menu]").waitFor();
+          await pause(page, 400);
+          await read("menu");
+          for (const section of ["retry", "look", "move"]) {
+            const row = page.locator(`[data-phone-card-menu] [data-menu-row="${section}"]`);
+            if (!await row.count()) continue;
+            await row.tap(); await row.evaluate((element) => element.scrollIntoView({ block: "start" }));
+            await read(`menu-${section}`);
+          }
+          await page.locator("[data-mobile2-close]").first().tap();
+          await page.locator("[data-phone-card-menu]").waitFor({ state: "detached" });
+          await page.locator(`${card("webhook")} [data-phone-card-title]`).tap();
+          await page.locator(`${card("webhook")}[data-open]`).waitFor();
+          await page.locator(card("webhook")).evaluate((element) => { (element as HTMLElement).style.scrollMarginTop = "24px"; element.scrollIntoView({ block: "start" }); });
+          await read("opened");
+          await page.locator(`${card("webhook")} [data-technical-toggle]`).tap();
+          await page.locator(`${card("webhook")} [data-technical-toggle]`).evaluate((element) => element.scrollIntoView({ block: "start" }));
+          await read("opened-details");
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${surface}-failed.png`) }).catch(() => undefined);
+          failures.push(`${surface}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, `${width}.json`), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close();
+      sockets.close();
+      server.stop();
+    }
+    if (failures.length) console.error(`${failures.length} failures\n${failures.join("\n")}`);
+    expect(failures.length).toBe(0);
+  }, 300_000);
+});

@@ -134,7 +134,7 @@ test("the sidebar row and the board header of one project read the same number",
   expect(unlinked).toBe(1);
   expect(KANBAN_STATUSES.reduce((sum, status) => sum + model.columns[status].working, 0) + unlinked).toBe(model.totals.working);
   /* The phone counts the Not on a task rows in Inbox, as it draws them there. */
-  const phone = buildPhoneKanban({ model, now: NOW });
+  const phone = buildPhoneKanban({ model });
   expect(phone.columns.assigned.working).toBe(3);
   expect(phone.columns.inbox.working).toBe(1);
 });

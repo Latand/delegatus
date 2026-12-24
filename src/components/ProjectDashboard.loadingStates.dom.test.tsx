@@ -238,7 +238,7 @@ for (const phone of [true, false]) {
       /* The board's content, not its skeleton. (The seat's own panel may
          still be reading its seat, which is its own placeholder.) */
       expect(host.querySelector('[data-kanban-skeleton], [data-skeleton="phone-kanban"], [data-skeleton="rows-board"]') === null).toBe(true);
-      if (phone) expect(host.querySelector(`[data-phone-kanban] [data-phone-card-agent="${ALPHA.path}"]`)).not.toBeNull();
+      if (phone) expect([...host.querySelectorAll("[data-phone-kanban] [data-phone-card-title]")].map((node) => node.textContent)).toContain(ALPHA.title);
       else expect(host.querySelector("[data-kanban-board]")).not.toBeNull();
       expect(host.textContent).toContain(en["dash.updating"]);
       expect(title(host).textContent).toContain("atlas");

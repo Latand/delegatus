@@ -87,7 +87,8 @@ export function beginCardLift(options: CardLiftOptions): void {
   const ghost = element.cloneNode(true) as HTMLElement;
   ghost.setAttribute("data-phone-lift-ghost", "");
   ghost.setAttribute("aria-hidden", "true");
-  ghost.removeAttribute("data-phone-card-frame");
+  ghost.removeAttribute("data-phone-card");
+  ghost.removeAttribute("data-phone-card-shell");
   Object.assign(ghost.style, {
     position: "fixed", left: "0", top: "0", margin: "0", width: `${rect.width}px`, zIndex: "80", pointerEvents: "none",
     boxShadow: "var(--shadow-2)", borderRadius: "12px", willChange: "transform",

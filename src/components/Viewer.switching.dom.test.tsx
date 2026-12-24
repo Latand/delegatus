@@ -767,8 +767,12 @@ async function switchRow(host: HTMLElement, title: string): Promise<HTMLButtonEl
 /** The board leaf (the status columns since #2072 slice 4), and the row that
     opens one of its conversations. */
 const onBoard = (host: HTMLElement) => host.querySelector("[data-phone-kanban]") !== null;
+const BOARD_TITLES: Record<string, string> = {
+  ...Object.fromEntries([SHORT, LONG, TOOLS, BETA_A, BETA_B, GAMMA].map((entry) => [entry.path, entry.title])),
+  "/sessions/alpha/waiting.jsonl": "Alpha needs a decision", "/sessions/beta/waiting.jsonl": "Beta needs a decision",
+};
 const boardRow = (host: HTMLElement, path: string) =>
-  host.querySelector(`[data-phone-kanban] [data-phone-card-agent="${path}"]`) as HTMLButtonElement | null;
+  [...host.querySelectorAll("[data-phone-kanban] [data-phone-card-kind=conversation]")].find((card) => card.querySelector("[data-phone-card-title]")!.textContent === BOARD_TITLES[path]) as HTMLElement | undefined ?? null;
 /** The bar's ‹: the same pop the platform back gesture performs. */
 async function popToBoard(host: HTMLElement): Promise<void> {
   await click(host.querySelector("[data-mobile2-back]")!);
@@ -975,9 +979,9 @@ test("phone: workers' questions and a stopped lane are no forms: the bar draws n
   const host = await mountViewer("alpha");
   await until(() => onBoard(host) && boardRow(host, "/sessions/alpha/waiting.jsonl") !== null);
   /* The board under the bar marks its own project's question; the stopped lane is its seat's. */
-  await until(() => host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-needs="1"]').length === 1);
-  expect(host.querySelector('[data-phone-kanban] [data-phone-card-pipeline="pipeline_alpha_lane"]')?.getAttribute("data-needs") ?? null).toBeNull();
-  expect(host.querySelector('[data-phone-card-agent="/sessions/beta/waiting.jsonl"]')).toBeNull();
+  await until(() => host.querySelectorAll('[data-phone-kanban] [data-phone-card][data-attention="needs"]').length === 1);
+  expect(host.querySelector<HTMLElement>('[data-phone-kanban] [data-phone-card="pipeline:pipeline_alpha_lane"]')?.dataset.attention).toBeUndefined();
+  expect(boardRow(host, "/sessions/beta/waiting.jsonl")).toBeNull();
   expect(host.querySelector("[data-mobile2-open='attention']")).toBeNull();
   expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
 });

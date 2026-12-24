@@ -1,12 +1,8 @@
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
-import type { Pipeline } from "@/lib/pipelines/types";
 import type { TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
-import { needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
-import { KANBAN_STATUSES, type KanbanCard, type KanbanMember, type KanbanModel, type KanbanPipeline } from "@/components/kanban/kanbanModel";
-import { pipelineEnded, pipelineNeedsYou } from "@/components/pipelines/pipelineBlockModel";
-
-import { mobileRowState, pipelineAsks, type MobileRowState } from "./mobileBoardModel";
+import { needOwesAnswer, type NeedReason } from "@/components/attention/needReason";
+import { KANBAN_STATUSES, laneAsks, type KanbanCard, type KanbanModel } from "@/components/kanban/kanbanModel";
 
 /*
  * The phone's columns (#2072 slice 4; docs/design/phone-kanban.md §3.2, §3.4),
@@ -28,10 +24,9 @@ import { mobileRowState, pipelineAsks, type MobileRowState } from "./mobileBoard
  *   (#1671), or closing inside its receipt's window — needs nothing from them
  *   here either, exactly as the ⚠ queue reads it; a closing lane no task owns
  *   is off the board on the tap.
- * - Each card names the one pipeline its line draws, what the others are
- *   doing, and whether an agents line has anything to say that line does not.
  *
- * i18n-free: it answers with facts, and `MobileKanban` says them.
+ * What a card says about itself is `cardFace`'s, for the desktop and the phone
+ * alike. i18n-free: this answers with facts, and `PhoneCard` says them.
  */
 
 /** How many Done cards show before «Show 20 more» (§3.2). */
@@ -42,42 +37,16 @@ export const DEFAULT_COLUMN: TaskStatus = "assigned";
 
 export type PhoneCardKind = "task" | "pipeline" | "conversation" | "flow";
 
-/** Why a card needs the operator: one of the card's `reasons`, the one that
-    asked first by the attention queue's order, which its badge and edge say. */
-export type PhoneNeed =
-  | { kind: "pipeline"; pipeline: Pipeline; reason: NeedReason }
-  | { kind: "conversation"; member: KanbanMember; state: MobileRowState; reason: NeedReason };
-
-export interface PhoneCard {
+export interface PhoneItem {
   /** The band id, stable across polls. */
   key: string;
   kind: PhoneCardKind;
   card: KanbanCard;
-  need: PhoneNeed | null;
-  /** Every reason the card carries that the column counts, oldest first: what
-      its Dismiss clears. */
+  /** Every reason the card carries that the column counts: what its Dismiss clears. */
   reasons: NeedReason[];
-  /** The newest dismissal still live, while nothing else asks: the muted
-      «Cleared · who» line and its Undo. */
-  cleared: ClearedNeed | null;
-  /** The task's prototype review waits for a choice and nothing else on the
-      card asks: the card's own line says so, and the choice clears it. */
-  waitsOnPrototype: boolean;
-  /** The card's one coloured edge: the need's hue. A task's colour label
-      takes the edge only when nothing is needed (the component draws it). */
-  edge: "warning" | "danger" | null;
-  /** The pipeline the card's line draws: the one that needs the operator, else
-      the newest unfinished one, else the newest. */
-  shown: KanbanPipeline | null;
-  /** The card's other pipelines that are still going, by what they do. */
-  others: { needs: number; running: number; paused: number };
-  /** The card has pipelines and every one of them is over. */
-  finished: boolean;
-  /** The agents line, when it says something the pipeline line does not: a
-      card with no pipeline, or agents working outside the shown pipeline. */
-  agents: { working: number; conversations: number; atMs: number; worked: boolean } | null;
-  /** The conversation a Not on a task row opens and «Open first agent» opens:
-      a working one first, else the band's first. */
+  /** The operator has something to answer or to choose here: the «Needs you» filter keeps the card lit. */
+  waits: boolean;
+  /** The conversation a Not on a task row opens: a working one first, else the band's first. */
   firstAgent: FileEntry | null;
 }
 
@@ -92,11 +61,11 @@ export interface PhoneColumn {
   /** Items that need the operator; they are the column's first `needsYou` items. */
   needsYou: number;
   /** Everything that needs the operator, in attention order. */
-  pinned: PhoneCard[];
+  pinned: PhoneItem[];
   /** The column's other task cards, in the desktop's order; Done windowed. */
-  cards: PhoneCard[];
+  cards: PhoneItem[];
   /** Inbox only: Not on a task, after the pin. */
-  unlinked: PhoneCard[];
+  unlinked: PhoneItem[];
   /** Done cards past the window. */
   more: number;
 }
@@ -114,8 +83,6 @@ export interface PhoneKanbanInput {
   doneShown?: number;
   /** Lanes whose close is on its way (#1671). */
   closing?: readonly string[];
-  /** Epoch seconds, for the state of a conversation that needs the operator. */
-  now: number;
 }
 
 /** The key an attention item carries into `PhoneKanbanInput.attention`. */
@@ -123,8 +90,6 @@ export const attentionKey = {
   conversation: (path: string) => `conversation:${path}`,
   pipeline: (id: string) => `pipeline:${id}`,
 };
-
-const RUNNING = new Set<Pipeline["state"]>(["running", "provisioning"]);
 
 function kindOf(card: KanbanCard): PhoneCardKind | null {
   if (card.task) return "task";
@@ -134,26 +99,11 @@ function kindOf(card: KanbanCard): PhoneCardKind | null {
   return null;
 }
 
-/** Which pipeline the card's line draws (§3.4). The summaries arrive newest
-    agent work first. */
-export function shownPipeline(pipelines: readonly KanbanPipeline[]): KanbanPipeline | null {
-  return pipelines.find((summary) => pipelineNeedsYou(summary.pipeline))
-    ?? pipelines.find((summary) => !pipelineEnded(summary.pipeline))
-    ?? pipelines[0]
-    ?? null;
-}
-
 function firstAgentOf(card: KanbanCard): FileEntry | null {
   return card.members.find((member) => member.working)?.file
     ?? card.members[0]?.file
     ?? card.mirrors[0]?.file
     ?? null;
-}
-
-/** Whether a lane asks the operator for anything now: parked on them, and not
-    set aside — dismissed for this decision or closing. */
-function asks(pipeline: Pipeline, closing: ReadonlySet<string>): boolean {
-  return pipelineAsks(pipeline) && !closing.has(pipeline.id);
 }
 
 /** The card's reasons the ⚠ queue counts: a closing lane asks nothing. */
@@ -172,7 +122,7 @@ function cardNeeds(card: KanbanCard, closing: ReadonlySet<string>): boolean {
   const motionReason = typeof card.motion.reason === "object" ? card.motion.reason : null;
   /* A stuck delivery or a failed launch is named on the card and pins nothing:
      the ⚠ counts what waits on the operator, as «Needs you» does. */
-  return live.some(needOwesAnswer) || prototypeWaits(card) || (card.motion.key === "needs-you"
+  return live.some(needOwesAnswer) || prototypeWaits(card) || card.pipelines.some(({ pipeline }) => !closing.has(pipeline.id) && laneAsks(pipeline)) || (card.motion.key === "needs-you"
     && (motionReason?.kind === "operator" || (card.stepSummary?.needsYou ?? 0) > 0));
 }
 
@@ -183,52 +133,13 @@ function rankOf(need: NeedReason, rank: ReadonlyMap<string, number>): number {
   return rank.get(key) ?? Infinity;
 }
 
-function phoneCard(card: KanbanCard, kind: PhoneCardKind, rank: ReadonlyMap<string, number>, now: number, closing: ReadonlySet<string>): PhoneCard {
-  const shown = card.pipelines.find((summary) => asks(summary.pipeline, closing)) ?? shownPipeline(card.pipelines);
-  const others = { needs: 0, running: 0, paused: 0 };
-  for (const summary of card.pipelines) {
-    if (summary === shown) continue;
-    const state = summary.pipeline.state;
-    if (asks(summary.pipeline, closing)) others.needs += 1;
-    else if (RUNNING.has(state)) others.running += 1;
-    else if (state === "paused") others.paused += 1;
-  }
-  const finished = card.pipelines.length > 0 && card.pipelines.every((summary) => pipelineEnded(summary.pipeline));
-
-  /* One reason, the one that asked first: its words are the badge and its hue
-     the edge, so a card never draws two status colours (§3.4). A lane the
-     queue does not rank still outranks a conversation it does not rank. */
+function phoneItem(card: KanbanCard, kind: PhoneCardKind, closing: ReadonlySet<string>): PhoneItem {
   const reasons = liveReasons(card, closing);
-  let first: NeedReason | null = null;
-  let best = Infinity;
-  for (const need of [...reasons.filter((entry) => entry.subject === "pipeline"), ...reasons.filter((entry) => entry.subject === "conversation")]) {
-    const at = rankOf(need, rank);
-    /* A reason that owes an answer outranks a fault beside it. */
-    const owes = needOwesAnswer(need);
-    if (!first || (owes && !needOwesAnswer(first)) || (owes === needOwesAnswer(first) && at < best)) {
-      first = need;
-      best = at;
-    }
-  }
-  let need: PhoneNeed | null = null;
-  if (first?.subject === "pipeline") need = { kind: "pipeline", pipeline: first.pipeline, reason: first };
-  else if (first?.subject === "conversation") {
-    const member = card.members.find((entry) => entry.file.path === first.file.path);
-    if (member) need = { kind: "conversation", member, state: mobileRowState(member.file, now), reason: first };
-  }
-  const edge = need?.kind === "conversation" ? need.state.edge ?? "warning" : need || card.motion.key === "needs-you" ? "warning" : null;
-
-  const shownId = shown?.pipeline.id ?? null;
-  const outside = card.members.filter((member) => member.working && member.stage?.pipeline.id !== shownId).length;
-  const atMs = card.lastAgentWorkAtMs > 0 ? card.lastAgentWorkAtMs : card.updatedAtMs;
-  const working = shown ? outside : card.working;
-  /* A conversation that asks draws its own line, which already names the
-     agent and its age; the agents line then only adds agents still working. */
-  const says = need?.kind === "conversation" ? working > 0 : !shown || outside > 0;
-  const agents = kind === "task" && says ? { working, conversations: card.conversations, atMs, worked: card.lastAgentWorkAtMs > 0 } : null;
-  const cleared = reasons.length ? null : card.cleared[0] ?? null;
-  const waitsOnPrototype = kind === "task" && !reasons.length && prototypeWaits(card);
-  return { key: card.id, kind, card, need, reasons, cleared, waitsOnPrototype, edge, shown, others, finished, agents, firstAgent: firstAgentOf(card) };
+  /* A lane whose close is held is gone from its card on the tap, as its row is. */
+  const drawn = card.pipelines.some((summary) => closing.has(summary.pipeline.id))
+    ? { ...card, pipelines: card.pipelines.filter((summary) => !closing.has(summary.pipeline.id)), reasons }
+    : card;
+  return { key: card.id, kind, card: drawn, reasons, waits: reasons.length > 0 || cardNeeds(card, closing), firstAgent: firstAgentOf(card) };
 }
 
 /** Where each card stands in the attention queue: its earliest ask. */
@@ -236,7 +147,7 @@ function askRank(card: KanbanCard, rank: ReadonlyMap<string, number>, closing: R
   return Math.min(Infinity, ...liveReasons(card, closing).filter(needOwesAnswer).map((need) => rankOf(need, rank)));
 }
 
-export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDOW, closing: closingIds = [], now }: PhoneKanbanInput): PhoneKanbanModel {
+export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDOW, closing: closingIds = [] }: PhoneKanbanInput): PhoneKanbanModel {
   const closing = new Set(closingIds);
   const rank = new Map<string, number>();
   attention.forEach((key, index) => {
@@ -264,7 +175,7 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
       .filter((entry) => cardNeeds(entry.card, closing))
       .map((entry) => ({ ...entry, at: askRank(entry.card, rank, closing) }))
       .sort((a, b) => a.at - b.at || a.order - b.order)
-      .map((entry) => phoneCard(entry.card, entry.kind, rank, now, closing));
+      .map((entry) => phoneItem(entry.card, entry.kind, closing));
     const rest = column.shown.filter((card) => !cardNeeds(card, closing));
     const windowed = status === "done" ? rest.slice(0, Math.max(0, doneShown)) : rest;
     const loose = status === "inbox" ? unlinked.filter((entry) => !cardNeeds(entry.card, closing)) : [];
@@ -275,8 +186,8 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
       working: column.working + looseWorking,
       needsYou: pinned.length,
       pinned,
-      cards: windowed.map((card) => phoneCard(card, "task", rank, now, closing)),
-      unlinked: loose.map((entry) => phoneCard(entry.card, entry.kind, rank, now, closing)),
+      cards: windowed.map((card) => phoneItem(card, "task", closing)),
+      unlinked: loose.map((entry) => phoneItem(entry.card, entry.kind, closing)),
       more: rest.length - windowed.length,
     } satisfies PhoneColumn];
   })) as Record<TaskStatus, PhoneColumn>;

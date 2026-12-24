@@ -25,6 +25,7 @@ import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boar
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
 
+import { laneState } from "./cardState";
 import { glyphTier, type GlyphTier } from "./modelGlyph";
 import { pastAttempts, type PastAttempt, type WorkingConversations } from "./pipelineGraph";
 import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanStageChip } from "./pipelineSummary";
@@ -422,8 +423,11 @@ export function landUnderReading(cards: KanbanCard[], reading: ReadonlySet<strin
   cards.splice(0, cards.length, ...rest.slice(0, anchor + 1), ...moved, ...rest.slice(anchor + 1));
 }
 
+/** Whether the lane stands on a question or a form that only the operator answers: the card's «Answer» (`cardState`). */
+export const laneAsks = (pipeline: Pipeline) => pipeline.state === "needs_decision" && laneState(pipeline).owner === "you";
+
 /** Whether the card waits for the operator's own answer. */
-const asksOperator = (card: KanbanCard) => card.motion.key === "needs-you";
+const asksOperator = (card: KanbanCard) => card.motion.key === "needs-you" || card.pipelines.some((summary) => laneAsks(summary.pipeline));
 
 /**
  * The order of a column, the Not-on-a-task list and the phone's columns alike.

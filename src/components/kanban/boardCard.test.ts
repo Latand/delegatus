@@ -59,6 +59,14 @@ function card(pipelines: Pipeline[], extra: Partial<KanbanCard> = {}): KanbanCar
 const places = (pipeline: Pipeline) => laneChain(summarizePipeline(pipeline)).map((place) => `${place.at}:${place.halt ?? place.chip!.stage.id}`);
 const faceOf = (of: KanbanCard, locale: "en" | "uk" = "en") => cardFace(words(locale), of, cardState(of, NOW / 1000));
 
+test("a conversation at its account's limit says which account and when the window reopens, unless somebody works", () => {
+  const walled = [{ file: { path: "/fixture/walled.jsonl", mtime: NOW / 1000 - 60, rateLimit: { source: "account", accountId: "Main", window: "session", resetAt: NOW / 1000 + 3600 } }, working: false }] as unknown as KanbanCard["members"];
+  const line = plain(faceOf(card([], { members: walled })).line);
+  expect(line).toStartWith("Main resets ");
+  expect(line).toMatch(/\d\d:\d\d$/);
+  expect(plain(faceOf(card([], { members: walled, working: 1 })).line)).not.toContain("Main");
+});
+
 test("a stop no kind names says the engine's note, and an agent's note stays news", () => {
   const stopped = lane("needs_decision", "needs_decision", "needs_decision", { stateDetail: "account hidden: an account is hidden" });
   const said = (author: object, cardText: string) => faceOf(card([stopped], { task: { id: "t1", status: "assigned", note: { text: cardText, author, updatedAt: iso(1) } } as unknown as BoardTask })).lane!.line;

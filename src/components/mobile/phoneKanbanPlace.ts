@@ -8,8 +8,8 @@ import { DEFAULT_COLUMN, DONE_WINDOW } from "./phoneKanbanModel";
 
 /*
  * Where the operator stands on a project's phone board (#2072 slice 4;
- * docs/design/phone-kanban.md §3.7): the column, each column's scroll offset
- * and how much of Done is open. Kept per project for the session, so opening a
+ * docs/design/phone-kanban.md §3.7): the column, each column's scroll offset,
+ * how much of Done is open and which cards are. Kept per project for the session, so opening a
  * conversation and coming back lands on the same column at the same offset,
  * and a fresh load opens on the last column used (Assigned the first time).
  * Switching columns writes no history entry: this is the only record of it.
@@ -19,8 +19,12 @@ export interface PhoneKanbanPlace {
   column: TaskStatus;
   offsets: Partial<Record<TaskStatus, number>>;
   doneShown: number;
+  /** The cards opened in place, by id. */
+  open: readonly string[];
 }
 
+/** Opened cards remembered for the session; an older one folds. */
+const OPEN_KEPT = 50;
 const STATUSES: ReadonlySet<string> = new Set(["inbox", "assigned", "blocked", "done"]);
 const PREFIX = "llv.phoneKanban.";
 const memory = new Map<string, PhoneKanbanPlace>();
@@ -35,7 +39,7 @@ function storage(): Storage | null {
 }
 
 function fresh(): PhoneKanbanPlace {
-  return { column: DEFAULT_COLUMN, offsets: {}, doneShown: DONE_WINDOW };
+  return { column: DEFAULT_COLUMN, offsets: {}, doneShown: DONE_WINDOW, open: [] };
 }
 
 function parse(raw: string | null): PhoneKanbanPlace | null {
@@ -50,6 +54,7 @@ function parse(raw: string | null): PhoneKanbanPlace | null {
       }
     }
     if (typeof value.doneShown === "number" && Number.isInteger(value.doneShown) && value.doneShown >= DONE_WINDOW) place.doneShown = value.doneShown;
+    if (Array.isArray(value.open)) place.open = value.open.filter((id): id is string => typeof id === "string").slice(-OPEN_KEPT);
     return place;
   } catch {
     return null;
@@ -83,7 +88,7 @@ function persist(project: string, now: boolean): void {
   else pending.set(project, setTimeout(write, PERSIST_MS));
 }
 
-/** Records a change of place. Only a new column or Done window is announced
+/** Records a change of place. Only a new column, Done window or opened card is announced
     and written at once: an offset changes on every scroll frame, nobody
     renders from it, and the session copy of it waits for the scroll to rest. */
 export function writePlace(project: string, patch: Partial<PhoneKanbanPlace>): void {
@@ -92,9 +97,10 @@ export function writePlace(project: string, patch: Partial<PhoneKanbanPlace>): v
     column: patch.column ?? current.column,
     offsets: patch.offsets ? { ...current.offsets, ...patch.offsets } : current.offsets,
     doneShown: patch.doneShown ?? current.doneShown,
+    open: patch.open?.slice(-OPEN_KEPT) ?? current.open,
   };
   memory.set(project, next);
-  const announced = next.column !== current.column || next.doneShown !== current.doneShown;
+  const announced = next.column !== current.column || next.doneShown !== current.doneShown || next.open !== current.open;
   persist(project, announced || !patch.offsets);
   if (announced) for (const listener of listeners) listener();
 }
@@ -112,6 +118,13 @@ export function usePhoneKanbanColumn(project: string): TaskStatus {
 /** How many Done cards the operator has opened on this project. */
 export function usePhoneKanbanDoneShown(project: string): number {
   return useSyncExternalStore(subscribe, () => readPlace(project).doneShown, () => DONE_WINDOW);
+}
+
+const NONE_OPEN: readonly string[] = [];
+
+/** The cards opened in place on this project. */
+export function usePhoneKanbanOpen(project: string): readonly string[] {
+  return useSyncExternalStore(subscribe, () => readPlace(project).open, () => NONE_OPEN);
 }
 
 /** Tests start from a clean session. */

@@ -21,16 +21,6 @@ export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: L
   return t("taskSpend.aria", { parts: parts.join(", ") });
 }
 
-function Marks({ summary }: { summary: TaskSpendSummary }) {
-  const { locale } = useLocale();
-  return summary.providers.map(provider => (
-    <span key={provider.engine} className="spend-p" data-engine={provider.engine}>
-      <EngineMark engine={provider.engine} size={12} />
-      <span className="spend-n">{compact(provider.tokens, locale)}</span>
-    </span>
-  ));
-}
-
 function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
   const { t, locale } = useLocale();
   const dollars = new Intl.NumberFormat(intlLocale(locale), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -99,20 +89,6 @@ function SpendLines({ summary }: { summary: TaskSpendSummary }) {
       <span className="pop-note">{t("taskSpend.comparison", { date })}</span>
     </>
   );
-}
-
-/** The marks on the phone's card face, which is one button: passive, and the task screen lists the numbers. A task with no counted work draws nothing. */
-export function TaskSpendMarks({ taskId }: { taskId: string }) {
-  const summary = useTaskSpend(taskId);
-  if (!summary?.providers.length) return null;
-  return <span className="spend" data-spend={taskId} aria-hidden><Marks summary={summary} /></span>;
-}
-
-/** The phone card face reads its spend into the face's one label. */
-export function useTaskSpendLabel(taskId: string | null): string | null {
-  const { t, locale } = useLocale();
-  const summary = useTaskSpend(taskId);
-  return summary?.providers.length ? taskSpendAria(t, summary, locale) : null;
 }
 
 /** The phone task screen's usage section: every engine and model, always open. */

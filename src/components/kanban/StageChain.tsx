@@ -18,7 +18,7 @@ import { StageGlyph } from "./StageGlyph";
 import { stageIdentity } from "./stageIdentity";
 import { stageDraftable } from "./stagesModel";
 import { placeStatePopover } from "./statePopover";
-import { progressLine } from "./TaskProgressBar";
+import { progressLine } from "./progressLine";
 
 /*
  * The stage chain (docs/design/board-rewrite/README.md): the lane's stages in

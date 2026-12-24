@@ -15,6 +15,9 @@ import { withinEdit, type CardEditField } from "./CardInlineText";
 import { ChevronDown, ChevronRight } from "./kanbanGlyphs";
 import type { KanbanCard, KanbanPipeline, KanbanUnstartedLaunch } from "./kanbanModel";
 import { useSeatSignal } from "./kanbanSeatStore";
+import type { RemoteCard } from "./remoteFeed";
+import { useManagedOnText } from "./RemoteLanes";
+import { StillDot } from "./StageChain";
 
 /*
  * What a card says when something needs a decision of the operator's right on
@@ -244,4 +247,10 @@ export function FinishWaitLine({ taskId, pipelines }: { taskId: string | null; p
       {t("pipelineBlock.finish.cardWaits", { count: open })}
     </p>
   );
+}
+
+/** Where a remote card's work is managed, and how fresh its picture is. */
+export function RemoteLine({ remote }: { remote: RemoteCard }) {
+  const { label, hint } = useManagedOnText(remote);
+  return <p className="bc-plain" data-remote-line="" title={hint}><StillDot doing="wait" /><span>{label}</span></p>;
 }

@@ -1,7 +1,7 @@
 /* The board's card, column header and menus: "Stage chain"
    (docs/design/board-rewrite/README.md). The `.bc-` parts name no board, so
    the phone's card draws the same ones; what only the desktop has stands
-   under `.kb`. Every colour, size, radius and shadow is a token. */
+   under `.kb`, what only the phone has under `.phone-card`, `.pk-` and `.pc-`. Every colour, size, radius and shadow is a token. */
 
 [data-doing] { --tone: var(--color-muted); }
 [data-doing="run"] { --tone: var(--color-success); }
@@ -317,7 +317,7 @@ button.bc-more {
 .bc-empty-word { font-size: var(--text-label); color: var(--color-muted); }
 
 /* ── The grouped menu ─────────────────────────────────────────────────────── */
-.gm { position: fixed; z-index: 70; display: flex; flex-direction: column; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-2); }
+.gm { position: fixed; display: flex; flex-direction: column; max-height: calc(100dvh - 16px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-surface); background: var(--surface-raised); box-shadow: var(--shadow-2); }
 .gm-group + .gm-group { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-default); }
 .gm-title { padding: 2px 10px 4px; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); overflow-wrap: anywhere; }
 button.gm-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 0 10px; border-radius: var(--radius-control); text-align: left; font-size: var(--text-body); line-height: 18px; color: var(--color-primary); }
@@ -340,3 +340,114 @@ button.gm-swatch { width: 18px; height: 18px; border-radius: 50%; background: va
 .gm-swatch[data-none] { background: linear-gradient(-45deg, transparent 46%, var(--border-strong) 46% 54%, transparent 54%); box-shadow: inset 0 0 0 1.5px var(--border-strong); }
 .gm-swatch[aria-checked="true"], .gm-swatch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 @media (pointer: coarse) { .gm .gm-row { min-height: 44px; } .gm-swatch { width: 32px; height: 32px; } .kb .col-more { width: 36px; height: 36px; } }
+
+/* ── The phone's board ────────────────────────────────────────────────────── */
+/* Four columns and the timeline: a name with its count, and under it the
+   column's bar, or the word that it is empty. */
+.pk-tabs { display: grid; flex: none; grid-auto-flow: column; grid-auto-columns: auto; padding: 0 6px; border-bottom: 1px solid var(--border-default); }
+.pk-tabs > * { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 3px; min-width: 44px; min-height: 50px; padding: 8px 4px 7px; font-size: var(--text-ui); font-weight: 600; line-height: 16px; color: var(--color-secondary); white-space: nowrap; }
+.pk-tabs > :is([aria-selected="true"], [data-selected]) { color: var(--color-primary); }
+.pk-tabs > :is([aria-selected="true"], [data-selected])::after { content: ""; position: absolute; left: 14%; right: 14%; bottom: -1px; height: 2px; border-radius: 1px; background: var(--color-accent); }
+.pk-tabs > button:active { background: var(--surface-well); }
+.pk-tabs > button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-radius: var(--radius-control); }
+.pk-tabs b { margin-left: 5px; font-weight: 400; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.pk-tabs .bc-share { width: 46px; height: 3px; margin-top: 5px; }
+.pk-tabs .bc-share:not(:has(> span)) { visibility: hidden; }
+.pk-tabs .bc-share::after { display: none; }
+.pk-tabs .bc-empty-word { font-weight: 400; line-height: 14px; }
+
+.phone-card {
+  container: board-card / inline-size;
+  position: relative; display: flex; flex: none; flex-direction: column; gap: 10px;
+  padding: 14px; border: 1px solid var(--border-default); border-radius: var(--radius-surface); background: var(--surface-card); box-shadow: var(--shadow-1);
+  -webkit-touch-callout: none; user-select: none;
+}
+.phone-card[data-spending] { border-color: var(--border-strong); }
+.phone-card.done { background: var(--surface-quiet); }
+.phone-card.done .bc-title { color: var(--color-secondary); }
+.phone-card.done .bc-tokens { --engine-mark-cut: var(--surface-quiet); }
+.phone-card.remote { border-color: var(--remote-edge); background-image: var(--remote-pattern); }
+.phone-card > .bc-open { user-select: text; -webkit-touch-callout: default; }
+.pc-label { position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 2px 2px 0; background: var(--label); }
+
+/* The whole card is the target; the title is its button for the keyboard and a screen reader. */
+.phone-card .bc-title > button { cursor: pointer; }
+.phone-card .bc-face { row-gap: 12px; }
+.phone-card .bc-face > .bc-title { grid-column: 1 / -1; }
+.phone-card .bc-name { font-size: var(--text-ui); }
+.phone-card [data-at="here"] > .bc-head > .bc-name { font-size: var(--text-body); }
+.phone-card :is(.bc-say, .bc-plain) { font-size: var(--text-body); line-height: 18px; }
+.phone-card .bc-chain > .bc-under > .bc-say { line-height: 18px; text-wrap: pretty; }
+.phone-card .bc-plain > .bc-marks { height: 18px; }
+.phone-card .bc-chain > .bc-under > .bc-dot { margin-top: 5px; }
+.phone-card :is(.bc-hint, .bc-others) { font-size: var(--text-ui); }
+
+/* The one button of a closed card: across the words it answers. */
+.phone-card .bc-face button.bc-answer { height: 44px; font-size: var(--text-body); }
+.phone-card .bc-face .bc-chain button.bc-answer { justify-self: stretch; margin-top: 12px; }
+.phone-card .bc-face .bc-plain { flex-wrap: wrap; }
+.phone-card .bc-face .bc-plain > button.bc-answer { flex: 1 0 100%; margin-top: 5px; }
+
+/* The tokens stand on the chain's first line, or at the card's foot where that line has no room. */
+.phone-card .bc-tokens { position: relative; justify-self: end; line-height: 18px; }
+.phone-card .bc-tokens::after { content: ""; position: absolute; inset: -13px -10px; }
+.phone-card .bc-tokens:is([data-place="chain"], [data-place="roomy"]) { grid-area: 2 / 1 / auto / -1; z-index: 1; }
+.phone-card .bc-tokens[data-place="foot"] { grid-area: 3 / 1 / auto / -1; }
+.phone-card .bc-tokens[data-place="foot"] ~ .pc-pictures { grid-row: 4; }
+@container board-card (max-width: 319.98px) {
+  .phone-card .bc-tokens[data-place="roomy"] { grid-area: 3 / 1 / auto / -1; }
+  .phone-card .bc-tokens[data-place="roomy"] ~ .pc-pictures { grid-row: 4; }
+}
+.phone-card > .bc-tokens { align-self: flex-end; }
+
+/* Several pipelines at once: each chain under its own name. */
+.pc-lane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pc-lane + .pc-lane { margin-top: 4px; }
+.pc-lane-name { margin: 0; font-size: var(--text-ui); font-weight: 400; line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; }
+
+/* The newest picture, at the words' own indent. */
+button.pc-pictures { position: relative; grid-area: 3 / 1 / auto / -1; justify-self: start; display: inline-flex; align-items: center; gap: 12px; margin-left: 18px; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); border-radius: 6px; }
+.pc-pictures > .bc-shot { width: 104px; flex: none; }
+.pc-pictures:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* The opened card's ⋯ stands on its top edge, clear of the title. The target is 44 px around it. */
+button.pc-more { position: absolute; z-index: 3; top: -22px; right: 4px; display: grid; place-items: center; width: 44px; height: 44px; }
+.pc-more > span { display: grid; place-items: center; width: 34px; height: 24px; border-radius: var(--radius-control); background: var(--surface-raised); box-shadow: 0 0 0 1px var(--border-strong), var(--shadow-1); color: var(--color-secondary); }
+.pc-more svg { width: 16px; height: 16px; }
+.pc-more:active > span { color: var(--color-primary); }
+.pc-more:focus-visible > span { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.phone-card[data-open]:has(> .pc-more) { margin-top: 6px; }
+
+/* Opened: a finger's targets, each let out into the space around its words. */
+.phone-card .bc-open { gap: 12px; }
+.phone-card .bc-foot { padding-top: 0; }
+.phone-card :is(.bc-ask, .bc-fold, .bc-talks) { min-height: 44px; font-size: var(--text-body); }
+.phone-card .bc-fold { font-size: var(--text-ui); }
+.phone-card .bc-talks { margin-block: -10px -12px; }
+.phone-card .bc-technical { margin-top: -14px; }
+.phone-card .bc-technical:not(:has(> .bc-technical-body)) { margin-bottom: -10px; }
+.phone-card .bc-technical-body { gap: 12px; padding-top: 0; }
+.phone-card .bc-links-row { margin-block: -10px; }
+.phone-card .bc-technical-body > p, .phone-card .bc-technical-body :is(.bc-text, .bc-link), .phone-card .bc-lane-row { font-size: var(--text-ui); line-height: 18px; }
+.phone-card .bc-loose button { min-height: 44px; }
+.phone-card :is(button.bc-link, a.bc-link, button.bc-text, .bc-album) { position: relative; min-height: 44px; }
+.phone-card :is(button.bc-link, a.bc-link, .bc-album) { display: inline-flex; align-items: center; }
+.phone-card .bc-facts :is(.bc-album, .bc-link) { margin-block: -13px; }
+.phone-card .icon-btn { width: 44px; height: 44px; margin: -6px -10px -6px 0; }
+.phone-card .bc-full > li:not(:last-child) { min-height: 44px; }
+.phone-card .bc-full button.bc-name::after { inset: -13px -6px; }
+.phone-card .bc-links-row .wl-chip::after { inset: -13px -2px; }
+.phone-card :is(.unstarted-row :is(.open, .dismiss, .fold), .notice button) { min-height: 44px; min-width: 44px; }
+.phone-card .bc-flap { margin: 2px -14px -14px; padding: 8px 14px 12px; }
+
+/* The card's menu in its sheet: the same rows at a finger's size. */
+.pc-menu { padding: 0 8px 6px; }
+.pc-menu button.gm-row { min-height: 46px; gap: 14px; padding: 0 12px; font-size: 14px; }
+.pc-menu .gm-row > svg { width: 18px; height: 18px; }
+.pc-menu .gm-title { padding: 4px 12px; }
+.pc-menu .gm-inside { margin-left: 20px; }
+.pc-menu .gm-inside button.gm-row { min-height: 44px; font-size: var(--text-body); }
+.pc-menu .gm-swatches { gap: 0; padding: 2px 4px; }
+.pc-menu button.gm-swatch { width: 44px; height: 44px; border: 9px solid transparent; background-clip: padding-box; }
+.pc-menu .gm-swatch[data-none] { box-shadow: none; }
+.pc-menu .gm-swatch:is([aria-checked="true"], :focus-visible) { outline-offset: -7px; }
