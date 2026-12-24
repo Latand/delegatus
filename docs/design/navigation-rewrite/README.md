@@ -31,7 +31,10 @@ the copy.
 - **A card** has the project, the age and the state dot, the title in full, and
   who works on it with their model. It names up to three agents; past that the
   rest are a number. The whole card is one press, and it opens on its project's
-  board.
+  board. A lane between two agents says who starts next, one that rests
+  says that no agent is on it, and the dot of both is the empty ring: a full dot
+  always has an agent behind it. In a narrow column the cards
+  stand one under another, so a role and its model keep one line.
 - **The keyboard.** Arrow keys walk the cards as they lie; Home and End go to
   the first and the last.
 
@@ -60,13 +63,18 @@ Legatus; the project list with its filter; the system block.
   Archive. An installation with one choice shows the word Projects instead.
 - **System** has a line per account with what is left of its week, and one for
   memory and processor. The 5-hour amount and the reset time are in the popover
-  of the account's mark. The block folds to one row without numbers.
+  of the account's mark. The block folds to one row without numbers. In a low
+  window it shows fewer accounts and says how many are below, so it is never
+  taller than the project list.
 
 ### The project list
 
 - **Order.** Projects with an open question to the operator first, then the
   pinned ones, then the rest by latest work. A line divides the first two groups
-  from the rest.
+  from the rest. In each group the projects where an agent works lead, the newest
+  turn on top, then the others by their last activity. A turn's start stands
+  still while it runs, so rows do not trade places on every poll
+  (`projectOrder.ts`).
 - **A row** at rest is a dot, the name in full (a long one takes the lines it
   needs) and at most one number: the agents working in it. `⋯` takes the number's place under the pointer or
   the keyboard's focus. It and a right click open the project's menu
@@ -171,11 +179,13 @@ LLV_KANBAN_BROWSER_TEST=1 bash scripts/gate-slot.sh bun test \
 ```
 
 The first case draws every state of the sidebar at 1440×900 and 1280×720, in
-light and dark, English and Ukrainian, over invented projects. A second does the
+light and dark, English and Ukrainian, over invented projects, and the crowded
+states at 1000×700 too. A second does the
 same for the Overview, a third presses every moved function in its new place,
 and a fourth follows an agent's request there and back (its phone twin is
 `request_attention on the phone` in `issue1671Evidence.browser.test.tsx`). They
 fail on cut words, half rows, a count that does not match the rows below it, a
+system block taller than the project list, a full dot on a card with no agent, a
 popover within 4 px of a word, and a page that scrolls sideways.
 `SIDEBAR_FRAMES_ONLY=<pattern>` narrows them to some states; frames go to
 `SIDEBAR_FRAMES_DIR` and are not committed.

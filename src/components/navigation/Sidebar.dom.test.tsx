@@ -242,11 +242,16 @@ describe("the list", () => {
     expect(dialog.getAttribute("aria-label")).toBe(t("nav.newProject"));
     const name = dialog.querySelector<HTMLInputElement>("input")!;
     expect(document.activeElement === name).toBe(true);
+    /* The window has the New agent window's foot, and the one filled button on the screen is its own. */
+    expect([...document.querySelectorAll("button")].filter((button) => /\bbg-brand\b/.test(button.className)).map((button) => button.textContent)).toEqual([t("rail.create")]);
+    const foot = dialog.querySelector("button[type='submit']")!.parentElement!;
+    expect([...foot.querySelectorAll("button")].map((button) => button.textContent)).toEqual([t("common.cancel"), t("rail.create")]);
     await type(name, "Elm");
     await act(async () => { dialog.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
     await settle();
     expect(selected).toEqual(["made-Elm"]);
     expect(document.querySelector("[data-nav-window]")).toBeNull();
+    expect(host.querySelector("[data-rail-new-agent]")!.className).toContain("bg-brand");
   });
 });
 

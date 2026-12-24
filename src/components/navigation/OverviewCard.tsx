@@ -26,6 +26,9 @@ function roleName(t: TFunction, role: FrameRole): string {
 
 const modelName = ({ engine, model }: OverviewAgent) => (model ? modelGlyphName(engine, model) : engineName(engine));
 
+/** What a card with no agent at work says: who starts next, or that nobody works now. */
+const quietWords = (t: TFunction, { role, startsNext }: OverviewWork) => (startsNext && role !== "neutral" ? t("overview.next", { role: roleName(t, role) }) : t("overview.nobodyNow"));
+
 /** The dot says the rest of it: who works on what, for how long and in which copy of the code. */
 function CardDot({ work, now }: { work: OverviewWork; now: number }) {
   const { t } = useLocale();
@@ -34,6 +37,7 @@ function CardDot({ work, now }: { work: OverviewWork; now: number }) {
   const role = roleName(t, work.role);
   const who = others.length ? t("nav.agentsWorking", { count: work.agents.length }) : agent ? t("nav.joined", { first: role, second: modelName(agent) }) : role;
   const state = age ? t(work.tone === "form" ? "overview.waited" : "overview.worked", { age }) : t(work.tone === "form" ? "overview.needs" : "overview.inProgress");
+  if (work.tone === "quiet") return <Hint label={work.title} text={quietWords(t, work)} place={overFoot}><StateDot tone="quiet" /></Hint>;
   const copy = work.agents.find(({ worktree }) => worktree)?.worktree;
   return (
     <Hint label={work.title} text={[who, copy ? t("nav.joined", { first: state, second: t("overview.copy", { name: copy }) }) : state]} place={overFoot}>
@@ -74,13 +78,13 @@ export function OverviewCard({ work, now, onOpen }: { work: OverviewWork; now: n
         <button type="button" data-card-title="" onClick={() => onOpen(work)} className={`block w-full rounded-[4px] text-left font-semibold [overflow-wrap:anywhere] [text-wrap:pretty] after:absolute after:inset-0 after:content-[''] ${FOCUS}`}>{work.title}</button>
       </h3>
       <div data-card-foot="" className="mt-auto grid gap-1 pt-2 text-label text-secondary">
-        {work.tone === "live" && work.agents.length ? <>
+        {work.tone === "live" ? <>
           {work.agents.slice(0, rest > 0 ? NAMED - 1 : NAMED).map((agent, index) => <AgentLine key={index} agent={agent} />)}
           {rest > 0 ? <div className="pl-6 text-muted">{t("overview.moreAgents", { count: rest + 1 })}</div> : null}
         </> : (
           <div className="flex items-center gap-1.5">
             <RoleAvatar role={work.role} size={18} />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{work.tone === "form" ? t("overview.asks", { role: roleName(t, work.role) }) : roleName(t, work.role)}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{work.tone === "form" ? t("overview.asks", { role: roleName(t, work.role) }) : quietWords(t, work)}</span>
           </div>
         )}
       </div>

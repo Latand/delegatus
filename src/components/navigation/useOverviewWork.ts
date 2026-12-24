@@ -23,7 +23,7 @@ import type { WorkspaceScope } from "../team/workspaceFilter";
 import { isWorkingAgent, workingClock } from "../workingAgents";
 import { workingSince } from "../workingSince";
 import { fleetOf, type Fleet, type FleetStop, type StateTone } from "./fleet";
-import { cardInProgress, type StopHolder } from "./workState";
+import { cardInProgress, stageStartsNext, type StopHolder } from "./workState";
 
 export interface OverviewAgent {
   role: FrameRole;
@@ -44,18 +44,21 @@ export type OverviewTarget =
   | { kind: "conversation"; project: string; file: FileEntry }
   | { kind: "seat"; project: string };
 
-/** One card of the Overview: a form, live work, or a stop. */
+/** One card of the Overview: a form, live work, or a stop. Live work is quiet between two agents: its lane runs and nobody works on it now. */
 export interface OverviewWork {
   id: string;
   project: string;
   name: string;
   title: string;
-  tone: Exclude<StateTone, "quiet">;
+  tone: StateTone;
   /** Unix seconds: since when it waits, works or stands. */
   since: number | null;
+  /** Who works on it; on quiet work, whose stage it stands at. */
   role: FrameRole;
   /** The agents behind it, the newest first; live work alone counts them. */
   agents: readonly OverviewAgent[];
+  /** On quiet work: the stage's agent has not begun yet. */
+  startsNext?: boolean;
   /** Whose move a stop is. */
   holder?: StopHolder;
   /** What the search reads, in lower case. */
@@ -124,10 +127,11 @@ function liveWork(t: TFunction, model: KanbanModel, input: OverviewWorkInput, se
     const title = card.titlePending ? t("kanban.untitled") : card.title;
     const name = displayName(card.project);
     live.push({
-      id: card.id, project: card.project, name, title, tone: "live",
+      id: card.id, project: card.project, name, title, tone: agents.length ? "live" : "quiet",
       since: agents[0]?.since ?? (card.workingSinceMs ? card.workingSinceMs / 1000 : null),
       role: agents[0]?.role ?? conversationFrameRole({ stage: stageRole(stage) }),
       agents,
+      startsNext: Boolean(stage && between && stageStartsNext(between)),
       words: lower(name, title, card.searchText),
       target: card.task ? { kind: "task", project: card.project, id: card.task.id }
         : lane ? { kind: "lane", project: card.project, id: lane.id }

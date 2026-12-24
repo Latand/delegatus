@@ -46,6 +46,9 @@ export interface ProjectListProps {
   catalogFailures: number;
   /** Unix seconds. */
   now: number;
+  /** The New project window is open. */
+  creating: boolean;
+  setCreating: (open: boolean) => void;
   workspace?: WorkspaceRailState;
   actions?: ProjectRowActions;
   onSelect: (project: string) => void;
@@ -59,11 +62,10 @@ export interface ProjectListProps {
  * question to the operator stand first, then the pinned ones, and under a line
  * the rest by their latest work.
  */
-export function ProjectList({ summaries, places, roots, fleet, busy, archived, crowned, selected, loaded, catalogFailures, now, workspace, actions, onSelect, onToggleCrown, onCreateProject }: ProjectListProps) {
+export function ProjectList({ summaries, places, roots, fleet, busy, archived, crowned, selected, loaded, catalogFailures, now, creating, setCreating, workspace, actions, onSelect, onToggleCrown, onCreateProject }: ProjectListProps) {
   const { t } = useLocale();
   const [filterAt, setFilterAt] = useState<HTMLElement | null>(null);
   const [archiveShown, setArchiveShown] = useState(false);
-  const [creating, setCreating] = useState(false);
   const [overflows, setOverflows] = useState(false);
   const [query, setQuery] = useState<string | null>(null);
   const [mark, setMark] = useState(0);
@@ -359,6 +361,7 @@ export function ProjectList({ summaries, places, roots, fleet, busy, archived, c
         <NavWindow title={t("nav.newProject")} marker="new-project" onClose={() => setCreating(false)}>
           <CreateProjectForm
             className=""
+            inWindow
             onCreate={onCreateProject}
             onCreated={(project) => {
               setCreating(false);

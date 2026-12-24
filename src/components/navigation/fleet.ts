@@ -4,7 +4,8 @@ import type { FileEntry } from "@/lib/types";
 import { attentionReason } from "../attention";
 import { attentionEntryProject, needsYouHolds, type MobileAttentionEntry } from "../attention/attentionQueue";
 import { projectKey } from "../projectModel";
-import { workingAgentCounts } from "../workingAgents";
+import { isWorkingAgent } from "../workingAgents";
+import { workingSince } from "../workingSince";
 import { laneStopNow, type StopHolder } from "./workState";
 
 /*
@@ -44,6 +45,8 @@ export interface Fleet extends ProjectFleet {
   formsByProject: ReadonlyMap<string, number>;
   /** Working agents by project, the shape `buildProjectSummaries` reads. */
   workingByProject: ReadonlyMap<string, number>;
+  /** Unix seconds the newest running turn of each working project started; 0 when nothing says. */
+  startedByProject: ReadonlyMap<string, number>;
 }
 
 /** What a project's dot says: a question waits, an agent works, the work stopped, or nothing happens. */
@@ -95,10 +98,14 @@ export function readFleet(files: readonly FileEntry[], now: number, waits: reado
     if (!row) byProject.set(project, row = { ...NOTHING });
     return row;
   };
-  const workingByProject = workingAgentCounts(files, now);
-  for (const [project, count] of workingByProject) {
-    of(project).working = count;
-    total.working += count;
+  const workingByProject = new Map<string, number>();
+  const startedByProject = new Map<string, number>();
+  for (const file of files) {
+    if (!isWorkingAgent(file, now)) continue;
+    const project = projectKey(file);
+    workingByProject.set(project, of(project).working += 1);
+    startedByProject.set(project, Math.max(startedByProject.get(project) ?? 0, (workingSince(file) ?? 0) / 1000));
+    total.working += 1;
   }
   for (const entry of waits) {
     if (!needsYouHolds(entry)) continue;
@@ -110,7 +117,7 @@ export function readFleet(files: readonly FileEntry[], now: number, waits: reado
   const stops = readStops(files, now, waits, lanes, new Set(closing));
   for (const { project } of stops) of(project).stopped += 1;
   total.stopped = stops.length;
-  return { ...total, stops, byProject, formsByProject, workingByProject };
+  return { ...total, stops, byProject, formsByProject, workingByProject, startedByProject };
 }
 
 export function fleetOf(fleet: Fleet, project: string): ProjectFleet {

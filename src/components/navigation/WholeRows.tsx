@@ -100,7 +100,7 @@ export function WholeRows({ children, of, className = "", onOverflow }: {
   );
 }
 
-/** The list above in a box as tall as its rows, up to `room` pixels: for a list that stands on its own, with nothing above it to fill. */
+/** The list above in a box as tall as its rows, up to `room` pixels and to what its own box leaves it: for a list that stands on its own, with nothing above it to fill. */
 export function FitRows({ children, of, room, className = "" }: { children: ReactNode; of: keyof typeof WORDS; room: () => number; className?: string }) {
   const outer = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState<number>();
@@ -114,7 +114,10 @@ export function FitRows({ children, of, room, className = "" }: { children: Reac
   useLayoutEffect(() => {
     read();
     window.addEventListener("resize", read);
-    return () => window.removeEventListener("resize", read);
+    /* Rows that arrive by themselves, as accounts do. */
+    const watch = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(read);
+    for (const child of outer.current?.querySelector("[data-whole-rows]")?.children ?? []) watch?.observe(child);
+    return () => { window.removeEventListener("resize", read); watch?.disconnect(); };
   }, [read, children]);
   return <div ref={outer} className={`flex min-h-0 flex-col ${className}`} style={{ height }}><WholeRows of={of}>{children}</WholeRows></div>;
 }

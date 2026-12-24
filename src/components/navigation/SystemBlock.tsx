@@ -11,25 +11,30 @@ import { CopilotLines } from "./CopilotLines";
 import { EngineAccountLines } from "./EngineAccountLines";
 import { MemoryLine } from "./MemoryLine";
 import { SYSTEM_FOLDED_STORAGE_KEY, useStoredChoice } from "./storedChoice";
-import { WholeRows } from "./WholeRows";
+import { FitRows } from "./WholeRows";
+
+/** The accounts' height: ten lines, or the whole list when it is a line longer. */
+const ACCOUNTS = 232;
 
 /**
  * The foot of the sidebar: every account with what is left of its week, then
  * memory and the processor. Folded it is one row with no number, no plan and
  * no account name, because it is put away while somebody else watches the
- * screen; its polls stop with it.
+ * screen; its polls stop with it. In a low window the accounts give way, so
+ * that the block is never taller than the project list: the two share a height
+ * from which the list's head takes 32 px.
  */
 export function SystemBlock() {
   const { t } = useLocale();
   const [folded, toggle] = useStoredChoice(SYSTEM_FOLDED_STORAGE_KEY, "folded", "open");
   return (
-    <section aria-label={t("nav.system")} data-system={folded ? "folded" : "open"} className="relative shrink-0 border-t border-border px-2 py-1">
+    <section aria-label={t("nav.system")} data-system={folded ? "folded" : "open"} className="relative flex max-h-[calc(48%-16px)] shrink-0 flex-col border-t border-border px-2 py-1">
       <button
         type="button"
         data-system-toggle=""
         aria-expanded={!folded}
         onClick={toggle}
-        className="flex h-7 w-full items-center gap-2 rounded-control px-2 text-left text-ui font-medium text-secondary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        className="flex h-7 w-full shrink-0 items-center gap-2 rounded-control px-2 text-left text-ui font-medium text-secondary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <span className="flex-1">{t("nav.system")}</span>
         {folded ? null : <span className="text-label font-normal text-muted">{t("nav.weekLeft")}</span>}
@@ -45,18 +50,16 @@ function SystemLines() {
   /* The panels stand beside the sidebar, outside the scrolled list of lines. */
   const [host, setHost] = useState<HTMLElement | null>(null);
   return (
-    <div data-system-lines="" className="pb-1">
-      {/* Ten lines at most; more of them scroll, and the line below says how many. */}
-      <div className="flex max-h-[232px] flex-col">
-        <WholeRows of="account">
-          <div>
-            <EngineAccountLines engine="claude" label="Claude" limits={limits} host={host} />
-            <EngineAccountLines engine="codex" label="Codex" limits={limits} host={host} />
-            <CopilotLines limits={limits} host={host} />
-            <AntigravityLine limits={limits} host={host} />
-          </div>
-        </WholeRows>
-      </div>
+    <div data-system-lines="" className="flex min-h-0 flex-col pb-1">
+      {/* What does not fit scrolls, and the line below, in the middle of what the whole lines leave, says how many. */}
+      <FitRows of="account" room={() => ACCOUNTS} className="[&_[data-below]]:my-auto">
+        <div>
+          <EngineAccountLines engine="claude" label="Claude" limits={limits} host={host} />
+          <EngineAccountLines engine="codex" label="Codex" limits={limits} host={host} />
+          <CopilotLines limits={limits} host={host} />
+          <AntigravityLine limits={limits} host={host} />
+        </div>
+      </FitRows>
       <MemoryLine host={host} />
       <div ref={setHost} data-system-panels="" className="absolute inset-0 pointer-events-none [&>*]:pointer-events-auto" />
     </div>

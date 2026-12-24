@@ -42,18 +42,28 @@ function Status({ label, className, style, children, testId }: { label: string; 
   );
 }
 
+/** One placeholder row of the sidebar's project list: flat, 28 px, a dot and a name (`navigation/ProjectRow.tsx`). */
+export function SkeletonRailRow({ index }: { index: number }) {
+  return (
+    <div aria-hidden data-skeleton-row="" className="flex h-7 w-full shrink-0 items-center gap-2 pl-[13px] pr-1">
+      <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" />
+      <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length]! - 14}%`} height={12} />
+    </div>
+  );
+}
+
 /** One placeholder row of the phone board (`MobileBoard`'s CARD at min-h-14). */
-export function SkeletonRow({ index, quiet = false, dot = true, compact = false }: { index: number; quiet?: boolean; dot?: boolean; compact?: boolean }) {
+export function SkeletonRow({ index, quiet = false }: { index: number; quiet?: boolean }) {
   return (
     <div
       aria-hidden
       data-skeleton-row=""
-      className={`flex w-full items-center gap-2.5 rounded-[12px] py-2 pl-3 pr-2.5 ${compact ? "min-h-11" : "min-h-14"} ${quiet ? "bg-quiet ring-1 ring-inset ring-border" : "bg-card shadow-1"}`}
+      className={`flex w-full items-center gap-2.5 rounded-[12px] min-h-14 py-2 pl-3 pr-2.5 ${quiet ? "bg-quiet ring-1 ring-inset ring-border" : "bg-card shadow-1"}`}
     >
-      {dot ? <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" /> : null}
+      <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" />
       <span className="flex min-w-0 flex-1 flex-col gap-1.5">
         <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length]}%`} height={12} />
-        {compact ? null : <Bar width={`${META_WIDTHS[index % META_WIDTHS.length]}%`} height={10} />}
+        <Bar width={`${META_WIDTHS[index % META_WIDTHS.length]}%`} height={10} />
       </span>
     </div>
   );
@@ -91,19 +101,19 @@ export type BoardRowsVariant = "board" | "list" | "rail";
  *   exactly where `MobileBoard` draws them;
  * - `list`: quiet rows only (the conversation list, the focus view's leaf,
  *   the project sheet);
- * - `rail`: 44 px rows without the state dot (the desktop rail).
+ * - `rail`: the flat rows of the sidebar's project list.
  * The column runs to the bottom of its box; what does not fit is clipped.
  */
 export function BoardRowsSkeleton({ variant = "board", rows = 10, className = "" }: { variant?: BoardRowsVariant; rows?: number; className?: string }) {
   const { t } = useLocale();
   const list = Array.from({ length: rows }, (_, index) => (
-    <SkeletonRow key={index} index={index} quiet={variant === "list"} dot={variant !== "rail"} compact={variant === "rail"} />
+    variant === "rail" ? <SkeletonRailRow key={index} index={index} /> : <SkeletonRow key={index} index={index} quiet={variant === "list"} />
   ));
   return (
     <Status
       testId={`rows-${variant}`}
       label={t(variant === "board" ? "dash.loadingBoard" : "common.loadingCap")}
-      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${variant === "board" ? "pb-3" : variant === "rail" ? "gap-1 px-1.5 py-1" : "gap-1.5 px-3 py-2"} ${className}`}
+      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${variant === "board" ? "pb-3" : variant === "rail" ? "" : "gap-1.5 px-3 py-2"} ${className}`}
     >
       {variant === "board" ? (
         <>

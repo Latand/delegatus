@@ -12,6 +12,7 @@ import type { ProjectSummary } from "../projectModel";
 import { DropMenu } from "./DropMenu";
 import { engineName, OverviewCard, StoppedLine } from "./OverviewCard";
 import { OverviewSearch, useOverviewFound } from "./OverviewSearch";
+import { CARDS } from "./OverviewSkeleton";
 import { SidebarRestore } from "./SidebarRestore";
 import { useOverviewWork, type OverviewTarget, type OverviewWork, type OverviewWorkInput } from "./useOverviewWork";
 import { FitRows, WholeRows } from "./WholeRows";
@@ -179,7 +180,7 @@ function StateBoard({ asks, live, stops, left, working, now, open, setOpen, onOp
       </section>
       <section data-column="live" aria-labelledby={`${id}-live`} className={COLUMN}>
         <Head id={`${id}-live`} title={t("overview.inProgress")} count={working} said={t("nav.agentsWorking", { count: working })} />
-        {live.length ? <WholeRows of="task"><div className="@container"><div className="grid grid-cols-2 gap-2 @min-[720px]:grid-cols-3 @min-[1010px]:grid-cols-4">{cards(live)}</div></div></WholeRows> : <Nothing title={t(left.live ? "overview.noMatch" : "overview.nobody")} />}
+        {live.length ? <WholeRows of="task"><div className="@container"><div className={CARDS}>{cards(live)}</div></div></WholeRows> : <Nothing title={t(left.live ? "overview.noMatch" : "overview.nobody")} />}
       </section>
       {!stops.length ? null : open ? (
         <section data-column="stopped" aria-labelledby={`${id}-stopped`} className={COLUMN}>

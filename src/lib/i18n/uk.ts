@@ -1043,6 +1043,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "overview.answerOnCard": "Дайте відповідь на картці",
   "overview.unhandled": "Ніхто не взявся",
   "overview.asks": "{role} питає",
+  "overview.next": "Далі почне {role}",
+  "overview.nobodyNow": "Зараз над цим ніхто не працює",
   "overview.conversation": "Розмова",
   "overview.seatRuns": "Веде проєкт",
   "overview.moreAgents": { one: "Ще {count} агент", few: "Ще {count} агенти", many: "Ще {count} агентів", other: "Ще {count} агента" },

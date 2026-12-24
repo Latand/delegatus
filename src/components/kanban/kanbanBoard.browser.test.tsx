@@ -38391,7 +38391,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
    * scroll edge or the window; when half a row shows; when the line under a list counts
    * other rows than the hidden ones; when a popover comes within 4 px of a word it does not
    * hold, or covers its own trigger; when the page scrolls; when two cards of the Overview
-   * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ. SIDEBAR_FRAMES_ONLY narrows a
+   * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ; when
+   * the system block is taller than the project list; when a card with no agent has the full dot.
+   * States marked `narrow` are drawn at 1000x700 too. SIDEBAR_FRAMES_ONLY narrows a
    * run to the frames a pattern matches, and then writes no readings;
    * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4). Frames are never
    * committed; the readings go to `evidence/navigation-rewrite/sidebar.json` and `overview.json`.
@@ -38400,6 +38402,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const ONLY = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
   const PARALLEL = Math.max(1, Number(process.env.SIDEBAR_FRAMES_PARALLEL) || 4);
   const SIZES = [{ width: 1440, height: 900 }, { width: 1280, height: 720 }] as const;
+  const NARROW = { width: 1000, height: 700 } as const;
   const RAIL = "aside[data-project-rail]";
   const HINT = "[data-hint-panel]";
 
@@ -38424,6 +38427,8 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     bare?: boolean;
     /** The Overview is on the page: its words are read as the sidebar's are. */
     overview?: boolean;
+    /** Drawn in a 1000x700 window too. */
+    narrow?: boolean;
     check?: (page: Page, say: Say) => Promise<string[]>;
   }
 
@@ -38497,6 +38502,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
       check: async (page) => { const listed = await rows(page); return JSON.stringify([...listed].sort()) === JSON.stringify(["birch-notes", "quiet-orchard"]) ? [] : [`the archive lists ${JSON.stringify(listed)}`]; },
     },
     { name: "new-project", query: "rail=few", shows: "[data-nav-window='new-project']", window: "[data-nav-window='new-project']", act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.waitForSelector("[data-create-project-form]"); } },
+    {
+      name: "new-project-folder", query: "rail=few", shows: "[data-create-existing-toggle][aria-expanded='true']", window: "[data-nav-window='new-project']",
+      act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.fill("[data-create-project-form] input", "Harbor Docs"); await page.click("[data-create-existing-toggle]"); },
+    },
     { name: "empty", query: "rail=few&railstate=empty&railview=overview", shows: "[data-testid='rail-create-project'] span" },
     { name: "loading", query: "rail=few&railstate=loading", bare: true, shows: "nav [data-skeleton='rows-rail']" },
     { name: "unreachable", query: "rail=few&railstate=unreachable", bare: true, shows: "nav [data-catalog-error] button" },
@@ -38516,7 +38525,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     { name: "system-folded", query: "rail=few", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
     { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-memory-warning]" },
     { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-memory-line]" },
-    { name: "system-many", query: "rail=many&railaccounts=8", shows: "[data-system-line]" },
+    { name: "system-many", narrow: true, query: "rail=many&railaccounts=8", shows: "[data-system-line]" },
     { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]" },
     { name: "account-dot", query: "rail=few&railaccounts=3", shows: HINT, clear: HINT, act: async (page) => { await page.locator("[data-system-line] [data-hint]").first().hover(); await page.waitForSelector(HINT); } },
     { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
@@ -38565,10 +38574,14 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return wrong;
   });
   const OVERVIEW_STATES: readonly State[] = ([
-    { name: "overview", query: fleet(), shows: "[data-column='live'] [data-card]", check: async (page) => [...await agree(page), ...(await page.locator("[data-column='live'] [data-card]").count() === 14 ? [] : ["the prototype's 14 cards are not all drawn"])] },
-    { name: "overview-empty-column", query: fleet("empty-column"), shows: "[data-column='form'] [data-column-empty]", check: agree },
+    { name: "overview", narrow: true, query: fleet(), shows: "[data-column='live'] [data-card]", check: async (page) => [...await agree(page), ...(await page.locator("[data-column='live'] [data-card]").count() === 14 ? [] : ["the prototype's 14 cards are not all drawn"]), ...((await rows(page)).slice(0, 2).join(" ") === "harbor bramble" ? [] : ["the projects that ask are not in the order of latest work"])] },
+    { name: "overview-empty-column", query: fleet("empty-column"), shows: "[data-column='form'] [data-column-empty]", check: async (page) => {
+      /* The latest work on top, as the ages of the cards beside the list say. */
+      const listed = (await rows(page)).slice(0, 7).join(" ");
+      return [...await agree(page), ...(listed === "parts harbor kestrel quarry bramble saffron trellis" ? [] : [`the projects stand as ${listed}`])];
+    } },
     { name: "overview-nobody", query: fleet("idle"), shows: "[data-overview-empty] [data-column='stopped']" },
-    { name: "overview-stopped", query: fleet(), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-stopped", narrow: true, query: fleet(), shows: "[data-column='stopped'] [data-card]", act: unfold },
     { name: "overview-card-dot", query: fleet(), shows: HINT, act: async (page) => { await page.hover("[data-card='task:fleet-photos'] [data-hint]"); await page.waitForSelector(HINT); }, check: async (page) => { const text = await page.locator(HINT).innerText(); return text.includes("photo-thumbnails") ? [] : [`the dot does not name the copy: «${text}»`]; } },
     { name: "overview-filter", query: fleet(), shows: "[data-drop-menu]", window: "[data-drop-menu]", act: async (page) => { await page.click("[data-overview-filter]"); await page.waitForSelector("[data-drop-menu]"); } },
     { name: "overview-filtered", query: fleet(), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.click("[data-overview-filter]"); await page.click("[data-drop-choice='codex']"); }, check: async (page, say) => [
@@ -38585,8 +38598,11 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     { name: "overview-found-nothing", query: fleet(), shows: "[data-overview-empty]", act: find("zzz") },
     { name: "overview-found-error", query: `${fleet()}&found=error`, shows: "[data-found='retry']", window: "[data-overview-found]", act: find("api") },
     { name: "overview-crowd", query: fleet("crowd"), shows: "[data-below]", check: agree },
-    { name: "overview-crowd-end", query: fleet("crowd"), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.locator("[data-column='live'] [data-whole-rows]").evaluate((list) => list.scrollTo(0, list.scrollHeight)); await page.waitForTimeout(400); } },
-    { name: "overview-crowd-stopped", query: fleet("crowd"), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-crowd-end", query: fleet("crowd"), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.locator("[data-column='live'] [data-whole-rows]").evaluate((list) => list.scrollTo(0, list.scrollHeight)); await page.waitForTimeout(400); }, check: async (page, say) => {
+      const between = await page.locator("[data-card='task:fleet-between']").innerText();
+      return between.includes(say("overview.next", { role: say("roleCopy.reviewer.name") })) ? [] : [`the card between two agents says «${between}»`];
+    } },
+    { name: "overview-crowd-stopped", narrow: true, query: fleet("crowd"), shows: "[data-column='stopped'] [data-card]", act: unfold },
     { name: "overview-keyboard", query: fleet(), shows: "[data-card-title]:focus-visible", act: async (page) => {
       await page.locator("[data-overview-filter]").focus();
       await page.keyboard.press("Tab");
@@ -38608,6 +38624,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const cards = [...page.querySelectorAll<HTMLElement>("article[data-card]")].map((card) => ({ id: card.dataset.card!, box: card.getBoundingClientRect() }));
     for (const [at, one] of cards.entries()) for (const other of cards.slice(at + 1)) {
       if (one.box.left < other.box.right + 4 && other.box.left < one.box.right + 4 && one.box.top < other.box.bottom + 4 && other.box.top < one.box.bottom + 4) problems.push(`${one.id} touches ${other.id}`);
+    }
+    for (const card of page.querySelectorAll<HTMLElement>("article[data-card]")) {
+      if (card.querySelector("[data-state-dot='live']") && !card.querySelector("[data-card-agent]")) problems.push(`${card.dataset.card} has the dot of work and no agent`);
     }
     const bar = page.querySelector<HTMLElement>("[data-overview-bar]")!;
     if (Math.round(bar.getBoundingClientRect().height) !== 48) problems.push(`the bar is ${bar.getBoundingClientRect().height} px high`);
@@ -38714,7 +38733,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const failures: string[] = [];
     const readings: Record<string, unknown>[] = [];
     try {
-      const jobs = states.flatMap((state) => SIZES.flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
+      const jobs = states.flatMap((state) => [...SIZES, ...(state.narrow ? [NARROW] : [])].flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
         state, size, scheme, lang, frame: `${state.name}-${size.width}-${scheme}-${lang}`,
       }))))).filter(({ frame }) => !ONLY || ONLY.test(frame));
       const shoot = async ({ state, size, scheme, lang, frame }: (typeof jobs)[number]) => {
@@ -38732,6 +38751,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
           const { problems, rail, main } = await audit(page, [RAIL, ...(state.overview ? [O] : []), ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
           problems.forEach(fail);
+          if (rail && rail.systemHeight > rail.listHeight) fail(`the system block is ${rail.systemHeight} px high, the project list ${rail.listHeight}`);
           if (state.overview) (await auditOverview(page)).forEach(fail);
           if (state.hidden ? rail : rail?.width !== 240) fail(`the sidebar is ${rail?.width ?? "absent"} px wide`);
           const shown = await page.locator(state.shows).evaluateAll((all) => all.filter((element) => {

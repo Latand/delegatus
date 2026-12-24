@@ -79,9 +79,22 @@ describe("one count", () => {
 test("projects with a question first, then the pinned, then the rest by their latest work", () => {
   const row = (project: string, smt: number) => ({ project, displayName: project, smt }) as ProjectSummary;
   const asks = new Map([["old-asks", { forms: 1, working: 0, stopped: 0 }], ["new-asks", { forms: 2, working: 0, stopped: 0 }]]);
-  const fleet = { forms: 3, working: 0, stopped: 0, byProject: asks, formsByProject: new Map(), workingByProject: new Map(), stops: [] } as Fleet;
+  const fleet = { forms: 3, working: 0, stopped: 0, byProject: asks, formsByProject: new Map(), workingByProject: new Map(), startedByProject: new Map(), stops: [] } as Fleet;
   const rows = [row("rest-old", 1_000), row("pin-b", 2_000), row("old-asks", 500), row("rest-new", 90_000), row("new-asks", 80_000), row("pin-a", 70_000)];
   const { first, rest } = sidebarOrder(rows, new Set(["pin-a", "pin-b", "old-asks"]), fleet);
   expect(first.map(({ project }) => project)).toEqual(["new-asks", "old-asks", "pin-a", "pin-b"]);
   expect(rest.map(({ project }) => project)).toEqual(["rest-new", "rest-old"]);
+});
+
+test("the latest work is the newest running turn, whatever was written last, and then the last activity", () => {
+  const turn = (minutes: number) => ({ activity: "live", proc: "running", lastTurn: { startedAt: (NOW - minutes * 60) * 1000, endedAt: null } }) as Partial<FileEntry>;
+  /* Quarry's agent wrote a moment ago; Kestrel's newest turn started later. */
+  const files = [file("bramble", { ...turn(7), mtime: NOW - 1 }), file("kestrel", { ...turn(18), name: "old" }), file("kestrel", { ...turn(3), name: "new", mtime: NOW - 40 }), file("quarry", { ...turn(6), mtime: NOW - 1 }), file("atlas")];
+  const smt = new Map([["atlas", NOW - 2], ["dune", NOW - 200], ["birch", NOW - 100]]);
+  const rows = ["dune", "bramble", "atlas", "birch", "kestrel", "quarry"].map((project) => ({ project, displayName: project, smt: smt.get(project) ?? NOW }) as ProjectSummary);
+  const order = (now: number, read = files) => sidebarOrder(rows, new Set(), readFleet(read, now, [])).rest.map(({ project }) => project);
+  /* Birch and Dune, under two minutes apart, stand by time and never by name. */
+  expect(order(NOW)).toEqual(["kestrel", "quarry", "bramble", "atlas", "birch", "dune"]);
+  /* A poll later every agent has written again: no row moves. */
+  expect(order(NOW + 30, files.map((entry, at) => ({ ...entry, mtime: NOW + 30 - at })))).toEqual(["kestrel", "quarry", "bramble", "atlas", "birch", "dune"]);
 });

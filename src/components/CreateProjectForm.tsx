@@ -26,6 +26,7 @@ export function CreateProjectForm({
   onCancel,
   className = "mx-2.5 mb-1 rounded-[10px] border border-border bg-canvas/60 p-2",
   cancellable = true,
+  inWindow = false,
   actionRef,
   onDraftChange,
 }: {
@@ -39,6 +40,9 @@ export function CreateProjectForm({
   className?: string;
   /** The guide's form with nothing else to pick has no Cancel. */
   cancellable?: boolean;
+  /** The sidebar's window: the New agent window's sizes and foot, Cancel and
+      then the one filled button at the lower right. */
+  inWindow?: boolean;
   /** Filled with the form's main action: create the project, or open the
       project that already carries the name. The guide's Continue presses it;
       the promise says whether the form ended with a project selected. */
@@ -108,9 +112,8 @@ export function CreateProjectForm({
     setSuggestQuery("");
     setOpenSignal((value) => value + 1);
   };
-  const inputClass = `w-full rounded-[9px] border border-border bg-canvas px-2.5 text-[12px] outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-    isMobile ? "min-h-11" : "py-1.5"
-  }`;
+  const height = isMobile ? "min-h-11" : inWindow ? "h-8" : "py-1.5";
+  const inputClass = `w-full border border-border bg-canvas outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${inWindow ? "rounded-control px-3 text-body" : "rounded-[9px] px-2.5 text-[12px]"} ${isMobile ? "min-h-11" : inWindow ? "h-9" : "py-1.5"}`;
   const openTwin = () => {
     if (twin) onCreated(twin.project, { name: twin.name, root: twin.root });
   };
@@ -163,12 +166,9 @@ export function CreateProjectForm({
     setError(createErrorText(t, outcome, name, target.member));
     return false;
   };
-  const buttonClass = `rounded-[9px] border border-border bg-card text-[12px] font-semibold hover:bg-canvas ${FOCUS} disabled:opacity-60 ${
-    isMobile ? "min-h-11" : "py-1.5"
-  }`;
-  const filledClass = `rounded-[9px] bg-brand text-[12px] font-semibold text-on-brand hover:opacity-90 ${FOCUS} disabled:opacity-60 ${
-    isMobile ? "min-h-11" : "py-1.5"
-  }`;
+  const shape = inWindow ? "rounded-control text-ui" : "rounded-[9px] text-[12px]";
+  const buttonClass = `${shape} border border-border bg-card font-semibold hover:bg-canvas ${FOCUS} disabled:opacity-60 ${height}`;
+  const filledClass = `${shape} bg-brand font-semibold text-on-brand hover:opacity-90 ${FOCUS} disabled:opacity-60 ${height} ${inWindow ? "px-3.5" : "flex-1"}`;
   const draft: CreateDraft = twin ? "taken" : name.trim() ? "name" : "none";
   useEffect(() => {
     onDraftChange?.(draft);
@@ -181,10 +181,43 @@ export function CreateProjectForm({
       actionRef.current = null;
     };
   });
+  /* A taken name puts «Open it» where Create stood, so Cancel keeps its place beside it. */
+  const main = twin ? (
+    <button type="button" data-create-open-existing="" className={filledClass} onClick={openTwin}>
+      {t("rail.openExisting")}
+    </button>
+  ) : (
+    <button type="submit" disabled={busy} className={inWindow ? filledClass : `flex-1 ${buttonClass}`}>
+      {busy ? t("rail.creating") : t("rail.create")}
+    </button>
+  );
+  const cancel = cancellable ? (
+    <button
+      type="button"
+      className={inWindow ? `${shape} px-3 text-secondary hover:text-primary ${FOCUS} ${height}` : `${shape} px-2.5 font-semibold text-muted hover:bg-canvas ${FOCUS} ${height}`}
+      onClick={onCancel}
+    >
+      {t("common.cancel")}
+    </button>
+  ) : null;
+  const existing = target.member ? null : (
+    <button
+      type="button"
+      data-create-existing-toggle=""
+      aria-expanded={existingOpen}
+      disabled={busy}
+      className={`self-start rounded-[7px] px-0.5 text-left underline-offset-2 hover:text-primary hover:underline disabled:opacity-60 ${FOCUS} ${
+        inWindow ? "text-ui text-secondary" : "text-[11px] font-semibold text-muted"
+      } ${isMobile ? "min-h-11" : "py-0.5"}`}
+      onClick={toggleExisting}
+    >
+      {existingOpen ? t("rail.useNewFolder") : t("rail.useExistingFolder")}
+    </button>
+  );
   return (
     <form
       data-create-project-form=""
-      className={`${className} flex flex-col gap-1.5`}
+      className={`${className} flex flex-col ${inWindow ? "gap-3" : "gap-1.5"}`}
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
@@ -237,43 +270,7 @@ export function CreateProjectForm({
           {t("rail.createRootAndProject")}
         </button>
       ) : null}
-      <div className="flex gap-1.5">
-        {/* A taken name puts «Open it» where Create stood, so Cancel keeps its place beside it. */}
-        {twin ? (
-          <button type="button" data-create-open-existing="" className={`flex-1 ${filledClass}`} onClick={openTwin}>
-            {t("rail.openExisting")}
-          </button>
-        ) : (
-          <button type="submit" disabled={busy} className={`flex-1 ${buttonClass}`}>
-            {busy ? t("rail.creating") : t("rail.create")}
-          </button>
-        )}
-        {cancellable ? (
-          <button
-            type="button"
-            className={`rounded-[9px] px-2.5 text-[12px] font-semibold text-muted hover:bg-canvas ${FOCUS} ${
-              isMobile ? "min-h-11" : "py-1.5"
-            }`}
-            onClick={onCancel}
-          >
-            {t("common.cancel")}
-          </button>
-        ) : null}
-      </div>
-      {target.member ? null : (
-        <button
-          type="button"
-          data-create-existing-toggle=""
-          aria-expanded={existingOpen}
-          disabled={busy}
-          className={`self-start rounded-[7px] px-0.5 text-left text-[11px] font-semibold text-muted underline-offset-2 hover:text-primary hover:underline disabled:opacity-60 ${FOCUS} ${
-            isMobile ? "min-h-11" : "py-0.5"
-          }`}
-          onClick={toggleExisting}
-        >
-          {existingOpen ? t("rail.useNewFolder") : t("rail.useExistingFolder")}
-        </button>
-      )}
+      {inWindow ? <>{existing}<div className="flex justify-end gap-2 pt-1">{cancel}{main}</div></> : <><div className="flex gap-1.5">{main}{cancel}</div>{existing}</>}
     </form>
   );
 }

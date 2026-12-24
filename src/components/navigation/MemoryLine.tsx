@@ -81,7 +81,7 @@ export function MemoryLine({ host }: { host: HTMLElement | null }) {
         aria-expanded={open !== null}
         title={[...warnings, load === null ? null : t("nav.processorHint"), stale].filter(Boolean).join(". ")}
         onClick={() => setOpen((value) => (value ? null : "sessions"))}
-        className={`flex min-h-5 w-full flex-wrap items-center gap-x-3 rounded-[6px] px-2 text-left text-ui leading-4 hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${tone ?? "text-secondary"} ${stale ? "opacity-60" : ""}`}
+        className={`flex min-h-5 w-full shrink-0 flex-wrap items-center gap-x-2 rounded-[6px] px-2 text-left text-ui leading-5 hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${tone ?? "text-secondary"} ${stale ? "opacity-60" : ""}`}
       >
         <span className="sr-only">{t("nav.openMemory")}. </span>
         {system ? (

@@ -1,7 +1,7 @@
 "use client";
 
 import { LayoutGrid, PanelLeft, Plus } from "lucide-react";
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import { PRODUCT_NAME } from "@/lib/brand";
 import { useLocale } from "@/lib/i18n";
@@ -25,7 +25,7 @@ export interface SidebarProps extends Pick<ProjectListProps, "selected" | "loade
   /** The Legatus screen is the one on show. */
   legatusSelected: boolean;
   onOpenLegatus: () => void;
-  /** The New agent window is open: the one filled button on the screen is its Start then. */
+  /** The New agent window is open. */
   newAgentOpen: boolean;
   onNewAgent: () => void;
   onHide: () => void;
@@ -36,6 +36,9 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
   const { t } = useLocale();
   const { fleet, selected, now, onSelect } = list;
   const { summaries, places, roots } = useSidebarProjects({ files, now, workflows, projectCatalog, pipelines, projectDisplayNames, projectCwds, fleet });
+  const [creating, setCreating] = useState(false);
+  /* While a window of the sidebar is open, the one filled button on the screen is the window's. */
+  const windowOpen = newAgentOpen || creating;
   const busy = useMemo(() => new Set(files.filter((file) => file.proc === "running" || file.activity === "live").map((file) => projectKey(file))), [files]);
   return (
     <aside data-project-rail="" className="flex w-[240px] shrink-0 flex-col border-r border-border bg-card">
@@ -60,7 +63,7 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
           aria-haspopup="dialog"
           aria-expanded={newAgentOpen}
           onClick={onNewAgent}
-          className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-control border text-ui font-semibold ${newAgentOpen ? "border-border bg-canvas text-secondary" : "border-transparent bg-brand text-on-brand hover:opacity-90"} ${FOCUS}`}
+          className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-control border text-ui font-semibold ${windowOpen ? "border-border bg-canvas text-secondary" : "border-transparent bg-brand text-on-brand hover:opacity-90"} ${FOCUS}`}
         >
           <Plus className="h-3.5 w-3.5" aria-hidden />
           {t("nav.newAgent")}
@@ -83,8 +86,11 @@ export function Sidebar({ files, projectCatalog, projectDisplayNames, pipelines,
           ) : null}
         />
       </div>
-      <ProjectList {...list} summaries={summaries} places={places} roots={roots} busy={busy} archived={archivedProjects} crowned={crownedProjects} catalogFailures={catalogFailures} />
-      <SystemBlock />
+      {/* The list and the block share this height; the block takes less than half of it. */}
+      <div className="flex min-h-0 flex-1 flex-col">
+        <ProjectList {...list} creating={creating} setCreating={setCreating} summaries={summaries} places={places} roots={roots} busy={busy} archived={archivedProjects} crowned={crownedProjects} catalogFailures={catalogFailures} />
+        <SystemBlock />
+      </div>
     </aside>
   );
 }

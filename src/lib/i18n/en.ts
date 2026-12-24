@@ -1048,6 +1048,8 @@ export const en = {
   "overview.answerOnCard": "Answer it on its card",
   "overview.unhandled": "Nobody has taken it on",
   "overview.asks": "{role} asks",
+  "overview.next": "{role} starts next",
+  "overview.nobodyNow": "No agent is on it right now",
   "overview.conversation": "Conversation",
   "overview.seatRuns": "Runs the project",
   "overview.moreAgents": { one: "{count} more agent", other: "{count} more agents" },

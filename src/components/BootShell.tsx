@@ -11,7 +11,7 @@ import { SEAT_HEIGHT_VERSION, SEAT_SHORT_WINDOW, SEAT_STORAGE_KEY } from "./kanb
 import { OVERVIEW } from "./projectModel";
 import { OverviewColumnsSkeleton } from "./navigation/OverviewSkeleton";
 import { SIDEBAR_HIDDEN_STORAGE_KEY } from "./navigation/storedChoice";
-import { SKELETON_BAR, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
+import { SKELETON_BAR, SkeletonRailRow, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
 
 /*
  * The first frame of the app (#2071, docs/design/skeletons-and-transitions.md
@@ -177,8 +177,8 @@ function DeskShell() {
             </span>
           ))}
         </div>
-        <div className="flex flex-col gap-1 px-2 py-1">
-          {Array.from({ length: 6 }, (_, index) => <SkeletonRow key={index} index={index} dot={false} compact />)}
+        <div className="flex flex-col px-2 pt-8">
+          {Array.from({ length: 6 }, (_, index) => <SkeletonRailRow key={index} index={index} />)}
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col">

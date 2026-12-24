@@ -313,6 +313,23 @@ describe("the columns", () => {
     expect(number(four.host, "live")!.startsWith("4")).toBe(true);
   });
 
+  test("a lane between two agents says who starts next, under a dot that claims no work", () => {
+    const stage = (id: string) => ({ id, kind: "run", next: null, onFail: null, effectiveRole: { roleId: id } });
+    const between = (id: string, at: string, state = "pending") => lane(id, ATLAS, { state: "running", stages: [stage("builder"), stage("reviewer")], cursor: { stageId: at, state }, runs: [{ stageId: "builder", attempts: [{ n: 1, state: "passed", startedAt: iso(600), completedAt: iso(60), effectiveRole: { roleId: "builder" }, conversationId: null, launchId: null, agentPath: null }] }] });
+    const { host } = mount({ files: [], tasks: [], pipelines: [between("known", "reviewer"), between("unknown", "elsewhere"), between("begun", "reviewer", "running")] });
+    const live = all(host, "[data-column='live'] [data-card]");
+    expect(live.length).toBe(3);
+    /* A stage that began and rests is not said to start next. */
+    expect(live.map((card) => card.querySelector("[data-card-foot]")!.textContent).sort()).toEqual([translate("en", "overview.next", { role: "Reviewer" }), en["overview.nobodyNow"], en["overview.nobodyNow"]].sort());
+    for (const card of live) expect(card.querySelector("[data-state-dot]")!.getAttribute("data-state-dot")).toBe("quiet");
+    /* The dot's words are the card's own, and the column counts no agent for them. */
+    expect(live.every((card) => card.querySelector("[data-hint]")!.getAttribute("aria-label")!.includes(card.querySelector("[data-card-foot]")!.textContent!))).toBe(true);
+    expect(number(host, "live")).toBeNull();
+    /* A working agent keeps the full dot. */
+    const busy = mount();
+    expect(cardOf(busy.host, "task:t-ledger")!.querySelector("[data-state-dot]")!.getAttribute("data-state-dot")).toBe("live");
+  });
+
   test("a working orchestrator has a card of its own that leads to its panel, and its task draws none", async () => {
     const { host, taps } = mount({ files: SEAT_FILES, tasks: SEAT_TASKS });
     await settle(); await settle(); flushSync(() => undefined);

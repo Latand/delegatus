@@ -31,3 +31,8 @@ export function cardInProgress(card: KanbanCard, now: number): boolean {
   if (!card.pipelines.length) return false;
   return Boolean(cardState(card, now)?.lanes.some((lane) => lane.owner === "working"));
 }
+
+/** Whether the lane stands at a stage whose agent has not begun: that stage starts next. A stage that began and rests, a commit or a merge is none. */
+export function stageStartsNext(pipeline: Pipeline): boolean {
+  return pipeline.state === "running" && (pipeline.cursor?.state === "pending" || pipeline.cursor?.state === "spawning");
+}
