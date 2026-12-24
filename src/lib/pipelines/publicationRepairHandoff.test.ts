@@ -2,13 +2,368 @@ import { expect, test, fs, os, path, tickPipelines, savePipelines, rawPatchPipel
 import { current, fixture, isolatePublicationGit } from "./publicationRecovery.fixture";
 import { realExec } from "@/lib/workflows/provision";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { RuntimeHost } from "@/runtime-host/host";
 import { serveRuntimeHost } from "@/runtime-host/socket";
 import { once } from "node:events";
-import { defaultPipelinePorts, settlePendingStageGit } from "./engine";
+import { defaultPipelinePorts, settlePendingStageGit, type PipelineSpawnReceipt } from "./engine";
+import { retainedPublicationRepairRef } from "./publicationRepairRollback";
 
 isolatePublicationGit();
+
+test.each(["checkpoint", "ref before checkpoint", "second commit", "commit after expiry", "message failed",
+  "missing receipt", "not a descendant", "dirty", "dirty after pin"] as const)(
+  "repair expiry preserves only a clean producer commit for the exact publication (%s)", async shape => {
+    const f = await fixture();
+    try {
+      let sends = 0;
+      f.h.ports.resumeSeveredTurn = async () => { sends++; return true; };
+      const accepted = await f.commit("implementation");
+      f.refuse();
+      await f.finish();
+      const original = current().runs[0]!.attempts[0]!;
+      const repair = original.publicationRepair!;
+      expect(repair.requestedAt).toBeDefined();
+      let repaired = await f.commit("repair before check admission");
+      const ref = retainedPublicationRepairRef(current().id, repaired);
+      if (shape === "missing receipt") fs.unlinkSync(path.join(stageGitReceiptDirectory(original.launchId!), "commits", repaired));
+      if (shape === "not a descendant") {
+        await f.agentGit(f.lane(), "reset", "--hard", `${accepted}^`);
+        repaired = await f.commit("repair without the accepted work");
+      }
+      if (shape === "dirty" || shape === "commit after expiry") fs.writeFileSync(path.join(f.lane(), "file.txt"), "uncommitted work\n");
+      const checks = path.join(f.root, "checked-heads");
+      fs.writeFileSync(path.join(f.hooks, "pre-push"), [
+        "#!/bin/sh", "read local_ref local_sha remote_ref remote_sha",
+        'test "$LLV_GATE_PUSH_HEAD" = "$local_sha" || exit 1',
+        `printf '%s\\n' "$local_sha" >> ${JSON.stringify(checks)}`, "",
+      ].join("\n"), { mode: 0o700 });
+      f.h.setConversationActive(true);
+      f.h.ports.publicationRepairProducerState = async () => "active";
+      f.h.durableTurns.set(original.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(f.h.ports.now()) });
+      if (shape === "message failed") {
+        f.h.ports.stageRepairDelivery = async () => ({ operationId: "repair-ask", state: "failed", safeToReplace: true });
+      } else f.h.advanceWallClock(26 * 60_000);
+      const now = f.h.ports.now();
+      const restart = (until: "ref written" | "producer active" | "producer idle") => realExec(process.execPath, ["-e", `
+        const { defaultPipelinePorts, settlePendingStageGit, tickPipelines } = await import("./src/lib/pipelines/engine");
+        const { realExec } = await import("./src/lib/workflows/provision");
+        const ports = { ...defaultPipelinePorts(), now: () => ${JSON.stringify(now)}, scheduleTick: () => {},
+          structuredDeliveryPublication: () => "ready", drainHold: () => null, cpuAdmissionReconcile: () => {},
+          conversationAgentActive: async () => ${until !== "producer idle"}, publicationRepairProducerGone: async () => false,
+          publicationRepairProducerState: async () => ${JSON.stringify(until === "producer idle" ? "idle" : "active")},
+          conversationDeliveryOutstanding: () => false, durableTurnEvidence: async () => null,
+          resumeSeveredTurn: async () => { throw new Error("unexpected repair redelivery"); },
+          spawnAgent: async () => { throw new Error("unexpected stage launch"); },
+          exec: async (...args) => {
+            const result = await realExec(...args);
+            if (${until === "ref written"} && args[0] === "git" && args[1][0] === "update-ref"
+              && args[1].includes(${JSON.stringify(ref)}) && result.code === 0) process.exit(0);
+            return result;
+          } };
+        if (${until === "ref written"}) {
+          await settlePendingStageGit(ports);
+          throw new Error("no repair ref was written");
+        }
+        await tickPipelines([], ports);
+      `], process.cwd(), { ...process.env }, { timeoutMs: 30_000 });
+      if (shape === "ref before checkpoint") {
+        const stopped = await restart("ref written");
+        expect(stopped.code, stopped.stderr).toBe(0);
+        expect(current().runs[0]!.attempts[0]!.publicationRepair?.retainedHead).toBeUndefined();
+      } else {
+        await settlePendingStageGit(f.h.ports);
+      }
+      if (shape === "missing receipt" || shape === "not a descendant" || shape === "dirty") {
+        // The producer still works; its answer is read once it lets go.
+        expect(current().state).toBe("running");
+        expect((await f.execute("git", ["show-ref", "--verify", "--quiet", ref], f.lane())).code).toBe(1);
+        const refused = await restart("producer idle");
+        expect(refused.code, refused.stderr).toBe(0);
+        const result = current(), saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+        expect(result.state).toBe("needs_decision");
+        expect(result.lastPassedCommit).toBe(accepted);
+        expect(result.stateDetail).toContain(repaired);
+        expect(saved).toMatchObject({ outcome: { status: "rejected", reason: expect.stringContaining(repaired) } });
+        expect(saved.committedSha).toBeUndefined();
+        expect(fs.existsSync(checks)).toBe(false);
+        // Foreign work stays checked out; the producer's own is rolled back and keeps a ref.
+        expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(shape === "dirty" ? accepted : repaired);
+        if (shape === "dirty") expect(await f.git(f.lane(), "rev-parse", ref)).toBe(repaired);
+        return;
+      }
+      if (shape === "commit after expiry") {
+        expect(current().runs[0]!.attempts[0]!.publicationRepair?.outcome).toBeUndefined();
+        expect(current().runs[0]!.attempts[0]!.publicationRepair?.retainedHead).toBeUndefined();
+        // A controller that starts now leaves the open repair its permission.
+        const started = await restart("producer active");
+        expect(started.code, started.stderr).toBe(0);
+        repaired = await f.commit("repair committed after the window");
+        await settlePendingStageGit(f.h.ports);
+      }
+      const first = repaired;
+      if (shape === "second commit") {
+        expect(current().runs[0]!.attempts[0]!.publicationRepair?.retainedHead).toBe(repaired);
+        repaired = await f.commit("repair corrected by its check");
+        await settlePendingStageGit(f.h.ports);
+      }
+      const waiting = current();
+      expect(waiting.state).toBe("running");
+      expect(waiting.lastPassedCommit).toBe(accepted);
+      expect(waiting.runs[0]!.attempts[0]!.publicationRepair?.outcome).toBeUndefined();
+      for (const sha of [first, repaired]) {
+        expect(await f.git(f.lane(), "rev-parse", retainedPublicationRepairRef(waiting.id, sha))).toBe(sha);
+      }
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(repaired);
+      expect(fs.existsSync(checks)).toBe(false);
+      if (shape === "dirty after pin") fs.writeFileSync(path.join(f.lane(), "file.txt"), "later edit\n");
+      const resumed = await restart("producer idle");
+      expect(resumed.code, resumed.stderr).toBe(0);
+      const result = current();
+      const saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+      expect(saved.retainedHead).toBe(repaired);
+      expect(result.runs[0]!.attempts).toHaveLength(1);
+      expect(sends).toBe(1);
+      if (shape === "dirty after pin") {
+        expect(result.state).toBe("needs_decision");
+        expect(result.stateDetail).toContain(repaired);
+        expect(result.lastPassedCommit).toBe(accepted);
+        expect(saved.committedSha).toBeUndefined();
+        expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("later edit\n");
+        expect(fs.existsSync(checks)).toBe(false);
+        return;
+      }
+      expect(saved).toMatchObject({ committedSha: repaired, outcome: { status: "accepted" }, republishQueued: true });
+      expect(saved.rollback).toBeUndefined();
+      expect(result.delivery?.operation).toMatchObject({ sha: repaired, state: "settled",
+        result: { ok: true, remote: "published", sha: repaired } });
+      expect(await f.git(f.remote, "rev-parse", result.delivery!.target.branch)).toBe(repaired);
+      await settlePendingStageGit(f.h.ports);
+      expect(fs.readFileSync(checks, "utf8").trim().split("\n")).toEqual([repaired]);
+      // The turn is over, and so is the producer's permission to commit.
+      const late = await f.commit("after settlement").then(() => "committed", (error: Error) => error.message);
+      expect(late).toContain("binding is retired");
+    } finally { f.close(); }
+  });
+
+test.each(["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart",
+  "reset and recommit", "content amend", "commit without a receipt", "uncommitted work on a reset head",
+  "foreign commit after restart", "foreign commit with the settlement subject after restart",
+  "foreign commit during settlement", "foreign commit under the settlement commit"] as const)(
+  "a repair answered in time publishes only this turn's additions to the accepted commit (%s)", async shape => {
+    const f = await fixture();
+    try {
+      let sends = 0, text = "";
+      f.h.ports.resumeSeveredTurn = async input => { sends++; text = input.text; return true; };
+      const accepted = await f.commit("implementation");
+      f.refuse();
+      await f.finish();
+      const original = current().runs[0]!.attempts[0]!;
+      const commits = path.join(stageGitReceiptDirectory(original.launchId!), "commits");
+      expect(text).toContain(`Commit only on top of ${accepted.slice(0, 8)}`);
+      const foreign = async () => {
+        fs.writeFileSync(path.join(f.lane(), "file.txt"), "somebody else\n");
+        const subject = shape.includes("settlement subject") ? `pipeline(${current().id}): complete build` : "foreign";
+        const made = await f.execute("git", ["-c", "core.hooksPath=", "commit", "-am", subject], f.lane());
+        expect(made.code, made.stderr).toBe(0);
+        return f.git(f.lane(), "rev-parse", "HEAD");
+      };
+      const write = (value: string) => fs.writeFileSync(path.join(f.lane(), "file.txt"), `${value}\n`);
+      let head: string | null = null;
+      if (shape.startsWith("descendant")) head = await f.commit("repair");
+      if (shape === "metadata rewrite") await f.agentGit(f.lane(), "commit", "--amend", "-m", "safe subject");
+      if (shape === "content amend") { write("amended"); await f.agentGit(f.lane(), "commit", "-a", "--amend", "-m", "amended"); }
+      if (shape.includes("reset")) {
+        await f.agentGit(f.lane(), "reset", "--hard", `${accepted}^`);
+        await f.commit("repair without the accepted work");
+      }
+      if (shape === "commit without a receipt") await foreign();
+      if (shape.includes("uncommitted") || shape === "controller commit after restart") write("uncommitted repair");
+      head ??= await f.git(f.lane(), "rev-parse", "HEAD");
+      const own = ["metadata rewrite", "content amend", "reset and recommit", "uncommitted work on a reset head"].includes(shape);
+      if (own) expect(fs.existsSync(path.join(commits, head))).toBe(true);
+      fs.unlinkSync(path.join(f.hooks, "pre-push"));
+      f.h.advanceWallClock(60_000);
+      const ts = Date.parse(f.h.ports.now());
+      f.h.durableTurns.set(original.agentPath!, { turn: "terminal", message: { text: "repaired", ts }, lastRecordAt: ts });
+      f.h.setConversationActive(false);
+      f.h.ports.publicationRepairProducerState = async () => "idle";
+      f.h.ports.conversationTurnInterrupted = async () => "idle";
+      f.h.ports.stageRepairDelivery = async () => ({ operationId: "repair-ask", state: "delivered", safeToReplace: false });
+      if (shape.endsWith("after restart")) {
+        // The controller stopped after it saved the commit intent.
+        const stored = current(), repair = stored.runs[0]!.attempts[0]!.publicationRepair!;
+        Object.assign(repair, { outcome: { status: "accepted" }, settledAt: f.h.ports.now(), commitStartedHead: accepted });
+        savePipelines([stored]);
+        if (shape.startsWith("foreign")) head = await foreign();
+        else {
+          const { commitPipelineStage } = await import("./git");
+          const made = await commitPipelineStage(current(), "build", true, f.h.ports.exec);
+          expect(made.ok).toBe(true);
+        }
+      }
+      const under = shape === "foreign commit under the settlement commit";
+      if (under) fs.writeFileSync(path.join(f.lane(), "repair.txt"), "uncommitted repair\n");
+      if (shape === "foreign commit during settlement" || under) {
+        const execute = f.h.ports.exec;
+        let moved = false;
+        f.h.ports.exec = async (...args) => {
+          const intent = current().runs[0]!.attempts[0]!.publicationRepair?.commitStartedHead;
+          if (!moved && intent) { moved = true; head = await foreign(); }
+          return execute(...args);
+        };
+      }
+      for (let pass = 0; pass < 4; pass++) await tickPipelines([], f.h.ports);
+      const result = current(), saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+      const remote = (await f.git(f.repo, "ls-remote", "--heads", "origin", result.delivery!.target.branch)).split(/\s+/)[0];
+      const tip = await f.git(f.lane(), "rev-parse", "HEAD");
+      expect(sends).toBe(1);
+      if (under) {
+        // The controller's own commit does not vouch for the one below it.
+        expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(head);
+        head = tip;
+      }
+      if (["descendant", "descendant with uncommitted work", "uncommitted", "metadata rewrite", "controller commit after restart"].includes(shape)) {
+        expect(saved.outcome, result.stateDetail ?? "").toEqual({ status: "accepted" });
+        expect(saved.committedSha).toBe(tip);
+        expect(result.publishedCommit).toBe(tip);
+        expect(remote).toBe(tip);
+        const controller = shape.includes("uncommitted") || shape.startsWith("controller");
+        expect(await f.git(f.lane(), "rev-parse", controller ? "HEAD^" : "HEAD")).toBe(head);
+        expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
+        return;
+      }
+      expect(result.state).toBe("needs_decision");
+      // Automatic recovery may record a fresh attempt; it parks before a launch.
+      expect(f.h.spawnInputs).toHaveLength(1);
+      expect(result.runs[0]!.attempts.slice(1).every(attempt => attempt.launchId === null)).toBe(true);
+      expect(result.lastPassedCommit).toBe(accepted);
+      expect(result.publishedCommit).toBeNull();
+      expect(remote).toBe("");
+      expect(saved.committedSha).toBeUndefined();
+      expect(saved.outcome).toMatchObject({ status: "rejected", reason: expect.stringContaining(head) });
+      expect(result.stateDetail).toContain(head);
+      expect(tip).toBe(head);
+      for (const sha of [head, accepted]) expect(await f.git(f.lane(), "rev-parse", retainedPublicationRepairRef(result.id, sha))).toBe(sha);
+      if (shape === "uncommitted work on a reset head") expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("uncommitted repair\n");
+    } finally { f.close(); }
+  });
+
+test.each([
+  ["commit-msg", "in one pass"], ["commit-msg", "restarted after its commit"],
+  ["prepare-commit-msg", "in one pass"], ["prepare-commit-msg", "restarted after its commit"],
+] as const)("a %s hook that rewrites the subject does not refuse the controller's repair commit (%s)", async (hook, shape) => {
+  const f = await fixture();
+  try {
+    f.h.ports.resumeSeveredTurn = async () => true;
+    fs.writeFileSync(path.join(f.hooks, hook), '#!/bin/sh\nsed -i "1s/^/PROJ-1 /" "$1"\n', { mode: 0o700 });
+    const accepted = await f.commit("implementation");
+    f.refuse();
+    await f.finish();
+    expect(current().runs[0]!.attempts[0]!.publicationRepair?.requestedAt).toBeDefined();
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "uncommitted repair\n");
+    fs.unlinkSync(path.join(f.hooks, "pre-push"));
+    f.h.advanceWallClock(60_000);
+    if (shape === "restarted after its commit") {
+      const stopped = await repairController(f, "commit", undefined, true);
+      expect(stopped.code, stopped.stderr).toBe(0);
+      const checkpoint = current().runs[0]!.attempts[0]!.publicationRepair!;
+      expect(checkpoint.commitStartedHead).toBe(accepted);
+      expect(checkpoint.committedSha).toBeUndefined();
+      expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(accepted);
+    }
+    const settled = await repairController(f, null, undefined, true);
+    expect(settled.code, settled.stderr).toBe(0);
+    const result = current(), saved = result.runs[0]!.attempts[0]!.publicationRepair!;
+    const tip = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(await f.git(f.lane(), "log", "-1", "--format=%s")).toBe(`PROJ-1 pipeline(${result.id}): complete build`);
+    expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(accepted);
+    expect(await f.git(f.lane(), "show", "HEAD:file.txt")).toBe("uncommitted repair");
+    expect(saved.outcome, result.stateDetail ?? "").toEqual({ status: "accepted" });
+    expect(saved.committedSha).toBe(tip);
+    expect(result.publishedCommit).toBe(tip);
+    expect(await f.git(f.remote, "rev-parse", result.delivery!.target.branch)).toBe(tip);
+  } finally { f.close(); }
+});
+
+test("a producer whose worktree another launch owns is asked to leave its repair uncommitted", async () => {
+  const f = await fixture();
+  try {
+    let text = "";
+    f.h.ports.resumeSeveredTurn = async input => { text = input.text; return true; };
+    await f.commit("implementation");
+    f.refuse();
+    const gitDirectory = await f.git(f.lane(), "rev-parse", "--absolute-git-dir");
+    const publish = f.h.ports.exec;
+    f.h.ports.exec = async (...args) => {
+      const result = await publish(...args);
+      if (args[0] === "git" && args[1][0] === "push") {
+        fs.writeFileSync(path.join(gitDirectory, "delegatus-stage-owner"), stageGitReceiptDirectory("fixture-reviewer"));
+      }
+      return result;
+    };
+    await f.finish();
+    expect(text).toContain("do not commit");
+    expect(text).not.toContain("commit the repair first");
+    fs.writeFileSync(path.join(f.lane(), "file.txt"), "repair\n");
+    const refused = await f.agentGit(f.lane(), "commit", "-am", "repair").then(() => "committed", (error: Error) => error.message);
+    expect(refused).toContain("stage Git guard");
+  } finally { f.close(); }
+});
+
+test.each(["before admission", "after dispatch"] as const)(
+  "a publication replacement reconciles a typed snapshot conflict %s on the same attempt", async fault => {
+    const f = await fixture();
+    try {
+      f.h.ports.resumeSeveredTurn = async () => true;
+      const accepted = await f.commit("implementation");
+      f.refuse();
+      await f.finish();
+      f.h.advanceWallClock(21 * 60_000);
+      await settlePendingStageGit(f.h.ports);
+      expect(current().state).toBe("needs_decision");
+      expect((await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+      const spawn = f.h.ports.spawnAgent;
+      const calls: string[] = [];
+      const receipts: PipelineSpawnReceipt[] = [];
+      let spentBeforeRetry = 0;
+      const revisedTask = "Recover stage publication!";
+      f.h.setConversationActive(true);
+      f.h.ports.spawnReceipt = launchId => receipts.find(receipt => receipt.launchId === launchId) ?? null;
+      f.h.ports.spawnAgent = async (...args) => {
+        calls.push(args[0].clientAttemptId);
+        if (calls.length === 1 && fault === "before admission") {
+          const revised = current();
+          revised.task = revisedTask;
+          savePipelines([revised]);
+          f.h.advanceWallClock(500);
+          throw new StateSnapshotChangedError();
+        }
+        spentBeforeRetry = current().runs[0]!.attempts[1]!.spawnAdmissionBudget?.spent.host ?? 0;
+        const result = await spawn(...args);
+        receipts.push({ ...result, state: "completed", error: null });
+        if (calls.length === 1) throw new StateSnapshotChangedError();
+        return result;
+      };
+      for (let pass = 0; pass < 3; pass++) await tickPipelines([], f.h.ports);
+      const result = current();
+      expect(result.lastPassedCommit).toBe(accepted);
+      expect(result.state, result.stateDetail ?? "").toBe("running");
+      expect(result.runs[0]!.attempts).toHaveLength(2);
+      expect(result.runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "running",
+        launchId: receipts[0]!.launchId, conversationId: receipts[0]!.conversationId });
+      expect(receipts).toHaveLength(1);
+      expect(f.h.spawnInputs).toHaveLength(2);
+      expect(calls).toHaveLength(fault === "before admission" ? 2 : 1);
+      expect(new Set(calls).size).toBe(calls.length);
+      if (fault === "before admission") {
+        expect(result.task).toBe(revisedTask);
+        expect(f.h.spawnInputs[1]!.title).toContain(revisedTask);
+        expect(spentBeforeRetry).toBeGreaterThanOrEqual(500);
+      }
+    } finally { f.close(); }
+  });
 
 test.each(["clean", "staged", "staged-unstaged", "saved-intent"] as const)(
   "a dead repair retains accepted history after rollback (%s)", async shape => {
@@ -213,9 +568,12 @@ async function repairController(f: Awaited<ReturnType<typeof fixture>>, crash: "
       ports.scheduleTick = () => {};
       ports.conversationAgentActive = async () => false;
       ports.publicationRepairProducerGone = undefined;
+      ports.publicationRepairProducerState = async () => ${hosted} ? "idle" : "gone";
       ports.conversationTurnInterrupted = async () => ${hosted} ? "idle" : "dead";
       ports.conversationDeliveryOutstanding = () => false;
       ports.resumeSeveredTurn = async () => true;
+      // This child has no registry, so the default read calls the ask failed.
+      if (${hosted}) ports.stageRepairDelivery = async () => ({ operationId: "repair-ask", state: "delivered", safeToReplace: false });
       ports.durableTurnEvidence = async () => {
         const repair = loadPipelines()[0].runs[0].attempts[0].publicationRepair;
         const ts = Math.max(Date.parse(ports.now()), repair.messageTs ?? 0) + 1;
@@ -294,7 +652,8 @@ test.each(["automatic", "retry-stage", "foreign", "dirty", "missing-receipt"] as
       expect(attempt.report).toEqual(original.report);
       expect(attempt.verdict).toEqual(original.verdict);
       expect(result.runs[0]!.attempts).toHaveLength(1);
-      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(expectedHead);
+      // A refusal rolls the producer's own work back and leaves foreign work.
+      expect(await f.git(f.lane(), "rev-parse", "HEAD")).toBe(shape === "dirty" ? accepted : expectedHead);
       expect(await f.git(f.lane(), "merge-base", "--is-ancestor", accepted, expectedHead)).toBe("");
       if (shape === "automatic" || shape === "retry-stage") {
         expect(result).toMatchObject({ state: "running", lastPassedCommit: repaired, publishedCommit: repaired,
@@ -304,12 +663,13 @@ test.each(["automatic", "retry-stage", "foreign", "dirty", "missing-receipt"] as
         expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
       } else {
         expect(result.state).toBe("needs_decision");
+        expect(result.stateDetail).toContain(expectedHead);
         expect(result.lastPassedCommit).toBe(accepted);
         expect(attempt.publicationRepair?.committedSha).toBeUndefined();
         expect(await f.git(f.repo, "ls-remote", "--heads", "origin", result.delivery!.target.branch)).toBe("");
         if (shape === "dirty") {
-          expect(await f.git(f.lane(), "show", ":file.txt")).toBe("later staged work");
-          expect(fs.readFileSync(path.join(f.lane(), "file.txt"), "utf8")).toBe("later staged work\n");
+          expect(await f.git(f.lane(), "rev-parse", retainedPublicationRepairRef(result.id, repaired))).toBe(repaired);
+          expect(await f.git(f.lane(), "status", "--porcelain")).toBe("");
         }
       }
     } finally { f.close(); }
@@ -418,6 +778,28 @@ test.each(["active", "unknown", "idle", "queued", "background", "revived", "revi
       }
     } finally { f.close(); }
   });
+
+test("a dead producer's clean repair commit is published on a lane without a review stage", async () => {
+  const f = await fixture();
+  try {
+    const clock = f.h.ports.now(); f.h.ports.now = () => clock;
+    f.h.ports.resumeSeveredTurn = async () => true;
+    const accepted = await f.commit("implementation"); f.refuse(); await f.finish();
+    const worker = current().runs[0]!.attempts[0]!;
+    f.h.durableTurns.set(worker.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(clock) });
+    const repaired = await f.commit("producer repair");
+    const stored = current(); stored.stages[0]!.next = null; savePipelines([stored]);
+    fs.unlinkSync(path.join(f.hooks, "pre-push"));
+    f.h.setConversationActive(false);
+    f.h.ports.conversationTurnInterrupted = async () => "dead";
+    for (let pass = 0; pass < 4 && current().publishedCommit !== repaired; pass++) await tickPipelines([], f.h.ports);
+    const result = current();
+    expect(result.lastPassedCommit, result.stateDetail ?? "").toBe(repaired);
+    expect(result.publishedCommit).toBe(repaired);
+    expect(await f.git(f.lane(), "rev-parse", retainedPublicationRepairRef(result.id, repaired))).toBe(repaired);
+    expect(await f.git(f.lane(), "rev-parse", "HEAD^")).toBe(accepted);
+  } finally { f.close(); }
+});
 
 test.each(["staged", "staged-unstaged"] as const)("dead repair custody refuses a head moved after its producer receipt was proved (%s)", async shape => {
   const unstaged = shape === "staged-unstaged";
@@ -660,5 +1042,9 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
       }
       // The producer commit remains an object after its branch is restored.
       expect(await f.git(f.lane(), "cat-file", "-t", repaired)).toBe("commit");
+      if (!foreign) {
+        const ref = retainedPublicationRepairRef(current().id, repaired);
+        expect(await f.git(f.lane(), "rev-parse", ref)).toBe(repaired);
+      }
     } finally { f.close(); }
   });

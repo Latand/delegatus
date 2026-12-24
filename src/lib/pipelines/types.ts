@@ -788,6 +788,9 @@ export type PipelineStageAttempt = {
     /** Dead-producer custody pins the branch and staged tree before committing.
         An unchanged intent can retry; a moved head needs the controller receipt. */
     commitCustody?: { branch: string; tree: string; paths: string[] };
+    /** The producer's clean commit found after the repair window, kept by its
+        own ref. It is published once the producer releases the checkout. */
+    retainedHead?: string;
     committedSha?: string;
     republishQueued?: true;
     /** An environmental refusal grants a retry of the accepted tree only. */
