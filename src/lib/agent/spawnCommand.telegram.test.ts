@@ -24,6 +24,8 @@ import { asRelease, endConnectorProcess, releaseTakeover, startConnectorFromRele
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "@/lib/runtime/telegramConnectorEnv";
 import { executeOrchestratorRotation, executeOrchestratorSeatRequest, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { defaultModelFor } from "@/lib/agent/models";
+import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
+import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { activateDeputy, beginDeputy, endDeputy, recordDeputyFork } from "@/lib/orchestrator/deputies";
@@ -40,8 +42,13 @@ process.env.LLV_RUNTIME_HOST_SOCKET = path.join(sandbox, "fixture.sock");
 process.env.LLV_STRUCTURED_HOSTS = "1";
 process.env.LLV_RUNTIME_EVENTS = "1";
 process.env.NEXT_PUBLIC_RUNTIME_UI = "1";
-const codexBinary = path.join(sandbox, "codex-list-stub");
-fs.writeFileSync(codexBinary, "#!/bin/sh\nprintf '[{\"name\":\"viewer\"},{\"name\":\"telegram\"}]'\n");
+/* The launch path asks this executable two things: its version, which selects
+   the pinned protocol, and its MCP servers. */
+const codexBinary = path.join(sandbox, "codex-stub");
+fs.writeFileSync(codexBinary, `#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'codex-cli ${SUPPORTED_CODEX_VERSIONS[0]}\\n'
+else printf '[{"name":"viewer"},{"name":"telegram"}]'; fi
+`);
 fs.chmodSync(codexBinary, 0o755);
 process.env.LLV_CODEX_BINARY = codexBinary;
 afterAll(() => {
@@ -61,6 +68,7 @@ const cwd = path.join(sandbox, "repo");
 fs.mkdirSync(cwd, { recursive: true });
 let registry = new AgentRegistry(path.join(sandbox, "registry.json"), undefined, undefined, { sqliteMode: "off" });
 const seatProjects = new Map<string, string>();
+const seatFolders = new Map<string, string>();
 const seatLaunchIds = new Map<string, string>();
 
 async function withRegistryMode(mode: "off" | "sqlite", run: (sqlitePath: string) => Promise<void>): Promise<void> {
@@ -126,8 +134,19 @@ function rewriteSqliteRow(sqlitePath: string, collection: "receipts" | "conversa
   } finally { db.close(); }
 }
 
+/** A project folder of its own and the key the product derives from it: a seat
+    request is refused for a name that identifies no project. */
+function projectFolder(): { folder: string; project: string } {
+  const folder = path.join(sandbox, `project-${crypto.randomUUID()}`);
+  fs.mkdirSync(folder);
+  const info = projectInfoFromCwd(folder);
+  if (!info) throw new Error("project folder has no identity");
+  return { folder, project: info.project };
+}
+
 function seedSeat(granted = true): string {
-  const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd,
+  const { folder, project } = projectFolder();
+  const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: folder,
     role: "orchestrator", origin: { kind: "operator" },
     launchProfile: { mcpServers: granted ? ["viewer", "telegram"] : ["viewer"] } });
   if (begun.kind !== "created") throw new Error("seat reservation failed");
@@ -135,16 +154,16 @@ function seedSeat(granted = true): string {
   const artifactPath = path.join(sandbox, `${sid}.jsonl`);
   fs.writeFileSync(artifactPath, "{}\n");
   const settled = registry.settleSpawn(begun.receipt.launchId, { key: { engine: "claude", sessionId: sid },
-    artifactPath, cwd, accountId: "seat-account", status: "idle", host: null,
+    artifactPath, cwd: folder, accountId: "seat-account", status: "idle", host: null,
     claimEpoch: 0, claimOwner: null, pendingAction: null });
   if (settled.kind !== "settled") throw new Error("seat settlement failed");
-  const project = `telegram-seat-${crypto.randomUUID()}`;
   const intent = `telegram-seat-intent-${crypto.randomUUID()}`;
   if (beginOrchestratorSeatIntent({ project, mandate: "Own Telegram test board", clientRequestId: intent,
     mode: "existing", conversationId: settled.conversation.id }).kind !== "begun") throw new Error("seat intent failed");
   if (completeOrchestratorSeatIntent({ project, clientRequestId: intent,
     conversationId: settled.conversation.id, path: artifactPath }).kind !== "activated") throw new Error("seat designation failed");
   seatProjects.set(settled.conversation.id, project);
+  seatFolders.set(settled.conversation.id, folder);
   seatLaunchIds.set(settled.conversation.id, begun.receipt.launchId);
   return settled.conversation.id;
 }
@@ -346,6 +365,7 @@ class CodexProtocolCapture extends EventEmitter {
           : message.method === "account/read" ? { account: { type: "chatgpt", planType: "pro" } }
           : message.method === "model/list" ? { data: [] }
           : message.method === "config/read" ? { config: { mcp_servers: this.configuredServers } }
+          : message.method === "mcpServerStatus/list" ? { data: [{ name: "viewer", tools: { stage_report: {} } }], nextCursor: null }
           : {};
         this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
       }
@@ -700,9 +720,10 @@ for (const mode of ["off", "sqlite"] as const) test(`the ${mode} seat builder re
       engineReadiness: () => "connected",
       now: () => new Date().toISOString(),
     };
+    const { folder, project } = projectFolder();
     const result = await executeOrchestratorSeatRequest({
-      project: `proj-${engine}-${crypto.randomUUID()}`, mandate: "own test board",
-      clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd,
+      project, mandate: "own test board",
+      clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd: folder,
     }, seatDependencies);
     if (result.status !== 202) throw new Error(JSON.stringify(result.body));
     expect(registry.spawnReceiptForClientAttempt(attempt)?.launchProfile.mcpServers).toEqual(["viewer", "telegram"]);
@@ -1154,7 +1175,7 @@ for (const state of ROTATION_STATES) for (const engine of ["claude", "codex"] as
     };
     /* The production rotation entry: the route and the agent tool both call it. */
     const result = await executeOrchestratorRotation({
-      project, clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd,
+      project, clientRequestId: attempt, engine, model: defaultModelFor(engine), cwd: seatFolders.get(seatId)!,
     }, seatDependencies);
     if (result.status !== 202) throw new Error(JSON.stringify(result.body));
     expect(result.body).toMatchObject({ rotatedFrom: { conversationId: seatId } });
