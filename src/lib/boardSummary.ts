@@ -179,7 +179,8 @@ export function recordedOnlyIn(removed: readonly TaskAssignment[], kept: readonl
   return count;
 }
 
-function verdictSkeleton(verdict: StageVerdict): StageVerdict {
+/* `frames` names the screenshots a pull request shows; no card draws them. */
+function verdictSkeleton({ frames: _frames, ...verdict }: StageVerdict): StageVerdict {
   return {
     ...verdict,
     ...(verdict.findings ? { findings: verdict.findings.map(() => "") } : {}),
@@ -188,7 +189,7 @@ function verdictSkeleton(verdict: StageVerdict): StageVerdict {
   } as StageVerdict;
 }
 
-function verdictClipped(verdict: StageVerdict): StageVerdict {
+function verdictClipped({ frames: _frames, ...verdict }: StageVerdict): StageVerdict {
   return {
     ...verdict,
     ...(verdict.findings ? { findings: verdict.findings.map(finding => clipText(finding)) } : {}),

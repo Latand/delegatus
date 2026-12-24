@@ -291,6 +291,19 @@ test("lanes keep attempt skeletons, the latest report per stage and their stored
   expect(pipelines[0]!.runs[0]!.attempts[0]!.input).toBe(LONG);
 });
 
+test("a passing visual check's frame list stays out of the summary and in the stored lane", () => {
+  const verdict = { status: "pass", confidence: 0.9, findings: [LONG], frames: [{ path: "board.png", sha256: "a".repeat(64), width: 390, lang: "uk", theme: "light" }] };
+  const passed = (n: number) => attempt(n, "passed", { verdict, report: { seq: n, at: iso(NOW_MS - DAY), actor: { kind: "operator" }, verdict, summary: "Checked", result: null, provenance: {}, calls: 1 } });
+  const source = lane("critic", "running", ["open"], { runs: [{ stageId: "build", attempts: [passed(1), passed(2)] }] } as unknown as Partial<Pipeline>);
+  const attempts = boardSummaryLanes([], [source]).pipelines[0]!.runs[0]!.attempts;
+  expect(attempts).toHaveLength(2);
+  for (const row of attempts) for (const kept of [row.verdict!, row.report!.verdict]) {
+    expect(kept).toMatchObject({ status: "pass", confidence: 0.9 });
+    expect(kept).not.toHaveProperty("frames");
+  }
+  expect(source.runs[0]!.attempts[0]!.verdict!.frames).toHaveLength(1);
+});
+
 test("stage previews use the revision-matched lane for the complete prompt", async () => {
   const source = pipelines[0]!;
   const projected = boardSummaryLanes([], [source]).pipelines[0]!;
