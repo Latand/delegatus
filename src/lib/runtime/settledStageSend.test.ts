@@ -39,7 +39,7 @@ function attemptRow(n: number, state: PipelineAttemptState, conversationId: stri
 
 /** A Codex stage conversation whose recorded host is dead, in a worktree that
     carries the native stage guard, as a stage attempt in `state`. */
-function stageConversation(options: { state?: PipelineAttemptState; stage?: boolean; successor?: boolean; hostEntry?: boolean } = {}) {
+function stageConversation(options: { state?: PipelineAttemptState; uncompleted?: boolean; stage?: boolean; successor?: boolean; hostEntry?: boolean } = {}) {
   const n = fixtureNumber += 1;
   const directory = path.join(sandbox, `fixture-${n}`);
   const pipelineId = `settled-stage-${n}`;
@@ -74,6 +74,7 @@ function stageConversation(options: { state?: PipelineAttemptState; stage?: bool
     // A settled build has handed the lane on; a running one still holds the cursor.
     pipeline.cursor = { ...pipeline.cursor!, stageId: (options.state ?? "passed") === "running" ? "build" : "review", state: "running" };
     pipeline.runs[0]!.attempts = [attemptRow(1, options.state ?? "passed", conversation.id, generation.id, artifactPath)];
+    if (options.uncompleted) pipeline.runs[0]!.attempts[0]!.completedAt = null;
     if (options.successor) {
       pipeline.runs[0]!.attempts.push(attemptRow(2, "running", "conversation_live-successor", "successor-session",
         path.join(directory, "sessions", "successor.jsonl")));
@@ -138,6 +139,18 @@ for (const state of ["passed", "failed", "needs_decision", "skipped"] as const) 
     } finally { f.journal.close(); f.registry.close(); }
   });
 }
+
+test("a send to a stage the controller parked without a completion names only retry-stage", async () => {
+  const f = stageConversation({ state: "needs_decision", uncompleted: true });
+  try {
+    const result = await enqueueStructuredMessage({ path: f.artifactPath, conversationId: f.conversation.id,
+      clientMessageId: "settled-uncompleted", text: "carry on" }, f.dependencies);
+    expect(result).toMatchObject({ ok: false, status: 409, code: "stage_attempt_settled" });
+    expect((result as { error: string }).error).toContain("Use pipeline_action retry-stage on pipeline");
+    expect((result as { error: string }).error).not.toContain("resolve-decision");
+    expect(f.spawns()).toBe(0);
+  } finally { f.journal.close(); f.registry.close(); }
+});
 
 test("a send to a settled stage names the stage's live successor", async () => {
   const f = stageConversation({ state: "passed", successor: true });
