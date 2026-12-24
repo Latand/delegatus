@@ -32,6 +32,7 @@ import { engineMemoryOff } from "@/lib/memory/source";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus } from "@/lib/processIdentity";
+import { claudeArrivalMembers, readClaudeArrivals, type ClaudeArrival, type ClaudeTranscriptMark } from "./claudeTranscriptArrival";
 import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
 import { globalCache } from "@/lib/scanner/caches";
 import { openClaudeApiRequest } from "./claudeApiRequest";
@@ -112,6 +113,8 @@ type PendingDelivery = {
   reject(error: Error): void;
   /** Null while the input waits behind another turn in the CLI's own queue. */
   timer: ReturnType<typeof setTimeout> | null;
+  /** A native input written during a turn: when it was written, and that turn until it ends. */
+  queued?: { since: number; behind: string | null; expired?: boolean };
 };
 type PendingAnswer = {
   resolve(): void;
@@ -144,6 +147,9 @@ export interface ClaudeDeliveryState {
   nativeConsumed?: ClaudeNativeConsumed;
   /** Volatile admission from a validated owned echo; never delivery proof. */
   nativeEchoAdmission?: boolean;
+  /** Volatile answer to a repeated send: the transcript already proved this
+   * input was read. Its result still decides which batch consumed it. */
+  nativeArrival?: DeliveryReceipt;
   /** Scalar replay checks survive releasing a closed/zero-byte payload. */
   nativeReplayShape?: { textDigest: string; imageCount: number };
 }
@@ -538,6 +544,10 @@ export interface ClaudeStreamBrokerHostOptions {
   shutdownGraceMs?: number;
   /** How long an unattributed startup stream waits for the assistant frame that names its input. */
   heldStreamMs?: number;
+  /** How often the transcript is checked while an input written during a turn waits to be read. */
+  arrivalCheckMs?: number;
+  /** One settlement window for such an input; renewed while its turn runs. */
+  queuedConfirmationMs?: number;
   initialEventCursor?: number;
   onEventCursorRecovery?: RuntimeEventCursorRecoveryReporter;
   memoryCell?: AgentMemoryCell | null;
@@ -584,10 +594,16 @@ const DEFAULT_TIMEOUT_MS = 30_000;
     The window leaves the last one 4 s to answer. The status names no end of
     the retries, so a permanent refusal waits it out too. */
 const DEFAULT_VIEWER_MCP_RETRY_MS = 10_000;
-// A queued native send needs the result's member list, which arrives at a
-// turn boundary. Give it the delivery settlement window instead of the
-// short budget for an idle-origin input's replay echo.
+// A native input written during a turn is read at a tool boundary, and one tool
+// call can outlast any fixed budget. It gets the delivery settlement window
+// instead of the short budget for an idle-origin input's replay echo. The
+// window renews while that turn runs, exactly as the queue renews the send's
+// `turn-boundary` deadline, and once more when the turn ends.
 const NATIVE_QUEUED_CONFIRMATION_MS = 10 * 60_000;
+/** An unchanged transcript costs one stat per check. */
+const ARRIVAL_CHECK_MS = 2_000;
+/** The CLI flushes its transcript about 100 ms after the replay echo. */
+const ARRIVAL_AFTER_ECHO_MS = 150;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
 const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
@@ -948,8 +964,9 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
 }
 
 /** A writer process proven dead can read nothing more from its stdin. Its
- * unresolved inputs keep their own fence and stay unconfirmed, whatever the
- * transcript shows, while new inputs may go to the successor. A process that is
+ * unresolved inputs keep their own fence, whatever the transcript shows, while
+ * new inputs may go to the successor. Their receipts can still settle from
+ * records that name them. A process that is
  * alive or cannot be identified keeps the session closed. */
 function isolateDeadWriterInputs(states: ClaudeDeliveryState[]): void {
   for (const state of states) {
@@ -1183,6 +1200,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly viewerMcpRetryMs: number;
   private readonly shutdownGraceMs: number;
   private readonly heldStreamMs: number;
+  private readonly arrivalCheckMs: number;
+  private readonly queuedConfirmationMs: number;
+  private arrivalTimer: { handle: ReturnType<typeof setTimeout>; at: number } | null = null;
+  private arrivalChecking = false;
+  private arrivalSoon = false;
+  private arrivalMark: { end: ClaudeTranscriptMark; version: string } | undefined;
   private readonly onEventCursorRecovery: RuntimeEventCursorRecoveryReporter | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
@@ -1349,6 +1372,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.viewerMcpRetryMs = options.viewerMcpRetryMs ?? DEFAULT_VIEWER_MCP_RETRY_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     this.heldStreamMs = options.heldStreamMs ?? HELD_STREAM_MS;
+    this.arrivalCheckMs = options.arrivalCheckMs ?? ARRIVAL_CHECK_MS;
+    this.queuedConfirmationMs = options.queuedConfirmationMs ?? NATIVE_QUEUED_CONFIRMATION_MS;
     this.onEventCursorRecovery = options.onEventCursorRecovery;
     this.signalProcess = options.signalProcess ?? process.kill;
     this.processIdentity = options.processIdentity ?? ((pid) => procBackend.processIdentity(pid));
@@ -1947,6 +1972,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (existing && !sameNormalizedEntry(existing.entry, normalized)) throw new Error("Claude queue entry id belongs to a different payload");
       if (existing?.nativeResult) return { receipt: { outcome: existing.nativeResult.turnId === entry.id ? existing.disposition : "steered", turnId: existing.nativeResult.turnId } };
       if (existing?.nativeConsumed?.turnId) return { receipt: { outcome: existing.disposition, turnId: existing.nativeConsumed.turnId } };
+      if (existing?.nativeArrival) return { receipt: existing.nativeArrival };
       const pending = this.pendingDeliveries.get(entry.id);
       if (pending) return { pending };
       // Adoption of a possibly written input never grants another write.
@@ -2052,7 +2078,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       let reject!: PendingDelivery["reject"];
       const promise = new Promise<DeliveryReceipt>((yes, no) => { resolve = yes; reject = no; });
       void promise.catch(() => {});
-      const waiting: PendingDelivery = { promise, resolve, reject, timer: null };
+      const waiting: PendingDelivery = { promise, resolve, reject, timer: null,
+        ...(observedTurn ? { queued: { since: Date.now(), behind: observedTurn } } : {}) };
       this.pendingDeliveries.set(entry.id, waiting);
       this.turnQueue.push(entry.id);
       this.nativeOutstanding.set(entry.id, state);
@@ -2069,7 +2096,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       } catch (error) { this.nativeUncertain = this.nativePersistenceUncertain = true; waiting.reject(error as Error); throw error; }
       mark("claude-write-end");
       if (startsTurn) this.emit({ kind: "turn-started", turnId: entry.id, accountingAt: new Date().toISOString() });
-      this.armDeliveryConfirmation(entry.id, startsTurn ? undefined : NATIVE_QUEUED_CONFIRMATION_MS);
+      this.armDeliveryConfirmation(entry.id, startsTurn ? undefined : this.queuedConfirmationMs);
+      if (!startsTurn) this.scheduleArrivalCheck(this.arrivalCheckMs);
       this.notifyStateListeners();
       return { pending: waiting };
     }, true);
@@ -2142,7 +2170,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
             waiting.resolve({ outcome: state.disposition, turnId: evidence.turnId });
           }
           echo = state.entry.id;
-        }
+        } else this.scheduleArrivalCheck(ARRIVAL_AFTER_ECHO_MS);
       }
     }
     this.emit({ kind: "item", turnId: this.activeTurnId, item: sanitizedUserReplay(message, content),
@@ -2298,6 +2326,74 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         && (!this.nativeOutstanding.has(state.entry.id) || this.nativeObservationUncertain.has(state.entry.id)));
   }
 
+  private awaitedArrivals(): Array<[string, PendingDelivery]> {
+    return [...this.pendingDeliveries].filter(([, pending]) => pending.queued && !pending.queued.expired);
+  }
+
+  /** One timer serves every input that waits; an earlier due time wins. */
+  private scheduleArrivalCheck(delayMs: number): void {
+    if (this.dead || this.released || !this.awaitedArrivals().length) return;
+    if (this.arrivalChecking) { this.arrivalSoon ||= delayMs < this.arrivalCheckMs; return; }
+    const at = Date.now() + delayMs;
+    if (this.arrivalTimer) {
+      if (this.arrivalTimer.at <= at) return;
+      clearTimeout(this.arrivalTimer.handle);
+    }
+    const handle = setTimeout(() => { this.arrivalTimer = null; void this.checkArrivals(); }, delayMs);
+    handle.unref?.();
+    this.arrivalTimer = { handle, at };
+  }
+
+  /** Settles the receipts of inputs the transcript shows as read, long before
+   * the result that names them. It settles nothing else: turn ownership, the
+   * outstanding inputs and their slots still wait for that result. */
+  private async checkArrivals(): Promise<void> {
+    const awaited = this.awaitedArrivals();
+    if (!awaited.length) return;
+    this.arrivalChecking = true;
+    try {
+      const stat = await fs.promises.stat(this.eventTranscriptPath, { bigint: true });
+      const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+      if (version !== this.arrivalMark?.version) {
+        const uuids = new Set(awaited.flatMap(([id]) => this.deliveries.find(state => state.entry.id === id)?.native?.inputUuid ?? []));
+        const read = await readClaudeArrivals(this.eventTranscriptPath, uuids,
+          Math.min(...awaited.map(([, pending]) => pending.queued!.since)), this.arrivalMark?.end);
+        for (const arrival of read.arrivals) this.acceptArrival(arrival);
+        // An input written during this read was not looked for in it.
+        const known = new Set(awaited.map(([id]) => id));
+        if (this.awaitedArrivals().every(([id]) => known.has(id))) this.arrivalMark = { end: read.end, version };
+      }
+    } catch { /* Absent or changing history proves nothing yet; the next check reads it again. */ }
+    finally {
+      this.arrivalChecking = false;
+      const soon = this.arrivalSoon;
+      this.arrivalSoon = false;
+      this.scheduleArrivalCheck(soon ? ARRIVAL_AFTER_ECHO_MS : this.arrivalCheckMs);
+    }
+  }
+
+  private acceptArrival(arrival: ClaudeArrival): void {
+    const members = claudeArrivalMembers(this.deliveries, arrival, this.identity.sessionId);
+    if (!members) return;
+    for (const state of members) {
+      const id = state.entry.id;
+      const pending = this.pendingDeliveries.get(id);
+      if (!pending?.queued || pending.queued.expired) continue;
+      const running = this.activeTurnId !== id ? this.activeTurnId : null;
+      const turnId = arrival.midTurn ? running ?? pending.queued.behind ?? id : members[0]!.entry.id;
+      const receipt: DeliveryReceipt = { outcome: turnId === id ? state.disposition : "steered", turnId };
+      state.nativeArrival = receipt;
+      if (pending.timer) clearTimeout(pending.timer);
+      this.pendingDeliveries.delete(id);
+      pending.resolve(receipt);
+    }
+  }
+
+  private turnUnseen(turnId: string): boolean {
+    const opening = this.deliveries.find(state => state.entry.id === turnId);
+    return Boolean(opening?.native && !opening.delivered && !opening.nativeConsumed && !opening.nativeArrival);
+  }
+
   /* Legacy queued inputs start their echo budget with their own turn. Native
      inputs retain their write fence when this observation budget expires. */
   private armDeliveryConfirmation(id: string, timeoutMs = this.requestTimeoutMs): void {
@@ -2305,6 +2401,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (!pending || pending.timer) return;
     pending.timer = setTimeout(() => {
       if (this.pendingDeliveries.get(id) !== pending) return;
+      // The turn this input waits behind still runs, so the input can still be
+      // read: a passed timer alone settles nothing. Once that turn has ended
+      // one last window remains. A turn whose own input was never seen to
+      // arrive is not known to run and extends nothing.
+      if (pending.queued?.behind && !this.turnUnseen(pending.queued.behind)) {
+        if (pending.queued.behind !== this.activeTurnId) pending.queued.behind = null;
+        pending.timer = null;
+        this.armDeliveryConfirmation(id, timeoutMs);
+        return;
+      }
+      if (pending.queued) pending.queued.expired = true;
       // A missing replay echo says nothing about the incumbent turn's liveness.
       // Keep the original ledger entry and transport for late canonical evidence.
       // Retain the rejected promise too: another call with this id must not
@@ -4174,6 +4281,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private rejectPending(error: Error): void {
+    if (this.arrivalTimer) clearTimeout(this.arrivalTimer.handle);
+    this.arrivalTimer = null;
     for (const pending of this.pendingDeliveries.values()) {
       if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error(safeError(error)));

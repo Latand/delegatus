@@ -94,7 +94,7 @@ import {
   withInterruptionObligationAdmission,
   type InterruptionObligation, type InterruptionObligationStore,
 } from "./interruptionObligations";
-import { structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
+import { stopConversationReleasedScopes, structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
 import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
@@ -1698,6 +1698,15 @@ export async function bindStructuredDeliveryQueue(
         }
         return registry.hostEntry(expectedKey);
       };
+      /* An explicit stop also ends what the conversation's exited engines left
+         running; an idle retirement leaves that work alone. A refusal is
+         thrown, so the kill stays queued and is retried. */
+      const endReleasedScopes = async () => {
+        if (onlyIfIdle) return;
+        await stopConversationReleasedScopes(registry, killConversation, { authorize: () => {
+          if (!stillAuthorized()) throw new Error("structured kill authority changed");
+        } });
+      };
       const stopWrite = (label: string) => ({ label, operationId: explicit?.operationId,
         waitDeadlineAt: explicit?.deadlineAt ?? undefined });
       const entry = explicit ? readExplicitEntry() : registry.readOnlySnapshot().entries[sessionKeyId(expectedKey)];
@@ -1714,11 +1723,16 @@ export async function bindStructuredDeliveryQueue(
           throw new Error("structured kill target changed since admission");
         }
         if (!stillAuthorized()) return false;
+        await endReleasedScopes();
         await state.detachRetiredActiveHost?.(expectedKey);
         await settleKilledLaunches();
         return true;
       }
-      if (explicit && !entry) return stillAuthorized();
+      if (explicit && !entry) {
+        if (!stillAuthorized()) return false;
+        await endReleasedScopes();
+        return true;
+      }
       let terminated = retainedSurvivors.length === 0
         ? await registry.deliveryWriteOrBusy(stopWrite("registry.terminateInactiveStructuredHost"), () => {
           if (explicit && (!stillAuthorized() || !matchesAdmission(readExplicitEntry()))) return false;
@@ -1726,7 +1740,8 @@ export async function bindStructuredDeliveryQueue(
           return registry.terminateInactiveStructuredHost(killConversation, expectedKey);
         })
         : false;
-      if (!terminated) {
+      if (terminated) await endReleasedScopes();
+      else {
         // An explicit kill does not depend on idle/severed-turn evidence. A
         // launch host can be alive without a transport owned by this process.
         // Use the recorded process fence and the existing tree termination
@@ -1775,6 +1790,7 @@ export async function bindStructuredDeliveryQueue(
           onFirstEffect: explicit?.onFirstEffect,
           ...(onlyIfIdle ? { authorizeAsync: async () => await durableAuthority()
             ? null : { status: 409 as const, error: "idle-retirement-authority-lost" } } : {}),
+          keepReleasedScopes: Boolean(onlyIfIdle),
           // The automatic path uses the signal ladder's synchronous authority
           // recheck rather than the operator's unconditional release method.
           ...(onlyIfIdle ? { terminateOwnedHost: async () => false } : {}),

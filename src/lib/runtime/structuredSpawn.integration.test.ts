@@ -4205,7 +4205,9 @@ test("a resume starts no host while a terminal-row orphan's writer outlives its 
   const tree = await orphanWriterTree({ toolIgnoresTerm: true });
   try {
     const resumed = await resumeOverOrphanWriterTree("resume-orphan-tree-incomplete", tree, { graceMs: 60_000, deadlineMs: 300 });
-    expect(resumed.outcome).toBe("structured resume host claim is unavailable");
+    expect(resumed.outcome).toStartWith("structured resume host claim is unavailable: ");
+    // The writer in the way is named, with its pid.
+    expect(resumed.outcome).toContain(`an unfinished stop holds 1 process: pid ${tree.tool.pid} (`);
     expect(resumed.atStart).toEqual([]);
     expect(tree.toolAlive()).toBe(true);
     expect(resumed.row?.structuredHost?.process).toEqual(tree.engine);

@@ -1356,7 +1356,8 @@ describe("seat authentication recovery through production seams", () => {
       expect(req.url).toBe("/api/relay/v1/targets/first/send");
       cloneSends.push(body as typeof cloneSends[number]);
       if (sendError === "chat_not_allowed") return { status: 403, body: { error: { code: sendError, key_state: "unused" } } };
-      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 2 } } };
+      // A retry beyond the transport deadline leaves the next attempt to the seat tick.
+      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 60 } } };
       if (sendError === "telegram_unavailable") return { status: 503, body: { error: { code: sendError, key_state: "unused" } } };
       if (sendError) return { status: 409, body: { error: { code: sendError, key_state: "uncertain" } } };
       return { body: cloneReceipt(cloneSends.length) };
@@ -1426,8 +1427,7 @@ describe("seat authentication recovery through production seams", () => {
       const beforeFailure = new Date(AUTH_TS - MINUTE);
       fs.utimesSync(credentials, beforeFailure, beforeFailure);
     }
-    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT,
-      ...(account.id === b.id ? { fallback: true } : {}) })) };
+    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT })) };
     seedAccountSource(BINDINGS_SOURCE, binding);
     // The current account migration tombstones the legacy JSON path. Both
     // that directory and the durable binding rows must remain untouched.
@@ -2336,7 +2336,19 @@ describe("seat authentication recovery through production seams", () => {
     }, "codex");
   });
 
-  test("authentication recovery activates an allowed fallback at 97% usage", async () => {
+  test("authentication recovery parks when the only other account is fallback-only", async () => {
+    await authFixture(true, async f => {
+      const { bindAccountToProject } = await import("@/lib/accounts/projectBindings");
+      expect(bindAccountToProject("claude", f.b.id, PROJECT, () => AUTH_AT, true).ok).toBe(true);
+      await f.check();
+      expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
+      expect(f.spawns).toHaveLength(0);
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch);
+      expect(f.reports().map(report => report.class)).toEqual(["blocked"]);
+    });
+  });
+
+  test("authentication recovery activates an eligible alternate at 97% usage", async () => {
     await authFixture(true, async f => {
       f.capacity(f.b.id, 97);
       await f.check();

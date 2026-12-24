@@ -13,7 +13,7 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
 import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { saveRoleOverrides } from "@/lib/roles/store";
+import { changeProjectRoleMapping, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -583,6 +583,18 @@ test("a new default seat is spawned with the current routing policy and its vers
   const delivered = String(recorded.spawns[0]!.prompt);
   expect(delivered).toStartWith(ORCHESTRATOR_SYSTEM_PROMPT);
   expect(orchestratorSeatFor("proj-a").active).toMatchObject({ mandate: expect.stringContaining(ORCHESTRATOR_SYSTEM_PROMPT), promptVersion: ORCHESTRATOR_PROMPT_VERSION });
+});
+
+test("a new seat is handed the roles its own project runs", async () => {
+  const config = { engine: "codex" as const, model: "gpt-6-astra", effort: "medium" };
+  changeProjectRoleMapping("proj-a", { reviewer: { config } }, {});
+  changeProjectRoleMapping("proj-b", { verifier: { config } }, {});
+  const { deps, recorded } = dependencies();
+  const result = await executeOrchestratorSeatRequest({ ...spawnRequest("req_00000043"), mandate: ORCHESTRATOR_SYSTEM_PROMPT, promptVersion: ORCHESTRATOR_PROMPT_VERSION }, deps);
+  expect(result.status).toBe(200);
+  const row = (role: string) => String(recorded.spawns[0]!.prompt).split("\n").find((line) => line.startsWith(`| ${role} |`))!;
+  expect(row("reviewer")).toContain(config.model);
+  expect(row("verifier")).not.toContain(config.model);
 });
 
 for (const version of [64, 65]) test(`a stored v${version} default is delivered the current policy without rewriting its recorded version`, async () => {

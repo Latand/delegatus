@@ -1,4 +1,5 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
+import { LimitsFooter } from "@/components/LimitsFooter";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { DelegatusMark } from "@/components/brand/BrandMark";
@@ -6413,7 +6414,7 @@ function SpendCreditsScene() {
   </main>;
 }
 
-/* The account row on the surface the case names (`surface=dialog|phone`, `engine=claude|codex`): the real panel or the real
+/* The account row on the surface the case names (`surface=dialog|phone|footer`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
@@ -6421,6 +6422,9 @@ function AccountRowScene() {
   const codex = useEngineAccounts("codex");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
+  if (params.get("surface") === "footer") {
+    return <main className="flex min-h-screen items-end bg-canvas text-primary"><aside className="w-72 bg-card"><LimitsFooter density="line" /></aside></main>;
+  }
   if (params.get("surface") === "phone") {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }

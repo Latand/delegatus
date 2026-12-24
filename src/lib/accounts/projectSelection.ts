@@ -207,6 +207,20 @@ export interface ProjectAccountSelectionInput {
   now?: number;
 }
 
+/** An automatic seat replacement assigns the account to a long-lived seat.
+ * A fallback-only binding can serve ordinary work, but cannot take that seat.
+ * Keep the launch pool (including workspace restrictions) even on replay. */
+export function automaticSeatAccountIds(input: Pick<ProjectAccountSelectionInput,
+  "project" | "engine" | "bindings" | "inactiveIds" | "excludedIds"> & { accounts: readonly { id: string }[] },
+  inactive = selectionInactiveIds(input.engine, input.inactiveIds)): string[] {
+  const { project, engine, bindings, accounts } = input;
+  const bound = engine === "claude" || engine === "codex";
+  const allowed = bound ? allowedAccountIdsForProject(project, engine, bindings) : null;
+  const excluded = new Set(input.excludedIds);
+  if (bound) for (const id of fallbackAccountIdsForProject(project, engine, bindings)) excluded.add(id);
+  return (allowed ?? accounts.map(account => account.id)).filter(id => !inactive.has(id) && !excluded.has(id));
+}
+
 /**
  * The whole of #1279's selection rule, as a pure function.
  *
@@ -224,11 +238,12 @@ export interface ProjectAccountSelectionInput {
  *   is not a candidate and is not consulted, which is the whole point.
  */
 export function selectProjectAccount(input: ProjectAccountSelectionInput): ProjectAccountSelection {
-  const allowed = input.engine === "copilot" || input.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const requestedId = input.requestedId?.trim() || null;
   /* A hidden account takes no new work, whoever names it and however: the
      operator hid it so that nothing would ask it to sign in or run. */
   const inactive = selectionInactiveIds(input.engine, input.inactiveIds);
+  const allowed = input.ranking ? automaticSeatAccountIds(input, inactive)
+    : input.engine === "copilot" || input.engine === "antigravity" ? null : allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   if (requestedId && inactive.has(requestedId)) return { kind: "inactive", accountId: requestedId, allowedAccountIds: allowed ?? [] };
   /* Turbo's paid-credit approval names accounts for this project only. */
   const guarded = (id: string) => {
@@ -244,7 +259,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
        the moment the launch is admitted, and that is one classifier for every
        explicit seam — a second copy riding on this return value would be a
        second place for the two to disagree. */
-    if (input.requestedChoice === "explicit") return { kind: "available", accountId: requestedId };
+    if (!input.ranking && input.requestedChoice === "explicit") return { kind: "available", accountId: requestedId };
     return { kind: "not_allowed", accountId: requestedId, allowedAccountIds: allowed };
   }
   if (requestedId && !input.requireCapacity) return { kind: "available", accountId: requestedId };
@@ -261,7 +276,7 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
     : allowed === null || (input.preferredId && allowed.includes(input.preferredId))
       ? input.preferredId ?? null
       : null;
-  const fallbackIds = new Set(input.engine === "copilot" || input.engine === "antigravity" ? []
+  const fallbackIds = new Set(input.ranking || input.engine === "copilot" || input.engine === "antigravity" ? []
     : fallbackAccountIdsForProject(input.project, input.engine, input.bindings));
   const selected = selectHeadlessAccount(
     candidates,

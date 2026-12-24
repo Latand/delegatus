@@ -1,4 +1,4 @@
-import { expect, test, harness, tickPipelines, reserveActivationOnly, loadPipelines, savePipelines, create, BUILD_ONLY, path, engineModule } from "./engine.fixture";
+import { expect, test, harness, provisionBeforeLaunch, tickPipelines, reserveActivationOnly, loadPipelines, savePipelines, create, BUILD_ONLY, path, engineModule } from "./engine.fixture";
 import type { Pipeline } from "./types";
 
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
@@ -150,7 +150,7 @@ test.each((["valid", "engine", "cwd", "member", "duplicate"] as const)
 test("the first spawning checkpoint already contains the restartable activation", async () => {
   const h = harness();
   await create(h.ports, BUILD_ONLY as never);
-  // The provisioning tick also starts the stage (#4460): observe that tick.
+  await provisionBeforeLaunch(h.ports);
   const prototype = SqliteStateCollection.prototype as InstanceType<typeof SqliteStateCollection<Pipeline>>;
   const original = prototype.reconcileSnapshot;
   let checkpoint: Pipeline | undefined;

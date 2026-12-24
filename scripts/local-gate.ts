@@ -17,7 +17,7 @@ import { publicationCheckBinding, consumePublicationCheckReceipt, writePublicati
 import { publicationDeadlineOnly, PUBLICATION_CLOUD_FALLBACK, PUBLICATION_MEMORY_DEFERRAL } from "../src/lib/pipelines/publication";
 import { incompleteComparisonCount, incompleteComparisonFiles, isSafeIncompleteTestPath, ownedTestCleanupRefusal } from "./touched-test-output";
 import { readSafeRegularFile } from "./privacy-safe-path";
-import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, type Mode, type Step } from "./gate-plan";
+import { ciPublicationPlan, gatePlan, isTest, NATIVE_GROUP, pinnedBunVersion, proseOnly, stagedReadEnv, type Mode, type Step } from "./gate-plan";
 import { publicationMemoryBytes, samplePublicationRss, waitForPublicationMemory } from "./publication-memory";
 import { TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 import { machineHome } from "../src/lib/runtime/cpuAdmission";
@@ -125,8 +125,8 @@ export function createRuntimeCheckTree(root: string, sandbox: string): string {
   }
 }
 
-function git(root: string, args: string[]): string {
-  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+function git(root: string, args: string[], env = process.env): string {
+  const result = spawnSync("git", args, { cwd: root, env, encoding: "utf8" });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim()}`);
   return result.stdout.trimEnd();
 }
@@ -1088,6 +1088,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
   if (process.env.LLV_SKIP_HOOKS === "1") return;
+  // The hook names Git's index for this commit. Only the staged reads and the
+  // owned second half of this hook receive it; no check inherits it.
+  const commitIndex = mode === "pre-commit" && process.env.LLV_GATE_COMMIT_INDEX || undefined;
+  delete process.env.LLV_GATE_COMMIT_INDEX;
   if (publicationPrepare || requestedStep) {
     // Match the native hook's Git isolation before discovery, planning or
     // fingerprinting. The transport's App rewrites never reach a check.
@@ -1140,7 +1144,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
   const runnerCap = testRunnerCap(mode === "pre-push" && !ciDecides ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
   const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
-    : gatePlan(root, { profile: mode, publishedTree }, workerEnv, process.execPath, handoff?.planId);
+    : gatePlan(root, { profile: mode, publishedTree, commitIndex }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
   const steps = graph.checks.map(check => check.step);
   const workerSteps = requestedStep ? [requestedStep] : steps.filter(step => step.name !== "privacy").map(step => step.name);
@@ -1194,7 +1198,8 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
     const parentProof = JSON.stringify(parent);
     // The dispatch marker binds this direct cleanup launch to its live parent.
     // Admission accepts it only beside that exact parent identity.
-    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: parentProof, LLV_GATE_HOOK_DISPATCH: parentProof, LLV_GATE_PLAN_HANDOFF: planHandoff };
+    const env: NodeJS.ProcessEnv = { ...process.env, LLV_OWNED_RUN_PARENT_IDENTITY: parentProof, LLV_GATE_HOOK_DISPATCH: parentProof, LLV_GATE_PLAN_HANDOFF: planHandoff,
+      ...(commitIndex ? { LLV_GATE_COMMIT_INDEX: commitIndex } : {}) };
     const entry = publicationPrepare && !canonicalTools ? path.join(root, gateScript) : import.meta.path;
     if (publicationPrepare) {
       // The outer runner owns cleanup while its child queues for checks. Give
@@ -1244,7 +1249,17 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       delete env.LLV_GATE_FULL_TYPES;
       if (step.name === "privacy") Object.assign(env, privacyEnv);
       delete env.LLV_GATE_PLAN_HANDOFF;
-      const remote = routesHere && remoteStep(step);
+      if (commitIndex && step.name === "staged whitespace") env.GIT_INDEX_FILE = commitIndex;
+      // A commit can take a file only in part. The test machine receives the
+      // checkout's text, so the lint of the committed text stays here.
+      const lintsTree = mode === "pre-commit" && step.name === "eslint" && "tree" in graph &&
+        git(root, ["--literal-pathspecs", "diff-files", "--name-only", "--", ...step.command.slice(4)], stagedReadEnv(commitIndex)) !== "";
+      if (lintsTree) {
+        command.splice(4, 0, "--tree", graph.tree);
+        env.LLV_GATE_RUNNER = "off";
+        console.error(`${mode}: ${step.name}: the checkout differs from the staged files; linting the staged text on this machine`);
+      }
+      const remote = routesHere && !lintsTree && remoteStep(step);
       // Installs use the npm the caller's PATH names, as the pinned Bun's own
       // install does. The pinned Bun's directory can hold another npm (a
       // system Bun in /usr/local/bin sits beside the image's npm).
@@ -1301,7 +1316,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
         console.error(`${mode}: ${step.name}: runs on the test machine through dg-run (no local fallback)`);
         return { command: routed.command, env: routed.env, remote: routed.remote };
       }
-      if (dgRun && routesHere) console.error(`${mode}: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
+      if (dgRun && routesHere && !lintsTree) console.error(`${mode}: ${step.name}: stays on this machine: ${stepPlace(step.name) ?? "no place is recorded for this step"}`);
       const usesBuild = isBuildStep(step.name);
       if (usesBuild && !runtimeTree) {
         runtimeTree = createRuntimeCheckTree(root, sandbox);

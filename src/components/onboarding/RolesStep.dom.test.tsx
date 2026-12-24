@@ -49,10 +49,11 @@ const MORE = ALL_ROWS.map((row) => row.variant ? `${row.roleId}:${row.variant}` 
 const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate("en", key, params);
 
 /** The real handlers, called as the page calls them. */
+const serverGet = () => route.GET(new NextRequest("http://127.0.0.1:8898/api/roles"));
 const serverPut = (body: unknown) => route.PUT(new NextRequest("http://127.0.0.1:8898/api/roles", {
   method: "PUT", headers: { host: "127.0.0.1", "content-type": "application/json" }, body: JSON.stringify(body),
 }));
-const serverCatalog = async () => (await (await route.GET()).json()) as Catalog;
+const serverCatalog = async () => (await (await serverGet()).json()) as Catalog;
 /** Every row's runtime as the store holds it now. */
 const storedRows = async () => { const { roles } = await serverCatalog(); return Object.fromEntries(ALL_ROWS.map((row) => [rowId(row), configOf(roles, row)])); };
 
@@ -67,7 +68,7 @@ beforeEach(() => {
   handOffMoveReceipt(null);
   dom.setRoute((url, init) => {
     if (!url.includes("/api/roles")) return undefined;
-    if (init?.method !== "PUT") return route.GET();
+    if (init?.method !== "PUT") return serverGet();
     const body: unknown = JSON.parse(String(init.body));
     if (interceptPut) { const answer = interceptPut; interceptPut = null; return answer(body); }
     return serverPut(body);
@@ -623,7 +624,7 @@ test("a mapping that cannot be read says so with Retry, writes nothing, and Retr
   dom.setRoute((url, init) => {
     if (!url.includes("/api/roles")) return undefined;
     if (init?.method === "PUT") return serverPut(JSON.parse(String(init.body)));
-    return fail ? jsonResponse({ error: "down" }, 503) : route.GET();
+    return fail ? jsonResponse({ error: "down" }, 503) : serverGet();
   });
   const { host, api } = await mountStep(accounts(true, false, false));
   expect(host.querySelector("[data-onboarding-roles]")?.getAttribute("data-onboarding-roles")).toBe("offline");

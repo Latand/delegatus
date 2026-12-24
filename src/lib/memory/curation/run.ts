@@ -129,7 +129,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
     const readiness = ports.engineReadiness ?? engineReadiness;
     const connected = (["claude", "codex"] as const).filter(engine => readiness(engine, pass.project) === "connected");
     const engine: EngineName | undefined = connected.length === 1 ? connected[0] : undefined;
-    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions().find(role => role.id === "curator")?.config.engine !== engine
+    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions(pass.project).find(role => role.id === "curator")?.config.engine !== engine
       ? { engine, model: defaultModelFor(engine), effort: "high" } : {};
     // Freeze the fallback with the attempt so recovery keeps its launch identity.
     pass = patchPass(pass.id, { state: "launching", admittedHost: host.custody, launchBody: {

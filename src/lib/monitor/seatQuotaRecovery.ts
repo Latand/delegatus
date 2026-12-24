@@ -15,7 +15,7 @@ import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { automaticSeatAccountIds, selectProjectAccount } from "@/lib/accounts/projectSelection";
 import type { executeOrchestratorRotation, SeatCommandResult, SeatLaunchAdmission } from "@/lib/orchestrator/seatCommand";
 import { seatLaunchNeverDispatched, type OrchestratorSeat } from "@/lib/orchestrator/seatRecords";
 import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
@@ -338,7 +338,7 @@ export async function prepareSeatReplacementCapacityCheck(pending: OrchestratorS
     // again at the next settlement.
     const observations = engine === "claude" || engine === "codex" ? registry.quotaObservations(engine) : [];
     const allowed = !!target && (engine === "claude" || engine === "codex")
-      ? allowedAccountIdsForProject(project, engine, accountProjectBindings()) : null;
+      ? automaticSeatAccountIds({ project, engine, accounts: [{ id: target }], bindings: accountProjectBindings() }) : null;
     const targetUsed = target ? seatQuotaUsedPercent(observations.find(item => item.accountId === target), now, model) : null;
     const affirmative = !eligible && !!target && (
       selection?.kind === "available" && selection.accountId !== null && selection.accountId !== target

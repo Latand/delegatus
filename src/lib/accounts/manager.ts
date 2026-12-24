@@ -14,7 +14,7 @@ import { unavailableLimits } from "./contracts";
 import { afterAccountMutationAdmission, accountProbeSnapshot, accountProbeIdentity, AccountAdmissionChangedError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "./accountMutation";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, projectAccountRefusalDetail, hiddenAccountsSelectionRefusal, type AccountProjectBinding } from "./projectBindings";
-import { selectionInactiveIds, selectProjectAccount, signInMissing } from "./projectSelection";
+import { automaticSeatAccountIds, selectionInactiveIds, selectProjectAccount, signInMissing } from "./projectSelection";
 import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } from "./inactiveAccounts";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
@@ -161,7 +161,7 @@ export async function resolveHealthySpawnAccount(
   try {
     bindings = accountProjectBindings();
   } catch (error) {
-    if (named === null || !(error instanceof AccountProjectBindingsUnreadableError)) throw error;
+    if (ranking || named === null || !(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     bindings = [];
     recordUnreadable = error;
   }
@@ -169,15 +169,21 @@ export async function resolveHealthySpawnAccount(
   const allowed = allowedAccountIds === null ? null : new Set(allowedAccountIds);
   const registry = agentRegistry();
   const routing = routedAccountId(engine) ?? undefined;
-  const claudeAccounts = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
+  const discovered = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
     ? recordUnreadable && named ? new Set([named]) : undefined
     : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
   const hidden = selectionInactiveIds(engine);
+  // The Claude health pass can choose a different account from the first
+  // capacity pick. Give both passes and tier discovery the same seat pool.
+  const codexAccounts = engine === "codex" ? listCodexAccounts() : [];
+  const listed = engine === "claude" ? discovered : codexAccounts;
+  const seatPool = ranking ? new Set(automaticSeatAccountIds({ project, engine, bindings, accounts: listed })) : null;
+  const claudeAccounts = seatPool ? discovered.filter(account => seatPool.has(account.id)) : discovered;
   const selectionInput = {
     project,
     engine,
     inactiveIds: [...hidden],
-    accounts: engine === "claude" ? claudeAccounts : listCodexAccounts(),
+    accounts: listed,
     observations: registry.quotaObservations(engine),
     bindings,
     preferredId: routing ?? null,
@@ -191,7 +197,7 @@ export async function resolveHealthySpawnAccount(
      below reach for, and a fallback that skipped the rule would be the same
      defect one level down. */
   let appliedTier = engine === "codex" ? serviceTier?.id ?? null : null;
-  const tierAccounts = engine === "codex" ? listCodexAccounts() : [];
+  const tierAccounts = seatPool ? codexAccounts.filter(account => seatPool.has(account.id)) : codexAccounts;
   const candidates = named ? tierAccounts.filter(account => account.id === named)
     : tierAccounts.filter(account => allowed === null || allowed.has(account.id));
   const offers = serviceTier && engine === "codex" ? tierOffers(candidates, serviceTier.model, serviceTier.id) : null;

@@ -113,9 +113,17 @@ export function recordSignalBoundaryOff(child: SignalDomainHandle, value: Signal
 
 /** Only the platform's own limit is information; any other cause stays a warning everywhere. */
 function reportBoundaryOff(launch: string, reason: string, platform: NodeJS.Platform): void {
-  const message = `[signal-sandbox] ${launch} launch runs without the agent signal boundary: ${reason}`;
-  if (reason === platformBoundaryReason(platform) && platformLimitSeverity(platform) === "info") platformLimitDiagnostic(message, platform);
+  const message = boundaryOffMessage(launch, reason);
+  if (expectedPlatformLimit(reason, platform)) platformLimitDiagnostic(message, platform);
   else console.warn(message);
+}
+
+function boundaryOffMessage(launch: string, reason: string): string {
+  return `[signal-sandbox] ${launch} launch runs without the agent signal boundary: ${reason}`;
+}
+
+function expectedPlatformLimit(reason: string, platform: NodeJS.Platform): boolean {
+  return reason === platformBoundaryReason(platform) && platformLimitSeverity(platform) === "info";
 }
 
 /** The reason a platform without Linux namespaces gives for running without the boundary. */
@@ -324,10 +332,13 @@ export function spawnHeadlessSignalSandbox(command: string, args: string[], opti
   const prepared = prepareLaunch(routedOptions.env, routedOptions.env, bridged);
   if ("off" in prepared) {
     // No launcher runs to print the fallback, so a run's own stderr file gets
-    // the line here, before the engine's first byte.
+    // the line here, before the engine's first byte. The platform's own limit
+    // reads there as the Viewer logs it; any other cause keeps the alarm.
     const stderr = Array.isArray(options.stdio) ? options.stdio[2] : undefined;
     if (typeof stderr === "number") {
-      try { fs.writeSync(stderr, `agent signal sandbox: boundary off, running unprotected: ${prepared.off}\n`); }
+      const line = expectedPlatformLimit(prepared.off, process.platform) ? boundaryOffMessage("headless", prepared.off)
+        : `agent signal sandbox: boundary off, running unprotected: ${prepared.off}`;
+      try { fs.writeSync(stderr, `${line}\n`); }
       catch { /* The Viewer log below still names the launch. */ }
     }
     const child = start(launch.command, launch.args, routedOptions);

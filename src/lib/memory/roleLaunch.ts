@@ -58,10 +58,31 @@ export function memoryStartIdentity(registry: AgentRegistry, conversationId: str
 /** The selector survives in receipts; only engine options carry its text.
  * A ledger refusal stops a start: a successfully started attempt must have evidence. */
 export async function learnedRulesForLaunchProfile(profile: Pick<LaunchProfile, "cleanMemory" | "learnedRules"> & Partial<Pick<LaunchProfile, "title" | "goal">> | null | undefined, start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {
-  const block = await launchMemory(profile, start, onPrepared);
+  const learned = await launchMemory(profile, start, onPrepared);
+  const block = [await seatOrders(profile, start), learned].filter(Boolean).join("\n\n") || undefined;
   if (profile?.learnedRules?.roleId !== "legatus" || profile.cleanMemory || !roleMemoryEnabled()) return block;
   const guidance = "For each form, search_memory with the form's project and subject. Decide each form using your judgment. If a remembered rule guided the choice, cite at most one active rule you received or opened and keep the reason to one line.";
   return [block, guidance].filter(Boolean).join("\n\n");
+}
+
+const SEAT_ROLES: ReadonlySet<string | null> = new Set(["orchestrator", "maintainer", "legatus"]);
+/** The operator's orders in force, for a seat only: a pipeline stage may carry
+    a seat's role name, and a clean start reads nothing. The list comes whole
+    from the decisions table: no curator, selection or learned-memory switch
+    has a part in it (docs/design/operator-decisions-table.md §3.9). */
+async function seatOrders(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart): Promise<string | undefined> {
+  const marker = profile?.learnedRules;
+  if (!marker || marker.reader === "operator" || profile.cleanMemory || start?.attempt || !SEAT_ROLES.has(marker.roleId)) return undefined;
+  const { orderBlock } = await import("@/lib/decisions/orderBlock");
+  try {
+    const { readOrdersInForce } = await import("@/lib/decisions/orderReads");
+    const orders = await waitForStateLock("operator-orders.start", () => readOrdersInForce(marker.project), { waitMs: 5_000 });
+    return orderBlock(orders);
+  } catch {
+    // The order texts are private; the seat learns that the list is missing.
+    console.warn("[operator-orders] orders unavailable at engine start; the seat is told to read them");
+    return orderBlock(null);
+  }
 }
 
 async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProfile>[0], start?: MemoryEngineStart, onPrepared?: (receipt: MemoryDeliveryReceipt) => void): Promise<string | undefined> {

@@ -89,6 +89,23 @@ describe("newest compaction of either engine", () => {
     expect(newestCompaction(path.join(path.dirname(file), "missing.jsonl"))).toBeNull();
   });
 
+  test("the mark moves with every compaction of either engine and with nothing else", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(100));
+    let mark = newestCompaction(file)!.mark;
+    const append = (row: string, moves: boolean) => {
+      fs.appendFileSync(file, row);
+      const next = newestCompaction(file)!.mark;
+      expect(next !== mark).toBe(moves);
+      mark = next;
+    };
+    append(boundary(200_000, "2026-12-18T20:00:00.000Z", "manual"), true);
+    append(boundary(367_000, "2026-12-19T20:00:00.000Z"), true);
+    append(JSON.stringify({ type: "user", message: { role: "user", content: "Compact the list, compact_boundary" } }) + "\n", false);
+    append(JSON.stringify({ type: "event_msg", payload: { type: "context_compacted" } }) + "\n", true);
+    append(text(10), false);
+  });
+
   test("Claude's manual and automatic compactions both move the mark", () => {
     const file = transcript();
     fs.writeFileSync(file, text(20) + boundary(300_000, "2026-12-20T01:00:00.000Z"));

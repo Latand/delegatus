@@ -364,6 +364,8 @@ export function seatTickWakeMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   taskPage?: import("./types").SeatTickTaskPage;
   lanePage?: import("./types").SeatTickLanePage;
   formPage?: import("./types").SeatTickFormPage;
@@ -385,7 +387,7 @@ export function seatTickWakeMessage(input: {
 }, reservedAgendaItem?: SeatTickItem): string {
   const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : []),
     ...(input.compactionSection ? ["", input.compactionSection] : [])];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,
   ] : [
@@ -465,7 +467,7 @@ export function seatTickWakeMessage(input: {
       compactRules ? turboMandate(input.turbo, input.now ?? Date.now(), input.turboUnchanged, undefined, true) : turbo,
       (compactRoster && input.snapshotAt ? ["", `Snapshot at ${input.snapshotAt}. Re-read if delayed.`] : snapshotSection(input.snapshotAt, !!input.workers)),
       (input.reportLines && input.reportLines.length > 0 ? ["", compactLedger ? "Reports:" : "Bridge reports:", ...input.reportLines.map((line) => `- ${line}`)] : []),
-      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
       (compactRoster && input.monitorPrompt
       ? ["", autonomyNote || input.monitorPromptUnchanged
         ? "Standing monitor note: seat_tick_settings verbose:true."
@@ -654,6 +656,8 @@ export function seatTickProposalMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   formPage?: import("./types").SeatTickFormPage;
   /** The project's own monitor prompt (#1280), or nothing. The proposal slot is
       a scheduler-fired wake like any other, so a note about what this project's
@@ -670,7 +674,7 @@ export function seatTickProposalMessage(input: {
 }): string {
   const added = [...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : []),
     ...(input.compactionSection ? ["", input.compactionSection] : [])];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = [
     `Seat tick — ${input.project}. No lane is open and no board task is waiting, and the proposal slot is due.`,
     "",
@@ -695,7 +699,7 @@ export function seatTickProposalMessage(input: {
     "Rank by what actually matters now: what is blocking, what is cheap and finishes something, what has been waiting longest.",
     `Put this exact line at the foot of the card so the next tick recognizes it: ${MONITOR_REF_PREFIX} ${seatTickProposalRef(input.slot)}`,
     "Open no GitHub issue and start no pipeline from this — the operator moves a card to assigned when they want it, and the next tick starts it.",
-    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
     ...seatTickPromptSection(input.monitorPrompt, input.monitorPromptUnchanged === true, SEAT_TICK_PROMPT_PREVIEW_LIMIT, !!input.workers),
     ...workerSection(input.workers),
     ...seatTickContractLines(input.mandateCarriesContract === true),

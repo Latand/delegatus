@@ -506,10 +506,66 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
   return { engineControl, modelSelect, effortSelect };
 }
 
-function RowControls({ row, config, shipped, moved, reset, promptCustom, statuses, now, layout, framed, onChange, onResetPrompt, onConnect }: {
+/** A project's own row as the server names it: the moment it ends, or null while it has no end. */
+export type OwnRow = { until: string | null };
+
+/* An end date is the last day the row holds, in the reader's own time: the machine's row holds from the next midnight. */
+const dayText = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const lastDay = (until: string | null) => until === null ? "" : dayText(new Date(Date.parse(until) - 1));
+function endOfDay(day: string): string | null {
+  const [year, month, date] = day.split("-").map(Number);
+  const end = new Date(year!, month! - 1, date! + 1);
+  return Number.isFinite(end.getTime()) ? end.toISOString() : null;
+}
+
+/** The state line of a project's own row: that it is the project's, what every other project runs, its last day, and the way back to the machine's row. */
+function OwnRowState({ row, own, machine, now, onUntil, onClear }: { row: RowKey; own: OwnRow; machine: RoleConfig | null; now: number; onUntil: (until: string | null) => void; onClear: () => void }) {
+  const { t } = useLocale();
+  /* A date typed digit by digit passes through earlier years; the row is written once the day is one it can end on. */
+  const [draft, setDraft] = useState<string | null>(null);
+  const label = rowLabel(row, t);
+  return (
+    <span data-mapping-own={rowId(row)} className="flex flex-col gap-0.5 text-label text-secondary">
+      <span className="flex items-start gap-1">
+        <span aria-hidden className="mt-[5px] h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+        <span>{t("onboarding.agents.own")}{machine ? ` ${t("onboarding.agents.ownOver", { machine: runtimeName(machine) })}` : null}</span>
+      </span>
+      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <label className="flex items-center gap-1">
+          {t("onboarding.agents.ownUntil")}
+          <input
+            type="date"
+            aria-label={t("onboarding.agents.ownUntilAria", { role: label })}
+            data-mapping-until={rowId(row)}
+            value={draft ?? lastDay(own.until)}
+            min={dayText(new Date(now * 1000))}
+            onChange={(event) => {
+              const day = event.target.value;
+              setDraft(day);
+              const until = day ? endOfDay(day) : null;
+              if (until && Date.parse(until) > now * 1000 && until !== own.until) onUntil(until);
+            }}
+            /* An emptied field ends the end date; a half-typed one is no day at all and changes nothing. */
+            onBlur={(event) => { if (draft === "" && !event.target.validity?.badInput && own.until !== null) onUntil(null); setDraft(null); }}
+            className="h-7 rounded-[8px] border border-border bg-canvas px-1.5 text-label tabular-nums text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 settings-sheet:h-11"
+          />
+        </label>
+        <button type="button" data-mapping-clear={rowId(row)} onClick={onClear} className="shrink-0 rounded-[6px] px-0.5 font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 settings-sheet:min-h-11 settings-sheet:min-w-11">
+          {t("onboarding.agents.ownClear")}
+        </button>
+      </span>
+    </span>
+  );
+}
+
+function RowControls({ row, config, shipped, own, project, moved, reset, promptCustom, statuses, now, layout, framed, onChange, onUntil, onResetPrompt, onConnect }: {
   row: RowKey;
   config: RoleConfig;
+  /** What the row is without a change of its own: the shipped runtime, or under a project's table the machine's. */
   shipped: RoleConfig | null;
+  /** The table is one project's; `own` is this row when the project holds it itself. */
+  project: boolean;
+  own: OwnRow | null;
   /** The standing receipt wrote this row and it still reads as written: the engine it left. */
   moved: RoleEngine | null;
   /** A retirement set this row back to its default and nobody has touched it since. */
@@ -523,13 +579,14 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   /** A card stands in its own bordered box; unframed, cards are rows between dividers. */
   framed: boolean;
   onChange: (config: RoleConfig | null) => void;
+  onUntil: (until: string | null) => void;
   onResetPrompt: () => void;
   /** Sign in to, or install, the row's engine. */
   onConnect: (engine: RoleEngine) => void;
 }) {
   const { t } = useLocale();
   const label = rowLabel(row, t);
-  const changed = !moved && shipped !== null && !sameRuntime(config, shipped);
+  const changed = !project && !moved && shipped !== null && !sameRuntime(config, shipped);
   const status = statuses[config.engine];
   const absent = engineAbsent(status);
   const scale = effortScale(config.engine, config.model) ?? [];
@@ -543,7 +600,7 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
       {/* The dense table and a card give the name a line across the row; one longer than that takes a second line
           rather than end in an ellipsis. */}
       <span className={`min-w-0 text-body font-semibold text-primary ${layout === "table" ? "truncate" : ""}`} title={config.serviceTier ? `${label} · ${config.serviceTier}` : label}>{label}{config.serviceTier ? <span data-mapping-service-tier> · {config.serviceTier}</span> : null}</span>
-      {moved ? (
+      {own ? <OwnRowState row={row} own={own} machine={shipped} now={now} onUntil={onUntil} onClear={() => onChange(null)} /> : moved ? (
         /* The receipt's own word for the rows it counts; a row it wrote on the same engine (an effort picked in the guide) says nothing more. */
         moved !== config.engine ? <span data-mapping-moved={rowId(row)} className="text-label text-secondary">{t("onboarding.roles.movedFrom", { engine: ENGINE_NAME[moved] })}</span> : null
       ) : changed ? (
@@ -561,7 +618,7 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
             {t("onboarding.agents.restore")}
           </button>
         </span>
-      ) : <span className="sr-only">{t("onboarding.agents.stateDefault")}</span>}
+      ) : <span className="sr-only">{t(project ? "onboarding.agents.stateMachine" : "onboarding.agents.stateDefault")}</span>}
       {promptCustom ? (
         <span data-mapping-custom-prompt={rowId(row)} className="flex items-center gap-1 text-label text-secondary">
           {t("onboarding.agents.customPrompt")} ·
@@ -635,9 +692,11 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   );
 }
 
+type RolesAnswer = { roles: MappingCatalogItem[]; resets?: RoleMappingReset[]; projectRows?: Record<string, OwnRow> };
+
 /** The table as it was last drawn, for a surface that leaves it and comes back: the rows are there on the first paint,
     with the open group, the banner and the receipt as they were, so the scroll it was left at still names the same row. */
-export type MappingView = { roles: MappingCatalogItem[]; resets: RoleMappingReset[]; rareOpen: boolean; bannerLeft: boolean; receipt: MoveReceipt | null; width: number | null; lineShown: boolean };
+export type MappingView = { project: string | null; ownRows: Record<string, OwnRow>; roles: MappingCatalogItem[]; resets: RoleMappingReset[]; rareOpen: boolean; bannerLeft: boolean; receipt: MoveReceipt | null; width: number | null; lineShown: boolean };
 export type MappingMemory = {
   read: () => MappingView | null;
   keep: (view: MappingView) => void;
@@ -658,7 +717,7 @@ export function createMappingMemory(): MappingMemory {
   };
 }
 
-export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true, memory }: {
+export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayout, onConnect, onRetry, framed = true, memory, project = null }: {
   statuses: { claude: EngineStatus; codex: EngineStatus; antigravity?: EngineStatus };
   layout: "table" | "card";
   /** Opens the Engines step (or the accounts surface) for the missing engine; `row` names the row whose action was
@@ -670,6 +729,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   framed?: boolean;
   /** Where the table keeps its view while it is off screen. It starts from what is there and reads the mapping again. */
   memory?: MappingMemory;
+  /** The project whose own rows this table reads and writes; null for the machine's mapping. A table keeps one scope for its life. */
+  project?: string | null;
 }) {
   const statuses: Record<RoleEngine, EngineStatus> = {
     claude: rawStatuses.claude,
@@ -682,7 +743,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
      column folds under the names, and under DENSE_MIN the rows are cards.
      Measured before the first paint, so a narrow column never shows the wide
      rows for a frame. Without a ResizeObserver (jsdom) the requested layout stands. */
-  const [held] = useState(() => memory?.read() ?? null);
+  const [held] = useState(() => { const view = memory?.read(); return view?.project === project ? view : null; });
   const [rootNode, setRootNode] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number | null>(held?.width ?? null);
   useLayoutEffect(() => {
@@ -697,16 +758,17 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     : width >= DENSE_MIN ? "dense" : "card";
   const [roles, setRoles] = useState<MappingCatalogItem[] | null>(held?.roles ?? null);
   const [resets, setResets] = useState<RoleMappingReset[]>(held?.resets ?? []);
+  const [ownRows, setOwnRows] = useState<Record<string, OwnRow>>(held?.ownRows ?? {});
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => (held ? held.receipt : handedOver));
+  const [receipt, setReceiptState] = useState<MoveReceipt | null>(() => (held ? held.receipt : project ? null : handedOver));
   /* The receipt the step handed over lives until the table clears it, as it does its own. */
   const setReceipt = useCallback((next: MoveReceipt | null) => { if (next === null) handedOver = null; setReceiptState(next); }, []);
   const [bannerLeft, setBannerLeft] = useState(held?.bannerLeft ?? false);
   const [rareOpen, setRareOpen] = useState(held?.rareOpen ?? false);
   /* The table has drawn the accounts line: its place stays, empty, so the answer that ends it moves no row. */
   const [lineShown, setLineShown] = useState(held?.lineShown ?? false);
-  useLayoutEffect(() => { if (roles) memory?.keep({ roles, resets, rareOpen, bannerLeft, receipt, width, lineShown }); });
+  useLayoutEffect(() => { if (roles) memory?.keep({ project, ownRows, roles, resets, rareOpen, bannerLeft, receipt, width, lineShown }); });
   const now = useNow();
   /* Writes sent from this table. A read that left before one of them answers with the mapping as it was. */
   const writes = useRef(0);
@@ -720,20 +782,20 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const load = useCallback(() => {
     setLoadFailed(false);
     const sent = writes.current;
-    void fetch("/api/roles")
+    void fetch(project ? `/api/roles?project=${encodeURIComponent(project)}` : "/api/roles")
       .then(async (response) => {
         if (!response.ok) throw new Error(String(response.status));
-        return (await response.json()) as { roles: MappingCatalogItem[]; resets?: RoleMappingReset[] };
+        return (await response.json()) as RolesAnswer;
       })
-      .then((body) => { if (writes.current !== sent) return; setRoles(body.roles); setResets(body.resets ?? []); })
+      .then((body) => { if (writes.current !== sent) return; setRoles(body.roles); setResets(body.resets ?? []); setOwnRows(body.projectRows ?? {}); })
       .catch(() => { if (writes.current === sent) setLoadFailed(true); });
-  }, []);
+  }, [project]);
   // eslint-disable-next-line react-hooks/set-state-in-effect -- the one read of the mapping on mount; its answer lands after the fetch.
   useEffect(load, [load]);
 
   /** One write through `PUT /api/roles`, rendered optimistically as `optimistic`
       and rolled back with the reason on failure. */
-  const put = useCallback(async (request: unknown, optimistic: MappingCatalogItem[]): Promise<boolean> => {
+  const put = useCallback(async (request: object, optimistic: MappingCatalogItem[]): Promise<boolean> => {
     if (!roles) return false;
     const before = roles;
     writes.current += 1;
@@ -743,22 +805,35 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
       const response = await fetch("/api/roles", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(request),
+        body: JSON.stringify(project ? { ...request, project } : request),
       });
-      const body = await response.json().catch(() => null) as { roles?: MappingCatalogItem[]; resets?: RoleMappingReset[]; error?: string; code?: string } | null;
+      const body = await response.json().catch(() => null) as (Partial<RolesAnswer> & { error?: string; code?: string }) | null;
       if (!response.ok || !body?.roles) throw new Error(roleWriteRefusal(body, response.status, t));
       setRoles(body.roles);
       setResets(body.resets ?? []);
-      replaceRoleCatalog(body.roles);
+      setOwnRows(body.projectRows ?? {});
+      /* The launch panes read the machine's catalog; a project's table is not it. */
+      if (!project) replaceRoleCatalog(body.roles);
       return true;
     } catch (error) {
       setRoles(before);
       setSaveError(error instanceof Error ? error.message : String(error));
       return false;
     }
-  }, [roles]);
-  const save = useCallback((changes: { row: RowKey; config: RoleConfig | null }[]): Promise<boolean> =>
-    roles ? put(patchBody(changes), applyLocally(roles, changes)) : Promise.resolve(false), [roles, put]);
+  }, [roles, project, t]);
+  /** What a set of changes sends. A project's row carries no memory cap, and keeps the end date it has unless the write names another. */
+  const requestFor = useCallback((changes: readonly RoleMove[], until?: string | null): object => {
+    if (!project) return patchBody(changes);
+    const own = changes.map(({ row, config }) => {
+      if (!config) return { row, config };
+      const { agentMemoryMaxBytes: _machineCap, ...runtime } = config;
+      return { row, config: runtime };
+    });
+    const end = until !== undefined ? until : ownRows[rowId(changes[0]!.row)]?.until ?? null;
+    return { ...patchBody(own), ...(own.some((change) => change.config) ? { until: end } : {}) };
+  }, [project, ownRows]);
+  const save = useCallback((changes: RoleMove[], until?: string | null): Promise<boolean> =>
+    roles ? put(requestFor(changes, until), applyLocally(roles, changes)) : Promise.resolve(false), [roles, put, requestFor]);
   /* A move onto Antigravity waits for the person's confirmation, which names its rows. Everything else saves at once. */
   const [confirmation, setConfirmation] = useState<{ changes: RoleMove[]; rows: RowKey[] } | null>(null);
   const saveChecked = useCallback((changes: RoleMove[]): Promise<boolean> => {
@@ -772,7 +847,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
     if (!confirmation || !roles) return;
     const { changes, rows } = confirmation;
     setConfirmation(null);
-    void put({ ...patchBody(changes), confirmAntigravity: rows.map(rowId) }, applyLocally(roles, changes));
+    void put({ ...requestFor(changes), confirmAntigravity: rows.map(rowId) }, applyLocally(roles, changes));
   };
   const resetPrompt = useCallback((roleId: RoleId): Promise<boolean> =>
     roles
@@ -807,7 +882,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
   const move = accountsMove(roles, statuses);
   /* A reading the server marked stale is no ground for a move: neither the engine a row leaves nor the one it lands on may rest on one. */
   const staleReading = [...move.from, ...move.to].some((engine) => statuses[engine].stale === true);
-  const offered = move.count > 0 && !bannerLeft && !staleReading;
+  /* The move is the machine's: it is offered where the machine's rows are written. */
+  const offered = !project && move.count > 0 && !bannerLeft && !staleReading;
   const line = failed ? "failed" : loading ? "loading" : null;
   if (line && !lineShown) setLineShown(true);
   /* A warning that arrived takes the line's place; it moves the rows anyway. */
@@ -869,7 +945,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
         </div>
       ) : null}
       {confirmation ? (
-        <AntigravityConfirm labels={confirmation.rows.map((row) => rowLabel(row, t))} onConfirm={confirmAntigravity} onCancel={() => setConfirmation(null)} />
+        <AntigravityConfirm project={!!project} labels={confirmation.rows.map((row) => rowLabel(row, t))} onConfirm={confirmAntigravity} onCancel={() => setConfirmation(null)} />
       ) : null}
       {receipt ? (
         <p role="status" data-mapping-receipt="" data-settings-unit="" className="flex flex-wrap items-center gap-x-2 text-ui text-secondary">
@@ -917,6 +993,8 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       row={catalogRow(roles, row)}
                       config={config}
                       shipped={shippedOf(roles, row)}
+                      project={!!project}
+                      own={ownRows[rowId(row)] ?? null}
                       moved={written && sameRuntime(written.to, config) ? written.from : null}
                       reset={resets.find((candidate) => candidate.row === rowId(row)) ?? null}
                       promptCustom={customPrompt(roles, row)}
@@ -925,6 +1003,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                       layout={layout}
                       framed={framed}
                       onChange={(next) => { setReceipt(null); void saveChecked([{ row, config: next }]); }}
+                      onUntil={(until) => { void save([{ row, config }], until); }}
                       onResetPrompt={() => { setReceipt(null); void resetPrompt(row.roleId); }}
                       onConnect={(engine) => onConnect(engine, rowId(row))}
                     />

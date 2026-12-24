@@ -24,7 +24,7 @@ import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import { isSeatRetirementNoticeId } from "@/lib/orchestrator/seatDeliveryKeys";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
-import { MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
+import { DELIVERY_REASON_LIMIT, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -896,7 +896,7 @@ function progressTerminalState(status: string): "delivered" | "failed" | "uncert
 
 function failureReason(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return (message.trim() || "structured host delivery failed").slice(0, 240);
+  return (message.trim() || "structured host delivery failed").slice(0, DELIVERY_REASON_LIMIT);
 }
 
 function isThreadReadTimeout(error: unknown): boolean {
@@ -2267,7 +2267,7 @@ export class StructuredDeliveryQueue {
           if ("error" in outcome && !(outcome.error instanceof StructuredDispatchDeferredError)
             && !(outcome.error instanceof StructuredSendRefusedError) && !(outcome.error instanceof NativeQueueProtocolRefusal)
             && !(outcome.error instanceof RoleMemoryRefusal && outcome.error.message === ROLE_MEMORY_CHANGED_MESSAGE)) {
-            await this.terminalizeUnverified(p.effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${failureReason(outcome.error)}`);
+            await this.settleUnanswered(p.effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${failureReason(outcome.error)}`);
             stopped = true;
           } else if (await this.settleSendOutcome(p.effect, p.host, outcome, p.context) === "stop") stopped = true;
         }
@@ -3219,7 +3219,7 @@ export class StructuredDeliveryQueue {
          engine": the distinction settlement reads to decide whether a resend
          is safe. The cost is that a precondition the host refused by throwing
          reads as unverified too; one verification is the cheaper error. */
-      await this.terminalizeUnverified(effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${reason}`, context.clearedRoute);
+      await this.settleUnanswered(effect.operationId, `${DELIVERY_UNVERIFIED_AFTER_ACTUATION}: ${reason}`, context.clearedRoute);
       /* A host that is gone takes the rest of this conversation's queue with
          it; a live one keeps draining behind the send it could not answer. */
       if (hostIsGone) return "stop";
@@ -4028,6 +4028,16 @@ export class StructuredDeliveryQueue {
     }
   }
 
+  /** Ends a send its host never answered for. The recipient's own record may
+   * already show it arrived: a host can stop between the read and its report. */
+  private async settleUnanswered(operationId: string, reason: string, extra?: RuntimeTransitionDetails): Promise<void> {
+    const arrived = this.port.confirmedDelivery ? await readEvidenceWithin(
+      () => this.port.confirmedDelivery!(operationId), this.timing.reconcileReadMs, "host delivery evidence is unavailable") : null;
+    if (arrived?.readable && arrived.value) {
+      await this.transitionUnlessSettled(operationId, "delivered", confirmationDetails(arrived.value), { confirmedDelivery: true });
+    } else await this.terminalizeUnverified(operationId, reason, extra);
+  }
+
   /** Journal failure leaves the switch's outcome unknown. Every transition,
    * including cleanup of an older choice, consumes the pending choice's budget.
    * Healthy/parked peers cannot reset that operation's deadline. */
@@ -4274,7 +4284,7 @@ export class StructuredDeliveryQueue {
         reason = `structured host recovery failed after ${attempts} contended attempts: ${failureReason(error)}`;
       }
       this.contendedRecoveries.delete(effect.operationId);
-      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, 240) });
+      await this.transitionUnlessSettled(effect.operationId, "failed", { reason: reason.slice(0, DELIVERY_REASON_LIMIT) });
     }
   }
 

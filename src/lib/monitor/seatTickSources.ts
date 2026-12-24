@@ -3,6 +3,8 @@ import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, r
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -27,7 +29,7 @@ import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
 import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
-import { newestCompaction } from "@/lib/orchestrator/compactionScan";
+import { newestCompaction, NO_COMPACTION } from "@/lib/orchestrator/compactionScan";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
@@ -554,7 +556,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -579,7 +581,8 @@ export interface SeatTickSources {
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
   seatContextUsage?: (conversationId: string) => SeatContextUsage | null;
   /** The newest compaction of the seat's conversation, by the mark that names
-      it (#5055); null when there is none or its transcript is still being read. */
+      it (#5055), or NO_COMPACTION; null when its transcript cannot say or is
+      still being read. */
   seatCompaction?: (conversationId: string) => Promise<string | null>;
   diskPressure?: () => Promise<DiskPressure>;
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
@@ -872,6 +875,7 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
+    operatorOrders: project => readOrdersInForce(project),
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatCompaction: async (conversationId) => {
       const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
@@ -880,7 +884,7 @@ export function defaultSeatTickSources(): SeatTickSources {
       for (let step = 0; step < 32; step++) {
         const scan = newestCompaction(generation.path, 8 * 1024 * 1024);
         if (!scan) return null;
-        if (scan.complete) return scan.mark;
+        if (scan.complete) return scan.mark ?? NO_COMPACTION;
         await yieldToRuntime();
       }
       return null;

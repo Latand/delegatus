@@ -48,6 +48,8 @@ export interface SeatTickChange {
   removeSeatNotes?: SeatNoteRemoval[];
   /** Lines of the standing monitor note, removed at once (#5047). */
   removeNoteLines?: SeatTickNoteLineRemoval[];
+  /** Orders to end, by id (docs/design/operator-decisions-table.md §3.9). */
+  strikeOrders?: string[];
   untilMinutes?: number | null;
   /**
    * The board maintenance timer (#2162). `intervalHours` follows the same

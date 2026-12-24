@@ -160,6 +160,9 @@ function noteCompaction(state: NativeScanState, timestamp: unknown): void {
   state.at = at;
 }
 
+/** What stands for the mark of a transcript read through without one. */
+export const NO_COMPACTION = "none";
+
 /** The newest completed compaction in a transcript: `mark` names it and is the
     same at every later read until another one happens; null when there is none.
     `complete` is false while a long transcript is still being caught up; a row

@@ -693,9 +693,8 @@ test("override-stage swaps the stage role through the registry and resets unpinn
   const build = loadPipelines()[0]!.stages.find((stage) => stage.id === "build")!;
   expect(build.role).toEqual({ roleId: "architect" });
   expect(build.effectiveRole).toMatchObject({ roleId: "architect", engine: "claude", model: "fable", effort: "high", promptScaffold: "Architect guidance" });
-  /* Input fields stay consistent with the effectiveRole so the record persists. */
-  expect(build.engine).toBe("claude");
-  expect(build.model).toBe("fable");
+  /* Nobody named a runtime, so the stored stage states none: it follows the role table until it starts. */
+  expect([build.engine, build.model, build.effort]).toEqual([undefined, undefined, undefined]);
 
   /* An explicit runtime pin still wins over the role default. */
   const pinned = await patchPipeline(created.id, { action: "override-stage", stageId: "build", role: { roleId: "reviewer" }, effort: "low" }, ports);

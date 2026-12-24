@@ -140,6 +140,7 @@ function normalizeWakeCommit(value: unknown): SeatTickWakeCommit | null {
     announcedDeploys: conversationIds(raw.announcedDeploys),
     /* A plan from before #2030 records no note, so the next wake shows it. */
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
+    ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.compactionShown === "string" && raw.compactionShown.length <= 64 ? { compactionShown: raw.compactionShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),
@@ -411,6 +412,7 @@ function normalizeRow(value: unknown, legacy: boolean): SeatTickProjectState {
     /* Absent on every row from before #2030: a seat remembered as having been
        shown no note is shown it. */
     ...(typeof raw.autonomyShown === "string" ? { autonomyShown: raw.autonomyShown } : {}),
+    ...(typeof raw.ordersShown === "string" ? { ordersShown: raw.ordersShown } : {}),
     ...(typeof raw.turboShown === "string" ? { turboShown: raw.turboShown } : {}),
     ...(typeof raw.compactionShown === "string" && raw.compactionShown.length <= 64 ? { compactionShown: raw.compactionShown } : {}),
     ...(typeof raw.autonomySummaryFor === "string" ? { autonomySummaryFor: raw.autonomySummaryFor } : {}),

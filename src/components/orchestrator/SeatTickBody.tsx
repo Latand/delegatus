@@ -23,6 +23,7 @@ function autonomyView(record: SeatTickSettingsAnswer | null): AutonomyView {
 }
 import { maintenanceReading, seatTickAge, seatTickLocalTime, seatTickReading, type MaintenanceReading, type SeatTickReading, type StatusSegment } from "./seatTickView";
 import { AntigravityConfirm } from "../onboarding/AntigravityConfirm";
+import { SeatTickOrders } from "./SeatTickOrders";
 import { offeredModels, runtimeForEngine, runtimeForModel, useMaintainerRole, type MaintainerRoleRead, type MaintainerRuntime } from "./useMaintainerRole";
 import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings";
 
@@ -38,6 +39,7 @@ import type { SeatTickChange, SeatTickSettingsRead } from "./useSeatTickSettings
  *      change anything;
  *   3. ORCHESTRATOR WAKES, editable: the switch, and only the fields that
  *      matter for the draft in hand;
+ *      then the operator's ORDERS in force, each with its date and words;
  *   4. BOARD MAINTENANCE (#2162), editable: its switch, its interval and the
  *      agent that runs it — one source of truth with Settings → agent mapping;
  *   5. AUTO-ROTATION: its switch and context threshold;
@@ -78,6 +80,8 @@ export interface SeatTickDraft {
   reason: string;
   /** Seat notes the operator removed, applied by Save. */
   removedNotes: SeatNoteRemoval[];
+  /** Orders the operator struck out, by id, applied by Save. */
+  struckOrders: string[];
 }
 
 /** The draft's removals located in the stored lines as they now stand: a note
@@ -124,6 +128,7 @@ function draftOf(record: SeatTickSettingsAnswer | null): SeatTickDraft {
     until: settings?.until ? "keep" : "",
     reason: settings ? operatorFieldText(settings) : "",
     removedNotes: [],
+    struckOrders: [],
   };
 }
 
@@ -165,6 +170,9 @@ function changeOf(draft: SeatTickDraft, record: SeatTickSettingsAnswer | null): 
   if (instructions.text !== undefined) change.reason = instructions.text;
   if (instructions.claimUnknown) change.clearUnknownInstructions = true;
   if (instructions.removeSeatNotes) change.removeSeatNotes = instructions.removeSeatNotes;
+  /* An order that ended meanwhile is no longer the draft's to strike. */
+  const struck = draft.struckOrders.filter(id => record?.orders?.items?.some(order => order.id === id));
+  if (struck.length) change.strikeOrders = struck;
   if (draft.until !== current.until) change.untilMinutes = draft.until === "" ? null : Number(draft.until);
   return change;
 }
@@ -374,7 +382,7 @@ export function useSeatTickDraft(read: SeatTickSettingsRead): SeatTickDraftState
     setRuntimeError(null);
     /* One request: the removals name each note by place, text and date, so a
        note that moved on the server refuses the whole save. */
-    if (requestDirty && await read.save(change) && change.removeSeatNotes) setDraft(previous => ({ ...previous, removedNotes: [] }));
+    if (requestDirty && await read.save(change) && (change.removeSeatNotes || change.strikeOrders)) setDraft(previous => ({ ...previous, removedNotes: [], struckOrders: [] }));
     if (roleDirty && runtimeDraft) {
       /* A role never lands on Antigravity (Gemini) without the operator's yes to
          that move: the draft waits beside the picker, and nothing is sent. */
@@ -897,6 +905,9 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
         ) : null}
       </div>
 
+      {/* THE OPERATOR'S ORDERS in force; striking one out waits for Save. */}
+      <SeatTickOrders project={project} orders={record.orders} struck={draft.struckOrders} phone={phone} disabled={state.saving} now={now}
+        onStrike={(id, strike) => setDraft(previous => ({ ...previous, struckOrders: strike ? [...previous.struckOrders, id] : previous.struckOrders.filter(held => held !== id) }))} />
 
       {/* BOARD MAINTENANCE — its own switch, interval and agent, saved with the rest. */}
       {record && maintenance && maintenanceView ? (

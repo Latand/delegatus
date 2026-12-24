@@ -114,14 +114,23 @@ position comes back. PNGs go to `/tmp/landing-fullscreen-renders/`.
 ## The app downloads
 
 The install section at the end of the page offers the Mac disk image and the
-Debian/Ubuntu package beside the prompt. Each button links straight to the
-asset on one GitHub release (`index.html`, `data-download`); the site keeps no
-copy of an installer. The release is pinned, because a link is published only
-for an asset whose bytes were checked: to move it to a newer release, download
-both assets and their `.sha256` files from that release, run `sha256sum -c` on
-each, and only then change the tag and both file names together.
-`copy.test.ts` holds the two links to one release and to the names
-`publish.yml` attaches.
+Debian/Ubuntu package beside the prompt. The buttons link to `/download/mac` and
+`/download/deb` (`index.html`, `data-download`), which the Worker
+(`landing/download.ts`) redirects to the file on the newest stable GitHub
+release. The page names no release, so a new one needs no edit or deployment
+here, and the site keeps no copy of an installer.
+
+The Worker reads the newest release and its files from GitHub's API and picks the
+name `publish.yml` attaches. When the API refuses (60 anonymous calls an hour
+per address, shared with other Workers), it takes the tag from the
+`releases/latest` link and checks the installer's `.sha256` file. It never
+requests an installer: GitHub counts even a HEAD request as a download, and
+those counts are the download statistics. Each data centre keeps the answer for five minutes. When
+GitHub does not answer or the file is missing, it serves the last good answer,
+kept for up to 30 days, and asks again after a minute; without an earlier answer
+the visitor gets the releases page. Browsers never store the redirect.
+A renamed installer in `publish.yml` needs the same change in `download.ts`.
+The footer's version comes from npm and stays hidden until npm answers.
 
 ```
 CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-downloads
@@ -129,7 +138,7 @@ CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-dow
 
 renders the install section at 1440, 900 and 390 wide in both languages and colour
 schemes, and fails unless every button and line reads whole in the page's
-language, links to a release asset, is at least 44 px tall and reaches 4.5:1,
+language, links to its download route, is at least 44 px tall and reaches 4.5:1,
 and the first-open link matches the section's «I still use a terminal» link in
 size, colour, underline and height.
 
@@ -138,8 +147,8 @@ size, colour, underline and height.
 `landing/wrangler.jsonc` is the source of the `delegatus-landing` Worker
 configuration. It retains the compatibility date, the two custom domains,
 `workers_dev: false` and static 404 handling of the existing deployment.
-Assets come from `landing/site/dist/`. The Worker handles `/api/*` and
-`/stats` (including subpaths) before the `ASSETS` fallback.
+Assets come from `landing/site/dist/`. The Worker handles `/api/*`,
+`/stats` (including subpaths) and the two download routes before the `ASSETS` fallback.
 
 `/media/*` also runs the Worker first. Workers static assets answer a
 `Range` request with the whole file and no `Accept-Ranges` header

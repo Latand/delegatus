@@ -1351,20 +1351,19 @@ test("a stop that spared a background command leaves the tree unconfirmed", asyn
   expect(await treeEvidence(async host => {
     const [root] = host.alive;
     expect(await host.stop({ scopeMembers: "verified", spareBackgroundCommands: {
-      taskIds: ["fixture"], spared: () => new Set([root! + 1]), covers: () => true } })).toMatchObject({ ok: true });
+      taskIds: ["fixture"], spared: () => new Set([root! + 1]) } })).toMatchObject({ ok: true });
     expect(host.alive.has(root! + 1)).toBe(true);
   })).toEqual([false]);
 });
 
-test("an emptied scope confirms the tree of a root that exited on its own, a scope left to spared commands does not", async () => {
+test("an emptied scope confirms the tree of a root that exited on its own, a released scope does not", async () => {
   const scope = { unit: "delegatus-agent-claude-treeevidence.scope", bootEpoch: BOOT_EPOCH! };
   for (const [state, confirmed] of [["not-found", true], ["loaded", false]] as const) {
     expect(await treeEvidence(async host => {
       const [root] = host.alive;
       host.alive.delete(root!);
       expect(await host.stop({ scope, bootEpoch: () => BOOT_EPOCH, scopeMembers: "verified", scopeLoadState: async () => state,
-        scopeProcesses: async () => [root! + 1], spareBackgroundCommands: {
-          taskIds: ["fixture"], spared: () => new Set([root! + 1]), covers: () => true } })).toMatchObject({ ok: true });
+        releaseScope: async () => true })).toMatchObject({ ok: true });
     })).toEqual([confirmed]);
   }
 });
