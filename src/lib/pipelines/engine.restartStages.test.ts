@@ -347,6 +347,39 @@ test("a message a parked stage took puts its lane back to work", async () => {
   } finally { await s.f.end(); }
 });
 
+// Reopening drops the saved provider wait, and the next cut would replace the attempt over the message.
+test.each([["turn_cut", false], ["usage_limit", true], ["host_death", true]] as const)(
+  "a message leaves a lane parked by provider recovery parked, and its report still settles it (%s, cancelled=%s)", async (kind, cancelled) => {
+    const s = await stage({ task: null });
+    try {
+      await parkOnRestoreDeadline(s);
+      const lane = loadPipelines()[0]!;
+      const attempt = lane.runs[0]!.attempts[0]!;
+      delete attempt.restoreContinuation;
+      attempt.completedAt = s.iso();
+      attempt.providerWait = { condition: { kind, label: "provider cut", scope: null, resetLabel: null }, accountId: null,
+        text: "provider cut", turnTs: 0, tries: 3, startedAt: s.iso(), resumeAt: s.iso(), resetsAt: null,
+        ...(cancelled ? { retryCancelled: true } : {}) };
+      savePipelines([lane]);
+      s.advance(60_000);
+      s.prompt("Wait for my review.");
+      s.state.active = true;
+      s.state.interrupted = null;
+      s.advance(1_000);
+      await s.tick();
+      expect(s.now()).toMatchObject({ attempts: 1, lane: { state: "needs_decision" }, attempt: { state: "needs_decision", providerWait: { condition: { kind } } } });
+      expect(await s.report()).toHaveProperty("report.verdict.status", "pass");
+      s.advance(1_000);
+      s.say("Done.");
+      s.state.active = false;
+      s.state.interrupted = "idle";
+      s.advance(1_000);
+      await s.tick();
+      expect(s.now()).toMatchObject({ attempts: 1, attempt: { state: "passed", verdict: { status: "pass" } } });
+      expect(s.sends).toHaveLength(0);
+    } finally { await s.f.end(); }
+  });
+
 test("a current parked attempt settles on its own report, and a replaced one is refused with the way on", async () => {
   const s = await stage({ task: null });
   try {

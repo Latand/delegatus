@@ -689,7 +689,7 @@ test("stage_report's production reader retires only the monitor named by a text-
   expect(accepted.report?.verdict).toMatchObject({ status: "pass" });
 });
 
-test("stage_report refuses a verdict while a background task runs, files no report, and accepts it once the task reports", async () => {
+test("stage_report refuses a verdict while a background task runs, records nothing, and accepts it once the task reports", async () => {
   const h = harness();
   await runningStage(h);
 

@@ -4257,7 +4257,7 @@ function stageRestartSurvivor(attempt: PipelineStageAttempt, ports: PipelinePort
 
 /** The recorded engine process is proven to have exited: positive process
     evidence, never the row's own status. */
-async function stageHostProvenGone(attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
+async function stageHostProvenGone(attempt: Pick<PipelineStageAttempt, "conversationId" | "paneId">, ports: PipelinePorts): Promise<boolean> {
   if (attempt.paneId || !attempt.conversationId) return false;
   try { return (await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true }))?.state === "gone"; }
   catch { return false; }
@@ -13878,6 +13878,11 @@ async function reconcileResumedPark(pipeline: Pipeline, ports: PipelinePorts): P
     return true;
   }
   if (!answerableParkedAttempt(pipeline, stage.id, attempt)) return false;
+  /* A park of provider recovery keeps its fences: reopening drops the saved
+     wait, and with it the message or pause that stopped automatic recovery, so
+     the next restart cut would start a fresh attempt over that word. */
+  const provider = attempt.providerWait;
+  if (provider && (provider.retryCancelled || provider.condition.kind !== "host_death")) return false;
   const parkedAt = Math.max(unixMs(attempt.completedAt ?? null), unixMs(restore?.deadline ?? null), restore ? 0 : unixMs(wait?.until ?? null));
   if (!parkedAt || !ports.sourcePathAllowed(attempt.agentPath!)) return false;
   const durable = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath!, undefined, attemptEvidenceFloor(attempt));

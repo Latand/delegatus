@@ -243,6 +243,9 @@ attempt and its conversation:
 - **A parked stage without a verdict** takes a message, `resolve-decision`,
   `retry-stage` or its own late `stage_report` for as long as its attempt is the
   current one. A message the conversation takes puts the lane back to running.
+  A lane parked by provider recovery (a usage limit, a sign-in, a cut turn, or
+  a retry somebody's word or a pause cancelled) stays parked after the message
+  until a report, a decision or `retry-stage`.
   Once a newer attempt exists, the older conversation can no longer report.
 
 A refused message, decision or report names the action that works from where the
