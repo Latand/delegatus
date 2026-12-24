@@ -26,6 +26,7 @@ const owner = globalThis as typeof globalThis & {
     rows: Map<string, { stamp: string; row: CurationScopeInput; calls: ScopeCalls; bytes: number }> };
   __llvScopeHistoryDigests?: { file: string; identity: string | null; bytes: number;
     rows: Map<string, { revision: number; digest: ScopeHistoryDigest; bytes: number }> };
+  __llvActiveRuleTexts?: { file: string; identity: string | null; rows: Map<string, { revision: number; row: StoredRuleText }> };
   __llvCurationScopeProjection?: { file: string; identity: string | null; bytes: number;
     rows: Map<string, { revision: number; row: RoleMemoryScopeRow; bytes: number }> };
 };
@@ -1110,9 +1111,37 @@ export function retainedRuleWording(owner: RoleMemoryRule, hash: string): string
 
 export const ruleWordingHash = (text: string) => createHash("sha256").update(text).digest("hex");
 
-/** Search only active membership, projecting rule text before decoding. CROSS
- * JOIN keeps scopes and active ids ahead of rule lookups; otherwise SQLite can
- * start from every historical rule. Histories and versions stay out of recall. */
+type StoredRuleText = Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt"> & { active: boolean; /** Its id and lowercase text. */ words: string };
+/** Searches rank whole rule texts, so the decoded ones stay in memory, each
+ * valid for one row revision. Past this many the longest unused ones leave. */
+const RULE_TEXTS_KEPT = 6_000;
+function searchableRuleTexts(ids: readonly string[]): StoredRuleText[] {
+  const file = statePath("state.sqlite"), db = reader(), identity = databaseFileIdentity(file);
+  let held = owner.__llvActiveRuleTexts;
+  if (!held || held.file !== file || held.identity !== identity) held = owner.__llvActiveRuleTexts = { file, identity, rows: new Map() };
+  const { rows } = held;
+  const stored = db.query<{ id: string; revision: number }, [string]>(`SELECT a.value AS id, r.row_revision AS revision
+    FROM json_each(?) a CROSS JOIN state_rows r WHERE r.collection='role_memory' AND r.row_key='r:' || a.value`).all(JSON.stringify([...new Set(ids)]));
+  const changed = stored.filter(({ id, revision }) => rows.get(id)?.revision !== revision).map(({ id }) => id);
+  if (changed.length) for (const { key, revision, active, ...row } of db.query<Omit<StoredRuleText, "active" | "words"> & { key: string; revision: number; active: number }, [string]>(`
+    SELECT a.value AS key, r.row_revision AS revision, json_extract(r.value_json, '$.id') AS id,
+      json_extract(r.value_json, '$.scope') AS scope, json_extract(r.value_json, '$.rule') AS rule, json_extract(r.value_json, '$.changedAt') AS changedAt,
+      json_extract(r.value_json, '$.kind')='rule' AND json_extract(r.value_json, '$.state')='active' AND json_extract(r.value_json, '$.versionOf') IS NULL AS active
+    FROM json_each(?) a CROSS JOIN state_rows r WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
+  `).all(JSON.stringify(changed))) rows.set(key, { revision, row: { ...row, active: active === 1, words: `${row.id} ${row.rule?.toLowerCase()}` } });
+  const found = stored.flatMap(({ id }) => {
+    const entry = rows.get(id);
+    if (!entry) return [];
+    rows.delete(id); rows.set(id, entry);
+    return [entry.row];
+  });
+  for (const key of rows.keys()) { if (rows.size <= RULE_TEXTS_KEPT) break; rows.delete(key); }
+  return found;
+}
+
+/** Search only active membership: scopes name the active ids, and only those
+ * rows are read. Histories and versions stay out of recall. `terms` keeps the
+ * rules that hold any of them, for the caller to rank. */
 export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"; terms?: string[]; id?: string; limit: number }): Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">[] {
   if (!roleMemoryCollection()) return [];
   const project = input.project ? canonicalProject(input.project) : null;
@@ -1130,37 +1159,14 @@ export function activeRoleRuleRows(input: { project?: string; reader?: "legatus"
     const owner = scopeProject(scope);
     if (owner) for (const alias of aliases) if (canonicalProject(alias) === canonicalProject(owner)) ruleScopes.add(scope.replace(`:${owner}`, `:${alias}`));
   }
-  const terms = input.terms ?? [];
-  // SQLite lower() folds ASCII only. For non-ASCII queries, fetch the active
-  // rows in the already narrowed readable scopes and apply the same JavaScript
-  // lowercase matching to stored text and terms. ASCII queries keep filtering
-  // and limiting in SQLite.
-  const unicodeTerms = terms.some(term => /[^\x00-\x7f]/u.test(term));
-  const conditions = unicodeTerms ? [] : terms.map(() => `(instr(lower(json_extract(r.value_json, '$.rule')), lower(?)) > 0 OR instr(json_extract(r.value_json, '$.id'), ?) > 0)`);
   // Active membership comes from each scope's per-row digest. Joining the
   // scope rows here parsed every retained history on each search.
   const active = scopes.flatMap(scope => { const digest = scopeHistoryDigest(scope); return digest.kind === "scope" ? digest.active : []; });
-  const rows = reader().query<Pick<RoleMemoryRule, "id" | "scope" | "rule" | "changedAt">, SQLQueryBindings[]>(`
-    SELECT DISTINCT json_extract(r.value_json, '$.id') AS id,
-      json_extract(r.value_json, '$.scope') AS scope,
-      json_extract(r.value_json, '$.rule') AS rule,
-      json_extract(r.value_json, '$.changedAt') AS changedAt
-    FROM json_each(?) a CROSS JOIN state_rows r
-    WHERE r.collection='role_memory' AND r.row_key='r:' || a.value
-      AND json_extract(r.value_json, '$.kind')='rule'
-      AND json_extract(r.value_json, '$.scope') IN (SELECT value FROM json_each(?))
-      AND json_extract(r.value_json, '$.state')='active'
-      AND json_extract(r.value_json, '$.versionOf') IS NULL
-      ${input.id ? "AND r.row_key=?" : ""}
-      ${conditions.length ? `AND ${conditions.join(" AND ")}` : ""}
-    ORDER BY changedAt DESC, id ${unicodeTerms ? "" : "LIMIT ?"}
-  `).all(JSON.stringify(active), JSON.stringify([...ruleScopes]), ...(input.id ? [`r:${input.id}`] : []), ...(unicodeTerms ? [] : terms.flatMap(term => [term, term])), ...(unicodeTerms ? [] : [input.limit]));
-  if (!unicodeTerms) return rows;
-  const normalizedTerms = terms.map(term => term.toLowerCase());
-  return rows.filter(row => {
-    const text = row.rule.toLowerCase();
-    return normalizedTerms.every(term => text.includes(term) || row.id.includes(term));
-  }).slice(0, input.limit);
+  const terms = input.terms?.map(term => term.toLowerCase());
+  return searchableRuleTexts(input.id ? active.filter(id => id === input.id) : active)
+    .filter(row => row.active && ruleScopes.has(row.scope) && (!terms || terms.some(term => row.words.includes(term))))
+    .sort((a, b) => (a.changedAt < b.changedAt ? 1 : a.changedAt > b.changedAt ? -1 : a.id < b.id ? -1 : 1))
+    .slice(0, input.limit).map(({ id, scope, rule, changedAt }) => ({ id, scope, rule, changedAt }));
 }
 
 

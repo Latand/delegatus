@@ -297,3 +297,41 @@ test("whole fallback drops optional rules across scopes before a larger protecte
     expect(projected.rules.length).toBeLessThan(69);
   } finally { store.close(); }
 });
+
+test("a start names how many rules it left out and their subjects, keeps that line on resume, and stays silent when all fit", async () => {
+  const { learnedRulesSnapshot } = await import("./roleStore");
+  const { selectedSnapshot } = await import("./roleSelection");
+  const { storedLeftOutLine } = await import("./leftOutRules");
+  const store = roleMemoryCollection()!;
+  const lineOf = (block: string) => block.split("\n").filter(line => line.startsWith("Left out of this block:"));
+  try {
+    const whole = (await learnedRulesForLaunchProfile(profile, input()))!;
+    expect(lineOf(whole)).toEqual([]);
+    const original = store.get(`r:${id}`) as RoleMemoryRule;
+    const key = `project:${profile.learnedRules.project}`;
+    const pool = Array.from({ length: 160 }, (_, i) => ({ ...original, scope: key, id: `r_${(i + 2).toString(16).padStart(16, "0")}`,
+      rule: `${i % 2 ? "Inspect the lantern" : "Inspect the harbour"} number ${i} ${"ї".repeat(200)}` }));
+    store.boundedPatch(pool.length + 1, tx => { for (const rule of pool) tx.put(rule); tx.put({ kind: "scope", scope: key, active: pool.map(rule => rule.id), history: [], revision: 2 }); });
+    const next = { ...input(), attempt: { ...input().attempt!, attempt: 2 } };
+    const block = (await learnedRulesForLaunchProfile(profile, next))!;
+    const delivered = [...block.matchAll(/^- \[(r_[a-f0-9]{16})\]/gm)].map(match => match[1]!);
+    expect(delivered.length).toBeGreaterThan(5);
+    expect(Buffer.byteLength(block)).toBeLessThanOrEqual(24_000);
+    const [line] = lineOf(block);
+    expect(lineOf(block)).toHaveLength(1);
+    expect(line).toContain(` ${pool.length + 1 - delivered.length} more active rules`);
+    for (const word of ["lantern", "harbour", "search_memory", profile.learnedRules.project]) expect(line).toContain(word);
+    expect(Buffer.byteLength(line!)).toBeLessThanOrEqual(400);
+    expect(storedLeftOutLine(block)).toBe(line!);
+    // Withdrawing a delivered rule renders the stored start again: the line is the one it was given.
+    deleteRule(delivered.at(-1)!, NOW);
+    const resumed = (await learnedRulesForLaunchProfile(profile, next))!;
+    expect(resumed).not.toContain(delivered.at(-1)!);
+    expect(lineOf(resumed)).toEqual([line!]);
+    // The ceiling holds when no selection ran and the line itself needs room.
+    const snapshot = learnedRulesSnapshot(profile.learnedRules.project, "builder");
+    const failed = selectedSnapshot(snapshot, { selector: "whole", reason: "selector-error", selectorVersion: "1", scores: [], shadowIds: [] });
+    expect(Buffer.byteLength(failed.block)).toBeLessThanOrEqual(24_000);
+    expect(lineOf(failed.block)[0]).toContain(` ${pool.length - failed.rules.length} more active rules`);
+  } finally { store.close(); }
+});
