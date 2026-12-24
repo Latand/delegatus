@@ -95,7 +95,7 @@ function fixture(name: string, sessionId: string, options: {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();
   };
-  return { registry, conversation, key, dependencies, scheduled, cards, close };
+  return { registry, conversation, key, artifactPath, dependencies, scheduled, cards, close };
 }
 
 test.each(["absent", "empty", "malformed"])("a scan reads the %s alarm file once for all claimed rows", async fileState => {
@@ -389,8 +389,9 @@ test("a recorded alarm closes once the Codex orphan's socket verifies again", as
    Startup counted the row contested whatever its owner, so the controller kept
    the conversation deferred and an accepted send waited behind the startup
    fence for as long as the engine lived; recovery was never asked. A proven
-   orphan has no predecessor to wait for: the send is held for the grace, then
-   the orphan is stopped and resumed, also when an earlier boot quarantined
+   orphan has no predecessor to wait for: the send is held while its turn
+   runs, past the grace, and once the turn ends and the grace that follows
+   runs out the orphan is stopped and resumed, also when an earlier boot quarantined
    it as incumbent-owned and that retry is not yet due. A row whose owner
    still runs stays deferred and its engine is left alone. */
 test.each([
@@ -474,6 +475,24 @@ test.each([
     setSystemTime(new Date(admittedAt + ORPHANED_HOST_IN_FLIGHT_GRACE_MS + 60_000));
     await kickStructuredDeliveryQueue();
     if (ownerState !== "live") {
+      /* Past the grace the turn is still open, so the orphan is kept and the
+         send waits for it: a failed adoption never cuts a running turn. */
+      expect(recoveries.length).toBeGreaterThan(recoveriesDuringStartup);
+      expect(spawns).toBe(0);
+      expect(processIdentityStatus(engineIdentity)).toBe("alive");
+      expect(status()).toBe("queued");
+
+      /* The turn ends in the engine's transcript. The registry's marker stays
+         set, so the ordinary grace runs from here, then the stop and resume. */
+      fs.appendFileSync(rows.artifactPath, `${JSON.stringify({ type: "assistant", timestamp: new Date(admittedAt + 5 * 60_000).toISOString(),
+        message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "merged" }] } })}\n`);
+      const turnEndSeen = admittedAt + 10 * 60_000;
+      setSystemTime(new Date(turnEndSeen));
+      await kickStructuredDeliveryQueue();
+      expect(spawns).toBe(0);
+      expect(processIdentityStatus(engineIdentity)).toBe("alive");
+      setSystemTime(new Date(turnEndSeen + ORPHANED_HOST_IN_FLIGHT_GRACE_MS + 60_000));
+      await kickStructuredDeliveryQueue();
       expect(recoveries.length).toBeGreaterThan(recoveriesDuringStartup + 1);
       expect(spawns).toBe(1);
       expect(processIdentityStatus(engineIdentity)).toBe("dead");

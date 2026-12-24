@@ -1257,6 +1257,43 @@ export type OrphanedStructuredHostStop =
       refusal of this orphan, which raises the alarm. */
   | { state: "refused"; detail: string; until: number; firstObserved: boolean };
 
+/** Whether an orphan's turn is still open, and the transcript version a stop
+    may proceed under when it is not.
+
+    The registry's own turn marker goes stale once the owner is gone: nobody
+    reads the engine's events, so `activeTurnRef` stays set after the turn
+    ends. It is evidence of an open turn only until the engine's transcript
+    proves that turn closed. A transcript that shows a busy turn keeps the host
+    whatever the registry says, because a Viewer can die before it records the
+    turn it started. A recorded turn whose transcript cannot be read whole is
+    never proven closed. The returned version fences the stop: once the
+    transcript moves, the orphan started work again and the stop that read it
+    closed may not proceed. */
+async function orphanedHostTurn(entry: AgentRegistryEntry): Promise<
+  | { open: string }
+  | { open: null; stands: (current: AgentRegistryEntry | undefined) => boolean }
+> {
+  const host = entry.structuredHost;
+  const recorded = host?.activeTurnRef ? "an open turn" : host?.pendingAttention.length ? "pending attention" : null;
+  const engine = entry.key.engine;
+  const pathname = entry.artifactPath;
+  if ((engine !== "claude" && engine !== "codex") || !pathname) {
+    return recorded ? { open: recorded } : { open: null, stands: () => true };
+  }
+  const version = orphanArtifactVersion(entry);
+  const evidence = await readTranscriptCutEvidence(engine, pathname);
+  if (evidence.verified && evidence.turn === "busy") return { open: "an open turn in its transcript" };
+  if (recorded && !(evidence.verified && evidence.turn === "terminal")) {
+    return { open: evidence.verified ? recorded : `${recorded}; its transcript cannot be read whole` };
+  }
+  const process = host?.process ?? null;
+  /* Asked before every signal and again at retirement. A dying engine may
+     append its exit bookkeeping, so once it is proven gone the turn question
+     is settled. */
+  return { open: null, stands: current => (process !== null && processIdentityProvenDead(process))
+    || (current?.artifactPath === pathname && orphanArtifactVersion(current) === version) };
+}
+
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
     counts as work. Null when none is in flight. `turnEnded`: the caller has
@@ -1285,8 +1322,11 @@ async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number, 
  * that cannot be read through settlement or exit. One whose turn is proven
  * over and which holds only background work waits at most
  * `ORPHANED_SEAT_BACKGROUND_GRACE_MS` from the first durable observation of
- * that, and its resumed engine is told what was cut. Other
- * orphans with work in flight get a bounded grace first and are left alone
+ * that, and its resumed engine is told what was cut. Any other orphan
+ * whose turn is still open (`orphanedHostTurn`) is kept with no deadline too:
+ * a failed adoption leaves the engine running its turn, and the held send asks
+ * again until the turn is proven closed or the engine exits. Other
+ * orphans with background work in flight get a bounded grace first and are left alone
  * until `graceMs` after the later of `admittedAt`, the durable admission of
  * the send that needs it, and the first durable observation of this orphan
  * with work in flight. A send that waited behind a handover longer than the
@@ -1336,6 +1376,16 @@ export async function stopOrphanedStructuredHost(
     return { state: "grace", until: now + options.graceMs,
       detail: `the orchestrator engine still holds ${typeof seatIdle === "string" ? seatIdle : work!.detail}; waiting for settlement or exit` };
   }
+  /* A turn the orphan is still running is never cut on a timer. The host is
+     kept, and every retry of the held send asks again, so the stop happens
+     only once the turn is proven closed or the engine has exited on its own
+     (which leaves an ordinary dead host to resume). A seat past the check
+     above has already proven its turn over from the same transcript. */
+  const turn = await orphanedHostTurn(entry);
+  if (turn.open !== null) {
+    return { state: "grace", until: now + options.graceMs,
+      detail: `the orphaned host's turn is still running (${turn.open}); it is kept until that turn ends or its engine exits` };
+  }
   const inFlight = work?.detail ?? null;
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);
@@ -1367,7 +1417,7 @@ export async function stopOrphanedStructuredHost(
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
     current => structuredCustodyIdentity(current) === custody && current?.pendingAction === null && seatIdle(current)
-      && !claimOwnerBlocksOrphanReap(current.claimOwner ?? null), dependencies);
+      && turn.stands(current) && !claimOwnerBlocksOrphanReap(current.claimOwner ?? null), dependencies);
   console.error(`[structured hosts] orphaned host whose owner process is gone ${stopped ? "stopped" : "survived its stop"}`, {
     key: rowKey, pid: engine.pid, inFlight, graceEnded: inFlight !== null,
   });

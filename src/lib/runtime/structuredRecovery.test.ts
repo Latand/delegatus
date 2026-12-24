@@ -2355,25 +2355,160 @@ test.each(["claude", "codex"] as const)("a %s host whose owner process is gone i
   }
 });
 
+/* The engine's own transcript records for a turn: one still running, and one
+   that ended. A Claude background shell started inside a turn that then ended
+   is work in flight with no open turn. */
+function orphanTurnRecords(engine: "claude" | "codex", state: "running" | "ended" | "background shell"): string {
+  const at = "2026-07-12T23:59:50.000Z";
+  const claudeShell = {
+    type: "user", timestamp: at,
+    message: { role: "user", content: [{ tool_use_id: "toolu_orphan_shell", type: "tool_result", content: "Command running in background with ID: orphanshell." }] },
+    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "orphanshell" },
+  };
+  const claudeEnd = { type: "assistant", timestamp: at,
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } };
+  const records = engine === "codex"
+    ? [{ type: "event_msg", timestamp: at, payload: { type: "task_started", turn_id: "turn-cut-by-handover" } },
+      ...(state === "running" ? [] : [{ type: "event_msg", timestamp: at, payload: { type: "task_complete", turn_id: "turn-cut-by-handover" } }])]
+    : state === "running"
+      ? [{ type: "assistant", timestamp: at, message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", name: "Bash", id: "toolu_busy" }] } }]
+      : state === "background shell" ? [claudeShell, claudeEnd] : [claudeEnd];
+  return records.map(record => `${JSON.stringify(record)}\n`).join("");
+}
+
+/* 17.12: a Viewer restart left another project's builder un-adopted, its
+   owner gone and its turn still running. Recovery stopped it mid-turn once a
+   send's three-minute grace ended. An open turn is now kept with no deadline,
+   across Viewer restarts, until the turn ends; only then is the host stopped
+   and its conversation resumed. */
+test.each(["claude", "codex"] as const)("a %s orphan whose turn is still open is never stopped mid-turn, and is resumed once the turn ends", async engine => {
+  const host = orphanFixtureChild();
+  const ended = orphanFixtureChild();
+  const owner = captureProcessIdentity(ended.pid!);
+  await stopFixtureTree(ended);
+  const hostIdentity = captureProcessIdentity(host.pid!);
+  const fixture = orphanHostFixture(engine, {
+    host: hostIdentity, owner, activeTurnRef: "turn-cut-by-handover", records: orphanTurnRecords(engine, "running"),
+  });
+  const admitted = Date.parse(ORPHAN_ADMITTED_AT);
+  const request = { path: fixture.artifactPath, conversationId: fixture.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
+  try {
+    for (const at of [admitted, admitted + ORPHANED_HOST_IN_FLIGHT_GRACE_MS, admitted + 24 * 60 * 60_000]) {
+      const held = recoverDeadStructuredConversation(request, fixture.dependencies(at));
+      await expect(held).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      await expect(held).rejects.toThrow("turn is still running");
+      expect(processIdentityStatus(hostIdentity)).toBe("alive");
+    }
+    // A second registry handle on the same files stands in for a successor Viewer.
+    const successor = new AgentRegistry(fixture.registry.filename, undefined, undefined, { sqliteMode: "off" });
+    try {
+      await expect(recoverDeadStructuredConversation(request, { ...fixture.dependencies(admitted + 48 * 60 * 60_000), registry: successor }))
+        .rejects.toThrow("turn is still running");
+    } finally { successor.close(); }
+    expect(processIdentityStatus(hostIdentity)).toBe("alive");
+    expect(fixture.spawnCalls()).toBe(0);
+    expect(fixture.registry.readOnlySnapshot().entries[sessionKeyId(fixture.key)]?.structuredHost?.process).toEqual(hostIdentity);
+
+    // The turn ends in the transcript. Nobody reads the orphan's events, so
+    // the registry's marker stays set; it now only earns the ordinary grace.
+    fs.writeFileSync(fixture.artifactPath, orphanTurnRecords(engine, "ended"));
+    const settledAt = admitted + 49 * 60 * 60_000;
+    const graced = recoverDeadStructuredConversation(request, fixture.dependencies(settledAt));
+    await expect(graced).rejects.toThrow("in-flight work (an open turn)");
+    expect(processIdentityStatus(hostIdentity)).toBe("alive");
+
+    const result = await recoverDeadStructuredConversation(request, fixture.dependencies(settledAt + ORPHANED_HOST_IN_FLIGHT_GRACE_MS));
+    expect(result).toMatchObject({ conversationId: fixture.conversation.id, spawned: true });
+    expect(fixture.spawnCalls()).toBe(1);
+    expect(processIdentityStatus(hostIdentity)).toBe("dead");
+  } finally {
+    fixture.registry.close();
+    await stopFixtureTree(host);
+  }
+});
+
+/* A Viewer can die before it records the turn it started, and a recorded turn
+   whose transcript cannot be read whole is never proven closed. Either is kept;
+   an engine that then exits on its own is resumed as an ordinary dead host. */
+test.each(["busy transcript, no recorded turn", "recorded turn, torn transcript"] as const)("an orphan with a %s is kept until its engine exits", async evidence => {
+  const host = orphanFixtureChild();
+  const ended = orphanFixtureChild();
+  const owner = captureProcessIdentity(ended.pid!);
+  await stopFixtureTree(ended);
+  const hostIdentity = captureProcessIdentity(host.pid!);
+  const torn = evidence === "recorded turn, torn transcript";
+  const fixture = orphanHostFixture("claude", {
+    host: hostIdentity, owner, activeTurnRef: torn ? "turn-cut-by-handover" : null,
+    records: torn ? `${orphanTurnRecords("claude", "ended")}{"type":"assistant","message":` : orphanTurnRecords("claude", "running"),
+  });
+  const admitted = Date.parse(ORPHAN_ADMITTED_AT);
+  const request = { path: fixture.artifactPath, conversationId: fixture.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
+  try {
+    const held = recoverDeadStructuredConversation(request, fixture.dependencies(admitted + 24 * 60 * 60_000));
+    await expect(held).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+    await expect(held).rejects.toThrow(torn ? "its transcript cannot be read whole" : "an open turn in its transcript");
+    expect(processIdentityStatus(hostIdentity)).toBe("alive");
+    expect(fixture.spawnCalls()).toBe(0);
+
+    await stopFixtureTree(host);
+    const result = await recoverDeadStructuredConversation(request, fixture.dependencies(admitted + 25 * 60 * 60_000));
+    expect(result).toMatchObject({ conversationId: fixture.conversation.id, spawned: true });
+    expect(fixture.spawnCalls()).toBe(1);
+  } finally {
+    fixture.registry.close();
+    if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host);
+  }
+});
+
+/* The turn read closed, and the orphan wrote again before the first signal:
+   the stop that read it closed may not proceed. */
+test("an orphan whose transcript moves after its turn was read closed is not signalled", async () => {
+  const host = orphanFixtureChild();
+  const ended = orphanFixtureChild();
+  const owner = captureProcessIdentity(ended.pid!);
+  await stopFixtureTree(ended);
+  const identity = captureProcessIdentity(host.pid!);
+  const f = orphanHostFixture("claude", { host: identity, owner, records: orphanTurnRecords("claude", "ended") });
+  try {
+    let moved = false;
+    const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+      recheck: () => {
+        fs.appendFileSync(f.artifactPath, orphanTurnRecords("claude", "running"));
+        moved = true;
+      },
+    });
+    expect(moved).toBeTrue();
+    expect(stop.state).toBe("refused");
+    expect(processIdentityStatus(identity)).toBe("alive");
+    // The next look reads the new work as an open turn and keeps the host.
+    const again = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT) + 60_000, admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+    });
+    expect(again).toMatchObject({ state: "grace" });
+    expect(again.state === "grace" && again.detail).toContain("turn is still running");
+    expect(processIdentityStatus(identity)).toBe("alive");
+  } finally {
+    await stopFixtureTree(host);
+    f.registry.close();
+  }
+});
+
+/* Work in flight after the turn ended (a Claude background shell, or a Codex
+   turn marker its transcript proves stale) keeps the bounded grace. */
 test.each([
   ["claude", "background shell"],
-  ["claude", "busy turn"],
-  ["codex", "busy turn"],
+  ["codex", "stale turn marker"],
 ] as const)("a %s orphan with a %s is held through its grace, then stopped and resumed", async (engine, work) => {
   const host = orphanFixtureChild();
   const ended = orphanFixtureChild();
   const owner = captureProcessIdentity(ended.pid!);
   await stopFixtureTree(ended);
   const hostIdentity = captureProcessIdentity(host.pid!);
-  const shellStarted = {
-    type: "user", timestamp: "2026-07-12T23:59:50.000Z",
-    message: { role: "user", content: [{ tool_use_id: "toolu_orphan_shell", type: "tool_result", content: "Command running in background with ID: orphanshell." }] },
-    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "orphanshell" },
-  };
   const fixture = orphanHostFixture(engine, {
     host: hostIdentity, owner,
-    activeTurnRef: work === "busy turn" ? "turn-cut-by-handover" : null,
-    records: work === "background shell" ? `${JSON.stringify(shellStarted)}\n` : "",
+    activeTurnRef: work === "stale turn marker" ? "turn-cut-by-handover" : null,
+    records: orphanTurnRecords(engine, work === "background shell" ? "background shell" : "ended"),
   });
   const admitted = Date.parse(ORPHAN_ADMITTED_AT);
   const request = { path: fixture.artifactPath, conversationId: fixture.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
@@ -2397,9 +2532,9 @@ test.each([
   }
 });
 
-/* A send queued behind a busy turn before the handover reaches recovery long
-   after its admission. Its grace counts from the first durable observation of
-   the orphan with work in flight, so it never collapses to zero, and the
+/* A send queued before the handover reaches recovery long after its
+   admission. Its grace counts from the first durable observation of the
+   orphan with work in flight, so it never collapses to zero, and the
    recorded observation is what a later call, in this Viewer or its
    successor, reads back. */
 test.each(["claude", "codex"] as const)("a %s orphan first seen long after the send's admission still gets its whole grace", async engine => {
@@ -2408,7 +2543,9 @@ test.each(["claude", "codex"] as const)("a %s orphan first seen long after the s
   const owner = captureProcessIdentity(ended.pid!);
   await stopFixtureTree(ended);
   const hostIdentity = captureProcessIdentity(host.pid!);
-  const fixture = orphanHostFixture(engine, { host: hostIdentity, owner, activeTurnRef: "turn-cut-by-handover" });
+  const fixture = orphanHostFixture(engine, engine === "claude"
+    ? { host: hostIdentity, owner, records: orphanTurnRecords("claude", "background shell") }
+    : { host: hostIdentity, owner, activeTurnRef: "turn-cut-by-handover", records: orphanTurnRecords("codex", "ended") });
   const firstSeen = Date.parse(ORPHAN_ADMITTED_AT) + 10 * 60_000;
   const until = new Date(firstSeen + ORPHANED_HOST_IN_FLIGHT_GRACE_MS).toISOString();
   const request = { path: fixture.artifactPath, conversationId: fixture.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
