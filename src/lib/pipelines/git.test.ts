@@ -12,7 +12,7 @@ import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
 import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
+import { setPublicationRoleMemoryWaitMsForTests, appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
@@ -21,6 +21,7 @@ import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { shortId } from "@/lib/shortIds";
 import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
+import * as roleStore from "@/lib/memory/roleStore";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
 import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
 import * as admission from "../runtime/gateAdmissionLauncher";
@@ -3215,8 +3216,74 @@ store.leaveLessons({ request: ${JSON.stringify(request)}, source: { ...${JSON.st
     expect(result.ok).toBe(false);
     expect(JSON.stringify(result)).toContain("role memory could not be read");
     expect(JSON.stringify(result)).not.toContain("empty or missing input");
+    // A damaged store is no transient refusal: nothing retries it automatically.
+    expect(result).not.toHaveProperty("outcome");
+    expect(recoverablePublication(result as never)).toBe(false);
     expect((await box.originHead())).toBe("");
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
+/* Reading the learned rules takes the state database's write lock without a
+   busy timeout, so any other state writer refused it at once and the lane
+   parked for a person. Another connection's open write transaction is that
+   writer here. It is held only around each read, as a short writer would be,
+   so the publication's own pipeline writes are not what it measures. */
+function busyRoleMemory(refusals: number) {
+  const realRead = roleStore.lessonPublicationEnv;
+  // Opens the role memory store first, so the held lock is the only refusal.
+  realRead();
+  let refused = 0;
+  const read = spyOn(roleStore, "lessonPublicationEnv").mockImplementation(() => {
+    if (refused >= refusals) return realRead();
+    const holder = new Database(path.join(publicationState, "state.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
+    try { return realRead(); } catch (error) { refused++; throw error; }
+    finally { holder.exec("ROLLBACK"); holder.close(); }
+  });
+  return { refused: () => refused, restore: () => read.mockRestore() };
+}
+
+test("publication waits for a role memory store another writer holds briefly, then pushes", async () => {
+  const box = await publishSandbox();
+  const busy = busyRoleMemory(3);
+  setPublicationRoleMemoryWaitMsForTests(20_000);
+  try {
+    const head = await box.commit("accepted.txt", "accepted\n");
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
+    expect(busy.refused()).toBe(3);
+    expect(result).toMatchObject({ ok: true, remote: "published", sha: head });
+    expect(await box.originHead()).toBe(head);
+  } finally {
+    busy.restore();
+    setPublicationRoleMemoryWaitMsForTests(undefined);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a role memory store still busy past the wait is a retryable push that did not land, and the retry pushes", async () => {
+  const box = await publishSandbox();
+  const busy = busyRoleMemory(Number.POSITIVE_INFINITY);
+  setPublicationRoleMemoryWaitMsForTests(300);
+  try {
+    const head = await box.commit("accepted.txt", "accepted\n");
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
+    expect(busy.refused()).toBeGreaterThan(1);
+    expect(result).toMatchObject({ ok: false, outcome: "not-landed",
+      failure: { step: "reading role memory for the publication privacy gate", code: 75, roleMemoryBusy: true } });
+    expect(result.ok ? "" : result.error).toContain("role memory could not be read");
+    expect(result.ok ? "" : result.error).toEndWith("cause: store-busy");
+    expect(recoverablePublication(result as never)).toBe(true);
+    expect(await box.originHead()).toBe("");
+
+    busy.restore();
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: head }))
+      .toMatchObject({ ok: true, remote: "published", sha: head });
+    expect(await box.originHead()).toBe(head);
+  } finally {
+    busy.restore();
+    setPublicationRoleMemoryWaitMsForTests(undefined);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
 }, 60_000);
 
 test.each(["update", "revert"])("stage reconciliation retains accepted history followed by a builder %s", async (operation) => {

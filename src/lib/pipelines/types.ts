@@ -1139,6 +1139,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** Role memory stayed busy under another state writer through the
+      publisher's bounded wait, so the privacy gate's learned-rule values were
+      never read and nothing was sent. Retried like any other unfinished push. */
+  roleMemoryBusy?: true;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
