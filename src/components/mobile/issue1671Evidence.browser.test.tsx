@@ -1619,7 +1619,7 @@ browserTest("onboarding v2 roles step on a phone: one row per role and the More 
   type Stored = { roles: Array<{ id: string; config: { engine: string }; variants?: Record<string, { engine: string }>; shipped: { config: { engine: string }; variants?: Record<string, { engine: string }> } }> };
   /* Every row of the mapping as the store holds it now, with the engine it ships on. */
   const stored = async () => {
-    const body = await (await roles.GET()).json() as Stored;
+    const body = await (await roles.GET(new NextRequest("http://127.0.0.1/api/roles"))).json() as Stored;
     return MAPPING_GROUPS.flatMap((group) => group.rows).map((row) => {
       const role = body.roles.find((entry) => entry.id === row.roleId)!;
       return { id: rowId(row), engine: (row.variant ? role.variants![row.variant]! : role.config).engine, shipped: (row.variant ? role.shipped.variants![row.variant]! : role.shipped.config).engine };

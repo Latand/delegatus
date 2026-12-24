@@ -55,8 +55,8 @@ function catalog(snapshot: RoleRegistrySnapshot) {
 const projectOf = (value: unknown): string | null => typeof value === "string" && value.trim() && value.trim().length <= 256 ? value.trim() : null;
 
 /** The machine's mapping, or with `?project=` the one that project's launches read. */
-export async function GET(req?: NextRequest): Promise<NextResponse> {
-  const named = req?.nextUrl.searchParams.get("project") ?? null;
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  const named = req.nextUrl.searchParams.get("project");
   const project = projectOf(named);
   if (named !== null && !project) return NextResponse.json({ error: "project is required" }, { status: 400 });
   return NextResponse.json(await waitForStateLock("roles.read", () => catalog(loadRoleRegistrySnapshotOrDefaults(project ?? ""))));

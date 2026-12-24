@@ -20,6 +20,7 @@ const { GET, PUT } = await import("./route");
 
 type Catalog = { schemaVersion: number; roles: { id: string; promptScaffold: string; promptPreview: string; config: { engine: string; model: string; effort: string }; variants?: Record<string, { engine: string; model: string; effort: string }>; shipped: { config: unknown; promptScaffold?: string; variants?: unknown } }[] };
 const file = path.join(sandbox, "role-presets.json");
+const getRoles = () => GET(new NextRequest("http://127.0.0.1/api/roles"));
 const put = (body: unknown) => PUT(new NextRequest("http://127.0.0.1/api/roles", {
   method: "PUT",
   headers: { host: "127.0.0.1", "content-type": "application/json" },
@@ -32,7 +33,7 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
   const { ENGINE_MODELS } = await import("@/lib/agent/models");
   const { effortScale } = await import("@/lib/agent/efforts");
   const { resolveSpawnRole } = await import("@/lib/roles/registry");
-  const catalog = await (await GET()).json() as Catalog & { launchChoices: { engine: "claude" | "codex" | "antigravity"; models: { id: string; efforts: string[] }[] }[] };
+  const catalog = await (await getRoles()).json() as Catalog & { launchChoices: { engine: "claude" | "codex" | "antigravity"; models: { id: string; efforts: string[] }[] }[] };
   expect(catalog.launchChoices.map(c => c.engine)).toEqual(["claude", "codex", "antigravity"]);
   for (const choice of catalog.launchChoices) {
     expect(choice.models.map(m => m.id)).toEqual(ENGINE_MODELS[choice.engine].map(m => m.id));
@@ -62,7 +63,7 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
 });
 
 test("roles route returns all merged role definitions with scaffold previews and shipped runtimes", async () => {
-  const body = await (await GET()).json() as Catalog;
+  const body = await (await getRoles()).json() as Catalog;
   expect(body.schemaVersion).toBe(6);
   expect(body.roles.map((role) => role.id)).toEqual([
     "orchestrator", "legatus", "reviewer", "verifier", "builder", "architect",
@@ -92,7 +93,7 @@ test("roles route returns all merged role definitions with scaffold previews and
 test("GET answers the rows a retirement reset, and a write to the row clears it", async () => {
   const from = { engine: "claude" as const, model: "opus", effort: "xhigh" };
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, overrides: {}, retirements: { "2026-09-builder-frontend-opus-xhigh": { at: "2026-09-27T08:00:00.000Z", reset: { row: "builder:frontend", from } } } }));
-  const before = await (await GET()).json() as { resets: unknown[] };
+  const before = await (await getRoles()).json() as { resets: unknown[] };
   expect(before.resets).toEqual([{ id: "2026-09-builder-frontend-opus-xhigh", row: "builder:frontend", from, at: "2026-09-27T08:00:00.000Z" }]);
   const restored = await put({ overrides: { builder: { variants: { frontend: from } } } });
   expect(restored.status).toBe(200);
@@ -130,7 +131,7 @@ test("PUT admits Sonnet 5.5 on the verifier and the size=trivial reviewer", asyn
 
 test("GET marks a malformed registry degraded while showing the shipped catalog", async () => {
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 99 }));
-  const body = await (await GET()).json() as Catalog & { revision: string; health: { state: string; reason?: string } };
+  const body = await (await getRoles()).json() as Catalog & { revision: string; health: { state: string; reason?: string } };
   expect(body.health).toEqual({ state: "degraded", reason: "preset unavailable" });
   expect(body.revision).toMatch(/^roles-1-/);
   expect(body.roles.find((role) => role.id === "builder")?.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
@@ -163,7 +164,7 @@ test("PUT maps a role and a builder variant, keeps a scaffold override, and answ
 });
 
 test("PUT refuses a stale catalog revision before it writes a newer mapping", async () => {
-  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
   const first = await put({
     expectedRevision: initial.revision,
     overrides: { builder: { variants: { frontend: { engine: "claude", model: "sonnet", effort: "high" } } } },
@@ -202,7 +203,7 @@ test("PUT restores a role's shipped prompt text and refuses to set one", async (
     deployer: { promptScaffold: "An install's own deployer text." },
     architect: { promptScaffold: "mine {{mode}}", config: { engine: "claude", model: "fable", effort: "high" } },
   } }));
-  const before = await (await GET()).json() as Catalog;
+  const before = await (await getRoles()).json() as Catalog;
   const deployer = before.roles.find((role) => role.id === "deployer")!;
   expect(deployer.promptScaffold).toBe("An install's own deployer text.");
   expect(deployer.shipped.promptScaffold).not.toBe(deployer.promptScaffold);
@@ -249,7 +250,7 @@ const auditLines = () => fs.existsSync(auditFile())
 const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
 
 test("PUT appends one audit record for the operator's write with each row's before and after", async () => {
-  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
   const shipped = initial.roles.find((role) => role.id === "builder")!.config;
   const sonnet = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
   const response = await put({ expectedRevision: initial.revision, overrides: { builder: { config: sonnet } } });
@@ -270,20 +271,20 @@ test("PUT appends one audit record for the operator's write with each row's befo
 });
 
 test("PUT refuses a write whose audit record cannot be stored and leaves the mapping as it was", async () => {
-  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
   fs.mkdirSync(auditFile());
   const refused = await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } });
   expect(refused.status).toBe(503);
   expect(await refused.json()).toMatchObject({ code: "role_presets_audit_unavailable" });
   expect(hasRoleOverrides()).toBe(false);
-  expect((await (await GET()).json() as { revision: string }).revision).toBe(initial.revision);
+  expect((await (await getRoles()).json() as { revision: string }).revision).toBe(initial.revision);
   fs.rmSync(auditFile(), { recursive: true });
   expect((await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } })).status).toBe(200);
   expect(auditLines()).toHaveLength(1);
 });
 
 test("PUT refuses a move onto Antigravity that is not confirmed row by row, and stores nothing", async () => {
-  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
   const patch = { overrides: { builder: { config: AGY, variants: { frontend: AGY } } } };
   const unconfirmed = await put(patch);
   expect(unconfirmed.status).toBe(428);
@@ -296,7 +297,7 @@ test("PUT refuses a move onto Antigravity that is not confirmed row by row, and 
   expect((await put({ ...patch, confirmAntigravity: "builder" })).status).toBe(400);
   expect((await put({ ...patch, confirmAntigravity: [7] })).status).toBe(400);
   expect(hasRoleOverrides()).toBe(false);
-  expect((await (await GET()).json() as { revision: string }).revision).toBe(initial.revision);
+  expect((await (await getRoles()).json() as { revision: string }).revision).toBe(initial.revision);
   expect(auditLines()).toEqual([]);
 
   const confirmed = await put({ ...patch, confirmAntigravity: ["builder", "builder:frontend"] });

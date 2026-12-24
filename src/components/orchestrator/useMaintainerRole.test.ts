@@ -22,7 +22,7 @@ beforeEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }); fs.mkdi
 const { GET, PUT } = await import("@/app/api/roles/route");
 
 async function served(): Promise<{ choices: LaunchChoice[]; maintainer: { engine: "claude" | "codex"; model: string; effort: string } }> {
-  const body = await (await GET()).json() as { launchChoices: LaunchChoice[]; roles: { id: string; config: { engine: "claude" | "codex"; model: string; effort: string } }[] };
+  const body = await (await GET(new NextRequest("http://127.0.0.1/api/roles"))).json() as { launchChoices: LaunchChoice[]; roles: { id: string; config: { engine: "claude" | "codex"; model: string; effort: string } }[] };
   return { choices: body.launchChoices, maintainer: body.roles.find((role) => role.id === "maintainer")!.config };
 }
 
