@@ -876,6 +876,18 @@ interface BrowserPhaseResult {
   browserStartupError?: CandidateBrowserStartupError;
 }
 
+/** One read of the learned rules window. A failure names the read, its status and what the server said stopped it. */
+export async function readRulesWindow<T>(baseUrl: string, query: string): Promise<T> {
+  const started = performance.now();
+  try {
+    const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}&${query}`, { signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    return await response.json() as T;
+  } catch (error) {
+    throw new Error(`rules-window read ${query} failed after ${Math.round(performance.now() - started)}ms: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /**
  * The candidate's own production build (`next start` from the image's `.next`)
  * over the registry the release phases left, opened in eight browser views
@@ -928,11 +940,7 @@ async function browserPhase(input: {
           const started = performance.now();
           const rulesStartedAt = Date.now();
           // The window's own reads: the levels, then every level it can open.
-          const read = async <T>(query: string) => {
-            const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}&${query}`, { signal: AbortSignal.timeout(60_000) });
-            if (!response.ok) throw new Error(`rules-window read answered ${response.status}`);
-            return await response.json() as T;
-          };
+          const read = <T>(query: string) => readRulesWindow<T>(baseUrl, query);
           const body = await read<{ scopes: { scope: string; revision: number }[]; curation: { passes: unknown[] } }>("panel=overview");
           if (body.scopes.filter(scope => scope.revision > 0).length !== 100 || body.curation.passes.length !== 50) throw new Error("rules-window history view was incomplete");
           for (const { scope } of body.scopes) await read(`panel=active&target=${encodeURIComponent(scope)}`);

@@ -11,7 +11,7 @@ import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeR
 import { pendingCorrection, scopeChars } from "./roleConsolidate";
 import { ruleVersionView, ruleViewDetails } from "./roleStore";
 import { ruleWordingHash } from "./roleViewSource";
-import { ROLE_MEMORY_BOUND, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
+import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { SWARM_ROLE_BOUND, SWARM_ROLE_IDS, swarmRulesForRole, swarmScope } from "./swarmPack";
 
@@ -536,7 +536,9 @@ export async function readRoleMemoryPanel(project: string, query: PanelQuery): P
   if (reads.size >= MAX_PENDING) throw new Error("Role memory panel is busy");
   const work = async () => {
     try {
-      await yieldToRuntime(AbortSignal.timeout(5000));
+      // One turn admits the read. After a stall an expired timer runs before
+      // that turn, so a short limit would cancel reads that are ready to go.
+      await yieldToRuntime(AbortSignal.timeout(ROLE_READ_WAIT_MS));
       if (statePath("state.sqlite") !== file || digest(projectAliasKeys(project)) !== familyStamp) {
         throw new Error("Role memory project identity changed during admission");
       }

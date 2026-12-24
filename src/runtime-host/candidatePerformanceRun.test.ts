@@ -239,3 +239,16 @@ test.skipIf(!served)("a production server held under the browser views is refuse
   expect(report.log?.some((line) => line.startsWith("induced: held the production server's event loop for 800ms"))).toBe(true);
   expectEvidenceIntact(report);
 }, 600_000);
+
+test("a failed rules-window read names the read, its status and the server's error", async () => {
+  const { readRulesWindow } = await import("./candidatePerformanceRun");
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => new URL(request.url).searchParams.get("panel") === "overview"
+    ? Response.json({ scopes: [] }) : Response.json({ error: "unavailable", reason: "curation status read timed out" }, { status: 503 }) });
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    expect(await readRulesWindow<{ scopes: unknown[] }>(base, "panel=overview")).toEqual({ scopes: [] });
+    await expect(readRulesWindow(base, "panel=schedule")).rejects
+      .toThrow(/^rules-window read panel=schedule failed after \d+ms: answered 503: .*curation status read timed out/);
+  } finally { await server.stop(true); }
+  await expect(readRulesWindow(base, "panel=schedule")).rejects.toThrow(/^rules-window read panel=schedule failed after \d+ms: /);
+});

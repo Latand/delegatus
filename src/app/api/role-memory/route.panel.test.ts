@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +12,7 @@ import { claimPass, patchPass } from "@/lib/memory/curation/store";
 import { ROLE_PANEL_BYTES, ROLE_PANEL_RULE_IDS, type PanelActivePage, type PanelLocatedRule, type PanelPage, type PanelRule, type PanelVersion, type RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import { deleteRule, leaveLessons, projectView, recordLessonRequest, revertRule, roleMemoryCollection } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule, RoleMemoryScopeRow } from "@/lib/memory/roleTypes";
+import * as cooperative from "@/lib/cooperative";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { readAttribution } from "@/lib/readAttribution";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
@@ -383,4 +384,72 @@ test("the next pass has its own read, which takes no target or cursor", async ()
   expect(Object.keys(answer)).toEqual(["nextAt"]);
   expect((await panel("schedule", SCOPE)).status).toBe(400);
   expect((await panel("schedule", "", "abc")).status).toBe(400);
+});
+
+/** One level with a history long enough that the schedule read has to yield. */
+function longHistory() {
+  const memory = roleMemoryCollection(true)!;
+  memory.boundedPatch(2, tx => {
+    tx.put(rule(1));
+    tx.put({ ...scope(SCOPE, [id(1)]), revision: 1024,
+      history: range(1024, 1).map(revision => ({ revision, at: AT, by: "agent" as const, added: [id(1)], merged: [], archived: [] })) });
+  });
+  return memory;
+}
+const reasonOf = async (response: Response) => [response.status, (await response.json() as { reason?: string }).reason];
+
+test("the next pass is read while the loop is held between slices and every turn writes a rule", async () => {
+  const memory = longHistory();
+  let now = 0, turns = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  const original = cooperative.yieldToRuntime;
+  /* Other work holds each turn for two seconds, and an agent leaves a rule in it. */
+  const busy = spyOn(cooperative, "yieldToRuntime").mockImplementation(async () => {
+    await original(); turns++; now += 2_000;
+    memory.boundedPatch(2, tx => {
+      const row = tx.get("s:" + SCOPE) as RoleMemoryScopeRow;
+      tx.put({ ...row, revision: row.revision + 1, history: [...row.history, { revision: row.revision + 1, at: AT, by: "agent", added: [id(1)], merged: [], archived: [] }] });
+    });
+  });
+  try { expect((await json<{ nextAt: string | null }>(await panel("schedule"))).nextAt).toMatch(/^\d{4}-.*Z$/); }
+  finally { busy.mockRestore(); clock.mockRestore(); }
+  expect(now).toBeGreaterThan(5_000);
+  // One pass over the rows: a turn per slice, no start over.
+  expect(turns).toBeLessThan(15);
+  // The read left no snapshot open behind it.
+  const db = new Database(path.join(root, "state.sqlite"));
+  try { expect(db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get()?.busy).toBe(0); } finally { db.close(); }
+});
+
+test("a next-pass read that cannot finish ends and says why", async () => {
+  longHistory();
+  let now = 0;
+  const original = cooperative.yieldToRuntime;
+  /* Turns that never come soon enough stop it below the window's own minute. */
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  const held = spyOn(cooperative, "yieldToRuntime").mockImplementation(async () => { await original(); now += 46_000; });
+  try {
+    expect(await reasonOf(await panel("schedule"))).toEqual([503, "curation status read timed out"]);
+    expect(now).toBe(46_000);
+    held.mockRestore();
+    /* Its own work stays bounded by five seconds. */
+    now = 0; clock.mockImplementation(() => now += 100);
+    expect(await reasonOf(await panel("schedule"))).toEqual([503, "curation status read timed out"]);
+  } finally { held.mockRestore(); clock.mockRestore(); }
+  expect(now).toBeLessThan(45_000);
+  expect((await panel("schedule")).status).toBe(200);
+});
+
+test("a loop held past five seconds as the pages are asked for cancels none of them", async () => {
+  longHistory();
+  /* The same race at a hundredth of its length: the read's limit and the loop's next turn fall due together. */
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const limits = spyOn(AbortSignal, "timeout").mockImplementation(ms => timeout(ms / 100));
+  try {
+    for (const [kind, target] of [["overview", ""], ["active", SCOPE], ["left", SCOPE], ["passes", ""], ["rule", id(1)], ["versions", id(1)]] as const) for (let round = 0; round < 3; round++) {
+      const answer = panel(kind, target);
+      for (const until = performance.now() + 62; performance.now() < until;) { /* the loop, held */ }
+      expect([kind, (await answer).status]).toEqual([kind, 200]);
+    }
+  } finally { limits.mockRestore(); }
 });

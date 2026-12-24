@@ -12,7 +12,7 @@ import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, 
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
 import { scopeMembershipRows, persistedMergeEndpoint, budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ROLE_MEMORY_BOUND, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
+import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
@@ -584,16 +584,29 @@ export function curationStatus(project: string, now = Date.now(), setting = effe
 export async function curationStatusCooperatively(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), signal?: AbortSignal) {
   return curationReadCooperatively(fence => curationStatusSteps(project, now, setting, undefined, true, fence), signal);
 }
-async function curationReadCooperatively<T>(create: (fence: CurationReadFence) => Generator<null | undefined, T>, signal?: AbortSignal, operation: "memory.curation-status" | "memory.curation-panel" = "memory.curation-status"): Promise<T> {
-  const deadline = performance.now() + 5000;
+/** The time of the next pass, for the rules window. It is an estimate the
+ * window asks for again once the rules moved, so one pass over the rows
+ * answers it: every level as it stood when it was read. Restarting on each
+ * write would never finish while agents keep leaving rules. */
+export async function curationNextAt(project: string, signal?: AbortSignal): Promise<string | null> {
+  const now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project)));
+  return (await curationReadCooperatively(() => curationStatusSteps(project, now, setting), signal, "memory.curation-status", true)).nextAt;
+}
+/** `asRead` accepts rows written during the read, and charges the five seconds
+ * to the read's own slices: turns other work holds count toward the longer
+ * wait limit only. */
+async function curationReadCooperatively<T>(create: (fence: CurationReadFence) => Generator<null | undefined, T>, signal?: AbortSignal, operation: "memory.curation-status" | "memory.curation-panel" = "memory.curation-status", asRead = false): Promise<T> {
+  const deadline = performance.now() + (asRead ? ROLE_READ_WAIT_MS : 5000);
+  let worked = 0;
   const check = () => {
     signal?.throwIfAborted();
-    if (performance.now() >= deadline) throw Error("curation status read timed out");
+    if (performance.now() >= deadline || asRead && worked >= 5000) throw Error("curation status read timed out");
   };
   const slice = <R>(steps: Generator<null | undefined, R>): IteratorResult<null | undefined, R> => withViewerOperation(operation, () => {
     const started = performance.now();
     let next = steps.next(), count = 1;
     while (!next.done && count++ < 256 && performance.now() - started < 8) next = steps.next();
+    if (asRead) worked += performance.now() - started;
     return next;
   });
   const pause = async () => {
@@ -621,6 +634,7 @@ async function curationReadCooperatively<T>(create: (fence: CurationReadFence) =
       for (;;) {
         check(); const next = slice(steps); check();
         if (!next.done) await pause();
+        if (asRead) { if (next.done) return next.value; continue; }
         const observed = statusReadVersion();
         if (fence.changed || observed !== version) {
           if (!await validate(fence)) break;

@@ -10,7 +10,7 @@ Every `GET /api/role-memory?project=<key>` names one bounded page with `panel`. 
 | `versions` | Rule ID | Retained earlier wording that differs from the text in force, newest saved position first. |
 | `rule` | 1 to 24 rule IDs, comma-separated | Each rule found, active or removed, as `{ scope, rule }`. Unknown and foreign ids are left out. |
 | `passes` | Omit | Saved curator receipts by descending claim time and row key. Start with `curation.next` to continue the overview. |
-| `schedule` | Omit | `nextAt`, the time of the next curator pass. This one follows the curator's cooperative status reader, which yields between slices. |
+| `schedule` | Omit | `nextAt`, the time of the next curator pass. This one follows the curator's cooperative status reader, which yields between slices. It passes over the rows once: a level is read from one snapshot, and rules written meanwhile do not restart it. |
 
 Pass a returned cursor as `cursor` with the same project, panel query and target. It can be reused on a canonical alias of that project. A null continuation ends the page sequence. A page can be empty with a continuation when a legacy membership slot lacks a readable row. The first overview also includes the project and machine scopes and, if enabled, public swarm rules, whose pages come from the release. Active counts represent stored membership slots. Earlier text and archive pages retain the existing distinction between versions and rules that left their scopes.
 
@@ -20,7 +20,9 @@ The cursor for active membership or versions becomes invalid when the underlying
 
 `POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading.
 
-SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503.
+SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503 with `reason`, the error's code or text.
+
+A busy event loop delays a read without failing it. A read waits for its turns for up to 45 seconds, below the window's own 60. The `schedule` read may also spend at most five seconds in its own slices of about 8 ms each; turns held by other work do not count toward those five.
 
 ## The rules window
 
