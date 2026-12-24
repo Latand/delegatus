@@ -849,11 +849,13 @@ function bootstrapBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
 
 async function bootstrapResponse(request: Request, afterResponse: AfterFilesResponse): Promise<Response | null> {
   const scope = projectionScopeKey(undefined, true, false);
-  if (projectionCache().has(scope)) return null;
+  const own = projectionScopeKey(undefined, true, false, request.headers.get(BOARD_PROTOCOL_HEADER) === "2");
+  const built = () => projectionCache().has(scope) || projectionCache().has(own);
+  if (built()) return null;
   const bootstrap = boardBootstrap();
   const saved = await bootstrap.read;
   // A normal read may have completed while validation was awaiting disk.
-  if (!saved || projectionCache().has(scope) || currentWriteHealth().state !== "ok") return null;
+  if (!saved || built() || currentWriteHealth().state !== "ok") return null;
   if (!bootstrap.refining) {
     bootstrap.refining = true;
     afterResponse(async () => {
@@ -930,8 +932,8 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   const previousEtag = request.headers.get("if-none-match");
   const summary = url.searchParams.get("view") === "summary";
   const agent = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
-  const board = summary && request.headers.get(BOARD_PROTOCOL_HEADER) === "2";
-  const scopeKey = performanceSpans.sync("files.key", () => projectionScopeKey(pinnedPath, summary, agent, board, hasNotices));
+  const boardAsked = summary && request.headers.get(BOARD_PROTOCOL_HEADER) === "2";
+  const scopeKey = performanceSpans.sync("files.key", () => projectionScopeKey(pinnedPath, summary, agent, boardAsked, hasNotices));
   const waiting = projectionCache().get(scopeKey)?.representation;
   if (!hasNotices && requiredGeneration !== undefined && scan.generation < scan.targetGeneration && previousEtag
     && currentWriteHealth().state === "ok" && waiting && withCurrentWriteHealth(waiting).etag === previousEtag) {
@@ -939,7 +941,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
       status: 304,
       headers: {
         ETag: previousEtag,
-        ...(board ? { [BOARD_PROTOCOL_HEADER]: "2" } : {}),
+        ...(boardAsked ? { [BOARD_PROTOCOL_HEADER]: "2" } : {}),
         vary,
         "server-timing": `files-generation-wait;dur=0.0;desc="generation ${scan.generation} of ${scan.targetGeneration}"`,
       },
@@ -953,15 +955,33 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   /* The persisted body is the operator's. */
   if (!summary && !agent && !hasNotices) warmPersistedProjection(scopeKey, pinnedPath, scan.epoch ?? "0");
   const cached = projectionCache().get(scopeKey)?.representation;
-  const projected: ProjectionResult = filesystemExhausted() && cached
-    ? { representation: cached, cacheStatus: "stale" }
+  /* The startup readers build the operator's plain board first, which ends the
+     saved copy's turn, and a browser's first board-protocol read then waited for
+     a second whole build. It gets the plain board instead, marked stale, while
+     its own is built after the answer; its completion read names a generation
+     and waits for that build. A plain build still running is joined: a second
+     one would only queue behind it. With none running nothing may yield here,
+     or the startup build takes this read's turn in the queue. */
+  const plainScope = projectionScopeKey(undefined, true, false);
+  const first = scopeKey === projectionScopeKey(undefined, true, false, true) && requiredRevision === undefined && requiredGeneration === undefined;
+  const ownCold = () => first && !projectionCache().has(scopeKey);
+  const running = ownCold() && !projectionCache().has(plainScope) ? projectionInflight().get(plainScope) : undefined;
+  if (running) await running.catch(() => undefined);
+  const meanwhile = ownCold() && currentWriteHealth().state === "ok" ? projectionCache().get(plainScope)?.representation : undefined;
+  // The plain body carries no board marker, so the answer must not claim one.
+  const board = boardAsked && !meanwhile;
+  const projected: ProjectionResult = meanwhile || (filesystemExhausted() && cached)
+    ? { representation: (meanwhile ?? cached)!, cacheStatus: "stale" }
     : await projectionFor(scopeKey, keys, request, scan, summary, board, hasNotices ? notices : undefined);
+  if (meanwhile) afterResponse(async () => {
+    await projectionFor(scopeKey, keys, request, scan, true, true).catch(() => undefined);
+  });
   if (hasNotices) {
     const refusal = keysOwnerGate(browser);
     if (refusal) return refusal;
   }
   const refreshed = withCurrentWriteHealth(projected.representation);
-  if (refreshed.etag !== projected.representation.etag && summary && !board) boardHistory().record(scopeKey,
+  if (refreshed.etag !== projected.representation.etag && summary && !boardAsked) boardHistory().record(scopeKey,
     projected.representation.etag, refreshed.etag,
     diffFilesBodies(projected.representation.body, refreshed.body, projected.representation.etag, refreshed.etag));
   projected.representation = refreshed;
