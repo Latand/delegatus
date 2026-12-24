@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { agentRegistry } from "@/lib/agent/registry";
 import { deliveryProgressView } from "@/lib/runtime/deliveryProgressView";
-import { operationConversation, operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
+import { operationConversation, operationText, operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
 import type { OperatorMessageReference } from "@/lib/runtime/operatorMessageState";
 import { requestWorkspaceScope, workspaceConversationResolver, workspaceDenied, workspaceRoute } from "@/lib/team/workspaceRoute";
 
@@ -32,10 +32,21 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
     const owner = operationConversation(registry, record.operationId);
     if (!allowed(record.conversationId) || owner && (owner !== record.conversationId || !allowed(owner))) return workspaceDenied();
   }
+  /* `text=1`: the named operations' full words, for a row whose receipt holds
+     only the journal's summary. Whoever may read the recipient may read them. */
+  const textOnly = params.get("text") === "1" && !keys.length;
+  const texts: { operationId: string; text: string }[] = [];
+  if (textOnly) for (const operationId of new Set(operationIds)) {
+    const owner = operationConversation(registry, operationId);
+    if (!owner) continue;
+    if (!allowed(owner)) return workspaceDenied();
+    const text = operationText(registry, operationId);
+    if (text) texts.push({ operationId, text });
+  }
   const refs: OperatorMessageReference[] = keys.length
     ? keys.map((submissionId, i) => ({ conversationId: conversationIds[0]!, submissionId, operationId: operationIds[i] }))
     : (operationIds.length ? operationIds : view.records.map(r => r.operationId)).map(operationId => ({ operationId }));
-  const operatorMessages = !keys.length && params.get("progressOnly") === "1" ? [] : await operatorMessageDelivery(registry, refs, {
+  const operatorMessages = textOnly || !keys.length && params.get("progressOnly") === "1" ? [] : await operatorMessageDelivery(registry, refs, {
     authorize: async id => allowed(id), poll: params.get("poll") === "1",
   });
   // Membership may change while reading the recipient's transcript. Check
@@ -47,7 +58,7 @@ async function workspaceGET(request: Request): Promise<NextResponse> {
       if (!resolve || [...recipients].some(id => current.access(resolve(id)) === "none")) return workspaceDenied();
     }
   }
-  return NextResponse.json({ ...view, operatorMessages }, { headers: { "cache-control": "private, no-store" } });
+  return NextResponse.json({ ...view, operatorMessages, ...(textOnly ? { texts } : {}) }, { headers: { "cache-control": "private, no-store" } });
 }
 
 export const GET = workspaceRoute("/api/runtime/delivery-progress", workspaceGET);

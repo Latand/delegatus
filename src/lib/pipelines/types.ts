@@ -158,6 +158,8 @@ export type StageFindingSeverity = typeof STAGE_FINDING_SEVERITIES[number];
 export type StageFinding = { severity: StageFindingSeverity | null; text: string };
 
 export type StageVerdict = {
+  /** The final screenshots a passing visual check looked at. */
+  frames?: import("./verdict").RenderedFrame[];
   status: StageVerdictStatus;
   /** Explicit inability to proceed. Prose never classifies this state. */
   blocked?: boolean;
@@ -459,6 +461,10 @@ export type PipelineStageAttempt = {
   runtimeEvidenceSince?: string;
   /** Explicit account policy for the live attempt after an apply-now edit. */
   runtimeAccountPin?: string | null;
+  /** The Claude account an automatic relaunch of this attempt starts on: the
+      account its predecessor was cut or lost on. Claude work never moves to
+      another account by itself (operator decision, 2026-12-19). */
+  claudeAccountKept?: string;
   /** Answer that created this continuation; forces lease-free activation. */
   decisionAnswerId?: string;
   /** Lineage-adopted evidence. Historical attempts never drive the execution cursor. */

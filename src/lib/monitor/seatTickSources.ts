@@ -30,7 +30,8 @@ import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
-import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
+import { readPassState } from "@/lib/maintenance/passLedger";
+import { attemptTempSweepStatus, tempSweepMode, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
 import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
@@ -64,14 +65,17 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
+import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
 import { operatorLocale } from "@/lib/operator/settings";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
 import { diskCleanerSignals } from "@/lib/cleaner/diskReport";
+import { diskCleanerMode } from "@/lib/cleaner/mode";
+import { cleanupAlarmSignals } from "@/lib/maintenance/cleanupAlarm";
+import { worktreeSweepMode } from "@/lib/pipelines/worktreeSweep";
 import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
@@ -89,7 +93,7 @@ import { forgeCacheView } from "@/lib/forge/cache";
 import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
-import type { RuntimeReceiptStatus } from "@/lib/runtime/contracts";
+import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { latestLedgerDeployment, ledgerDeployment, ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { findSeatDeploymentByKey, recoverSeatDeploymentRequests, seatDeploymentsFor, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import {
@@ -567,7 +571,8 @@ export interface SeatTickSources {
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
     reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
     ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4],
+    reportWakes?: Parameters<typeof recoverSeatQuotaFromTick>[5]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -576,7 +581,7 @@ export interface SeatTickSources {
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
   memoryPressure?: () => MemoryPressure | null;
   /** The last temp sweep's stray counts, for the machine line. */
-  tempSweep?: () => ReturnType<typeof tempSweepStatus>;
+  tempSweep?: () => SeatTempSweep | Promise<SeatTempSweep>;
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
@@ -653,7 +658,7 @@ export interface SeatTickSources {
   /** Runs the lifecycle projection over the pipelines before the journal is
       paged, so stage events reach `lane-event` (docs/design/orchestrator-reports.md
       §1.9). Absent: the journal is read as it stands. */
-  refreshLifecycle?: (pipelines: readonly Pipeline[]) => void;
+  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void;
   /** The report log, the project's Bridge reports setting and the operator's
       language (§5.1). Absent: the check keeps no report ledger, as with bridge
       reports off. */
@@ -893,7 +898,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     deployment: (deploymentId) => ledgerDeployment(deploymentId),
     diskPressure: () => readDiskPressure(),
     memoryPressure: () => currentMemoryPressure(),
-    tempSweep: () => tempSweepStatus(),
+    tempSweep: latestTempSweep,
     attemptTempSweep: () => attemptTempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
@@ -930,8 +935,14 @@ export function defaultSeatTickSources(): SeatTickSources {
         () => registry.withdrawHeldDelivery(delivery.id, operationId, reason));
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
-    refreshLifecycle: (pipelines) => {
-      refreshLifecycleJournal({ pipelines: [...pipelines] });
+    refreshLifecycle: (pipelines, deployments) => {
+      let deliveries: LifecycleDelivery[] = [];
+      try {
+        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
+      } catch (error) {
+        console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
+      }
+      refreshLifecycleJournal({ pipelines: [...pipelines], deliveries, deployments });
     },
     reports: {
       log: (project) => withViewerOperation("seat-tick.reports", () => performanceSpans.wait("seat-tick.reports", async () => {
@@ -1716,7 +1727,7 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
-function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
+function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, latest: ReturnType<typeof latestLedgerDeployment>, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
   telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
   /* A Telegram failure a landed wake showed is not raised again, also not to
      a successor seat after rotation, and is recorded on its round. */
@@ -1754,7 +1765,6 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
      had all succeeded (#1262). A signal that says production rolled back is one
      an orchestrator acts on, so it has to be about the deployment that actually
      happened last. */
-  const latest = sources.latestDeployment();
   const last = latest.state === "ok" ? latest.value : null;
   if (last && last.terminal && last.phase !== "succeeded") {
     found.push({ id: "deploy", label: `the last deployment ended ${last.phase}` });
@@ -1791,6 +1801,22 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
       found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
     }
+    /* Agent scopes still holding processes after their agent ended, or holding
+       a runaway number of tasks. A scope no row records has no conversation,
+       so it goes to the seat of the Viewer's own project, as machine signals do. */
+    const machineSeat = viewerOwnProjectKeys().includes(project);
+    const scopes = (Array.isArray(report.leftoverScopes) ? report.leftoverScopes : []).flatMap(leftover => {
+      const conversation = subject(leftover.conversationId);
+      if (!conversation && !(leftover.conversationId === null && machineSeat)) return [];
+      const title = conversation ? `${redactBounded(conversation.generations.at(-1)?.launchProfile.title ?? "agent", 60)} (${conversation.id})` : "no recorded agent";
+      const why = leftover.reason === "task-count" ? "runaway task count" : leftover.reason === "agent-ended" ? "agent exited" : "agent gone";
+      return [`${leftover.unit} ${leftover.tasks} tasks, ${why}: ${title}`];
+    });
+    if (scopes.length > 0) {
+      const more = scopes.length > 3 ? `; and ${scopes.length - 3} more` : "";
+      found.push({ id: "agent-scope-leftovers", actionable: true,
+        label: redactBounded(`agent scopes left running or runaway: ${scopes.slice(0, 3).join("; ")}${more}`, 800) });
+    }
   }
   const stalled = sources.retirementJournal
     ? stalledRetirementClause(sources.retirementJournal(sources.now() - RETIREMENT_STALL_WINDOW_MS))
@@ -1818,17 +1844,55 @@ function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
   try { return sources.memoryPressure?.() ?? null; } catch { return null; }
 }
 
+type SeatTempSweep = Pick<NonNullable<ReturnType<typeof tempSweepStatus>>, "at" | "stray" | "failed" | "failureReason"> | null;
+
+async function latestTempSweep(): Promise<SeatTempSweep> {
+  const { last } = await readPassState("temp");
+  const report = tempSweepStatus();
+  // A helper stopped by the supervisor leaves the preceding report in place.
+  if (!last || last.outcome === "done" || (report && Date.parse(report.at) > Date.parse(last.at))) return report;
+  const fallback = last.outcome === "memory-cap" ? "memory cap exceeded"
+    : last.outcome === "time-cap" ? "time limit exceeded"
+    : last.termination ? `worker ended by ${last.termination}` : report?.failed ? report.failureReason : last.outcome;
+  return { at: last.at, failed: true, failureReason: last.reason?.split("\n", 1)[0]?.trim() || fallback };
+}
+
 /** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
     temp sweep removed from /tmp and /var/tmp, and the minute scratch worker's results. */
-export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | undefined,
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: SeatTempSweep | undefined,
   scratch?: ReturnType<typeof attemptTempSweepStatus>): string | null {
-  if (!pressure && !scratch) return null;
+  if (!pressure && !scratch && !sweep?.failed) return null;
   const stray = sweep?.stray;
   const lines: string[] = [];
   if (pressure) lines.push(memoryPressureLine(pressure));
-  if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
-  if (scratch) lines.push(`Last stage scratch sweep at ${scratch.at}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  if (sweep?.failed) {
+    const reason = sweep.failureReason?.replace(/\s+/g, " ").trim().slice(0, 200) || "unknown error";
+    lines.push(`Last temp sweep failed at ${sweep.at}: ${reason}`);
+  } else if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
+  if (scratch) {
+    const label = `Last stage scratch sweep at ${scratch.at}${scratch.status ? ` (${scratch.status})` : ""}`
+      + (scratch.alarm === "legacy_lock_unproven" ? `, alarm ${scratch.alarm}: a sweep-journal claim of the previous lock protocol has no proof its writer ended; the attempt-temp report names it and its recovery`
+        : scratch.alarm === "sweep_claim_unverifiable" ? `, alarm ${scratch.alarm} (${scratch.alarmReason ?? "unknown"}): a sweep-journal claim could not be verified and every sweep admission waits behind it; the attempt-temp report names it`
+          : "");
+    lines.push(scratch.removed === undefined ? `${label}. Counts unavailable.`
+      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  }
   return lines.join(" ");
+}
+
+/** A cleanup pass that does not work is the Delegatus seat's to fix. An
+    installation without such a seat tells every seat, as it does a low disk. */
+async function cleanupSignals(project: string, sources: SeatTickSources, shown: readonly string[], seat: SeatTickSeatInput | null): Promise<SeatTickSignalInput[]> {
+  const { diskPressure } = sources;
+  if (!diskPressure) return [];
+  const own = viewerOwnProjectKeys();
+  if (!own.includes(project) && own.some(key => sources.seatEverHeld?.(key) ?? true)) return [];
+  const temp = tempSweepMode() === "on";
+  return cleanupAlarmSignals({ shown, seat, pressure: diskPressure, kinds: [
+    ...(worktreeSweepMode() === "on" ? ["worktrees" as const] : []),
+    ...(temp ? ["temp" as const, "attempt-temp" as const, "temporary-data" as const] : []),
+    "release-retention",
+    ...(diskCleanerMode(process.env) === "on" ? ["disk-cleaner" as const] : [])] });
 }
 
 async function diskPressureSignals(sources: SeatTickSources): Promise<SeatTickSignalInput[]> {
@@ -3688,10 +3752,13 @@ async function gatherSeatTickInputWork(
      terminal because it is not in this project's slice would be the same claim
      made about the wrong pipeline. */
   const openPipelineIds = openSeatPipelineIds(hotLanes);
-  /* The projection writes stage, verdict and deploy events into the journal;
+  // Share the ledger read with the latest-deployment signal. Preparing the
+  // ledger ordering twice would scan deployment metadata twice per check.
+  const latest = sources.latestDeployment(undefined, !!sources.refreshLifecycle);
+  /* The projection writes stage, verdict, delivery and deploy events into the journal;
      nothing else runs it on a schedule, so the tick runs it before it reads. */
   try {
-    sources.refreshLifecycle?.(hotLanes);
+    sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
   } catch (error) {
     console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
   }
@@ -3726,8 +3793,8 @@ async function gatherSeatTickInputWork(
 
   await yieldToRuntime();
   const memory = memoryPressureOf(sources);
-  let sweep: ReturnType<typeof tempSweepStatus> = null;
-  try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
+  let sweep: SeatTempSweep = null;
+  try { sweep = await sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
@@ -3754,7 +3821,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, latest, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...await cleanupSignals(canonical, sources, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,
