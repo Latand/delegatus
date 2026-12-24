@@ -318,7 +318,7 @@ test("a row brings its agent into the same reader and focuses it; the board unde
   expect(jump(host, "conversation_verify-2")?.getAttribute("aria-current")).toBeNull();
   /* The one it replaced waits in the park, mounted. */
   expect(readerOf(host, "conversation_verify-2")?.closest(".reader-park")).toBeTruthy();
-  expect(scrolledTo.filter((element) => !element.closest("[data-agent-window]"))).toEqual([]);
+  expect(scrolledTo.filter((element) => !element.closest("[data-agent-window]")).length).toBe(0);
 });
 
 test("opening an agent never widens a column or scrolls the board: the cards keep their geometry", async () => {
