@@ -1,5 +1,5 @@
 import { provisioningStepView } from "./provisioningRecord";
-import { cloudEngine, isCloudRuntime, stageExecution } from "./cloudStage";
+import { cloudEngine, hasCloudDiff, cloudWaitLimit, isCloudRuntime, stageExecution } from "./cloudStage";
 import { hardenedRedact } from "@/lib/view/compactText";
 /**
  * The bounded list projection behind `list_pipelines` (issue #863).
@@ -225,13 +225,27 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
   const execution = stageExecution(stage, attempt);
   if (execution.executionRuntime !== "cloud") return null;
   const cloud = attempt.cloud!;
-  const output = cloud.phase === "completed" && attempt.verdict ? attempt.output?.trim() || null : null;
+  // A settled attempt reads its stage output. One that holds the agent's final
+  // message but was never settled (its collection stopped or has not finished)
+  // reads that stored message instead, flagged as unsettled, so the read does
+  // not hide work that already finished. Earlier phases never expose it.
+  const settled = cloud.phase === "completed" && !!attempt.verdict;
+  const held = !settled && !attempt.report && !attempt.verdict && ["completed", "failed"].includes(cloud.phase) && cloud.result?.output
+    ? hardenedRedact(cloud.result.output).trim() || null : null;
+  const output = settled ? attempt.output?.trim() || null : held;
   const result = attempt.report
     ? (typeof attempt.report.result === "string" ? attempt.report.result : null)
     : clampLine(output, 159);
   return {
     summary: clampChars(attempt.report ? attempt.report.summary : output, summaryLimit),
     result: result !== null && result.length > 160 ? clampChars(result, 159) : result,
+    ...(held ? { resultUnsettled: true as const } : {}),
+    ...(hasCloudDiff(cloud) && !cloud.patch?.applied ? { diffSaved: true as const } : {}),
+    // Tells a running turn from a stuck one while the attempt is unsettled (#4773).
+    ...(cloud.taskId && !attempt.verdict && execution.requestedRuntime === "codex-cloud" ? { remoteTurn: {
+      state: cloud.observed?.state ?? null, readAt: cloud.observed?.at ?? null,
+      limitAt: new Date(cloudWaitLimit(cloud)).toISOString() } } : {}),
+    ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
       model: cloud.model,

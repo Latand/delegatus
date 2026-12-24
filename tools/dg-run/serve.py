@@ -32,8 +32,26 @@ VM_IMAGE_ID = "f3a6b5711f72d446915fc35a9755f2153cb9b57d6958d2452f327a2697f18b51"
 # Only the QEMU memory size changed. The guest kernel, base disk and
 # dependency toolchain are identical to this original cache generation.
 VM_CACHE_GENERATION = "a0c4eb4d59f1cb021de72f2913b4a87a1c578af90105717122295c66abdabd3a"
-def _identity():
-    """Expected short host name and service account, from root-owned runner.json beside this file."""
+# Disk kept free under every admission, and the hours without a job after
+# which a project cache, or a build or package bucket inside one, is removed.
+# With one cache per branch, a 7-day limit filled the runner's disk in two
+# days. runner.json may size both for its disk (`min_free_gib`, `idle_hours`).
+# It may also size the slots and each job's caps for its CPUs and memory:
+# concurrent regular (including --docker) and light jobs, the CPUs and memory
+# of each profile, and the memory a job's admission leaves free beyond its own
+# cap. Each value is (default, lowest, highest); a runner.json without a key
+# keeps its default.
+CAPACITY = {"min_free_gib": (32, 16, 1024), "idle_hours": (6, 1, 720),
+            "regular_slots": (2, 1, 32), "light_slots": (2, 1, 64),
+            "regular_cpus": (6, 1, 256), "regular_memory_gib": (22, 2, 1024),
+            "docker_cpus": (6, 1, 256), "docker_memory_gib": (22, 20, 1024),
+            "light_cpus": (2, 1, 256), "light_memory_gib": (4, 1, 1024),
+            "memory_margin_gib": (4, 0, 1024)}
+DISK_KEYS = {"min_free_gib", "idle_hours"}
+
+
+def _settings():
+    """Host name, service account, sizes and whether slots or memory are sized, from root-owned runner.json beside this file."""
     try:
         cfg = json.loads((Path(__file__).resolve().parent / "runner.json").read_text())
         host, account = cfg["host"], cfg["account"]
@@ -41,17 +59,44 @@ def _identity():
         host = account = None
     if not all(isinstance(v, str) and v.isprintable() and v for v in (host, account)):
         raise SystemExit("dg-run runner has no valid host and account in runner.json")
-    return host, account
+    sizes = {}
+    for name, (default, low, high) in CAPACITY.items():
+        value = cfg.get(name, default)
+        if type(value) is not int or not low <= value <= high:
+            raise SystemExit(f"dg-run runner has an invalid {name} in runner.json, expected a whole number from {low} to {high}")
+        sizes[name] = value
+    return host, account, sizes, any(name in cfg for name in CAPACITY.keys() - DISK_KEYS)
 
 
-HOST, ACCOUNT = _identity()
-MIN_FREE = 32 * 1024**3
-# A project cache, and a build or package bucket inside one, is removed after
-# this many hours without a job. With one cache per branch, a 7-day limit
-# filled the runner's disk in two days.
-IDLE_HOURS = 6
-SLOTS = 2
-LIGHT_SLOTS = 2
+HOST, ACCOUNT, _SIZES, SIZED = _settings()
+MIN_FREE = _SIZES["min_free_gib"] * 1024**3
+IDLE_HOURS = _SIZES["idle_hours"]
+SLOTS = _SIZES["regular_slots"]
+LIGHT_SLOTS = _SIZES["light_slots"]
+# CPUs and memory (GiB) per job profile. The pinned --docker guest image boots
+# QEMU with 18 GiB, so a --docker cap below 20 GiB is refused at import.
+LIMITS = {"regular": (_SIZES["regular_cpus"], _SIZES["regular_memory_gib"]),
+          "docker": (_SIZES["docker_cpus"], _SIZES["docker_memory_gib"]),
+          "light": (_SIZES["light_cpus"], _SIZES["light_memory_gib"])}
+# A job is admitted only while this much memory beyond its own cap is
+# available. The check reads the memory in use at that moment and reserves
+# nothing: jobs admitted close together all count the same free memory, so
+# caps that add up to more than the box has can still overcommit it. A runner
+# whose runner.json sizes no slot, cap or margin checks light jobs only.
+MEMORY_MARGIN = _SIZES["memory_margin_gib"]
+
+
+def profile(image, light):
+    return "light" if light else "docker" if image == VM_MODE else "regular"
+
+
+def memory_floor(name):
+    """Available memory, in bytes, a job of this profile waits for; 0 when it waits for none."""
+    if name != "light" and not SIZED:
+        return 0
+    return (LIMITS[name][1] + MEMORY_MARGIN) * 1024**3
+
+
 PODMAN = "/usr/bin/podman"
 SOURCE = sys.stdin.buffer
 class TimedOutput:
@@ -343,49 +388,74 @@ def waiting_summary(rows, key):
     return counts, own
 
 
-def try_admit(rows, key, job, pool):
-    """Select the oldest eligible request per pool, preserving cache order."""
+def free_slot(pool):
+    """Under dispatch_lock. The lock of one free slot of this pool, or None."""
+    prefix, count = ("small-", LIGHT_SLOTS) if pool == "light" else ("slot-", SLOTS)
+    for n in range(count):
+        slot = lock(prefix + str(n))
+        if slot:
+            return slot
+    return None
+
+
+def try_admit(rows, key, job, pool, floor):
+    """Select the oldest eligible request per pool, preserving cache order.
+
+    A job waits for `floor` bytes of available memory; 0 skips that check.
+    Where regular jobs have that check, an older one with its cache and a slot
+    free holds back younger light jobs: only memory can still delay it, and
+    each light job admitted meanwhile would take some of what it waits for."""
     seen = set()
-    older_ready = False
+    ready = set()
+    pools = {pool, "regular"} if memory_floor("regular") else {pool}
     for _, kind, project, other in rows:
         if other == job:
             break
         if project in seen:
             continue
         seen.add(project)
-        if kind == pool and not older_ready:
+        if kind in pools and kind not in ready:
             held = lock("p-" + project)
             if held:
                 held.close()
-                older_ready = True
+                ready.add(kind)
     else:
         raise ProtocolError("job registration lost")
     if key in seen:
         return None, "cache"
-    if older_ready:
+    if pool in ready:
         return None, "queue"
+    if ready:
+        slot = free_slot("regular")
+        if slot:
+            slot.close()
+            return None, "queue"
     lease = lock("p-" + key)
     if not lease:
         return None, "cache"
     try:
-        if pool == "light" and memory_available() < 8*1024**3:
+        if floor and memory_available() < floor:
             return None, "memory"
-        prefix, count = ("small-", LIGHT_SLOTS) if pool == "light" else ("slot-", SLOTS)
-        for n in range(count):
-            slot = lock(prefix + str(n))
-            if slot:
-                result = lease, slot
-                lease = None
-                return result, None
-        return None, "capacity"
+        slot = free_slot(pool)
+        if not slot:
+            return None, "capacity"
+        result = lease, slot
+        lease = None
+        return result, None
     finally:
         if lease:
             lease.close()
 
 
 @contextlib.contextmanager
-def admission(key, job, pool, announce, budget=3600):
+def admission(key, job, kind, announce, budget=3600):
+    pool = "light" if kind == "light" else "regular"
+    floor = memory_floor(kind)
     with dispatch_lock():
+        # The runner may have started draining since the request arrived. Checked
+        # together with the ticket, no job can appear after a status read that
+        # showed a draining runner with nothing running or queued.
+        draining("run")
         ticket = ROOT/"waiting"/f"{time.monotonic_ns():020d}-{pool}-{key}-{job}"
         record = ticket.open("xb")
         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -400,7 +470,7 @@ def admission(key, job, pool, announce, budget=3600):
                 rows = waiting()
                 if time.monotonic() >= end:
                     break
-                claims, reason = try_admit(rows, key, job, pool)
+                claims, reason = try_admit(rows, key, job, pool, floor)
                 if claims:
                     # The original open file stays locked across the rename,
                     # shutdown of an earlier job and the final cache cleanup.
@@ -413,7 +483,7 @@ def admission(key, job, pool, announce, budget=3600):
                 limit = LIGHT_SLOTS if pool == "light" else SLOTS
                 text = {"cache": "waiting for this project's cache, use a distinct -p NAME for a separate cache",
                         "queue": "waiting for an earlier eligible request",
-                        "memory": "light check waiting for at least 8 GiB available",
+                        "memory": f"{kind} check waiting for at least {floor // 1024**3} GiB available",
                         "capacity": f"waiting for a free {pool} slot, all {limit} busy"}[reason]
                 announce(f"{text}, {pool} queue #{q['position']}, waited {q['seconds']}s, job {job}")
                 shown, last_notice = reason, time.monotonic()
@@ -602,9 +672,10 @@ def command(cfg, job, cache, dst):
     image = cfg["image"]
     light = cfg.get("light", False)
     require(not (image == VM_MODE and light), "VM requires a regular slot")
-    memory = "4g" if light else "22g"
+    cpus, gib = LIMITS[profile(image, light)]
+    memory = f"{gib}g"
     args = [PODMAN, "run", "--rm", "--name", identity(job), "--label", "io.dg-run.job=" + job,
-            "--cgroup-parent=delegatus-agents-work.slice", "--cpus=2" if light else "--cpus=6",
+            "--cgroup-parent=delegatus-agents-work.slice", f"--cpus={cpus}",
             "--memory="+memory, "--memory-swap="+memory, "--pids-limit=512" if light else "--pids-limit=1536",
             "--shm-size=512m" if light else "--shm-size=1g", "--init",
             "--user=0:0", "--security-opt=no-new-privileges", "--cap-drop=all",
@@ -822,6 +893,14 @@ def interrupt(sig, _):
     raise Cancelled()
 
 
+def draining(op):
+    """A runner being moved stops admitting: requests already queued still run, status and upkeep still answer."""
+    flagged = (ROOT / "draining").exists()
+    require(not (flagged and op == "run"),
+            f"{HOST} is draining for a move and admits no new job; send it to another runner with dg-run -r NAME")
+    return flagged
+
+
 def serve():
     os.umask(0o077)
     os.set_blocking(1, False)
@@ -849,6 +928,8 @@ def serve():
     key = req["project"]
     path = ROOT / "cache" / key
     code = 0
+    # Read before status takes dispatch_lock to count jobs, see admission().
+    is_draining = draining(op)
     if op == "status":
         with dispatch_lock():
             counts, queued = waiting_summary(waiting(), key)
@@ -859,12 +940,14 @@ def serve():
         ordinary = len(all_jobs)-small
         info.update(active=active, running_jobs=len(all_jobs), slots=SLOTS+LIGHT_SLOTS,
                     regular_jobs=ordinary, regular_slots=SLOTS, light_jobs=small, light_slots=LIGHT_SLOTS,
-                    cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30)
+                    cache_present=path.is_dir(), free_gib=shutil.disk_usage(ROOT).free // 2**30, draining=is_draining)
         message = (f"{HOST}, regular {ordinary}/{SLOTS}, light {small}/{LIGHT_SLOTS}, {len(active)} for this project, {info['free_gib']} GiB free, "
                    f"project {key[:12]}, cache {'present' if path.is_dir() else 'empty'}")
         if active:
             message += ", active " + ", ".join(active)
         message += f", queued regular {counts['regular']}, light {counts['light']}"
+        if is_draining:
+            message += ", draining: no new jobs"
         for r in queued[:5]:
             message += f", waiting {r['id']} ({r['pool']} #{r['position']}, {r['seconds']}s)"
         message += describe_last(path, key, active, info)
@@ -885,11 +968,11 @@ def serve():
         signal.alarm(0)
         light = req.get("light", False)
         label = "light" if light else "regular"
-        info["profile"] = "docker" if req["image"] == VM_MODE else label
+        info["profile"] = profile(req["image"], light)
         info["queue_timeout"] = req.get("queue_timeout", 3600)
         announce(f"requesting {label} slot for project {key[:12]}, job {info['id']}")
         requested = time.monotonic()
-        with admission(key, info["id"], label, announce, info["queue_timeout"]) as (project_lease, slot):
+        with admission(key, info["id"], info["profile"], announce, info["queue_timeout"]) as (project_lease, slot):
             info["queue_seconds"] = round(time.monotonic() - requested, 3)
             settle_jobs(key)
             code = run(req, sizes, total, info, announce, project_lease, slot)

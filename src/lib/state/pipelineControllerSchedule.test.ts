@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { installPipelineControllerSchedule, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
+import { forgeSelectionPage, installPipelineControllerSchedule, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
 import { initializeStateCollections, SqliteStateCollection } from "./sqliteStateStore";
 
 test.each([100, 50_000])("due selection seeks past the cursor without statistics with %i rows", size => {
@@ -14,7 +14,7 @@ test.each([100, 50_000])("due selection seeks past the cursor without statistics
     );
     CREATE TABLE pipeline_controller_work (row_key TEXT);`);
     installPipelineControllerSchedule(db, process.env.TMPDIR!);
-    const insert = db.query("INSERT INTO pipeline_tick_work VALUES (?, ?, 1, ?, ?, 0)");
+    const insert = db.query("INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) VALUES (?, ?, 1, ?, ?, 0)");
     db.transaction(() => {
       for (let i = 0; i < size; i++) insert.run(`due-${i}`, i, 0, 125);
       insert.run("dirty-peer", size, 1, 0);
@@ -182,4 +182,69 @@ test("provisioning priority is capped per pass and skips parked, excluded, hidde
         .filter(row => row.priority === "provisioning" && never.includes(row.row_key))).toEqual([]);
     }
   } finally { fixture.cleanup(); }
+});
+
+test("a legacy queue preserves cursors, skips clean parked history and wakes on writes, deadlines and grants", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(`CREATE TABLE state_rows(collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT);
+      CREATE TABLE pipeline_controller_work(row_key TEXT);
+      CREATE TABLE pipeline_tick_work(row_key TEXT PRIMARY KEY, row_order INTEGER, generation INTEGER,
+        dirty INTEGER DEFAULT 1, due_at INTEGER DEFAULT 0, attempt_cursor INTEGER DEFAULT 0);
+      INSERT INTO pipeline_tick_work VALUES('parked',1,12,0,500,7)`);
+    installPipelineControllerSchedule(db, process.env.TMPDIR!);
+    expect(selectPipelineTickWork(db, 100, [], 1)[0]).toMatchObject({ generation: 12, attempt_cursor: 7, due_at: 500 });
+    db.exec(`UPDATE pipeline_tick_work SET parked=1;
+      WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<150)
+      INSERT INTO pipeline_tick_work SELECT 'parked-'||i,i,1,0,600,0,1 FROM n`);
+    expect(selectPipelineTickWork(db, 499, [], 4)).toEqual([]);
+    expect(selectPipelineTickWork(db, 499, [], 1, ["parked-100"])[0]?.row_key).toBe("parked-100");
+    expect(selectPipelineTickWork(db, 500, [], 1)[0]?.row_key).toBe("parked");
+    db.exec(`INSERT INTO state_rows VALUES('pipelines','parked',1,2,'{"state":"needs_decision"}')`);
+    expect(selectPipelineTickWork(db, 100, [], 1)[0]).toMatchObject({ row_key: "parked", dirty: 1 });
+    db.exec("INSERT INTO pipeline_tick_work VALUES('running',151,13,0,500,0,0)");
+    expect(selectPipelineTickWork(db, 100, ["parked"], 1)[0]?.row_key).toBe("running");
+    installPipelineControllerSchedule(db, process.env.TMPDIR!);
+    expect(selectPipelineTickWork(db, 499, ["parked","running"], 1)).toEqual([]);
+  } finally { db.close(); }
+});
+
+test("forge indexes page tied orders, include hidden custody and drop withdrawn candidates", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(`CREATE TABLE state_rows(collection TEXT, row_key TEXT, row_order INTEGER, row_revision INTEGER, value_json TEXT);
+      CREATE TABLE pipeline_controller_work(row_key TEXT);`);
+    installPipelineControllerSchedule(db, process.env.TMPDIR!);
+    const insert = db.query("INSERT INTO state_rows VALUES (?, ?, 1, 1, ?)");
+    const add = (id: string, fields: object, collection = "pipelines") =>
+      insert.run(collection, id, JSON.stringify({ state: "paused", ...fields }));
+    for (let i = 0; i < 150; i++) add("parked-" + i, {});
+    for (let i = 10; i < 26; i++) add("closed-" + i, { state: "completed" });
+    add("foreign", { state: "completed", merge: {} }, "other");
+    add("draft", { delivery: { active: true, publish: "enabled", target: { pr: 1 } } });
+    add("hidden", { hiddenAt: "yesterday", merge: { effectUncertain: true } });
+    add("parent", { refreshOf: { pipelineId: "hidden" } });
+    add("pending", { delivery: { pendingPullRequestRefresh: {} } });
+    add("recovery", { merge: { state: "merged", postMergeWatch: {} } });
+    add("task", { finishesTaskIds: ["project"] });
+    const page = (kind: Parameters<typeof forgeSelectionPage>[1], key = "") =>
+      forgeSelectionPage(db, kind, 1, key).map(row => row.row_key);
+    expect(page("admission")).toHaveLength(16);
+    expect(page("admission", "closed-25")).toEqual(["draft", "hidden", "parent", "pending", "recovery"]);
+    expect(page("queue")).toEqual(["hidden", "parent", "recovery"]);
+    expect(page("recovery")).toEqual(["recovery"]);
+    expect(page("finishes")).toEqual(["task"]);
+    db.exec("UPDATE state_rows SET value_json='{}' WHERE row_key='hidden'");
+    expect(page("queue")).toEqual(["parent", "recovery"]);
+    const work = db.query("SELECT * FROM pipeline_tick_work ORDER BY row_key").all();
+    const indexes = db.query<{ name: string }, []>(`SELECT name FROM sqlite_master WHERE type='index'
+      AND (name LIKE 'pipeline_forge_%' OR name='pipeline_tick_fair') ORDER BY name`).all();
+    expect(indexes.length).toBe(6);
+    for (const { name } of indexes) {
+      db.exec(`DROP INDEX ${name}`);
+      installPipelineControllerSchedule(db, process.env.TMPDIR!);
+      expect(db.query("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(name)).toEqual({ name });
+      expect(db.query("SELECT * FROM pipeline_tick_work ORDER BY row_key").all()).toEqual(work);
+    }
+  } finally { db.close(); }
 });

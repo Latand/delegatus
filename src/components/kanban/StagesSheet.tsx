@@ -207,7 +207,7 @@ export function StagesSheet(props: {
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [graph]);
+  }, [graph, pipeline.omitted]);
 
   /* Focus lands on the selected stage's pane; closing hands it back to the board. */
   useLayoutEffect(() => {
@@ -260,6 +260,11 @@ export function StagesSheet(props: {
     </>
   );
 
+  /* The summary carries the stages, their attempts and every conversation
+     reference, so a stage opens and its conversation answers whether the full
+     lane loads, is slow or fails. The fields that need the whole lane (a
+     prompt preview, a stage draft, a report body) read it and carry the
+     loader and the retry at their own place. */
   const body = (
     <>
       {model.showStrip ? (

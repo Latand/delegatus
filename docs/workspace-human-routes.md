@@ -121,7 +121,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/claude/limits` | POST | owner |
 | `/api/accounts/claude/login/[operationId]` | DELETE | owner |
 | `/api/accounts/claude/login/[operationId]/input` | POST | owner |
-| `/api/accounts/claude/policy` | PATCH | owner |
 | `/api/accounts/claude/terminal` | POST | owner |
 | `/api/accounts/cli` | GET | owner |
 | `/api/accounts/codex` | DELETE, POST | owner |
