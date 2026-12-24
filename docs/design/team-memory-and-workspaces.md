@@ -829,7 +829,8 @@ conversation; an id that no store holds counts as out of reach, and an archived
 lane is looked up in the archive. A task's assignment is judged by the project
 of its own conversation (`src/lib/team/conversationProjects.ts`), because the
 lane that put it there may since have closed, been archived or gone, and a
-conversation no record places is withheld. The same reader
+conversation no record places is withheld. A conversation the registry lost is
+placed by the seat it holds. The same reader
 (`conversationReader`) judges every other conversation, lane, task and project
 that a lane, a task, a board row, a flow, a runtime session or a live event
 names: its creator, an author, a parent, a successor, a source, a membership.

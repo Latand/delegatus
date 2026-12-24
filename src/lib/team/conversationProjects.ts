@@ -83,6 +83,8 @@ const WORDS = /[\w-]+/g;
 /** A field's own name, as against a map keyed by what it holds. */
 const PLAIN_FIELD = /^[A-Za-z]+$/;
 const INSTANT = /^\d{4}-\d\d-\d\dT[\d:.]+Z$/;
+/** What an answer across projects says in place of one. */
+const EVERY_PROJECT = "*";
 const PROJECT_KEY = /^(?:(?:repo|dir)-|-)/;
 const CANONICAL_KEY = /^(?:repo|dir)-[0-9a-f]{32}$/;
 
@@ -94,6 +96,8 @@ export interface RecordProjects {
   of(kind: RecordKind, id: string): string | null;
   /** The project of a listed lane or task, whichever the id belongs to. */
   listed(id: string): string | null;
+  /** The project whose seat this conversation holds, by its id or its path. */
+  seated(identity: string): string | null;
   /** Whether a store knows this project key. */
   known(project: string): boolean;
   /** Whether this is the name of a project in reach, or of the project the
@@ -102,7 +106,7 @@ export interface RecordProjects {
 }
 
 /** A reader with no stores beside it knows a record's reference by nothing. */
-const NO_RECORDS: RecordProjects = { of: () => null, listed: () => null, known: () => false, named: () => false };
+const NO_RECORDS: RecordProjects = { of: () => null, listed: () => null, seated: () => null, known: () => false, named: () => false };
 
 /** Whether a value may be the id of a lane or a task. An issue's number, a
     link, a path and a sentence are not. */
@@ -170,7 +174,7 @@ export interface ConversationReader {
 export function conversationReader(reads: (project: string) => boolean, records: RecordProjects = NO_RECORDS): ConversationReader {
   const projects = new Map<string, string | null>();
   const projectOf = (identity: string) => {
-    if (!projects.has(identity)) projects.set(identity, conversationProjectOf(identity));
+    if (!projects.has(identity)) projects.set(identity, conversationProjectOf(identity) ?? records.seated(identity));
     return projects.get(identity)!;
   };
   const opaque = new Map<string, string | null>();
@@ -267,7 +271,7 @@ export function conversationReader(reads: (project: string) => boolean, records:
       /** A project's key or its name. A name is judged by the conversation or
           the key beside it, and one that stands alone by the projects in reach. */
       const projectSeen = (row: Row, field: string, value: string, native: boolean): boolean => {
-        if (reads(value)) return true;
+        if (value === EVERY_PROJECT || reads(value)) return true;
         const beside = PROJECT_FIELD.exec(field)![1]!;
         const conversation = row[beside ? `${beside}ConversationId` : "conversationId"];
         // A name in reach may be the key of another project, never shaped like one.

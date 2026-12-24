@@ -4,6 +4,7 @@ import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store"
 import type { Pipeline } from "@/lib/pipelines/types";
 import { agentRegistry } from "@/lib/agent/registry";
 import { senderProjectNames } from "@/lib/runtime/agentMessageAuthor";
+import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { admissionKeys } from "@/lib/tasks/groupHide";
 import { loadTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -114,10 +115,13 @@ export function workspaceRecordsFor(scope: Scope | null, sources: WorkspaceRecor
     : (kind === "lane" ? lanes().get(id) : null) ?? stored(kind, id);
   const readable = (kind: RecordKind, id: string): boolean => { const project = projectOfRecord(kind, id); return project !== null && reads(project); };
   const readableTask = (id: string): boolean => readable("task", id), readableLane = (id: string): boolean => readable("lane", id);
-  let projects: ReadonlySet<string> | null = null, names: ReadonlySet<string> | null = null;
+  let seats: ReadonlyMap<string, string> | null = null, projects: ReadonlySet<string> | null = null, names: ReadonlySet<string> | null = null;
   const conversations = conversationReader(reads, {
     of: projectOfRecord,
     listed: id => tasks().get(id) ?? lanes().get(id) ?? null,
+    // The registry can lose a conversation whose seat still names it and its project.
+    seated: identity => (seats ??= new Map(activeOrchestratorSeats().flatMap(seat => [seat.conversationId, seat.path]
+      .flatMap(named => named ? [[named, seat.project] as const] : [])))).get(identity) ?? null,
     known: project => (projects ??= new Set([...tasks().values(), ...lanes().values(), ...knownWorkspaceProjects()])).has(project),
     named: (name, own) => (names ??= new Set(scope.projectFilter.allowed.flatMap(project => senderProjectNames(project)))).has(name)
       || own.some(identity => {
