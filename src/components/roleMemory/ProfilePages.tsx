@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
@@ -16,7 +16,7 @@ import type { CommitCounts, LocalProfile } from "@/lib/memory/localProfile/contr
 import { isCrossProjectRoleScope, scopeProject } from "@/lib/memory/roleScopes";
 import descriptor from "../../../bin/memory-profile-format.json";
 import { SCROLL_FADE } from "@/components/scrollFade";
-import { stamp } from "./MemoryProfile";
+import { LinkLine, Status } from "./ruleParts";
 import { PROFILE_FILE, saveProfileFile, useProfileList, type LocalProfileState } from "./useLocalProfile";
 
 /*
@@ -51,32 +51,18 @@ const TONE: Record<Kind, DotTone> = { reading: "off", failed: "warn", owner: "of
 const errorWords = (t: TFunction, code: string | undefined) => t(code === undefined ? "profilePage.error.interrupted" : code === "git_deadline" ? "profilePage.error.deadline"
   : code.startsWith("git_") ? "profilePage.error.git" : code === "memory_changed" ? "profilePage.error.rulesChanged" : "profilePage.error.store");
 
-/** The way in: the profile's name and state, borderless in the window's header, a row of its own under it on a phone. */
-export function ProfileEntry({ profile, mobile, onOpen }: { profile: LocalProfileState; mobile: boolean; onOpen: () => void }) {
-  const { t } = useLocale();
-  const row = useRef<HTMLDivElement>(null);
-  const kind = profileKind(profile);
-  const held = profile.reading.panel?.profile ?? null;
-  const words: MessageKey | null = { reading: null, failed: "profilePage.entry.failed", owner: "profilePage.entry.owner", none: "profilePage.entry.none", creating: "profilePage.entry.creating",
-    /* A pause is the window's own banner, right under this row. */
-    retryable: "profilePage.entry.retryable", unrecorded: "profilePage.entry.unrecorded", memorySource: "profilePage.entry.private", killSwitch: "profilePage.entry.private", local: "profilePage.entry.private" }[kind] as MessageKey | null;
-  const tone = kind === "memorySource" || kind === "killSwitch" ? "off" : TONE[kind];
-  const note: MessageKey = kind === "local" || kind === "memorySource" || kind === "killSwitch" ? held?.dirty ? "profilePage.pop.dirty" : "profilePage.pop.local"
-    : ({ reading: "memoryProfile.reading", failed: "profilePage.failed.title", owner: "profilePage.owner", none: "profilePage.pop.none", creating: "profilePage.creating.title", retryable: "profilePage.retryable", unrecorded: "profilePage.unrecorded" } as const)[kind];
-  const label = t("memoryProfile.profile");
-  return <div ref={row} data-profile-entry={kind} className={`relative flex shrink-0 ${mobile ? "border-b border-border" : "max-w-[52%]"}`}>
-    <button type="button" data-profile-go="panel" onClick={onOpen} title={held?.name}
-      className={`flex min-w-0 flex-1 items-center gap-2 text-left text-ui font-semibold text-secondary hover:bg-sunken active:bg-sunken ${FOCUS} ${mobile ? "min-h-11 px-4" : "min-h-8 rounded-control px-2"}`}>
-      {/* The label starts after the dot's whole target (44 px on a phone), so the two never share a tap. */}
-      <span aria-hidden className={`block h-[7px] shrink-0 ${mobile ? "w-5" : "w-2"}`} />
-      <span data-settings-row-label="" className={`flex min-w-0 ${mobile ? "flex-1" : ""}`}>
-        <span className="min-w-0 truncate">{words ? `${label}: ${held ? held.name : t(words)}` : label}</span>
-        {words && held ? <span className="shrink-0 whitespace-pre">{` · ${t(words)}`}</span> : null}
-      </span>
-      <ChevronRight data-settings-chevron="" className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-    </button>
-    <StatusDot tone={tone} note={t(note)} label={label} layer={DOT_LAYER} anchor={() => row.current} hit={`absolute left-0 justify-start ${mobile ? "top-0 h-11 w-11 pl-4" : "top-1 h-6 w-6 pl-2"}`} />
-  </div>;
+/** The way in, under the rules: what the profile's pages do, and its state where that is worth a word. */
+export function ProfileEntry({ profile, onOpen }: { profile: LocalProfileState; onOpen: () => void }) {
+  const { t } = useLocale(), kind = profileKind(profile);
+  const words: MessageKey | null = kind === "failed" || kind === "creating" || kind === "retryable" || kind === "unrecorded" ? `profilePage.entry.${kind}` : null;
+  return <LinkLine id="profile" data-profile-entry={kind} data-profile-go="panel" onOpen={onOpen} value={words && <Status tone={kind === "creating" ? "off" : "doubt"}>{t(words)}</Status>}>{t("rulesWindow.link.profile")}</LinkLine>;
+}
+
+/** Today's stamps read "today 14:02", older ones the short date and the time. */
+export function stamp(createdAt: string, locale: string, today: string): string {
+  const at = new Date(createdAt), tag = locale === "uk" ? "uk-UA" : "en-US", now = new Date();
+  const time = at.toLocaleTimeString(tag, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return at.toDateString() === now.toDateString() ? `${today} ${time}` : `${at.toLocaleDateString(tag, { day: "numeric", month: "short" })}, ${time}`;
 }
 
 interface FootAction { label: string; onPress: () => void; disabled?: boolean; id: string }

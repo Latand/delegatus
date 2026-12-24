@@ -68,10 +68,13 @@ A busy event loop delays a read without failing it. A read waits for its turns f
 `src/components/roleMemory/projectRules.ts` holds one reading per project for the board's menu row, the phone's project rules row and the window.
 
 - One read is in flight per project. The row and the window it opens share it.
-- The row reads the overview. The window adds the chosen level's active rules through every page, and reads removed rules, earlier texts and further curator passes when their list is opened or scrolled to its end. The next-pass time is read last and gives way to any other read.
+- The row reads the overview, and so does the window's first screen: the total, the roles, the levels with their counts, the week's numbers and the next run all come from it.
+- A level's rules (`rules` for one scope) are read when the level comes into view: one page, and every page once the level is opened whole. For most levels that page is the whole level. A longer level is drawn once what stands out in the project (`only=marked`, then `only=reworded`, read once) is known too, so no row moves later. The size of a level (`active`, first page) is asked for only when its count could fill 80 % of the limit.
+- A page over the list asks for its own reads when it opens and for nothing while it is covered: `changes`, `passes` and `run` in the feed, `rule` for a linked rule or a topic, `versions` for an opened rule that was reworded, `rules` over the removed ones in a search.
 - A list is read again when its level's `revision` or count moved. The new pages replace the drawn ones together, so a refresh never shows half a level. A refused cursor restarts the list and says nothing.
+- A removal, a restored rule and a returned wording are drawn at once in every list and number that holds them. A refused press takes itself back.
 - The last reading of eight projects stays in memory. Reopening the window draws it at once and refreshes behind it.
-- A read that failed names what it was (the levels, this level, removed rules, earlier texts, the linked rule, the topic, earlier passes, the next pass) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
+- A read that failed names what it was (the rules, this level, removed rules, earlier texts, the linked rule, the topic, the feed, a run) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
 
 ## Measured on a retained history
 

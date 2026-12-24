@@ -11463,92 +11463,83 @@ describe("role memory curation: reversible window", () => {
         try {
           await page.evaluate(() => globalThis.dispatchEvent(new CustomEvent("delegatus:open-learned-rules", { detail: { project: "atlas" } })));
           const window = page.locator("[data-rules-window]"); await window.waitFor();
-          /* A level opens beside the list, or on its own screen on a phone; the rules this block drives sit in the builder's two role levels. */
-          const openLevel = async (scope: string) => {
-            if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
-            await page.locator(`[data-rules-window] [data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
+          /* A rule opens where it stands in the list; a removed one opens as a page from the feed. */
+          const shown = "[data-rules-layer]:not([hidden])", back = () => page.locator(`${shown} [data-rules-back]`).click();
+          const openRule = async (id: string) => {
+            const row = page.locator(`[data-learned-rule="${id}"]`); await row.waitFor(); await row.scrollIntoViewIfNeeded();
+            if (await row.getAttribute("data-open") === null) await row.locator("button").first().click();
+            await row.locator("[data-rule-provenance]").waitFor(); return row;
           };
-          await openLevel(role);
-          await page.locator(`[data-learned-rule="${candidate}"]`).waitFor();
-          await page.locator(`[data-learned-rule="${candidate}"] button`).first().click();
-          await page.getByText(translate(lang, "roleMemory.unreviewed"), { exact: false }).waitFor();
-          const candidateRow = page.locator(`[data-learned-rule="${candidate}"]`);
+          const candidateRow = await openRule(candidate);
+          expect(await candidateRow.innerText()).toContain(translate(lang, "rulesWindow.unread"));
           await candidateRow.scrollIntoViewIfNeeded();
-          expect(await candidateRow.innerText()).toContain(translate(lang, "roleMemory.tasks", { count: 3 }));
+          expect(await candidateRow.innerText()).toContain(translate(lang, "rulesWindow.tasks", { count: 3 }));
           const provenance = await candidateRow.evaluate(node => {
-            const meta = node.querySelector<HTMLElement>("[data-rule-provenance]")!;
-            const body = meta.closest("button")!.getBoundingClientRect();
+            const meta = node.querySelector<HTMLElement>("[data-rule-provenance]")!, body = node.getBoundingClientRect();
             const remove = node.querySelector<HTMLElement>("[data-learned-rule-delete]")!.getBoundingClientRect();
             const range = document.createRange(); range.selectNodeContents(meta);
-            return { overflow: meta.parentElement!.scrollWidth - meta.parentElement!.clientWidth,
-              textRects: [...range.getClientRects()].map(rect => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom })),
-              body: { left: body.left, right: body.right, top: body.top, bottom: body.bottom }, removeLeft: remove.left };
+            return { overflow: meta.scrollWidth - meta.clientWidth, textRects: [...range.getClientRects()].map(rect => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom })),
+              body: { left: body.left, right: body.right, top: body.top, bottom: body.bottom }, remove: { left: remove.left, right: remove.right, top: remove.top, bottom: remove.bottom } };
           });
           expect(provenance.overflow).toBeLessThanOrEqual(1);
           expect(provenance.textRects.length).toBeGreaterThan(0);
           for (const rect of provenance.textRects) {
             expect(rect.left).toBeGreaterThanOrEqual(provenance.body.left - 1);
             expect(rect.right).toBeLessThanOrEqual(provenance.body.right + 1);
-            expect(rect.right).toBeLessThanOrEqual(provenance.removeLeft);
             expect(rect.top).toBeGreaterThanOrEqual(provenance.body.top - 1);
             expect(rect.bottom).toBeLessThanOrEqual(provenance.body.bottom + 1);
+            expect(rect.left < provenance.remove.right && rect.right > provenance.remove.left && rect.top < provenance.remove.bottom && rect.bottom > provenance.remove.top).toBe(false);
           }
-          await page.locator('[data-rules-history="role"]').click();
-          const archived = page.locator(`[data-left-rule="${ids[1]}"]`);
-          const author = translate(lang, "roleMemory.revised.agent", { role: translate(lang, "roleMemory.legatus") });
-          const archivedProvenance = archived.locator("[data-rule-provenance]");
-          expect(await archivedProvenance.innerText()).toContain(author);
-          expect(await archivedProvenance.innerText()).toContain(translate(lang, "roleMemory.left.task-specific"));
-          await archived.locator("summary").click();
-          const prior = archived.locator("details li");
-          expect(await prior.innerText()).toContain(translate(lang, "roleMemory.decision.typed"));
-          expect(await prior.innerText()).not.toContain(author);
-          await archived.locator("summary").click();
-          const archiveGeometry = await archivedProvenance.evaluate(node => {
-            const row = node.closest("li")!;
-            const restore = row.querySelector("button[data-left-rule-restore]")!.getBoundingClientRect();
-            const range = document.createRange(); range.selectNodeContents(node);
-            return { overflow: node.scrollWidth - node.clientWidth, textRight: Math.max(...[...range.getClientRects()].map(rect => rect.right)), restoreLeft: restore.left };
-          });
+          /* The removed rule: who wrote the wording it left with, why it left, and an earlier wording under its own author. */
+          await page.locator("[data-rules-week-removed]").click();
+          await page.locator(`${shown} [data-curation-pass="${pass.id}"] > button`).click();
+          await page.locator(`${shown} [data-run-rule="${ids[1]}"]`).click();
+          const archived = page.locator(`[data-rule-page="${ids[1]}"]`); await archived.waitFor();
+          expect(await archived.locator("[data-rule-gone]").innerText()).toContain(translate(lang, "rulesWindow.reason.task-specific"));
+          const author = translate(lang, "roleMemory.legatus");
+          await archived.locator("[data-rule-versions]").waitFor();
+          const life = archived.locator("[data-rule-versions] li"); await life.nth(1).waitFor();
+          expect(await life.count()).toBe(2);
+          expect(await life.nth(0).innerText()).toContain(author);
+          expect(await life.nth(1).innerText()).not.toContain(author);
+          expect(await life.nth(1).innerText()).toContain(translate(lang, "rulesWindow.you"));
+          const archiveGeometry = await archived.evaluate(node => ({ overflow: node.scrollWidth - node.clientWidth, textRight: Math.max(...(() => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].map(rect => rect.right); })()), right: node.getBoundingClientRect().right }));
           expect(archiveGeometry.overflow).toBeLessThanOrEqual(1);
-          expect(archiveGeometry.textRight).toBeLessThanOrEqual(archiveGeometry.restoreLeft);
-          await page.locator("[data-curation-history] summary").click();
-          await page.locator(`[data-curation-undo="${pass.id}"]`).waitFor();
-          const geometry = await window.evaluate(node => ({ width: node.getBoundingClientRect().width, overflow: node.scrollWidth - node.clientWidth, sections: [...node.querySelectorAll('[data-rules-section]')].map(section => ({ kind: section.getAttribute('data-rules-section'), overflow: section.scrollWidth - section.clientWidth })) }));
+          expect(archiveGeometry.textRight).toBeLessThanOrEqual(archiveGeometry.right + 1);
+          const archiveFrame = `variant-1-${width}-${lang}-${scheme}-archive.png`; await page.screenshot({ path: path.join(out, archiveFrame) });
+          await back();
+          await page.locator(`${shown} [data-curation-undo="${pass.id}"]`).waitFor();
+          const geometry = await window.evaluate(node => ({ width: node.getBoundingClientRect().width, overflow: node.scrollWidth - node.clientWidth, sections: [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller]")].map(section => ({ kind: section.getAttribute("data-rules-scroller"), overflow: section.scrollWidth - section.clientWidth })) }));
           expect(geometry.overflow).toBeLessThanOrEqual(1); for (const section of geometry.sections) expect(section.overflow).toBeLessThanOrEqual(1);
           const frame = `variant-1-${width}-${lang}-${scheme}-history.png`; await page.screenshot({ path: path.join(out, frame) });
-          await page.locator(`[data-left-rule-restore="${ids[1]}"]`).scrollIntoViewIfNeeded();
-          const archiveFrame = `variant-1-${width}-${lang}-${scheme}-archive.png`; await page.screenshot({ path: path.join(out, archiveFrame) });
+          await back();
           /* The rule the curator moved sits in the every-project level, with its earlier text and its return. */
-          await openLevel(every);
-          await page.locator(`[data-learned-rule="${ids[0]}"] button`).first().click();
-          await page.locator(`[data-rule-versions="${ids[0]}"] summary`).click();
-          const version = page.locator("[data-rule-revert]").first(); await version.waitFor();
-          await version.click(); await page.waitForFunction(({ id, text }) => document.querySelector(`[data-learned-rule="${id}"]`)?.textContent?.includes(text), { id: ids[0], text: texts[0] });
-          await openLevel(role);
-          /* A level draws its history closed when it is chosen again. */
-          if (!await page.locator(`[data-left-rule-restore="${ids[1]}"]`).count()) await page.locator('[data-rules-history="role"]').click();
-          await page.locator(`[data-left-rule-restore="${ids[1]}"]`).click(); await page.locator(`[data-learned-rule="${ids[1]}"]`).waitFor();
-          await page.locator(`[data-curation-undo="${pass.id}"]`).click();
+          expect(await page.locator(`[data-rules-level="${every}"] [data-learned-rule="${ids[0]}"]`).count()).toBe(1);
+          const moved = await openRule(ids[0]!);
+          await moved.locator("[data-rule-wording]:not(:disabled)").first().click();
+          await moved.locator("[data-rule-revert]").first().click();
+          await page.waitForFunction(({ id, text }) => document.querySelector(`[data-learned-rule="${id}"] > button`)?.textContent?.includes(text), { id: ids[0], text: texts[0] });
+          await page.locator("[data-rules-week-removed]").click();
+          await page.locator(`${shown} [data-curation-pass="${pass.id}"] > button`).waitFor();
+          if (!await page.locator(`${shown} [data-run-rule="${ids[1]}"]`).count()) await page.locator(`${shown} [data-curation-pass="${pass.id}"] > button`).click();
+          await page.locator(`${shown} [data-run-rule="${ids[1]}"]`).click();
+          await page.locator(`${shown} [data-left-rule-restore="${ids[1]}"]`).click(); await page.locator(`${shown} [data-learned-rule-delete="${ids[1]}"]`).waitFor();
+          await back();
+          if (!await page.locator(`${shown} [data-curation-undo="${pass.id}"]`).count()) await page.locator(`${shown} [data-curation-pass="${pass.id}"] > button`).click();
+          await page.locator(`${shown} [data-curation-undo="${pass.id}"]`).click();
           await page.locator("[data-curation-skipped]").waitFor();
-          expect(await page.locator(`[data-learned-rule="${candidate}"]`).count()).toBe(1);
-          expect(await page.locator(`[data-curation-undo="${pass.id}"]`).isDisabled()).toBe(true);
-          /* The skipped note counts what it left and names no rule id; the rule just returned offers no Return for the text already in force. */
-          const skipped = await page.locator("[data-curation-skipped]").first().innerText();
-          expect(skipped).toBe(translate(lang, "roleMemory.pass.skipped", { count: 2 }));
-          expect(await page.locator("[data-curation-pass]").first().innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
-          /* The undo skipped the later writes, so the rule sits in whichever level the pass left it: open that one. */
-          await openLevel(await page.evaluate(async (id) => ((await (await fetch(`/api/role-memory?project=atlas&panel=rule&target=${id}`)).json()).items as { scope: string }[])[0]!.scope, ids[0]!));
-          const returned = page.locator(`[data-learned-rule="${ids[0]}"]`);
-          if (!await returned.locator(`[data-rule-versions="${ids[0]}"]`).count()) await returned.locator("button").first().click();
-          const earlier = returned.locator(`[data-rule-versions="${ids[0]}"] li`);
-          if (!await returned.locator(`[data-rule-versions="${ids[0]}"][open]`).count()) await returned.locator(`[data-rule-versions="${ids[0]}"] summary`).click();
-          await earlier.first().waitFor();
-          expect(await earlier.count()).toBe(1);
-          expect(await earlier.first().innerText()).not.toContain(texts[0]);
-          /* The pane is the one scroller: nothing inside it scrolls on its own. */
-          const cards = await window.evaluate(node => [...node.querySelectorAll<HTMLElement>("[data-level-pane] *")].filter(element => /auto|scroll/.test(getComputedStyle(element).overflowY) && element.scrollHeight > element.clientHeight + 1).map(element => element.tagName));
+          expect(await page.locator(`${shown} [data-curation-undo="${pass.id}"]`).count()).toBe(0);
+          /* The skipped note counts what it left and names no rule id. */
+          expect(await page.locator("[data-curation-skipped]").first().innerText()).toBe(translate(lang, "rulesWindow.run.skipped", { count: 2 }));
+          expect(await page.locator(`${shown} [data-curation-pass="${pass.id}"]`).innerText()).not.toMatch(/\br_[0-9a-f]{8,}/);
+          await back();
+          for (const id of [candidate, ids[1]]) expect(await page.locator(`[data-learned-rule="${id}"]`).count()).toBe(1);
+          /* The rule keeps the wording it was returned to, wherever the undo left it, and says which one it took back. */
+          const returned = await openRule(ids[0]!);
+          expect(await returned.locator("button").first().innerText()).toContain(texts[0]);
+          await returned.locator("[data-rule-wording]").first().waitFor();
+          /* The list is the one scroller: nothing inside it scrolls on its own. */
+          const cards = await window.evaluate(node => [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller] *")].filter(element => /auto|scroll/.test(getComputedStyle(element).overflowY) && element.scrollHeight > element.clientHeight + 1).map(element => element.tagName));
           expect(cards).toEqual([]);
           const undoneFrame = `variant-1-${width}-${lang}-${scheme}-undone.png`; await page.screenshot({ path: path.join(out, undoneFrame) });
           expect(pageErrors).toEqual([]);
@@ -11666,44 +11657,33 @@ describe("role memory: rules window and the rule line", () => {
           cases.push({ lang, width, surface: "card", line: lineBox, file: await shot("card") });
           /* The line opens the window on its rule. */
           await line.click();
-          await page.locator("[data-rules-window] [data-learned-rule][data-focused]").waitFor();
+          await page.locator("[data-rules-window] [data-rule-page]").waitFor();
           const fromCard = await inside("[data-rules-window]");
           expect(fromCard.left).toBeGreaterThanOrEqual(0); expect(fromCard.right).toBeLessThanOrEqual(width);
           expect(fromCard.top).toBeGreaterThanOrEqual(0); expect(fromCard.bottom).toBeLessThanOrEqual(height);
           expect(fromCard.overflow).toBeLessThanOrEqual(1);
-          /* The window opens on the focused rule's level: the builder's rules of this project, in the pane (the first screen on a phone). The list holds the role, project and machine levels. */
-          expect(await page.locator("[data-level-pane]").getAttribute("data-level-pane")).toBe("role:atlas:builder");
-          await page.locator('[data-level-pane] [data-rules-section="role"]').waitFor();
-          const openLevel = async (scope: string) => {
-            if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
-            await page.locator(`[data-rules-window] [data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
-          };
-          if (phone) await page.locator("[data-level-back]").click();
-          expect(await page.locator("[data-rules-window] [data-profile-level]").evaluateAll(rows => rows.map(row => row.getAttribute("data-profile-level")?.split(":")[0]))).toEqual(expect.arrayContaining(["role", "project", "machine"]));
-          if (phone) await openLevel("role:atlas:builder");
-          const starts = page.locator("[data-rules-starts]");
-          expect(await starts.innerText()).toBe(translate(lang, "roleMemory.startsWith"));
-          expect(await starts.evaluate((node) => ({ lines: Math.round(node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight)), cut: node.scrollWidth - node.clientWidth }))).toEqual({ lines: 1, cut: 0 });
-          /* The pane's heading counts its level once, and scopes far from their bound show no size. */
-          expect(await page.locator("[data-rules-window] [data-rules-count]").allInnerTexts()).toEqual(["3"]);
-          expect(await page.locator("[data-rules-window] [data-rules-size]").count()).toBe(0);
+          /* The rule's own page, and one step back the list with every level. */
           const roleLabel = lang === "en" ? "Builder" : "Білдер";
-          expect((await page.locator("[data-rules-window] header").allInnerTexts()).join("\n").split(roleLabel).length - 1).toBe(1);
+          expect(await page.locator("[data-rule-page]").innerText()).toContain(roleLabel);
+          cases.push({ lang, width, surface: "window-from-card", ...fromCard, file: await shot("window-from-card") });
+          await page.locator("[data-rules-layer]:not([hidden]) [data-rules-back]").click();
+          const levels = page.locator("[data-rules-window] [data-rules-level]");
+          expect(await levels.evaluateAll(rows => rows.map(row => row.getAttribute("data-rules-level")?.split(":")[0]))).toEqual(expect.arrayContaining(["role", "project", "machine"]));
+          /* A level says its count once, and levels far from their bound show no size. */
+          const builder = page.locator('[data-rules-level="role:atlas:builder"]');
+          expect(await builder.locator("[data-rules-count]").allInnerTexts()).toEqual(["3"]);
+          expect(await page.locator("[data-rules-window] [data-rules-size]").count()).toBe(0);
+          expect(await page.locator('[data-rules-reader="builder"] h3').innerText()).toBe(roleLabel);
           if (!phone) {
-            /* The desktop window keeps one height, whatever its level holds. */
+            /* The desktop window keeps one height, whatever it holds. */
             const height = await page.locator("[data-rules-window]").evaluate((node) => Math.round(node.getBoundingClientRect().height));
             expect(Math.abs(height - Math.min(820, 0.9 * 900))).toBeLessThanOrEqual(1);
           }
-          expect(await page.locator('[data-rules-section="role"] [data-learned-rule]').count()).toBe(3);
-          cases.push({ lang, width, surface: "window-from-card", ...fromCard, file: await shot("window-from-card") });
           for (const role of ["orchestrator", "maintainer"] as const) {
-            const scope = `role:atlas:${role}`;
-            if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
-            const row = page.locator(`[data-rules-window] [data-profile-level="${scope}"]`);
-            await row.scrollIntoViewIfNeeded();
+            const row = page.locator(`[data-rules-level="role:atlas:${role}"] [data-learned-rule]`);
+            await page.locator(`[data-rules-level="role:atlas:${role}"]`).scrollIntoViewIfNeeded(); await row.waitFor(); await row.scrollIntoViewIfNeeded();
             const geometry = await row.evaluate((node) => {
-              const box = node.getBoundingClientRect(), list = node.closest("[data-memory-profile]")!.getBoundingClientRect();
+              const box = node.getBoundingClientRect(), list = node.closest("[data-rules-scroller]")!.getBoundingClientRect();
               return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, listLeft: list.left, listRight: list.right, listTop: list.top, listBottom: list.bottom, clipped: node.scrollWidth - node.clientWidth };
             });
             expect(geometry.left).toBeGreaterThanOrEqual(geometry.listLeft - 1);
@@ -11712,36 +11692,36 @@ describe("role memory: rules window and the rule line", () => {
             expect(geometry.bottom).toBeLessThanOrEqual(geometry.listBottom + 1);
             expect(geometry.clipped).toBeLessThanOrEqual(1);
             if (phone) expect(geometry.height).toBeGreaterThanOrEqual(44);
-            await row.click();
-            await page.waitForFunction((role) => document.querySelector('[data-level-pane] [data-learned-rule]')?.textContent?.includes(`the ${role} reports progress`), role);
-            if (!phone) expect(await row.getAttribute("aria-current")).toBe("true");
+            expect(await row.innerText()).toContain(`the ${role} reports progress`);
             cases.push({ lang, width, surface: `${role}-level`, ...geometry, file: await shot(`${role}-level`) });
           }
-          await openLevel("role:atlas:builder");
-          await page.waitForFunction(() => document.querySelectorAll('[data-level-pane] [data-learned-rule]').length === 3);
-          /* One tap removes a rule; it is archived, not gone, and Undo brings it back. */
-          const target = page.locator('[data-rules-section="role"] [data-learned-rule]').first();
+          await builder.scrollIntoViewIfNeeded();
+          await builder.locator("[data-rules-whole]").click();
+          await page.waitForFunction(() => document.querySelectorAll('[data-rules-level="role:atlas:builder"] [data-learned-rule]').length === 3);
+          /* Removing asks nothing; the rule is archived, not gone, and Undo brings it back. */
+          const target = builder.locator("[data-learned-rule]").first();
+          await target.locator("button").first().click();
           const ruleId = (await target.getAttribute("data-learned-rule"))!;
           await target.locator("[data-learned-rule-delete]").click();
           await page.locator("[data-rules-undo]").waitFor();
-          /* The notice is one line, its text on the same margin as the rules' text, in the removed row's place: inside the level × was pressed in, over no rule. */
+          /* The notice names the rule in two lines at most, its text on the same margin as the rules' text, in the removed row's place: inside the level × was pressed in, over no rule. */
           const notice = await page.locator("[data-rules-undo]").evaluate((node) => {
             const box = node.getBoundingClientRect(); const label = node.firstElementChild!;
             const covered = [...document.querySelectorAll("[data-rules-window] [data-learned-rule]")].filter((row) => {
               const other = row.getBoundingClientRect();
               return other.top < box.bottom - 0.5 && other.bottom > box.top + 0.5 && other.left < box.right - 0.5 && other.right > box.left + 0.5;
             }).length;
-            return { left: label.getBoundingClientRect().left, right: box.right, column: node.closest("[data-rules-section]")?.getAttribute("data-rules-section"), covered,
+            return { left: label.getBoundingClientRect().left, right: box.right, column: node.closest("[data-rules-level]")?.getAttribute("data-rules-level"), covered,
               lines: Math.round(label.getBoundingClientRect().height / parseFloat(getComputedStyle(label).lineHeight)) };
           });
-          expect(notice.lines).toBe(1); expect(notice.left).toBeGreaterThanOrEqual(12); expect(notice.right).toBeLessThanOrEqual(width - 4);
-          expect(notice.column).toBe("role"); expect(notice.covered).toBe(0);
-          await page.waitForFunction((id) => !document.querySelector(`[data-rules-section="role"] [data-learned-rule="${id}"]`), ruleId);
+          expect(notice.lines).toBeLessThanOrEqual(2); expect(notice.left).toBeGreaterThanOrEqual(12); expect(notice.right).toBeLessThanOrEqual(width - 4);
+          expect(notice.column).toBe("role:atlas:builder"); expect(notice.covered).toBe(0);
+          await page.waitForFunction((id) => !document.querySelector(`[data-rules-level="role:atlas:builder"] [data-learned-rule="${id}"]`), ruleId);
           const removed = store.projectView("atlas").scopes.find((scope) => scope.roleId === "builder")!.left.find((rule) => rule.id === ruleId);
           expect(removed).toMatchObject({ state: "archived", reason: "deleted" });
           cases.push({ lang, width, surface: "window-removed", file: await shot("window-removed") });
           await page.locator("[data-rules-undo-button]").click();
-          await page.locator(`[data-rules-section="role"] [data-learned-rule="${ruleId}"]`).waitFor();
+          await builder.locator(`[data-learned-rule="${ruleId}"]`).waitFor();
           expect(store.projectView("atlas").scopes.find((scope) => scope.roleId === "builder")!.active.some((rule) => rule.id === ruleId)).toBe(true);
           await page.locator("[data-rules-window-close]").click();
           await page.locator("[data-rules-window]").waitFor({ state: "detached" });
@@ -11827,43 +11807,39 @@ describe("role memory: rules window and the rule line", () => {
           cases.push({ lang, width, surface: "project-menu", ...menu, file: await shot("project-menu") });
           await row.click();
           /* The window from the row outlives the menu that opened it, and a press inside it keeps it open. */
-          /* On a phone the window opens on the list; the desktop shows the first level's rules beside it. The rows are held until the rules arrive. */
-          await page.locator("[data-rules-window] [data-profile-level]:not(:disabled)").first().waitFor();
-          if (!phone) await page.locator("[data-rules-window] [data-learned-rule]").first().waitFor();
-          /* The row's figure is what the window adds up to: the level rows' counts. */
-          const shown = await page.locator("[data-rules-window] [data-profile-level] span.tabular-nums").allInnerTexts();
-          expect(shown.reduce((sum, text) => sum + Number(text), 0)).toBe(8);
-          /* Choosing another level changes the pane and leaves the window's edges where they were. */
+          await page.locator("[data-rules-window] [data-learned-rule]").first().waitFor();
+          /* The row's figure is what the window adds up to: the levels' counts. */
+          const counted = await page.locator("[data-rules-window] [data-rules-count]").allInnerTexts();
+          expect(counted.reduce((sum, text) => sum + Number(text), 0)).toBe(8);
+          /* Another role changes the list and leaves the window's edges where they were. */
           const edgesOf = () => page.locator("[data-rules-window]").evaluate((node) => { const box = node.getBoundingClientRect(); return [Math.round(box.top), Math.round(box.height)]; });
           const edgesBefore = await edgesOf();
-          await page.locator('[data-rules-window] [data-profile-level="role:atlas:visual-critic"]').click();
-          await page.locator('[data-level-pane="role:atlas:visual-critic"]').waitFor();
-          expect(await page.locator('[data-level-pane] [data-rules-section="role"] [data-learned-rule]').count()).toBe(1);
+          await page.locator("[data-rules-whose]").click(); await page.locator('[data-rules-reader-choice="visual-critic"]').click();
+          await page.locator('[data-rules-reader="visual-critic"] [data-learned-rule]').waitFor();
+          expect(await page.locator("[data-rules-window] [data-learned-rule]").count()).toBe(1);
           if (!phone) expect(await edgesOf()).toEqual(edgesBefore);
-          if (phone) await page.locator("[data-level-back]").click();
-          await page.locator('[data-rules-window] [data-profile-level="role:atlas:builder"]').click();
-          await page.locator('[data-rules-window] [data-rules-history="role"]').click();
-          /* History holds the repeat, merged; the rule removed and put back is active again. */
-          expect(await page.locator("[data-rules-window] [data-left-rule]").count()).toBe(1);
+          /* The feed holds the repeat, joined to the rule it repeats, and the rule removed and put back. */
+          await page.locator('[data-rules-link="feed"]').click();
+          await page.locator('[data-rule-change="joined"]').first().waitFor();
+          expect(await page.locator('[data-rule-change="joined"]').count()).toBe(1);
+          expect(await page.locator('[data-rule-change="restored"]').count()).toBeGreaterThan(0);
           const window = await inside("[data-rules-window]");
           expect(window.right).toBeLessThanOrEqual(width); expect(window.bottom).toBeLessThanOrEqual(height);
           expect(window.overflow).toBeLessThanOrEqual(1);
           cases.push({ lang, width, surface: "window", ...window, file: await shot("window") });
           if (!phone) {
-            /* A level longer than the window allows scrolls in its pane; the window keeps its one height and stays within the screen. */
+            /* A level longer than the window allows scrolls in the list; the window keeps its one height and stays within the screen. */
             await page.evaluate(() => { globalThis.dispatchEvent(new CustomEvent("delegatus:open-learned-rules", { detail: { project: "long-rules" } })); });
-            await page.locator('[data-level-pane] [data-rules-section="role"] [data-learned-rule]').nth(LONG_RULES - 1).waitFor();
+            await page.locator('[data-rules-whole="role:long-rules:builder"]').click();
+            await page.locator('[data-rules-level="role:long-rules:builder"] [data-learned-rule]').nth(LONG_RULES - 1).waitFor();
             const long = await page.locator("[data-rules-window]").evaluate((node) => {
-              const box = node.getBoundingClientRect(); const scroller = node.querySelector('[data-level-pane]')!;
+              const box = node.getBoundingClientRect(); const scroller = node.querySelector('[data-rules-scroller="rules"]')!;
               return { top: box.top, bottom: box.bottom, height: Math.round(box.height), scrolls: scroller.scrollHeight > scroller.clientHeight + 1 };
             });
             expect(long.top).toBeGreaterThanOrEqual(0); expect(long.bottom).toBeLessThanOrEqual(height);
             expect(Math.abs(long.height - Math.min(820, 0.9 * height))).toBeLessThanOrEqual(1); expect(long.scrolls).toBe(true);
-            /* This project has no project rules: its level says so once, in its pane, with no count beside the title. */
-            await page.locator('[data-rules-window] [data-profile-level="project:long-rules"]').click();
-            const emptyProject = page.locator('[data-level-pane] [data-rules-section="project"]');
-            expect(await emptyProject.locator("[data-rules-count]").count()).toBe(0);
-            expect(await emptyProject.getByText(translate(lang, "roleMemory.empty"), { exact: true }).count()).toBe(1);
+            /* This project has no rules of its own for every role: that level says so once, with no count. */
+            expect(await page.locator('[data-rules-reader="everyone"]').getByText(translate(lang, "rulesWindow.level.none"), { exact: true }).count()).toBe(1);
             cases.push({ lang, width, surface: "window-long-empty-project", file: await shot("window-long") });
           }
           expect(pageErrors).toEqual([]);
