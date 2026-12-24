@@ -218,6 +218,8 @@ Project rules · every role on this project
 Machine rules · every project on this machine
 - none yet
 
+If your mandate or the project's standing monitor note is not in view, read both before you act: get_orchestrator with full:true returns the mandate as seat.mandate, and seat_tick_settings with verbose:true returns the whole note.
+
 If you are this project's designated seat, this is your role's memory: every later seat of this project reads it, on any engine and account, while your engine's own memory reaches one account. When you meet a problem that can come back, settle it in the same turn. A practice (how to brief, what to check before you report, how the operator wants a thing done) becomes a rule: call leave_lesson with lesson, or with rewrite and the id of a rule above that proved wrong or too narrow. A concrete defect goes to the board: find or create its task with create_task, and tell the operator in chat when it is critical (it blocks accepted work, loses data, or will hit every lane). A problem report that a wake delivers says what to do with it. leave_lesson's description gives the levels and limits.`;
   expect(await learnedRulesForLaunchProfile(orchestrator, start())).toBe(expected);
   expect(await learnedRulesForLaunchProfile(orchestrator, start())).toBe(expected);
