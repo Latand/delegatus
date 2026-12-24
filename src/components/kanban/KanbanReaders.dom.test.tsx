@@ -576,7 +576,7 @@ test("the window's ⋯ adds another agent to the conversation's task: the window
   const view = mount({ tasks: [task("a", "assigned", "Repair old links", [file])], files: [file], onAddAgent: ({ id, title }) => asked.push({ id, title }) });
   click(view.host.querySelector("[data-member]"));
   click((await shownIn(view.host)).querySelector("[data-reader-menu]"));
-  click([...view.host.querySelectorAll('.menu [role="menuitem"]')].find((item) => item.textContent?.includes("Another agent on this task")));
+  click(view.host.querySelector('[role="menuitem"][aria-label="Another agent on this task"]'));
   expect(asked).toEqual([{ id: "task:a", title: "Repair old links" }]);
   await until(() => !readerIn(view.host));
 });

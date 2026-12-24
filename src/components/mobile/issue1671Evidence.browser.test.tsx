@@ -17755,17 +17755,20 @@ describe("the stage chain board on the phone", () => {
           await page.locator("[data-task-talks] [data-talk-place]").waitFor();
           await pause(page, 500);
           await page.screenshot({ path: path.join(out, `${surface}-chat.png`) });
-          const place = () => page.locator("[data-task-talks] [data-talk-place]").innerText();
+          /* The strip's button names the open run over its place in the list; the place is its second line. */
+          const place = () => page.locator("[data-task-talks] [data-talk-place] > span").innerText();
+          const role = await page.locator("[data-task-talks] [data-talk-place] > b").evaluate((name) => ({ text: name.textContent, cut: name.scrollWidth > name.clientWidth + 1 }));
+          if (!role.text?.trim() || role.cut) failures.push(`${surface}: the strip names the open run as ${JSON.stringify(role)}`);
           if (!/^1\D+16/.test(await place())) failures.push(`${surface}: the newest run stands at ${await place()}`);
           await page.locator('[data-talk-step="next"]').tap();
-          await page.waitForFunction(() => /^2\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place]")?.innerText ?? ""));
+          await page.waitForFunction(() => /^2\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place] > span")?.innerText ?? ""));
           await page.locator("[data-task-talks] [data-talk-place]").tap();
           await page.locator(".wk-sheet [data-task-agents]").waitFor();
           await pause(page, 400);
           await read("talks");
           await page.locator('.wk-sheet [data-talk^="lane-parts-plan:plan"]').tap();
           await page.locator(".wk-sheet").waitFor({ state: "detached" });
-          await page.waitForFunction(() => /^6\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place]")?.innerText ?? ""));
+          await page.waitForFunction(() => /^6\D/.test(document.querySelector<HTMLElement>("[data-task-talks] [data-talk-place] > span")?.innerText ?? ""));
           await pause(page, 300);
           await page.screenshot({ path: path.join(out, `${surface}-chat-other.png`) });
           expect(pageErrors).toEqual([]);

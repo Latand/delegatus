@@ -58,7 +58,7 @@ test("a stage's summary names the stage and its time, the headline, the text and
   expect(text(host, "[data-task-summary-by]")).toMatch(/^від Deploy · \d{2}:\d{2}$/);
   expect(text(host, "[data-task-summary-headline]")).toBe("Експорт CSV витримує великі проєкти");
   expect(text(host, "[data-task-summary-text]")).toBe("Файл пишеться потоком частинами по 5 000 рядків. 80 тис. рядків проходять за 6 с.");
-  expect(text(host, "[data-task-summary-left]")).toBe("Лишилось нічого обов’язкового");
+  expect(text(host, "[data-task-summary-left]")).toBe("Лишилося: нічого обов’язкового");
 });
 
 test("without «left» there is no left line; a lane off the board, the orchestrator and the operator read as their own writers", () => {

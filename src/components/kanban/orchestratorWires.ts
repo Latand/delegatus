@@ -643,7 +643,7 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
 
   /** The seat folded on top and at rest, as the operator sees it: the strip has no fill and no frame
       (kanbanBoard.css, #2148), so the seat is its avatar and title, the port clear of the title's last
-      letter, and the strip's other controls stand in a route's way as the column links do. A strip that
+      letter, and the strip's other controls stand in a route's way as the column tabs do. A strip that
       needs the operator, failed or holds an unread reply has its frame back, and its box is the seat. */
   function quietStrip(node: HTMLElement): { seat: Box; blocks: Box[] } | null {
     if (node.dataset.collapsed !== "1" || node.querySelector(".seat-title .state.needs, .seat-title .state.failed, .seat-unread")) return null;
@@ -657,7 +657,7 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
     return { seat: { left, top, right, bottom, width: right - left, height: bottom - top }, blocks };
   }
 
-  /** Whether the straight run from `a` to `b` touches one of `blocks`: the row of column links or tabs
+  /** Whether the straight run from `a` to `b` touches one of `blocks`: the row of column tabs or tabs
       between a seat on top and the columns. */
   const crosses = (blocks: readonly Box[], a: Point, b: Point) => blocks.some((box) =>
     Math.max(a.x, b.x) >= box.left - 2 && Math.min(a.x, b.x) <= box.right + 2 && Math.max(a.y, b.y) >= box.top - 2 && Math.min(a.y, b.y) <= box.bottom + 2);
@@ -666,7 +666,7 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
       (docs/design/orchestrator-wire-routing.md §5): straight out of a side seat into a card of the
       column beside it; one elbow down the gutter from the bottom of a seat on top that spans it; two out
       of the seat's side that faces the gutter, or along the bus from a side seat; three round the row of
-      column links along the bus; four out of the side and round the row's end, or the margin route,
+      column tabs along the bus; four out of the side and round the row's end, or the margin route,
       whichever is shorter, when nothing else is clear. Every route but the
       straight one ends down the column's gutter into the card's port. */
   function route(seat: Box, side: boolean, column: Box, y: number, into: number, leftGutter: number, blocks: readonly Box[]): { d: string; exit: Point; trunk: number | null; turn: string } {
@@ -761,7 +761,7 @@ export function createOrchestratorWires(host: WiresHost): OrchestratorWires {
     const side = !phone && seatElement?.dataset.placement === "side";
     const strip = seatElement && !side && !phone ? quietStrip(seatElement) : null;
     const seat = strip?.seat ?? (seatElement ? rect(seatElement) : null);
-    /* The column links or tabs, read once a pass. Routes go round them and a quiet strip's controls only
+    /* The column tabs or tabs, read once a pass. Routes go round them and a quiet strip's controls only
        under a seat on top; the hit strokes are cut at them in every placement, as a 12 px stroke beside
        the row would otherwise take a tab's edge. */
     const tabs = [...root.querySelectorAll<HTMLElement>(phone ? "[data-phone-kanban-tab]" : ".tabs-nav button")].map(rect).filter((box) => box.width > 0);

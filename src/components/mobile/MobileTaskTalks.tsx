@@ -52,7 +52,7 @@ function Neighbour({ talk, back, onOpen }: { talk: Talk | null; back: boolean; o
   );
 }
 
-/** One line under the bar; a task with one conversation has none. */
+/** Under the bar: the run on screen over its place in the list, between its neighbours. A task with one conversation has none. */
 export function TaskTalksStrip({ onOpenList, ...props }: TalksProps & { onOpenList: () => void }) {
   const { t } = useLocale();
   const talks = useTaskTalks(props);
@@ -61,7 +61,10 @@ export function TaskTalksStrip({ onOpenList, ...props }: TalksProps & { onOpenLi
   return (
     <nav className="tt-strip" data-task-talks={props.taskId} aria-label={t("taskWork.list")}>
       <Neighbour talk={place.previous} back onOpen={props.onOpen} />
-      <button type="button" className="tt-all" data-talk-place="" aria-haspopup="dialog" onClick={onOpenList}>{t("taskWork.of", { n: place.n, count: place.count })}<ChevronDown aria-hidden /></button>
+      <button type="button" className="tt-all" data-talk-place="" aria-haspopup="dialog" onClick={onOpenList}>
+        <b>{place.talk.role}{place.talk.round ? <small>{place.talk.round}</small> : null}</b>
+        <span>{t("taskWork.of", { n: place.n, count: place.count })}<ChevronDown aria-hidden /></span>
+      </button>
       <Neighbour talk={place.next} back={false} onOpen={props.onOpen} />
     </nav>
   );

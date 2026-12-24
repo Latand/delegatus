@@ -31,7 +31,7 @@ test("a pipeline's runs stand newest first, what comes next over them", () => {
 test("a run says how it stands, where it sent the work and how long it took, and nothing the records do not hold", () => {
   const [build, critic2, design2, critic, design, plan] = taskWork(words, workCard([PLAN])).lanes[0]!.runs;
   expect([build!.state, critic2!.state, critic!.state, plan!.state]).toEqual(["run", "done", "back", "done"]);
-  expect(critic!.result).toBe("Sent back to Design: Dates run into amounts");
+  expect(critic!.result).toBe("Sent back to Design: dates run into amounts");
   expect(plan!.result).toBe("Each payment rounds up");
   expect([design!.result, design2!.result, build!.result]).toEqual([null, null, null]);
   expect(build!.subject).toBeNull();

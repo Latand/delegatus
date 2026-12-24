@@ -654,7 +654,7 @@ test("the flag on the lane row: finishes the task, finished it, and finishes it 
   const screen = mount(<PipelineBlock summary={summarizePipeline(searchPipeline({ taskIds: [TASK], finishesTaskIds: [TASK] }))} density="screen" embedded taskId={TASK} nowMs={NOW_MS} onOpenStage={() => {}} />);
   expect(screen.querySelector('.pb-links-row [data-pipeline-finish="marked"]')?.textContent).toBe("завершує задачу");
   const screenWaits = mount(<PipelineBlock summary={done({ finishesTaskIds: [TASK], taskFinishWaits: [{ taskId: TASK, since: iso(30), open: ["p-a", "p-b"] }] })} density="task" taskId={TASK} nowMs={NOW_MS} onOpenStage={() => {}} />);
-  expect(screenWaits.querySelector('p[data-pipeline-finish="waits"]')?.textContent).toBe("завершить задачу, коли закінчаться ще 2 пайплайни");
+  expect(screenWaits.querySelector('p[data-pipeline-finish="waits"]')?.textContent).toBe("завершить задачу, коли закінчаться ще 2 конвеєри");
 });
 
 test("screen stage rows disclose only the latest attempt memory cap", () => {

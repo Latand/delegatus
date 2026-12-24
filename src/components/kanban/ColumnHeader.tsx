@@ -17,11 +17,12 @@ import type { KanbanCard } from "./kanbanModel";
  * where the width, the pin and the bulk hides went.
  */
 
-/* Amber is only a question to the operator. What the machine or the orchestrator sees to by itself is neutral. */
+/* Amber is only a question to the operator. What the machine sees to by itself is neutral; the orchestrator's share has the colour of its dot. */
 const SHARES = [
   { id: "ask", of: ["ask"] },
   { id: "run", of: ["run"] },
-  { id: "wait", of: ["publish", "queue", "fix"] },
+  { id: "fix", of: ["fix"] },
+  { id: "wait", of: ["publish", "queue"] },
   { id: "fail", of: ["fail"] },
   { id: "pause", of: ["pause"] },
 ] as const satisfies ReadonlyArray<{ id: string; of: readonly CardDoing[] }>;

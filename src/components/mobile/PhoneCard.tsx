@@ -69,6 +69,8 @@ export interface PhoneCardProps {
   /** A held finger has something to offer. */
   hasSheet: boolean;
   holdEditing: boolean;
+  /** Stands under the heading of the cards no task holds, which says so once for all of them. */
+  grouped?: boolean;
   ports: PhoneCardPorts;
 }
 
@@ -82,7 +84,7 @@ const OWN_PRESS = "button, a, input, textarea, select, summary, label, [data-car
 const NARROW_PX = 266;
 const ROOMY_PX = 320;
 
-export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, waits, projectName, asks, remote, remoteAgents, seatConversationIds, hasSheet, holdEditing, ports }: PhoneCardProps) {
+export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, waits, projectName, asks, remote, remoteAgents, seatConversationIds, hasSheet, holdEditing, grouped = false, ports }: PhoneCardProps) {
   const { t, locale } = useLocale();
   const { task } = card;
   const ref = useRef<HTMLElement>(null);
@@ -149,7 +151,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       {hex ? <span className="pc-label" aria-hidden /> : null}
       {open && hasSheet ? <button type="button" className="pc-more" data-phone-card-more={card.id} aria-haspopup="dialog" aria-label={t("kanban.cardActions", { title })} onClick={() => ports.onSheet(card.id)}><span><MoreGlyph /></span></button> : null}
       {projectName ? <span className="bc-kicker" data-phone-card-project={card.project}>{projectName}</span> : null}
-      {task ? null : <span className="bc-kicker" data-origin={card.origin}>{t(`kanban.origin.${card.origin}`)}</span>}
+      {task || grouped ? null : <span className="bc-kicker" data-origin={card.origin}>{t(`kanban.origin.${card.origin}`)}</span>}
       <div className="bc-face">
         <h3 className={`bc-title${card.titlePending ? " pending" : ""}`}>
           {card.icon ? <TaskIcon icon={card.icon} title={title} size={14} /> : null}
@@ -165,7 +167,7 @@ export const PhoneCard = memo(function PhoneCard({ card, kind, open, nowMs, wait
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {holdEditing ? <div data-phone-hold-editor={task?.id ?? card.id} data-card-still=""><TaskHoldEditor hold={task?.hold} onSave={(hold) => ports.onSaveHold(card.id, hold)} onCancel={ports.onCancelHold} /></div> : null}
       {open ? <>
-        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={plain} answer={answer} asked={asked} wholeNext
+        <OpenedCard {...ports} {...NO_EDIT} card={card} title={title} nowMs={nowMs} face={face} words={words} plain={closed.counts ? null : plain} answer={answer} asked={asked} wholeNext
           remote={remote} remoteAgents={remoteAgents} seatConversationIds={seatConversationIds}
           ask={task && asks ? <AskButton card={card} taskId={task.id} title={title} onAsk={() => ports.onAsk(card)} /> : null}
           progress={task?.progress ? progressLine(t, task.progress, nowMs) : null} />

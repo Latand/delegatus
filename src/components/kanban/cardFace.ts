@@ -84,6 +84,13 @@ function sentence(line: string, locale: Locale): string {
   return line.charAt(0).toLocaleUpperCase(intlLocale(locale)) + line.slice(1);
 }
 
+/** Words that go on after a colon or a comma: an ordinary first word loses its capital, a name or an acronym keeps it. */
+export function goingOn(line: string, locale: Locale): string {
+  const first = /^\p{Lu}[\p{Ll}\u0027’ʼ-]*(?=$|[\s,.:;…?!])/u.exec(line)?.[0];
+  if (!first || first === "I" || first === "Delegatus" || /^\s\p{Lu}/u.test(line.slice(first.length))) return line;
+  return line.charAt(0).toLocaleLowerCase(intlLocale(locale)) + line.slice(1);
+}
+
 /** A stop that is a failure, not a question somebody is answering. */
 const FAILURES: ReadonlySet<LaneStopKind> = new Set(["review", "commit", "publish", "auth", "transport", "provisioning", "merge", "other"]);
 
@@ -91,7 +98,8 @@ function laneDoing(lane: LaneState): CardDoing {
   const { pipeline, owner, stop } = lane;
   if (owner === "you") return "ask";
   if (pipeline.state === "paused") return "pause";
-  if (owner === "seat") return stop && FAILURES.has(stop.kind) ? "fail" : "fix";
+  /* The orchestrator is on it, whatever stopped the lane: one state, one colour. */
+  if (owner === "seat") return "fix";
   if (owner === "done") return "done";
   const wait = laneWait(pipeline);
   if (wait) return wait.reason === "cpu-queue" ? "queue" : "publish";
@@ -134,7 +142,7 @@ function laneLine(words: FaceWords, lane: LaneState): string {
   }
   if (lane.owner === "you") {
     const asked = lane.answer === "question" ? laneQuestion(pipeline) : null;
-    if (asked) return t("boardCard.question", { question: questionLine(asked.text) });
+    if (asked) return t("boardCard.question", { question: goingOn(questionLine(asked.text), locale) });
     return stop ? t("cardState.you.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.you.plain");
   }
   if (lane.owner === "seat") return stop ? t("cardState.seat.lane", { why: laneStopWhy(t, pipeline, stop, stop.kind !== "merge") }) : t("cardState.seat.plain");
@@ -247,7 +255,7 @@ function restingTalk(card: FaceInput): { file: FileEntry; state: keyof typeof TA
 function motionDoing(card: FaceInput): CardDoing {
   const { key, reason } = card.motion;
   const talk = restingTalk(card);
-  if (talk) return talk.state === "killed" || talk.state === "stalled" ? "fail" : "idle";
+  if (talk) return talk.state === "killed" || talk.state === "stalled" ? "fail" : "done";
   if (key === "needs-you") return "ask";
   if (key === "working") return "run";
   if (key === "done") return "done";

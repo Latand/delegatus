@@ -16,7 +16,7 @@ import { PlaceNode, StillDot } from "./StageChain";
 import { StageGlyph } from "./StageGlyph";
 import { stageIdentity } from "./stageIdentity";
 import { stageDraftable } from "./stagesModel";
-import { clockOf, dayKey, lengthText, spokenTalk, talkDays, talkName, type LaneWork, type Talk, type TaskWork } from "./taskWork";
+import { clockOf, dayKey, lengthText, sameName, spokenTalk, talkDays, talkName, type LaneWork, type Talk, type TaskWork } from "./taskWork";
 
 /*
  * The work of an opened card (docs/design/board-rewrite/README.md, "The opened
@@ -208,7 +208,6 @@ function Fold({ id, open, onToggle, mark, name, now, count, children, ...marks }
 }
 
 const talksIn = (talks: readonly Talk[]) => talks.filter((talk) => talk.conversation).length;
-const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 
 export function TaskWorkList(props: TaskWorkListProps) {
   const { work, words, layout, title, current = null, under, lead = null } = props;
@@ -228,21 +227,27 @@ export function TaskWorkList(props: TaskWorkListProps) {
   const total = lanes.reduce((sum, lane) => sum + talksIn(lane.runs), 0) + loose.length;
   const looseMark = (talks: readonly Talk[]) => <StillDot doing={talks.some((talk) => talk.state === "run") ? "run" : talks.some((talk) => talk.state === "ask") ? "ask" : "done"} />;
   const days = lanes.length ? [] : talkDays(loose, words.nowMs);
+  /* The line above counts everything, so a lone group says no number of its own. */
+  const single = !list && lanes.length + (lanes.length && loose.length ? 1 : 0) + days.length === 1;
+  const talks = t("boardCard.conversations", { count: total });
+  const pipelines = t("taskWork.pipelines", { count: lanes.length });
+  /* One conversation has no order to announce. */
+  const counted = lanes.length > 1 ? total > 1 ? t("taskWork.newestPipelines", { pipelines }) : pipelines : total > 1 ? t("taskWork.newestTalks", { talks }) : total ? talks : pipelines;
   return (
     <section className="wk" data-task-agents="" data-layout={layout} aria-label={t("taskWork.list")}>
       {list ? null : (
         <p className="wk-columns">
-          <span>{lanes.length > 1 ? t("taskWork.newestPipelines", { pipelines: t("taskWork.pipelines", { count: lanes.length }) }) : total ? t("taskWork.newestTalks", { talks: t("boardCard.conversations", { count: total }) }) : t("taskWork.pipelines", { count: 1 })}</span>
+          <span>{counted}</span>
           {total ? <span>{t("taskWork.columns")}</span> : null}
         </p>
       )}
       {lanes.map((lane) => {
         const { doing } = lane.face;
         const settled = lane.over && doing === "done";
-        const named = lanes.length > 1 || loose.length > 0 || !same(lane.name, title);
+        const named = !sameName(lane.name, title);
         return (
           <Fold key={lane.id} {...fold(lane.id, holds(lane.runs) || alone || (!lane.over && (MOVES.has(doing) || (!moving && lead === lane.id))))} data-doing={doing} data-halt={lane.face.places.find((place) => place.at === "here")?.halt ?? undefined}
-            mark={settled && lane.pipeline.state !== "closed" ? <PlaceNode place={{ at: "past", end: "passed" }} /> : <StillDot doing={doing} />} name={named ? lane.name : null} now={list && named ? undefined : lane.now} count={talksIn(lane.runs)}>
+            mark={settled && lane.pipeline.state !== "closed" ? <PlaceNode place={{ at: "past", end: "passed" }} /> : <StillDot doing={doing} />} name={named ? lane.name : null} now={list && named ? undefined : lane.now} count={single ? 0 : talksIn(lane.runs)}>
             {under?.(lane.pipeline)}
             <Rows {...props} talks={lane.runs} lane={lane} days />
           </Fold>
@@ -260,7 +265,7 @@ export function TaskWorkList(props: TaskWorkListProps) {
           started === null ? null : t("taskWork.since", { time: clockOf(started) }),
           failed ? t("taskWork.unfinished", { count: failed }) : spent ? t("taskWork.inAll", { span: spanText(words, spent) }) : null,
         ].filter(Boolean).join(", ");
-        return <Fold key={key} {...fold(key, index === 0 || holds(talks))} mark={looseMark(talks)} name={sentence(dayText(words, atMs), words)} now={list ? undefined : now} count={talks.length}><Rows {...props} talks={talks} days={false} /></Fold>;
+        return <Fold key={key} {...fold(key, index === 0 || holds(talks))} mark={looseMark(talks)} name={sentence(dayText(words, atMs), words)} now={list ? undefined : now} count={single ? 0 : talks.length}><Rows {...props} talks={talks} days={false} /></Fold>;
       })}
     </section>
   );

@@ -519,7 +519,8 @@ test("the open card counts its conversations, and a parked lane its seat owns le
   const running = mount([searchPipeline()]);
   await tick();
   expect(card(running.host).dataset.attention).toBeUndefined();
-  expect(card(running.host).querySelector(".wk-count")?.textContent).toBe("5 conversations");
+  expect(card(running.host).querySelector(".wk-columns > span")?.textContent).toBe("5 conversations, newest first");
+  expect(card(running.host).querySelector(".wk-count")).toBeNull();
 
   const parked = mount([{ ...searchPipeline(), state: "needs_decision" } as Pipeline]);
   await tick();

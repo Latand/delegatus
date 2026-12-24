@@ -8,13 +8,13 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { CardFace, FaceWords } from "./cardFace";
 import { pipelineTitle } from "./PipelineSection";
 import { StageChain, StillDot } from "./StageChain";
-import type { ClosedWork } from "./taskWork";
+import { sameName, type ClosedWork } from "./taskWork";
 import { WorkingTalk } from "./TaskWorkList";
 
 /*
  * The state of a closed card (docs/design/board-rewrite/README.md): a chain
  * for every pipeline that is not over, under its name where the card holds
- * several things, then the conversations at work outside one, at most three in
+ * several things and the name is not the title over again, then the conversations at work outside one, at most three in
  * all, and one line of counts for what is left out and what is over. The
  * desktop's card and the phone's draw this.
  */
@@ -49,9 +49,10 @@ export function CardWork({ work, face, words, title, dot, capsule, answer, line,
         const leads = lane === face.lane && !line;
         /* One stage the card's own line has already spoken for adds nothing. */
         if (!several && !lane.line && lane.places.length < 2) return null;
+        const name = pipelineTitle(t, lane.summary.pipeline);
         return (
           <div key={lane.summary.pipeline.id} className="wk-lane" data-card-lane={lane.summary.pipeline.id}>
-            {several ? <p className="wk-lane-name">{pipelineTitle(t, lane.summary.pipeline)}</p> : null}
+            {several && !sameName(name, title) ? <p className="wk-lane-name">{name}</p> : null}
             <StageChain lane={lane} dot={leads ? dot : <StillDot doing={lane.doing} />} capsule={leads ? capsule : null} answer={leads ? answer : null} onOpenStage={onOpenStage} />
           </div>
         );

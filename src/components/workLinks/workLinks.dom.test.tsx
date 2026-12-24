@@ -152,19 +152,18 @@ const typeLink = (value: string) => {
   return input;
 };
 
-test("the technical details draw the task's links as links to the forge, and each of several lanes names its own", async () => {
+test("the technical details draw each link once, on its pipeline's row where one holds it, as links to the forge", async () => {
   const host = mount();
   await tick();
   const row = () => card(host).querySelector('[data-work-links="t-chips"]');
   expect(row()).toBeNull();
   openTechnical(host);
-  expect([...card(host).querySelectorAll("[data-work-links]")].map((entry) => entry.getAttribute("data-work-links"))).toEqual(["t-chips", "p-one", "p-two"]);
+  expect([...card(host).querySelectorAll("[data-work-links]")].map((entry) => entry.getAttribute("data-work-links"))).toEqual(["t-chips", "p-one"]);
   expect(chips(card(host).querySelector('[data-work-links="p-one"]'))).toEqual(["merged:#41", "issue:#2059"]);
-  expect(card(host).querySelector('[data-work-links="p-two"]')!.textContent).toBe("no PR");
-  expect(chips(row())).toEqual(["draft:#44", "merged:#41", "closed:#40", "issue:#2059"].slice(0, chips(row()).length));
-  const rest = row()!.querySelector<HTMLElement>("[data-work-links-more]");
-  expect(chips(row()).length + Number(rest?.dataset.workLinksMore ?? 0)).toBe(5);
-  const chip = [...row()!.querySelectorAll<HTMLAnchorElement>(".wl-chip")].find((entry) => entry.textContent === "#41")!;
+  /* A pipeline with no pull request says nothing of it; its row and its ⋯ stay. */
+  expect(card(host).querySelector('[data-lane-row="p-two"]')!.textContent).not.toContain("no PR");
+  expect(chips(row())).toEqual(["draft:#44", "closed:#40", "issue:#2060"]);
+  const chip = [...card(host).querySelector('[data-work-links="p-one"]')!.querySelectorAll<HTMLAnchorElement>(".wl-chip")].find((entry) => entry.textContent === "#41")!;
   expect(chip.getAttribute("href")).toBe("https://github.com/acme/widgets/pull/41");
   expect(chip.getAttribute("target")).toBe("_blank");
   expect(chip.getAttribute("rel")).toBe("noopener noreferrer");
@@ -188,7 +187,7 @@ test("the task's attach form lists every link, with × on the attached one only"
   expect([...panel.querySelectorAll("[data-work-link-detach]")].map((button) => button.getAttribute("data-work-link-detach"))).toEqual(["acme/widgets#2059"]);
 });
 
-test("an attach on a lane sends attach-link with what was typed, and the task's row draws the answer at once, not at the next poll", async () => {
+test("an attach on a lane sends attach-link with what was typed, and its row draws the answer at once, not at the next poll", async () => {
   const host = mount({ pipelines: { "p-two": { links: [], noPr: true } }, tasks: {} });
   await tick();
   openTechnical(host);
@@ -203,7 +202,8 @@ test("an attach on a lane sends attach-link with what was typed, and the task's 
   click(document.querySelector('[data-work-links-panel="pipeline:p-two"] [data-work-link-attach]'));
   await tick(20);
   expect(patches).toEqual([{ url: "/api/pipelines/p-two", body: { action: "attach-link", link: "#47" } }]);
-  expect(chips(card(host).querySelector('[data-work-links="t-chips"]'))).toEqual(["open:#47"]);
+  expect(chips(card(host).querySelector('[data-work-links="p-two"]'))).toEqual(["open:#47"]);
+  expect(card(host).querySelector('[data-work-links="t-chips"]')).toBeNull();
 });
 
 /* Audit B17: a detach is drawn at once and comes back on a refusal. */

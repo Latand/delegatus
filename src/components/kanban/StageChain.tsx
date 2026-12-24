@@ -129,15 +129,24 @@ function PlaceName({ place, pipeline, name, onOpenStage }: { place: ChainPlace; 
 /* A lying chain needs a line's room for every name. The need is estimated from
    the names once and met by a container query, so a column that changes its
    width changes the form with no render. */
-const CHAIN_ROOMS = [420, 500, 580, 680, 800] as const;
-const NAME_PX = 6.5;
-const HERE_PX = 7.6;
-const PLACE_PX = 31;
+const CHAIN_ROOMS = [400, 440, 470, 500, 536, 580, 680, 800] as const;
+/** The least words under the last place get before they break into a tower. */
+const SAY_PX = 150;
+const MARK_PX = 17;
+const CAPSULE_PX = 36;
+
+/** About how wide a name stands in the chain's 11 px type, by the widths its letters fall into. */
+export function namePx(name: string): number {
+  return [...name].reduce((sum, letter) => sum + (/[\s.,:;'’|!()\[\]ijlftrIіїІЇ-]/.test(letter) ? 3.4 : /[mwMW@%шщжюфмыШЩЖЮФМД]/.test(letter) ? 8.8 : /\p{Lu}/u.test(letter) ? 7.2 : 6), 0);
+}
 
 /** The narrowest card, among the widths the stylesheet knows, on which these places lie in one line; null where they always stand. */
 export function chainRoom(places: ReadonlyArray<{ name: string; here: boolean }>): number | null {
-  const need = places.reduce((sum, { name, here }) => sum + PLACE_PX + name.length * (here ? HERE_PX : NAME_PX) + (here ? 40 : 0), 24);
-  return CHAIN_ROOMS.find((room) => room >= need) ?? null;
+  const names = places.reduce((sum, { name, here }, index) => {
+    const own = MARK_PX + namePx(name) * (here ? 1.16 : 1) + (here ? CAPSULE_PX : 0);
+    return sum + (here && index === places.length - 1 ? Math.max(own, SAY_PX) : own);
+  }, 4);
+  return CHAIN_ROOMS.find((room) => room >= names + (places.length - 1) * (room < 500 ? 9 : 14)) ?? null;
 }
 
 export function StageChain({ lane, dot, capsule, answer, onOpenStage }: {

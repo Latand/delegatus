@@ -2,7 +2,7 @@
 import { useMaterializedCreationIds } from "@/hooks/useFiles";
 
 import { History, ListPlus, MessageSquarePlus, Workflow } from "lucide-react";
-import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Component, Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
@@ -1610,55 +1610,53 @@ export function KanbanBoard(props: KanbanBoardProps) {
     });
     return groups.length ? { kind: "card", label: t("kanban.cardActions", { title }), groups } : null;
   };
-  /* «Pipeline from conversation…» (variant 3): the row names the conversation
-     and its branch as the server read them; a draft this conversation already
-     made on the card opens instead of a second one. */
+  /* «Pipeline from conversation…»: one short row, as every other. Which
+     conversation and branch it takes, and why it cannot now, are its tooltip; a
+     draft this conversation already made on the card opens instead of a second one. */
   const fromConversationRow = (card: KanbanCardModel): MenuRow[] => {
     const task = card.task;
     if (!task || card !== menuCard || !menuSource?.conversationId) return [];
     /* Choosing it hands focus back to ⋯, so a refusal or a lost answer that
        follows leaves the keyboard on the card that says it. */
     const base = { id: "fromConversation", label: t("kanban.fromConversation.menu"), icon: Workflow };
-    const lines = (...of: (string | null | undefined)[]) => of.filter((line): line is string => Boolean(line));
+    const why = (...of: (string | null | undefined)[]) => of.filter(Boolean).join(". ").replace(/([.…!?])\. /g, "$1 ");
+    const named = (title: string, branch?: string | null) => [title, branch].filter(Boolean).join(", ");
     const fileTitle = cleanTitle(menuSource.title ?? "", 90) || t("kanban.untitledConversation");
     const existing = card.pipelines.find((entry) => entry.pipeline.state === "draft" && entry.pipeline.conversationSource?.conversationId === menuSource.conversationId);
     if (existing) {
       /* The Builder's first message opens and takes focus. */
-      return [{ ...base, keepFocus: true, lines: [fileTitle], branch: existing.pipeline.conversationSource!.branch, onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
+      return [{ ...base, keepFocus: true, why: named(fileTitle, existing.pipeline.conversationSource!.branch), onSelect: () => openConversationDraft(card.id, existing.pipeline) }];
     }
     const state = sourcePreview.state;
     /* A request on its way, or one that may have landed, keeps its own source:
        the row names it and never posts under a new key. */
     const attempt = conversationDrafts.attempt(task.id);
-    /* The conversation's name on one line and its branch on the next, as frame 3a draws them. */
-    const pending = attempt ? { lines: [cleanTitle(attempt.source.title, 90) || fileTitle], branch: attempt.source.branch } : { lines: [fileTitle] };
-    if (attempt?.phase === "creating" || attempt?.phase === "checking") {
-      return [{ ...base, ...pending, disabled: true }];
-    }
+    const pending = attempt ? named(cleanTitle(attempt.source.title, 90) || fileTitle, attempt.source.branch) : fileTitle;
+    if (attempt?.phase === "creating" || attempt?.phase === "checking") return [{ ...base, why: pending, disabled: true }];
     if (attempt?.phase === "unknown") {
       /* The resend opens the card the same way the first send did, so its
          preparing notice and any refusal are drawn where the operator looks. */
-      return [{ ...base, ...pending, lines: [...pending.lines, t("kanban.fromConversation.unknownRow")], onSelect: () => {
+      return [{ ...base, why: why(pending, t("kanban.fromConversation.unknownRow")), onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.retry(task.id);
       } }];
     }
-    if (!state || state.kind === "pending") return [{ ...base, lines: [t("kanban.fromConversation.checking", { title: fileTitle })], disabled: true }];
+    if (!state || state.kind === "pending") return [{ ...base, why: t("kanban.fromConversation.checking", { title: fileTitle }), disabled: true }];
     if (state.kind === "failed") {
       /* A reason that may pass: choosing the row reads the source again. */
       const transient = !state.refusal || state.refusal.retryable === true;
       const anchor = menu.open?.anchor;
-      return [{ ...base, keepFocus: true, lines: lines(fileTitle, conversationRefusalText(t, state.refusal)), disabled: !transient, onSelect: () => {
+      return [{ ...base, keepFocus: true, why: why(fileTitle, conversationRefusalText(t, state.refusal)), disabled: !transient, onSelect: () => {
         sourcePreview.reload();
         if (anchor) queueMicrotask(() => menu.setOpen({ anchor, value: { kind: "card", cardId: card.id } }));
       } }];
     }
     const source = state.source;
-    const named = { lines: [cleanTitle(source.title, 90) || fileTitle], branch: source.branch };
-    if (!source.canCreate) return [{ ...base, ...named, lines: lines(...named.lines, conversationRefusalText(t, source.refusal ?? null)), disabled: true }];
+    const from = named(cleanTitle(source.title, 90) || fileTitle, source.branch);
+    if (!source.canCreate) return [{ ...base, why: why(from, conversationRefusalText(t, source.refusal ?? null)), disabled: true }];
     return [{
       ...base,
-      ...named,
+      why: from,
       onSelect: () => {
         setCardFolds((current) => withCardOpen(current, card.id, true));
         void conversationDrafts.create(task.id, source);
@@ -3279,20 +3277,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
                 </button>
               ))}
             </div>
-          ) : mode === "scroll" ? (
-            <div className="tabs-nav jump" aria-label={t("kanban.columns")}>
-              {KANBAN_STATUSES.map((status) => (
-                <button
-                  key={status}
-                  type="button"
-                  aria-label={t("kanban.scrollTo", { column: statusLabel(t, status) })}
-                  onClick={() => rootRef.current?.querySelector(`.column[data-status="${status}"]`)?.scrollIntoView({ inline: "start", block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" })}
-                >
-                  {statusLabel(t, status)}
-                  <span className="n num">{model.columns[status].cards.length}</span>
-                </button>
-              ))}
-            </div>
           ) : null}
           <div
             className={`board${mode === "tabs" ? " tabs" : mode === "scroll" ? " scroll" : mode === "narrow" ? " narrow" : ""}${(mode === "wide" || mode === "narrow") && (readingStatuses.size || agentStatuses.size) ? " reading" : ""}`}
@@ -3518,15 +3502,12 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
   const column = model.columns[status];
   const held = (card: KanbanCardModel) => !card.task && !card.drafts.length && card.members.length > 0
     && card.members.every((member) => heldLaunches.has(conversationIdentity(member.file)));
-  /* An agent's form comes first in Assigned; work on no task comes last in Inbox and says on its card what it is. */
+  /* An agent's form comes first in Assigned; work on no task comes last in Inbox, under a heading with its own count. */
   const drafting = (card: KanbanCardModel) => holdsOnlyDrafts(card) && card.status === "assigned";
-  const shown = [
-    ...(status === "assigned" ? model.unlinkedShown.filter(drafting) : []),
-    ...column.shown,
-    ...(status === "inbox" ? model.unlinkedShown.filter((card) => !drafting(card) && !held(card)) : []),
-  ];
+  const onTasks = [...(status === "assigned" ? model.unlinkedShown.filter(drafting) : []), ...column.shown];
+  const onNone = status === "inbox" ? model.unlinkedShown.filter((card) => !drafting(card) && !held(card)) : [];
   const unboundRemote = status === "inbox" ? remoteAgents.filter((row) => !row.task) : [];
-  const empty = shown.length === 0 && unboundRemote.length === 0 && !newTask;
+  const empty = onTasks.length + onNone.length === 0 && unboundRemote.length === 0 && !newTask;
   /* This column holds the wide share, or gave it to a widened shelf. */
   const isWide = wide === undefined ? null : (wide ?? "assigned") === status;
   const gaveShare = Boolean(wide) && status === "assigned";
@@ -3567,10 +3548,11 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
             <span>{emptyFiltered ? emptyFiltered.body : t(`kanban.empty.${status}.body`)}</span>
           </div>
         ) : null}
-        {shown.map((card) => (
+        {[...onTasks, ...onNone].map((card, index) => <Fragment key={card.id}>
+          {onNone.length && index === onTasks.length ? <h3 className="col-group" data-no-task={onNone.length}>{t("kanban.notOnTask", { count: onNone.length })}</h3> : null}
           <KanbanCard
-            key={card.id}
             card={card}
+            grouped={index >= onTasks.length}
             status={card.status}
             pending={card.task ? pendingIds.pending(card.task.id) : false}
             collapsed={collapsed.has(card.id)}
@@ -3583,7 +3565,7 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
             {...cardHandlers}
             holdEditing={holdEditingId === card.id}
           />
-        ))}
+        </Fragment>)}
         {unboundRemote.length ? <div className="remote-unbound"><RemoteAgents rows={unboundRemote} nowMs={nowMs} /></div> : null}
       </div>
     </section>

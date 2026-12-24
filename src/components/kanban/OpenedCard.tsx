@@ -20,7 +20,7 @@ import { taskChipTitle } from "@/lib/selection/selectedContext";
 import type { FileEntry } from "@/lib/types";
 
 import { askOrchestratorAboutTask } from "./askOrchestrator";
-import { CardFacts, CardSummary, cardNews } from "./CardFacts";
+import { CardFacts, CardFilesButton, CardSummary, cardNews } from "./CardFacts";
 import { stopNote, type CardFace, type FaceWords } from "./cardFace";
 import { CardInlineText, type CardEditField } from "./CardInlineText";
 import { ConversationDraftNotice, EditNotices, SeatTickNoticeButton, UnstartedLaunches } from "./CardNotices";
@@ -90,7 +90,7 @@ export interface OpenedCardProps extends CardEditing, OpenedCardPorts {
   /** The state in words, as the closed card says it. */
   face: CardFace;
   words: FaceWords;
-  /** The card's own state line, where the chain does not tell it. */
+  /** The card's own state line, where neither the chain nor the list of who works tells it. */
   plain: ReactNode;
   answer: ReactNode;
   /** A stage asks and its form stands here, so no button repeats it. */
@@ -130,7 +130,7 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
   const entries = taskChronology({ taskCreatedAt: task?.createdAt ?? null, pipelines, past: card.past, cleared: card.cleared, seatConversationIds: props.seatConversationIds ?? [] });
   /* A note the state line already says is no news. */
   const said = lead ? stopNote(task, laneState(lead.summary.pipeline)) : null;
-  const { news, routine } = cardNews(entries, said ? undefined : noteShownBesideSummary(task?.note, task?.summary));
+  const { news, routine } = cardNews(entries, said ? undefined : noteShownBesideSummary(task?.note, task?.summary), pipelines);
   const store = props.conversationDrafts;
   /* What a lane asks of the operator, or offers, under its own heading. */
   const under = (pipeline: Pipeline) => {
@@ -182,6 +182,7 @@ export function OpenedCard({ title, face, words, plain, answer, asked, remote, a
       {task ? (
         <div className="bc-foot">
           {ask}
+          {!remote && pipelines.length ? <CardFilesButton taskId={task.id} title={title} pipelines={pipelines} files={card.members.map((member) => member.file)} /> : null}
           <CardPrototypeButton task={task} title={title} />
         </div>
       ) : null}

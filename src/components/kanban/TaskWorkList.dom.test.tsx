@@ -89,6 +89,23 @@ test("a task with no pipeline groups its conversations by day, the newest open",
   expect(rows(host)).toEqual(["a", "b", "c"]);
 });
 
+test("a list with one group says its number once, and one conversation has no order to announce", () => {
+  const head = (host: HTMLElement) => host.querySelector(".wk-columns > span")?.textContent;
+  const { host, render } = mount(workCard([moving]));
+  expect([head(host), host.querySelector(".wk-count")]).toEqual(["2 conversations, newest first", null]);
+  render(workCard([paused]));
+  expect([head(host), host.querySelector(".wk-count")]).toEqual(["1 conversation", null]);
+  render(workCard([], [member("a", { from: 13 })]));
+  expect([head(host), host.querySelector(".wk-count")]).toEqual(["1 conversation", null]);
+  render(workCard([moving], [member("a", { from: 13 })]));
+  expect([head(host), host.querySelectorAll(".wk-count").length]).toEqual(["3 conversations, newest first", 2]);
+});
+
+test("a pipeline named as the task is headed by its state among others too", () => {
+  const { host } = mount(workCard([moving, paused], [], { title: "Pipeline plan" }));
+  expect([...host.querySelectorAll(".wk-name")].map((name) => name.querySelector("b")?.textContent)).toEqual(["Working on Build", "Pipeline refund"]);
+});
+
 test("a long list keeps its newest rows and gives the rest at one press, focus on the first of them", () => {
   const { host } = mount(workCard([longLane()]));
   expect(rows(host)).toHaveLength(8);

@@ -258,9 +258,9 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   const workingCard = q(host, '[data-phone-card="task:a1"]')!;
   expect(workingCard.getAttribute("data-doing")).toBe("run");
   expect(qa(workingCard, "button")).toHaveLength(1);
-  /* The loose working conversation is under Not on a task and names what it is. */
+  /* The loose working conversation is under Not on a task, which says so once for every card there. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
-  expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("kanban.origin.conversation"));
+  expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).not.toContain(en("kanban.origin.conversation"));
 });
 
 test("no card says a bare age on a line of its own", () => {

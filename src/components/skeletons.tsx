@@ -190,11 +190,11 @@ export function KanbanColumnsSkeleton({ mode, style, status = true }: { mode: Ka
       {...(status ? { role: "status", "aria-busy": true, "aria-live": "polite" as const } : {})}
     >
       {status ? <span className="sr-only">{t("kanban.loading")}</span> : null}
-      {mode === "scroll" || mode === "tabs" ? (
-        <div className={`tabs-nav${mode === "scroll" ? " jump" : ""}`} aria-hidden>
+      {mode === "tabs" ? (
+        <div className="tabs-nav" aria-hidden>
           {KANBAN_COLUMNS.map((status) => (
             /* The strip's own buttons, inert: `.tabs-nav button` sizes them. */
-            <button key={status} type="button" tabIndex={-1} aria-selected={mode === "tabs" ? status === "assigned" : undefined}>{t(COLUMN_LABEL[status])}</button>
+            <button key={status} type="button" tabIndex={-1} aria-selected={status === "assigned"}>{t(COLUMN_LABEL[status])}</button>
           ))}
         </div>
       ) : null}

@@ -172,7 +172,7 @@ test("each review stop names its reason and its plain answers; a stop that is no
   expect(parkAnswers.choices.map((choice) => answerLabel(t, parkAnswers, choice, false))).toEqual(["Accept without review", "Review again"]);
   expect(parkAnswers.choices.map((choice) => answerLabel(t, parkAnswers, choice, true))).toEqual(["Accept without review", "Review again"]);
   expect(pipelineReason(t, park, nameOf)).toBe("Stopped: the last of 3 review rounds failed, and this pipeline stops before fixing.");
-  expect(translate("uk", "pipelineBlock.stop.park", { count: 3 })).toBe("Зупинено: останній із 3 раундів ревʼю провалено, і цей пайплайн зупиняється до виправлення.");
+  expect(translate("uk", "pipelineBlock.stop.park", { count: 3 })).toBe("Зупинено: останній із 3 раундів ревʼю провалено, і цей конвеєр зупиняється до виправлення.");
 
   /* The once-per-stage rule: this reviewer already handed its last findings on. */
   const handedOn = (pipeline: Pipeline): Pipeline => ({ ...pipeline, runs: pipeline.runs.map((run) => (run.stageId === "review" ? { ...run, attempts: run.attempts.map((entry, index) => (index === 0 ? { ...entry, budgetSpent: true } : entry)) } : run)) });

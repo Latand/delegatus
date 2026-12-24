@@ -15839,9 +15839,8 @@ describe("the agent window: a click on the board opens the agent in one window, 
   /* The page's edges. The project's name, the folded Orchestrator row and
      the first column the board shows start on one left edge; the row stands
      one gap below the bar and one gap above what the board draws next (the
-     columns, or the scroll mode's jump strip or the tabbed mode's tabs,
-     which starts where the first column does and stands that gap above the
-     columns); and every column's title sits at the same offset in its
+     columns, or the tabbed mode's tabs, which start where the first column
+     does and stand that gap above the columns); and every column's title sits at the same offset in its
      column, framed or not. Open agents take no strip beside the columns
      (their pill stands in the header), so each width is read with three
      agents open and with none, and both must hold the same edges: at
@@ -18056,7 +18055,7 @@ describe("column dwell smooth", () => {
             const column = document.querySelector<HTMLElement>('.column[data-status="inbox"]')!;
             return { width: column.offsetWidth, active: !!document.querySelector("[data-column-layout]"), promoted: document.querySelectorAll("[data-layout-animating]").length };
           });
-          expect(settled.width).toBe(action === "widen" ? 480 : 280);
+          expect(settled.width).toBe(action === "widen" ? 564 : 244);
           expect(settled.active).toBe(false);
           expect(settled.promoted).toBe(0);
           readings.push({ action, reading, settled });
@@ -34764,7 +34763,7 @@ describe("orchestrator wires after a seat action", () => {
           await shoot("seat-top-action");
           expect(state.wires.length).toBe(2);
           for (const wire of state.wires) expect(wire.crossed).toBe(0);
-          /* No wire runs through the row of column links between the strip and the columns. */
+          /* No wire runs through the row of column tabs between the strip and the columns. */
           expect(await page.evaluate(() => {
             const links = [...document.querySelectorAll<HTMLElement>("[data-kanban-board] .tabs-nav button")].map((link) => link.getBoundingClientRect()).filter((box) => box.width > 0);
             let through = 0;
@@ -47261,8 +47260,19 @@ describe("start a pipeline from a conversation", () => {
         lines: new Set(segments.map((segment) => Math.round(segment.getBoundingClientRect().top))).size,
       };
     }, scope);
-    const hintScope = phone(combo) ? "[data-phone-from-conversation-hint]" : '[data-group-menu="card"] [data-menu-row="fromConversation"]';
-    const expectHint = async (record: string) => {
+    const hintScope = "[data-phone-from-conversation-hint]";
+    const menuRow = '[data-group-menu="card"] [data-menu-row="fromConversation"]';
+    /* The desktop's row is one label on one line; the conversation, its branch and what holds it back are its tooltip. */
+    const expectHint = async (record: string, note: string | null = null) => {
+      if (!phone(combo)) {
+        const told = await page.locator(menuRow).evaluate((row) => {
+          const range = document.createRange(); range.selectNodeContents(row.querySelector(".gm-label")!);
+          return { label: row.querySelector(".gm-label")!.textContent, title: (row as HTMLElement).title, lines: new Set([...range.getClientRects()].map((line) => Math.round(line.top))).size };
+        });
+        states[record] = told;
+        expect(told).toEqual({ label: t("kanban.fromConversation.menu"), title: `${SOURCE_TITLE[combo.locale]}, ${BRANCH}${note ? `. ${note}` : ""}`, lines: 1 });
+        return;
+      }
       const hint = await hintLines(hintScope);
       states[record] = hint;
       expect({ title: hint.title, branch: hint.branch, titleAbove: hint.titleAbove, brokenSegments: hint.brokenSegments }).toEqual({ title: SOURCE_TITLE[combo.locale], branch: BRANCH, titleAbove: true, brokenSegments: [] });
@@ -47321,7 +47331,7 @@ describe("start a pipeline from a conversation", () => {
       /* 1. The menu names the conversation and its branch. */
       const row = await openMenu();
       await expectHint("menuHint");
-      await shot("menu", [phone(combo) ? '[data-phone-from-conversation-hint]' : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-label', `${hintScope} [data-branch-name]`], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
+      await shot("menu", phone(combo) ? ["[data-phone-from-conversation-hint]", `${hintScope} [data-branch-name]`] : [`${menuRow} .gm-label`], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
       /* 2. Preparing, held until the driver answers. */
       post = "hold";
       await row.click();
@@ -47453,11 +47463,11 @@ describe("start a pipeline from a conversation", () => {
         again = page.locator('[data-group-menu="card"] [data-menu-row="fromConversation"]:not([aria-disabled="true"])');
         await again.waitFor();
       }
-      await expectHint("unknownMenuHint");
+      await expectHint("unknownMenuHint", t("kanban.fromConversation.unknownRow"));
       expect(await again.textContent()).not.toContain(`${BRANCH}-v2`);
-      const unknownNote = phone(combo) ? '[data-phone-task-menu-note="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-line:last-child';
-      expect(await page.locator(unknownNote).textContent()).toBe(t("kanban.fromConversation.unknownRow"));
-      await shot("unknown-menu", [phone(combo) ? "[data-phone-from-conversation-hint]" : '[data-group-menu="card"] [data-menu-row="fromConversation"] .gm-line', `${hintScope} [data-branch-name]`, unknownNote], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
+      const unknownNote = '[data-phone-task-menu-note="fromConversation"]';
+      if (phone(combo)) expect(await page.locator(unknownNote).textContent()).toBe(t("kanban.fromConversation.unknownRow"));
+      await shot("unknown-menu", phone(combo) ? ["[data-phone-from-conversation-hint]", `${hintScope} [data-branch-name]`, unknownNote] : [`${menuRow} .gm-label`], [phone(combo) ? '[data-phone-task-menu="fromConversation"]' : '[data-group-menu="card"] [data-menu-row="fromConversation"]']);
       post = "changed";
       if (phone(combo)) await again.click();
       else {
@@ -47813,10 +47823,25 @@ describe("the stage chain board", () => {
         if (kind === "popover" && line.holder.closest(".bc-say, [data-at='here']")) problems.push(`the popover covers the state «${line.text}»`);
       }
     }
+    /* A menu's row is one short label on one line. */
+    for (const label of board.querySelectorAll<HTMLElement>(".gm .gm-label")) {
+      const range = document.createRange(); range.selectNodeContents(label);
+      const tops = new Set([...range.getClientRects()].map((line) => Math.round(line.top)));
+      if (tops.size > 1 && !label.closest("[data-menu-row^='lane:']")) problems.push(`the menu's «${label.textContent}» takes ${tops.size} lines`);
+    }
+    /* At rest the first shelf and the work column are whole, with their ⋯ and everything a card offers; nothing repeats the headers above them. */
+    const wrap = board.querySelector<HTMLElement>("[data-board]")!, view = wrap.getBoundingClientRect();
+    if (wrap.scrollLeft === 0) for (const column of board.querySelectorAll<HTMLElement>('.column:is([data-status="inbox"], [data-status="assigned"])')) {
+      for (const part of [column, ...column.querySelectorAll<HTMLElement>(".card, .col-more, .bc-more, .card button")]) if (part.checkVisibility() && part.getBoundingClientRect().right > Math.min(innerWidth, view.right) - 8) problems.push(`${column.dataset.status}: «${(part.getAttribute("aria-label") ?? part.className).slice(0, 40)}» meets the window's edge`);
+    }
+    if (board.querySelector(".tabs-nav")) problems.push("a row above the columns repeats their headers");
     const flap = board.querySelector<HTMLElement>("[data-spend-pop]");
     if (flap) for (const button of board.querySelectorAll(".col-more")) if (meet(flap.getBoundingClientRect(), button.getBoundingClientRect())) problems.push("the spend covers a column's button");
+    const columns = [...board.querySelectorAll<HTMLElement>(".column")].map((column) => ({ status: column.dataset.status!, left: Math.round(column.getBoundingClientRect().left - view.left), right: Math.round(view.right - column.getBoundingClientRect().right), width: Math.round(column.getBoundingClientRect().width) }));
     return {
-      problems: [...new Set(problems)],
+      problems: [...new Set(problems)], columns,
+      standing: [...board.querySelectorAll<HTMLElement>('.column[data-status="assigned"] .card.folded .bc-chain')].filter((chain) => getComputedStyle(chain).display !== "grid").map((chain) => chain.closest("[data-id]")!.getAttribute("data-id")!),
+      headless: { group: board.querySelector<HTMLElement>("[data-no-task]")?.dataset.noTask ?? null, kickers: board.querySelectorAll('.column[data-status="inbox"] [data-origin]').length, cards: board.querySelectorAll("[data-no-task] ~ .card").length },
       cards: cards.map((element) => ({
         id: element.dataset.id!, doing: element.dataset.doing!, folded: element.dataset.collapsed === "1",
         dots: element.querySelectorAll('.bc-dot[role="button"]').length,
@@ -47860,6 +47885,12 @@ describe("the stage chain board", () => {
               if (one.live && one.lanes < 2 && one.doing !== "run") failures.push(`${surface}: ${one.id} is ${one.doing} and a mark on it works`);
               if (!one.line?.trim()) failures.push(`${surface}: ${one.id} says nothing of its state`);
             }
+            /* As drawn: the shelves 244 px, the work column 564 px at 1440 and 440 at 1024, and at 1440 one margin on both sides. */
+            const [inbox, work] = [closed.columns.find((one) => one.status === "inbox")!, closed.columns.find((one) => one.status === "assigned")!];
+            expect([inbox.width, work.width]).toEqual([244, width === 1440 ? 564 : 440]);
+            if (width === 1440 && closed.columns.some((one) => one.width === 48)) expect(Math.min(...closed.columns.map((one) => one.right))).toBe(inbox.left);
+            if (width === 1440 && closed.standing.length) failures.push(`${surface}: a chain stands upright on ${closed.standing.join(", ")}`);
+            if (closed.headless.cards && (closed.headless.group !== String(closed.headless.cards) || closed.headless.kickers)) failures.push(`${surface}: ${JSON.stringify(closed.headless)} on the cards no task holds`);
             for (const head of closed.heads) if (head.buttons !== 1 || !head.named) failures.push(`${surface}: a column's header is not its name and one button`);
             const lead = column.locator(`[data-id="${await column.locator(".card:has(.bc-chain)").first().getAttribute("data-id")}"]`);
             await lead.locator("[data-state-dot]").hover();
@@ -47871,6 +47902,16 @@ describe("the stage chain board", () => {
             await lead.locator("[data-menu]").click();
             await read("card-menu");
             expect(await lead.getAttribute("data-menu-open")).toBe("");
+            /* Every chain the card draws has a row of its own name, and what can be done with it under that. */
+            const chains = await lead.locator("[data-card-lane]").evaluateAll((lanes) => lanes.map((node) => `lane:${(node as HTMLElement).dataset.cardLane}`));
+            if (chains.length > 1) {
+              expect(await page.locator(".gm [data-menu-row^='lane:']").evaluateAll((rows) => rows.map((node) => (node as HTMLElement).dataset.menuRow))).toEqual(chains);
+              for (const [index, name] of chains.entries()) {
+                await page.locator(`.gm [data-menu-row="${name}"]`).click();
+                expect(await page.locator(`.gm [data-menu-section="${name}"] [data-menu-row="stages"]`).count()).toBe(1);
+                await read(`card-menu-lane-${index + 1}`);
+              }
+            }
             for (const section of ["look", "move"]) { await page.locator(`.gm [data-menu-row="${section}"]`).click(); await read(`card-menu-${section}`); }
             await page.keyboard.press("Escape");
             expect(await page.evaluate(() => document.activeElement?.hasAttribute("data-menu"))).toBe(true);
@@ -48005,6 +48046,9 @@ describe("the opened card's work", () => {
           while (await page.locator("[data-attention-toast-dismiss]").count()) await page.locator("[data-attention-toast-dismiss]").first().click();
           await foldSeat();
           for (const id of ["parts", "receipt", "night"]) { await place(one(id)); await read(`closed-${id}`, one(id)); }
+          /* On the card as wide as drawn, every chain is one line with each stage named. */
+          const upright = await page.locator('.column[data-status="assigned"] .card.folded .bc-chain').evaluateAll((chains) => chains.filter((chain) => getComputedStyle(chain).display !== "grid").map((chain) => (chain as HTMLElement).dataset.chain));
+          if (width === 1440 && upright.length) failures.push(`${surface}: ${upright.join(", ")} stand upright`);
           for (const id of ["parts", "receipt", "long"]) {
             await page.locator(`${one(id)} .title-trigger`).click();
             await page.locator(`${one(id)} [data-task-agents]`).waitFor();

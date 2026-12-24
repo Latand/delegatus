@@ -10,7 +10,7 @@
 @property --c-assigned { syntax: "*"; inherits: false; }
 @property --c-blocked { syntax: "*"; inherits: false; }
 @property --c-done { syntax: "*"; inherits: false; }
-@property --kb-column-width { syntax: "<length>"; inherits: false; initial-value: 280px; }
+@property --kb-column-width { syntax: "<length>"; inherits: false; initial-value: 244px; }
 
 .kb {
   --shelf-w: 264px;
@@ -41,8 +41,7 @@
   --gap-head: var(--space-2);
   /* The page's edges (point 9 of the open-agents review): the edge the
      project's name, the Orchestrator row on top and the columns start on, and
-     the gap above and below the Orchestrator row (and under the scroll mode's
-     jump strip). The edge follows the board's layout mode, set on this
+     the gap above and below the Orchestrator row. The edge follows the board's layout mode, set on this
      element: the board's own 20 px wide, then the scale's 16 and 12. The
      agent window's list rows hold their content on a card's inset. */
   --kb-edge: 20px;
@@ -252,9 +251,12 @@
 }
 /* The snap keeps the board's own edge: without the scroll padding a column
    snaps flush to the scroller and the edge padding scrolls away. */
-.kb .board.scroll { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding-inline: var(--kb-edge); gap: 12px; padding: var(--kb-stack) var(--kb-edge) 16px; }
-.kb .board.scroll .column { flex: 0 0 auto; width: var(--kb-column-width, 280px); scroll-snap-align: start; }
-.kb .board.scroll .column[data-status="assigned"] { --kb-column-width: 480px; }
+.kb .board.scroll { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding-inline: var(--kb-edge); gap: 20px; padding: var(--kb-stack) var(--kb-edge) 16px; }
+.kb .board.scroll .column { flex: 0 0 auto; width: var(--kb-column-width, 244px); scroll-snap-align: start; }
+/* The wide column stands whole beside one shelf and shows that a third follows:
+   440 px at a 776 px board, 564 at 1192. It takes what a board that fits has
+   left, so its right margin is its left one. `100cqi` is the board's page. */
+.kb .board.scroll .column:where([data-status="assigned"]:not(.shelf), .wide) { --kb-column-width: clamp(440px, 100cqi - 336px, 564px); flex-grow: 1; }
 /* Tabs (640–767 px): one column at a time under a segmented strip. */
 .kb .board.tabs { display: flex; flex-direction: column; padding: 0 12px 12px; overflow: hidden; }
 .kb .board.tabs .column { display: none; }
@@ -298,8 +300,6 @@
 .kb [data-column-text-held] :is(.mg-turn, .mg-breathe, .mg-write, .mg-sway, .mg-tilt, .mg-corona, .mg-core, .mg-spin, .mg-phase, .mg-flick, .mg-neon-gas),
 .kb :is([data-layout-animating="content"], [data-column-text-held]) :is(.pedge, .pdot, .pmark),
 .kb :is([data-layout-animating="content"], [data-column-text-held]) .pmark::before { animation-play-state: paused !important; }
-.kb .board.scroll .column.wide { --kb-column-width: 480px; }
-.kb .board.scroll .column[data-status="assigned"].shelf { --kb-column-width: 280px; }
 /* The mouse resting in a narrow column is about to widen it
    (`useColumnDwell`): its ⋯, where the width lives, takes the accent, and a
    line sweeps under the head for what is left of the dwell. Under reduced
@@ -341,15 +341,9 @@
 .kb .tabs-nav button[aria-selected="true"] { background: var(--color-accent-soft); color: var(--color-accent); border-color: transparent; }
 .kb .tabs-nav .n { font-weight: 400; color: var(--color-muted); margin-left: 4px; }
 .kb .tabs-nav button[aria-selected="true"] .n { color: inherit; }
-/* The jump tabs repeat the column heads, so they speak quietly: one light
-   segmented row instead of four bordered buttons. */
-.kb .tabs-nav.jump { padding: var(--kb-stack) var(--kb-edge) 0; gap: 2px; }
-.kb .tabs-nav.jump button { height: 28px; border-color: transparent; background: none; font-weight: 500; color: var(--color-muted); }
-.kb .tabs-nav.jump button:hover { background: var(--dc-hover, var(--surface-well)); color: var(--color-primary); }
 /* The tab strip sits above the tabbed board on the board's edge, one gap
    below the Orchestrator row and one gap above the column. */
-.kb .scroll-wrap > .tabs-nav:not(.jump) { padding: var(--kb-stack) var(--kb-edge); }
-.kb .tabs-nav.jump button { flex: 0 0 auto; padding: 0 12px; }
+.kb .scroll-wrap > .tabs-nav { padding: var(--kb-stack) var(--kb-edge); }
 
 /* ── Card: its moves and marks. How it is drawn is boardCard.css ─────────────── */
 .kb .card.dragging { opacity: 0.35; }
@@ -1174,9 +1168,7 @@
    board then scrolls sideways inside itself, never the page. */
 .kb .board.reading { overflow-x: auto; }
 .kb .board.scroll .column.reading { --kb-column-width: 460px; }
-/* Written as specific as the Assigned shelf's 280 px basis above, and after
-   it, so an Assigned column that gave the wide share away keeps the agent's
-   minimum too. */
+/* Written as specific as the wide column's basis above, and after it. */
 .kb .board.scroll .column[data-status].agent { --kb-column-width: var(--agent-min); }
 
 /* An empty column folds to a strip. Rested on by a mouse (`.open`, set after

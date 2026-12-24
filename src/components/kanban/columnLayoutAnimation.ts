@@ -88,7 +88,7 @@ export function installColumnLayoutAnimation(root: HTMLElement): { prepare(): vo
     return group;
   };
   const groupSurfaces = () => {
-    for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .remote-unbound").forEach(groupFor);
+    for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .col-group, .col-body > .remote-unbound").forEach(groupFor);
   };
   groupSurfaces();
   const mark = (node: HTMLElement, role: string) => {
@@ -378,7 +378,7 @@ export function installColumnLayoutAnimation(root: HTMLElement): { prepare(): vo
     const shots: Shot[] = [];
     for (const column of root.querySelectorAll<HTMLElement>(COLUMN)) {
       const viewport = column.querySelector(".col-body")?.getBoundingClientRect();
-      for (const node of [column, ...column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .remote-unbound")]) {
+      for (const node of [column, ...column.querySelectorAll<HTMLElement>(".col-head, .col-body > .card, .col-body > .empty, .col-body > .col-group, .col-body > .remote-unbound")]) {
         const rect = node.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
         const visible = node === column || node.matches(".col-head") || !(rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth || (viewport && (rect.bottom < viewport.top || rect.top > viewport.bottom)));

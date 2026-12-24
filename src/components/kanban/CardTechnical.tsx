@@ -20,6 +20,7 @@ import { MoreGlyph } from "./kanbanGlyphs";
 import type { KanbanCard } from "./kanbanModel";
 import type { PastAttempt } from "./pipelineGraph";
 import { MergeNote } from "@/components/pipelines/PipelineBlock";
+import { sameName } from "./taskWork";
 import { GraphEditLine, PastAttempts, pipelineTitle, stageNames } from "./PipelineSection";
 
 /*
@@ -94,6 +95,9 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
   ].filter(Boolean).join(", ");
   /* The pull request or issue the task waits for, on its forge. */
   const taskLinks = task ? linkIndex.of({ kind: "task", id: task.id }) : null;
+  /* A pipeline's row below holds its own links; the task's row has the rest. */
+  const onLanes = new Set(card.pipelines.flatMap(({ pipeline }) => linkIndex.of({ kind: "pipeline", id: pipeline.id })?.links.map((link) => link.key) ?? []));
+  const ownLinks = taskLinks && { ...taskLinks, links: taskLinks.links.filter((link) => !onLanes.has(link.key)) };
   const holdUrl = (task?.hold?.kind === "pr" || task?.hold?.kind === "issue") && /^\d+$/.test(task.hold.ref ?? "") && taskLinks?.repository
     ? workLinkUrl(taskLinks.repository, Number(task.hold.ref), task.hold.kind) : null;
   const helpers = card.past.filter((row) => row.kind === "helper");
@@ -117,18 +121,15 @@ function TechnicalBody({ id, ...props }: { id: string } & CardTechnicalProps) {
       <FinishWaitLine taskId={task?.id ?? null} pipelines={card.pipelines} />
       {task ? (
         <div className="bc-links-row">
-          <WorkLinkRow resolved={taskLinks} showNoPr={false} className="links" testId={task.id} onMore={onWorkLinks ? (anchor) => onWorkLinks({ kind: "task", id: task.id }, anchor) : undefined} />
+          <WorkLinkRow resolved={ownLinks} showNoPr={false} className="links" testId={task.id} onMore={onWorkLinks ? (anchor) => onWorkLinks({ kind: "task", id: task.id }, anchor) : undefined} />
           {onWorkLinks ? <button type="button" className="bc-link" data-attach-link={task.id} onClick={(event) => onWorkLinks({ kind: "task", id: task.id }, event.currentTarget)}>{t("workLinks.attach")}</button> : null}
         </div>
       ) : null}
       {card.pipelines.map(({ pipeline }) => {
         const name = pipelineTitle(t, pipeline);
-        /* The task's row holds every link; a lane names its own only where that tells more. */
-        const laneLinks = linkIndex.of({ kind: "pipeline", id: pipeline.id });
-        const ownLinks = card.pipelines.length > 1 || laneLinks?.noPr ? laneLinks : null;
         return (
           <div key={pipeline.id} className="bc-lane-row" data-lane-row={pipeline.id}>
-            <div><span>{name}</span>{pipeline.graphEdits?.length ? <GraphEditLine edit={pipeline.graphEdits.at(-1)!} /> : null}<MergeNote pipeline={pipeline} /><WorkLinkRow resolved={ownLinks} showNoPr className="links" testId={pipeline.id} onMore={onWorkLinks ? (anchor) => onWorkLinks({ kind: "pipeline", id: pipeline.id }, anchor) : undefined} /></div>
+            <div><span>{sameName(name, title) ? t("boardCard.taskLane") : name}</span>{pipeline.graphEdits?.length ? <GraphEditLine edit={pipeline.graphEdits.at(-1)!} /> : null}<MergeNote pipeline={pipeline} /><WorkLinkRow resolved={linkIndex.of({ kind: "pipeline", id: pipeline.id })} showNoPr={false} className="links" testId={pipeline.id} onMore={onWorkLinks ? (anchor) => onWorkLinks({ kind: "pipeline", id: pipeline.id }, anchor) : undefined} /></div>
             <button type="button" className="icon-btn" aria-haspopup="menu" aria-label={t("boardCard.laneMenu", { title: name || title })} data-lane-menu={pipeline.id} onClick={(event) => props.onPipelineMenu(card.id, pipeline, event.currentTarget)}><MoreGlyph /></button>
           </div>
         );

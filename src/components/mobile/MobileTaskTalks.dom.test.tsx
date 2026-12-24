@@ -54,7 +54,8 @@ const click = (selector: string) => { expect(q(selector), selector).toBeTruthy()
 
 test("‹ › lead to the task's neighbouring conversations and the place between them opens the list", () => {
   const { opened, lists } = mount("parts", "conversation_lane-parts-plan-critic-2");
-  expect(q("[data-talk-place]")?.textContent).toBe("2 of 16");
+  /* The run on screen with its try, over its place in the list. */
+  expect([...q("[data-talk-place]")!.children].map((line) => line.textContent)).toEqual(["Critictry 2", "2 of 16"]);
   expect([...document.querySelectorAll("[data-talk-step]")].map((step) => step.getAttribute("aria-label"))).toEqual(["Previous: Build", "Next: Design try 2"]);
   click('[data-talk-step="previous"]');
   click('[data-talk-step="next"]');

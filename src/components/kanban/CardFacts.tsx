@@ -1,18 +1,22 @@
 "use client";
 
+import { FolderOpen } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { browserZone, clockText, dateTimeText } from "@/components/activity/format";
 import { useTaskAlbumSummary } from "@/components/taskAlbum/albumSummaries";
-import { TaskAlbum, type AlbumView } from "@/components/taskAlbum/TaskAlbum";
-import { useLocale } from "@/lib/i18n";
+import { TaskAlbum } from "@/components/taskAlbum/TaskAlbum";
+import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { AlbumItem, AlbumPage } from "@/lib/taskAlbum/album";
 import type { TaskNote, TaskSummary } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import { chronologyEntryText } from "./TaskChronology";
+import { stageNames } from "@/components/pipelines/pipelineModel";
+
 import type { ChronologyEntry, ChronologyKind } from "./taskChronologyModel";
+import { sentBackTo } from "./taskWork";
 
 /*
  * The opened card's reading blocks (docs/design/board-rewrite/README.md): the
@@ -39,12 +43,27 @@ const NEWS_SHOWN = 2;
 
 export interface CardNewsItem { key: string; atMs: number; text: string | null; entry: ChronologyEntry | null }
 
+/** A run that sent the work back did its job: the list of who worked says to whom and why. */
+function sentBack(entry: ChronologyEntry, pipelines: readonly Pipeline[]): boolean {
+  const pipeline = entry.kind === "attempt-failed" ? pipelines.find((candidate) => candidate.id === entry.pipelineId) : undefined;
+  if (!pipeline || !entry.stageId || entry.attempt == null) return false;
+  const run = pipeline.runs.find((candidate) => candidate.stageId === entry.stageId)?.attempts.find((attempt) => attempt.n === entry.attempt);
+  return Boolean(run?.decisionRequested) || sentBackTo(pipeline, entry.stageId, entry.attempt) !== null;
+}
+
 /** The newest events first, the agent's note among them, and how many ordinary ones stay untold. Pure. */
-export function cardNews(entries: readonly ChronologyEntry[], note: TaskNote | undefined): { news: CardNewsItem[]; routine: number } {
-  const told: CardNewsItem[] = entries.filter((entry) => NEWS.has(entry.kind)).map((entry) => ({ key: entry.key, atMs: entry.atMs, text: null, entry }));
+export function cardNews(entries: readonly ChronologyEntry[], note: TaskNote | undefined, pipelines: readonly Pipeline[] = []): { news: CardNewsItem[]; routine: number } {
+  const told: CardNewsItem[] = entries.filter((entry) => NEWS.has(entry.kind) && !sentBack(entry, pipelines)).map((entry) => ({ key: entry.key, atMs: entry.atMs, text: null, entry }));
   if (note) told.push({ key: "note", atMs: Date.parse(note.updatedAt), text: note.text, entry: null });
   const news = told.sort((a, b) => b.atMs - a.atMs).slice(0, NEWS_SHOWN);
   return { news, routine: entries.length - news.filter((item) => item.entry).length };
+}
+
+/** The event in words; a stage's run goes by the name and the try its row in the list has. */
+export function newsText(t: TFunction, entry: ChronologyEntry, pipeline: Pipeline | undefined): string {
+  const nth = entry.past?.kind === "attempt" && (entry.past.ordinal ?? 1) > 1 ? entry.past.ordinal : null;
+  const name = pipeline && entry.stageId ? stageNames(t, pipeline).get(entry.stageId) ?? entry.stageId : null;
+  return chronologyEntryText(t, entry, pipeline, name && [name, nth ? t("taskWork.attempt", { n: nth }) : null].filter(Boolean).join(" "));
 }
 
 /** «14:20» today, the date with it on any other day. */
@@ -85,16 +104,26 @@ export interface CardFactsProps {
   nowMs: number;
 }
 
+/** The files the task's branches committed: one quiet word in the card's foot, which opens the album's list of them. */
+export function CardFilesButton({ taskId, title, pipelines, files }: { taskId: string; title: string; pipelines: readonly Pipeline[]; files: readonly FileEntry[] }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(false);
+  return <>
+    <button type="button" className="bc-files" data-card-files={taskId} aria-label={t("album.buttonAriaFilesOnly", { title })} onClick={() => setOpen(true)}><FolderOpen aria-hidden />{t("files.title")}</button>
+    {open ? <TaskAlbum taskId={taskId} title={title} pipelines={pipelines} files={files} filesAvailable initialView="files" onClose={() => setOpen(false)} /> : null}
+  </>;
+}
+
 export function CardFacts({ taskId, title, news, steps, pipelines, files, filesAvailable, nowMs }: CardFactsProps) {
   const { t } = useLocale();
   const album = useTaskAlbumSummary(taskId);
   const count = album?.count ?? 0;
   const fresh = album?.newCount ?? 0;
   const thumbs = useThumbs(taskId ?? "", count);
-  const [open, setOpen] = useState<AlbumView | null>(null);
+  const [open, setOpen] = useState(false);
   const stamp = useStamp(nowMs);
   const byId = new Map(pipelines.map((pipeline) => [pipeline.id, pipeline] as const));
-  if (!news.length && !steps && !count && !filesAvailable && !open) return null;
+  if (!news.length && !steps && !count && !open) return null;
   return (
     <dl className="bc-facts">
       {news.length ? <>
@@ -103,7 +132,7 @@ export function CardFacts({ taskId, title, news, steps, pipelines, files, filesA
           {news.map((item) => (
             <p key={item.key} data-news={item.entry?.kind ?? "note"}>
               <time dateTime={new Date(item.atMs).toISOString()}>{stamp(item.atMs)}</time>
-              {item.entry ? chronologyEntryText(t, item.entry, item.entry.pipelineId ? byId.get(item.entry.pipelineId) : undefined) : item.text}
+              {item.entry ? newsText(t, item.entry, item.entry.pipelineId ? byId.get(item.entry.pipelineId) : undefined) : item.text}
             </p>
           ))}
         </dd>
@@ -111,23 +140,19 @@ export function CardFacts({ taskId, title, news, steps, pipelines, files, filesA
       {steps ? <><dt>{t("boardCard.steps")}</dt><dd>{steps}</dd></> : null}
       {taskId && count ? <>
         <dt>
-          <button type="button" className="bc-album" data-album-button={taskId} data-album-fresh={fresh ? "1" : "0"} aria-label={t(fresh ? "album.buttonAriaNew" : "album.buttonAria", { title, count })} onClick={() => setOpen("images")}>{t("cardState.images", { count })}</button>
+          <button type="button" className="bc-album" data-album-button={taskId} data-album-fresh={fresh ? "1" : "0"} aria-label={t(fresh ? "album.buttonAriaNew" : "album.buttonAria", { title, count })} onClick={() => setOpen(true)}>{t("cardState.images", { count })}</button>
           {fresh ? <span className="bc-fresh" data-album-card-new={fresh}>{t("album.newCount", { count: fresh })}</span> : null}
         </dt>
         <dd className="bc-shots">
           {thumbs.map((item) => (
-            <button key={item.id} type="button" className="bc-shot" aria-label={t("album.buttonAria", { title, count })} onClick={() => setOpen("images")}>
+            <button key={item.id} type="button" className="bc-shot" aria-label={t("album.buttonAria", { title, count })} onClick={() => setOpen(true)}>
               {/* eslint-disable-next-line @next/next/no-img-element -- a fenced local file or transcript bytes; next/image serves neither */}
               <img src={item.src} alt="" loading="lazy" decoding="async" />
             </button>
           ))}
         </dd>
       </> : null}
-      {taskId && filesAvailable ? <>
-        <dt>{t("files.title")}</dt>
-        <dd><button type="button" className="bc-link" data-card-files={taskId} aria-label={t("album.buttonAriaFilesOnly", { title })} onClick={() => setOpen("files")}>{t("boardCard.filesOpen")}</button></dd>
-      </> : null}
-      {taskId && open ? <TaskAlbum taskId={taskId} title={title} pipelines={pipelines} files={files} filesAvailable={filesAvailable} initialView={open} onClose={() => setOpen(null)} /> : null}
+      {taskId && open ? <TaskAlbum taskId={taskId} title={title} pipelines={pipelines} files={files} filesAvailable={filesAvailable} initialView="images" onClose={() => setOpen(false)} /> : null}
     </dl>
   );
 }

@@ -76,6 +76,8 @@ export interface KanbanCardProps extends CardEditing, OpenedCardPorts {
   projectNames?: Readonly<Record<string, string>> | null;
   /** The card's project label opens that project's own board. */
   onOpenProject?: (project: string) => void;
+  /** Stands under the heading of the cards no task holds, which says so once for all of them. */
+  grouped?: boolean;
   /** «Answer»: the question's form, the conversation or the lane's menu, by what the state names. */
   onAnswerCard?: (card: KanbanCardModel, state: CardState, anchor: HTMLElement) => void;
   /** The project's seat conversations: the news names their answers the orchestrator's. */
@@ -175,7 +177,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {projectName ? (
         <button type="button" className="bc-kicker" data-project-chip={card.project} title={t("kanban.openProjectBoard", { project: projectName })} aria-label={t("kanban.openProjectBoard", { project: projectName })} onClick={() => props.onOpenProject?.(card.project)}>{projectName}</button>
       ) : null}
-      {task ? null : <span className="bc-kicker" data-origin={card.origin}>{t(`kanban.origin.${card.origin}`)}</span>}
+      {task || props.grouped ? null : <span className="bc-kicker" data-origin={card.origin}>{t(`kanban.origin.${card.origin}`)}</span>}
       <div className="bc-face">
         {editing?.field === "title" ? (
           <CardInlineText field="title" draft={editing.draft} onDraft={(draft) => props.onEditDraft(card.id, draft)} onCommit={() => props.onCommitEdit(card.id)} onCancel={() => props.onCancelEdit(card.id)} />
@@ -196,7 +198,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {card.creations?.map((creation) => <PipelineCreationBlock key={creation.id} creation={creation} />)}
       {props.holdEditing && props.onSaveHold && props.onCancelHold ? <TaskHoldEditor hold={task?.hold} onSave={(hold) => props.onSaveHold?.(card, hold)} onCancel={props.onCancelHold} /> : null}
       {collapsed ? null : (
-        <OpenedCard {...props} title={title} remote={remote} face={face} words={words} plain={plain} answer={answer} asked={asked} progress={task?.progress ? progressLine(t, task.progress, nowMs) : null}
+        <OpenedCard {...props} title={title} remote={remote} face={face} words={words} plain={closed.counts ? null : plain} answer={answer} asked={asked} progress={task?.progress ? progressLine(t, task.progress, nowMs) : null}
           /* Not on the Overview: cards of several projects stand there and no seat is on screen to take the chip. */
           ask={task && !props.projectNames ? <AskButton card={card} taskId={task.id} title={title} onAsked={props.onAsked} /> : null} />
       )}

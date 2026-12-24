@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { translate, type TFunction } from "@/lib/i18n";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { cpuQueueDetail } from "@/lib/runtime/cpuQueueText";
@@ -7,8 +8,8 @@ import { lanesWait } from "@/lib/pipelines/laneStanding";
 import { taskMotion } from "@/lib/tasks/motion";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { cardDoing, cardFace, remoteFace, type FaceWords } from "./cardFace";
-import { cardNews } from "./CardFacts";
+import { cardDoing, cardFace, cardLanes, goingOn, remoteFace, type FaceWords } from "./cardFace";
+import { cardNews, newsText } from "./CardFacts";
 import { cardMenuGroups, columnMenuGroups, type CardMenuPorts, type MenuRow } from "./cardMenu";
 import { cardState } from "./cardState";
 import { columnShares } from "./ColumnHeader";
@@ -190,6 +191,20 @@ test("a card with several pipelines names each in its menu, its own actions unde
   expect(reached).toEqual(["second:resume", "second:close"]);
 });
 
+test("a stopped merge keeps its chain on the card, so the menu names it beside the pipeline at work", () => {
+  const merged = lane("completed", "pending", "passed", { id: "swap", task: "Search index", closedAt: iso(20), merge: { state: "blocked", prNumber: 12, reason: "conflicts", blockedAt: iso(10) } } as unknown as Partial<Pipeline>);
+  const of = card([merged, lane("running", "running", "running", { id: "refresh", task: "Refresh" })]);
+  const drawn = cardLanes(words(), of, faceOf(of)).chains.map((chain) => chain.summary.pipeline.id);
+  const rows = menu(of)[0]!.rows;
+  expect(rows.map((row) => row.id).sort()).toEqual(drawn.map((id) => `lane:${id}`).sort());
+  expect(drawn).toContain("swap");
+  const inside = (id: string) => rows.find((row) => row.id === `lane:${id}`)!.inside!.map((row) => row.id);
+  expect(inside("refresh")).toEqual(expect.arrayContaining(["pause", "stages", "close"]));
+  /* It has ended, so there is nothing to hold or close, and its answers stand under its name. */
+  expect(inside("swap")).toContain("stages");
+  expect(inside("swap")).not.toContain("close");
+});
+
 test("a column's menu carries its width, the pin and the bulk hide, and never opens empty", () => {
   const column = { widen() {}, narrow() {}, keepWide() {}, hide() {}, showHidden() {} };
   const ids = (input: Partial<Parameters<typeof columnMenuGroups>[0]>) => columnMenuGroups({ t: en, width: null, hide: null, hidden: 0, ports: column, ...input })[0]!.rows.map((row) => row.id);
@@ -207,10 +222,43 @@ test("the news holds the two newest events worth telling, the agent's note among
   expect(routine).toBe(3);
 });
 
+test("a run that sent the work back is no news, and one that failed says which try it was", () => {
+  const sent = lane("running", "running", "running", { runs: [
+    { stageId: "review", attempts: [{ n: 1, state: "failed", startedAt: iso(80), completedAt: iso(70), verdict: { status: "fail" } }, { n: 2, state: "failed", startedAt: iso(30), completedAt: iso(20) }] },
+    { stageId: "build", attempts: [{ n: 1, state: "passed", startedAt: iso(120), completedAt: iso(90) }, { n: 2, state: "passed", startedAt: iso(69), completedAt: iso(31), activatedBy: { edge: "fail", stageId: "review", attempt: 1 } }] },
+  ] } as unknown as Partial<Pipeline>);
+  const failed = (attempt: number, minutesAgo: number) => ({ key: `failed:${attempt}`, kind: "attempt-failed", atMs: NOW - minutesAgo * 60_000, pipelineId: "lane", stageId: "review", attempt, past: { kind: "attempt", of: 2, ordinal: attempt } }) as unknown as ChronologyEntry;
+  const { news, routine } = cardNews([failed(1, 70), failed(2, 20)], undefined, [sent]);
+  expect([news.map((item) => item.key), routine]).toEqual([["failed:2"], 1]);
+  expect(newsText(en, news[0]!.entry!, sent)).toBe("Review try 2 failed");
+});
+
+test("words after a colon lose the capital of an ordinary word and keep a name's", () => {
+  expect(goingOn("Reject requests without a signature?", "en")).toBe("reject requests without a signature?");
+  expect(goingOn("Відхиляти запити", "uk")).toBe("відхиляти запити");
+  for (const kept of ["PR #12, still running", "GitHub answered", "Delegatus restarted", "New York time", "I cannot tell", "3 findings"]) expect(goingOn(kept, "en")).toBe(kept);
+});
+
+test("whatever stopped a lane, the orchestrator on it is one state with one colour, in the column's bar too", () => {
+  for (const detail of ["publishing the passed stage failed", "stopped"]) {
+    const stopped = lane("needs_decision", "needs_decision", "needs_decision", { stateDetail: detail });
+    stopped.attentionRoute = { key: laneRouteKey(stopped, "lane-decision"), owner: "seat", seat: "conversation_seat" } as Pipeline["attentionRoute"];
+    const of = card([stopped]);
+    expect(cardState(of, NOW / 1000)?.owner).toBe("seat");
+    expect([faceOf(of).doing, columnShares([of], NOW / 1000)]).toEqual(["fix", [{ id: "fix", count: 1 }]]);
+  }
+});
+
 test("a chain lies down only on a card with a line's room for every name", () => {
   const short = [{ name: "Build", here: false }, { name: "Review", here: true }];
-  expect(chainRoom(short)).toBe(420);
-  expect(chainRoom([...short, ...short, ...short])).toBeGreaterThan(420);
+  expect(chainRoom(short)).toBe(400);
+  expect(chainRoom([...short, ...short, ...short])).toBeGreaterThan(400);
+  /* Seven short stages stand in one line on the card a 1440 px window gives, six on the one at 1024. */
+  const chain = (names: string[], here: string) => names.map((name) => ({ name, here: name === here }));
+  expect(chainRoom(chain(["Plan", "Design", "Critic", "Build", "Review", "Fix", "Verify"], "Build"))).toBeLessThanOrEqual(536);
+  expect(chainRoom(chain(["Plan", "Design", "Critic", "Build", "Review", "Verify"], "Build"))).toBe(400);
+  /* A lane at its last place keeps a readable line under that place. */
+  expect(chainRoom(chain(["Plan", "Design", "Critic", "Build", "Fix"], "Fix"))!).toBeGreaterThan(chainRoom(chain(["Fix", "Plan", "Design", "Critic", "Build"], "Fix"))! - 1);
   expect(chainRoom(Array(12).fill({ name: "A stage with a long name", here: false }))).toBeNull();
 });
 
@@ -293,6 +341,7 @@ test("a card another machine runs says how that machine's lane stands, and works
 test("a conversation no task holds says how its last turn ended, never that it has not started", () => {
   const talk = (state: string) => faceOf(card([], { task: null, motion: { key: "not-started" }, members: [{ state, file: { path: "/fixture/talk.jsonl", mtime: NOW / 1000 - 2_220 }, working: false }] } as unknown as Partial<KanbanCard>));
   expect([talk("stalled").doing, plain(talk("stalled").line)]).toEqual(["fail", "Stalled · 37m ago"]);
-  expect([talk("done").doing, plain(talk("done").line)]).toEqual(["idle", "Done · 37m ago"]);
+  expect([talk("done").doing, plain(talk("done").line)]).toEqual(["done", "Done · 37m ago"]);
+  expect(talk("returned").doing).toBe("done");
   expect(talk("killed").doing).toBe("fail");
 });

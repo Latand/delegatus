@@ -721,7 +721,7 @@ export function MobileKanban(props: MobileKanbanProps) {
     for (const row of remoteAgents) if (row.task) byTask.set(row.task, [...(byTask.get(row.task) ?? []), row]);
     return byTask;
   }, [remoteAgents]);
-  const cardOf = (item: PhoneItem) => (
+  const cardOf = (item: PhoneItem, grouped = false) => (
     <PhoneCard
       key={item.key}
       card={item.card}
@@ -736,6 +736,7 @@ export function MobileKanban(props: MobileKanbanProps) {
       seatConversationIds={seatConversationIds}
       hasSheet={item.kind === "task" || item.kind === "pipeline" && item.card.pipelines.length > 0 || item.reasons.length > 0 || rowActionsOf(item).length > 0}
       holdEditing={holdEditingKey === item.key}
+      grouped={grouped}
       ports={cardPorts}
     />
   );
@@ -798,8 +799,8 @@ export function MobileKanban(props: MobileKanbanProps) {
                 <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
               ) : (
                 <div className="flex flex-col gap-2.5 px-3 pb-3 pt-2.5">
-                  {column.pinned.map(cardOf)}
-                  {column.cards.map(cardOf)}
+                  {column.pinned.map((item) => cardOf(item))}
+                  {column.cards.map((item) => cardOf(item))}
                   {column.more > 0 ? (
                     <button
                       type="button"
@@ -815,7 +816,7 @@ export function MobileKanban(props: MobileKanbanProps) {
                       <div data-phone-kanban-unlinked={column.unlinked.length} className="flex min-h-[34px] items-center px-1 pt-1.5 text-label font-semibold text-secondary">
                         {t("kanban.notOnTask", { count: column.unlinked.length })}
                       </div>
-                      {column.unlinked.map(cardOf)}
+                      {column.unlinked.map((item) => cardOf(item, true))}
                     </>
                   ) : null}
                   {status === "inbox" && remoteAgents.some((row) => !row.task) ? <div className="rounded-xl bg-card px-3"><RemoteAgents rows={remoteAgents.filter((row) => !row.task)} nowMs={nowMs} /></div> : null}

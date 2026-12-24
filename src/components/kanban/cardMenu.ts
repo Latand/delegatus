@@ -34,10 +34,6 @@ export interface MenuRow {
   disabled?: boolean;
   /** Why it is refused, or what it acts on: the tooltip and the accessible description. */
   why?: string | null;
-  /** Lines under the label, only where the choice cannot be read without them. */
-  lines?: readonly string[];
-  /** A branch, drawn under the first line and broken only after a slash. */
-  branch?: string | null;
   /** The row moves focus itself: closing the menu hands none back. */
   keepFocus?: boolean;
   inside?: readonly MenuRow[];
@@ -125,11 +121,12 @@ function closeRow({ t, ports, ...input }: CardMenuInput, pipeline: Pipeline): Me
 
 export function cardMenuGroups(input: CardMenuInput): MenuGroup[] {
   const { t, card, lead, ports } = input;
-  const open = card.pipelines.map((entry) => entry.pipeline).filter((pipeline) => !pipelineEnded(pipeline) && pipeline.stages.length);
-  /* With several pipelines under way each has a row of its own name, and what can be done with it stands under that. */
+  /* The pipelines the closed card draws a chain for (`cardLanes`): one whose merge stopped is among them. */
+  const open = card.pipelines.map((entry) => entry.pipeline).filter((pipeline) => laneState(pipeline).owner !== "done" && pipeline.stages.length);
+  /* With several each has a row of its own name, and what can be done with it stands under that. */
   const several = open.length > 1;
   const lane = several
-    ? open.map((pipeline): MenuRow => ({ id: `lane:${pipeline.id}`, icon: Workflow, label: pipelineTitle(t, pipeline), inside: [...laneRows(input, pipeline).flatMap((row) => row.inside ?? [row]), closeRow(input, pipeline)] }))
+    ? open.map((pipeline): MenuRow => ({ id: `lane:${pipeline.id}`, icon: Workflow, label: pipelineTitle(t, pipeline), inside: [...laneRows(input, pipeline).flatMap((row) => row.inside ?? [row]), ...(pipelineEnded(pipeline) ? [] : [closeRow(input, pipeline)])] }))
     : lead && lead.stages.length ? laneRows(input, lead) : [];
   const groups: MenuGroup[] = [{ id: "lane", rows: [...lane, ...(input.extra ?? [])] }];
   if (card.task) {

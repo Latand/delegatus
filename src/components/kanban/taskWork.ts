@@ -11,7 +11,7 @@ import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipeli
 import { conversationFrameRole } from "@/lib/roleFrames";
 import type { FileEntry } from "@/lib/types";
 
-import { CARD_DRAWN, cardLanes, dayText, haltName, laneFace, overdueText, spanText, type CardFace, type FaceWords, type LaneFace } from "./cardFace";
+import { CARD_DRAWN, cardLanes, dayText, goingOn, haltName, laneFace, overdueText, spanText, type CardFace, type FaceWords, type LaneFace } from "./cardFace";
 import type { KanbanCard, KanbanFolded, KanbanMember } from "./kanbanModel";
 import { pipelineTitle } from "./PipelineSection";
 import { valuesOf } from "./stageIdentity";
@@ -97,7 +97,7 @@ function newestFirst(talks: Talk[]): Talk[] {
 }
 
 /** The attempt a fail edge of this one activated: where its work went back to. */
-function sentBackTo(pipeline: Pipeline, stageId: string, n: number): string | null {
+export function sentBackTo(pipeline: Pipeline, stageId: string, n: number): string | null {
   for (const run of pipeline.runs) {
     if (run.attempts.some((attempt) => attempt.activatedBy?.edge === "fail" && attempt.activatedBy.stageId === stageId && attempt.activatedBy.attempt === n)) return run.stageId;
   }
@@ -150,7 +150,7 @@ function runsOf(words: FaceWords, card: WorkCard, face: LaneFace, members: Reado
         model: values.model,
         subject: null,
         result: state === "run" ? member ? doingNow(words, member) : null
-          : state === "back" && back ? [t("taskWork.backTo", { stage: names.get(back) ?? back }), said].filter(Boolean).join(": ")
+          : state === "back" && back ? [t("taskWork.backTo", { stage: names.get(back) ?? back }), said ? goingOn(said, words.locale) : null].filter(Boolean).join(": ")
           : state === "wait" && member && quiet(member) ? stateWord(words, member)
           : said ?? (state === "fail" || state === "skip" ? sentence(words, attemptStateLabel(t, state === "fail" ? "failed" : "skipped")) : null),
         startedMs,
@@ -187,12 +187,11 @@ export function laneNow({ t, locale }: Pick<FaceWords, "t" | "locale">, face: La
   if (here.chip) {
     const stage = stageNames(t, face.summary.pipeline).get(here.chip.stage.id) ?? here.chip.stage.id;
     if (face.doing === "run") return t("taskWork.workingOn", { stage });
-    return face.line ? `${stage}: ${face.line}` : stage;
+    /* A line with a colon of its own follows the stage after a comma. */
+    return face.line ? `${stage}${face.line.includes(": ") ? "," : ":"} ${goingOn(face.line, locale)}` : stage;
   }
   const name = haltName(t, here);
-  /* What follows a pull request's halt starts with a name of its own. */
-  const own = here.halt === "checks" || here.halt === "merge" || here.halt === "limit";
-  return face.line ? `${name}, ${own ? face.line : face.line.charAt(0).toLocaleLowerCase(locale) + face.line.slice(1)}` : name;
+  return face.line ? `${name}, ${goingOn(face.line, locale)}` : name;
 }
 
 type WorkCard = Pick<KanbanCard, "task" | "pipelines" | "members" | "folded" | "past">;
@@ -269,14 +268,17 @@ export function talkOrder(work: TaskWork): Talk[] {
   });
 }
 
+/** Two names a reader would read as one. */
+export const sameName = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+
 /** A conversation's name in one line: its role, which try, and on what. */
 export const talkName = (talk: Talk) => [[talk.role, talk.round].filter(Boolean).join(" "), talk.subject].filter(Boolean).join(", ");
 
-/** Where a conversation stands in the task's list, and its neighbours there; null for one the list does not hold. */
-export function talkPlace(work: TaskWork, identity: string | null): { n: number; count: number; previous: Talk | null; next: Talk | null } | null {
+/** A conversation and where it stands in the task's list, with its neighbours there; null for one the list does not hold. */
+export function talkPlace(work: TaskWork, identity: string | null): { talk: Talk; n: number; count: number; previous: Talk | null; next: Talk | null } | null {
   const order = talkOrder(work);
   const at = order.findIndex((talk) => talk.identity === identity);
-  return at < 0 ? null : { n: at + 1, count: order.length, previous: order[at - 1] ?? null, next: order[at + 1] ?? null };
+  return at < 0 ? null : { talk: order[at]!, n: at + 1, count: order.length, previous: order[at - 1] ?? null, next: order[at + 1] ?? null };
 }
 
 export interface ClosedWork {
@@ -288,6 +290,8 @@ export interface ClosedWork {
   several: boolean;
   /** The rows say who works and for how long, so the card's own line, which would only count them, gives way. */
   told: boolean;
+  /** The card's own line only counts who works, which every row of the opened card says better. */
+  counts: boolean;
   /** Work under way that found no room. */
   left: number;
   /** What is over beside work under way; zeros where nothing is under way. */
@@ -304,11 +308,13 @@ export function closedWork(words: FaceWords, card: WorkCard, face: CardFace, sta
   const working = newestFirst(loose.filter((_, index) => outside[index]!.working));
   const now = working.slice(0, CARD_DRAWN - lanes.open);
   const beside = lanes.open + now.length > 0;
+  const counts = working.length > 0 && face.line !== null && face.doing === "run" && !state.answers && !state.remote && overdueText(words, card.task) === null;
   return {
     chains: now.length && !lanes.open ? [] : lanes.chains,
     now,
     several: lanes.open + now.length > 1,
-    told: now.length > 0 && now.length === working.length && face.line !== null && face.doing === "run" && !state.answers && !state.remote && overdueText(words, card.task) === null,
+    told: counts && now.length === working.length,
+    counts,
     left: lanes.more + working.length - now.length,
     finished: beside ? { pipelines: lanes.over, talks: loose.filter((talk) => talk.state === "done").length, failed: loose.filter((talk) => talk.state === "fail").length } : { pipelines: 0, talks: 0, failed: 0 },
   };

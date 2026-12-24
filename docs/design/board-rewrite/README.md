@@ -26,7 +26,7 @@ built, and of where each function of the older card went.
 - A card that waits for your answer has the question's own reason and
   **Answer**; no other card has a button on its face.
 - Each pipeline that is not over has its own chain, under its name where the card
-  holds several things. The conversations at work outside a pipeline follow, each
+  holds several things. A name that only repeats the title is left out. The conversations at work outside a pipeline follow, each
   with its time so far. At most three stand there in all. One line counts what is
   left out and what is over, a conversation that did not finish apart from the
   finished ones. A task with nothing under way shows the pipeline its state is
@@ -40,19 +40,32 @@ tone, `laneChain.ts` into places on the chain.
 
 The header is a name, a count and one button, ⋯. A 2 px bar in it divides the
 column: amber is only what waits for your answer, then what runs, what the
-machine sees to, what failed and what is paused. An empty column folds to a
+orchestrator sees to, what failed and what is paused. An empty column folds to a
 strip that names itself. The cards that need you stay first, then the newest
-work. The columns scroll sideways where they do not fit, without snapping.
+work.
+
+At 1440 px the shelves are 244 px and the work column 564 px, with one margin on
+both sides of the board; at 1024 px the work column is 440 px and the next column
+shows its edge. The columns scroll sideways where they do not fit, and at rest
+the first shelf and the work column are whole. No row above them repeats their
+names and counts: only the narrowest boards, one column at a time, have tabs.
+
+Conversations and pipelines that no task holds stand in the Inbox under one
+heading with their number, so the header counts tasks alone.
 
 The column's menu is as wide as a narrow column, so it covers the cards under it
 line by line.
 
 ## The opened card
 
-The summary, the news, the images, **Ask**, the agents and, folded, the
-technical details: description, agent notes, creation date, checklist, waiting
-reason, priority, links and one row per pipeline with its own menu (attach a
-pull request, checks, review changes, whether it finishes the task).
+The summary, the news, the images, **Ask** with **Files** beside it, the agents
+and, folded, the technical details: description, agent notes, creation date,
+checklist, waiting reason, priority, links and one row per pipeline with its own
+menu (attach a pull request, checks, review changes, whether it finishes the
+task). A pull request stands once, on its pipeline's row.
+
+The news names a stage as the list does and leaves out what the list already
+tells: a run that sent the work back has its own row there.
 
 ### Who worked
 
@@ -70,7 +83,9 @@ Under the summary stands the work of the task's agents, pipelines first.
   over, are rows and counts like any other.
 - **Newest first, everywhere.** What waits to run next is the top line of a
   pipeline, over its newest run, and one line joins the marks from there down to
-  the first run. Runs of an earlier day stand under that day's name.
+  the first run. Runs of an earlier day stand under that day's name. The order is
+  named only where there is more than one conversation, and a lone fold leaves its
+  number to the line above it.
 - **A row** says the role with its engine mark, the try when it is not the first,
   the subject, the start, the length and the result. A mark at its left gives the
   state: a tick, the green dot of work, a ring for a pause or a wait, a turned
@@ -83,7 +98,7 @@ Under the summary stands the work of the task's agents, pipelines first.
   full screen. The card holds no conversation text and no composer. A stage's
   name in the top line opens its first message; on the phone the whole line is one
   press, which opens the pipeline's stages.
-- **A long list** keeps its newest eight rows, three in a card under 420 px. One
+- **A long list** keeps its newest eight rows, three in a card under 400 px. One
   line says how many stand below and from when to when, and a press shows them
   with the focus on the first. A single row left over is drawn, not counted.
 
@@ -102,16 +117,18 @@ that is open; one that was only passed on the way leaves the open ones by itself
 A stage's first message stands under "First messages", and what is open from
 other tasks under those. An agent with no card has the plain list of open agents.
 
-On the phone a strip under the bar names both neighbours, and the place between
-them opens the list as a sheet.
+On the phone a strip under the bar names both neighbours. Between them stand the
+open run's role and try over its place, and a press there opens the list as a
+sheet.
 
 ## The menu
 
 Three groups: the pipeline, the task, and what takes the card away. "Retry or
-skip", "Look" and "Move" open in place. A task with several pipelines under way
-names each of them in the first group, and what can be done with a pipeline,
-closing it too, opens under its name. A row that cannot be chosen says why in
-its tooltip. The groups are plain data (`cardMenu.ts`), and the phone's sheet
+skip", "Look" and "Move" open in place. A task with several pipelines that are
+not over names each of them in the first group, one that stopped at its merge
+too, and what can be done with a pipeline, closing it too, opens under its name.
+A row is one short label. Why it cannot be chosen, or the conversation and branch
+"Pipeline from conversation" starts from, is in its tooltip. The groups are plain data (`cardMenu.ts`), and the phone's sheet
 draws the same ones.
 
 ## The phone
@@ -155,7 +172,7 @@ One column at a time, the same card stood up in it (`PhoneCard.tsx` over
 | Close the pipeline | Last row of the card menu |
 | Past attempts, return counts, the graph | The large window, through "Open stages" |
 | A stage's model, effort, place and next model | The tooltip of the stage's name; the large window shows them in full. On the phone the stage's row on the pipeline's screen has them. |
-| A lane's optional failed checks, merge note and links | The lane's row in the technical details; the task's row above holds every link, so a lane names its own only beside other lanes or when it has no pull request |
+| A lane's optional failed checks, merge note and links | The lane's row in the technical details; the task's row above holds only the links no lane has |
 | Conversations and the composer in the card | The large window, from a row of the opened card |
 | Attach a link, checks, review changes | The pipeline's menu in the technical details |
 | How often a finding was seen again, and when last | Technical details |
@@ -200,8 +217,8 @@ side and one of twenty runs. `-t "opened card's work"` draws them in either driv
 
 They draw the board at 1440 and 1024 px, light and dark, in both languages, and
 fail on cut, covered or overlapping text, a menu or a flap that cuts a line, a
-second button in a column's header, and a stage that looks active without
-working. The phone driver draws the same scenes at 390, 320 and 430 px:
+second button in a column's header, a first or a work column that meets the
+window's edge at rest, and a stage that looks active without working. The phone driver draws the same scenes at 390, 320 and 430 px:
 
 ```
 LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=<chrome> LLV_STATE_DIR=<private dir> LLV_EVIDENCE_DIR=<dir> \

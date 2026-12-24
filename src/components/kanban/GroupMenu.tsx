@@ -1,10 +1,9 @@
 "use client";
 
 import { Check, ChevronDown } from "lucide-react";
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Z } from "@/components/layers";
-import { BranchName } from "@/components/pipelines/BranchName";
 
 import type { MenuGroup, MenuRow } from "./cardMenu";
 import { useMenuDismiss } from "./kanbanMenus";
@@ -41,7 +40,7 @@ function Row({ row, depth = 0, expanded, onPress, onRefused }: { row: MenuRow; d
     >
       {swatch ? null : <>
         {row.icon ? <row.icon aria-hidden /> : null}
-        <span className="gm-label">{row.label}{row.lines?.map((line, index) => <Fragment key={line}><span className="gm-line">{line}</span>{index === 0 && row.branch ? <BranchName branch={row.branch} className="gm-line" /> : null}</Fragment>)}</span>
+        <span className="gm-label">{row.label}</span>
         {row.inside ? <ChevronDown className="gm-fold" aria-hidden /> : row.checked ? <Check className="gm-check" aria-hidden /> : null}
       </>}
       {row.why ? <span id={why} hidden>{row.why}</span> : null}
