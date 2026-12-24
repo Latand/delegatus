@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -233,23 +234,27 @@ const rows = (host: HTMLElement) => all(host, "[data-found]").map((row) => row.d
 const press = (element: Element | null | undefined) => flushSync(() => (element as HTMLElement).click());
 
 /* Under happy-dom the `input` alone leaves React's update pending; the key behind it flushes. The list follows a frame later. */
+/** Runs a step and everything React put off because of it: the search reads a deferred text, which a fixed wait can miss on a busy machine. */
+async function through(step: () => void | Promise<void>): Promise<void> {
+  const world = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  world.IS_REACT_ACT_ENVIRONMENT = true;
+  try { await act(async () => { await step(); }); } finally { world.IS_REACT_ACT_ENVIRONMENT = false; }
+}
 async function type(host: HTMLElement, query: string): Promise<void> {
   const input = field(host);
   input.focus();
   const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
-  flushSync(() => {
+  await through(() => {
     setter.call(input, query);
     input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
     input.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "s", bubbles: true }) as unknown as Event);
   });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  flushSync(() => undefined);
 }
 function key(element: Element, name: string): void {
   flushSync(() => { element.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }) as unknown as Event); });
   flushSync(() => undefined);
 }
-const answered = async () => { await new Promise((resolve) => setTimeout(resolve, 320)); await settle(); flushSync(() => undefined); };
+const answered = () => through(async () => { await new Promise((resolve) => setTimeout(resolve, 320)); await settle(); });
 
 describe("the columns", () => {
   test("live work of three projects stands in one column, each card under its project, with its agent", () => {

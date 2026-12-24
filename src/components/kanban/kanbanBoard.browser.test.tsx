@@ -38437,7 +38437,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
-    { name: "overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
     {
       name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
       check: async (page) => {
@@ -38578,7 +38578,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     ] },
     { name: "overview-hidden", query: fleet(), hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 880); } },
     { name: "overview-found", query: fleet(), shows: "[data-overview-found]", window: "[data-overview-found]", act: find("api") },
-    { name: "overview-found-tasks", query: fleet(), shows: "[data-found^='task:']", window: "[data-overview-found]", act: find((_, lang) => (lang === "uk" ? "відповід" : "answers")) },
+    { name: "overview-found-tasks", query: fleet(), shows: "[data-found^='task:']", window: "[data-overview-found]", act: find((_, lang) => (lang === "uk" ? "відповід" : "answers")), check: async (page) => page.evaluate(() => {
+      const list = document.querySelector("[data-overview-found]")!.getBoundingClientRect();
+      return [...document.querySelectorAll("[data-overview-empty] :is(h2, p)")].filter((line) => line.getBoundingClientRect().right > list.left - 4).map((line) => `the list covers «${line.textContent}»`);
+    }) },
     { name: "overview-found-nothing", query: fleet(), shows: "[data-overview-empty]", act: find("zzz") },
     { name: "overview-found-error", query: `${fleet()}&found=error`, shows: "[data-found='retry']", window: "[data-overview-found]", act: find("api") },
     { name: "overview-crowd", query: fleet("crowd"), shows: "[data-below]", check: agree },

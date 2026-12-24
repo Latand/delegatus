@@ -108,7 +108,7 @@ export function Overview({ summaries, places, archived, note, lead, onOpen, onOp
       {lead}
       <span role="status" className="sr-only">{words ? t("overview.found.live", { count: asks.length + live.length + stops.length }) : ""}</span>
       {narrowed && !asks.length && !live.length && !stops.length
-        ? found.nothing || !words ? <Whole title={t("overview.noMatch")} /> : <Whole title={t("overview.noLiveMatch")} hint={t("overview.noLiveMatchHint")} />
+        ? found.nothing || !words ? <Whole title={t("overview.noMatch")} /> : <Whole title={t("overview.noLiveMatch")} hint={t("overview.noLiveMatchHint")} beside />
         /* Only when no agent works in any project does the whole view say so. */
         : !board.live.length && !board.asks.length
           ? <Whole title={t("overview.noneAnywhere")} hint={projects.length === 1 ? t("overview.noneInProject") : t("overview.noneAnywhereHint", { count: projects.length })} stops={stops} now={now} onOpen={press} />
@@ -117,11 +117,11 @@ export function Overview({ summaries, places, archived, note, lead, onOpen, onOp
   );
 }
 
-function Whole({ title, hint, stops = [], now = 0, onOpen }: { title: string; hint?: string; stops?: readonly OverviewWork[]; now?: number; onOpen?: (work: OverviewWork) => void }) {
+function Whole({ title, hint, beside = false, stops = [], now = 0, onOpen }: { title: string; hint?: string; /** The search's list is open at the right: the words stand clear of it. */ beside?: boolean; stops?: readonly OverviewWork[]; now?: number; onOpen?: (work: OverviewWork) => void }) {
   const { t } = useLocale();
   const id = useId();
   return (
-    <div data-overview-empty="" onKeyDown={walkCards} className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 pb-16 text-center">
+    <div data-overview-empty="" onKeyDown={walkCards} className={`flex min-h-0 flex-1 flex-col items-center justify-center gap-1 pb-16 pl-6 text-center ${beside ? "pr-[580px]" : "pr-6"}`}>
       <h2 className="text-title font-semibold">{title}</h2>
       {hint ? <p className="max-w-[420px] text-body text-secondary">{hint}</p> : null}
       {stops.length && onOpen ? (
