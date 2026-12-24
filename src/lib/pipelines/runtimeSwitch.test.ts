@@ -324,11 +324,204 @@ test("runtime retry retains its intent when target authorization changes during 
   h.ports.stopStageAgent = async () => { h.ports.allowedAccountIds = () => ["default"]; return { outcome: "not-running" }; };
   expect((await patchPipeline(chosen.pipeline!.id, { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 }, h.ports)).error).toBeUndefined();
   await tickPipelines([], h.ports);
-  expect(loadPipelines()[0]!.stateDetail).toContain("target account is no longer allowed");
+  // Cleanup settles; the new attempt keeps the stage's pin and the launch's own account admission holds it.
+  const held = loadPipelines()[0]!;
+  expect({ detail: held.stateDetail ?? "", attempts: held.runs[0]!.attempts.length, retry: held.runs[0]!.attempts[0]!.runtimeSwitches![0]!.retry })
+    .toEqual({ detail: expect.not.stringContaining("cleanup pending"), attempts: 2, retry: expect.objectContaining({ completedAt: expect.any(String) }) });
+  expect(held.runs[0]!.attempts[1]!.definition?.account).toBe("target");
   expect(h.spawnCount()).toBe(1);
   h.ports.stopStageAgent = async () => ({ outcome: "not-running" }); h.ports.allowedAccountIds = () => ["default", "target"];
   await tickPipelines([], h.ports); await tickPipelines([], h.ports);
   expect(h.spawnCount()).toBe(2);
+  expect(h.spawnInputs[1]).toMatchObject({ requestedAccountId: "target" });
+});
+
+/* The 2026-11-17 lanes: an apply-now Claude→Codex handoff picked the
+   project's fallback Codex account automatically, the seat paused the lane
+   while the switch was still cutting (the pause's stop reads as a kill), the
+   lane resumed, the switch failed on that kill and retry-stage was accepted.
+   Each lane then sat in "cleanup pending" until it was closed. */
+async function stuckSwitchRetry(h: ReturnType<typeof switchHarness>, codexPool = ["codex-primary", "codex-fallback"]) {
+  const pool: Record<string, string[]> = { claude: ["default"], codex: codexPool };
+  h.ports.fallbackAccountIds = (_project, engine) => engine === "codex" ? ["codex-fallback"] : [];
+  let codexReady = true;
+  let killed = false;
+  h.ports.allowedAccountIds = (_project, engine) => pool[engine] ?? null;
+  h.ports.engineReadiness = engine => engine === "codex" && !codexReady ? "signed-out" : "connected";
+  // Automatic selection lands on the last allowed account: the fallback while it is allowed.
+  h.ports.resolveProjectSpawn = (engine, request) => ({ kind: "available",
+    account: switchAccount(engine as "claude" | "codex", request.requestedId ?? pool[engine]!.at(-1)!) });
+  h.ports.runtimeSwitchKilled = async () => killed;
+  // A launch without a requested account is placed by the project binding, as the account manager does.
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = (input, ...rest) => spawn({ ...input, requestedAccountId: input.requestedAccountId ?? pool[input.role.engine]!.at(-1)! }, ...rest);
+  h.ports.stopStageAgent = async (_target, options) => {
+    if (options?.operationId?.startsWith("stage-suspend")) { killed = true; return { outcome: "stopped" }; }
+    if (options?.operationId?.endsWith("-stop")) return { outcome: "unconfirmed", operationId: options.operationId, detail: "stop answer pending" };
+    return { outcome: "not-running" };
+  };
+  // Each conversation runs the runtime its launch asked for.
+  h.ports.conversationGeneration = id => {
+    const index = id === STAGE_CONVERSATION ? 0 : Number(id.slice(`${STAGE_CONVERSATION}_`.length)) - 1;
+    const input = h.spawnInputs[index];
+    return input ? { engine: input.role.engine, model: input.role.model, effort: input.role.effort, serviceTier: null,
+      accountId: input.requestedAccountId ?? "default", sessionId: `session-${index + 1}`, agentPath: STAGE_TRANSCRIPT } : null;
+  };
+  const lane = await runningStage(h);
+  const operator = { kind: "operator" } as const;
+  const codex = { engine: "codex", model: "gpt-6.1-sol", effort: "high" } as const;
+  const chosen = await patchPipeline(lane.id, { action: "override-stage", stageId: "plan", ...codex, applyNow: true }, h.ports, operator);
+  expect(chosen.runtimeSwitch).toMatchObject({ mode: "handoff", to: { accountId: codexPool.at(-1), accountPinned: false } });
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]!.phase).toBe("cutting");
+  expect((await patchPipeline(lane.id, { action: "pause", reason: "switch landed on the fallback account" }, h.ports, operator)).error).toBeUndefined();
+  expect((await patchPipeline(lane.id, { action: "resume" }, h.ports, operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: "stage stopped by kill during runtime switch" });
+  const retry = { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 } as const;
+  return { lane, operator, codex, pool, retry, chosen,
+    setCodexReady: (ready: boolean) => { codexReady = ready; },
+    attempts: () => loadPipelines()[0]!.runs[0]!.attempts };
+}
+
+test("a switch retry whose target account left the binding starts the stage's configured runtime on an allowed account", async () => {
+  const h = switchHarness(); const lane = await stuckSwitchRetry(h);
+  lane.pool.codex = ["codex-primary"];
+  expect((await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  const after = loadPipelines()[0]!;
+  expect({ state: after.state, detail: after.stateDetail ?? "", attempts: lane.attempts().length }).toEqual({ state: "running", detail: expect.not.stringContaining("cleanup pending"), attempts: 2 });
+  expect(lane.attempts()[0]!.runtimeSwitches![0]!.retry?.completedAt).toBe(h.ports.now());
+  expect(lane.attempts()[1]).toMatchObject({ n: 2, state: "running", accountId: "codex-primary", restartContext: { previousAttempt: 1 } });
+  // The automatic choice is made again for the new attempt; the fallback never became a pin.
+  expect(lane.attempts()[1]!.definition?.account).toBeNull();
+  expect(h.spawnInputs[1]).toMatchObject({ role: lane.codex, requestedAccountId: "codex-primary", cwd: lane.lane.worktreeDir });
+});
+
+for (const primaryAvailable of [false, true]) test(`a switch and its retry name a fallback account (primary available=${primaryAvailable})`, async () => {
+  const { pipelineStageRead } = await import("@/lib/mcp/compactAnswers");
+  const h = switchHarness(); const lane = await stuckSwitchRetry(h, primaryAvailable ? ["codex-primary"] : ["codex-primary", "codex-fallback"]);
+  const chosen = lane.chosen;
+  expect(chosen.runtimeSwitch!.to.accountId).toBe(primaryAvailable ? "codex-primary" : "codex-fallback");
+  expect(chosen.runtimeSwitch!.to.accountFallback).toBe(primaryAvailable ? undefined : true);
+  expect(chosen.graphEdit!.summary.includes("fallback account")).toBe(!primaryAvailable);
+  expect((await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  expect(lane.attempts()[1]).toMatchObject({ n: 2, state: "running", accountId: primaryAvailable ? "codex-primary" : "codex-fallback" });
+  const read = pipelineStageRead(loadPipelines()[0]!, "plan").attempt as { fallbackAccount?: string };
+  expect(read.fallbackAccount).toBe(primaryAvailable ? undefined : "codex-fallback");
+  const { isStoredPipeline } = await import("./store");
+  expect(isStoredPipeline(loadPipelines()[0]!)).toBe(true);
+});
+
+test("a switch retry whose target engine is unavailable completes its cleanup and leaves the launch to report the engine", async () => {
+  const h = switchHarness(); const lane = await stuckSwitchRetry(h);
+  lane.setCodexReady(false);
+  expect((await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator)).error).toBeUndefined();
+  for (let tick = 0; tick < 3; tick++) { await tickPipelines([], h.ports); h.advance(60_000); }
+  const waiting = loadPipelines()[0]!;
+  expect({ detail: waiting.stateDetail ?? "", retry: lane.attempts()[0]!.runtimeSwitches![0]!.retry, attempts: lane.attempts().length })
+    .toEqual({ detail: expect.not.stringContaining("cleanup pending"), retry: expect.objectContaining({ completedAt: expect.any(String) }), attempts: 2 });
+  expect(h.spawnCount()).toBe(1);
+  // The fresh attempt's own launch admission names the engine; it is an ordinary stage retry from here.
+  expect(waiting.stateDetail).toContain("no Codex account is signed in");
+  lane.setCodexReady(true);
+  expect((await patchPipeline(lane.lane.id, { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 2 }, h.ports, lane.operator)).error).toBeUndefined();
+  for (let tick = 0; tick < 3 && h.spawnCount() < 2; tick++) { await tickPipelines([], h.ports); h.advance(60_000); }
+  expect({ spawns: h.spawnCount(), detail: loadPipelines()[0]!.stateDetail }).toMatchObject({ spawns: 2 });
+  expect(h.spawnInputs[1]).toMatchObject({ role: lane.codex });
+  expect(lane.attempts().at(-1)).toMatchObject({ state: "running", effectiveRole: lane.codex });
+});
+
+test("a dead same-engine source with path-pending recovery blocks until a fresh retry can retire it", async () => {
+  const h = switchHarness();
+  const role = h.ports.roleLookup!;
+  const profile = { engine: "codex", model: "gpt-6-astra", effort: "high", serviceTier: "priority" } as const;
+  h.ports.roleLookup = id => ({ ...role(id)!, engine: profile.engine, model: profile.model, effort: profile.effort });
+  h.setSeat({ ...profile, accountId: "default", sessionId: "session-1", agentPath: STAGE_TRANSCRIPT });
+  const lane = await runningStage(h);
+  const selected = await patchPipeline(lane.id, { action: "override-stage", stageId: "plan",
+    engine: "codex", model: profile.model, effort: "medium", serviceTier: null, applyNow: true,
+    expectedAttempt: 1, expectedConversationId: STAGE_CONVERSATION }, h.ports, { kind: "operator" });
+  expect(selected.error).toBeUndefined();
+  expect(selected.runtimeSwitch).toMatchObject({ to: { engine: "codex", effort: "medium", serviceTier: null } });
+  h.ports.runtimeSwitchSourceUnavailable = id => id === STAGE_CONVERSATION;
+  const pending = "old host recovery reservation is still path-pending";
+  h.ports.retireRuntimeSwitch = async () => pending;
+  const attempts = () => loadPipelines()[0]!.runs[0]!.attempts;
+  await tickPipelines([], h.ports);
+  expect(attempts()[0]!.runtimeSwitches![0]!.retry).toMatchObject({ reason: "source host is gone", pendingReason: pending });
+  h.advance(10 * 60_000);
+  await tickPipelines([], h.ports);
+  expect(attempts()[0]!.runtimeSwitches![0]!.retry?.blockedAt).toBe(h.ports.now());
+  expect(h.spawnCount()).toBe(1);
+  h.ports.retireRuntimeSwitch = async () => null;
+  expect((await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "plan", expectedAttempt: 1 }, h.ports)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(attempts()).toHaveLength(2);
+  expect(attempts()[1]).toMatchObject({ state: "running", effectiveRole: { engine: "codex", effort: "medium" } });
+  expect(attempts()[1]!.effectiveRole.serviceTier ?? null).toBeNull();
+});
+
+test("a switch retry whose old runtime cannot be proven retired blocks after its budget and a later retry-stage starts fresh", async () => {
+  const h = switchHarness(); const lane = await stuckSwitchRetry(h);
+  let retirements = 0;
+  h.ports.retireRuntimeSwitch = async () => { retirements++; return "runtime socket unavailable"; };
+  expect((await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.stateDetail).toContain("cleanup pending: runtime socket unavailable");
+  // The budget is read from the persisted retry, so a controller restart does not renew it.
+  h.advance(10 * 60_000);
+  const restarted = await import(`./engine?retry-budget=${crypto.randomUUID()}`) as typeof import("./engine");
+  await restarted.tickPipelines([], h.ports);
+  const blocked = loadPipelines()[0]!;
+  expect(blocked.state).toBe("needs_decision");
+  expect(blocked.stateDetail).toContain("retry-stage to try again");
+  expect(blocked.stateDetail).not.toContain("cleanup pending");
+  expect(lane.attempts()[0]!.runtimeSwitches![0]!.retry).toMatchObject({ blockedAt: h.ports.now(), pendingReason: "runtime socket unavailable" });
+  // The store's reader accepts what the controller wrote and refuses a malformed stamp.
+  const { isStoredPipeline } = await import("./store");
+  expect(isStoredPipeline(blocked)).toBe(true);
+  const malformed = structuredClone(blocked);
+  malformed.runs[0]!.attempts[0]!.runtimeSwitches![0]!.retry!.blockedAt = "not a time";
+  expect(isStoredPipeline(malformed)).toBe(false);
+  // Settled: later ticks neither poll the old runtime nor start a writer beside it.
+  const polled = retirements;
+  h.advance(60 * 60_000); await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  expect(retirements).toBe(polled);
+  expect(h.spawnCount()).toBe(1);
+  // A new choice meanwhile is kept for the fresh attempt and names the step that starts it.
+  const chosen = await patchPipeline(lane.lane.id, { action: "override-stage", stageId: "plan", ...lane.codex, effort: "xhigh", applyNow: true }, h.ports, lane.operator);
+  expect(chosen.graphEdit?.summary).toContain("retry-stage starts it on this runtime");
+  expect(h.spawnCount()).toBe(1);
+  h.ports.retireRuntimeSwitch = async () => null;
+  const again = await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator);
+  expect(again.error).toBeUndefined();
+  expect(again.replayed).toBe(false);
+  await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  expect(lane.attempts()).toHaveLength(2);
+  expect(lane.attempts()[1]).toMatchObject({ n: 2, state: "running" });
+  expect(h.spawnInputs[1]).toMatchObject({ role: { ...lane.codex, effort: "xhigh" } });
+});
+
+for (const paused of [false, true]) test(`apply now on a stage with a pending switch retry sets the runtime its fresh attempt runs (paused=${paused})`, async () => {
+  const h = switchHarness(); const lane = await stuckSwitchRetry(h);
+  h.ports.retireRuntimeSwitch = async () => "old conversation host recovery is still settling";
+  expect((await patchPipeline(lane.lane.id, lane.retry, h.ports, lane.operator)).error).toBeUndefined();
+  await tickPipelines([], h.ports);
+  if (paused) expect((await patchPipeline(lane.lane.id, { action: "pause", reason: "choose another account" }, h.ports, lane.operator)).error).toBeUndefined();
+  const chosen = await patchPipeline(lane.lane.id, { action: "override-stage", stageId: "plan", ...lane.codex, account: "codex-primary", applyNow: true }, h.ports, lane.operator);
+  expect(chosen.error).toBeUndefined();
+  expect(chosen.runtimeSwitch ?? null).toBeNull();
+  expect(chosen.graphEdit?.summary).toContain("runtime switch retry starts on this runtime");
+  expect(loadPipelines()[0]!.stages[0]!.account).toBe("codex-primary");
+  if (paused) expect((await patchPipeline(lane.lane.id, { action: "resume" }, h.ports, lane.operator)).error).toBeUndefined();
+  h.ports.retireRuntimeSwitch = async () => null;
+  await tickPipelines([], h.ports); await tickPipelines([], h.ports);
+  expect(lane.attempts()).toHaveLength(2);
+  expect(h.spawnInputs[1]).toMatchObject({ role: lane.codex, requestedAccountId: "codex-primary" });
+  expect(lane.attempts()[1]).toMatchObject({ n: 2, state: "running", accountId: "codex-primary", definition: { account: "codex-primary" } });
 });
 
 test("retry is accepted with a recorded live survivor and waits until that child exits", async () => {
@@ -524,7 +717,10 @@ test("matching override and retry replay while retired reports remain fenced", a
   const same = await patchPipeline(chosen.pipeline!.id, { action: "override-stage", stageId: "plan", model: "opus", applyNow: true,
     expectedAttempt: 1, expectedConversationId: STAGE_CONVERSATION }, h.ports);
   expect(same.replayed).toBe(true);
-  expect((await patchPipeline(chosen.pipeline!.id, { action: "override-stage", stageId: "plan", model: "fable", applyNow: true }, h.ports)).status).toBe(409);
+  // Another choice cuts nothing: it is the stage definition the retry's fresh attempt binds.
+  const other = await patchPipeline(chosen.pipeline!.id, { action: "override-stage", stageId: "plan", model: "fable", applyNow: true }, h.ports);
+  expect(other.error).toBeUndefined(); expect(other.runtimeSwitch ?? null).toBeNull();
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches).toHaveLength(1);
   const report = await reportStageCompletion({ verdict: "pass", findings: [], summary: "Late answer" },
     { kind: "agent", conversationId: STAGE_CONVERSATION, role: "builder" }, h.ports);
   expect(report.status).toBe(409);
@@ -614,6 +810,78 @@ test("durable retry revokes reconfigure and host recovery across a registry reop
     expect(await retireRuntimeSwitchProducers(record, registry)).toBeNull();
   } finally { registry.close(); }
 });
+
+/* The 2026-12-19 lane: the old host died after its resume passed publication,
+   so nothing settled the resume receipt and every retry waited on it. */
+for (const phase of ["uncertain", "delivered"] as const) for (const owner of ["dead", "live-claim", "live-host", "live-survivor", "live-admission", "unverifiable-claim", "unrecorded"] as const) {
+  test(`a switch retry settles a dead host's ${phase} resume and starts once (owner=${owner})`, async () => {
+    const { AgentRegistry } = await import("@/lib/agent/registry");
+    const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+    const { captureProcessIdentity } = await import("@/lib/processIdentity");
+    const { retireRuntimeSwitchProducers } = await import("./runtimeSwitchRecovery");
+    const { STAGED_RECOVERY_PREFIX } = await import("@/lib/runtime/stagedRecovery");
+    const h = switchHarness(); const chosen = await requestSwitch(h);
+    const cwd = chosen.pipeline!.worktreeDir;
+    const root = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "dead-resume-"));
+    const sessionId = tierSessionId("dead-resume");
+    const transcript = path.join(root, `${sessionId}.jsonl`);
+    fs.writeFileSync(transcript, `${JSON.stringify({ type: "user", sessionId, message: { role: "user", content: "stage brief" } })}\n`);
+    const registry = new AgentRegistry(path.join(root, "registry.json"));
+    try {
+      const conversation = registry.ensureConversation("claude", transcript, "default");
+      const launchProfile = emptyLaunchProfile({ cwd, title: "Recover switched stage" });
+      const live = captureProcessIdentity(process.pid)!;
+      const gone = { pid: 2_000_000_001, startIdentity: "gone", bootEpoch: live.bootEpoch };
+      const entry = { key: { engine: "claude" as const, sessionId }, artifactPath: transcript, cwd, accountId: "default", launchProfile,
+        status: "dead" as const, host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null };
+      registry.upsert(entry);
+      registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: chosen.pipeline!.id, role: "architect", slot: "plan:1",
+        stageId: "plan", stageOrder: 0, round: 1, parentConversationId: null });
+      const rows = loadPipelines(); const attempt = rows[0]!.runs[0]!.attempts[0]!;
+      attempt.conversationId = conversation.id; attempt.runtimeSwitches![0]!.from.conversationId = conversation.id;
+      savePipelines(rows);
+      const reserved = registry.beginSpawnRequest({ engine: "claude", cwd, transport: "structured", conversationId: conversation.id,
+        accountId: "default", purpose: "resume-successor", expectedArtifactPath: transcript, launchProfile });
+      if (reserved.kind !== "created") throw new Error("expected a resume reservation");
+      const launchId = reserved.receipt.launchId;
+      expect(registry.stageStructuredSpawn(launchId, entry).kind).toBe("settled");
+      registry.preserveSpawnArtifactOwnership(launchId, STAGED_RECOVERY_PREFIX + JSON.stringify({ phase, startedAt: h.wallClock(), checks: 1, nextTryAt: h.wallClock(), reason: "transcript publication pending" }));
+      const admission = registry.spawnReceipt(launchId)?.admissionOwner;
+      if (admission && owner !== "live-admission") registry.releaseStructuredSpawnAdmissionOwner(launchId, admission);
+      const structuredHost = (identity: typeof live) => ({ kind: "claude-broker" as const, endpoint: "stdio:managed", process: identity, eventCursor: 1,
+        protocolVersion: null, writerClaimEpoch: 1, activeTurnRef: null });
+      const record = (patch: object) => registry.upsert({ ...registry.readOnlySnapshot().entries[`claude:${sessionId}`]!, ...patch } as Parameters<typeof registry.upsert>[0]);
+      if (owner === "dead") record({ structuredHost: structuredHost(gone), claimOwner: `structured-host:${JSON.stringify(gone)}` });
+      if (owner === "live-claim") record({ claimOwner: `structured-host:${JSON.stringify(live)}` });
+      if (owner === "live-host") record({ structuredHost: structuredHost(live) });
+      if (owner === "live-survivor") record({ structuredTerminationSurvivors: [live] });
+      if (owner === "unverifiable-claim") record({ claimOwner: "unknown-writer" });
+      if (owner === "unrecorded") record({ status: "live" });
+      h.ports.retireRuntimeSwitch = switched => retireRuntimeSwitchProducers(switched, registry);
+      h.ports.runtimeSwitchSourceUnavailable = id => id === conversation.id;
+      // The fresh conversation runs what its launch asked for; the harness seat is the old host's.
+      const oldSeat = h.ports.conversationGeneration!;
+      h.ports.conversationGeneration = id => {
+        const role = id === `${STAGE_CONVERSATION}_2` ? h.spawnInputs[1]?.role : null;
+        return role ? { engine: role.engine, model: role.model, effort: role.effort, serviceTier: null, accountId: "default", sessionId: "session-2", agentPath: STAGE_TRANSCRIPT } : oldSeat(id);
+      };
+      for (let tick = 0; tick < 4; tick++) await tickPipelines([], h.ports);
+      const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+      if (owner === "dead") {
+        expect(registry.spawnReceipt(launchId)?.state).toBe("failed");
+        expect(attempts).toHaveLength(2);
+        expect(attempts[1]).toMatchObject({ n: 2, state: "running", effectiveRole: { engine: "claude", model: "opus" } });
+        expect(h.spawnCount()).toBe(2);
+        expect(h.spawnInputs[1]!.role).toMatchObject({ engine: "claude", model: "opus" });
+      } else {
+        expect(registry.spawnReceipt(launchId)?.state).toBe("path-pending");
+        expect(attempts).toHaveLength(1);
+        expect(h.spawnCount()).toBe(1);
+        expect(attempts[0]!.runtimeSwitches![0]!.retry?.pendingReason).toContain("reservation is still path-pending");
+      }
+    } finally { registry.close(); }
+  }, 60_000);
+}
 
 test("the production runtime-switch control preserves the fast flag for Ultrafast", async () => {
   const controls = await import("@/lib/runtime/structuredControls");
