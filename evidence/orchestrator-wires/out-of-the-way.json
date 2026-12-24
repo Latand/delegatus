@@ -151,22 +151,27 @@
       "tabs": [
         {
           "tab": "inbox",
-          "points": 924,
+          "points": 792,
           "lost": 0
         },
         {
           "tab": "assigned",
-          "points": 925,
+          "points": 1152,
           "lost": 0
         },
         {
           "tab": "blocked",
-          "points": 924,
+          "points": 888,
           "lost": 0
         },
         {
           "tab": "done",
-          "points": 925,
+          "points": 792,
+          "lost": 0
+        },
+        {
+          "tab": "timeline",
+          "points": 816,
           "lost": 0
         }
       ]

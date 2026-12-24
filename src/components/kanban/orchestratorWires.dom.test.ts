@@ -397,8 +397,8 @@ describe("a wire under the pointer and the keyboard, and riding its column's scr
     layer.act([{ kind: "stage", taskId: "far", pipelineId: null, at: Date.now() }, { kind: "stage", taskId: "b", pipelineId: null, at: Date.now() }]);
     const hit = root.querySelector('path.oa-hit[data-oa-hit="count:assigned:below"]')!;
     expect(hit.getAttribute("clip-path")).toMatch(/^url\(#oa-\d+-blocks\)$/);
-    /* It stops in the column's padding, short of the cards. */
-    expect(hit.getAttribute("d")!.endsWith("H403")).toBe(true);
+    /* It stops at the column's edge, short of the cards. */
+    expect(hit.getAttribute("d")!.endsWith("H400")).toBe(true);
     fire(hit, "click");
     expect(jumps).toEqual(["b"]);
   });
@@ -568,14 +568,14 @@ describe("a wire under the pointer and the keyboard, and riding its column's scr
 describe("route geometry across the board's layouts", () => {
   /* docs/design/orchestrator-wire-routing.md: for each layout of the case study,
      the number of bends (rounded corners, `Q` in the path) and no straight run
-     through a card, the seat panel or a row of column links. The boxes are the
+     through a card, the seat panel or a row of column tabs. The boxes are the
      case study's own, measured in the browser at the layouts named. */
   beforeEach(() => { dom.happyDOM.setViewport({ width: 1920, height: 1080 }); });
 
   type R = [left: number, top: number, right: number, bottom: number];
   const box = ([left, top, right, bottom]: R) => ({ x: left, y: top, left, top, right, bottom, width: right - left, height: bottom - top, toJSON() {} }) as DOMRect;
 
-  /* A desktop board: the seat, the columns (each with its scroller from 46 px under its top), the cards, and the row of column links. */
+  /* A desktop board: the seat, the columns (each with its scroller from 46 px under its top), the cards, and the row of column tabs. */
   /* A seat folded on top: its head's avatar, title and the controls at its right, and the state the title shows. */
   type Strip = { avatar: R; title: R; controls: R[]; state?: "working" | "needs" };
   function layout(spec: { seat: R; placement: "top" | "side"; columns: Record<string, R>; cards: Record<string, [status: string, box: R]>; links?: R[]; strip?: Strip }) {
@@ -585,7 +585,7 @@ describe("route geometry across the board's layouts", () => {
     const head = spec.strip ? `<div data-orchestrator-panel><header class="seat-head"><span class="relative"><span class="av"></span></span><span class="seat-title"><strong></strong><span class="state ${spec.strip.state ?? "working"}"></span></span><span class="grow"></span>${
       spec.strip.controls.map((_, index) => `<button data-control="${index}"></button>`).join("")}</header></div>` : "";
     root.innerHTML = `<section data-kanban-seat="atlas" data-placement="${spec.placement}" data-collapsed="${spec.strip ? 1 : 0}">${head}</section>
-      ${links ? `<div class="tabs-nav jump">${links}</div>` : ""}
+      ${links ? `<div class="tabs-nav">${links}</div>` : ""}
       ${Object.keys(spec.columns).map((status) => `<section class="column" data-status="${status}"><div class="col-body">${
         Object.entries(spec.cards).filter(([, [at]]) => at === status).map(([id]) => `<article class="card" data-id="task:${id}"></article>`).join("")
       }</div></section>`).join("")}`;
@@ -711,14 +711,14 @@ describe("route geometry across the board's layouts", () => {
     expect(through(d, obstacles(spec))).toBe(false);
   });
 
-  /* 1440 × 900 beside the sidebar: the scrolling board, its row of column links under the seat (1440-top-en-*). */
+  /* 1440 × 900 beside the sidebar: the scrolling board, its row of column tabs under the seat (1440-top-en-*). */
   const SCROLL = {
     seat: [324, 60, 1364, 735] as R,
     columns: { inbox: [264, 787, 544, 1571] as R, assigned: [556, 787, 1036, 1571] as R, blocked: [1048, 787, 1328, 1571] as R },
     links: [[264, 747, 330, 775], [332, 747, 429, 775], [431, 747, 507, 775], [509, 747, 574, 775]] as R[],
   };
 
-  test("a row of column links under the gutter: round it along the bus, three elbows, never through a link", () => {
+  test("a row of column tabs under the gutter: round it along the bus, three elbows, never through a link", () => {
     const { act, wire, spec } = layout({ ...SCROLL, placement: "top", cards: { a: ["assigned", [569, 840, 1023, 1150]] } });
     act("a");
     const d = wire("a")!;
@@ -751,7 +751,7 @@ describe("route geometry across the board's layouts", () => {
     }
   });
 
-  test("a row of column links clear of the gutter: one elbow", () => {
+  test("a row of column tabs clear of the gutter: one elbow", () => {
     const { act, wire, spec } = layout({ ...SCROLL, placement: "top", cards: { a: ["blocked", [1061, 840, 1315, 1150]] } });
     act("a");
     const d = wire("a")!;
@@ -759,7 +759,7 @@ describe("route geometry across the board's layouts", () => {
     expect(through(d, obstacles(spec))).toBe(false);
   });
 
-  /* The seat at the side, 1440 × 900: the row of column links above the columns (1440-side-en-*). */
+  /* The seat at the side, 1440 × 900: the row of column tabs above the columns (1440-side-en-*). */
   const SIDE = {
     seat: [34, 48, 414, 900] as R,
     columns: { inbox: [430, 100, 710, 884] as R, assigned: [722, 100, 1202, 884] as R },
@@ -874,7 +874,7 @@ describe("route geometry across the board's layouts", () => {
     expect(bends(d)).toBe(1);
     expect(d.startsWith("M630,870 ")).toBe(true);
     /* Into the count, 16 px under the scroller's top (882 + 46). */
-    expect(points(d).at(-1)).toEqual({ x: 649, y: 944 });
+    expect(points(d).at(-1)).toEqual({ x: 640, y: 944 });
     expect(through(d, obstacles(spec))).toBe(false);
     expect(length(d)).toBeLessThan(100);
   });
@@ -886,7 +886,7 @@ describe("route geometry across the board's layouts", () => {
       made.act("far");
       const d = made.stub()!;
       expect(document.querySelector(".oa-stub")!.textContent).toBe("↑ +1");
-      expect(points(d).at(-1)).toEqual({ x: column[0] + 10, y: column[1] + 46 + 16 });
+      expect(points(d).at(-1)).toEqual({ x: column[0] + 1, y: column[1] + 46 + 16 });
       /* The card itself is out of sight, above the scroller: the seat and the links are what is in the way. */
       expect(through(d, obstacles({ ...spec, cards: {} }))).toBe(false);
       if (spec.strip) expect(made.seatPorts().every((port) => offStrip(spec.strip!, port) <= 8)).toBe(true);
@@ -947,7 +947,7 @@ describe("route geometry across the board's layouts", () => {
     for (const [one, other] of [[i, a], [i, c], [a, c], [a, b], [b, c]]) expect(shared(one!, other!).elsewhere).toBe(0);
   });
 
-  test("the folded strip over the row of column links: out past its title, round the row's end in four elbows where the margin route is longer", () => {
+  test("the folded strip over the row of column tabs: out past its title, round the row's end in four elbows where the margin route is longer", () => {
     const { act, wire, seatPorts, spec } = layout({ ...FOLDED_SCROLL, placement: "top", cards: {
       i: ["inbox", [277, 207, 531, 460]], a: ["assigned", [569, 207, 1023, 500]], b: ["assigned", [569, 529, 1023, 700]], c: ["blocked", [1061, 207, 1315, 460]],
     } });

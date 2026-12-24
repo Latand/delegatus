@@ -40,7 +40,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
   return new Response("{}", { status: 404 });
 }) as unknown as typeof fetch;
 
-const { CardAlbumButton } = await import("./AlbumButton");
+const { PhoneAlbumRow } = await import("./AlbumButton");
 const { resetAlbumSummaries } = await import("./albumSummaries");
 
 const roots: Root[] = [];
@@ -64,7 +64,7 @@ test("twenty cards over ten beats request only the batched summary, once per bea
     <>
       {Array.from({ length: 20 }, (_, index) => (
         /* Odd cards have lanes and no pictures; even cards have pictures. */
-        <CardAlbumButton key={index} taskId={`task-${index}`} title={`Task ${index}`} pipelines={index % 2 ? lanes : []} files={[]} filesAvailable={index % 2 === 1} />
+        <PhoneAlbumRow key={index} taskId={`task-${index}`} title={`Task ${index}`} pipelines={index % 2 ? lanes : []} files={[]} filesAvailable={index % 2 === 1} rowClass="row" />
       ))}
     </>,
   ));
@@ -73,9 +73,9 @@ test("twenty cards over ten beats request only the batched summary, once per bea
   for (let turn = 0; turn < 10; turn += 1) await beat(45_000);
   const summaryReads = requests.filter((url) => url === "/api/task-album").length;
   /* A comparison run records its numbers beside its log. */
-  if (process.env.LLV_BEAT_OUT) fs.appendFileSync(process.env.LLV_BEAT_OUT, `${JSON.stringify({ summaryReads, otherRequests: requests.length - summaryReads, buttons: host.querySelectorAll("[data-album-button]").length })}\n`);
+  if (process.env.LLV_BEAT_OUT) fs.appendFileSync(process.env.LLV_BEAT_OUT, `${JSON.stringify({ summaryReads, otherRequests: requests.length - summaryReads, buttons: host.querySelectorAll("[data-phone-task-album]").length })}\n`);
   expect(summaryReads).toBeGreaterThanOrEqual(10);
   expect(summaryReads).toBeLessThanOrEqual(12);
   expect(requests.filter((url) => url !== "/api/task-album")).toEqual([]);
-  expect(host.querySelectorAll("[data-album-button]").length).toBeGreaterThanOrEqual(10);
+  expect(host.querySelectorAll("[data-phone-task-album]").length).toBeGreaterThanOrEqual(10);
 });

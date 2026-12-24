@@ -25,6 +25,7 @@ import { pastAttemptLabel, pastAttemptState, pastAttemptTone, pipelineTitle } fr
 import { laneState } from "../kanban/cardState";
 import { laneAnswerItems, menuAnswers } from "../kanban/laneAnswerMenu";
 import { browserPipelinePorts, type PipelinePorts } from "../kanban/pipelinePorts";
+import type { LaneAct } from "../kanban/cardMenu";
 import { currentStageId, pipelineActionOptions, shownAttempt, type PipelineActionKind } from "../kanban/stagesModel";
 import { usePipelineActions, type PipelineActionIntent } from "../kanban/usePipelineActions";
 import {
@@ -312,6 +313,11 @@ export function usePhonePipelineActs({ ports, acts, onClosed }: {
     start: (pipeline: Pipeline, action: PipelineActionKind): void => actions.start(intent(pipeline, action)),
     closeLane,
     answer,
+    /** A row of the card's own menu: the same act, held or sent as this hook holds and sends it. */
+    act: (pipeline: Pipeline, act: LaneAct): void => {
+      if (act.action === "pause" || act.action === "resume") actions.start(intent(pipeline, act.action));
+      else answer(pipeline, { ...act, action: act.action as PipelineAnswer["action"] });
+    },
   };
 }
 

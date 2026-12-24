@@ -471,7 +471,8 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
           });
           const created = await page.evaluate(() => (window as unknown as { createAcceptedEvidence(): Promise<{ id?: string; accepted?: boolean; error?: string }> }).createAcceptedEvidence());
           expect(created.error).toBeUndefined(); expect(created.id).toBeTruthy();
-          const visibleId = `[data-creation="${created.id}"], [data-pipeline="${created.id}"]`;
+          const lane = phone ? `[data-pipeline="${created.id}"]` : `:is([data-chain="${created.id}"], [data-full-chain="${created.id}"])`;
+          const visibleId = `[data-creation="${created.id}"], ${lane}`;
           await page.locator(visibleId).first().waitFor({ state: "attached" });
           const selector = `[data-creation="${created.id}"]`;
           const frames: unknown[] = [];
@@ -629,7 +630,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             const action = phone ? page.locator('[data-mobile2-sheet="card"]').locator(`${selector} button`) : page.locator(`${selector} button`);
             if (phone) await action.tap(); else await action.click();
             if (phone) await page.locator('[data-mobile2-sheet="card"]').waitFor({ state: "detached" });
-            await page.locator(`[data-pipeline="${created.id}"]`).first().waitFor();
+            await page.locator(lane).first().waitFor();
             await page.locator(selector).waitFor({ state: "detached" });
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-stored.png`) });
             frames.push({ state: "stored" });
@@ -641,7 +642,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             await page.locator(`${selector}[data-creation-state="refused"]`).first().waitFor();
             await capture("refused-reloaded");
           } else {
-            await page.locator(`[data-pipeline="${created.id}"]`).first().waitFor();
+            await page.locator(lane).first().waitFor();
             expect(await page.locator(selector).count()).toBe(0);
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-stored-reloaded.png`) });
             frames.push({ state: "stored-reloaded" });
@@ -670,7 +671,7 @@ export async function captureAcceptedCreation(browser: Browser, out: string, pho
             }
             await page.locator('[data-creation-notice="revoked"]').waitFor();
             expect(await page.locator(selector).count()).toBe(0);
-            expect(await page.locator(`[data-pipeline="${created.id}"]`).count()).toBe(0);
+            expect(await page.locator(lane).count()).toBe(0);
             await page.screenshot({ path: path.join(out, `${width}-${locale}-${theme}-${outcome}-revoked.png`) });
             frames.push({ state: "revoked" });
             readMode = "normal";
@@ -811,7 +812,7 @@ export async function captureProvisioningStepGeometry(browser: Browser, out: str
         await page.clock.install({ time: new Date(now) });
         await page.goto(`${server.base}?scenario=board-timeline#p=atlas`);
         if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
-        const selector = `[data-pipeline-reason="${id}"]`;
+        const selector = phone ? `[data-pipeline-reason="${id}"]` : `[data-work-fold="${id}"] .wk-now`;
         const reason = page.locator(selector).first();
         const refresh = async () => {
           await page.evaluate(() => {
@@ -847,8 +848,10 @@ export async function captureProvisioningStepGeometry(browser: Browser, out: str
         }
         update("running");
         await refresh();
-        await reason.waitFor({ state: "hidden" });
-        await page.locator(`[data-pipeline="${id}"][data-lane-state="running"]`).first().waitFor();
+        /* The phone's reason goes; the desktop chain's line says what the lane does next. */
+        if (phone) await reason.waitFor({ state: "hidden" });
+        else await page.waitForFunction(({ selector, said }) => !document.querySelector(selector)?.textContent?.startsWith(said), { selector, said: phaseTexts[2]! });
+        await page.locator(phone ? `[data-pipeline="${id}"][data-lane-state="running"]` : `[data-kanban-card="task:${task.id}"]:not([data-doing="wait"])`).first().waitFor();
         const name = `${width}-${lang}-${theme}-running`;
         await page.screenshot({ path: path.join(out, name + ".png") });
         frames.push({ name, cleared: true });
@@ -969,6 +972,20 @@ export async function openFixture(
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto(url);
   return { context, page, pageErrors };
+}
+
+/** The phone's whole-task screen for a board card: a tap opens the card in place, so the way there is the held finger's sheet, "Open the whole task". */
+export async function openPhoneTask(page: Page, id: string, timeout = 20_000): Promise<void> {
+  await page.locator(`[data-phone-card="task:${id}"]`).first().dispatchEvent("contextmenu", undefined, { timeout });
+  await page.locator('[data-phone-card-menu] [data-menu-row="openTask"]').click({ timeout });
+}
+
+/** The review a task's prototype waits in, from the phone's opened card. */
+export async function phonePrototypeButton(page: Page, id: string, timeout = 30_000) {
+  const card = page.locator(`[data-phone-card="task:${id}"]`).first();
+  await card.waitFor({ timeout });
+  if (await card.getAttribute("data-open") === null) await card.locator("[data-phone-card-title]").click({ timeout });
+  return card.locator("[data-prototype-button]");
 }
 
 export async function captureSecretRequestCards(browser: Browser, out: string, phone: boolean) {
@@ -4150,7 +4167,7 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
       };
       try {
         if (phone) {
-          await page.locator('[data-phone-card="task:t-stop-once"]').click();
+          await openPhoneTask(page, "t-stop-once");
           await page.locator(`[data-phone-task-lane="${ID}"] [data-open-stages="${ID}"]`).first().click();
           await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').click();
           await page.locator('[data-mobile2-menu-row="changes"]').click();
@@ -4402,7 +4419,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
       const closeAlbum = async () => { await page.locator("[data-album-close]").click(); await page.locator("[data-task-album]").waitFor({ state: "detached" }); };
       const openFiles = async () => {
         if (phone) await page.locator(`[data-phone-task-files="${TASK}"]`).click();
-        else { await page.locator(`${"[data-kanban-board]"} .card[data-id="task:${TASK}"] [data-album-button="${TASK}"]`).click(); await page.waitForSelector("[data-album-view]"); await page.locator("[data-album-view='files']").click(); }
+        else await page.locator(`[data-kanban-board] .card[data-id="task:${TASK}"] [data-card-files="${TASK}"]`).click();
       };
       const enter = async (next: Phase) => {
         if (await page.locator("[data-task-album]").count()) await closeAlbum();
@@ -4432,8 +4449,8 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
           /* The picture count arrives with the board's summary read. */
           await page.waitForFunction((id) => /\d/.test(document.querySelector(`[data-album-button="${id}"]`)?.textContent ?? ""), TASK, { timeout: 30_000 });
           const withPictures = await button.evaluate((element) => ({ aria: element.getAttribute("aria-label"), text: element.textContent }));
-          /* A task with lanes and no pictures: the Files entry alone. */
-          const bare = page.locator(`[data-kanban-board] .card[data-id="task:t-upload"] [data-album-button="t-upload"]`);
+          /* A task with lanes and no pictures: the Files row alone. */
+          const bare = page.locator(`[data-kanban-board] .card[data-id="task:t-upload"] [data-card-files="t-upload"]`);
           await bare.waitFor({ timeout: 10_000 });
           await page.locator(`[data-kanban-board] .card[data-id="task:t-upload"]`).evaluate((element) => element.scrollIntoView({ block: "center" }));
           await page.waitForTimeout(300);
@@ -5011,24 +5028,46 @@ export async function captureTaskSummaryFrames(browser: Browser, base: string, o
           return;
         }
         if (await page.locator("[data-phone-task-body]").count()) { await page.locator("[data-mobile2-back]").first().click(); await page.locator("[data-phone-task-body]").waitFor({ state: "detached" }); }
-        await page.locator(`[data-phone-card="task:${id}"]`).click();
+        await openPhoneTask(page, id);
         await page.locator("[data-phone-task-body]").waitFor();
       };
       const reading: Record<string, unknown> = { lang, theme, width, phone };
+
+      if (!phone) {
+        /* The board's card says it once, whole, right under its title: no box, no author, the older note hidden. */
+        for (const [id, shown] of [["t-csv", data.tasks.find((task) => task.id === "t-csv")!.summary!], ["t-long", data.tasks.find((task) => task.id === "t-long")!.summary!], ["t-plain", null]] as const) {
+          await openTask(id);
+          const card = page.locator(scopeOf(id));
+          await card.evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
+          const panel = card.locator("[data-task-summary]");
+          expect(await panel.count()).toBe(shown ? 1 : 0);
+          if (!shown) continue;
+          expect(await panel.locator("[data-task-summary-headline]").innerText()).toBe(shown.headline);
+          expect(await panel.locator("[data-task-summary-text]").innerText()).toBe(shown.text);
+          if (shown.left) expect(await panel.locator("[data-task-summary-left]").innerText()).toBe(`${word("taskSummary.left")} ${shown.left}`);
+          expect(await card.locator('[data-news="note"]').count()).toBe(id === "t-long" ? 1 : 0);
+          expect(await panel.locator("[data-task-summary-headline]").evaluate((node) => node.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
+          const cuts = await wholeEach(page, scopeOf(id), "[data-task-summary] :is(h4, p)");
+          expect(cuts).toEqual([]);
+          await page.screenshot({ path: path.join(out, `${name}-${id}.png`) });
+          reading[id] = { headline: shown.headline.length, text: shown.text.length, cuts };
+        }
+        expect(errors).toEqual([]);
+        readings.push(reading);
+        continue;
+      }
 
       /* «t-csv»: the stage's summary with what is left, the older note hidden. */
       await openTask("t-csv");
       const csv = scopeOf("t-csv");
       const panel = page.locator(`${csv} [data-task-summary]`);
       await panel.waitFor();
-      if (!phone) await page.locator(csv).evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
       expect(await panel.locator("[data-task-summary-by]").innerText()).toMatch(new RegExp(`^${word("taskSummary.by", { who: "Deploy", time: "" }).replace(/[·\s]+$/, "")} · \\d{2}:\\d{2}$`));
       expect(await panel.locator("[data-task-summary-headline]").innerText()).toBe(data.tasks[0]!.summary!.headline);
       expect(await panel.locator("[data-task-summary-left]").innerText()).toStartWith(word("taskSummary.left"));
       expect(await page.locator(`${csv} [data-task-note]`).count()).toBe(0);
       /* On the phone the panel is the first group under the title. */
-      if (phone) expect(await page.locator("[data-phone-task-groups] > :first-child").getAttribute("data-task-summary")).toBe("");
-      else expect(await page.locator(`${csv} [data-describe-head]`).innerText()).toBe(word("mobile2.task.description"));
+      expect(await page.locator("[data-phone-task-groups] > :first-child").getAttribute("data-task-summary")).toBe("");
       /* Its headline's first line ends on the first screen, before anything scrolls. */
       const firstLine = await panel.locator("[data-task-summary-headline]").evaluate((node) => {
         const range = document.createRange(); range.selectNodeContents(node);
@@ -5179,7 +5218,6 @@ export async function captureTaskSummaryFrames(browser: Browser, base: string, o
       const long = scopeOf("t-long");
       const longPanel = page.locator(`${long} [data-task-summary]`);
       await longPanel.waitFor();
-      if (!phone) await page.locator(long).evaluate((node) => node.scrollIntoView({ block: "start", inline: "nearest" }));
       expect(await longPanel.locator("[data-task-summary-by]").innerText()).toStartWith(word("taskSummary.by", { who: word("taskSummary.who.seat"), time: "" }).replace(/[·\s]+$/, ""));
       expect(await longPanel.locator("[data-task-summary-text]").innerText()).toBe(data.texts.longText);
       expect(await page.locator(`${long} [data-task-note]`).count()).toBeGreaterThan(0);
@@ -5383,7 +5421,8 @@ const MOTION_STILL_LIVE = ["t-idle:build", "t-commit:design"];
 
 /** Every glyph on the page, keyed by its card and stage, with its running animations. */
 function readMotionGlyphs() {
-  return [...document.querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => {
+  /* A closed card folds the stages behind and ahead: their marks take no room and are read where they show. */
+  return [...document.querySelectorAll<HTMLElement>(".mglyph")].filter((glyph) => glyph.checkVisibility()).map((glyph) => {
     const stage = glyph.closest<HTMLElement>("[data-stage]")?.dataset.stage ?? glyph.closest<HTMLElement>("[data-stage-open]")?.dataset.stageOpen ?? null;
     const card = glyph.closest<HTMLElement>("[data-kanban-card], [data-phone-card]");
     const sheet = glyph.closest<HTMLElement>("[data-stages-sheet]");
@@ -5402,7 +5441,7 @@ function readMotionGlyphs() {
     const r = (value: number) => Math.round(value * 10) / 10;
     return {
       key: task && stage ? `${task}:${stage}` : null, kind: glyph.dataset.glyph ?? null, reading: glyph.dataset.glyphState ?? null, tier: glyph.dataset.tier ?? null,
-      place: sheet ? "sheet" : glyph.closest(".pnode") ? "node" : glyph.closest(".pb-pill") ? "pill" : "other",
+      place: sheet ? "sheet" : glyph.closest(".pnode") ? "node" : glyph.closest(".pb-pill, .bc-name") ? "pill" : "other",
       halo: Number(getComputedStyle(glyph, "::before").opacity), filter: getComputedStyle(glyph.firstElementChild!).filter,
       box: { x: r(box.x), y: r(box.y), w: r(box.width), h: r(box.height) },
       animations,
@@ -5412,7 +5451,8 @@ function readMotionGlyphs() {
 
 /** Text that overlaps a glyph's box: every text range on the page against every glyph. */
 function readGlyphTextOverlaps() {
-  const glyphs = [...document.querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => ({ glyph, box: glyph.getBoundingClientRect(), stage: glyph.closest<HTMLElement>("[data-stage], [data-stage-open]")?.getAttribute("data-stage") ?? "?" }));
+  /* An open sheet covers the board, so only its own glyphs can stand under words. */
+  const glyphs = [...(document.querySelector("[data-stages-sheet]") ?? document).querySelectorAll<HTMLElement>(".mglyph")].map((glyph) => ({ glyph, box: glyph.getBoundingClientRect(), stage: glyph.closest<HTMLElement>("[data-stage], [data-stage-open]")?.getAttribute("data-stage") ?? "?" }));
   /* Text counts only where it is drawn on top: a sheet's glyph over board text
      the sheet itself covers hides nothing. */
   const shown = (text: Element, glyph: HTMLElement, x: number, y: number) => {
@@ -5503,7 +5543,7 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const url = (theme: "light" | "dark", lang: "en" | "uk", extra = "") => `${base}?device=${phone ? "phone" : "desktop"}&lang=${lang}&theme=${theme}${extra}`;
   const ready = async (page: Page) => {
     await page.locator(".mglyph").first().waitFor({ timeout: 30_000 });
-    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .pb-pills .mglyph').first().waitFor({ timeout: 30_000 });
+    if (!phone) await page.locator('[data-kanban-card="task:t-rework"] .wk .mglyph').first().waitFor({ timeout: 30_000 });
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(400);
   };
@@ -5536,7 +5576,8 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
       const figure = running.filter((animation) => animation.name !== "mg-halo");
       if (figure.length) moving += 1;
       const label = `${glyph.key}@${glyph.place}`;
-      if (glyph.box.w !== 14 || glyph.box.h !== 14) fail(name, `${label} box is ${glyph.box.w}×${glyph.box.h}`);
+      const size = !phone && glyph.place === "pill" ? 13 : 14;
+      if (glyph.box.w !== size || glyph.box.h !== size) fail(name, `${label} box is ${glyph.box.w}×${glyph.box.h}`);
       if (motion === "reduce") {
         if (running.length) fail(name, `${label} runs ${running.map((animation) => animation.name).join(",")} under reduced motion`);
         if (expected.active !== glyph.halo > 0) fail(name, `${label} halo ${glyph.halo} under reduced motion, working ${expected.active}`);
@@ -5567,8 +5608,9 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
     }
     /* The board draws a lane waiting for a CPU slot as its queue line, without
        stage pills, so its queued stage has no glyph there; the mapping itself
-       is pinned in kanbanModel.test.ts. */
-    for (const key of [...[...expectOf].filter(([, expected]) => expected.active).map(([key]) => key), ...MOTION_WAITING.filter((key) => key !== "t-cpu:review"), ...MOTION_STILL_LIVE]) {
+       is pinned in kanbanModel.test.ts. A closed desktop card stands at «Paused»
+       and folds the paused stage into the words beside it. */
+    for (const key of [...[...expectOf].filter(([, expected]) => expected.active).map(([key]) => key), ...MOTION_WAITING.filter((key) => key !== "t-cpu:review" && (phone || key !== "t-paused:build")), ...MOTION_STILL_LIVE]) {
       if (!glyphs.some((glyph) => glyph.key === key)) fail(name, `${key} is not drawn`);
     }
     /* A stage before its agent exists, or paused, drains; a live stage whose agent is idle or committing keeps its colour. */
@@ -5578,11 +5620,11 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
     for (const key of MOTION_STILL_LIVE) for (const glyph of glyphs.filter((entry) => entry.key === key)) {
       if (glyph.reading !== "running" || glyph.filter !== "none") fail(name, `${key}@${glyph.place} reads ${glyph.reading} (${glyph.filter}), wants full colour`);
     }
-    /* The preparing card keeps the product's own provisioning words. */
+    /* The preparing card says so: a place of its own in the chain. */
     const card = phone ? '[data-phone-card="task:t-provision"]' : '[data-kanban-card="task:t-provision"]';
     /* textContent: a card below the fold is not rendered, and its innerText is empty. */
     const said = ((await page.locator(card).first().textContent().catch(() => "")) ?? "").replace(/\s+/g, " ");
-    const words = translate(lang, "pipelineState.provisioning");
+    const words = translate(lang, "boardCard.halt.preparing");
     if (!phone && !said.includes(words)) fail(name, `the preparing card does not say «${words}»: «${said.slice(0, 160)}»`);
     const overlaps = await page.evaluate(readGlyphTextOverlaps);
     for (const overlap of overlaps) fail(name, `glyph under text: ${overlap}`);
@@ -5602,7 +5644,8 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
       await page.screenshot({ path: path.join(out, "frames", `${name}.png`), fullPage: true, scale: phone ? "device" : "css" });
       /* The Stages sheet of the opened card: its stages' conversation headers. */
       if (!phone && width === widths[0]) {
-        await page.locator('[data-open-stages="p-t-rework"]').first().click();
+        await page.locator('[data-menu="task:t-rework"]').first().click();
+        await page.locator('[data-group-menu="card"] [data-menu-row="stages"]').click();
         await page.locator('[data-stages-sheet="p-t-rework"] .pane-head .mglyph').first().waitFor({ timeout: 15_000 });
         await page.waitForTimeout(400);
         const sheet = await checkPage(`${name}-sheet`, page, lang, "no-preference", pageErrors);
@@ -6501,7 +6544,7 @@ export async function captureTaskLinkLandingFrames(browser: Browser, out: string
         ring: `${getComputedStyle(action).outlineStyle} ${getComputedStyle(action).outlineWidth}`, ringContrast: contrast(getComputedStyle(action).outlineColor, getComputedStyle(tray!).backgroundColor) } : null,
       focus: document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.className ? `.${String(document.activeElement.className).split(" ")[0]}` : ""}` : null,
       doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
-      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title')].map((element) => element.textContent ?? ""),
+      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title-trigger')].map((element) => element.textContent ?? ""),
       hidden: document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count") ?? null,
       patches: (window as unknown as { evidence?: { taskPatches?: unknown[] } }).evidence?.taskPatches?.length ?? 0,
       stored: JSON.stringify(stored),
@@ -6634,7 +6677,7 @@ export async function captureOlderTrayFrames(browser: Browser, out: string) {
       counted: document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null,
       more: document.querySelector("[data-older-more]")?.getAttribute("data-older-more") ?? null,
       failed: Boolean(document.querySelector("[data-older-failed]")),
-      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
+      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title-trigger")?.textContent ?? null,
       gone: Boolean(card("gone")),
       joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>(".column")?.dataset.status ?? null,
       doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
@@ -6907,7 +6950,8 @@ export async function captureOlderSheetFrames(browser: Browser, out: string) {
       joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
       hiddenGroups: [...document.querySelectorAll("[data-phone-hidden-row]")].map((group) => group.getAttribute("data-phone-hidden-row")),
       active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
-      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
+      /* An empty column's tab says so in place of a zero. */
+      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.textContent ?? (document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-empty]') ? "0" : null),
       receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
         action: receipt.querySelector("[data-mobile2-receipt-undo]")?.textContent ?? null, box: box(receipt) } : null,
     };

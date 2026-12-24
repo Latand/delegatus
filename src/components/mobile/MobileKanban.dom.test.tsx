@@ -18,6 +18,9 @@ import { attentionKey } from "./phoneKanbanModel";
 import { resetPhoneKanbanPlaces } from "./phoneKanbanPlace";
 import { LONG_PRESS_MS } from "./swipeIntent";
 import { CARD_LIFT_MS } from "./phoneCardLift";
+import { readTaskChips, resetTaskChipsForTests } from "@/components/orchestrator/taskChips";
+import { pendingPipelineActs } from "./MobilePipelineScreen";
+import { takeTaskScreenRequest } from "./taskScreenRequest";
 import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
 
 /*
@@ -26,16 +29,16 @@ import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
  * pager's snap and the cards' geometry look like is the browser driver's
  * (`issue1671Evidence.browser.test.tsx`); this suite holds the contract:
  *
- *   - four column tabs in the desktop's order beside Timeline, each with the column's count, a
- *     ●working mark and a ⚠needs-you mark, opening on Assigned;
+ *   - four column tabs in the desktop's order beside Timeline, each with the
+ *     column's count and its state bar or the word that it is empty, opening on Assigned;
  *   - a tab tap moves the column and writes no history entry;
  *   - what needs the operator is first in its column;
- *   - a long-press opens the card's sheet; Move to moves the card at once,
+ *   - a long-press opens the card's menu as a sheet; Move moves the card at once,
  *     answers with a receipt whose Undo moves it back, and a refused write puts
  *     it back and says why;
  *   - an empty column says so in the desktop's words and points to the
  *     nearest column with work; Done opens twenty cards at a time;
- *   - a card opens its task, a row no task owns opens its conversation;
+ *   - a tap opens a card in place, a row no task owns opens its conversation;
  *   - coming back to the board lands on the column and offset it left.
  */
 
@@ -71,6 +74,7 @@ beforeEach(() => {
   dom.sessionStorage.clear();
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
   resetPhoneKanbanPlaces();
+  resetTaskChipsForTests();
   roots = [];
   receipts.dismiss();
 });
@@ -174,6 +178,11 @@ const click = (element: HTMLElement | null) => {
   if (!element) throw new Error("nothing to click");
   flushSync(() => element.click());
 };
+const body = () => dom.document.body as unknown as HTMLElement;
+const menuRow = (id: string) => q(body(), `[data-phone-card-menu] [data-menu-row="${id}"]`);
+/** The Done tab's count. An empty column's tab says so in place of a zero. */
+const doneCountIn = (host: HTMLElement) => q(host, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.textContent
+  ?? (q(host, '[data-phone-kanban-tab="done"] [data-phone-tab-empty]') ? "0" : null);
 const cardsIn = (host: HTMLElement, status: TaskStatus) => qa(host, `[data-phone-kanban-column="${status}"] [data-phone-card]`).map((card) => card.getAttribute("data-phone-card"));
 
 test("phone remote agents stay on their own project while another board loads or fails", async () => {
@@ -232,40 +241,37 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   const tabs = qa(host, "[role=tab]");
   expect(tabs.map((tab) => tab.getAttribute("data-phone-kanban-tab"))).toEqual(["inbox", "assigned", "blocked", "done", "timeline"]);
   expect(tabs.map((tab) => q(tab, "[data-phone-tab-label]")!.textContent)).toEqual(["Inbox", "In progress", "Waiting", "Done", "Timeline"]);
-  const count = (status: string, mark: string) => q(host, `[data-phone-kanban-tab="${status}"] [${mark}]`)?.getAttribute(mark) ?? null;
-  expect([count("inbox", "data-phone-tab-count"), count("assigned", "data-phone-tab-count"), count("blocked", "data-phone-tab-count"), count("done", "data-phone-tab-count")]).toEqual(["2", "2", "0", "1"]);
-  expect(count("assigned", "data-phone-tab-working")).toBe("1");
-  /* The loose working conversation is drawn in Inbox, so Inbox counts it. */
-  expect(count("inbox", "data-phone-tab-working")).toBe("1");
-  expect(count("inbox", "data-phone-tab-needs")).toBe("1");
-  expect(count("assigned", "data-phone-tab-needs")).toBeNull();
-  expect(q(host, "[data-phone-kanban-tab=assigned]")!.getAttribute("aria-selected")).toBe("true");
-  expect(q(host, "[data-phone-kanban-tab=assigned]")!.getAttribute("aria-label")).toBe(`In progress, ${en("mobile2.kanban.tasks", { count: 2 })}, ${en("kanban.columnWorking", { count: 1 })}`);
-  /* The needs-you card is first in Inbox, with its badge and its ask. */
+  const tab = (status: string) => q(host, `[data-phone-kanban-tab="${status}"]`)!;
+  expect(["inbox", "assigned", "blocked", "done"].map((status) => q(tab(status), "[data-phone-tab-count]")?.textContent ?? null)).toEqual(["2", "2", null, "1"]);
+  /* An empty column says so in a word; the others divide a bar by what their cards do. */
+  expect(q(tab("blocked"), "[data-phone-tab-empty]")!.textContent).toBe(en("boardCard.columnEmpty"));
+  const shares = (status: string) => qa(tab(status), "[data-share]").map((share) => [share.getAttribute("data-share"), share.getAttribute("data-count")]);
+  /* The working row no task owns is drawn in Inbox, so its bar has a share for it. */
+  expect(shares("inbox")).toEqual([["ask", "1"], ["run", "1"]]);
+  expect(shares("assigned")).toEqual([["run", "1"]]);
+  expect(tab("assigned").getAttribute("aria-selected")).toBe("true");
+  expect(tab("assigned").getAttribute("aria-label")).toBe(`In progress, ${en("mobile2.kanban.tasks", { count: 2 })}, ${en("kanban.columnWorking", { count: 1 })}`);
+  /* The needs-you card is first in Inbox, marked, with its question's Answer. */
   expect(cardsIn(host, "inbox")[0]).toBe("task:i1");
   const first = q(host, '[data-phone-card="task:i1"]')!;
-  expect(first.getAttribute("data-edge")).toBe("warning");
-  expect(q(first, "[data-phone-card-badge]")!.textContent).toBe(en("mobile2.board.badgeQuestion"));
-  expect(q(first, "[data-phone-card-ask]")!.textContent).toContain("Which unit file stays?");
-  /* Working appears once in the motion line; one agent that is working adds no second count word. */
+  expect(first.getAttribute("data-doing")).toBe("ask");
+  expect(first.getAttribute("data-attention")).toBe("needs");
+  expect(qa(first, "button").map((button) => button.textContent)).toEqual(["Retire the systemd install path", en("cardState.answer")]);
+  /* A card that works says so, and has no button but its title. */
   const workingCard = q(host, '[data-phone-card="task:a1"]')!;
-  expect(q(workingCard, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
-  const agentsLine = q(workingCard, "[data-phone-card-agents]")!;
-  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.agents", { count: 1 }));
-  expect(agentsLine.textContent).not.toContain(en("mobile2.kanban.working", { count: 1 }));
-  expect(q(workingCard, "[data-foot-working]")).toBeNull();
-  expect(q(host, '[data-phone-card="task:i2"] [data-phone-card-agents]')!.textContent).toContain(en("mobile2.kanban.noAgents"));
-  /* The loose working conversation is under Not on a task. */
+  expect(workingCard.getAttribute("data-doing")).toBe("run");
+  expect(qa(workingCard, "button")).toHaveLength(1);
+  /* The loose working conversation is under Not on a task, which says so once for every card there. */
   expect(q(host, "[data-phone-kanban-unlinked]")!.textContent).toBe(en("kanban.notOnTask", { count: 1 }));
-  expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).toContain(en("mobile2.kanban.notOnTask"));
+  expect(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`)!.textContent).not.toContain(en("kanban.origin.conversation"));
 });
 
-test("a card with two agents and one working keeps its agent count beside the motion line", () => {
-  const files = [working(1), file(2)];
-  const { host } = mount({ files, tasks: [task("w1", "assigned", [files[0]!.path, files[1]!.path])] });
-  const card = q(host, '[data-phone-card="task:w1"]')!;
-  expect(q(card, '[data-motion="working"]')!.textContent).toContain(en("kanban.motion.workingN", { count: 1 }));
-  expect(q(card, "[data-phone-card-agents]")!.textContent).toContain(en("mobile2.kanban.agents", { count: 2 }));
+test("no card says a bare age on a line of its own", () => {
+  const { files, tasks } = board();
+  const { host } = mount({ files, tasks });
+  const age = /^(\d+\s?(s|m|h|d)( \d+\s?m)?( ago)?|just now)$/;
+  const alone = qa(host, "[data-phone-card] :is(p, div, span, time)").filter((element) => element.children.length === 0 && age.test(element.textContent!.trim()));
+  expect(alone.map((element) => element.outerHTML)).toEqual([]);
 });
 
 test("a tab tap moves the column, writes no history entry, and presence follows the column on screen", () => {
@@ -349,14 +355,50 @@ test.each(["completed", "needs_decision"] as const)("Timeline expands resumed wo
   expect(qa(host, '[data-timeline-strip]')).toHaveLength(1);
 });
 
-test("a card opens its task, and a row no task owns opens its conversation", () => {
+test("a tap opens a card in place and another folds it; a row no task owns opens its conversation", () => {
   const { files, tasks } = board();
   const { host, opened } = mount({ files, tasks });
-  click(q(host, '[data-phone-card="task:a1"]'));
-  expect(opened.tasks).toEqual(["a1"]);
-  expect(q(host, '[data-phone-card="task:a1"]')!.getAttribute("aria-label")).toBe(en("mobile2.kanban.openTask", { title: "Restore /favicon.ico with the Delegatus emblem" }));
+  const card = () => q(host, '[data-phone-card="task:a1"]')!;
+  const title = () => q(card(), "[data-phone-card-title]")!;
+  expect(title().getAttribute("aria-expanded")).toBe("false");
+  expect(q(card(), "[data-task-agents]")).toBeNull();
+  /* The card itself is the target, its title the keyboard's. */
+  click(card());
+  expect(title().getAttribute("aria-expanded")).toBe("true");
+  expect(q(card(), "[data-task-agents]")).not.toBeNull();
+  expect(q(card(), "[data-phone-card-more]")).not.toBeNull();
+  /* A press on the opened body reads or chooses; it folds nothing. */
+  click(q(card(), "[data-technical]"));
+  expect(title().getAttribute("aria-expanded")).toBe("true");
+  click(title());
+  expect(title().getAttribute("aria-expanded")).toBe("false");
+  expect(opened.tasks).toEqual([]);
   click(q(host, `[data-phone-card="lineage:${files[4]!.conversationId}"]`));
   expect(opened.conversations).toEqual([files[4]!.path]);
+});
+
+test("an opened card leads on: its conversation and the orchestrator", () => {
+  const { files, tasks } = board();
+  let told = 0;
+  const { host, opened } = mount({ files, tasks, onTellOrchestrator: () => { told += 1; } });
+  const card = q(host, '[data-phone-card="task:a1"]')!;
+  click(card);
+  click(q(card, `[data-member="${files[0]!.path}"]`));
+  expect(opened.conversations).toEqual([files[0]!.path]);
+  click(q(card, "[data-ask-orchestrator]"));
+  expect(told).toBe(1);
+  expect(readTaskChips("fixture").map((chip) => chip.id)).toEqual(["a1"]);
+});
+
+test("the menu names the task's own editors: they open on its screen, already editing", async () => {
+  const { files, tasks } = board();
+  const { host, opened } = mount({ files, tasks });
+  for (const [row, field] of [["rename", "title"], ["describe", "description"], ["details", "details"]] as const) {
+    await longPress(q(host, '[data-phone-card="task:a2"]')!);
+    click(menuRow(row));
+    expect(opened.tasks.at(-1)).toBe("a2");
+    expect(takeTaskScreenRequest("a2")).toEqual({ edit: field });
+  }
 });
 
 test("a long-press opens the card's sheet; Move to moves the card at once with Undo, and a refused write puts it back and says why", async () => {
@@ -378,19 +420,17 @@ test("a long-press opens the card's sheet; Move to moves the card at once with U
   const card = q(host, '[data-phone-card="task:a2"]')!;
   await longPress(card);
   expect(nav.getState().sheet).toBe("card");
-  const sheet = q(dom.document.body as unknown as HTMLElement, "[data-phone-card-sheet]")!;
-  const actions = qa(sheet, "[data-phone-card-action]").map((row) => row.getAttribute("data-phone-card-action"));
-  expect(actions).toEqual(["move-inbox", "move-blocked", "move-done", "hide", "open-agent"]);
-  /* The other columns are one row of cells under "Move to", each captioned with the column and named in full; the rest stay rows with their second line. */
-  expect(qa(sheet, "[data-phone-card-cells] > button").map((cell) => [cell.getAttribute("data-phone-card-action"), cell.textContent, cell.getAttribute("aria-label")])).toEqual([
-    ["move-inbox", "Inbox", "Move to Inbox"], ["move-blocked", "Waiting", "Move to Waiting"], ["move-done", "Done", "Move to Done"],
-  ]);
-  expect(q(sheet, "[data-phone-card-cells]")?.getAttribute("aria-label")).toBe("Move to");
-  expect(q(sheet, '[data-phone-card-action="hide"]')?.textContent).toContain("Hide from board");
+  const sheet = q(body(), "[data-phone-card-menu]")!;
+  const rows = () => qa(sheet, "[data-menu-row]").map((row) => row.getAttribute("data-menu-row"));
+  /* The desktop card's groups: the task, the way to its screen, what takes the card away. */
+  expect(rows()).toEqual(["rename", "describe", "look", "move", "openTask", "details", "hide"]);
+  /* Move opens in place and lists the other columns. */
+  click(menuRow("move"));
+  expect(qa(sheet, '[data-menu-section="move"] [data-menu-row^="status:"]').map((row) => row.textContent)).toEqual(["Inbox", "Waiting", "Done"]);
   /* The press opened a sheet, not the task under the finger. */
   expect(opened.tasks).toEqual([]);
 
-  click(q(sheet, '[data-phone-card-action="move-blocked"]'));
+  click(menuRow("status:blocked"));
   expect(nav.getState().sheet).toBeNull();
   expect(cardsIn(host, "blocked")).toEqual([]);
   expect(cardsIn(host, "assigned")).toEqual(["task:a1", "task:a2"]);
@@ -417,7 +457,8 @@ test("a long-press opens the card's sheet; Move to moves the card at once with U
   /* A refused move shows at once, then comes back and says why. */
   refuse = true;
   await longPress(q(host, '[data-phone-card="task:a2"]')!);
-  click(q(dom.document.body as unknown as HTMLElement, '[data-phone-card-action="move-done"]'));
+  click(menuRow("move"));
+  click(menuRow("status:done"));
   expect(cardsIn(host, "done")).toContain("task:a2");
   await sleep(40);
   flushSync(() => {});
@@ -436,7 +477,7 @@ test("a card sheet that comes back without its card (a reload, #2105) closes, an
   expect(history.index()).toBe(1);
   mount({ files, tasks, nav });
   expect(nav.getState().sheet).toBeNull();
-  expect(q(dom.document.body as unknown as HTMLElement, "[data-phone-card-sheet]")).toBeNull();
+  expect(q(dom.document.body as unknown as HTMLElement, "[data-phone-card-menu]")).toBeNull();
   await sleep(0);
   expect(history.index()).toBe(0);
   expect(history.state()).toMatchObject({ mobile2: { sheet: null } });
@@ -502,31 +543,11 @@ test("Done opens twenty cards at a time and counts them all", () => {
   expect(q(host, "[data-phone-kanban-more]")).toBeNull();
 });
 
-test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
-  const files = [file(1)];
-  const parked = {
-    id: "parked", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "needs_decision", taskIds: ["t1"],
-    cursor: { stageId: "implement", state: "needs_decision", input: null, activatedBy: null },
-    stages: [
-      { id: "implement", kind: "run", prompt: "", next: "review", effectiveRole: {} },
-      { id: "review", kind: "run", prompt: "", next: null, effectiveRole: {} },
-    ],
-    runs: [{ stageId: "implement", attempts: [{ n: 1, state: "needs_decision", startedAt: new Date((NOW - 2_460) * 1000).toISOString(), completedAt: new Date((NOW - 2_460) * 1000).toISOString(), effectiveRole: {}, verdict: { status: "fail", findings: ["The delta chain is rebuilt on the request thread"] } }] }],
-    createdAt: "2026-09-14T10:00:00.000Z",
-  } as unknown as Pipeline;
-  const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data: stop repeated full-board downloads and hidden-tab traffic")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
-  const card = q(host, '[data-phone-card="task:t1"]')!;
-  /* «Needs you» holds forms only (operator, 2026-12-04): no edge, no badge, no ⚠. */
-  expect(card.getAttribute("data-edge")).toBeNull();
-  expect(q(card, "[data-phone-card-badge]")).toBeNull();
-  expect(q(card, '[data-density="card"]')!.getAttribute("data-pipeline")).toBe("parked");
-  expect(q(host, "[data-phone-kanban-tab=assigned] [data-phone-tab-needs]")).toBeNull();
-});
-
-test("a tap on a stage pill of the card's lane opens that stage's agent, within 11 px of it; any other tap opens the task (2026-10-16)", () => {
-  const files = [file(1), file(2)];
-  const running = {
-    id: "running", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "running", taskIds: ["t1"],
+const stamp = (ago: number) => new Date((NOW - ago) * 1000).toISOString();
+/** A lane of three stages: the first has passed, the second is as `extra` says, the third waits. */
+function lane(id: string, name: string, extra: Partial<Pipeline> = {}, second: Record<string, unknown> = { state: "running", completedAt: null }): Pipeline {
+  return {
+    id, task: name, project: "fixture", state: "running", taskIds: ["t1"],
     cursor: { stageId: "review", state: "running", input: null, activatedBy: null },
     stages: [
       { id: "implement", kind: "run", prompt: "", next: "review", effectiveRole: {} },
@@ -534,35 +555,63 @@ test("a tap on a stage pill of the card's lane opens that stage's agent, within 
       { id: "verify", kind: "run", prompt: "", next: null, effectiveRole: {} },
     ],
     runs: [
-      { stageId: "implement", attempts: [{ n: 1, state: "passed", startedAt: new Date((NOW - 3_000) * 1000).toISOString(), completedAt: new Date((NOW - 2_000) * 1000).toISOString(), effectiveRole: {}, agentPath: files[0]!.path, conversationId: null }] },
-      { stageId: "review", attempts: [{ n: 1, state: "running", startedAt: new Date((NOW - 600) * 1000).toISOString(), completedAt: null, effectiveRole: {}, agentPath: files[1]!.path, conversationId: null }] },
+      { stageId: "implement", attempts: [{ n: 1, state: "passed", startedAt: stamp(3_000), completedAt: stamp(2_000), effectiveRole: {}, agentPath: "/fixture/conversation-1.jsonl", conversationId: null }] },
+      { stageId: "review", attempts: [{ n: 1, startedAt: stamp(600), effectiveRole: {}, agentPath: "/fixture/conversation-2.jsonl", conversationId: null, ...second }] },
     ],
     createdAt: "2026-09-14T10:00:00.000Z",
+    ...extra,
   } as unknown as Pipeline;
-  const { host, opened } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path, files[1]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [running] });
+}
+
+test("a card whose pipeline parked draws the chain and asks nothing: the stop is its seat's", () => {
+  const files = [file(1)];
+  const parked = lane("parked", "Mobile data: stop repeated full-board downloads", { state: "needs_decision", cursor: { stageId: "review", state: "reviewing", input: null, activatedBy: null } },
+    { state: "needs_decision", completedAt: stamp(300), verdict: { status: "fail", findings: ["The delta chain is rebuilt on the request thread"] } });
+  const { host } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path], "Mobile data")], pipelines: [parked], attention: [attentionKey.pipeline("parked")] });
   const card = q(host, '[data-phone-card="task:t1"]')!;
-  /* The pills that hold an agent are marked, and the one that does not is plain. */
-  expect(qa(card, "[data-stage-open]").map((pill) => pill.getAttribute("data-stage-open"))).toEqual(["implement", "review"]);
-  expect(qa(card, "button, a")).toHaveLength(0);
-  const rects: Record<string, [number, number]> = { implement: [20, 90], review: [96, 170] };
-  for (const pill of qa(card, "[data-stage-open]")) {
-    const [left, right] = rects[pill.getAttribute("data-stage-open")!]!;
-    (pill as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () => ({ left, right, top: 200, bottom: 222, width: right - left, height: 22, x: left, y: 200 } as DOMRect);
-  }
-  const tap = (x: number, y: number) => flushSync(() => { card.dispatchEvent(new dom.MouseEvent("click", { bubbles: true, cancelable: true, clientX: x, clientY: y }) as unknown as Event); });
-  tap(130, 211);
-  expect(opened.conversations).toEqual([files[1]!.path]);
-  tap(50, 232);
-  expect(opened.conversations).toEqual([files[1]!.path, files[0]!.path]);
-  expect(opened.tasks).toEqual([]);
-  /* Beyond reach, or between the card's lines: the task, as before. */
-  tap(130, 240);
-  tap(300, 211);
-  expect(opened.tasks).toEqual(["t1", "t1"]);
-  expect(opened.conversations).toHaveLength(2);
-  /* A tap with no position (the keyboard's Enter on the face) is the card's. */
+  /* «Needs you» holds forms only (operator, 2026-12-04): no mark, no Answer, no amber share. */
+  expect(card.getAttribute("data-attention")).toBeNull();
+  expect(q(card, "[data-phone-card-answer]")).toBeNull();
+  expect(q(card, '[data-card-lane="parked"] [data-at="here"]')).not.toBeNull();
+  expect(q(host, '[data-phone-kanban-tab=assigned] [data-share="ask"]')).toBeNull();
+});
+
+test("the closed card's chain is words: no stage opens from it, and on the opened card each stage with an agent does", () => {
+  const files = [file(1), file(2)];
+  const { host, opened } = mount({ files, tasks: [task("t1", "assigned", [files[0]!.path, files[1]!.path], "Mobile data")], pipelines: [lane("running", "Mobile data")] });
+  const card = q(host, '[data-phone-card="task:t1"]')!;
+  expect(qa(card, "button, a").map((control) => control.hasAttribute("data-phone-card-title"))).toEqual([true]);
   click(card);
-  expect(opened.tasks).toEqual(["t1", "t1", "t1"]);
+  /* Newest first: Review stands over Implement. */
+  const rows = qa(card, "[data-task-agents] button[data-talk]");
+  expect(rows.map((row) => row.getAttribute("data-stage"))).toEqual(["review", "implement"]);
+  for (const row of rows) click(row);
+  expect(opened.conversations).toEqual([files[1]!.path, files[0]!.path]);
+});
+
+test("a card with several unfinished pipelines draws a chain for each under its name, and counts the finished ones", () => {
+  const over = (id: string) => lane(id, `Earlier ${id}`, { state: "completed", cursor: null, closedAt: stamp(300) }, { state: "passed", completedAt: stamp(400) });
+  const { host } = mount({ files: [], tasks: [task("t1", "assigned", [], "Mobile data")], pipelines: [lane("one", "The reader"), lane("two", "The writer", { state: "paused" }), over("three"), over("four")] });
+  const card = q(host, '[data-phone-card="task:t1"]')!;
+  const chains = qa(card, "[data-card-lane]");
+  expect(chains.map((chain) => chain.getAttribute("data-card-lane")).sort()).toEqual(["one", "two"]);
+  expect(chains.map((chain) => q(chain, ".wk-lane-name")!.textContent).sort()).toEqual(["The reader", "The writer"]);
+  expect(q(card, ".bc-others")!.textContent).toBe("Finished: 2 pipelines");
+});
+
+test("Close pipeline is held for its receipt: the lane leaves its card at once, and Restore brings it back", async () => {
+  const { host, nav } = mount({ files: [], tasks: [task("t1", "assigned", [], "Mobile data")], pipelines: [lane("running", "Mobile data")] });
+  const drawn = () => q(host, '[data-phone-card="task:t1"] [data-card-lane]');
+  expect(drawn()).not.toBeNull();
+  await longPress(q(host, '[data-phone-card="task:t1"]')!);
+  /* What takes the pipeline away is the menu's last row. */
+  expect(qa(body(), "[data-menu-row]").at(-1)!.getAttribute("data-menu-row")).toBe("close");
+  click(menuRow("close"));
+  expect(nav.getState().sheet).toBeNull();
+  expect(q(host, "[data-test-receipt]")!.textContent).toContain(en("mobile2.pipeline.archived"));
+  expect(pendingPipelineActs.getState()?.action).toBe("close");
+  click(q(host, "[data-test-undo]"));
+  expect(pendingPipelineActs.getState()).toBeNull();
 });
 
 test("coming back to the board lands on the column and the offset the operator left (§3.7)", () => {
@@ -579,6 +628,10 @@ test("coming back to the board lands on the column and the offset the operator l
   const again = mount({ files, tasks });
   expect(q(again.host, "[data-phone-kanban]")!.getAttribute("data-phone-kanban-active")).toBe("done");
   expect(q(again.host, '[data-phone-kanban-column="done"]')!.scrollTop).toBe(240);
+  /* A card opened before the operator went away is open when they return. */
+  click(q(again.host, '[data-phone-card="task:d1"]'));
+  for (const root of roots.splice(0)) flushSync(() => root.unmount());
+  expect(q(mount({ files, tasks }).host, '[data-phone-card="task:d1"] [data-phone-card-title]')!.getAttribute("aria-expanded")).toBe("true");
   /* A fresh load of the tab reads the column back from the session. */
   resetPhoneKanbanPlaces();
   expect(JSON.parse(dom.sessionStorage.getItem("llv.phoneKanban.fixture") ?? "{}").column).toBe("done");
@@ -627,7 +680,7 @@ test("⋯ › Hidden tasks lists what the columns do not draw, and Show brings a
   expect(cardsIn(host, "assigned")).toEqual(expect.arrayContaining(["task:a1", "task:h1"]));
 });
 
-test("a task card leads its title with the task's icon in the task's colour, the neutral tone without one, and nothing when it has no icon (#2190)", async () => {
+test("a task card leads its title with the task's icon, its strip has the task's colour, and nothing stands where there is none (#2190)", async () => {
   resetTaskIconLoaderForTests(async (names) => Object.fromEntries(names.map((name) => [name, [["path", { d: `M0 0h${name.length}`, key: name }]]])));
   const tasks = [
     { ...task("tinted", "assigned", [], "Let the operator pin one conversation above the column"), color: "teal", icon: "rocket" },
@@ -638,22 +691,19 @@ test("a task card leads its title with the task's icon in the task's colour, the
   const { host } = mount({ files: [], tasks });
   await sleep(10);
   const row = (id: string) => q(host, `[data-phone-card="task:${id}"] [data-phone-card-title]`)!.parentElement!;
+  const label = (id: string) => q(host, `[data-phone-card="task:${id}"] .pc-label`);
   const icon = (id: string) => row(id).querySelector("[data-task-icon]") as unknown as HTMLElement | null;
 
-  /* Coloured: the stored icon, drawn, before the title, in the stripe's hue. */
+  /* The stored icon, drawn, before the title; the card's strip carries the task's colour. */
   expect(icon("tinted")?.getAttribute("data-task-icon")).toBe("rocket");
   expect(icon("tinted")?.querySelector("svg")).not.toBeNull();
   expect(icon("tinted")?.nextElementSibling?.hasAttribute("data-phone-card-title")).toBe(true);
-  expect(icon("tinted")?.style.color).toBe("#1a9e8f");
-  expect(icon("tinted")?.className).not.toMatch(/text-(secondary|muted)/);
-  /* The title's suggestion is tinted the same way. */
-  expect(icon("suggested")?.getAttribute("data-icon-source")).toBe("suggested");
-  expect(icon("suggested")?.style.color).toBe("#e07a5f");
-
-  /* Uncoloured: the neutral tone, no hue of its own. */
+  expect(label("tinted")).not.toBeNull();
+  /* Without one the title stands alone, as on the desktop card; its strip still shows the colour. */
+  expect(icon("suggested")).toBeNull();
+  expect(label("suggested")).not.toBeNull();
   expect(icon("neutral")?.getAttribute("data-task-icon")).toBe("image");
-  expect(icon("neutral")?.style.color).toBe("");
-  expect(icon("neutral")?.className).toContain("text-secondary");
+  expect(label("neutral")).toBeNull();
 
   /* No icon: nothing drawn, not even the dashed placeholder; the title is the row's first child. */
   expect(icon("bare")).toBeNull();
@@ -661,7 +711,7 @@ test("a task card leads its title with the task's icon in the task's colour, the
   resetTaskIconLoaderForTests();
 });
 
-test("the Inbox tab lists high first and low last, marks those two in the card and in its label, and draws nothing for normal", () => {
+test("the Inbox tab lists high first and low last, and a card's label says its priority", () => {
   const at = (iso: string) => ({ updatedAt: iso });
   const tasks = [
     { ...task("low", "inbox", [], "Tidy the helpers"), priority: "low", ...at("2026-09-14T12:00:00.000Z") },
@@ -671,12 +721,6 @@ test("the Inbox tab lists high first and low last, marks those two in the card a
   ] as BoardTask[];
   const { host } = mount({ files: [], tasks });
   expect(cardsIn(host, "inbox")).toEqual(["task:high", "task:normal-new", "task:normal-old", "task:low"]);
-  const mark = (id: string) => q(host, `[data-phone-card="task:${id}"] [data-phone-card-priority]`);
-  expect(mark("high")?.getAttribute("data-phone-card-priority")).toBe("high");
-  expect(mark("low")?.getAttribute("data-phone-card-priority")).toBe("low");
-  expect(mark("normal-new")).toBeNull();
-  /* After the title, before any badge; the card's label says it. */
-  expect(mark("high")?.previousElementSibling?.hasAttribute("data-phone-card-title")).toBe(true);
   expect(q(host, '[data-phone-card="task:high"]')!.getAttribute("aria-label")).toContain(en("kanban.priorityMark.high"));
   expect(q(host, '[data-phone-card="task:normal-new"]')!.getAttribute("aria-label")).not.toContain("priority");
 });
@@ -690,7 +734,6 @@ test("the Inbox tab lists high first and low last, marks those two in the card a
 const finger = (type: string, x: number, y: number, extra: Record<string, unknown> = {}) =>
   new dom.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch", clientX: x, clientY: y, button: 0, ...extra }) as unknown as Event;
 const fireOn = (target: Element | Document, event: Event) => flushSync(() => { target.dispatchEvent(event); });
-const body = () => dom.document.body as unknown as HTMLElement;
 const dock = () => q(body(), "[data-phone-dock]");
 const ghostOf = () => q(body(), "[data-phone-lift-ghost]");
 /** happy-dom lays nothing out: the dock's four tiles sit side by side across the bottom of a 390 px screen. */
@@ -838,15 +881,15 @@ test("a finger that moves before the lift is a scroll: no lift, no menu, no move
   expect(nav.getState().sheet).toBeNull();
 });
 
-test("a tap shorter than the hold still opens the task", async () => {
+test("a tap shorter than the hold still opens the card", async () => {
   const { files, tasks } = board();
-  const { host, opened } = mount({ files, tasks });
+  const { host } = mount({ files, tasks });
   const card = q(host, '[data-phone-card="task:a2"]')!;
   fireOn(card, finger("pointerdown", 40, 40));
   await sleep(80);
   fireOn(card, finger("pointerup", 40, 40));
   click(card);
-  expect(opened.tasks).toEqual(["a2"]);
+  expect(q(card, "[data-phone-card-title]")!.getAttribute("aria-expanded")).toBe("true");
   await sleep(CARD_LIFT_MS);
   expect(dock()).toBeNull();
 });
@@ -904,60 +947,23 @@ test("a conversation row no task owns keeps today's hold: its sheet, with no doc
   expect(nav.getState().sheet).toBe("card");
 });
 
-test("phone cards show a passive status note below the title", () => {
-  const row = task("note", "inbox");
-  row.note = { text: "Review is running. Route checks are next.", author: { kind: "orchestrator" }, updatedAt: new Date((NOW - 120) * 1000).toISOString() };
-  const { host } = mount({ files: [], tasks: [row] });
-  const card = host.querySelector('[data-phone-card="task:note"]')!;
-  const line = card.querySelector('[data-task-note="compact"]')!;
-  expect(line.textContent).toContain(row.note.text);
-  expect(line.querySelectorAll("button,input,textarea")).toHaveLength(0);
-  expect(card.querySelector("[data-phone-card-title]")!.compareDocumentPosition(line) & 4).toBe(4);
-});
-
-test("a task card with a prototype review carries the review button beside its face; one tap opens the review where the operator is", () => {
-  const review = { latestReviewId: "pr_round", waitingReviewId: "pr_round" as string | null, title: "Layout", rounds: 1, createdAt: new Date((NOW - 300) * 1000).toISOString() };
+test("a prototype that waits is answered from the closed card, and the opened one keeps its button after the choice", () => {
+  const review = { latestReviewId: "pr_round", waitingReviewId: "pr_round" as string | null, title: "Layout", rounds: 1, createdAt: stamp(300) };
   const row = { ...task("p", "assigned"), prototypeReview: review } as BoardTask;
-  const { host, opened, render } = mount({ files: [], tasks: [row] });
-  const face = q(host, '[data-phone-card="task:p"]')!;
-  const button = q(host, '[data-phone-card-prototype-button="p"]')!;
-  expect(button.getAttribute("data-prototype-state")).toBe("ready");
-  expect(button.textContent).toBe(en("proto.button.word"));
-  /* A button of its own, never inside the card's button, and no amber line that only says it. */
-  expect(face.contains(button)).toBe(false);
-  expect(face.textContent).not.toContain(en("proto.notice.ready"));
+  const { host, render } = mount({ files: [], tasks: [row] });
+  const card = () => q(host, '[data-phone-card="task:p"]')!;
   const asked: unknown[] = [];
   const listen = (event: Event) => asked.push((event as CustomEvent).detail);
   const held = G.CustomEvent;
   G.CustomEvent = dom.CustomEvent;
   dom.addEventListener("llv:open-prototype-review", listen as never);
-  try { click(button); } finally { dom.removeEventListener("llv:open-prototype-review", listen as never); G.CustomEvent = held; }
-  expect(asked).toEqual([{ kind: "prototype-review", taskId: "p", reviewId: "pr_round", from: "card" }]);
-  expect(opened.tasks).toEqual([]);
-  /* Decided: the button keeps its word and names the chosen variants to assistive tech. */
-  render([{ ...row, prototypeReview: { ...review, waitingReviewId: null, decision: { chosen: [{ number: 2, name: "Two" }, { number: 3, name: "Three" }], comment: "", at: review.createdAt, delivery: "sent" } } } as BoardTask]);
-  expect(q(host, '[data-phone-card-prototype-button="p"]')!.getAttribute("data-prototype-state")).toBe("decided");
-  expect(q(host, '[data-phone-card-prototype-button="p"]')!.textContent).toBe(en("proto.button.word"));
-  expect(q(host, '[data-phone-card-prototype-button="p"]')!.getAttribute("aria-label")).toContain("2 · Two, 3 · Three");
-  /* A task with no review draws no button. */
-  render([task("p", "assigned")]);
-  expect(q(host, "[data-phone-card-prototype-button]")).toBeNull();
-});
-
-test("a phone card with a shown lane and stopped work with no reason keeps its state line text", () => {
-  const files = [file(1)];
-  const finished = {
-    id: "done-lane", task: "Mobile data: stop repeated full-board downloads", project: "fixture", state: "completed", taskIds: ["t1"], cursor: null, closedAt: new Date((NOW - 300) * 1000).toISOString(),
-    stages: [{ id: "implement", kind: "run", prompt: "", next: null, effectiveRole: {} }],
-    runs: [{ stageId: "implement", attempts: [{ n: 1, state: "passed", startedAt: new Date((NOW - 2_460) * 1000).toISOString(), completedAt: new Date((NOW - 600) * 1000).toISOString(), effectiveRole: {} }] }],
-    createdAt: "2026-09-14T10:00:00.000Z",
-  } as unknown as Pipeline;
-  // A terminal lane sends an ordinary assignment back to Inbox. Exercise
-  // the stopped state on a task that the operator explicitly blocked.
-  const { host } = mount({ files, tasks: [task("t1", "blocked", [files[0]!.path], "Mobile data: stop repeated full-board downloads")], pipelines: [finished] });
-  const card = q(host, '[data-phone-card="task:t1"]')!;
-  expect(q(card, '[data-density="card"]')).not.toBeNull();
-  expect(q(card, "[data-card-state-text]")!.textContent).toMatch(/^Stopped, no reason given/);
+  try { click(q(card(), '[data-phone-card-answer="form"]')); } finally { dom.removeEventListener("llv:open-prototype-review", listen as never); G.CustomEvent = held; }
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toMatchObject({ kind: "prototype-review", taskId: "p", reviewId: "pr_round" });
+  render([{ ...row, prototypeReview: { ...review, waitingReviewId: null, decision: { chosen: [{ number: 2, name: "Two" }], comment: "", at: review.createdAt, delivery: "sent" } } } as BoardTask]);
+  expect(q(card(), "[data-phone-card-answer]")).toBeNull();
+  click(card());
+  expect(q(card(), "[data-prototype-state]")!.getAttribute("data-prototype-state")).toBe("decided");
 });
 
 /* The board summary leaves older finished tasks out and counts them
@@ -1071,7 +1077,7 @@ test("Show on an older finished task reads its record and stands its card in Don
   const receipt = () => q(view, "[data-test-receipt]");
   const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
   const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const doneCount = () => doneCountIn(view);
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   const openSheet = async () => {
     flushSync(() => nav.openSheet("hidden"));
@@ -1183,7 +1189,7 @@ test("Show on a finished task past its retention reads its record whichever list
   const receipt = () => q(view, "[data-test-receipt]");
   const receiptText = () => receipt()?.childNodes[0]?.textContent ?? null;
   const cards = (id: string) => qa(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`).length;
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')!.getAttribute("data-phone-tab-count");
+  const doneCount = () => doneCountIn(view);
   const ordinaryRows = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   /* The task is opened by its id, as the Tasks list, a link and a restored screen open it. */
@@ -1296,7 +1302,7 @@ test("Show on an older finished task whose group was hidden stands its card in D
   const view = host as unknown as HTMLElement;
   const receiptText = () => q(view, "[data-test-receipt]")?.childNodes[0]?.textContent ?? null;
   const card = (id: string) => q(view, `[data-phone-kanban-column="done"] [data-phone-card="task:${id}"]`);
-  const doneCount = () => q(view, '[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null;
+  const doneCount = () => doneCountIn(view);
   const hiddenGroups = () => qa(body, "[data-phone-hidden-row]").map((row) => row.getAttribute("data-phone-hidden-row"));
   const olderRows = () => qa(body, "[data-phone-older-row]").map((row) => row.getAttribute("data-phone-older-row"));
   const openSheet = async () => {

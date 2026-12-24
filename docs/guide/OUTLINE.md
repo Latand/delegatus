@@ -474,8 +474,8 @@ in one sentence, and one link for depth.
 2. `## Read the board` (W10, W11): columns and what each holds; the state
    line and its waiting reason; the status note; the pipeline row on a card;
    **Needs you** at the top and its filter (or the F key) that dims cards not
-   waiting on you; a card's ⋯ (columns, rename, describe, attach, hide,
-   priorities, **Appearance**, **Pipeline actions**, More); **Hidden** in the
+   waiting on you; a card's ⋯ (the pipeline's actions, rename, description,
+   **Look**, **Move**, hide, close the pipeline); **Hidden** in the
    board's ⋯; **Images** on a card; Ctrl+Z and Ctrl+Shift+Z for your own
    board moves; the Overview for all projects; the sidebar's system block.
    Phone: columns become swipeable tabs, hold a card to move it.
@@ -503,7 +503,7 @@ in one sentence, and one link for depth.
    Alt+K step, Esc closes, a header pill brings it back); in a running
    stage's conversation the runtime pill switches its model, effort, speed or
    account; when it stops, the card's state line says why and **Answer** or
-   **Pipeline actions** (**Retry {stage}**, **Skip {stage}**, **Close the
+   the card's ⋯ (**Retry {stage}**, **Skip {stage}**, **Close the
    pipeline**, **Pause**, **Resume**, **Accept as is**) act on it; usage
    limits move a stage to another account by themselves. When to leave it
    alone: a running stage needs nothing from you.
@@ -537,10 +537,10 @@ in one sentence, and one link for depth.
 Labels to verify on this page: **Ask**, **Ask in parallel**, **Decisions**,
 **Choose any**, **recommended**, **Skip**, **Prototype**, **Save choice**,
 **None fits**, **Reject and redo**, **Hide**, **Send to Telegram again**,
-**Pipeline actions**, **Retry {stage}**, **Skip {stage}**, **Close the
+**Retry or skip**, **Retry {stage}**, **Skip {stage}**, **Close the
 pipeline**, **Accept as is**, **Try the merge again**, **Leave the PR open**,
 **Updates**, **Update**, **Check now**, **Automatic updates**, **Releases**,
-**Ask before publishing**, **Images**, **Hidden**, **Appearance**.
+**Ask before publishing**, **Images**, **Hidden**, **Look**.
 
 Must not: teach the tick panel's maintenance and rotation (planned
 orchestrator page), the merger procedure (linked), or Docker production.
@@ -647,14 +647,14 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | W1 | **Ask** chip; **Ask in parallel** | `src/lib/i18n/en.ts:2093,2188`; `README.md:166-168,244-246` |
 | W2 | Decision forms: 1–7 questions, 3–7 on a task, 2–6 options, one recommended; **Skip**; delivery states | `src/lib/prototypeReview/input.ts:15-25`; `src/lib/prototypeReview/store.ts:147`; `src/lib/prototypeReview/http.ts:122`; `src/lib/i18n/en.ts:1872-1906` |
 | W3 | Prototype review labels | `src/lib/i18n/en.ts:1911-1915,1923,1952-1963,1990-1994,2006`; `README.md:259-278` |
-| W4 | **Pipeline actions** and their labels | `src/lib/i18n/en.ts:4930-4939`; `src/components/kanban/stagesModel.ts:140-160` |
+| W4 | A pipeline's actions and their labels | `src/components/kanban/cardMenu.ts`; `src/components/kanban/stagesModel.ts` |
 | W5 | **Updates** → **Update** dialog, **Check now**; **Automatic updates** off by default, unavailable on packaged installs | `src/lib/i18n/en.ts:62,5806,5830,5836`; `src/lib/selfUpdate/service.ts:376`; `README.md:81-114` |
 | W6 | **Releases** only on the Delegatus repository's own board; 30 changes, 12 hours, six hours of production; **Ask before publishing** | `src/lib/monitor/seatTickSettingsAnswer.ts:266`; `src/lib/monitor/seatTickSources.ts:808-812`; `src/lib/i18n/en.ts:5365-5370`; `docs/RELEASING.md:177-181` |
 | W7 | `deploy_exact_sha` deploys Delegatus only, never a project's code | `src/lib/mcp/server.ts:3361` |
 | W8 | `scripts/rebuild.sh` for a Docker production instance | `docs/docker.md:105-125` |
 | W9 | Agent window, Alt+J / Alt+K, Esc | `README.md:285-290` |
 | W10 | **Needs you** filter and the F key | `README.md:241-242` |
-| W11 | A card's ⋯ layout | `README.md:248-255`; `src/lib/i18n/en.ts:4732,4930` |
+| W11 | A card's ⋯ layout | `src/components/kanban/cardMenu.ts`; `docs/design/board-rewrite/README.md` |
 
 ## 6. Checks the writer and the reviewer run
 

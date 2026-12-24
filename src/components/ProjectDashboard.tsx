@@ -2582,6 +2582,11 @@ function ProjectDashboardView({
                      shelf's contents — went with lane 10. */
                   onHandoff={addHandoffDraft}
                   onOpenTask={(task) => openMobileTask(task.id)}
+                  taskBoard={{ mutations: phoneTaskMutations, input: {
+                    project, groups: layoutGroups, manual: layoutManual, files, flows, reviewGroups: directReviewGroups, pipelines, surfacePipelines: activePipelines,
+                    tasks: hasNodes ? boardTasks : EMPTY_TASKS, allTasks: projectTasks, drafts: layoutDrafts, favorites: favoriteIdSet, isolatedManualPaths: isolatedCompactHistoryPaths,
+                    draftBands, seatRefs: seatRefsForBoard, now: nowSeconds, layout: pipelineLayout,
+                  } }}
                   trayApi={trayApi}
                 />
               ) : (

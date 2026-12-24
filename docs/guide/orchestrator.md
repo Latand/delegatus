@@ -209,7 +209,7 @@ Work for another project goes to that project's orchestrator, so each board stay
   panel's dock control moves it between the top and the side.
 - **Board.** The project's canvas: four columns of task cards, with the
   agents and pipelines working each one.
-- **Pipelines.** A row on the task card: a chain of stages in one worktree,
+- **Pipelines.** On the task card: a chain of stages in one worktree,
   opened as the stage graph ([Pipelines in depth](pipelines.md)).
 - **Needs you.** The board header, toasts and the panel's badge: one queue of
   everything waiting on you, across every project.

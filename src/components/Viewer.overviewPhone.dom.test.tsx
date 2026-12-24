@@ -276,6 +276,13 @@ const column = (host: HTMLElement, status: TaskStatus) => host.querySelector(`[d
    selector whose ancestor sits outside that element. */
 const cardTitled = (within: HTMLElement, title: string) =>
   [...within.querySelectorAll("[data-phone-card]")].find((card) => card.textContent?.includes(title)) as HTMLElement | undefined;
+/** A held finger on the card opens its sheet; «Open task» there leads to the task's own screen. */
+async function openTaskScreen(host: HTMLElement, title: string): Promise<void> {
+  await act(async () => {
+    cardTitled(host, title)!.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true, cancelable: true }) as unknown as Event);
+  });
+  await tap(dom.document.querySelector('[data-phone-card-menu] [data-menu-row="openTask"]') as unknown as Element | null);
+}
 /** The full-screen conversation on top of the stack, for this transcript. */
 const conversationScreen = (host: HTMLElement, path: string) => {
   const stack = getMobileNav().getState().stack;
@@ -325,8 +332,8 @@ test("on the phone the Overview is the phone kanban over every project, each car
      question needs the operator in Blocked, two agents work in Assigned. */
   const tab = (status: TaskStatus) => host.querySelector(`[data-phone-kanban-tab="${status}"]`)!;
   expect(tab("assigned").querySelector("[data-phone-tab-count]")?.textContent).toBe("2");
-  expect(tab("assigned").querySelector("[data-phone-tab-working]")?.textContent).toBe("2");
-  expect(tab("blocked").querySelector("[data-phone-tab-needs]")?.textContent).toBe("1");
+  expect(tab("assigned").querySelector("[data-share=run]")).not.toBeNull();
+  expect(tab("blocked").querySelector("[data-share=ask]")).not.toBeNull();
   /* The bar says the Overview is narrowed to live work, once. */
   expect(host.querySelector("[data-mobile2-title-meta]")?.textContent).toBe(en("mobile2.overview.workingNow"));
 
@@ -340,12 +347,12 @@ test("on the phone the Overview is the phone kanban over every project, each car
   expect(empty.querySelector("[data-phone-kanban-nearest]")?.getAttribute("data-phone-kanban-nearest")).toBe("blocked");
 });
 
-test("a card opens the task screen over the Overview, and ‹ comes back to the same column", async () => {
+test("a card's sheet opens the task screen over the Overview, and ‹ comes back to the same column", async () => {
   const host = await mountOverview();
   await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
   expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("blocked");
 
-  await tap(cardTitled(host, "Unblock the mesh migration"));
+  await openTaskScreen(host, "Unblock the mesh migration");
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
   /* The task's own screen, drawn by its project's dashboard: nothing of the
      Overview's board under it, and the conversation that asks is one of its
@@ -360,7 +367,7 @@ test("a card opens the task screen over the Overview, and ‹ comes back to the 
   expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("blocked");
 });
 
-test("a conversation opens full screen, never inside a card: a row no task owns, and a card's Open first agent", async () => {
+test("a conversation opens full screen, never inside a card: a row no task owns, and an opened card's agent", async () => {
   const host = await mountOverview();
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
 
@@ -379,17 +386,12 @@ test("a conversation opens full screen, never inside a card: a row no task owns,
   expect(host.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active")).toBe("inbox");
   expect(inlineConversation(host)).toBeFalsy();
 
-  /* The card sheet a long-press opens: «Open first agent» is the same screen. */
+  /* A task's card opens in place, and its agent's row is the same screen. */
+  await tap(cardTitled(host, "Redraw the atlas legend"));
   const card = cardTitled(host, "Redraw the atlas legend")!;
-  await act(async () => {
-    card.parentElement!.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true, cancelable: true }) as unknown as Event);
-  });
-  const sheet = dom.document.querySelector("[data-phone-card-sheet]") as unknown as HTMLElement;
-  expect(sheet).not.toBeNull();
-  /* The same card sheet a project's card has: the moves, Hide, Open first agent. */
-  expect(sheet.querySelector('[data-phone-card-action="move-assigned"]')).not.toBeNull();
-  expect(sheet.querySelector('[data-phone-card-action="hide"]')).not.toBeNull();
-  await tap(sheet.querySelector('[data-phone-card-action="open-agent"]'));
+  expect(card.dataset.open).toBe("");
+  expect(inlineConversation(host)).toBeFalsy();
+  await tap(card.querySelector("[data-task-agents] [data-member]"));
   await until(() => Boolean(conversationScreen(host, ATLAS_REVIEWER)));
   expect(conversationScreen(host, ATLAS_REVIEWER)?.getAttribute("data-mobile2-conversation")).toBe(conversationId(ATLAS_REVIEWER));
   expect(inlineConversation(host)).toBeFalsy();
@@ -644,7 +646,7 @@ test("a screen the Overview cannot place sends the stack home, and the next card
   await until(() => getMobileNav().getState().stack.length === 1);
   expect(host.querySelector("[data-phone-kanban]")).not.toBeNull();
 
-  await tap(cardTitled(host, "Reconcile the ledger export"));
+  await openTaskScreen(host, "Reconcile the ledger export");
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-ledger"]')));
 });
 
@@ -653,9 +655,9 @@ test("a screen the Overview cannot place sends the stack home, and the next card
    (operator, 2026-12-04), so the worker's question draws none there. */
 test("the Overview's tabs mark a worker's question and no parked lane, and the bar draws no ⚠ for them", async () => {
   const host = await mountOverview();
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
-  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-phone-tab-needs]')).toBeNull();
-  expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-phone-tab-needs]')?.textContent).toBe("1");
+  await until(() => host.querySelectorAll("[data-phone-kanban-tab] [data-share=ask]").length === 1);
+  expect(host.querySelector('[data-phone-kanban-tab="assigned"] [data-share=ask]')).toBeNull();
+  expect(host.querySelector('[data-phone-kanban-tab="blocked"] [data-share=ask]')).not.toBeNull();
   expect(host.querySelector("[data-mobile2-attention-count]")).toBeNull();
   expect(host.querySelector('[data-mobile2-open="attention"]')).toBeNull();
 });
@@ -668,9 +670,9 @@ test("the Overview's tabs mark a worker's question and no parked lane, and the b
 test("a conversation opened from a task screen over the Overview keeps the Overview's scope, and ‹ walks back through the stack", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
+  await until(() => host.querySelectorAll("[data-phone-kanban-tab] [data-share=ask]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="blocked"]'));
-  await tap(cardTitled(host, "Unblock the mesh migration"));
+  await openTaskScreen(host, "Unblock the mesh migration");
   await until(() => Boolean(host.querySelector('[data-mobile2-screen="task"][data-mobile2-task="t-mesh"]')));
   expect(badge()).toBeUndefined();
 
@@ -750,7 +752,7 @@ test("Forward and a reload bring a conversation back over the Overview", async (
 test("a search result on the Overview opens its conversation over it, and ‹ comes back to the Overview", async () => {
   const host = await mountOverview();
   const badge = () => host.querySelector("[data-mobile2-attention-count]")?.getAttribute("data-mobile2-attention-count");
-  await until(() => host.querySelectorAll("[data-phone-tab-needs]").length === 1);
+  await until(() => host.querySelectorAll("[data-phone-kanban-tab] [data-share=ask]").length === 1);
   await tap(host.querySelector('[data-phone-kanban-tab="inbox"]'));
 
   await act(async () => { dom.location.hash = transcriptFocusHash(MESH_LOOSE); });

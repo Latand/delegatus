@@ -3,6 +3,7 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import { answerLabel, pipelineAnswers, type PipelineAnswer } from "@/components/pipelines/pipelineBlockModel";
 
 import type { CardOwner } from "./cardState";
+import type { PipelineActionKind } from "./stagesModel";
 
 /*
  * A lane's manual answers, for every menu that offers them
@@ -28,7 +29,7 @@ export function laneAnswerItems(t: TFunction, pipeline: Pipeline, owner: CardOwn
 }
 
 /** Skip and Close are the two acts the engine cannot take back: the board holds them for their receipt. */
-export const heldAnswer = (answer: Pick<PipelineAnswer, "action">): boolean => answer.action === "skip-stage" || answer.action === "close";
+export const heldAnswer = (answer: { action: PipelineActionKind }): boolean => answer.action === "skip-stage" || answer.action === "close";
 
 /**
  * Skip and Retry on a lane the orchestrator owns ride the lane's stop entry in

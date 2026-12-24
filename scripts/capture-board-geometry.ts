@@ -4422,17 +4422,16 @@ function readSeatBoard() {
     status: column.dataset.status ?? "",
     wide: column.dataset.wide ?? null,
     rect: box(column)!,
-    cards: [...column.querySelectorAll(".card")].map((card) => card.querySelector(".title")?.textContent?.trim() ?? ""),
-    clippedTitles: [...column.querySelectorAll<HTMLElement>(".card .title")].filter((title) => title.scrollWidth > title.clientWidth + 1).length,
+    cards: [...column.querySelectorAll(".card")].map((card) => card.querySelector(".bc-title")?.textContent?.trim() ?? ""),
+    clippedTitles: [...column.querySelectorAll<HTMLElement>(".card .bc-title")].filter((title) => title.scrollWidth > title.clientWidth + 1).length,
     /* Conversation members are rows inside an opened card. */
-    tileWidths: [...column.querySelectorAll(".tile")].map((tile) => Math.round(tile.getBoundingClientRect().width)),
-    membersContained: [...column.querySelectorAll(".tile")].every((tile) => {
+    tileWidths: [...column.querySelectorAll("[data-member]")].map((tile) => Math.round(tile.getBoundingClientRect().width)),
+    membersContained: [...column.querySelectorAll("[data-member]")].every((tile) => {
       const row = tile.getBoundingClientRect(), card = tile.closest(".card")!.getBoundingClientRect(), shelf = column.getBoundingClientRect();
       return row.left >= Math.max(card.left, shelf.left) - 1 && row.right <= Math.min(card.right, shelf.right) + 1;
     }),
     /* The head holds on one line: its tallest child is no taller than one line. */
     headHeight: Math.round(column.querySelector(".col-head")?.getBoundingClientRect().height ?? 0),
-    widthControls: column.querySelectorAll("[data-col-width], [data-col-pin]").length,
     /* Cards carrying a seat conversation anywhere: its title, a tile, a mirror. */
     seatCards: [...column.querySelectorAll(".card")].filter((card) => /seat conversation/.test(card.textContent ?? "")).length,
   }));
@@ -4713,11 +4712,15 @@ async function seatsMain(which: SeatCase): Promise<void> {
         const share = (reading: ReturnType<typeof readSeatBoard>, status: string) => reading.columns.find((column) => column.status === status)?.rect.w ?? 0;
         const wideOnes = (reading: ReturnType<typeof readSeatBoard>) => reading.columns.filter((column) => column.wide === "1").map((column) => column.status);
         must(wideOnes(base).join() === "assigned", `${tag}: default wide ${wideOnes(base).join()}`);
-        await page.click('[data-col-width="done"]');
+        const columnRow = async (status: string, row: string) => {
+          await page.click(`[data-colmenu="${status}"]`);
+          await page.click(`[data-group-menu="column"] [data-menu-row="${row}"]`);
+        };
+        await columnRow("done", "widen");
         await page.waitForTimeout(500);
         const doneCard = page.locator('.column[data-status="done"] .card').first();
-        await doneCard.locator('.fold').click();
-        await doneCard.locator('.tile').first().waitFor();
+        await doneCard.locator('.title-trigger').click();
+        await doneCard.locator('[data-member]').first().waitFor();
         const doneWide = await page.evaluate(readSeatBoard);
         await page.screenshot({ path: path.join(OUT_DIR, `${tag}-done.png`) });
         must(wideOnes(doneWide).join() === "done", `${tag}: Done widened, wide is ${wideOnes(doneWide).join()}`);
@@ -4729,9 +4732,9 @@ async function seatsMain(which: SeatCase): Promise<void> {
         must(doneWide.columns.find((column) => column.status === "done")!.membersContained && wideTiles.length > 0 && wideTiles.every((w) => w > 0 && w <= share(doneWide, "done")), `${tag}: the wide Done's tiles are ${wideTiles.join(", ")}px`);
         const shelfTiles = doneWide.columns.find((column) => column.status === "assigned")!;
         must(shelfTiles.tileWidths.every((w) => w <= shelfTiles.rect.w), `${tag}: a tile in the narrowed Assigned overflows it (${shelfTiles.tileWidths.join(", ")} in ${shelfTiles.rect.w})`);
-        await page.click('[data-col-width="blocked"]');
+        await columnRow("blocked", "widen");
         await page.waitForTimeout(300);
-        await page.click('[data-col-pin="blocked"]');
+        await columnRow("blocked", "keepWide");
         await page.waitForTimeout(300);
         /* Work in Assigned: a pinned shelf keeps the wide share. */
         await page.click('.column[data-status="assigned"] .card .title-trigger, .column[data-status="assigned"] .card').catch(() => {});
@@ -4761,7 +4764,7 @@ async function seatsMain(which: SeatCase): Promise<void> {
         await page.waitForTimeout(2_000);
         const overview = await page.evaluate(readSeatBoard);
         await page.screenshot({ path: path.join(OUT_DIR, `${tag}-overview.png`) });
-        must(overview.columns.every((column) => column.widthControls === 0 && column.wide === null), `${tag} overview: width controls draw (${overview.columns.map((column) => `${column.status} ${column.widthControls}`).join(", ")})`);
+        must(overview.columns.every((column) => column.wide === null), `${tag} overview: a column takes the wide share`);
         must(share(overview, "assigned") > share(overview, "blocked"), `${tag} overview: Assigned ${share(overview, "assigned")}px beside Blocked ${share(overview, "blocked")}px`);
         const oneLine = Math.min(...overview.columns.map((column) => column.headHeight));
         must(overview.columns.every((column) => column.headHeight <= oneLine + 1), `${tag} overview: a column head wraps (${overview.columns.map((column) => `${column.status} ${column.headHeight}`).join(", ")})`);

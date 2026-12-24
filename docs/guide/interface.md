@@ -13,18 +13,22 @@ The board shows every task in a project and what it is waiting for.
 Each task is a card in one of four columns: Inbox, In progress, Waiting and
 Done.
 
-- **On the card.** Its icon and colour, the agents working on it, and each
-  pipeline with its stages and pull request. A state line under the title says
-  whether the task is moving, waiting or stopped; the status menu sets the
-  reason for a wait, such as your decision, another task or a usage limit.
+- **On the card.** Its title, then its pipeline as a chain of stages: the dot
+  stands on the stage the work has got to, and beside it the card says whether
+  the task is moving, waiting or stopped. Rest the pointer on the tokens to see
+  what the task has spent.
+- **On the column.** The bar under a column's name divides its cards: amber for
+  those that wait for your answer, then running, waiting on the machine, failed
+  and paused.
 - **Status note.** Up to 280 characters, written by an agent, the orchestrator
   or a parked pipeline, saying what is happening now.
 - **Order.** Inside a column the cards with the newest agent work come first.
   A task can be high, normal or low priority; in the Inbox, cards worked in the
   last three days stand above that queue.
-- **Timeline.** A card is closed by default; opened, it shows a timeline of the
-  task's events. **Images** on a card opens every screenshot and render its
-  agents made.
+- **An opened card.** A press on a card opens it in place: its summary, news and
+  images, **Ask**, the stages and conversations, and **Technical details**. The
+  timeline of all tasks is behind **Timeline** in the bar; on a phone a task's
+  own timeline is on its screen.
 - **Undo.** Ctrl+Z undoes your own moves, edits and hides on the board, and
   Ctrl+Shift+Z redoes them.
 
@@ -88,21 +92,24 @@ machine and on the machines you linked. The sidebar shows it after
 
 ## A card's ⋯ menu
 
-A card's ⋯ is a compact menu, top to bottom:
+On the desktop a card's ⋯ holds three groups, top to bottom:
 
-- **Columns.** The four columns stand in one row with the current one marked.
-- **Icon actions.** Rename the task, describe it, attach a pull request or
-  issue, or hide it. A line under them says what hiding leaves running.
-- **Priorities.** The three priorities in one row.
-- **Appearance and More.** Colour and icon, then the waiting reason and
-  collapse. Both open in place.
-- **Pipeline actions.** Opens as a page with a back row.
+- **The pipeline.** Pause or resume it, **Open stages**, and **Retry or skip**
+  the stage it stands on.
+- **The task.** Rename it, edit its description, **Look** (colour and icon) and
+  **Move** (another column, the waiting reason, the priority). Look and Move
+  open in place.
+- **What takes the card away.** Hide it, or close the pipeline.
 
-A column's ⋯, a conversation's ⋯ and the board's ⋯ follow the same layout.
-The board's ⋯ keeps merging and the orchestrator's switches on pages of their
-own.
+The ⋯ appears over the card's top edge under the pointer or the keyboard focus,
+and the right mouse button opens the same menu. An action that cannot be used
+now says why in its tooltip. On a phone, a long press opens the card's menu.
 
-![A task card's ⋯ menu open in the In progress column: the four columns in a row, icon actions to rename, describe, attach and hide with a line saying one agent keeps working, the three priorities, and the Appearance, Pipeline actions and More rows](../media/readme/card-menu.svg)
+A column's ⋯ widens the column, keeps it wide and hides its idle or finished
+cards. The board's ⋯ keeps merging and the orchestrator's switches on pages of
+their own.
+
+![A task card's ⋯ menu beside its card: the pipeline first, then the task, then what takes the card away](../media/readme/card-menu.svg)
 
 ## The board header and the Overview
 

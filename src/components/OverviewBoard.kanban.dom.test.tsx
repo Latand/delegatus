@@ -3,7 +3,7 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { translate } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 import { en } from "@/lib/i18n/en";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -313,16 +313,15 @@ test("what needs one project to write into is absent, never faked", () => {
   expect(host.querySelector("[data-new-task]")).toBeNull();
   expect(host.querySelector("[data-new-agent]")).toBeNull();
   expect(host.querySelector("[data-kanban-seat]")).toBeNull();
-  expect(host.querySelector(".card [data-add-agent]")).toBeNull();
 
   /* The board that is there is the whole board: search, the hidden tray and
-     the card's ⋯, whose "Move to" writes with the card's own project. The
-     column names the status, so the card draws no pill of its own (#2148). */
+     the card's ⋯, whose "Move" writes with the card's own project. */
   expect(host.querySelector("[data-kanban-search]")).toBeTruthy();
   expect(host.querySelector("[data-hidden-pill]")).toBeTruthy();
-  expect(cardOf(host, "t-ledger")?.querySelector(".foot .pill")).toBeNull();
   flushSync(() => cardOf(host, "t-ledger")!.querySelector<HTMLElement>("[data-menu]")!.click());
-  expect([...host.querySelectorAll('.menu [role="menuitemradio"]')].slice(0, 4).map((item) => item.textContent)).toEqual(["Inbox", "Assigned", "Blocked", "Done"]);
+  flushSync(() => host.querySelector<HTMLElement>('.gm [data-menu-row="move"]')!.click());
+  const here = cardOf(host, "t-ledger")!.closest<HTMLElement>(".column")!.dataset.status;
+  expect([...host.querySelectorAll('.gm [data-menu-row^="status:"]')].map((item) => item.textContent)).toEqual((["inbox", "assigned", "blocked", "done"] as const).filter((status) => status !== here).map((status) => en[`kanban.status.${status}`]));
 });
 
 test("the Overview says who is working once, on its top line; the project board's bar, put in order (#1801), says each once", () => {
@@ -398,6 +397,23 @@ test("an installation with projects but nothing working keeps the board and says
     expect(empty).toContain(en["overview.noneWorkingHint"]);
     expect(empty).not.toContain(en["kanban.noMatch"]);
     expect(empty).not.toContain(en["kanban.noMatchHint"]);
+  }
+});
+
+test("an empty column names itself while agents work in other columns, in both languages", () => {
+  for (const locale of ["en", "uk"] as const) {
+    dom.document.body.replaceChildren();
+    flushSync(() => setLocale(locale));
+    try {
+      const { host } = mount(FILES, TASKS);
+      /* Work is drawn in three columns; Done holds only a task nobody runs. */
+      const empty = host.querySelector(".column[data-status='done'] .empty")?.textContent ?? "";
+      expect(empty).toContain(translate(locale, "mobile2.overview.emptyColumn", { column: translate(locale, "kanban.status.done") }));
+      expect(empty).toContain(translate(locale, "overview.noneWorkingHint"));
+      expect(empty).not.toContain(translate(locale, "overview.noneWorking"));
+    } finally {
+      flushSync(() => setLocale("en"));
+    }
   }
 });
 

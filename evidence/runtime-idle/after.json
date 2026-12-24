@@ -1,11 +1,11 @@
 {
-  "snapshotBytes": 1297927,
+  "snapshotBytes": 1300567,
   "cpuThrottle": 4,
   "viewport": "390x844",
   "locale": "uk",
-  "interactiveMs": 806,
+  "interactiveMs": 1267,
   "idleSnapshotFetches": 0,
   "count": 3600,
-  "durationMs": 60015,
+  "durationMs": 60007,
   "fps": 60
 }

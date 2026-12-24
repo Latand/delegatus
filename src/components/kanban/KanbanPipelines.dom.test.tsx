@@ -7,6 +7,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
 
@@ -158,31 +159,34 @@ const click = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   flushSync(() => (element as HTMLElement).click());
 };
+const { openStages, openTechnical, stage: stageOn } = cardMenuDom(click);
 
-const toggle = (host: HTMLElement) => card(host).querySelector<HTMLElement>("[data-graph-toggle]");
-/* «Graph» opens the Stages sheet with its graph shown; the card draws none (docs/design/task-card-no-inline-conversations.md §3). */
+/* The graph stands in the Stages sheet; the card draws none (docs/design/task-card-no-inline-conversations.md §3). */
+const openGraph = async (host: HTMLElement) => {
+  openStages(host, card(host));
+  await tick();
+  click(host.querySelector("[data-stages-sheet] [data-sheet-graph]"));
+};
 const graphView = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-stages-sheet] .gs-graph")!;
 const helperAttempt = (n: number, file: FileEntry, startedAgo: number) => attempt(n, "passed", file, startedAgo, { historical: true, activatedBy: { stageId: "verify", attempt: 1, edge: "fail" } });
 
-test("every card draws the compact summary only, the active Assigned card included; «Graph» opens the graph full-screen, outside the card, and the card stays as it was", async () => {
+test("an open card lists its pipeline's stages and draws no graph; the graph stands in the Stages sheet, and the card stays as it was", async () => {
   const { host, render } = mount([searchPipeline()]);
   await tick();
-  const section = () => card(host).querySelector(".pblock")!;
   expect(card(host).querySelector(".pnode, .pgraph, [data-graph]")).toBeNull();
-  expect(toggle(host)?.hasAttribute("aria-pressed")).toBe(false);
-  expect([...card(host).querySelectorAll(".pb-pills .pb-pill")].map((chip) => chip.getAttribute("data-stage"))).toEqual(["implement", "review", "verify", "merge"]);
-  /* The fail edge rides the failing pill, never a chip of its own in the row (#1798, #2072). */
-  expect(card(host).querySelector(".pb-pills .ploop")).toBeNull();
-  expect(card(host).querySelector('.pb-pills [data-stage="verify"] [data-stage-return="verify:fail:implement"]')?.getAttribute("data-arc-fired")).toBe("1");
-  const before = card(host).innerHTML;
-  click(toggle(host));
+  expect([...card(host).querySelectorAll("[data-full-chain] [data-stage]")].map((chip) => chip.getAttribute("data-stage")).filter((stage, index, all) => all.indexOf(stage) === index)).toEqual(["merge", "verify", "review", "implement"]);
+  /* Newest run first, what comes next over it, and the state once: on the run at work. */
+  expect([...card(host).querySelectorAll("[data-full-chain] [data-talk]")].map((row) => `${row.getAttribute("data-stage")}:${row.getAttribute("data-state")}`)).toEqual(["verify:run", "review:done", "implement:done", "verify:back", "implement:done"]);
+  expect(card(host).querySelector("[data-full-chain] > li")?.hasAttribute("data-ahead")).toBe(true);
+  expect(card(host).querySelectorAll("[data-stage-live]")).toHaveLength(1);
+  const before = card(host).querySelector("[data-task-agents]")!.innerHTML;
+  await openGraph(host);
   await tick();
   expect(host.querySelector("[data-stages-sheet]")?.getAttribute("data-stages-sheet")).toBe("p-search");
   expect(host.querySelector("[data-sheet-graph]")?.getAttribute("aria-pressed")).toBe("true");
   expect(graphView(host).querySelectorAll(".pnode")).toHaveLength(4);
   expect(card(host).querySelector(".pnode, .pgraph, [data-graph]")).toBeNull();
-  expect(section().querySelector(".pb-pills")).toBeTruthy();
-  expect(card(host).innerHTML).toBe(before);
+  expect(card(host).querySelector("[data-task-agents]")!.innerHTML).toBe(before);
   render([searchPipeline()]);
   await tick();
   expect(graphView(host).querySelectorAll(".pnode")).toHaveLength(4);
@@ -191,7 +195,7 @@ test("every card draws the compact summary only, the active Assigned card includ
 test("the opened graph shows each stage's state, the pass edges, the fail edge back with its spent budget, and review rounds", async () => {
   const { host } = mount([searchPipeline()]);
   await tick();
-  click(toggle(host));
+  await openGraph(host);
   await tick();
   const section = graphView(host);
   const nodes = [...section.querySelectorAll<HTMLElement>(".pnode")];
@@ -242,9 +246,7 @@ test("with a helper conversation adopted last on Implement, the graph keeps the 
     record.runs[0]!.attempts.push(helperAttempt(3, helper, 3000) as never);
     const { host } = mount([record]);
     await tick();
-    /* The failing pill's suffix reads the same budget. */
-    expect(card(host).querySelector('.pb-pills [data-stage-return="verify:fail:implement"]')?.getAttribute("data-arc-fired")).toBe("1");
-    click(toggle(host));
+    await openGraph(host);
     await tick();
     expect(graphView(host).querySelector<HTMLElement>('[data-strip="verify:fail:implement"]')?.dataset.stripFired).toBe("1");
     expect(graphView(host).querySelector('.pnode[data-stage="implement"] .pattempt')?.textContent).toBe(" · 2");
@@ -257,7 +259,8 @@ test("with a helper conversation adopted last on Implement, the graph keeps the 
     expect(graphView(host).querySelector('.pnode[data-stage="implement"]')?.getAttribute("aria-pressed")).toBe("true");
     click(host.querySelector("[data-sheet-close]"));
     await tick();
-    /* The helper stays reachable, listed as what it is. */
+    /* The helper stays reachable, listed as what it is in the technical details. */
+    openTechnical(card(host));
     const helpers = [...card(host).querySelectorAll('details.history [data-past-kind="helper"] .lbl')].map((node) => node.textContent);
     expect(helpers).toEqual(["Implement · helper conversation 1"]);
     expect(card(host).querySelector("details.history .hsub")?.textContent).toBe("Helper conversations · 1");
@@ -266,29 +269,10 @@ test("with a helper conversation adopted last on Implement, the graph keeps the 
   }
 });
 
-test("the timeline lists every finished attempt and settled round, the latest ones too, and the running attempt as running; an entry opens its conversation", async () => {
-  /* docs/design/calm-task-cards-build.md §3: attempts and rounds moved from
-     «Past attempts» into the expanded card's timeline. */
-  const { host } = mount([searchPipeline()], "blocked");
-  await tick();
-  const entries = [...card(host).querySelectorAll<HTMLElement>("[data-chronology-entry]")];
-  const keys = entries.map((entry) => entry.dataset.chronologyEntry);
-  for (const key of ["p-search:implement:attempt:1", "p-search:implement:attempt:2", "p-search:review:attempt:1", "p-search:review:attempt:1:round:1", "p-search:verify:attempt:1"]) expect(keys).toContain(key);
-  expect(keys).not.toContain("p-search:verify:attempt:2");
-  expect(entries.filter((entry) => entry.dataset.chronologyKind === "attempt-running").map((entry) => entry.textContent)).toEqual([expect.stringContaining("Verify is running")]);
-  /* The one attempt caption (#1892): a stage that ran once is its name alone. */
-  const verify = entries.find((entry) => entry.dataset.chronologyEntry === "p-search:verify:attempt:1")!;
-  expect(verify.querySelector(".chronology-open")?.textContent).toMatch(/^Verify · 1/);
-  /* No helper and nothing elsewhere: the old section has nothing left to list. */
-  expect(card(host).querySelector("details.history")).toBeNull();
-  click(verify.querySelector(".chronology-open"));
-  expect(await inWindow(host)).toBe("conversation_verify-1");
-});
-
 test("an edge is marked live only when the stage's own new attempt arrives through it, a helper adoption marks nothing, and the mark clears on time through later changes", async () => {
   const { host, render } = mount([searchPipeline()]);
   await tick();
-  click(toggle(host));
+  await openGraph(host);
   await tick();
   render([searchPipeline()]);
   await tick();
@@ -339,7 +323,7 @@ test("a review stage with five rounds draws the latest round and a count of the 
       selection={new Set()} onOpenConversations={() => {}} seatRefs={null} mutationPorts={idlePorts} />,
   ));
   await tick();
-  click(toggle(host));
+  await openGraph(host);
   await tick();
   const review = graphView(host).querySelector<HTMLElement>('.pnode[data-stage="review"]')!;
   /* One circled number for the rounds, in the same vocabulary as the arrows,
@@ -350,17 +334,19 @@ test("a review stage with five rounds draws the latest round and a count of the 
   expect(review.getAttribute("aria-label")).toContain("Round 1: changes requested, Round 2: changes requested, Round 3: changes requested, Round 4: changes requested, Round 5: approved");
 });
 
-test("a summary chip is a control only when the stage's latest own attempt has a conversation to open: not while that attempt is still spawning", async () => {
+test("a run of the open card is a control only when it has a conversation to open: not while it is still spawning", async () => {
   const record = searchPipeline();
   record.runs[2]!.attempts.push(attempt(3, "spawning", null, 1, { activatedBy: { stageId: "review", attempt: 1, edge: "pass" } }) as never);
   const { host } = mount([record]);
   await tick();
-  const chip = (stage: string) => card(host).querySelector<HTMLElement>(`.pb-pills [data-stage="${stage}"]`)!;
-  expect(chip("verify").tagName).toBe("SPAN");
-  expect(chip("implement").tagName).toBe("BUTTON");
+  const newest = (stage: string) => card(host).querySelector<HTMLElement>(`[data-talk][data-stage="${stage}"]`)!;
+  expect(newest("verify").tagName).toBe("DIV");
+  expect(newest("implement").tagName).toBe("BUTTON");
+  /* Its earlier runs stand under it and still open. */
+  expect([...card(host).querySelectorAll('[data-talk][data-stage="verify"]')].map((row) => row.tagName)).toEqual(["DIV", "BUTTON", "BUTTON"]);
 });
 
-test("a pipeline whose graph was edited shows the latest edit, signed by the conversation that made it (graph slice 1)", async () => {
+test("the technical details show a pipeline's latest graph edit, signed by the conversation that made it (graph slice 1)", async () => {
   const edited = {
     ...searchPipeline(),
     graphEdits: [
@@ -370,6 +356,7 @@ test("a pipeline whose graph was edited shows the latest edit, signed by the con
   } as unknown as Pipeline;
   const { host, render } = mount([searchPipeline()]);
   await tick();
+  openTechnical(card(host));
   expect(card(host).querySelector(".graph-edit")).toBeNull();
   render([edited]);
   await tick();
@@ -383,7 +370,7 @@ test("a pipeline whose graph was edited shows the latest edit, signed by the con
   expect(line.getAttribute("title")).toBe("changed prompt of stage verify; applies from attempt 3");
 });
 
-test("a stage that reported its own completion shows it on the card, findings most severe first (graph slice 2)", async () => {
+test("a stopped lane shows on its open card what its stage reported, findings most severe first (graph slice 2)", async () => {
   const base = searchPipeline();
   const verdict = {
     status: "fail",
@@ -397,7 +384,7 @@ test("a stage that reported its own completion shows it on the card, findings mo
   };
   base.runs[2]!.attempts[1]!.verdict = verdict as never;
   const reported = {
-    ...base,
+    ...base, state: "needs_decision",
     stageReports: [
       { seq: 1, at: iso(900), actor: { kind: "agent", role: "builder", conversationId: "conversation_implement" }, stageId: "implement", attempt: 2, status: "pass", findings: 0, replaces: null, summary: "Built it." },
       { seq: 2, at: iso(300), actor: { kind: "agent", role: "verifier", conversationId: "conversation_verify" }, stageId: "verify", attempt: 2, status: "fail", findings: 4, replaces: null, summary: "Four findings left." },
@@ -405,7 +392,8 @@ test("a stage that reported its own completion shows it on the card, findings mo
   } as unknown as Pipeline;
   const { host, render } = mount([searchPipeline()]);
   await tick();
-  expect(card(host).querySelector(".stage-report")).toBeNull();
+  /* A lane at work names its stage and nothing of an earlier report. */
+  expect(card(host).querySelector(".stage-report, .stage-findings")).toBeNull();
   render([reported]);
   await tick();
 
@@ -425,10 +413,8 @@ test("a stage that reported its own completion shows it on the card, findings mo
     item.querySelector(".text")?.textContent,
   ])).toEqual([
     ["P0", "the fence is missing"],
-    ["P1", "the retry loop never ends"],
-    ["P2", "a nit"],
   ]);
-  expect(findings.querySelector(".more")?.textContent).toContain("1 more finding");
+  expect(findings.querySelector(".more")?.textContent).toContain("3 more findings");
 });
 
 /* ── Naming the pipelines of one task (#1765) ──────────────────────────── */
@@ -457,139 +443,41 @@ const manyPipelines = (): Pipeline[] => [
   namedPipeline("p-done-3", "Fold the finished rows behind their count", "completed", 3_600),
 ];
 
-test("every pipeline row leads with its own title, truncated to the first line, with the whole task on hover (#1765)", async () => {
+const chains = (host: HTMLElement) => [...card(host).querySelectorAll<HTMLElement>("[data-full-chain]")].map((row) => row.dataset.fullChain);
+
+const folds = (host: HTMLElement) => [...card(host).querySelectorAll<HTMLElement>("[data-work-fold]")];
+
+test("a task with several pipelines names each one over its own runs, and the finished ones are a line each", async () => {
   const { host } = mount(manyPipelines());
   await tick();
-  const titles = [...card(host).querySelectorAll<HTMLElement>(".pblock .pb-title")];
-  expect(titles.map((node) => node.textContent)).toEqual([
+  expect(chains(host)).toEqual(["p-live-1", "p-live-2"]);
+  expect(folds(host).map((fold) => fold.querySelector(".wk-name > b")?.textContent).slice(0, 2)).toEqual([
     "Rework the stage pills so a row says what it does",
     "Remove the legacy drawers under the columns",
   ]);
-  /* The generic «Pipeline» chip is gone, and the full task is the hover text. */
-  expect(card(host).querySelector(".pblock .kind")).toBeNull();
-  expect(titles[0]!.closest(".pb-open")!.getAttribute("title")).toContain("Second line nobody reads on the card.");
-  /* Stage pills read by stage id, which says more than the role here. */
-  expect([...card(host).querySelectorAll(".pblock .pb-pills .pb-name")].map((pill) => pill.textContent))
-    .toEqual(["Critique", "Fix", "Critique", "Fix"]);
+  const over = folds(host).slice(2);
+  expect(over.map((fold) => fold.dataset.workFold).sort()).toEqual(["p-done-1", "p-done-2", "p-done-3"]);
+  expect(over.map((fold) => fold.querySelector(".wk-head")!.getAttribute("aria-expanded"))).toEqual(["false", "false", "false"]);
+  click(over[0]!.querySelector(".wk-head"));
+  await tick();
+  expect(chains(host)).toEqual(["p-live-1", "p-live-2", over[0]!.dataset.workFold!]);
 });
 
-test("past three rows a task folds its completed pipelines behind one count, newest first, running ones on top (#1765)", async () => {
-  const { host } = mount(manyPipelines());
-  await tick();
-  const rows = () => [...card(host).querySelectorAll<HTMLElement>(".pblock")].map((row) => row.dataset.pipeline);
-  expect(rows()).toEqual(["p-live-1", "p-live-2"]);
-  const disclosure = card(host).querySelector<HTMLElement>("[data-completed-toggle]")!;
-  expect(disclosure.textContent).toBe("3 completed");
-  expect(disclosure.getAttribute("aria-expanded")).toBe("false");
-
-  click(disclosure);
-  await tick();
-  /* Newest first: the pipeline that ended last leads the folded rows. */
-  expect(rows()).toEqual(["p-live-1", "p-live-2", "p-done-2", "p-done-1", "p-done-3"]);
-  expect(card(host).querySelector("[data-completed-toggle]")?.getAttribute("aria-expanded")).toBe("true");
-});
-
-test("three rows or fewer stay unfolded, whatever their state (#1765)", async () => {
-  const { host } = mount(manyPipelines().slice(0, 3));
-  await tick();
-  expect([...card(host).querySelectorAll<HTMLElement>(".pblock")].map((row) => row.dataset.pipeline))
-    .toEqual(["p-live-1", "p-live-2", "p-done-1"]);
-  expect(card(host).querySelector("[data-completed-toggle]")).toBeNull();
-});
-
-/* #1798, #2072 variant B: a fail edge is never a chip among the stages. Once it
-   has fired, the failing stage's own pill carries it as a suffix; at rest the
-   row says nothing and the sentence stays in that pill's tooltip. The same
-   three-stage lane, with its fail edge in each of the states the suffix has to
-   tell apart. A round is counted from the target's activations, so a round is
-   one further Fix attempt naming the source attempt that sent the work back. */
-function arcPipeline(over: { max: number; fired: number; running?: boolean; fromCritique?: boolean; parked?: boolean }): Pipeline {
-  const attempts: unknown[] = [attempt(1, "passed", implement1, 7200)];
-  for (let round = 1; round <= over.fired; round += 1) {
-    const last = round === over.fired;
-    attempts.push(attempt(1 + round, last && over.running ? "running" : "passed", implement2, 4000 - round * 100, {
-      activatedBy: { stageId: over.fromCritique && round === 1 ? "critique" : "review", attempt: round, edge: "fail" },
-    }));
+test("a closed card draws a chain for each unfinished pipeline and counts the finished ones", async () => {
+  setKanbanCardsOpenByDefault(false);
+  try {
+    const { host } = mount(manyPipelines());
+    await tick();
+    expect(card(host).dataset.collapsed).toBe("1");
+    expect([...card(host).querySelectorAll<HTMLElement>("[data-card-lane]")].map((lane) => lane.dataset.cardLane)).toEqual(["p-live-1", "p-live-2"]);
+    expect(card(host).querySelectorAll("[data-chain]")).toHaveLength(2);
+    expect(card(host).querySelector(".bc-others")?.textContent).toBe("Finished: 3 pipelines");
+  } finally {
+    setKanbanCardsOpenByDefault(true);
   }
-  return {
-    id: "p-search", task: "Fail edges as suffixes", taskIds: ["t-search"], project: "fixture", state: "running",
-    stages: [
-      stage("fix", "builder", "critique"),
-      stage("critique", "verifier", "review", over.fromCritique ? { onFail: { to: "fix", maxRounds: over.max } } : {}),
-      stage("review", "verifier", null, { onFail: { to: "fix", maxRounds: over.max } }),
-    ],
-    runs: [{ stageId: "fix", attempts }],
-    /* A lane the engine parked on a spent edge stands on the FAILING stage and
-       waits for a decision; one that is still running stands on the target. */
-    ...(over.parked ? { state: "needs_decision" } : {}),
-    cursor: over.parked
-      ? { stageId: "review", state: "running", input: null, activatedBy: null }
-      : { stageId: "fix", state: over.running ? "running" : "passed", input: null, activatedBy: null },
-    worktreeDir: "/fixture/worktree", createdAt: iso(9000),
-  } as unknown as Pipeline;
-}
-
-const pill = (host: HTMLElement, stageId: string) => card(host).querySelector<HTMLElement>(`.pb-pills .pb-pill[data-stage="${stageId}"]`);
-
-test("a fail edge takes no slot in the lane row: silent at rest, and a suffix on the failing pill once it fires (#1798, #2072)", async () => {
-  /* At rest the row is the stages and nothing else, and the budget is in the
-     failing pill's tooltip. */
-  const rest = mount([arcPipeline({ max: 3, fired: 0 })]);
-  await tick();
-  expect([...card(rest.host).querySelectorAll<HTMLElement>(".pb-pills .pb-pill")].map((chip) => chip.dataset.stage)).toEqual(["fix", "critique", "review"]);
-  expect(card(rest.host).querySelector(".pb-pills .ploop")).toBeNull();
-  expect(card(rest.host).querySelector(".pb-pills .pret")).toBeNull();
-  expect(card(rest.host).querySelector("[data-loop-arc], .parcs")).toBeNull();
-  expect(pill(rest.host, "review")?.title).toContain("up to 3 rounds");
-
-  /* One round of three spent, and the returned stage running because of it. */
-  const fired = mount([arcPipeline({ max: 3, fired: 1, running: true })]);
-  await tick();
-  const once = pill(fired.host, "review")!.querySelector<HTMLElement>(".pret")!;
-  expect(once.dataset.stageReturn).toBe("review:fail:fix");
-  expect(once.dataset.arcState).toBe("fired");
-  expect(once.dataset.arcLive).toBe("1");
-  expect(once.textContent).toBe("↺1/3");
-  expect(pill(fired.host, "review")?.title).toContain("Used 1 of 3.");
-  /* A return that is over is not marked as one still running. */
-  const over = mount([arcPipeline({ max: 3, fired: 1 })]);
-  await tick();
-  expect(pill(over.host, "review")?.querySelector<HTMLElement>(".pret")?.dataset.arcLive).toBe("0");
-
-  /* The budget spent: the suffix says so, and its sentence says what that costs. */
-  const spent = mount([arcPipeline({ max: 2, fired: 2 })]);
-  await tick();
-  const gone = pill(spent.host, "review")!.querySelector<HTMLElement>(".pret")!;
-  expect(gone.dataset.arcState).toBe("exhausted");
-  expect(gone.textContent).toBe("↺2/2");
-  expect(gone.title).toContain("No rounds left");
-  /* An exhausted edge completes its final fix before advancing the lane. */
-  expect(gone.title).toContain("Fix fixes Review's last findings once more, then the lane moves on");
-
-  /* The same budget after the lane stopped on it: the sentence says what
-     happened, first. */
-  const parked = mount([arcPipeline({ max: 2, fired: 2, parked: true })]);
-  await tick();
-  const stopped = pill(parked.host, "review")!.querySelector<HTMLElement>(".pret")!;
-  expect(stopped.dataset.arcState).toBe("exhausted");
-  expect(stopped.title).toMatch(/^No rounds left/);
-  expect(stopped.title).toContain("parked here");
-  expect(stopped.title).not.toContain("another failure");
-
-  /* Two edges into one target are two suffixes, each on its own failing pill. */
-  const both = mount([arcPipeline({ max: 3, fired: 2, fromCritique: true })]);
-  await tick();
-  expect([...card(both.host).querySelectorAll<HTMLElement>(".pb-pills .pret")].map((node) => [node.dataset.stageReturn, node.dataset.arcFired]))
-    .toEqual([["critique:fail:fix", "1"], ["review:fail:fix", "1"]]);
-  expect(card(both.host).querySelectorAll(".pb-pills .pb-pill")).toHaveLength(3);
 });
 
-/* A lane row's head states its state once, as a word in its tone (#2072,
-   variant B): "stages running" is left to the live pill, and no stage name is
-   said beside the word — the chain below already names where the work is. On
-   f5626046 the rows the operator read said it twice: «етапи виконуються» then
-   «Green виконується», «потребує рішення» then «Banter trigger round2 чекає на
-   вас», «чернетка» then «чернетка». */
+/* One pipeline that stands on `stageId`. */
 function headPipeline(state: string, stageId: string, attemptState: string | null, over: Record<string, unknown> = {}): Pipeline {
   return {
     id: "p-search", task: "Keep the header to one statement of state", taskIds: ["t-search"], project: "fixture", state,
@@ -600,42 +488,26 @@ function headPipeline(state: string, stageId: string, attemptState: string | nul
   } as unknown as Pipeline;
 }
 
-const head = (host: HTMLElement) => {
-  const row = card(host).querySelector<HTMLElement>(".pblock .pb-head")!;
-  return {
-    word: row.querySelector(".pstate-word")?.textContent ?? null,
-    text: row.querySelector(".pb-open")?.textContent ?? "",
-    title: row.querySelector(".pb-title")?.textContent ?? null,
-  };
-};
-
-const HEAD_CASES: Array<{ name: string; pipeline: () => Pipeline; en: string | null; uk: string | null; stage: string }> = [
-  { name: "running", pipeline: () => headPipeline("running", "green", "running"), en: null, uk: null, stage: "Green" },
-  { name: "needs_decision", pipeline: () => headPipeline("needs_decision", "banter-trigger-round2", "needs_decision"), en: "needs a decision", uk: "потребує рішення", stage: "Banter trigger round2" },
-  { name: "draft", pipeline: () => headPipeline("draft", "build", null), en: "draft", uk: "чернетка", stage: "Build" },
-  { name: "paused", pipeline: () => headPipeline("paused", "green", "running", { pausedState: "running" }), en: "paused", uk: "пауза", stage: "Green" },
-  { name: "completed", pipeline: () => headPipeline("completed", "build", "passed", { cursor: null, closedAt: iso(300) }), en: "completed", uk: "завершено", stage: "Build" },
-  { name: "closed", pipeline: () => headPipeline("closed", "build", "failed", { cursor: null, closedAt: iso(300), restored: true }), en: "closed", uk: "закрито", stage: "Build" },
-  { name: "failed-stage", pipeline: () => headPipeline("paused", "build", "failed", { cursor: null, pausedState: null }), en: "paused", uk: "пауза", stage: "Build" },
-  /* A stage parked on the operator under a paused pipeline, and a stage on its second attempt. */
-  { name: "paused-decision", pipeline: () => headPipeline("paused", "build", "needs_decision", { pausedState: "running" }), en: "paused", uk: "пауза", stage: "Build" },
-  { name: "second-attempt", pipeline: () => ({ ...headPipeline("running", "green", "running"), runs: [{ stageId: "green", attempts: [attempt(1, "failed", implement1, 2400), attempt(2, "running", implement1, 1200)] }] }) as unknown as Pipeline, en: null, uk: null, stage: "Green" },
+/* The state is said once: by the dot and the line on the stage the work stands on. */
+const HEAD_CASES: Array<{ name: string; pipeline: () => Pipeline; doing: string; en: RegExp; uk: RegExp }> = [
+  { name: "running", pipeline: () => headPipeline("running", "green", "running"), doing: "run", en: /^Working on Green$/, uk: /^Працює на Green$/ },
+  { name: "paused", pipeline: () => headPipeline("paused", "green", "running", { pausedState: "running" }), doing: "pause", en: /^Paused for 20m\b/, uk: /^На паузі 20\sхв/ },
+  { name: "draft", pipeline: () => headPipeline("draft", "build", null), doing: "wait", en: /Not started/i, uk: /Не запущено/i },
+  { name: "needs_decision", pipeline: () => headPipeline("needs_decision", "banter-trigger-round2", "needs_decision"), doing: "fail", en: /./, uk: /./ },
+  { name: "completed", pipeline: () => headPipeline("completed", "build", "passed", { cursor: null, closedAt: iso(300) }), doing: "done", en: /./, uk: /./ },
 ];
 
 for (const locale of ["en", "uk"] as const) {
   for (const entry of HEAD_CASES) {
-    test(`a ${entry.name} pipeline's head states its state once, in ${locale}`, async () => {
+    test(`a ${entry.name} pipeline states itself once on the open card, in ${locale}`, async () => {
       setLocale(locale);
       try {
         const { host } = mount([entry.pipeline()]);
         await tick();
-        const word = entry[locale];
-        const read = head(host);
-        expect(read.word).toBe(word);
-        if (word) expect(read.text.split(word)).toHaveLength(2);
-        /* The stage the work stands on is the chain's to name, not the head's. */
-        expect(read.text).not.toContain(entry.stage);
-        expect(read.title).toBe("Keep the header to one statement of state");
+        expect(card(host).dataset.doing).toBe(entry.doing);
+        const said = [...card(host).querySelectorAll('[data-work-fold="p-search"] .wk-now')].map((node) => node.textContent!);
+        expect(said).toHaveLength(1);
+        expect(said[0]).toMatch(entry[locale]);
       } finally {
         setLocale("en");
       }
@@ -643,39 +515,21 @@ for (const locale of ["en", "uk"] as const) {
   }
 }
 
-/* #2072 variant B: the card is the only frame. What the activity line said
-   moved: "needs you" to the card's edge and the lane's own state word, the
-   working and conversation counts to the footer. */
-test("the card draws no activity line: the footer counts the conversations, and a parked lane leaves the card's edge plain", async () => {
+test("the open card counts its conversations, and a parked lane its seat owns leaves the card's edge plain", async () => {
   const running = mount([searchPipeline()]);
   await tick();
-  expect(card(running.host).querySelector(".activity")).toBeNull();
   expect(card(running.host).dataset.attention).toBeUndefined();
-  expect(card(running.host).querySelector(".foot [data-foot-conversations]")?.textContent).toBe("5 conversations");
-  /* The lane row is frameless: a hairline above it, and no box of its own. */
-  expect(card(running.host).querySelector(".pblock")?.getAttribute("data-density")).toBe("task");
+  expect(card(running.host).querySelector(".wk-columns > span")?.textContent).toBe("5 conversations, newest first");
+  expect(card(running.host).querySelector(".wk-count")).toBeNull();
 
   const parked = mount([{ ...searchPipeline(), state: "needs_decision" } as Pipeline]);
   await tick();
   /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
   expect(card(parked.host).dataset.attention).toBeUndefined();
-  expect(card(parked.host).querySelector(".pb-head .pstate-word")?.textContent).toBe("needs a decision");
-  /* The state line names why, once, in grey. */
-  expect(card(parked.host).querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("waiting");
-  expect(card(parked.host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Lane on hold: /);
-  expect(card(parked.host).querySelector("[data-foot-needs], [data-dismiss]")).toBeNull();
+  expect(card(parked.host).querySelector("[data-card-answer]")).toBeNull();
 });
 
-/* #2800: a motion line that is the state line's sentence is never quieted by a lane row. */
-test("an open card whose lane finished and whose work is stopped with no reason still says so in its state line", async () => {
-  const { host } = mount([headPipeline("completed", "build", "passed", { cursor: null, closedAt: iso(300) })], "blocked");
-  await tick();
-  expect(card(host).dataset.collapsed).toBe("0");
-  expect(card(host).querySelector(".pblock")).not.toBeNull();
-  expect(card(host).querySelector("[data-card-state-text]")?.textContent).toMatch(/^Stopped, no reason given/);
-});
-
-test("after an engine override the card's pills draw the new engine on a stage that never ran, and a launched stage keeps its glyph with the next model beside it", async () => {
+test("after an engine override a stage that never ran draws its new model, and a launched stage keeps the one it runs on", async () => {
   const astra = { roleId: "cleaner", engine: "codex", model: "gpt-6.3-astra", effort: "high", access: "read-write", promptScaffold: null };
   const opus = { ...astra, engine: "claude", model: "opus" };
   /* `merge` never ran; `verify` runs attempt 2 on Opus (the fixture's launch). */
@@ -684,39 +538,24 @@ test("after an engine override the card's pills draw the new engine on a stage t
     record.stages = record.stages.map((item) => item.id === "merge" ? { ...item, effectiveRole: mergeRole } : item.id === "verify" ? { ...item, effectiveRole: verifyRole } : item) as never;
     return record;
   };
-  const pill = (host: HTMLElement, stageId: string) => card(host).querySelector<HTMLElement>(`.pb-pills [data-stage="${stageId}"]`)!;
+  const glyph = (host: HTMLElement, stageId: string) => stageOn(card(host), stageId)!.querySelector(".mglyph")?.getAttribute("data-glyph");
+  /* A run names its model on the opened card; a stage with none is a name there and has its model on the closed card's chain. */
   const { host, render } = mount([lane(astra, opus)]);
   await tick();
-  expect(pill(host, "merge").querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
-  expect(pill(host, "verify").querySelector("[data-next-differs]")).toBeNull();
-
+  expect([glyph(host, "merge"), glyph(host, "verify")]).toEqual([undefined, "opus"]);
   /* The override reaches the client as a new record; no reload. */
   render([lane(opus, astra)]);
   await tick();
-  const merge = pill(host, "merge");
-  expect(merge.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("opus");
-  expect(merge.querySelector("[data-next-differs]")).toBeNull();
-  const verify = pill(host, "verify");
-  /* The pill's own glyph is what runs now; the dashed mark says what runs next. */
-  expect(verify.querySelector(":scope > .mglyph")?.getAttribute("data-glyph")).toBe("opus");
-  const next = verify.querySelector<HTMLElement>("[data-next-differs]")!;
-  expect([next.dataset.nextEngine, next.dataset.nextModel]).toEqual(["codex", "gpt-6.3-astra"]);
-  expect(next.querySelector(".mglyph")?.getAttribute("data-glyph")).toBe("astra");
-  /* The pill names the next model in its own tooltip; the mark inside it is
-     drawn for the eye and takes no role of its own. */
-  expect(next.getAttribute("aria-hidden")).toBe("true");
-  expect(next.getAttribute("role")).toBeNull();
-  expect(verify.getAttribute("title")).toContain("6.3-Astra");
-  /* The arrow is drawn, so it does not depend on a caption-size character. */
-  expect(next.querySelector("svg.pnext-arrow")).not.toBeNull();
-
-  /* A next model with no glyph draws its engine's mark, at the 14 px a model glyph has. */
-  render([lane(opus, { ...astra, model: "gpt-5.5" })]);
-  await tick();
-  const plain = pill(host, "verify").querySelector<HTMLElement>("[data-next-differs]")!;
-  expect(plain.dataset.nextModel).toBe("gpt-5.5");
-  expect(plain.querySelector(".mglyph")).toBeNull();
-  const engineMark = plain.querySelector<HTMLElement>("[data-engine-mark]")!;
-  expect(engineMark.dataset.engineMark).toBe("codex");
-  expect(engineMark.style.width).toBe("14px");
+  expect(glyph(host, "verify")).toBe("opus");
+  setKanbanCardsOpenByDefault(false);
+  try {
+    const closed = mount([lane(astra, opus)]);
+    await tick();
+    expect([glyph(closed.host, "merge"), glyph(closed.host, "verify")]).toEqual(["astra", "opus"]);
+    closed.render([lane(opus, astra)]);
+    await tick();
+    expect([glyph(closed.host, "merge"), glyph(closed.host, "verify")]).toEqual(["opus", "opus"]);
+  } finally {
+    setKanbanCardsOpenByDefault(true);
+  }
 });

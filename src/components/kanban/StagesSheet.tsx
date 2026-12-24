@@ -132,8 +132,6 @@ export function StagesSheet(props: {
   nowMs: number;
   /** `sheet`: the desktop's dialog over the board. `screen`: the phone's body, whose bar holds the title, the close and the waits-on line. */
   presentation?: "sheet" | "screen";
-  /** Opened from a lane's «Graph»: the graph is shown. */
-  initialGraph?: boolean;
   /** Where «Add stage» of a conversation's draft draws: the board's, or the phone's. */
   addStageVariant?: "board" | "phone";
   /** The phone's draft screen words the first message as coming from the conversation. */
@@ -168,7 +166,7 @@ export function StagesSheet(props: {
     const note = tabNote(tab, summary);
     return note.word ? [[tab.stage.id, t(`kanban.stages.tab.${note.word}`)] as const] : [];
   })), [model, summary, t]);
-  const [graph, setGraph] = useState(() => props.initialGraph === true);
+  const [graph, setGraph] = useState(false);
   const [zoom, setZoom] = useState<SheetZoom>("fit");
   const [waitsOpen, setWaitsOpen] = useState(false);
   const sheet = useRef<HTMLElement>(null);

@@ -1,5 +1,10 @@
 # A compact task card menu and overflow menus
 
+> **On the desktop this card is replaced** by the stage chain
+> ([board-rewrite](board-rewrite/README.md)). A card's ⋯ and a column's ⋯ there
+> are `cardMenu.ts` and `GroupMenu.tsx`; a conversation's ⋯, the board's ⋯ and
+> the phone's menus are still the ones below.
+
 Status: **variant 1 is built** and is the product's menu for every user. The
 operator chose it on 2026-10-06. Variants 2 and 3, the `?menus=1|2|3` switch
 and the prototype files are gone from the product; the comparison of the three
@@ -14,7 +19,7 @@ drawn as it was.
 | A column's ⋯ | variant 1 | the same |
 | A conversation's ⋯ | variant 1 | the same |
 | The board's ⋯ | variant 1 | `BarMenuSection` in `src/components/ProjectBar.tsx` |
-| Phone: the card's long-press sheet | variant 1 | `CardSheet` in `src/components/mobile/MobileKanban.tsx` |
+| Phone: the card's long-press sheet | variant 1 | the sheet in `src/components/mobile/MobileKanban.tsx`, over the desktop menu's own rows (`src/components/kanban/cardMenu.ts`) |
 | Phone: the task's ⋯ | variant 1 | `src/components/mobile/MobileTaskScreen.tsx` |
 | A pipeline's and a stage's menu | as they were | `compactLayout` returns `null` for them, held by a test |
 | The header's ⋯ | as it was | pending its own design (icons, grouping, names) |

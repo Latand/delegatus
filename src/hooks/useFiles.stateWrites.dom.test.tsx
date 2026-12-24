@@ -180,3 +180,20 @@ test("health timeout frees polling when fetch ignores abort", async () => {
     expect(host.querySelector('[role="alert"]')).not.toBeNull();
   } finally { timeout.mockRestore(); }
 });
+
+test("a live view reads the catalog again when the lanes' standing moves, once per move", async () => {
+  await mount();
+  let standing = "working";
+  serveHealth = async () => Response.json({ ...stateWriteHealth(directory), laneStanding: standing });
+  const beat = async () => { tick?.(); await settle(); };
+  /* The first standing the view hears of may be newer than the catalog it drew. */
+  await beat(); expect(catalogReads).toBe(2);
+  await beat(); expect(catalogReads).toBe(2);
+  standing = "paused";
+  /* A read that fails is owed to the next beat. */
+  serveCatalog = async () => new Response("unavailable", { status: 503 });
+  await beat(); expect(catalogReads).toBe(3);
+  serveCatalog = undefined;
+  await beat(); expect(catalogReads).toBe(4);
+  await beat(); expect(catalogReads).toBe(4);
+});

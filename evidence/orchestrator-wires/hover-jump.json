@@ -7,7 +7,7 @@
       "frame": "hover",
       "point": {
         "x": 713,
-        "y": 298
+        "y": 319
       },
       "bubble": [
         "Redesign attachment upload for large files"
@@ -43,7 +43,7 @@
       "lang": "en",
       "frame": "tap",
       "point": {
-        "x": 7,
+        "x": 8,
         "y": 747
       },
       "focused": true,
@@ -57,7 +57,7 @@
       "frame": "hover",
       "point": {
         "x": 713,
-        "y": 298
+        "y": 319
       },
       "bubble": [
         "Redesign attachment upload for large files"
@@ -93,7 +93,7 @@
       "lang": "uk",
       "frame": "tap",
       "point": {
-        "x": 7,
+        "x": 8,
         "y": 747
       },
       "focused": true,

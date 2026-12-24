@@ -49,12 +49,12 @@ import type { FileEntry } from "@/lib/types";
 import { BADGE_LABEL, ConversationRow } from "./MobileBoard";
 import { launchedAt, mobileRowState, nowFragment, type MobileBoardConversation } from "./mobileBoardModel";
 import { attentionReason } from "../attention";
-import { takeRequestedLane } from "./taskLaneRequest";
+import { takeTaskScreenRequest } from "./taskScreenRequest";
 import { requestPipelineStage } from "./pipelineStageRequest";
 import { TaskChronology } from "@/components/kanban/TaskChronology";
 import { cardState, laneState } from "@/components/kanban/cardState";
 import { CardStateLine } from "@/components/kanban/CardStateLine";
-import { progressLine } from "@/components/kanban/TaskProgressBar";
+import { progressLine } from "@/components/kanban/progressLine";
 import { laneAnswerItems, stopLinkAnswers } from "@/components/kanban/laneAnswerMenu";
 import { hasTaskMeta, TaskMeta } from "@/components/kanban/TaskMeta";
 import { taskChronology } from "@/components/kanban/taskChronologyModel";
@@ -806,16 +806,19 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
     if (stageConfigurable(pipeline, stage.id)) requestPipelineStage(pipeline.id, stage.id);
     props.onOpenPipeline(pipeline);
   };
-  /* «Answer» on the board's card can open this screen with a lane's sheet open (§4.3). */
-  const [laneFor, setLaneFor] = useState<string | null>(() => props.openLane ?? takeRequestedLane(taskId));
+  /* The board's card can open this screen on a lane's sheet or on one of the task's texts being edited. */
+  const [requested] = useState(() => takeTaskScreenRequest(taskId));
+  const [laneFor, setLaneFor] = useState<string | null>(() => props.openLane ?? (requested && "lane" in requested ? requested.lane : null));
   const openedLane = useRef(laneFor);
   useEffect(() => {
     if (openedLane.current) nav.openSheet("lane");
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, for the lane the screen opened with
+    else if (requested && "edit" in requested) startEdit(requested.edit);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, for what the screen opened with
   }, []);
   const [linksFor, setLinksFor] = useState<WorkLinkTarget | null>(null);
   const [menuFace, setMenuFace] = useState<"task" | "colour" | "priority">("task");
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the menu is gone; its face resets with it
     if (navState.sheet !== "menu") setMenuFace("task");
   }, [navState.sheet]);
   const openLinks = (target: WorkLinkTarget) => {
@@ -1290,7 +1293,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                 {/* A lane's question waiting on the operator, or their accepted
                     answer waiting for its launch (#5088), is the screen's status:
                     the card's own line says it, in place of the motion. */}
-                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} title={title} phone motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} full taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
+                {answerHead ? <CardStateLine state={answerHead} nowMs={now * 1000} motion={null} /> : <TaskMotionLine motion={card.motion} working={card.working} nowMs={now * 1000} taskTitle={card.holdTarget?.title} cpuWaiting={cardWaitsForCpu(card.pipelines, card.working)}
                   onOpenTask={task?.hold?.kind === "task" && task.hold.ref ? () => nav.push({ kind: "task", id: task.hold!.ref! }) : undefined}
                   referenceUrl={task?.hold && ["pr", "issue"].includes(task.hold.kind)
                     ? taskLinks?.links.find(link => String(link.number) === task.hold!.ref && link.kind === task.hold!.kind)?.url
@@ -1392,7 +1395,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                   </button>
                 )}
 
-                <TaskStatusNote note={noteShownBesideSummary(task.note, task.summary)} nowMs={now * 1000} full />
+                <TaskStatusNote note={noteShownBesideSummary(task.note, task.summary)} nowMs={now * 1000} />
 
                 {/* The standing tick notice opens the panel that holds the setting it describes. */}
                 {tickNotice ? (

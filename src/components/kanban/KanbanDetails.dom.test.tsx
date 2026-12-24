@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import type { Root } from "react-dom/client";
 
+import { translate } from "@/lib/i18n";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 
 import type { PatchBody, PatchResult, TaskMutationPorts } from "./useTaskMutations";
@@ -11,7 +12,7 @@ import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault
    what an open card holds, so its cards start open. */
 setKanbanCardsOpenByDefault(true);
 
-/* The card's Details row (#1834), rendered by React against invented tasks and
+/* The card's Technical details (#1834, docs/design/board-rewrite/README.md), rendered by React against invented tasks and
    scripted task ports: agent-facing context is folded away behind ONE row that
    is closed by default, opens the text in place, and is absent entirely when
    the task has no details. The title and the description are untouched by it,
@@ -136,7 +137,7 @@ function mount(tasks: BoardTask[]) {
 }
 
 const cardEl = (host: HTMLElement, id: string) => [...host.querySelectorAll<HTMLElement>(".card")].find((card) => card.getAttribute("data-id") === `task:${id}`) ?? null;
-const toggle = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLElement>("[data-details-toggle]") ?? null;
+const toggle = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLElement>("[data-technical-toggle]") ?? null;
 const detailsText = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLElement>("[data-details-text]") ?? null;
 const editor = (host: HTMLElement, id: string) => cardEl(host, id)?.querySelector<HTMLInputElement & HTMLTextAreaElement>("[data-card-editor]") ?? null;
 const click = (element: Element | null | undefined) => {
@@ -159,23 +160,23 @@ const type = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
 test("details is one row, closed, costing the description nothing; opening it shows the whole text in place", () => {
   const view = mount([task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { details: AGENT_CONTEXT })]);
   const row = toggle(view.host, "a");
-  expect(row?.textContent).toContain("Details");
+  expect(row?.textContent).toBe(translate("en", "boardCard.technical"));
   expect(row?.getAttribute("aria-expanded")).toBe("false");
   /* Closed costs one row: the agent's text is nowhere on the card. */
   expect(detailsText(view.host, "a")).toBeNull();
   expect(cardEl(view.host, "a")!.textContent).not.toContain("Fences held by other lanes");
   /* The human part is exactly what it was. */
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Fold agent context away");
-  expect(cardEl(view.host, "a")?.querySelector(".desc")?.textContent).toBe("The card reads for a human first.");
+  expect(cardEl(view.host, "a")?.querySelector(".title-trigger")?.textContent).toBe("Fold agent context away");
+  expect(cardEl(view.host, "a")?.querySelector("[data-describe]")?.textContent).toBe("The card reads for a human first.");
   /* One disclosure, not two. */
-  expect(cardEl(view.host, "a")!.querySelectorAll("[data-details-toggle]")).toHaveLength(1);
+  expect(cardEl(view.host, "a")!.querySelectorAll("[data-technical-toggle]")).toHaveLength(1);
 
   click(row);
   expect(toggle(view.host, "a")?.getAttribute("aria-expanded")).toBe("true");
   expect(detailsText(view.host, "a")?.textContent).toBe(AGENT_CONTEXT);
-  /* In place: the text opened inside the card's own details block. */
-  expect(detailsText(view.host, "a")?.closest("[data-details]")).toBe(cardEl(view.host, "a")!.querySelector("[data-details]"));
-  expect(cardEl(view.host, "a")?.querySelector(".desc")?.textContent).toBe("The card reads for a human first.");
+  /* In place: the text opened inside the card's own fold. */
+  expect(detailsText(view.host, "a")?.closest("[data-technical]")).toBe(cardEl(view.host, "a")!.querySelector("[data-technical]"));
+  expect(cardEl(view.host, "a")?.querySelector("[data-describe]")?.textContent).toBe("The card reads for a human first.");
 
   click(toggle(view.host, "a"));
   expect(detailsText(view.host, "a")).toBeNull();
@@ -194,16 +195,17 @@ test("a re-mounted board shows details closed again, and no write was made by op
   expect(detailsText(second.host, "a")).toBeNull();
 });
 
-test("an empty details renders nothing, and a task without it renders exactly as today", () => {
+test("an empty details draws no text in the fold, which still holds the task's dates and links", () => {
   const view = mount([
     task("a", "assigned", "No agent context here\nJust the human description."),
     task("b", "assigned", "Blank agent context\nAlso just the description.", { details: "" }),
   ]);
   for (const id of ["a", "b"]) {
-    expect(cardEl(view.host, id)?.querySelector("[data-details]")).toBeNull();
-    expect(toggle(view.host, id)).toBeNull();
+    click(toggle(view.host, id));
+    expect(detailsText(view.host, id)).toBeNull();
+    expect(cardEl(view.host, id)?.querySelector("[data-technical-line]")?.textContent).toContain("created");
     /* The description is where it always was. */
-    expect(cardEl(view.host, id)?.querySelector(".desc")?.textContent).toContain("description");
+    expect(cardEl(view.host, id)?.querySelector("[data-describe]")?.textContent).toContain("description");
   }
 });
 
@@ -225,10 +227,10 @@ test("the opened text is edited in place, and the write carries details alone", 
   }]);
   /* The card shows the operator's text ahead of the poll, still in the row. */
   expect(detailsText(view.host, "a")?.textContent).toBe("Lane ffb09e5c. Gates: tsc, tests by path, build, privacy.");
-  expect(cardEl(view.host, "a")?.querySelector(".title")?.textContent).toBe("Fold agent context away");
+  expect(cardEl(view.host, "a")?.querySelector(".title-trigger")?.textContent).toBe("Fold agent context away");
 });
 
-test("clearing the details in the editor takes the whole row away", async () => {
+test("clearing the details in the editor takes the text away", async () => {
   const view = mount([task("a", "assigned", "Fold agent context away\nThe card reads for a human first.", { details: AGENT_CONTEXT })]);
   click(toggle(view.host, "a"));
   click(detailsText(view.host, "a"));
@@ -236,23 +238,20 @@ test("clearing the details in the editor takes the whole row away", async () => 
   key(editor(view.host, "a"), "Enter", { ctrlKey: true });
   await tick();
   expect(view.server.patches.map((patch) => patch.body)).toEqual([{ details: "", expectedProject: "fixture", expectedRevision: REV(1) }]);
-  expect(cardEl(view.host, "a")?.querySelector("[data-details]")).toBeNull();
-  expect(cardEl(view.host, "a")?.querySelector(".desc")?.textContent).toBe("The card reads for a human first.");
+  expect(detailsText(view.host, "a")).toBeNull();
+  expect(cardEl(view.host, "a")?.querySelector("[data-describe]")?.textContent).toBe("The card reads for a human first.");
 });
 
-test("the card shows a passive current note under its title, with time and full text below the description", () => {
+test("the current note is the opened card's first news, with its time, and offers no control", () => {
   const note = { text: "Waiting for the review. The agent is checking the changed routes.", author: { kind: "orchestrator" as const }, updatedAt: new Date((NOW - 120) * 1000).toISOString() };
   const view = mount([task("note", "assigned", "Check the routes\nPreserve the description.", { note })]);
-  const card = cardEl(view.host, "note")!;
-  const line = card.querySelector("[data-task-note=compact]");
-  expect(line).not.toBeNull();
-  expect(line!.textContent).toContain(note.text);
-  expect(line!.querySelector("time")?.getAttribute("datetime")).toBe(note.updatedAt);
-  expect(line!.querySelectorAll("button,input,textarea")).toHaveLength(0);
-  expect(card.querySelector("[data-task-note=full]")?.textContent).toContain(note.text);
-  expect(card.querySelector(".desc")?.textContent).toBe("Preserve the description.");
+  const facts = cardEl(view.host, "note")!.querySelector(".bc-facts")!;
+  expect(facts.textContent).toContain(note.text);
+  expect(facts.querySelector("time")).not.toBeNull();
+  expect([...facts.querySelectorAll("button,input,textarea")].map((control) => control.textContent)).not.toContain(note.text);
+  expect(cardEl(view.host, "note")!.querySelector("[data-describe]")?.textContent).toBe("Preserve the description.");
   view.render([task("note", "assigned", "Check the routes\nPreserve the description.")]);
-  expect(cardEl(view.host, "note")!.querySelector("[data-task-note]")).toBeNull();
+  expect(cardEl(view.host, "note")!.textContent).not.toContain(note.text);
 });
 
 /* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
@@ -267,7 +266,7 @@ test("a summary row's Details row waits for the full record, takes no edit meanw
     await tick();
     expect(asked).toContain("/api/tasks?id=a");
     click(toggle(view.host, "a"));
-    expect(cardEl(view.host, "a")?.querySelector(".details [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(cardEl(view.host, "a")?.querySelector("[data-technical] [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
     // No edit control while the details are not here: a save could only erase them.
     expect(detailsText(view.host, "a")).toBeNull();
     expect(editor(view.host, "a")).toBeNull();
@@ -291,14 +290,16 @@ test("one failed read offers one retry for details and conversations", async () 
     const view = mount([task("b", "assigned", "Read fails\nThe card stays.", {
       assignments: [{ state: "linked", path: "/fixture/one", panePid: null, error: null, at: new Date(NOW * 1000).toISOString() }],
       omitted: { details: true, recorded: 29, assignments: 29 } })]);
+    click(toggle(view.host, "b"));
     expect(cardEl(view.host, "b")?.querySelector("[data-task-read=loading]")).not.toBeNull();
     expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
-    click(toggle(view.host, "b"));
     await tick(20);
     view.render();
     const card = cardEl(view.host, "b")!;
     expect(card.querySelectorAll('[role="alert"]')).toHaveLength(1);
-    expect(card.querySelector(".details [data-task-read=failed] button")).not.toBeNull();
+    expect(card.querySelector("[data-technical] [data-task-read=failed] button")).not.toBeNull();
+    click(toggle(view.host, "b"));
+    expect(card.querySelector("[data-task-read]")).toBeNull();
     click(toggle(view.host, "b"));
     expect(card.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
     click(card.querySelector("[data-task-read=failed] button"));
@@ -307,7 +308,7 @@ test("one failed read offers one retry for details and conversations", async () 
     expect(card.querySelectorAll("[data-task-read=failed]")).toHaveLength(1);
     expect(cardEl(view.host, "b")?.querySelector("[data-elsewhere-conversations]")).toBeNull();
     expect(detailsText(view.host, "b")).toBeNull();
-    expect(cardEl(view.host, "b")?.querySelector(".title")?.textContent).toBe("Read fails");
+    expect(cardEl(view.host, "b")?.querySelector(".title-trigger")?.textContent).toBe("Read fails");
     expect(view.server.patches).toEqual([]);
   } finally { globalThis.fetch = realFetch; }
 });
@@ -367,7 +368,7 @@ test("a card opened from a row one revision behind its record keeps loading with
     click(toggle(host, "a"));
     await tick(30);
     const card = cardEl(host, "a")!;
-    expect(card.querySelector(".details [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
+    expect(card.querySelector("[data-technical] [data-task-read]")?.getAttribute("data-task-read")).toBe("loading");
     expect(card.querySelector('[role="alert"]')).toBeNull();
     expect(card.querySelector("[data-task-read=failed]")).toBeNull();
     expect(detailsText(host, "a")).toBeNull();

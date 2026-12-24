@@ -10,6 +10,7 @@ import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { emptyStore, installSnapshot, type RuntimeSnapshot } from "@/components/runtime/runtimeModel";
 import type { RuntimeBus, RuntimeBusState } from "@/hooks/runtimeBus";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
@@ -250,6 +251,7 @@ const click = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   flushSync(() => (element as HTMLElement).click());
 };
+const { stage: stageOn } = cardMenuDom(click);
 const press = (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   (element as HTMLElement).focus();
@@ -273,7 +275,7 @@ const kv = (host: HTMLElement) => [...(picker(host)?.querySelectorAll(".acct-now
 const notes = (host: HTMLElement) => [...(picker(host)?.querySelectorAll(".acct-sub, .note") ?? [])].map((node) => node.textContent);
 
 async function openVerify(host: HTMLElement) {
-  click(card(host).querySelector('.pb-pills [data-stage="verify"]'));
+  click(stageOn(card(host), "verify"));
   await tick();
 }
 async function openPicker(host: HTMLElement) {

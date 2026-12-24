@@ -11,6 +11,7 @@ import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { translate } from "@/lib/i18n";
 
+import { cardMenuDom } from "./cardMenuDom.fixture";
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
 import { setKanbanCardsOpenByDefault } from "@/components/kanban/cardOpenDefault";
@@ -273,16 +274,9 @@ const type = (field: HTMLTextAreaElement, value: string) => {
     field.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
   });
 };
-/* The lane's actions are a group in the card's ⋯ (#2148). */
+/* The card's ⋯, whose first group is the lane's. */
 const laneMenu = (host: HTMLElement) => card(host).querySelector<HTMLElement>("[data-menu]");
-/* A pipeline's actions are a page of the card's ⋯: where the label is not on the resting list, the row that opens the page is pressed on the way. */
-const menuItem = (host: HTMLElement, label: string) => {
-  const find = () => [...host.querySelectorAll<HTMLElement>('.menu [role^="menuitem"]')].find((item) => item.querySelector(".lbl")?.firstChild?.textContent === label) ?? null;
-  const lane = host.querySelector<HTMLElement>('.menu [data-cm-section^="lane:"]');
-  if (!find() && lane) click(lane);
-  return find();
-};
-const menuLabels = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('.menu [role^="menuitem"]')].map((item) => [item.querySelector(".lbl")?.firstChild?.textContent, item.getAttribute("aria-disabled") === "true", item.querySelector(".why")?.textContent ?? null]);
+const { menuItem, menuLabels, openLaneMenu, openStages, stage: stageOn } = cardMenuDom(click);
 const receiptTexts = (host: HTMLElement) => [...host.querySelectorAll("[data-kanban-receipt] .msg")].map((node) => node.textContent);
 const sheet = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-stages-sheet]");
 const pane = (host: HTMLElement, stageId: string) => sheet(host)?.querySelector<HTMLElement>(`.pane[data-stage="${stageId}"]`) ?? null;
@@ -299,42 +293,32 @@ const same = (actual: unknown, expected: unknown) => expect(actual === expected 
 const draftPanel = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-agent-window] [data-stage-draft-slot] [data-stage-detail]");
 const readerIn = (element: Element | null): string | null => element?.querySelector<HTMLElement>("[data-kanban-reader]")?.getAttribute("data-kanban-reader") ?? null;
 
-test("a pipeline card's one menu keeps Priority with its move, appearance and pipeline pages (#2276)", async () => {
+test("the card's ⋯ leads with its pipeline: hold it, open its stages, answer it; then the task, then what takes it away", async () => {
   const { host } = mount(searchPipeline());
   await tick();
   click(laneMenu(host));
-
-  const groups = [...host.querySelectorAll<HTMLElement>(".menu [data-cm-segments]")]
-    .map((group) => group.getAttribute("aria-label"));
-  const pages = [...host.querySelectorAll<HTMLElement>(".menu [data-cm-section]")]
-    .map((page) => page.querySelector(".lbl")?.firstChild?.textContent);
-
-  expect(groups).toEqual(["Move to", "Priority"]);
-  expect(pages).toEqual(["Appearance", "Pipeline actions", "More"]);
+  const groups = [...host.querySelectorAll<HTMLElement>(".gm .gm-group")].map((group) => [...group.querySelectorAll(".gm-label")].map((label) => label.firstChild?.textContent));
+  expect(groups).toEqual([
+    ["Pause", "Open stages", "Retry or skip"],
+    ["Rename", "Add a description", "Look", "Move"],
+    ["Hide from board", "Close the pipeline"],
+  ]);
+  /* Nothing waits to be retried, and the row says so. */
+  expect(host.querySelector('.gm [data-menu-row="again"]')?.getAttribute("aria-disabled")).toBe("true");
+  expect(host.querySelector('.gm [data-menu-row="again"]')?.getAttribute("title")).toBe("Only while the pipeline waits on a stage for a decision");
 });
 
-test("the lane row's head opens Stages; the pipeline actions are a page of the card's one ⋯, each with the engine's own refusal (#2148)", async () => {
+test("the pipeline's own ⋯ stands in the technical details, each action with the engine's own refusal (#2148)", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  const head = card(host).querySelector(".pblock .pb-head")!;
-  /* The whole head is the way into Stages (#2072, variant B): no separate button. */
-  expect(head.querySelector("[data-open-stages] .pb-title")?.textContent).toBe("Restore search results");
-  expect(head.querySelector("[data-open-stages]")?.getAttribute("aria-label")).toMatch(/^Restore search results: .+\. Expand stages$/);
-  /* One ⋯ per card: the lane draws none of its own. */
-  expect(card(host).querySelector("[data-pipeline-menu]")).toBeNull();
-  click(laneMenu(host));
-  /* The pipeline's actions sit behind one row of the card's ⋯, which opens them as a page. */
-  const lane = host.querySelector<HTMLElement>('.menu [data-cm-section^="lane:"]')!;
-  expect([lane.querySelector(".lbl")?.firstChild?.textContent, lane.getAttribute("data-cm-opens"), lane.getAttribute("aria-haspopup")]).toEqual(["Pipeline actions", "drill", "menu"]);
-  /* The card's own items stay at rest around it: its links and Hide in the icon cells. */
-  expect([...host.querySelectorAll('.menu .cm-quick [role="menuitem"]')].map((node) => node.getAttribute("aria-label")).slice(-2)).toEqual(["Attach PR or issue…", "Hide from board"]);
-  click(lane);
-  expect(host.querySelector(".menu [data-cm-back]")?.textContent).toBe("Pipeline actions");
-  expect(menuLabels(host).slice(1)).toEqual([
+  /* At rest the card shows one ⋯, the card's. */
+  expect(card(host).querySelector("[data-lane-menu]")).toBeNull();
+  openLaneMenu(card(host));
+  expect(menuLabels(host)).toEqual([
     ["Expand stages", false, null],
     /* docs/design/lane-diff-comments.md: the lane's one way into its review sheet. */
     ["Review changes", false, null],
-    ["Attach PR or issue to the pipeline…", false, null],
+    ["Attach PR or issue…", false, null],
     ["Checks", false, null],
     ["Pause", false, "The pipeline does not advance until you resume it."],
     ["Retry a stage", true, "Only while the pipeline waits on a stage for a decision"],
@@ -354,7 +338,6 @@ test("Pause goes to the pipeline route drawn at once from the record it predicts
   expect(route.patches).toEqual([{ id: "p-search", body: { action: "pause" } }]);
   /* The port is handed the paused record to draw before the request (audit B8); no busy line holds the lane. */
   expect(route.state.predicted.map((record) => [record.id, record.state, record.pausedState])).toEqual([["p-search", "paused", "running"]]);
-  expect(card(host).querySelector("[data-pipeline-acting]")).toBeNull();
   /* A second press while the first is out sends nothing. */
   click(laneMenu(host));
   click(menuItem(host, "Pause"));
@@ -362,7 +345,6 @@ test("Pause goes to the pipeline route drawn at once from the record it predicts
   expect(route.patches).toHaveLength(1);
   route.state.release();
   await tick();
-  expect(card(host).querySelector("[data-pipeline-acting]")).toBeNull();
   expect(receiptTexts(host)).toEqual(["Paused «Restore search results after the index rebuild»"]);
 });
 
@@ -399,7 +381,7 @@ test("retry and skip name the stage the pipeline waits on and send the action al
 test("Stages opens the sheet on the live stage: its waits-on line, the stages as tabs over one pane, the loop as one rule line, the graph one press away (S2)", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = sheet(host)!;
   expect(view.getAttribute("role")).toBe("dialog");
@@ -501,14 +483,12 @@ const parked = (host: HTMLElement, file: FileEntry) => host.querySelector<HTMLEl
 test("a stage chip opens its agent in the window; its pane in the Stages sheet takes the same mounted conversation from the window", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="verify"]'));
+  click(stageOn(card(host), "verify"));
   await inWindow(host, verify2);
   const container = host.querySelector<HTMLElement>(`[data-agent-window] .reader-host[data-reader-key="${verify2.conversationId}"]`);
   expect(container).toBeTruthy();
   expect(card(host).querySelector(".reader-slot, [data-kanban-reader]")).toBeNull();
-  /* The chip that opened it wears its ring. */
-  expect(card(host).querySelector('.pb-pills [data-stage="verify"]')?.classList.contains("selected")).toBe(true);
-  press(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   /* The window has it, so the pane says where it is and offers it back. */
   expect(pane(host, "verify")!.querySelector("[data-pane-away]")).toBeTruthy();
@@ -521,7 +501,7 @@ test("a stage chip opens its agent in the window; its pane in the Stages sheet t
   expect(sheet(host)).toBeNull();
   /* Still open: it waits in the park, the same conversation. */
   same(parked(host, verify2)?.closest(".reader-host"), container);
-  same(document.activeElement, card(host).querySelector("[data-open-stages]"));
+  same(document.activeElement, laneMenu(host));
 });
 
 test("a shelf column never widens for an agent opened from its card", async () => {
@@ -529,7 +509,7 @@ test("a shelf column never widens for an agent opened from its card", async () =
   await tick();
   const column = () => host.querySelector<HTMLElement>('.column[data-status="blocked"]')!;
   expect(column().classList.contains("reading")).toBe(false);
-  click(card(host).querySelector('.pb-pills [data-stage="verify"]'));
+  click(stageOn(card(host), "verify"));
   await inWindow(host, verify2);
   expect(column().classList.contains("reading")).toBe(false);
   expect(column().classList.contains("agent")).toBe(false);
@@ -538,7 +518,7 @@ test("a shelf column never widens for an agent opened from its card", async () =
 test("tabs walk the lane with the keys and the ‹ › buttons, mount one reader at a time, and attempt tabs switch it; the attempt choice outlives the sheet", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = sheet(host)!;
   expect(selectedTab(host)).toBe("verify");
@@ -578,7 +558,7 @@ test("tabs walk the lane with the keys and the ‹ › buttons, mount one reader
   /* The attempt choice outlives the sheet; the selection starts on the live stage again. */
   click(view.querySelector("[data-sheet-close]"));
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(selectedTab(host)).toBe("verify");
   expect(readerIn(pane(host, "verify"))).toBe(idOf(verify1));
@@ -587,7 +567,7 @@ test("tabs walk the lane with the keys and the ‹ › buttons, mount one reader
 test("a draft typed in a stage's first message is not lost when another tab is selected", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const merge = pick(host, "merge");
   click(merge.querySelector("[data-draft-edit]"));
@@ -611,7 +591,7 @@ test("attempt tabs number the stage's own attempts, not the record's n", async (
   } as Partial<Pipeline>);
   const { host } = mount(adopted, { files: [...baseFiles, helper] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const tabs = [...pane(host, "verify")!.querySelectorAll<HTMLElement>("[data-attempt]")];
   expect(tabs.map((tab) => tab.dataset.attempt)).toEqual(["1", "3"]);
@@ -639,7 +619,7 @@ test("a stage pane shows the setup of the attempt it shows; attempt tabs switch 
   } as Partial<Pipeline>);
   const { host } = mount(record);
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   pick(host, "implement");
   const results = () => [...pane(host, "implement")!.querySelectorAll<HTMLElement>("[data-stage-setup]")];
@@ -666,7 +646,7 @@ test("a stage pane shows the setup of the attempt it shows; attempt tabs switch 
 test("a pane's actions offer retry and skip only for the stage the pipeline waits on", async () => {
   const { host } = mount(searchPipeline({ state: "needs_decision", cursor: { stageId: "verify", state: "running", input: null, activatedBy: null } } as Partial<Pipeline>));
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   click(pick(host, "implement").querySelector("[data-pane-menu]"));
   expect(menuLabels(host)).toEqual([
@@ -690,7 +670,7 @@ test("a waiting node opens its first message in the agent window, never on the c
   const { host, route } = mount(searchPipeline());
   await tick();
   const before = card(host).innerHTML.replace(/ selected/g, "");
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = draftPanel(host)!;
   same(document.activeElement, panel);
@@ -703,7 +683,6 @@ test("a waiting node opens its first message in the agent window, never on the c
   expect(host.querySelector("[data-agent-window] [data-open-agent-dot]")?.getAttribute("data-open-agent-dot")).toBe("idle");
   expect(panel.querySelector(".ch-title")?.textContent).toBe("Merge · Restore search results after the index rebuild");
   expect(panel.querySelector(".ch-stage")?.textContent).toBe("stage 4/4");
-  expect(card(host).querySelector('.pb-pills [data-stage="merge"]')?.classList.contains("selected")).toBe(true);
   click(panel.querySelector("[data-draft-edit]"));
   const field = panel.querySelector<HTMLTextAreaElement>("textarea.draft-edit")!;
   same(document.activeElement, field);
@@ -723,7 +702,7 @@ test("a waiting node opens its first message in the agent window, never on the c
 test("a save closes the editor at once and shows the new words while the write is held; a refusal reopens it with the words and the reason", async () => {
   const { host, route } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host)!;
   click(panel().querySelector("[data-draft-edit]"));
@@ -746,7 +725,7 @@ test("a save closes the editor at once and shows the new words while the write i
 test("words saved elsewhere since the edit began stop the save; Use theirs keeps them, Keep mine saves over them", async () => {
   const { host, route } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host)!;
   click(panel().querySelector("[data-draft-edit]"));
@@ -767,7 +746,7 @@ test("words saved elsewhere since the edit began stop the save; Use theirs keeps
 test("a stage that starts between the check and the write answers 409: the text stays, marked not delivered, and the panel becomes the conversation once it is let go", async () => {
   const { host, route, update } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host);
   click(panel()!.querySelector("[data-draft-edit]"));
@@ -794,7 +773,7 @@ test("a stage that starts between the check and the write answers 409: the text 
 test("Escape cancels an edit and hands focus back to Edit; a first message with nothing unsaved gives its place in the window to its agent when its stage starts", async () => {
   const { host, route, update } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host);
   click(panel()!.querySelector("[data-draft-edit]"));
@@ -876,7 +855,7 @@ test("a retry chosen on a stale menu is refused by the engine when another stage
 test("a stage another client changes between the save's read and its write is refused by the engine and keeps that client's words, which the notice shows", async () => {
   const { host, route } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host)!;
   click(panel().querySelector("[data-draft-edit]"));
@@ -894,7 +873,7 @@ test("a stage another client changes between the save's read and its write is re
 test("when only the stage's account changed in between, the words are the same: the notice says so, and Keep mine saves against the new digest", async () => {
   const { host, route } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host)!;
   click(panel().querySelector("[data-draft-edit]"));
@@ -917,7 +896,7 @@ test("when only the stage's account changed in between, the words are the same: 
 test("a read without the stage's digest sends no unguarded write", async () => {
   const { host, route } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   const panel = () => draftPanel(host)!;
   click(panel().querySelector("[data-draft-edit]"));
@@ -953,7 +932,7 @@ test("an action with no answer is not confirmed, never refused; Check again only
 });
 
 const openMergePanel = async (host: HTMLElement) => {
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
   return () => draftPanel(host);
 };
@@ -1005,7 +984,7 @@ test("a pipeline closed before its stage launched says the edit was never sent, 
   expect(panel()!.textContent).not.toContain("started with");
   click(panel()!.querySelector("[data-panel-close]"));
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(pane(host, "merge")!.querySelector("[data-draft-message] .bstatus")?.textContent).toBe("Never delivered · the pipeline ended before this stage started");
   expect(pane(host, "merge")!.textContent).not.toContain("Starting the agent's host");
@@ -1039,7 +1018,7 @@ test("one folded line under the first message names what the controller adds at 
   expect(text).not.toContain("Merge once the alias swap is verified.");
   click(panel()!.querySelector("[data-panel-close]"));
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(pick(host, "merge").querySelector("[data-draft-added] summary")?.textContent).toBe("Added when it starts: previous stage output · pinned task · spec · role preset · access rules · verdict contract");
 });
@@ -1047,7 +1026,7 @@ test("one folded line under the first message names what the controller adds at 
 test("while the Stages sheet is open the board's keys stay behind it, and a sheet that closes itself hands focus back", async () => {
   const { host, update } = mount(searchPipeline());
   await tick();
-  press(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const search = host.querySelector("[data-kanban-search]");
   const target = pane(host, "verify")!;
@@ -1062,12 +1041,12 @@ test("while the Stages sheet is open the board's keys stay behind it, and a shee
   expect(document.activeElement === search).toBe(false);
   same(document.activeElement, target);
   expect(sheet(host)).toBeTruthy();
-  /* The pipeline leaves the board: the sheet goes, and focus returns to the card. */
+  /* The pipeline leaves the board: the sheet goes, and focus returns to the card's ⋯. */
   update(null);
   await tick();
   await tick();
   expect(sheet(host)).toBeNull();
-  same(document.activeElement, card(host));
+  same(document.activeElement, laneMenu(host));
 });
 
 test("a stage waiting before any attempt of its own is expected as attempt 0, and that menu is refused once attempt 1 has started and parked", async () => {
@@ -1113,23 +1092,19 @@ test("readers of stages that share a role preset carry the stage's name and atte
   /* Every agent opened from the card: the one in the window and those waiting in the park. */
   const headers = () => [...host.querySelectorAll<HTMLElement>(".conv-head .ch-title")];
 
-  click(card(host).querySelector('.pb-pills [data-stage="design"]'));
+  click(stageOn(card(host), "design"));
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="critique"]'));
+  click(stageOn(card(host), "critique"));
   await tick();
-  /* The earlier critique opens from the card's timeline. */
-  click([...card(host).querySelectorAll<HTMLElement>("[data-chronology-entry] .chronology-open")].find((button) => button.textContent?.startsWith("Critique")));
-  await tick();
-  expect(headers().map((header) => header.textContent).sort()).toEqual([`Critique · 1 · ${title}`, `Critique · 2 · ${title}`, `Design · ${title}`]);
+  expect(headers().map((header) => header.textContent).sort()).toEqual([`Critique · 2 · ${title}`, `Design · ${title}`]);
   /* The preset is secondary: in the tooltip only, and left out nowhere it adds. */
   expect(headers().some((header) => header.textContent?.includes("Architect"))).toBe(false);
   const hint = (label: string) => headers().find((header) => header.textContent === `${label} · ${title}`)?.getAttribute("title");
   expect(hint("Critique · 2")).toBe(`Critique, attempt 2 of 2 · Architect · Claude · ${title}`);
-  expect(hint("Critique · 1")).toBe(`Critique, attempt 1 of 2 · Architect · Claude · ${title}`);
   expect(hint("Design")).toBe(`Design · Architect · Claude · ${title}`);
 
   /* The names are the stage list's, letter for letter. */
-  press(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect([...sheet(host)!.querySelectorAll<HTMLElement>('[role="tab"] .slbl')].map((name) => name.textContent)).toEqual(["Design", "Critique"]);
   expect(pane(host, "critique")!.querySelector(".pname")?.textContent).toBe("2. Critique");
@@ -1145,62 +1120,36 @@ const parkedOnVerify = () => searchPipeline({
     ? { ...run, attempts: [run.attempts[0]!, { ...run.attempts[1]!, state: "failed", completedAt: iso(600), verdict: { status: "fail", findings: ["P1 — the alias swaps before the new index answers"], rankedFindings: [{ severity: "P1", text: "the alias swaps before the new index answers" }] } }] }
     : run)),
 } as Partial<Pipeline>);
-const answer = (host: HTMLElement, action: string) => card(host).querySelector<HTMLButtonElement>(`.pblock [data-answer-action="${action}"]`);
 
 test("a lane that waits on a decision says what it stopped on and offers no answer on its row; the ⋯ holds Skip and Retry in their words", async () => {
   const { host, route } = mount(parkedOnVerify());
   await tick();
   expect(card(host).querySelectorAll("[data-answer-action]")).toHaveLength(0);
   /* What it stopped on, in place: the parked stage's first finding. */
-  expect(card(host).querySelector(".pb-answer .stage-findings li")?.textContent).toBe("P1the alias swaps before the new index answers");
+  expect(card(host).querySelector(".stage-findings li")?.textContent).toBe("P1the alias swaps before the new index answers");
   click(laneMenu(host));
-  expect(menuItem(host, "Skip Verify")?.getAttribute("data-cm-item")).toBe("answer:skip-stage");
+  expect(menuItem(host, "Skip Verify")?.getAttribute("data-menu-row")).toBe("answer:skip-stage");
   click(menuItem(host, "Retry Verify"));
   await tick();
   expect(route.patches).toEqual([{ id: "p-search", body: { action: "retry-stage", expectedStageId: "verify", expectedAttempt: 2 } }]);
   expect(receiptTexts(host).at(-1)).toBe("Retrying Verify in «Restore search results after the index rebuild»");
 });
 
-/* The orchestrator owns the lane (docs/design/calm-task-cards-build.md §4, the chosen form): Skip and Retry are quiet links on the stop's timeline entry, held out of the ⋯. */
+/* The orchestrator owns the lane: the same two answers stay in the ⋯ and say whose they are. */
 const seatOwnedOnVerify = (): Pipeline => {
   const lane = parkedOnVerify();
   lane.attentionRoute = { key: laneRouteKey(lane, "lane-decision"), owner: "seat", seat: "conversation_seat" };
   return lane;
 };
 
-test("a seat-owned stop carries Skip and Retry as links on its entry, not in the ⋯; Retry sends one request", async () => {
+test("a stop the orchestrator owns keeps Skip and Retry under «Retry or skip», marked as manual; Retry sends one request", async () => {
   const { host, route } = mount(seatOwnedOnVerify());
   await tick();
-  const links = [...card(host).querySelectorAll<HTMLElement>('[data-chronology-stop="p-search"] [data-chronology-link]')];
-  expect(links.map((link) => [link.getAttribute("data-chronology-link"), link.textContent])).toEqual([["skip-stage", "Skip Verify"], ["retry-stage", "Retry Verify"]]);
-  /* One row: both links share the same acts container, and the stop has no ⋯ of its own. */
-  expect(new Set(links.map((link) => link.parentElement)).size).toBe(1);
-  expect(card(host).querySelector("[data-chronology-stop-menu]")).toBeNull();
   click(laneMenu(host));
-  expect(menuItem(host, "Skip Verify")).toBeNull();
-  expect(menuItem(host, "Retry Verify")).toBeNull();
-  click(laneMenu(host));
-  click(links[1]);
+  expect(menuItem(host, "Skip Verify")?.getAttribute("title")).toBe("Manual override: the orchestrator does this itself");
+  click(menuItem(host, "Retry Verify"));
   await tick();
   expect(route.patches).toEqual([{ id: "p-search", body: { action: "retry-stage", expectedStageId: "verify", expectedAttempt: 2 } }]);
-});
-
-test("Skip as a link is held for its receipt before anything is sent", async () => {
-  const { host, route } = mount(seatOwnedOnVerify());
-  await tick();
-  click(card(host).querySelector('[data-chronology-link="skip-stage"]'));
-  await tick();
-  expect(route.patches).toEqual([]);
-  expect(receiptTexts(host).at(-1)).toBe("Skipping Verify in «Restore search results after the index rebuild»");
-  await tick(4_300);
-  expect(route.patches).toEqual([{ id: "p-search", body: { action: "skip-stage", expectedStageId: "verify", expectedAttempt: 2 } }]);
-});
-
-test("the operator's own stop keeps its ⋯ and shows no link", async () => {
-  const { host } = mount(parkedOnVerify());
-  await tick();
-  expect(card(host).querySelector("[data-chronology-link]")).toBeNull();
-  expect(card(host).querySelector('[data-chronology-stop="p-search"] [data-chronology-stop-menu]')).toBeTruthy();
 });
 
 test("Skip from the ⋯ waits out its receipt before anything is sent, and its Undo sends nothing", async () => {
@@ -1211,15 +1160,13 @@ test("Skip from the ⋯ waits out its receipt before anything is sent, and its U
   await tick();
   expect(route.patches).toEqual([]);
   expect(receiptTexts(host).at(-1)).toBe("Skipping Verify in «Restore search results after the index rebuild»");
-  expect(card(host).querySelector("[data-pipeline-acting]")?.textContent).toBe("Skipping…");
   /* One answer at a time. */
   click(laneMenu(host));
-  expect(menuItem(host, "Retry Verify")?.getAttribute("aria-disabled")).toBe("true");
+  expect(menuItem(host, "Retry or skip")?.getAttribute("aria-disabled")).toBe("true");
   click(laneMenu(host));
   const undo = [...host.querySelectorAll<HTMLElement>("[data-kanban-receipt] .act")].find((button) => button.textContent === "Undo");
   click(undo);
   await tick();
-  expect(card(host).querySelector("[data-pipeline-acting]")).toBeNull();
   expect(route.patches).toEqual([]);
 
   /* Left alone, the window closes and the guarded skip goes out. */
@@ -1238,16 +1185,14 @@ test("a lane stopped after its last fix says why on its row, and its ⋯ offers 
   const { host, route } = mount(spent);
   await tick();
   /* One line on why (§3.4); the two heads stay in its tooltip. */
-  const reason = card(host).querySelector(".pb-answer [data-review-stop]");
+  const reason = card(host).querySelector("[data-review-stop]");
   expect(reason?.textContent).toBe("Stopped after the last fix, as this pipeline asked: the fix is not reviewed.");
   expect(reason?.getAttribute("title")).toBe("last review fail on 4f1c2a9d · current head 9b2e7d4c unreviewed");
   /* No answer on the row (docs/design/calm-task-cards-build.md §6.2). */
   expect(card(host).querySelectorAll("[data-answer-action]")).toHaveLength(0);
-  /* The lane's state word is the warning one, not the grey of an idle lane (#2080). */
-  expect(card(host).querySelector('.pb-head .pstate-word[data-pstate="needs_review"]')?.textContent).toBe("needs review");
   click(laneMenu(host));
   const accept = menuItem(host, "Accept as is");
-  expect(accept?.getAttribute("data-cm-item")).toBe("answer:accept-head");
+  expect(accept?.getAttribute("data-menu-row")).toBe("answer:accept-head");
   click(accept);
   await tick(20);
   expect(route.reads).toEqual(["p-search"]);
@@ -1264,7 +1209,7 @@ test.each(["running", "passed", "failed", "needs_decision"] as const)("desktop s
   run.attempts[1] = { ...run.attempts[1]!, state, report: { verdict: { status: "needs_decision", findings: [] }, summary: "Choose a layout.\nCompact or expanded?" } } as unknown as typeof run.attempts[number];
   const { host } = mount(p);
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const stage = pane(host, "verify")!;
   expect(stage.querySelector('[data-open-conversation="verify"]')?.textContent).toBe("Open agent");
@@ -1296,7 +1241,7 @@ test("a cloud stage's pane opens its stored cloud task through the conversation 
   const openPane = async (p: Pipeline) => {
     const { host } = mount(p);
     await tick();
-    click(card(host).querySelector("[data-open-stages]"));
+    openStages(host, card(host));
     await tick();
     return pane(host, "verify")!;
   };
@@ -1324,7 +1269,7 @@ test("stage memory follows the displayed attempt and stays absent for legacy att
   attempts[1]!.memoryCap = { limitBytes: null, requestedBytes: null, source: "automatic", enforced: false, clamped: false };
   const { host } = mount(pipeline);
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   const note = () => pane(host, "verify")!.querySelector("[data-agent-memory-cap]")?.textContent;
   expect(note()).toBe("Memory cap: containment is off or unavailable.");
   click(pane(host, "verify")!.querySelector('[data-attempt="1"]'));
@@ -1342,7 +1287,7 @@ const settings = (value: Record<string, unknown>) => new Response(JSON.stringify
 const checksPopover = () => document.querySelector<HTMLElement>("[data-pipeline-checks]");
 const choices = () => [...(checksPopover()?.querySelectorAll<HTMLElement>("[data-pipeline-checks-choice]") ?? [])].map((item) => [item.getAttribute("data-pipeline-checks-choice"), item.textContent, item.getAttribute("aria-checked")]);
 async function openChecks(host: HTMLElement) {
-  click(laneMenu(host));
+  openLaneMenu(card(host));
   click(menuItem(host, "Checks"));
   await tick();
   await tick();
@@ -1384,7 +1329,7 @@ test("the lane's Checks row opens the publishing stage's override and the value 
   key(document.activeElement, "Escape");
   await tick();
   expect(checksPopover()).toBeNull();
-  same(document.activeElement, laneMenu(host));
+  same(document.activeElement, card(host).querySelector("[data-lane-menu]"));
 });
 
 test("a lane with no stage to publish offers only the lane and project choices", async () => {
@@ -1446,10 +1391,12 @@ test("a pending, refused or malformed read shows no choice, Retry reads again, a
 
 /* ── A task card without inline conversations (docs/design/task-card-no-inline-conversations.md) ── */
 
-test("«Graph» opens the stages view with its graph; a node selects its stage in place, opens no window, and «Open agent» still leaves for the conversation", async () => {
+test("the Stages sheet's «Graph» shows its graph; a node selects its stage in place, opens no window, and «Open agent» still leaves for the conversation", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector("[data-graph-toggle]"));
+  openStages(host, card(host));
+  await tick();
+  click(sheet(host)!.querySelector("[data-sheet-graph]"));
   await tick();
   expect(sheet(host)?.querySelector("[data-sheet-graph]")?.getAttribute("aria-pressed")).toBe("true");
   expect(card(host).querySelector(".pnode, .pgraph")).toBeNull();
@@ -1485,32 +1432,35 @@ test("«Graph» opens the stages view with its graph; a node selects its stage i
   expect(sheet(host)).toBeNull();
 });
 
-test("first messages follow the conversations in the window's list: ‹ › walk them all, a row's × closes one, Close all closes every one; Show in Stages leaves the window for that stage", async () => {
+test("first messages stand under the task's conversations in the window's list: a row's × closes one, Close all closes every one; Show in Stages leaves the window for that stage", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
-  click(card(host).querySelector('.pb-pills [data-stage="verify"]'));
+  click(stageOn(card(host), "verify"));
   await inWindow(host, verify2);
   const rows = () => [...host.querySelectorAll<HTMLElement>("[data-agent-window] [data-open-agent]")].map((row) => row.getAttribute("data-open-agent"));
   const draftKey = rows().find((entry) => entry !== idOf(verify2))!;
   expect(rows()).toEqual([idOf(verify2), draftKey]);
-  click(host.querySelector('[data-agent-window-step="next"]'));
+  /* It is this task's, and no conversation yet: a group of its own, outside the count. */
+  expect(host.querySelector('[data-window-group="drafts"] [data-open-agent]')?.getAttribute("data-open-agent")).toBe(draftKey);
+  expect(host.querySelector('[data-window-group="others"]')).toBeNull();
+  const jump = (to: string) => click([...host.querySelectorAll("[data-open-agent-jump]")].find((row) => row.getAttribute("data-open-agent-jump") === to));
+  jump(draftKey);
   await tick();
   expect(draftPanel(host)).toBeTruthy();
   expect(host.querySelector("[data-agent-window]")?.getAttribute("data-agent-window")).toBe(draftKey);
-  click(host.querySelector('[data-agent-window-step="next"]'));
+  jump(idOf(verify2)!);
   await inWindow(host, verify2);
   expect(draftPanel(host)).toBeNull();
   /* The draft's ×: the conversation stays on screen and the merge pill loses its ring. */
   click([...host.querySelectorAll("[data-open-agent-close]")].find((button) => button.getAttribute("data-open-agent-close") === draftKey));
   await tick();
   expect(rows()).toEqual([idOf(verify2)]);
-  expect(card(host).querySelector('.pb-pills [data-stage="merge"]')?.classList.contains("selected")).toBe(false);
   /* Closing the conversation on screen brings the first message in at once. */
-  click(card(host).querySelector('.pb-pills [data-stage="merge"]'));
+  click(stageOn(card(host), "merge"));
   await tick();
-  click(host.querySelector('[data-agent-window-step="previous"]'));
+  jump(idOf(verify2)!);
   await inWindow(host, verify2);
   click(host.querySelector(`[data-open-agent-close="${idOf(verify2)}"]`));
   await tick();
@@ -1535,7 +1485,6 @@ test("first messages follow the conversations in the window's list: ‹ › walk
   click(host.querySelector("[data-open-rail-close-all]"));
   await tick();
   expect(host.querySelector("[data-agent-window], [data-open-agents-pill]")).toBeNull();
-  expect(card(host).querySelector('.pb-pills [data-stage="merge"]')?.classList.contains("selected")).toBe(false);
 });
 
 /* ── S2: the lane graphs the tabs draw ────────────────────────────────── */
@@ -1557,7 +1506,7 @@ const tabsOf = (host: HTMLElement) => [...sheet(host)!.querySelectorAll<HTMLElem
 test("the waits-on line opens a one-line explanation in the head; Escape closes it first and the window second", async () => {
   const { host } = mount(searchPipeline());
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = sheet(host)!;
   const line = view.querySelector<HTMLElement>("header .gs-waits")!;
@@ -1581,7 +1530,7 @@ test("a fix reached only on a review's fail edge is a conditional tab: «if need
   const record = reviewFix("completed", { build: [attempt(1, "passed", implement1, 3000)], review: [attempt(1, "passed", review1, 600)] }, null);
   const { host } = mount(record);
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(tabsOf(host)).toEqual(["step:build", "step:review", "conditional:fix"]);
   const fix = tabOf(host, "fix")!;
@@ -1603,7 +1552,7 @@ test("while the lane can still reach it, a conditional fix reads «if needed», 
   const waiting = reviewFix("running", { build: [attempt(1, "passed", implement1, 3000)], review: [attempt(1, "running", review1, 600)] }, "review");
   const first = mount(waiting, { files: [implement1, review1] });
   await tick();
-  click(card(first.host).querySelector("[data-open-stages]"));
+  openStages(first.host, card(first.host));
   await tick();
   expect(tabOf(first.host, "fix")!.dataset.tabWord).toBe("ifNeeded");
   expect(pick(first.host, "fix").querySelector(".pstate")?.textContent).toBe("if needed");
@@ -1618,7 +1567,7 @@ test("while the lane can still reach it, a conditional fix reads «if needed», 
   }, "fix");
   const second = mount(taken, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(second.host).querySelector("[data-open-stages]"));
+  openStages(second.host, card(second.host));
   await tick();
   const fix = tabOf(second.host, "fix")!;
   expect(fix.dataset.tabWord).toBeUndefined();
@@ -1640,7 +1589,7 @@ test("a fix two reviewers share comes after the first of them in tab order, not 
   ], { brief: [attempt(1, "passed", implement1, 4000)], build: [attempt(1, "passed", implement2, 3000)], review: [attempt(1, "running", review1, 600)] }, "running", "review");
   const { host } = mount(record, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(tabsOf(host)).toEqual(["step:brief", "step:build", "step:review", "conditional:fix", "step:visual"]);
   expect(tabOf(host, "fix")!.getAttribute("aria-label")).toContain("only if Review or Visual fails");
@@ -1665,7 +1614,7 @@ test("a stage whose spent budget handed it back for one more look labels that at
   }, null);
   const { host } = mount(record, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const rows = [...pick(host, "review").querySelectorAll<HTMLElement>(".attempts [data-attempt]")].map((button) => button.textContent);
   expect(rows).toEqual([
@@ -1685,7 +1634,7 @@ test("a skipped stage carries a mark of its own that a waiting one does not, and
   ], { build: [attempt(1, "passed", implement1, 3000)], review: [attempt(1, "passed", review1, 600)], deliver: [attempt(1, "skipped", null, 300)] }, "running", "deliver");
   const { host } = mount(record, { files: [implement1, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(tabOf(host, "deliver")!.querySelector(".stab-skip")?.textContent).toBe("↷");
   expect(tabOf(host, "deliver")!.getAttribute("aria-label")).toContain("skipped");
@@ -1698,7 +1647,7 @@ test("a skipped stage carries a mark of its own that a waiting one does not, and
 test("the stage a lane stopped on shows what it stopped on in its pane, and its ⋯ keeps Retry and Skip under their refusals", async () => {
   const { host } = mount(parkedOnVerify());
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   expect(selectedTab(host)).toBe("verify");
   const stop = pane(host, "verify")!.querySelector<HTMLElement>("[data-pane-stop]");
@@ -1734,7 +1683,7 @@ test("a fired edge keeps the rule line's grammar, and the failing tab wears the 
   ], { build: [attempt(1, "passed", implement1, 3000), attempt(2, "running", implement2, 100, { activatedBy: { stageId: "verify", attempt: 1, edge: "fail" } })], verify: [attempt(1, "failed", review1, 600)] }, "running", "build");
   const { host } = mount(record, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const lines = [...sheet(host)!.querySelectorAll(".gs-rule")].map((rule) => rule.textContent ?? "");
   expect(lines).toEqual(["↺ If Verify fails → back to Build · 1 of 2"]);
@@ -1746,7 +1695,7 @@ test("a tab that carries a fix's rounds says how many ran of how many, and a spe
   const open = reviewFix("running", { build: [attempt(1, "passed", implement1, 5000)], review: [attempt(1, "failed", review1, 3000)], fix: [attempt(1, "running", implement2, 100, { activatedBy: { stageId: "review", attempt: 1, edge: "fail" } })] }, "fix");
   const first = mount(open, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(first.host).querySelector("[data-open-stages]"));
+  openStages(first.host, card(first.host));
   await tick();
   expect(tabOf(first.host, "fix")!.querySelector("[data-dots-count]")?.textContent).toBe("1/2");
   expect(sheet(first.host)!.querySelectorAll(".gs-rule")).toHaveLength(0);
@@ -1757,7 +1706,7 @@ test("a tab that carries a fix's rounds says how many ran of how many, and a spe
   }, null);
   const second = mount(spent, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(second.host).querySelector("[data-open-stages]"));
+  openStages(second.host, card(second.host));
   await tick();
   expect([...sheet(second.host)!.querySelectorAll(".gs-rule")].map((rule) => rule.textContent)).toEqual([`↺ If Review fails → Fix · 2 of 2 · ${translate("en", "kanban.stages.ruleEnd.advance")}`]);
 });
@@ -1766,7 +1715,7 @@ test("a pane says what starts its stage: every source of a shared fix, and that 
   const record = sharedFixLane({ brief: [attempt(1, "passed", implement1, 4000)], build: [attempt(1, "passed", implement2, 3000)], review: [attempt(1, "running", review1, 600)] });
   const { host } = mount(record, { files: [implement1, implement2, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   click(tabOf(host, "fix"));
   await tick();
@@ -1784,7 +1733,7 @@ test("a skipped stage's pane says it was skipped and draws no empty box in place
     { build: [attempt(1, "passed", implement1, 3000)], review: [attempt(1, "passed", review1, 600)], deliver: [attempt(1, "skipped", null, 300, { activatedBy: { stageId: "review", attempt: 1, edge: "pass" } })] }, "completed", null);
   const { host } = mount(record, { files: [implement1, review1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   click(tabOf(host, "deliver"));
   await tick();
@@ -1799,7 +1748,7 @@ test("a stage the lane stopped on after it passed says the stop's reason in its 
   record.stateDetail = "publishing the passed stage failed: the push was refused";
   const { host } = mount(record, { files: [implement1] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const stop = pane(host, "fix")!.querySelector<HTMLElement>("[data-pane-stop]");
   expect(stop?.querySelector("[data-lane-stop]")?.textContent).toBe("the branch could not be published");
@@ -1821,7 +1770,7 @@ test("a settled question is answered in its pane's form with the stage, attempt 
   /* The open card asks it too, with the question in words. */
   const onCard = card(host).querySelector<HTMLElement>("[data-lane-question]");
   expect(onCard?.querySelector("[data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = pane(host, "build")!;
   const form = view.querySelector<HTMLElement>("[data-pane-stop] [data-lane-question]")!;
@@ -1851,7 +1800,7 @@ test("a question carried only in the stage's output is answered in the form, wit
     { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { output: "Keep the header row in the CSV?", completedAt: iso(300), verdict: { status: "needs_decision", findings: [] } })] }, "needs_decision", "build");
   const { host } = mount(record, { files: [implement1, implement2] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = pane(host, "build")!;
   expect(view.querySelector("[data-pane-stop] [data-lane-question] [data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
@@ -1866,7 +1815,7 @@ test("a stage that asked a question points to the composer under its conversatio
     { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { report: question })] }, "needs_decision", "build");
   const { host } = mount(record, { files: [implement1, implement2] });
   await tick();
-  click(card(host).querySelector("[data-open-stages]"));
+  openStages(host, card(host));
   await tick();
   const view = pane(host, "build")!;
   expect(view.querySelector("[data-stage-question]")?.textContent).toBe("Keep the header row in the CSV?");

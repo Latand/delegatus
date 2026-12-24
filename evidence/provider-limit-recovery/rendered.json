@@ -6,8 +6,8 @@
       "width": 1440,
       "text": "Automatic retry 05/10 22:01 (Kyiv).",
       "geometry": {
-        "height": 15,
-        "fullHeight": 15
+        "height": 18,
+        "fullHeight": 18
       },
       "pageErrors": []
     },
@@ -16,8 +16,8 @@
       "width": 390,
       "text": "Automatic retry 05/10 22:01 (Kyiv).",
       "geometry": {
-        "height": 15,
-        "fullHeight": 15
+        "height": 18,
+        "fullHeight": 18
       },
       "pageErrors": []
     },
@@ -26,8 +26,8 @@
       "width": 1440,
       "text": "Автоповтор 05.10 22:01 (Kyiv).",
       "geometry": {
-        "height": 15,
-        "fullHeight": 15
+        "height": 18,
+        "fullHeight": 18
       },
       "pageErrors": []
     },
@@ -36,8 +36,8 @@
       "width": 390,
       "text": "Автоповтор 05.10 22:01 (Kyiv).",
       "geometry": {
-        "height": 15,
-        "fullHeight": 15
+        "height": 18,
+        "fullHeight": 18
       },
       "pageErrors": []
     }

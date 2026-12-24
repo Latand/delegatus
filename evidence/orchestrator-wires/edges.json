@@ -7,8 +7,8 @@
       "form": "desktop",
       "frame": "scrolled-under",
       "geometry": {
-        "cardTop": 98.875,
-        "scrollerTop": 149
+        "cardTop": 83.84375,
+        "scrollerTop": 134
       },
       "ports": 0,
       "portsOutside": 0,
@@ -44,8 +44,8 @@
       "form": "phone",
       "frame": "scrolled-under",
       "geometry": {
-        "cardTop": 118.375,
-        "scrollerTop": 168.75
+        "cardTop": 120.75,
+        "scrollerTop": 170.75
       },
       "ports": 0,
       "portsOutside": 0,

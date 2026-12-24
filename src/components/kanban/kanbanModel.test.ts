@@ -16,6 +16,7 @@ import { buildPhoneKanban } from "@/components/mobile/phoneKanbanModel";
 
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { buildKanbanModel, createKanbanModel, cardHasLiveWork, holdsOnlyDrafts, KANBAN_STATUSES, summarizePipeline, taskReasonFiltersOfCard, timelineGroup, workingStageConversations, type KanbanCard, type KanbanModelInput } from "./kanbanModel";
+import { conversationOwners } from "./kanbanFocus";
 import { pipelineProgress } from "./PipelineSection";
 import { translate, type TFunction } from "@/lib/i18n";
 
@@ -668,6 +669,35 @@ test("a stage in flight puts its card among the working ones, and a paused lane'
   expect(cardHasLiveWork(held)).toBe(false);
 });
 
+/* The builder finished: the lane commits and publishes its result, or queues
+   for a CPU slot. No agent works, and the card never says it stopped. */
+test("a lane that publishes or queues waits by name, and a building one works", () => {
+  const building = buildingLane("pipeline-export", "export", { startedAt: iso(NOW - 600) });
+  const doneAt = iso(NOW - 240);
+  const settled = (state: "committing" | "passed", extra: Partial<Pipeline> = {}) => ({ ...building,
+    cursor: { stageId: "build", state: "committing", input: null, activatedBy: null },
+    runs: [{ stageId: "build", attempts: [{ ...building.runs[0]!.attempts[0]!, state, completedAt: state === "passed" ? doneAt : null }] }], ...extra }) as Pipeline;
+  const queued = settled("passed", { stateDetail: "Waiting for the CPU queue · 2nd · waited 7 min · high priority" });
+  const stepped = [{ id: "ship", text: "Ship the export", state: "open" as const, ref: "pipeline-export" }];
+  for (const steps of [undefined, stepped]) {
+    const cardOf = (pipeline: Pipeline) => model([task("export", "assigned", [], steps ? { steps } : {})], [], { pipelines: [pipeline] }).columns.assigned.cards[0]!;
+    expect(cardOf(building).motion).toMatchObject({ key: "working", reason: null });
+    expect(cardOf(settled("committing")).motion).toMatchObject({ key: "waiting", reason: "publishing", since: null });
+    const publishing = cardOf(settled("passed"));
+    expect(publishing.motion).toMatchObject({ key: "waiting", reason: "publishing", since: doneAt });
+    expect(taskReasonFiltersOfCard(publishing)).toEqual(["waiting"]);
+    const waiting = cardOf(queued);
+    expect(waiting.motion).toMatchObject({ key: "waiting", reason: "cpu-queue" });
+    expect(taskReasonFiltersOfCard(waiting)).toContain("queued");
+    /* The Overview keeps both: the lane is under way. */
+    for (const card of [publishing, waiting]) expect(cardHasLiveWork(card)).toBe(true);
+    expect(cardOf({ ...queued, state: "paused", pausedState: "running", pausedAt: iso(NOW - 60) } as Pipeline).motion).toMatchObject({ key: "waiting", reason: "paused" });
+  }
+  /* Another lane's agent still at work is the card's news. */
+  const other = buildingLane("pipeline-other", "export", { startedAt: iso(NOW - 60) });
+  expect(model([task("export", "assigned")], [], { pipelines: [settled("passed"), other] }).columns.assigned.cards[0]!.motion.key).toBe("working");
+});
+
 /* Recent first (docs/design/kanban-recent-first.md): a column sorts by work in
    flight, then by the newest agent work, lane movement included. */
 function parkedLane(id: string, taskId: string, attempt: Record<string, unknown>, extra: Partial<Pipeline> = {}): Pipeline {
@@ -961,6 +991,23 @@ test("the report's two cards: days of stage attempts that started list no launch
     /* Their home is their pipeline's chips and Past attempts: the card lists none of them. */
     expect(card.notLoadedRefs).toEqual([]);
   }
+});
+
+test("a conversation of the task the board folds away stays on its card as folded, once, with its own state", () => {
+  const working = file(1, { activity: "live", proc: "running", lastTurn: { startedAt: (NOW - 60) * 1000, endedAt: null } } as Partial<FileEntry>);
+  const stopped = file(2, { proc: "killed", lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: null } } as Partial<FileEntry>);
+  const over = file(3, { proc: "killed", lastTurn: { startedAt: (NOW - 900) * 1000, endedAt: (NOW - 600) * 1000 } } as Partial<FileEntry>);
+  const owner = task("t1", "assigned", [working.path, stopped.path, over.path]);
+  const files = [working, stopped, over];
+  const projection = projectTaskWorkflows([owner], [], [], files);
+  /* The board draws a tile for the first alone. */
+  const bands = buildTaskBands(layout([working]), { tasks: [owner], projection, untitled: "Untitled task", deferDoneVisibility: true });
+  const card = buildKanbanModel({ bands, tasks: [owner], pipelines: [], projection, files, now: NOW }).columns.assigned.cards[0]!;
+  expect(card.members.map((member) => member.file.path)).toEqual([working.path]);
+  expect(card.folded.map((member) => [member.file.path, member.state])).toEqual([[stopped.path, "killed"], [over.path, "done"]]);
+  expect({ conversations: card.conversations, notLoaded: card.notLoaded, working: card.working }).toEqual({ conversations: 3, notLoaded: 0, working: 1 });
+  /* Opened, it is still this card's. */
+  expect(conversationOwners([card], files).get(stopped.conversationId!)).toEqual({ cardId: card.id, file: stopped, stage: null });
 });
 
 test("of the same card, a launch of the task's own still shows: a minted one opens by its id, a never-minted one past the grace did not start", () => {
@@ -1800,12 +1847,12 @@ test("zero-member in-flight and step work move as working and agree in header, c
   }
 });
 
-test("a step operator hold keeps its note, age and needs-you total, and sorts with its column by work", () => {
+test("a step operator hold keeps its note, age and needs-you total, and stands first in its column", () => {
   const hold = { kind: "operator" as const, note: "Choose release A or B", since: iso(NOW - 1200), by: "agent" as const };
   const board = model([task("t906", "blocked", [], { updatedAt: iso(NOW - 10) }), task("t907", "blocked", [], { updatedAt: iso(NOW - 20), steps: [{ id: "ask", text: "Choose release", state: "open", hold }] })], []);
-  /* Needs-you does not pin a card: the untouched task edited last stands first. */
-  expect(board.columns.blocked.cards.map((entry) => entry.task!.id)).toEqual(["t906", "t907"]);
-  const card = board.columns.blocked.cards[1]!;
+  /* The question stands above the task edited last. */
+  expect(board.columns.blocked.cards.map((entry) => entry.task!.id)).toEqual(["t907", "t906"]);
+  const card = board.columns.blocked.cards[0]!;
   expect(card.task?.id).toBe("t907");
   expect(card.motion).toMatchObject({ key: "needs-you", reason: hold, since: hold.since });
   expect(card.stepSummary?.needsYou).toBe(1);
@@ -1852,11 +1899,10 @@ test("operator-held steps retain attention across paused and running references"
     expect(card.stepSummary).toMatchObject({ open: 1, needsYou: 1, working: 0 });
     expect(board.columns.blocked.needsYou).toBe(1);
     expect(board.totals.needsYou).toBe(1);
-    const phone = buildPhoneKanban({ model: board, now: NOW });
+    const phone = buildPhoneKanban({ model: board });
     expect(phone.columns.blocked.needsYou).toBe(1);
     expect(phone.columns.blocked.pinned).toHaveLength(1);
     expect(phone.columns.blocked.pinned[0]!.card.id).toBe(card.id);
-    expect(phone.columns.blocked.pinned[0]!.edge).toBe("warning");
   }
 });
 
@@ -1870,7 +1916,7 @@ test("terminal steps do not manufacture work while passed stages await publicati
     const card = board.columns.done.cards[0]!;
     expect(card.members).toHaveLength(0);
     expect(card.pipelines[0]!.chips.map(chip => chip.state)).toEqual(["passed", "pending"]);
-    expect(card.motion.key).toBe(state === "open" ? "working" : "done");
+    expect(card.motion).toMatchObject(state === "open" ? { key: "waiting", reason: "publishing" } : { key: "done", reason: null });
     /* A passed stage awaiting publication runs no agent turn. */
     expect(board.totals.working).toBe(0);
     expect(board.columns.done.working).toBe(0);
@@ -1927,7 +1973,7 @@ test.each(malformedChecklists)("persisted %s checklist retains its task and proj
       expect(rows[0]!.steps).toBeUndefined();
       expect(board.columns.blocked.cards).toHaveLength(1);
       expect(board.columns.blocked.cards[0]!.stepSummary).toBeNull();
-      const phone = buildPhoneKanban({ model: board, now: NOW });
+      const phone = buildPhoneKanban({ model: board });
       expect(phone.columns.blocked.cards).toHaveLength(1);
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -1945,7 +1991,7 @@ test("a mixed persisted checklist keeps valid entries through both board project
       expect(rows[0]!.steps).toEqual(valid);
       const board = model(rows, []);
       expect(board.columns.blocked.cards[0]!.stepSummary).toMatchObject({ done: 1, total: 2, open: 1 });
-      const phone = buildPhoneKanban({ model: board, now: NOW });
+      const phone = buildPhoneKanban({ model: board });
       expect(phone.columns.blocked.cards[0]!.card.stepSummary).toMatchObject({ done: 1, total: 2, open: 1 });
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -1982,7 +2028,7 @@ test("finished lanes leave In progress and dead asks stop counting on desktop an
   expect(board.columns.inbox.cards).toHaveLength(1);
   expect(board.columns.inbox.cards[0]!.needsYou).toBe(false);
   expect(board.columns.inbox.working).toBe(0);
-  const phone = buildPhoneKanban({ model: board, now: NOW });
+  const phone = buildPhoneKanban({ model: board });
   expect(phone.columns.assigned.count).toBe(0);
   expect(phone.columns.inbox.needsYou).toBe(0);
   const done = model([{ ...owned, status: "done", doneAt: endedAt }], [dead], { pipelines: [lane] });

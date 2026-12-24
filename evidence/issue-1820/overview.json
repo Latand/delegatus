@@ -7,6 +7,7 @@
         "height": 900
       },
       "measured": {
+        "phone": false,
         "boards": 1,
         "columns": [
           "inbox",
@@ -25,17 +26,22 @@
           },
           {
             "status": "blocked",
-            "count": "2 of 3"
+            "count": "1 of 3"
           },
           {
             "status": "done",
-            "count": "1 of 6"
+            "count": "1 of 5"
           }
         ],
         "cards": [
           {
             "id": "lineage:conversation_orchestrator",
             "status": "inbox",
+            "project": "atlas"
+          },
+          {
+            "id": "task:t-links",
+            "status": "assigned",
             "project": "atlas"
           },
           {
@@ -49,11 +55,6 @@
             "project": "acme-ledger"
           },
           {
-            "id": "task:t-links",
-            "status": "assigned",
-            "project": "atlas"
-          },
-          {
             "id": "task:t-search",
             "status": "assigned",
             "project": "atlas"
@@ -61,11 +62,6 @@
           {
             "id": "task:t-upload",
             "status": "assigned",
-            "project": "atlas"
-          },
-          {
-            "id": "task:t-limits",
-            "status": "blocked",
             "project": "atlas"
           },
           {
@@ -87,11 +83,10 @@
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": false,
-        "headerLine": "Overview9 branches running in 2 projects · Only what is working right now",
+        "headerLine": "Overview6 agents working in 2 projects · Only what is working right now",
         "emptyStates": [
           {
             "status": "inbox",
@@ -119,6 +114,7 @@
         "height": 900
       },
       "measured": {
+        "phone": false,
         "boards": 1,
         "columns": [
           "inbox",
@@ -141,7 +137,7 @@
           },
           {
             "status": "done",
-            "count": "0 of 6"
+            "count": "0 of 5"
           }
         ],
         "cards": [],
@@ -149,8 +145,7 @@
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": false,
         "headerLine": "Overviewnothing is running right now · Only what is working right now",
@@ -181,6 +176,7 @@
         "height": 900
       },
       "measured": {
+        "phone": false,
         "boards": 0,
         "columns": [],
         "columnCounts": [],
@@ -189,8 +185,7 @@
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": true,
         "headerLine": "Overviewnothing is running right now",
@@ -204,6 +199,7 @@
         "height": 844
       },
       "measured": {
+        "phone": true,
         "boards": 1,
         "columns": [
           "inbox",
@@ -211,28 +207,16 @@
           "blocked",
           "done"
         ],
-        "columnCounts": [
-          {
-            "status": "inbox",
-            "count": "0 of 3"
-          },
-          {
-            "status": "assigned",
-            "count": "5 of 9"
-          },
-          {
-            "status": "blocked",
-            "count": "2 of 3"
-          },
-          {
-            "status": "done",
-            "count": "1 of 6"
-          }
-        ],
+        "columnCounts": [],
         "cards": [
           {
             "id": "lineage:conversation_orchestrator",
             "status": "inbox",
+            "project": "atlas"
+          },
+          {
+            "id": "task:t-links",
+            "status": "assigned",
             "project": "atlas"
           },
           {
@@ -246,11 +230,6 @@
             "project": "acme-ledger"
           },
           {
-            "id": "task:t-links",
-            "status": "assigned",
-            "project": "atlas"
-          },
-          {
             "id": "task:t-search",
             "status": "assigned",
             "project": "atlas"
@@ -258,11 +237,6 @@
           {
             "id": "task:t-upload",
             "status": "assigned",
-            "project": "atlas"
-          },
-          {
-            "id": "task:t-limits",
-            "status": "blocked",
             "project": "atlas"
           },
           {
@@ -284,11 +258,10 @@
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": false,
-        "headerLine": "",
+        "headerLine": "OverviewWorking now only",
         "emptyStates": [
           {
             "status": "inbox",
@@ -316,6 +289,7 @@
         "height": 844
       },
       "measured": {
+        "phone": true,
         "boards": 1,
         "columns": [
           "inbox",
@@ -323,34 +297,16 @@
           "blocked",
           "done"
         ],
-        "columnCounts": [
-          {
-            "status": "inbox",
-            "count": "0 of 3"
-          },
-          {
-            "status": "assigned",
-            "count": "0 of 9"
-          },
-          {
-            "status": "blocked",
-            "count": "0 of 3"
-          },
-          {
-            "status": "done",
-            "count": "0 of 6"
-          }
-        ],
+        "columnCounts": [],
         "cards": [],
         "projectsOnCards": [],
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": false,
-        "headerLine": "",
+        "headerLine": "OverviewWorking now only",
         "emptyStates": [
           {
             "status": "inbox",
@@ -378,6 +334,7 @@
         "height": 844
       },
       "measured": {
+        "phone": false,
         "boards": 0,
         "columns": [],
         "columnCounts": [],
@@ -386,8 +343,7 @@
         "singleProjectControls": {
           "newTask": 0,
           "newAgent": 0,
-          "seat": 0,
-          "addAgent": 0
+          "seat": 0
         },
         "firstRun": true,
         "headerLine": "",

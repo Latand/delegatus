@@ -1,5 +1,9 @@
 # Agent progress estimate on the task card
 
+> **On the desktop this card is replaced** by the stage chain
+> ([board-rewrite](board-rewrite/README.md)). The estimate is there a small
+> capsule beside the state; the thin bar below is the phone's.
+
 Design proposal for board task `4ebe8b81`. Source: Codex Cloud (GPT-6.1 Sol), result `19.diff`, collected 2026-10-23. Code references checked against `adce57649`. Scope: an operator decision and implementation slices.
 
 ## The problem, in the operator's words
@@ -52,7 +56,7 @@ References below describe the current implementation. Proposed additions are ide
 | `src/components/kanban/KanbanCard.tsx:656`, `src/components/kanban/KanbanCard.tsx:700` | The card passes state, spend, and priority to `CardStateLine`; checklist summary appears separately when open. Add the passive bar at the card boundary and pass estimate context into the existing dot. |
 | `src/components/kanban/CardStateLine.tsx:24`, `src/components/kanban/CardStateLine.tsx:111`, `src/components/kanban/cardState.ts:230` | `CardStateDot` already opens on hover, focus, or tap; its words come from `cardStatePopover`. Extend the short explanation while preserving its interaction and status priority. |
 | `src/components/kanban/kanbanBoard.css:1961`, `src/components/kanban/kanbanBoard.css:2052` | State layout and spend wrapping already share limited space. Keep the track outside that flex row; verify card clipping, themes, and focus visibility. |
-| `src/components/mobile/MobileKanban.tsx:578` | The phone reuses `CardStateLine` with a passive dot. Preserve that interaction contract. |
+| `src/components/mobile/PhoneCard.tsx` | The phone card draws the same capsule beside its passive dot; the number and its age are in the opened card. |
 | `src/lib/links/taskWire.ts:18`, `src/lib/links/taskWire.ts:60` | Linked tasks use an explicit wire shape and encoder that do not carry an estimate. Version one keeps estimates local; remote cards show unknown instead of inferring progress. Cross-install reporting requires a later explicit wire contract. |
 
 ### Proposed record and mutation contract

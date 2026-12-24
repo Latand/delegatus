@@ -86,7 +86,6 @@ import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototy
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
 import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
-import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
@@ -2565,7 +2564,7 @@ if (CALM) {
       closedAt: iso(110 * MIN), stateDetail: "completed", merge: merge("blocked", 2302, { reason: "conflict with the base branch", blockedAt: iso(25 * MIN), requestedAt: iso(110 * MIN) }), createdAt: iso(160 * MIN),
     }), "seat"),
     pipeline("p-calm-refresh", L("Refresh PR #2302 from main", "Оновити PR #2302 з main"), "t-calm-merge", "running", [stage("refresh", "builder", null)], [
-      { stageId: "refresh", attempts: [attempt(1, "running", conv("calm-refresh", "Merging current main", 30, working()), span(6 * MIN, null))] },
+      { stageId: "refresh", attempts: [attempt(1, "running", conv("calm-refresh", "Merging current main", 30, working({ lastAgentWorkAt: (now - 30) * 1_000 })), span(6 * MIN, null))] },
     ], { stageId: "refresh", state: "running", input: null, activatedBy: null }, { createdAt: iso(7 * MIN) }),
     /* C3: the seat asked the operator in a decision form. */
     routed(pipeline("p-calm-form", L("Retry banner: keep it or drop it", "Банер повтору: лишити чи прибрати"), "t-calm-form", "needs_decision", [stage("design", "architect", null)], [
@@ -2871,6 +2870,10 @@ if (OVERVIEW_SCOPE) {
     task("t-mesh", "blocked", "Unblock the mesh id migration", "The old ids must survive the cut-over.", 11 * MIN, [meshAsk!], { project: MESH }),
     task("t-mesh-quiet", "done", "Write the migration notes", "", 6 * 60 * MIN, [meshQuiet!], { project: MESH }),
   );
+}
+/* `&done=idle`: nobody works on a Done card, so the Overview empties that column while the others hold work. */
+if (OVERVIEW_SCOPE && new URLSearchParams(location.search).get("done") === "idle") {
+  tasks.find((entry) => entry.id === "t-attach")!.status = "assigned";
 }
 if (ICONS) {
   const stored: Record<string, string> = {
@@ -3330,7 +3333,7 @@ async function orchestratorAct(acts: SeatAct | SeatAct[]): Promise<{ landed: boo
         { stageId: "build", state: "running", input: null, activatedBy: null },
         { srcConversationId: who === "seat" ? orchestrator.conversationId : null, createdAt: at }));
       touchedLanes = true;
-      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`[data-pipeline="${id}"]`) || !!document.querySelector(`[data-phone-card="task:${CSS.escape(act.taskId)}"][data-phone-card-pipeline="${id}"]`));
+      landed.push(() => !!arrowCard(act.taskId)?.querySelector(`:is([data-chain="${id}"], [data-full-chain="${id}"])`));
     } else {
       /* The lane's running stage is launched again by hand: a new attempt that carries its launcher, as the engine writes it. */
       const position = pipelines.findIndex((entry) => entry.taskIds.includes(act.taskId) && entry.cursor);
@@ -3652,7 +3655,7 @@ class StreamEventSource extends QuietEventSource {
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || SCENARIO === "board-timeline") this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }
@@ -3809,6 +3812,12 @@ const SPEND_TASKS: Record<string, TaskSpendSummary> = {
     { ...spendProvider("codex", [spendAccount("codex:a", "A", "pro", 1.1, 23_000_000, 47, null)]), basis: "plan",
       budgets: [{ low: 650, mid: 900, high: 1200, grade: "measured" }] },
   ] },
+  /* The calm board's lane with a stopped merge, and its working one. */
+  "t-calm-merge": { providers: [
+    spendProvider("claude", [spendAccount("claude:a", "A", "max", 0.4, 610_000, 53, 0.4)]),
+    spendProvider("codex", [spendAccount("codex:a", "A", "pro", 0.2, 90_000, 61, 0.2)]),
+  ] },
+  "t-calm-run": { providers: [spendProvider("claude", [spendAccount("claude:a", "A", "max", 1.1, 1_100_000, 53, 1.1)])] },
   /* A tiny spend. */
   "t-links": { providers: [spendProvider("claude", [spendAccount("claude:b", "B", "max", 0.3, 17_000_000, 31, 0.3)])] },
   /* A Claude account with no limit readings: tokens only. */
@@ -4875,6 +4884,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
     && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
+  // `&scene=invoices`: the drawn board's records, seat, spend and pictures come from the driver too (invoiceBoard.fixture.ts).
+  if (params.get("scene") === "invoices" && (["/api/task-spend", "/api/task-album", "/api/orchestrator/seat"].includes(url.pathname) || /^\/api\/tasks\/[^/]+\/album$/.test(url.pathname)
+    || ((init?.method ?? "GET") === "GET" && /^\/api\/pipelines\/[^/]+$/.test(url.pathname)))) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
@@ -6439,15 +6451,6 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
   <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
     <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
-  </div>
-) : SPEND === "pair" && params.has("narrowPair") ? (
-  /* A narrow pointer preview exercises both interactive badges together.
-     Touch devices use the Viewer's passive faces and task screen below. */
-  <div className="kb gap-2 p-2" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", alignContent: "center" }}>
-    {tasks.map(item => <article key={item.id} className="card" data-kanban-card={`task:${item.id}`}>
-      <h3 className="title">{item.text.split("\n")[0]}</h3>
-      <div className="card-state"><TaskSpendMarks taskId={item.id} interactive /></div>
-    </article>)}
   </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
   SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>

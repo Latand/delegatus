@@ -153,11 +153,13 @@ const escape = (element: Element | null) => {
   expect(element).toBeTruthy();
   flushSync(() => element!.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event));
 };
-const row = (host: HTMLElement) => host.querySelector<HTMLElement>('.menu [data-cm-item="fromConversation"]');
+const row = (host: HTMLElement) => host.querySelector<HTMLElement>('.gm [data-menu-row="fromConversation"]');
 const rowText = (host: HTMLElement) => {
   const item = row(host);
-  /* The conversation's name, then its branch on a line of its own, then what holds the row back. */
-  return item ? [item.querySelector(".lbl")?.firstChild?.textContent, item.querySelector(".why:not(.warn):not([data-branch-name])")?.textContent ?? null, item.querySelector("[data-branch-name]")?.textContent ?? null, item.querySelector(".why.warn")?.textContent ?? null, item.getAttribute("aria-disabled") === "true"] : null;
+  if (!item) return null;
+  /* One short label; the conversation, its branch and what holds the row back are its tooltip, which a screen reader hears too. */
+  expect(item.querySelector(`[id="${item.getAttribute("aria-describedby")}"]`)?.textContent).toBe(item.title);
+  return [item.querySelector(".gm-label")?.textContent, item.title, item.getAttribute("aria-disabled") === "true"];
 };
 /* Where focus is, by its opening tag: a failed match then prints a line, never a whole DOM node. */
 const tag = (element: Element | null | undefined) => (element ? element.outerHTML.slice(0, element.outerHTML.indexOf(">") + 1) : "none");
@@ -173,13 +175,12 @@ test("the card's ⋯ names the newest conversation and its branch once the serve
   expect(route.previews).toEqual([]);
   await openMenu(host);
   expect(route.previews).toEqual([`/api/pipelines/from-conversation?conversationId=${exportConversation.conversationId}&taskId=t-export`]);
-  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes", "fix/csv-export-retry", null, false]);
-  /* The row sits after the priorities and before Appearance, as frame 3a draws it. */
-  const order = [...host.querySelectorAll<HTMLElement>(".menu [data-cm-segments], .menu [data-cm-item='fromConversation'], .menu [data-cm-section]")].map((node) => node.getAttribute("data-cm-segments") ?? node.getAttribute("data-cm-item") ?? node.getAttribute("data-cm-section"));
-  expect(order.indexOf("fromConversation")).toBe(order.indexOf("priority") + 1);
-  expect(order[order.indexOf("fromConversation") + 1]).toBe("appearance");
+  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes, fix/csv-export-retry", false]);
+  /* The row is one of the lane's group, ahead of what edits the task. */
+  const order = [...host.querySelectorAll<HTMLElement>(".gm [data-menu-row]")].map((node) => node.dataset.menuRow);
+  expect(order.indexOf("rename")).toBe(order.indexOf("fromConversation") + 1);
   /* Closed, the menu reads nothing more; opened again, it reads again. */
-  escape(host.querySelector(".menu [role^='menuitem']"));
+  escape(host.querySelector(".gm [role^='menuitem']"));
   await tick();
   expect(row(host)).toBeNull();
   await openMenu(host);
@@ -190,7 +191,7 @@ test("a dirty source is a disabled row with its reason; a card holding no conver
   route.preview = { status: 200, body: source({ canCreate: false, refusal: { code: "SOURCE_HAS_CHANGES", error: "Commit the conversation's changes before creating a pipeline." } }) };
   const { host } = mount();
   await openMenu(host);
-  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes", "fix/csv-export-retry", "Commit the conversation's changes first.", true]);
+  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes, fix/csv-export-retry. Commit the conversation's changes first.", true]);
   click(row(host));
   expect(route.posts).toEqual([]);
   for (const root of roots.splice(0)) flushSync(() => root.unmount());
@@ -209,33 +210,30 @@ test("choosing the row posts once, shows the draft being prepared on the card, a
   click(row(host));
   await tick();
   expect(route.posts).toEqual([{ conversationId: exportConversation.conversationId!, taskId: "t-export", sourceRevision: "rev-1", clientRequestId: "key-1" }]);
-  expect(host.querySelector(".menu")).toBeNull();
+  expect(host.querySelector(".gm")).toBeNull();
   expect(card(host).querySelector('[data-conversation-draft="creating"]')?.textContent).toBe("Preparing a pipeline from «CSV export retry and streaming writes» · fix/csv-export-retry…");
   /* No lane, no editable text and no id before the server answers. */
-  expect(card(host).querySelector("[data-pipeline]")).toBeNull();
-  expect(card(host).querySelector("[data-draft-message]")).toBeNull();
+  expect(card(host).querySelector("[data-stage]")).toBeNull();
+  expect(host.querySelector("[data-draft-message]")).toBeNull();
   /* The row on a menu opened again holds while the request is on its way. */
   await openMenu(host);
-  expect(rowText(host)?.[4]).toBe(true);
-  escape(host.querySelector(".menu [role^='menuitem']"));
+  expect(rowText(host)?.[2]).toBe(true);
+  escape(host.querySelector(".gm [role^='menuitem']"));
 
   route.release.shift()!(json(201, { ok: true, pipeline: draft() }));
   await tick(20);
   expect(card(host).querySelector("[data-conversation-draft]")).toBeNull();
-  const message = card(host).querySelector<HTMLElement>('[data-draft-message="p-export:builder"]');
+  const message = host.querySelector<HTMLElement>('[data-draft-message="p-export:builder"]');
   expect(message?.querySelector(".btext")?.textContent).toBe("CSV export fails past 50k rows. Left: a test for the retry after 503.");
   expect(message?.querySelector("[data-draft-edit]")).toBeTruthy();
   const start = card(host).querySelector<HTMLButtonElement>('[data-draft-start="p-export"]')!;
   expect([start.textContent, start.disabled]).toEqual(["Start", false]);
-  /* Start sits in the lane's tail, a sibling of the way into Stages, never inside it. */
-  expect(start.closest(".pb-tail")).toBeTruthy();
-  expect(start.closest("[data-open-stages]")).toBeNull();
 
   /* An open edit holds Start, with the reason beside it. */
   click(message!.querySelector("[data-draft-edit]"));
   expect(card(host).querySelector<HTMLButtonElement>('[data-draft-start="p-export"]')!.disabled).toBe(true);
   expect(card(host).querySelector('[data-draft-start-note="blocked"]')?.textContent).toBe("Save or cancel the first message to start");
-  click(card(host).querySelector("[data-draft-cancel]"));
+  click(host.querySelector("[data-draft-cancel]"));
   click(card(host).querySelector('[data-draft-start="p-export"]'));
   await tick();
   expect(patches).toEqual([{ action: "start" }]);
@@ -252,7 +250,7 @@ test("a refused draft keeps the card as it was and says why, with Retry; an unan
   await tick(20);
   const refused = card(host).querySelector<HTMLElement>('[data-conversation-draft="refused"]')!;
   expect(refused.querySelector(".msg-text")?.textContent).toBe("Pipeline not created. This card no longer holds the conversation.");
-  expect(card(host).querySelector("[data-pipeline]")).toBeNull();
+  expect(card(host).querySelector("[data-stage]")).toBeNull();
   click(refused.querySelector("[data-conversation-draft-dismiss]"));
   expect(card(host).querySelector("[data-conversation-draft]")).toBeNull();
 
@@ -268,7 +266,7 @@ test("a refused draft keeps the card as it was and says why, with Retry; an unan
   expect(route.posts.map((post) => post.clientRequestId)).toEqual(["key-1", "key-2", "key-2"]);
   route.release.shift()!(json(200, { ok: true, pipeline: draft() }));
   await tick(20);
-  expect(card(host).querySelector('[data-draft-message="p-export:builder"]')).toBeTruthy();
+  expect(host.querySelector('[data-draft-message="p-export:builder"]')).toBeTruthy();
 });
 
 test("by keyboard, the row hands focus back to ⋯; a refusal leaves it on the card, and Check again shows the branch it read before anything is posted", async () => {
@@ -317,7 +315,7 @@ test("a create with no answer: the row names the request's own source and asks f
   /* The menu now reads another branch; the row still names the pending request's. */
   route.preview = { status: 200, body: source({ branch: "other-branch", sourceRevision: "rev-2" }) };
   await openMenu(host);
-  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes", "fix/csv-export-retry", "No answer yet. Choosing it asks for the same pipeline again.", false]);
+  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes, fix/csv-export-retry. No answer yet. Choosing it asks for the same pipeline again.", false]);
   click(row(host));
   await tick();
   expect(route.posts.map((post) => [post.clientRequestId, post.sourceRevision])).toEqual([["key-1", "rev-1"], ["key-1", "rev-1"]]);
@@ -332,7 +330,7 @@ test("on a folded card, the no-answer row opens the card and shows the resend be
   await tick();
   route.release.shift()!(json(502, {}));
   await tick(20);
-  click(card(host).querySelector(".tools .fold"));
+  click(card(host).querySelector(".title-trigger"));
   expect(card(host).getAttribute("data-collapsed")).toBe("1");
   await openMenu(host);
   click(row(host));
@@ -350,11 +348,11 @@ test("a card that already holds this conversation's draft opens it instead of ma
   route.preview = { status: 200, body: source() };
   const { host } = mount({ pipelines: [draft()] });
   await openMenu(host);
-  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes", "fix/csv-export-retry", null, false]);
+  expect(rowText(host)).toEqual(["Pipeline from conversation…", "CSV export retry and streaming writes, fix/csv-export-retry", false]);
   click(row(host));
   await tick();
   expect(route.posts).toEqual([]);
-  expect(card(host).querySelector('[data-draft-message="p-export:builder"]')).toBeTruthy();
+  expect(host.querySelector('[data-draft-message="p-export:builder"]')).toBeTruthy();
 });
 
 test("a refused Start keeps the draft and its reason; one with no answer is read before Start is offered again", async () => {
@@ -365,7 +363,6 @@ test("a refused Start keeps the draft and its reason; one with no answer is read
   click(card(host).querySelector('[data-draft-start="p-export"]'));
   await tick();
   expect(card(host).querySelector('[data-draft-start-note="refused"]')?.textContent).toBe("Not started: no signed-in account can run claude");
-  expect(card(host).querySelector('[data-pipeline="p-export"]')?.getAttribute("data-lane-state")).toBe("draft");
 
   answers.push({ ok: false, status: 0, error: "offline", unknown: true });
   click(card(host).querySelector('[data-draft-start="p-export"]'));

@@ -21,49 +21,7 @@ interface AlbumEntryProps {
   filesAvailable?: boolean;
 }
 
-/** The album button in a desktop card's foot: the picture count, and how
-    many are new since the album was last opened, as the phone's row says it.
-    A task with lanes and no pictures shows the Files icon alone; a task with
-    neither shows nothing. */
-export function CardAlbumButton({ taskId, title, pipelines, files, filesAvailable = false }: AlbumEntryProps) {
-  const { t } = useLocale();
-  const summary = useTaskAlbumSummary(taskId);
-  const [open, setOpen] = useState(false);
-  /* The view it opened on stays for the life of the dialog. */
-  const [view, setView] = useState<AlbumView>("images");
-  if (!summary?.count && !filesAvailable && !open) return null;
-  const count = summary?.count ?? 0;
-  const newCount = summary?.newCount ?? 0;
-  const fresh = newCount > 0;
-  const label = !count
-    ? t("album.buttonAriaFilesOnly", { title })
-    : t(fresh ? "album.buttonAriaNew" : filesAvailable ? "album.buttonAriaWithFiles" : "album.buttonAria", { title, count });
-  return (
-    <>
-      <button
-        type="button"
-        className="add album num"
-        data-album-button={taskId}
-        data-album-fresh={fresh ? "1" : "0"}
-        aria-label={label}
-        title={label}
-        onClick={() => { setView(count ? "images" : "files"); setOpen(true); }}
-      >
-        {count ? <Images aria-hidden /> : <FileText aria-hidden />}
-        {count || null}
-        {fresh ? (
-          <span className="album-new" data-album-card-new={newCount} aria-hidden="true">
-            <span className="album-dot" />
-            {t("album.newCount", { count: newCount })}
-          </span>
-        ) : null}
-      </button>
-      {open ? <TaskAlbum taskId={taskId} title={title} pipelines={pipelines} files={files} filesAvailable={filesAvailable} initialView={view} onClose={() => setOpen(false)} /> : null}
-    </>
-  );
-}
-
-/** The same entry on the phone's task screen, as one of its rows. */
+/** The album and the lanes' files on the phone's task screen, as rows of it. The desktop's entry is in the opened card (`CardFacts`). */
 export function PhoneAlbumRow({ taskId, title, pipelines, files, rowClass, filesAvailable = false }: AlbumEntryProps & { rowClass: string }) {
   const { t } = useLocale();
   const summary = useTaskAlbumSummary(taskId);

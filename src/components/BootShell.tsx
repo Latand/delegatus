@@ -199,8 +199,8 @@ function DeskShell() {
                     `data-boot-mode` names, and the tracks inherit from it. */}
                 {MODES.map((mode) => (
                   <div key={mode} data-boot-board-mode={mode} className="scroll-wrap">
-                    {mode === "scroll" || mode === "tabs" ? (
-                      <div className={`tabs-nav${mode === "scroll" ? " jump" : ""}`} aria-hidden>
+                    {mode === "tabs" ? (
+                      <div className="tabs-nav" aria-hidden>
                         {COLUMNS.map((status) => <button key={status} type="button" tabIndex={-1}><Label k={`kanban.status.${status}`} /></button>)}
                       </div>
                     ) : null}

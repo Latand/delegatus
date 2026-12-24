@@ -4,14 +4,14 @@
     "height": 844
   },
   "uk-light": {
-    "quiet": "Completed launch\nготово · 30 хв тому\n·\ngpt-6.1-sol",
-    "dead": "Dead mid-turn\nзупинено · 30 хв тому\n·\ngpt-6.1-sol",
-    "live": "Live agent\nпрацює 1:05\n·\ngpt-6.1-sol",
+    "quiet": "Completed launch\nготово · 30 хв тому\n·\nGPT-6.1 Sol",
+    "dead": "Dead mid-turn\nзупинено · 30 хв тому\n·\nGPT-6.1 Sol",
+    "live": "Live agent\nпрацює 1:04\n·\nGPT-6.1 Sol",
     "rows": {
       "quiet": {
         "phrase": "готово · 30 хв тому",
         "started": null,
-        "text": "готово · 30 хв тому · gpt-6.1-sol",
+        "text": "готово · 30 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -20,16 +20,16 @@
       "dead": {
         "phrase": "зупинено · 30 хв тому",
         "started": null,
-        "text": "зупинено · 30 хв тому · gpt-6.1-sol",
+        "text": "зупинено · 30 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
         "height": 16.5
       },
       "live": {
-        "phrase": "працює 1:05",
+        "phrase": "працює 1:04",
         "started": null,
-        "text": "працює 1:05 · gpt-6.1-sol",
+        "text": "працює 1:04 · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -38,7 +38,7 @@
       "finished": {
         "phrase": "завершив хід · 4 хв тому",
         "started": null,
-        "text": "завершив хід · 4 хв тому · gpt-6.1-sol",
+        "text": "завершив хід · 4 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -47,7 +47,7 @@
       "finishedSub": {
         "phrase": "завершив хід · 4 хв тому",
         "started": null,
-        "text": "завершив хід · 4 хв тому · gpt-6.1-sol",
+        "text": "завершив хід · 4 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -62,7 +62,7 @@
     "deadChat": {
       "state": "зупинено · 30 хв тому",
       "launchChips": 0,
-      "placeholder": "зупинено · текст чекає в черзі до перезапуску"
+      "placeholder": "написати агенту…"
     },
     "finishedChat": {
       "state": "завершив хід · 4 хв тому",
@@ -76,14 +76,14 @@
     }
   },
   "uk-dark": {
-    "quiet": "Completed launch\nготово · 30 хв тому\n·\ngpt-6.1-sol",
-    "dead": "Dead mid-turn\nзупинено · 30 хв тому\n·\ngpt-6.1-sol",
-    "live": "Live agent\nпрацює 1:07\n·\ngpt-6.1-sol",
+    "quiet": "Completed launch\nготово · 30 хв тому\n·\nGPT-6.1 Sol",
+    "dead": "Dead mid-turn\nзупинено · 30 хв тому\n·\nGPT-6.1 Sol",
+    "live": "Live agent\nпрацює 1:05\n·\nGPT-6.1 Sol",
     "rows": {
       "quiet": {
         "phrase": "готово · 30 хв тому",
         "started": null,
-        "text": "готово · 30 хв тому · gpt-6.1-sol",
+        "text": "готово · 30 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -92,16 +92,16 @@
       "dead": {
         "phrase": "зупинено · 30 хв тому",
         "started": null,
-        "text": "зупинено · 30 хв тому · gpt-6.1-sol",
+        "text": "зупинено · 30 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
         "height": 16.5
       },
       "live": {
-        "phrase": "працює 1:07",
+        "phrase": "працює 1:05",
         "started": null,
-        "text": "працює 1:07 · gpt-6.1-sol",
+        "text": "працює 1:05 · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -110,7 +110,7 @@
       "finished": {
         "phrase": "завершив хід · 4 хв тому",
         "started": null,
-        "text": "завершив хід · 4 хв тому · gpt-6.1-sol",
+        "text": "завершив хід · 4 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -119,7 +119,7 @@
       "finishedSub": {
         "phrase": "завершив хід · 4 хв тому",
         "started": null,
-        "text": "завершив хід · 4 хв тому · gpt-6.1-sol",
+        "text": "завершив хід · 4 хв тому · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -134,7 +134,7 @@
     "deadChat": {
       "state": "зупинено · 30 хв тому",
       "launchChips": 0,
-      "placeholder": "зупинено · текст чекає в черзі до перезапуску"
+      "placeholder": "написати агенту…"
     },
     "finishedChat": {
       "state": "завершив хід · 4 хв тому",
@@ -148,14 +148,14 @@
     }
   },
   "en-light": {
-    "quiet": "Completed launch\ndone · 30m ago\n·\ngpt-6.1-sol",
-    "dead": "Dead mid-turn\nstopped · 30m ago\n·\ngpt-6.1-sol",
-    "live": "Live agent\nworking 1:10\n·\ngpt-6.1-sol",
+    "quiet": "Completed launch\ndone · 30m ago\n·\nGPT-6.1 Sol",
+    "dead": "Dead mid-turn\nstopped · 30m ago\n·\nGPT-6.1 Sol",
+    "live": "Live agent\nworking 1:06\n·\nGPT-6.1 Sol",
     "rows": {
       "quiet": {
         "phrase": "done · 30m ago",
         "started": null,
-        "text": "done · 30m ago · gpt-6.1-sol",
+        "text": "done · 30m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -164,16 +164,16 @@
       "dead": {
         "phrase": "stopped · 30m ago",
         "started": null,
-        "text": "stopped · 30m ago · gpt-6.1-sol",
+        "text": "stopped · 30m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
         "height": 16.5
       },
       "live": {
-        "phrase": "working 1:10",
+        "phrase": "working 1:06",
         "started": null,
-        "text": "working 1:10 · gpt-6.1-sol",
+        "text": "working 1:06 · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -182,7 +182,7 @@
       "finished": {
         "phrase": "finished the turn · 4m ago",
         "started": null,
-        "text": "finished the turn · 4m ago · gpt-6.1-sol",
+        "text": "finished the turn · 4m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -191,7 +191,7 @@
       "finishedSub": {
         "phrase": "finished the turn · 4m ago",
         "started": null,
-        "text": "finished the turn · 4m ago · gpt-6.1-sol",
+        "text": "finished the turn · 4m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -206,7 +206,7 @@
     "deadChat": {
       "state": "stopped · 30m ago",
       "launchChips": 0,
-      "placeholder": "stopped · text queues until a respawn"
+      "placeholder": "message the agent…"
     },
     "finishedChat": {
       "state": "finished the turn · 4m ago",
@@ -220,14 +220,14 @@
     }
   },
   "en-dark": {
-    "quiet": "Completed launch\ndone · 30m ago\n·\ngpt-6.1-sol",
-    "dead": "Dead mid-turn\nstopped · 30m ago\n·\ngpt-6.1-sol",
-    "live": "Live agent\nworking 1:12\n·\ngpt-6.1-sol",
+    "quiet": "Completed launch\ndone · 30m ago\n·\nGPT-6.1 Sol",
+    "dead": "Dead mid-turn\nstopped · 30m ago\n·\nGPT-6.1 Sol",
+    "live": "Live agent\nworking 1:07\n·\nGPT-6.1 Sol",
     "rows": {
       "quiet": {
         "phrase": "done · 30m ago",
         "started": null,
-        "text": "done · 30m ago · gpt-6.1-sol",
+        "text": "done · 30m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -236,16 +236,16 @@
       "dead": {
         "phrase": "stopped · 30m ago",
         "started": null,
-        "text": "stopped · 30m ago · gpt-6.1-sol",
+        "text": "stopped · 30m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
         "height": 16.5
       },
       "live": {
-        "phrase": "working 1:12",
+        "phrase": "working 1:07",
         "started": null,
-        "text": "working 1:12 · gpt-6.1-sol",
+        "text": "working 1:07 · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -254,7 +254,7 @@
       "finished": {
         "phrase": "finished the turn · 4m ago",
         "started": null,
-        "text": "finished the turn · 4m ago · gpt-6.1-sol",
+        "text": "finished the turn · 4m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -263,7 +263,7 @@
       "finishedSub": {
         "phrase": "finished the turn · 4m ago",
         "started": null,
-        "text": "finished the turn · 4m ago · gpt-6.1-sol",
+        "text": "finished the turn · 4m ago · GPT-6.1 Sol",
         "lineCut": false,
         "cutChildren": [],
         "outside": [],
@@ -278,7 +278,7 @@
     "deadChat": {
       "state": "stopped · 30m ago",
       "launchChips": 0,
-      "placeholder": "stopped · text queues until a respawn"
+      "placeholder": "message the agent…"
     },
     "finishedChat": {
       "state": "finished the turn · 4m ago",

@@ -6,10 +6,10 @@
       "locale": "en",
       "width": 1440,
       "lines": {
-        "hold-slot": "Queued: waiting for a free worker · 30m ago",
-        "hold-slot-note": "Queued: waiting for a free worker · Three of three workers busy · 20m ago",
-        "hold-resource-note": "Queued: waiting for resources · 4 GB of memory available, 8 GB needed · 15m ago",
-        "hold-resource": "Queued: waiting for resources · 60m ago"
+        "hold-slot": "Queued: waiting for a free worker, 29m",
+        "hold-slot-note": "Queued: waiting for a free worker, Three of three workers busy, 19m",
+        "hold-resource-note": "Queued: waiting for resources, 4 GB of memory available, 8 GB needed, 14m",
+        "hold-resource": "Queued: waiting for resources, 59m"
       },
       "clipped": false,
       "overflow": false,
@@ -31,10 +31,10 @@
       "locale": "en",
       "width": 390,
       "lines": {
-        "hold-slot": "Queued: waiting for a free worker · 30m ago",
-        "hold-slot-note": "Queued: waiting for a free worker · Three of three workers busy · 20m ago",
-        "hold-resource-note": "Queued: waiting for resources · 4 GB of memory available, 8 GB needed · 15m ago",
-        "hold-resource": "Queued: waiting for resources · 60m ago"
+        "hold-slot": "Queued: waiting for a free worker, 29m",
+        "hold-slot-note": "Queued: waiting for a free worker, Three of three workers busy, 19m",
+        "hold-resource-note": "Queued: waiting for resources, 4 GB of memory available, 8 GB needed, 14m",
+        "hold-resource": "Queued: waiting for resources, 59m"
       },
       "clipped": false,
       "overflow": false,
@@ -45,10 +45,10 @@
       "locale": "uk",
       "width": 1440,
       "lines": {
-        "hold-slot": "У черзі: очікує на вільного агента · 30 хв тому",
-        "hold-slot-note": "У черзі: очікує на вільного агента · Зайняті всі три агенти · 20 хв тому",
-        "hold-resource-note": "У черзі: очікує на ресурси · Доступно 4 ГБ памʼяті, потрібно 8 ГБ · 15 хв тому",
-        "hold-resource": "У черзі: очікує на ресурси · 60 хв тому"
+        "hold-slot": "У черзі: очікує на вільного агента, 29 хв",
+        "hold-slot-note": "У черзі: очікує на вільного агента, Зайняті всі три агенти, 19 хв",
+        "hold-resource-note": "У черзі: очікує на ресурси, Доступно 4 ГБ памʼяті, потрібно 8 ГБ, 14 хв",
+        "hold-resource": "У черзі: очікує на ресурси, 59 хв"
       },
       "clipped": false,
       "overflow": false,
@@ -70,10 +70,10 @@
       "locale": "uk",
       "width": 390,
       "lines": {
-        "hold-slot": "У черзі: очікує на вільного агента · 30 хв тому",
-        "hold-slot-note": "У черзі: очікує на вільного агента · Зайняті всі три агенти · 20 хв тому",
-        "hold-resource-note": "У черзі: очікує на ресурси · Доступно 4 ГБ памʼяті, потрібно 8 ГБ · 15 хв тому",
-        "hold-resource": "У черзі: очікує на ресурси · 60 хв тому"
+        "hold-slot": "У черзі: очікує на вільного агента, 29 хв",
+        "hold-slot-note": "У черзі: очікує на вільного агента, Зайняті всі три агенти, 19 хв",
+        "hold-resource-note": "У черзі: очікує на ресурси, Доступно 4 ГБ памʼяті, потрібно 8 ГБ, 14 хв",
+        "hold-resource": "У черзі: очікує на ресурси, 59 хв"
       },
       "clipped": false,
       "overflow": false,

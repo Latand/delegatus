@@ -255,13 +255,11 @@ test("a create resets the composer at once while the request is held, sends once
   expect(posts[1]!.body.clientRequestId).toBe(firstId);
 });
 
-test("the + menu's agent row asks for a draft once the board has loaded; a card's + Agent asks for one on that card", () => {
+test("the + menu's agent row asks for a draft once the board has loaded", () => {
   const asked: string[] = [];
-  const onCard: Array<{ id: string; taskId: string | null; title: string }> = [];
   const { host, render } = mount([task("a", "assigned", "Repair old links")], {
     loaded: false,
     onNewAgent: () => asked.push("bar"),
-    onAddAgent: (band) => onCard.push({ id: band.id, taskId: band.task?.id ?? null, title: band.title }),
   });
   /* Creation is one + in the bar; its second row is the agent, inert until the board has loaded. */
   expect(host.querySelector("[data-new-agent], [data-new-task]")).toBeNull();
@@ -273,11 +271,6 @@ test("the + menu's agent row asks for a draft once the board has loaded; a card'
   render({ loaded: true });
   click(createItem(host, "New conversation with an agent"));
   expect(asked).toEqual(["bar"]);
-
-  const add = host.querySelector('.card[data-id="task:a"] [data-add-agent]');
-  expect(add?.getAttribute("aria-label")).toBe("Add an agent to «Repair old links»");
-  click(add);
-  expect(onCard).toEqual([{ id: "task:a", taskId: "a", title: "Repair old links" }]);
 });
 
 test("a draft is drawn inside the card that holds it, is never sent to Conversations, and its close hands the id back", async () => {

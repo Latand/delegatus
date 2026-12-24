@@ -84,7 +84,6 @@
 /* On the closed card the chain clips to its line, so the ring sits inside the pill. */
 .pblock .pb-pills.fold button.pb-pill:focus-visible { outline-offset: -2px; }
 /* The phone card's pills are not buttons (the face is one): a press says which one it reached, as a hover does on the desktop. */
-.pblock .pb-pill[data-stage-open]:active { border-color: var(--border-strong); }
 .pblock .pb-pill .ccircle { min-width: 14px; height: 14px; }
 
 /* The fail edge on the failing pill: fired is warning, spent is danger, and a
@@ -391,7 +390,6 @@
 /* The card's word on its other pipelines, at the end of its last line. */
 .pblock .pb-line.reason { align-items: baseline; }
 .pblock .pb-line.reason .pb-reason { min-width: 0; }
-.pblock .pb-aside { flex: none; font-size: var(--text-label); color: var(--color-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pblock .wl-text { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-size: var(--text-label); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--color-secondary); }
 .pblock .wl-text[data-tone="open"] { color: var(--color-success); }
 .pblock .wl-text[data-tone="merged"] { color: var(--color-accent); }

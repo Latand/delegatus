@@ -433,7 +433,7 @@ bar. Add this bullet after the UI bar at line 26:
 ## 7. Coordination with PR #4631
 
 PR #4631 changes `TooltipBubble.tsx`, `TaskSpend.tsx`,
-`spendPopoverPlacement.ts`, `useColumnDwell.ts`, their tests and
+`spendPopoverPlacement.ts` (removed since), `useColumnDwell.ts`, their tests and
 `kanbanBoard.browser.test.tsx`. Edits 1–5 in §10 touch none of those files.
 Only edit 6 overlaps.
 

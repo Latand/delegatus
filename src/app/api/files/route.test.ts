@@ -4817,6 +4817,20 @@ test("worker transport recovery preserves a concurrent SQLite commit failure unt
   } finally { setFilesResponseWorkerRuntimeForTests(null); await stopTestWorker(); }
 });
 
+test("the health read carries the lanes' standing: it moves with a pause and holds still for a write no card draws", async () => {
+  const health = async () => (await (await GET(new Request("http://127.0.0.1/api/files?view=storage-health"))).json()).laneStanding as string;
+  const lane = buildPipeline({ id: "standing-fixture", task: "Standing fixture", project: "fixture", repoDir: stateDir, stages: [], srcPath: null, srcConversationId: null, now: "2026-10-01T00:00:00.000Z", state: "draft" });
+  savePipelines([lane]);
+  const first = await health();
+  expect(first).toMatch(/^[0-9a-f]{16}$/);
+  savePipelines([{ ...lane, pos: { x: 40, y: 40 } }]);
+  expect(await health()).toBe(first);
+  savePipelines([{ ...lane, stateDetail: "paused" }]);
+  const moved = await health();
+  expect(moved).not.toBe(first);
+  expect(await health()).toBe(moved);
+});
+
 test("successful worker transport preserves disk-full state health reported in its body", async () => {
   const body = JSON.parse(await warmFilesProjectionForWorkerTest());
   body.systemHealth.storage.writes = { state: "disk-full", since: new Date().toISOString(), freeBytes: 1024 ** 3 };

@@ -199,23 +199,22 @@ const click = (element: Element | null | undefined) => {
 /* Dismiss and its Undo are rows of the card's ⋯ (docs/design/calm-task-cards-build.md §2.2). */
 const menuRow = (host: HTMLElement, id: string, cardId = "task:a") => {
   click(cardEl(host, cardId)!.querySelector("[data-menu]"));
-  return host.querySelector<HTMLElement>(`.menu [data-cm-item="${id}"]`);
+  return host.querySelector<HTMLElement>(`.gm [data-menu-row="${id}"]`);
 };
-const stateText = (card: HTMLElement) => card.querySelector("[data-card-state-text]")?.textContent ?? null;
-const clearedEntry = (card: HTMLElement) => card.querySelector('[data-chronology-kind="need-cleared"]')?.textContent ?? null;
+const stateText = (card: HTMLElement) => card.querySelector("[data-card-line] .bc-say")?.textContent ?? null;
+const clearedEntry = (card: HTMLElement) => card.querySelector('[data-news="need-cleared"]')?.textContent ?? null;
 
-test("the state line names why the card needs the operator, and a member tile names its own reason", () => {
+test("the state line names why the card needs the operator, and a conversation's row names its own reason", () => {
   const first = asking(1, "Unit", 900);
   const second = asking(2, "Port", 300);
   const { host } = mount({ tasks: [task("a", "assigned", "Retire the systemd install path", [first, second])], files: [first, second] });
   const card = cardEl(host, "task:a")!;
   expect(card.getAttribute("data-attention")).toBe("needs");
   /* The oldest reason, said once; the card's label keeps how many more. */
-  expect(card.querySelector("[data-card-state]")?.getAttribute("data-card-state")).toBe("you");
-  expect(stateText(card)).toMatch(/^Needs your answer: Unit · /);
+  expect(card.dataset.doing).toBe("ask");
+  expect(stateText(card)).toMatch(/^Needs your answer: Unit$/);
   expect(card.getAttribute("aria-label")).toContain("Unit +1");
-  expect(card.querySelector(`[data-member="${first.path}"]`)?.getAttribute("title")).toBe("Unit");
-  expect(card.querySelector("[data-foot-needs], [data-dismiss]")).toBeNull();
+  expect(card.querySelector(`[data-member="${first.path}"]`)?.textContent).toContain("Unit");
   const dismiss = menuRow(host, "dismissFlag");
   expect(dismiss?.textContent).toContain("Stop flagging");
 });
@@ -226,15 +225,13 @@ test("a card that waits only on its prototype says so on its review button, with
   const { host, render } = mount({ tasks: [waiting], files: [] });
   const card = cardEl(host, "task:p")!;
   expect(card.getAttribute("data-attention")).toBe("needs");
-  const foot = card.querySelector<HTMLElement>(".foot")!;
+  const foot = card.querySelector<HTMLElement>(".bc-foot")!;
   const button = foot.querySelector<HTMLElement>("[data-prototype-button]")!;
   expect(button.getAttribute("data-prototype-state")).toBe("ready");
   expect(button.querySelector(".proto-word")?.textContent).toBe("Prototype");
   /* The button is the one thing in the foot that says it: no amber line beside it. */
-  expect(foot.querySelector(".foot-meta.needs")).toBeNull();
   expect(foot.textContent).not.toContain("Prototype ready");
   /* The state line names the round, and there is nothing to dismiss. */
-  expect(card.querySelector("[data-card-state]")?.getAttribute("data-card-state-subject")).toBe("form");
   expect(stateText(card)).toMatch(/^Needs your answer: Layout/);
   expect(menuRow(host, "dismissFlag", "task:p")).toBeNull();
   render({ tasks: [{ ...waiting, prototypeReview: { ...review, waitingReviewId: null } } as BoardTask] });
@@ -249,7 +246,7 @@ test("one click posts what the card drew, clears it at once with who cleared it,
   /* Drawn on the click, before any answer: the timeline says who cleared it. */
   let card = cardEl(host, "task:a")!;
   expect(card.hasAttribute("data-attention")).toBe(false);
-  expect(card.querySelector("[data-card-state]")?.getAttribute("data-card-state")).not.toBe("you");
+  expect(card.dataset.doing).not.toBe("ask");
   expect(clearedEntry(card)).toContain("Cleared · you");
 
   await tick();

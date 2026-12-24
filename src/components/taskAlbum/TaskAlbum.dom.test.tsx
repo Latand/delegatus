@@ -59,7 +59,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   return new Response("{}", { status: 404 });
 }) as unknown as typeof fetch;
 
-const { CardAlbumButton } = await import("./AlbumButton");
+const { PhoneAlbumRow } = await import("./AlbumButton");
+const { CardFacts } = await import("@/components/kanban/CardFacts");
 const { resetAlbumSummaries } = await import("./albumSummaries");
 const { albumSourceLabel } = await import("./TaskAlbum");
 const { translate } = await import("@/lib/i18n");
@@ -92,18 +93,18 @@ async function mountButton(): Promise<HTMLElement> {
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
-  act(() => root.render(<CardAlbumButton taskId="task-1" title="Card redesign" pipelines={[PIPELINE]} files={[]} />));
+  act(() => root.render(<PhoneAlbumRow taskId="task-1" title="Card redesign" pipelines={[PIPELINE]} files={[]} rowClass="row" />));
   await settle();
   return host;
 }
 
 test("the card shows the picture count and a dot while some are new", async () => {
   const host = await mountButton();
-  const button = host.querySelector<HTMLButtonElement>("[data-album-button='task-1']");
+  const button = host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']");
   expect(button).not.toBeNull();
   expect(button!.textContent).toContain("3");
   expect(button!.getAttribute("data-album-fresh")).toBe("1");
-  expect(button!.querySelector(".album-dot")).not.toBeNull();
+  expect(button!.textContent).toContain("2 new");
   /* One request for the board's summaries, none per picture. */
   expect(calls.filter((call) => call.url.startsWith("/api/task-album?")).length).toBe(1);
 });
@@ -111,12 +112,12 @@ test("the card shows the picture count and a dot while some are new", async () =
 test("a task with no pictures draws no album button", async () => {
   summary = { count: 0, newCount: 0, newestAt: 0 };
   const host = await mountButton();
-  expect(host.querySelector("[data-album-button]")).toBeNull();
+  expect(host.querySelector("[data-phone-task-album]")).toBeNull();
 });
 
 test("opening the album groups newest first, marks the new pictures and clears the card's dot", async () => {
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
 
   const album = document.querySelector("[data-task-album='task-1']")!;
@@ -140,14 +141,30 @@ test("opening the album groups newest first, marks the new pictures and clears t
      card's dot is gone. */
   const posts = calls.filter((call) => call.url === "/api/tasks/task-1/album" && call.method === "POST");
   expect(posts.map((call) => JSON.parse(call.body!))).toEqual([{ through: 3_000 }]);
-  const button = host.querySelector("[data-album-button='task-1']")!;
+  const button = host.querySelector("[data-phone-task-album='task-1']")!;
   expect(button.getAttribute("data-album-fresh")).toBe("0");
-  expect(button.querySelector(".album-dot")).toBeNull();
+  expect(button.textContent).not.toContain("new");
+});
+
+test("an opened desktop card names the count and the new ones, shows the newest pictures and opens the same album", async () => {
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  act(() => root.render(<CardFacts taskId="task-1" title="Card redesign" news={[]} steps={null} pipelines={[PIPELINE]} files={[]} filesAvailable={false} nowMs={0} />));
+  await settle();
+  expect(host.querySelector("[data-album-button='task-1']")!.textContent).toContain("3");
+  expect(host.querySelector("[data-album-card-new='2']")).not.toBeNull();
+  expect(host.querySelectorAll(".bc-shot img").length).toBeGreaterThan(0);
+  expect(calls.some((call) => call.method === "POST")).toBe(false);
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await settle(60);
+  expect(document.querySelector("[data-task-album='task-1']")).not.toBeNull();
 });
 
 test("a picture opens in the full-screen viewer, and its arrows follow the album's order", async () => {
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
   await act(async () => document.querySelector<HTMLButtonElement>("[data-album-item='newest'] button")!.click());
 
@@ -174,7 +191,7 @@ test("the header's «N new» brings the first new picture into view and focus", 
   /* The first new picture is not the first tile drawn. */
   albumPage = { ...PAGE, items: [item("seen", 1_000, false, STAGE), item("fresh", 2_000, true, OTHER)], newCount: 1 };
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
   const tile = document.querySelector<HTMLElement>("[data-album-item='fresh'] > button")!;
   let scrolled = 0;
@@ -202,7 +219,7 @@ test("a stage's attempt is spelled out, never a bare number beside the group", a
   const retried = source("conversation_retry", { pipelineId: "pipe-1", stageId: "implement", attempt: 2 });
   albumPage = { ...PAGE, items: [item("again", 3_000, false, retried)], total: 1, newCount: 0 };
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
   expect(document.querySelector("[data-album-group='conversation_retry'] h3")!.textContent).toBe("Implement · attempt 2");
   await act(async () => document.querySelector<HTMLButtonElement>("[data-album-item='again'] > button")!.click());
@@ -224,7 +241,7 @@ test("the marks survive the polls of an album still indexing, and the mark moves
     { ...PAGE, items: [item("newest", 3_000, false, STAGE), item("middle", 2_000, false, OTHER), item("oldest", 1_000, false, STAGE)], indexing: false, lastOpenedAt: 4_000, newCount: 2 },
   ];
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
   expect(freshTiles()).toEqual(["middle"]);
   /* Nothing is marked seen while the Viewer is still reading. */
@@ -248,7 +265,7 @@ test("a page loaded with 'load more' keeps its marks after the album was marked 
     { ...PAGE, items: [item("middle", 2_000, false, OTHER), item("oldest", 1_000, false, STAGE)], total: 3, nextCursor: null, lastOpenedAt: 3_000, newCount: 0 },
   ];
   const host = await mountButton();
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
   await settle(60);
   expect(albumPosts().map((call) => JSON.parse(call.body!))).toEqual([{ through: 3_000 }]);
 
@@ -273,7 +290,7 @@ test("a failed 'load more' says so beside the button, and the next press clears 
   }) as typeof fetch;
   try {
     const host = await mountButton();
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-album-button='task-1']")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-phone-task-album='task-1']")!.click());
     await settle(60);
     await act(async () => document.querySelector<HTMLButtonElement>("[data-album-more]")!.click());
     await settle(60);

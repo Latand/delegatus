@@ -2,8 +2,7 @@
   "readings": {
     "desktop-1440-en": {
       "t-lanes-sqlite": {
-        "height": 338,
-        "conversations": "43",
+        "height": 614,
         "rows": 0,
         "summary": null,
         "summaryText": null,
@@ -12,8 +11,7 @@
         "error": null
       },
       "t-lanes-flows": {
-        "height": 338,
-        "conversations": "27",
+        "height": 610,
         "rows": 0,
         "summary": null,
         "summaryText": null,
@@ -22,8 +20,7 @@
         "error": null
       },
       "t-lanes-mixed": {
-        "height": 158,
-        "conversations": "4",
+        "height": 279,
         "rows": 0,
         "summary": "4",
         "summaryText": "4 launches did not start",
@@ -72,7 +69,7 @@
         "summaryText": null,
         "dismissAll": null,
         "notLoaded": 0,
-        "agentsHeight": 54
+        "agentsHeight": 56
       },
       "t-lanes-flows": {
         "rows": 0,
@@ -80,7 +77,7 @@
         "summaryText": null,
         "dismissAll": null,
         "notLoaded": 0,
-        "agentsHeight": 54
+        "agentsHeight": 56
       },
       "t-lanes-mixed": {
         "rows": 0,
@@ -88,7 +85,7 @@
         "summaryText": "4 launches did not start",
         "dismissAll": "Dismiss all",
         "notLoaded": 0,
-        "agentsHeight": 98,
+        "agentsHeight": 100,
         "opened": {
           "expanded": "true",
           "rows": 4,
@@ -98,8 +95,7 @@
     },
     "desktop-1440-uk": {
       "t-lanes-sqlite": {
-        "height": 338,
-        "conversations": "43",
+        "height": 614,
         "rows": 0,
         "summary": null,
         "summaryText": null,
@@ -108,8 +104,7 @@
         "error": null
       },
       "t-lanes-flows": {
-        "height": 338,
-        "conversations": "27",
+        "height": 632,
         "rows": 0,
         "summary": null,
         "summaryText": null,
@@ -118,8 +113,7 @@
         "error": null
       },
       "t-lanes-mixed": {
-        "height": 170,
-        "conversations": "4",
+        "height": 325,
         "rows": 0,
         "summary": "4",
         "summaryText": "4 запуски не стартували",
@@ -168,7 +162,7 @@
         "summaryText": null,
         "dismissAll": null,
         "notLoaded": 0,
-        "agentsHeight": 54
+        "agentsHeight": 56
       },
       "t-lanes-flows": {
         "rows": 0,
@@ -176,7 +170,7 @@
         "summaryText": null,
         "dismissAll": null,
         "notLoaded": 0,
-        "agentsHeight": 54
+        "agentsHeight": 56
       },
       "t-lanes-mixed": {
         "rows": 0,
@@ -184,7 +178,7 @@
         "summaryText": "4 запуски не стартували",
         "dismissAll": "Прибрати всі",
         "notLoaded": 0,
-        "agentsHeight": 98,
+        "agentsHeight": 100,
         "opened": {
           "expanded": "true",
           "rows": 4,

@@ -165,6 +165,10 @@ Notes for the builder:
 
 ### 4.3 Phone markup (`MobileKanban.tsx`)
 
+> Today the phone card is one `<article data-phone-card-shell data-phone-card>`
+> (`PhoneCard.tsx`) that carries `data-attention` itself; the frame, `Pressable`
+> and `data-needs` below are gone (`board-rewrite/README.md`, "The phone").
+
 `CardView`'s outermost element is `Pressable`'s `<div>` (`:222`). Remote rows
 are a sibling `<div>` (`:523`).
 

@@ -5,8 +5,8 @@
     "viewport": 1440,
     "state": "queue",
     "clipped": false,
-    "width": 418,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 104,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -14,8 +14,8 @@
     "viewport": 1000,
     "state": "queue",
     "clipped": false,
-    "width": 651,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 104,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -23,8 +23,8 @@
     "viewport": 390,
     "state": "queue",
     "clipped": false,
-    "width": 263,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 336,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -37,23 +37,13 @@
     "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
   },
   {
-    "lang": "en",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "queue",
-    "clipped": false,
-    "visible": true,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "light",
     "viewport": 1440,
     "state": "queue",
     "clipped": false,
-    "width": 418,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 106,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -61,8 +51,8 @@
     "viewport": 1000,
     "state": "queue",
     "clipped": false,
-    "width": 651,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 106,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -70,8 +60,8 @@
     "viewport": 390,
     "state": "queue",
     "clipped": false,
-    "width": 227,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 336,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -84,23 +74,13 @@
     "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
   },
   {
-    "lang": "uk",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "queue",
-    "clipped": false,
-    "visible": true,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
-  },
-  {
     "lang": "en",
     "theme": "light",
     "viewport": 1440,
     "state": "pressure",
     "clipped": false,
-    "width": 418,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 223,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -108,8 +88,8 @@
     "viewport": 1000,
     "state": "pressure",
     "clipped": false,
-    "width": 651,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 223,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -117,8 +97,8 @@
     "viewport": 390,
     "state": "pressure",
     "clipped": false,
-    "width": 267,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 336,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -131,23 +111,13 @@
     "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
   },
   {
-    "lang": "en",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "pressure",
-    "clipped": false,
-    "visible": true,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "light",
     "viewport": 1440,
     "state": "pressure",
     "clipped": false,
-    "width": 418,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 223,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -155,8 +125,8 @@
     "viewport": 1000,
     "state": "pressure",
     "clipped": false,
-    "width": 651,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 223,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -164,8 +134,8 @@
     "viewport": 390,
     "state": "pressure",
     "clipped": false,
-    "width": 267,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 336,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -178,23 +148,13 @@
     "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
   },
   {
-    "lang": "uk",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "pressure",
-    "clipped": false,
-    "visible": true,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
-  },
-  {
     "lang": "en",
     "theme": "light",
     "viewport": 1440,
     "state": "stalled",
     "clipped": false,
-    "width": 418,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 202,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -202,8 +162,8 @@
     "viewport": 1000,
     "state": "stalled",
     "clipped": false,
-    "width": 651,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 202,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -211,8 +171,8 @@
     "viewport": 390,
     "state": "stalled",
     "clipped": false,
-    "width": 267,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 336,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -225,23 +185,13 @@
     "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
   },
   {
-    "lang": "en",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "stalled",
-    "clipped": false,
-    "visible": true,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "light",
     "viewport": 1440,
     "state": "stalled",
     "clipped": false,
-    "width": 418,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 214,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
@@ -249,8 +199,8 @@
     "viewport": 1000,
     "state": "stalled",
     "clipped": false,
-    "width": 651,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 214,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
@@ -258,8 +208,8 @@
     "viewport": 390,
     "state": "stalled",
     "clipped": false,
-    "width": 267,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 336,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
@@ -272,23 +222,13 @@
     "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
   },
   {
-    "lang": "uk",
-    "theme": "light",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "stalled",
-    "clipped": false,
-    "visible": true,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
-  },
-  {
     "lang": "en",
     "theme": "dark",
     "viewport": 1440,
     "state": "queue",
     "clipped": false,
-    "width": 418,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 104,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -296,8 +236,8 @@
     "viewport": 1000,
     "state": "queue",
     "clipped": false,
-    "width": 651,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 104,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -305,8 +245,8 @@
     "viewport": 390,
     "state": "queue",
     "clipped": false,
-    "width": 263,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
+    "width": 336,
+    "text": "Place 2, waiting 7m"
   },
   {
     "lang": "en",
@@ -319,23 +259,13 @@
     "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
   },
   {
-    "lang": "en",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "queue",
-    "clipped": false,
-    "visible": true,
-    "text": "Waiting for the CPU queue · 2nd · waited 7 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "dark",
     "viewport": 1440,
     "state": "queue",
     "clipped": false,
-    "width": 418,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 106,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -343,8 +273,8 @@
     "viewport": 1000,
     "state": "queue",
     "clipped": false,
-    "width": 651,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 106,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -352,8 +282,8 @@
     "viewport": 390,
     "state": "queue",
     "clipped": false,
-    "width": 227,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
+    "width": 336,
+    "text": "Місце 2, чекає 7 хв"
   },
   {
     "lang": "uk",
@@ -366,23 +296,13 @@
     "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
   },
   {
-    "lang": "uk",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "queue",
-    "clipped": false,
-    "visible": true,
-    "text": "Чекає черги CPU · 2-й · чекає 7 хв · Високий"
-  },
-  {
     "lang": "en",
     "theme": "dark",
     "viewport": 1440,
     "state": "pressure",
     "clipped": false,
-    "width": 418,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 223,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -390,8 +310,8 @@
     "viewport": 1000,
     "state": "pressure",
     "clipped": false,
-    "width": 651,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 223,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -399,8 +319,8 @@
     "viewport": 390,
     "state": "pressure",
     "clipped": false,
-    "width": 267,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
+    "width": 336,
+    "text": "The computer is busy, place 1, waiting 4m"
   },
   {
     "lang": "en",
@@ -413,23 +333,13 @@
     "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
   },
   {
-    "lang": "en",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "pressure",
-    "clipped": false,
-    "visible": true,
-    "text": "Held by CPU pressure · 1st in the CPU queue · waited 4 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "dark",
     "viewport": 1440,
     "state": "pressure",
     "clipped": false,
-    "width": 418,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 223,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -437,8 +347,8 @@
     "viewport": 1000,
     "state": "pressure",
     "clipped": false,
-    "width": 651,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 223,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -446,8 +356,8 @@
     "viewport": 390,
     "state": "pressure",
     "clipped": false,
-    "width": 267,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
+    "width": 336,
+    "text": "Компʼютер зайнятий, місце 1, чекає 4 хв"
   },
   {
     "lang": "uk",
@@ -460,23 +370,13 @@
     "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
   },
   {
-    "lang": "uk",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "pressure",
-    "clipped": false,
-    "visible": true,
-    "text": "Стримує навантаження CPU · 1-й у черзі CPU · чекає 4 хв · Високий"
-  },
-  {
     "lang": "en",
     "theme": "dark",
     "viewport": 1440,
     "state": "stalled",
     "clipped": false,
-    "width": 418,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 202,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -484,8 +384,8 @@
     "viewport": 1000,
     "state": "stalled",
     "clipped": false,
-    "width": 651,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 202,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -493,8 +393,8 @@
     "viewport": 390,
     "state": "stalled",
     "clipped": false,
-    "width": 267,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
+    "width": 336,
+    "text": "Place 7, nothing has moved for 1h 2m"
   },
   {
     "lang": "en",
@@ -507,23 +407,13 @@
     "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
   },
   {
-    "lang": "en",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
-    "state": "stalled",
-    "clipped": false,
-    "visible": true,
-    "text": "CPU queue is stalled · 7th · nothing started for 62 min · High"
-  },
-  {
     "lang": "uk",
     "theme": "dark",
     "viewport": 1440,
     "state": "stalled",
     "clipped": false,
-    "width": 418,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 214,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
@@ -531,8 +421,8 @@
     "viewport": 1000,
     "state": "stalled",
     "clipped": false,
-    "width": 651,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 214,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
@@ -540,24 +430,14 @@
     "viewport": 390,
     "state": "stalled",
     "clipped": false,
-    "width": 267,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
+    "width": 336,
+    "text": "Місце 7, нічого не рухається 1 год 2 хв"
   },
   {
     "lang": "uk",
     "theme": "dark",
     "viewport": 390,
     "surface": "task",
-    "state": "stalled",
-    "clipped": false,
-    "visible": true,
-    "text": "Черга CPU стоїть · 7-й · нічого не стартувало 62 хв · Високий"
-  },
-  {
-    "lang": "uk",
-    "theme": "dark",
-    "viewport": 390,
-    "surface": "stages",
     "state": "stalled",
     "clipped": false,
     "visible": true,

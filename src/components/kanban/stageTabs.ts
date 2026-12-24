@@ -5,7 +5,8 @@ import { stageFailEdgeRoundsUsed } from "@/components/pipelines/pipelineModel";
 import type { TFunction } from "@/lib/i18n";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { Pipeline, PipelineFailEdgeExhaustion, PipelineStage } from "@/lib/pipelines/types";
-import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { laneCpuWait, laneWait } from "@/lib/pipelines/laneStanding";
+import { ordinal } from "@/lib/runtime/cpuQueueText";
 
 import { cardStatePopover, cardStateText, laneState, laneStopWhy, type CardOwner, type CardState } from "./cardState";
 import type { KanbanPipeline } from "./kanbanModel";
@@ -251,7 +252,7 @@ export function laneWaitsOn(t: TFunction, summary: KanbanPipeline, model: StageT
     const reason = pipeline.pause?.reason?.trim();
     return said(lead(reason ? t("kanban.stages.waits.pausedWhy", { reason }) : t("kanban.stages.waits.paused")), popover);
   }
-  const cpu = parseCpuQueueDetail(pipeline.stateDetail);
+  const cpu = laneCpuWait(pipeline);
   if (cpu) {
     const words = t(cpu.stalled ? "kanban.progress.cpuQueueStalled" : cpu.heldBy === "pressure" ? "kanban.progress.cpuPressure" : "kanban.progress.cpuQueue", {
       position: cpu.position,
@@ -263,6 +264,9 @@ export function laneWaitsOn(t: TFunction, summary: KanbanPipeline, model: StageT
   }
   if (pipeline.state === "provisioning") return said(t("kanban.progress.provisioning"));
   if (pipeline.state === "draft") return said(t("pipelinePresentation.waiting"));
+  /* The stage whose result is on its way, which the strip may already show as passed. */
+  const published = laneWait(pipeline)?.reason === "publishing" ? pipeline.stages.find((candidate) => candidate.id === pipeline.cursor?.stageId) : undefined;
+  if (published) return said(lead(t("kanban.stages.waits.publishing", { stage: nameOf(published) })));
   if (ended || pipeline.state === "needs_review" || lane.owner === "done" || lane.owner === "waiting") {
     const words = cardStateText(t, state, options.clock);
     if (words) return said(words);

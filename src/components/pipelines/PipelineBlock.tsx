@@ -5,7 +5,7 @@ import { Flag, Link2, Settings } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type TFunction } from "@/lib/i18n";
-import { parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
+import { laneCpuWait, stageHeld } from "@/lib/pipelines/laneStanding";
 import { pipelineCompletedUnreviewed } from "@/lib/pipelines/failEdgeBudget";
 import { pipelineTaskFinishState } from "@/lib/pipelines/taskFinish";
 import type { Pipeline, PipelineStage, PipelineStageReportEntry, StageFinding } from "@/lib/pipelines/types";
@@ -101,8 +101,6 @@ export function PipelineCreationBlock({ creation, controls = true }: { creation:
  * not on the pill. A fail edge rides the failing pill as "↺ 1/2".
  */
 
-const LIVE = new Set<StageChipState>(["running", "reviewing", "committing"]);
-
 /** How many findings the answer lists before counting the rest. */
 const ANSWER_FINDINGS = 1;
 
@@ -124,7 +122,7 @@ function loopSuffixes(t: TFunction, summary: KanbanPipeline, nameOf: (stage: Pip
 
 const drawn = (suffix: Suffix | null): suffix is Suffix => Boolean(suffix && suffix.arc.state !== "rest");
 
-function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen, onCard }: {
+function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen }: {
   pipeline: Pipeline;
   chip: KanbanStageChip;
   name: string;
@@ -133,18 +131,15 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
   interactive: boolean;
   selected: boolean;
   onOpen?: (pipeline: Pipeline, stage: PipelineStage) => void;
-  /** The pill is on a card's one-line chain: it opens an agent that exists
-      (the card holds no form for one that has not started) and is plain text
-      where nothing opens. `face` says the chain sits inside one button, the
-      phone card's face, where a pill cannot be a button: it marks itself and
-      the face resolves the tap (`stageAt`). */
-  onCard?: "button" | "face";
 }) {
   const { t } = useLocale();
-  const state = graphStateWord(t, chip.state);
+  /* A paused lane holds its stage: no live tone, and the lane's word in place of the stage's. */
+  const held = stageHeld(pipeline, chip.state);
+  const shown: StageChipState = held ? "pending" : chip.state;
+  const state = held ? pipelineStateLabel(t, pipeline.state) : graphStateWord(t, chip.state);
   const attempt = latestAttempt(pipeline, chip.stage.id);
   const conversation = Boolean(attempt?.agentPath || attempt?.conversationId);
-  const openable = interactive && Boolean(onOpen) && (conversation || (!onCard && stageDraftable(pipeline, chip.stage.id)));
+  const openable = interactive && Boolean(onOpen) && (conversation || stageDraftable(pipeline, chip.stage.id));
   const who = whoRuns(t, pipeline, chip.stage);
   const rework = chip.rework ? t("kanban.graph.workingAgain") : null;
   const aria = [
@@ -154,14 +149,14 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
     suffix?.title,
   ].filter(Boolean).join(". ");
   const hover = [[name, state, rework, who].filter(Boolean).join(" · "), suffix?.title].filter(Boolean).join(" · ");
-  const className = `pb-pill tone-${STAGE_TONE[chip.state]} st-${chip.state}${attempt ? "" : " waiting"}${chip.branch ? " side" : ""}${chip.rework ? " rework" : ""}${selected ? " selected" : ""}`;
+  const className = `pb-pill tone-${STAGE_TONE[shown]} st-${shown}${attempt ? "" : " waiting"}${chip.branch ? " side" : ""}${chip.rework ? " rework" : ""}${selected ? " selected" : ""}`;
   /* The wide row hangs a branch under its gate and drops the word "branch" (the elbow says it), so the word is its own span. */
   const label = chip.branch ? t("kanban.branch", { stage: name }) : name;
   const branchWord = chip.branch ? t("kanban.branch", { stage: "" }).trim() : "";
   const identity = chip.stage.effectiveRole ? stageIdentity(pipeline, chip.stage) : null;
   const body = (
     <>
-      <StageGlyph state={chip.state} model={identity} live={chip.rework} motion={chip.motion} fallback="mark" />
+      <StageGlyph state={shown} model={identity} live={chip.rework} motion={chip.motion} fallback="mark" />
       <span className="pb-name">
         {branchWord && label.startsWith(branchWord) ? <><span className="pb-branch-word">{branchWord}</span>{label.slice(branchWord.length)}</> : label}
       </span>
@@ -173,15 +168,12 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
       {identity?.place ? <StagePlaceMark place={identity.place} /> : null}
     </>
   );
-  if (onCard === "face" && interactive && conversation) {
-    return <span className={className} data-stage={chip.stage.id} data-stage-open={chip.stage.id} title={hover}>{body}</span>;
-  }
   return openable ? (
     <button type="button" className={className} data-stage={chip.stage.id} data-attempt-path={attempt?.agentPath} aria-label={aria} title={hover} onClick={() => onOpen!(pipeline, chip.stage)}>
       {body}
     </button>
   ) : (
-    <span className={className} data-stage={chip.stage.id} title={hover} {...(interactive && !onCard ? { role: "img", "aria-label": aria } : {})}>
+    <span className={className} data-stage={chip.stage.id} title={hover} {...(interactive ? { role: "img", "aria-label": aria } : {})}>
       {body}
     </span>
   );
@@ -258,15 +250,12 @@ function ChainPills({ summary, nameOf, suffixes, selected, onOpenStage }: {
  * current stage alone. A name too long even for that wraps inside its pill:
  * no pill in the fold ellipsizes, so every fold that settles shows it whole.
  */
-function CardLine({ summary, nameOf, suffixes, age, tail, opens, onOpenStage }: {
+function CardLine({ summary, nameOf, suffixes, age, tail }: {
   summary: KanbanPipeline;
   nameOf: (stage: PipelineStage) => string;
   suffixes: ReadonlyMap<string, Suffix>;
   age: React.ReactNode;
   tail: React.ReactNode;
-  /** Whether the pills open their agent, and how: as buttons, or through the button around the chain. */
-  opens: "button" | "face" | null;
-  onOpenStage?: (pipeline: Pipeline, stage: PipelineStage) => void;
 }) {
   const { t } = useLocale();
   const levels = useMemo(() => cardChainLevels(cardChain(summary), currentProviderWait(summary.pipeline) ? summary.pipeline.cursor?.stageId : undefined), [summary]);
@@ -327,7 +316,7 @@ function CardLine({ summary, nameOf, suffixes, age, tail, opens, onOpenStage }: 
     <span key={entry.kind === "stage" ? entry.chip.stage.id : `${entry.kind}-${index}`} className="pb-step">
       {index > 0 ? <span className="pb-arrow" aria-hidden="true">→</span> : null}
       {entry.kind === "stage" ? (
-        <StagePill pipeline={summary.pipeline} chip={entry.chip} name={nameOf(entry.chip.stage)} suffix={suffixes.get(entry.chip.stage.id) ?? null} interactive={opens !== null} selected={false} onOpen={onOpenStage} onCard={opens ?? "button"} />
+        <StagePill pipeline={summary.pipeline} chip={entry.chip} name={nameOf(entry.chip.stage)} suffix={suffixes.get(entry.chip.stage.id) ?? null} interactive={false} selected={false} />
       ) : entry.kind === "passed" ? (
         <span className="pb-pill tone-ok st-passed fold" data-fold="passed" title={t("pipelineBlock.foldPassed", { count: entry.n })}>
           <StageToneMark state="passed" />
@@ -445,7 +434,7 @@ export function AnswerReport({ pipeline, answers, names, nameOf, reason = true, 
 /** A completed lane whose last fix no reviewer saw says so, muted, on a line
     of its own under the chain (#1938 kept, #2187 §3.5): in the head the words
     cut the lane's title. */
-function UnreviewedNote({ pipeline }: { pipeline: Pipeline }) {
+export function UnreviewedNote({ pipeline }: { pipeline: Pipeline }) {
   const { t } = useLocale();
   // Retained legacy follow-up receipts survive as unknown store fields.
   // Current lanes create no such tasks.
@@ -549,7 +538,8 @@ function MergeStatusNote({ pipeline }: { pipeline: Pipeline }) {
   return null;
 }
 
-function MergeNote({ pipeline, checksInHeader }: { pipeline: Pipeline; checksInHeader?: boolean }) {
+/** What the lane's merge waits for, how it landed and the optional checks that failed, each on a line of its own. */
+export function MergeNote({ pipeline, checksInHeader }: { pipeline: Pipeline; checksInHeader?: boolean }) {
   const { t } = useLocale();
   const names = pipeline.merge?.optionalFailedChecks ?? [];
   return <>
@@ -576,28 +566,6 @@ function AnswerPanel({ pipeline, answers, names, nameOf, ports }: {
   );
 }
 
-/** How far from a pill a tap still lands on it: the pill is 22 px tall, so 11 px
-    above and below make the 44 px a finger needs, and half the 4 px gap sideways. */
-const PILL_REACH = { x: 2, y: 11 };
-
-/** The stage a tap at (x, y) landed on in a card whose pills are marked
-    `data-stage-open` (`stagesInFace`): the nearest pill within reach, or null
-    for a tap on the card itself. */
-export function stageAt(face: Element, x: number, y: number): { pipelineId: string; stageId: string } | null {
-  let best: { pipelineId: string; stageId: string } | null = null;
-  let nearest = Infinity;
-  for (const pill of face.querySelectorAll<HTMLElement>("[data-stage-open]")) {
-    const rect = pill.getBoundingClientRect();
-    const dx = Math.max(rect.left - x, 0, x - rect.right);
-    const dy = Math.max(rect.top - y, 0, y - rect.bottom);
-    if (dx > PILL_REACH.x || dy > PILL_REACH.y) continue;
-    const pipelineId = pill.closest<HTMLElement>("[data-pipeline]")?.dataset.pipeline;
-    const distance = dx * dx + dy * dy;
-    if (pipelineId && distance < nearest) { nearest = distance; best = { pipelineId, stageId: pill.dataset.stageOpen! }; }
-  }
-  return best;
-}
-
 export interface PipelineBlockProps {
   summary: KanbanPipeline;
   density: PipelineBlockDensity;
@@ -613,13 +581,8 @@ export interface PipelineBlockProps {
   acting?: PipelineActionKind | null;
   /** Task density: «Graph» opens the Stages sheet with its graph shown. */
   onOpenGraph?: (pipeline: Pipeline) => void;
-  /** Task and screen density: a pill opens its stage. Card density: a pill whose
-      stage has an agent opens that agent, on the closed card as on the open one
-      (a lane managed elsewhere has none to open). */
+  /** Task and screen density: a pill opens its stage. The card density is text. */
   onOpenStage?: (pipeline: Pipeline, stage: PipelineStage) => void;
-  /** Card density inside one button (the phone card's face): the pills cannot be
-      buttons there, so the face reads which one a tap landed on (`stageAt`). */
-  stagesInFace?: boolean;
   /** Screen density: opens a recorded earlier attempt through the normal reader. */
   onOpenAttempt?: (target: StageNavTarget) => void;
   /** The head's ›: the Stages sheet on the desktop, the pipeline screen on the phone. */
@@ -646,9 +609,6 @@ export interface PipelineBlockProps {
       on the pipeline screen one tap away. The "Stages" line is that tap, with
       the lane's age and its ⋯ at the end. */
   embedded?: boolean;
-  /** Card density: what the card adds about its other pipelines ("+1
-      paused"), at the right end of the block's last line. */
-  aside?: React.ReactNode;
   /** The lane runs on another machine and this block draws what that machine
       published (docs/design/synced-task-card.md §6): the chain and the state
       words as at home, and none of the ways to act on it. A lane that waits on
@@ -689,7 +649,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const title = pipelineTitle(t, pipeline);
   const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
   const progress = providerReason ?? pipelineProgress(t, summary, nameOf);
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = !!laneCpuWait(pipeline);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
     "data-pipeline": pipeline.id,
@@ -715,7 +675,6 @@ export function PipelineBlock(props: PipelineBlockProps) {
             <span className="pb-grow" />
             {text}
           </span>
-          {props.aside ? <span className="pb-line sub"><span className="pb-grow" /><span className="pb-aside" data-pipeline-aside={pipeline.id}>{props.aside}</span></span> : null}
         </span>
       );
     }
@@ -725,7 +684,6 @@ export function PipelineBlock(props: PipelineBlockProps) {
     const word = needs || seatStop || pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline.state);
     const ageNode = reason ? null : <span className="pb-age">{[word, age].filter(Boolean).join(" · ")}</span>;
     const reasonLine = reason ? <span className="pb-reason" data-pipeline-reason={pipeline.id}>{pipeline.provisioningStep ? reason : [reason, age].filter(Boolean).join(" · ")}</span> : null;
-    const aside = props.aside ? <span className="pb-aside" data-pipeline-aside={pipeline.id}>{props.aside}</span> : null;
     return (
       <span className="pblock" {...root} data-managed={props.managedOn ? "" : undefined}>
         {cpuWaiting ? (
@@ -733,10 +691,8 @@ export function PipelineBlock(props: PipelineBlockProps) {
             <span className="min-w-0 [overflow-wrap:anywhere]" data-cpu-queue>{progress}</span>
             <span className="pb-grow" />{text}
           </span>
-        ) : <CardLine summary={summary} nameOf={nameOf} suffixes={suffixes} age={ageNode} tail={text} opens={props.managedOn || !props.onOpenStage ? null : props.stagesInFace ? "face" : "button"} onOpenStage={props.onOpenStage} />}
-        {aside ? (
-          <span className={`pb-line${reasonLine ? " reason" : " sub"}`}>{reasonLine}<span className="pb-grow" />{aside}</span>
-        ) : reasonLine}
+        ) : <CardLine summary={summary} nameOf={nameOf} suffixes={suffixes} age={ageNode} tail={text} />}
+        {reasonLine}
       </span>
     );
   }
@@ -985,7 +941,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   /* A paused lane holds its stage (§3.13): the stage draws no live tone and no
      pulse, its mark is hollow and it says the lane's word, "paused". It keeps
      its place, its expansion and its conversation; Resume is the bar's ⋯. */
-  const held = (chip: KanbanStageChip): boolean => pipeline.state === "paused" && LIVE.has(chip.state);
+  const held = (chip: KanbanStageChip): boolean => stageHeld(pipeline, chip.state);
 
   /* What the current stage last did: its own report for its latest attempt,
      else the attempt as it stands, "Builder running · 6m". */
@@ -1149,7 +1105,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   const hasFlag = finishFlagShown(pipeline, props.taskId);
   const provisioning = pipeline.state === "provisioning" || pipeline.provisioningStep?.status === "parked"
     ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = !!laneCpuWait(pipeline);
   return (
     <section className="pblock" aria-label={t("kanban.pipelineAria", { title: pipelineTitle(t, pipeline), progress: pipelineProgress(t, summary, nameOf) })} {...props.root}>
       {props.embedded ? null : <h2 className="pb-heading" ref={props.headingRef} data-pipeline-heading={pipeline.id}>{pipelineTitle(t, pipeline)}</h2>}

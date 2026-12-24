@@ -11,11 +11,10 @@ import { BranchName } from "@/components/pipelines/BranchName";
    beside their anchor, focus moves in on open and back to the anchor on close,
    arrows walk the items, Tab and Escape close. */
 
-/* What an entry is and which group it belongs to, for the compact layout of
-   the same entries (`compactMenu.tsx`). `note` is the state of what a group
-   acts on, on the group's heading, and on an action the short line an icon
-   cell shows under it. The plain list below reads none of them. */
-interface KanbanMenuMark { id?: string; group?: string; note?: string }
+/* What an entry is, for the compact layout of the same entries
+   (`compactMenu.tsx`), and the short line its icon cell shows under it. The
+   plain list below reads neither. */
+interface KanbanMenuMark { id?: string; note?: string }
 
 export type KanbanMenuItem =
   | KanbanMenuMark & { type: "head"; label: string }

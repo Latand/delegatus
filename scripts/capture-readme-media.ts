@@ -394,11 +394,9 @@ export const SHOTS: ReadmeShot[] = [
     prepare: async (page) => {
       await foldOrchestrator(page);
       await page.waitForTimeout(500);
-      /* A card is closed until opened; the lane row's head inside it opens
-         the pipeline: its graph over the stages. */
-      await clickLabel(page, "Expand «Idempotent refunds»");
-      await page.waitForTimeout(500);
-      await page.locator('[data-open-stages][aria-label^="Idempotent refunds"]').first().click();
+      /* The card's ⋯ opens the pipeline: its graph over the stages. */
+      await clickLabel(page, "Actions for «Idempotent refunds»");
+      await page.locator('[data-group-menu="card"] [data-menu-row="stages"]').click();
       await page.waitForSelector("[data-stages-sheet]");
       await page.waitForTimeout(1_000);
       /* The sheet opens on the stage the lane row named (the running Review):
@@ -415,24 +413,20 @@ export const SHOTS: ReadmeShot[] = [
     id: "card-menu",
     subjects: ['[role="menu"]'],
     target: { kind: "project", project: "harbor-api" },
-    /* The menu hangs from the card's ⋯ over the cards under it and is 300 px
-       wide, so In progress has to be wider than the longest title or waiting
-       line plus the menu for those lines to stay readable beside it. Its
-       track grows with the screen. */
+    /* The menu stands beside its card, over the column to the right. */
     viewport: { width: 2560, height: WIDE.height },
-    /* The priority hints («Top of the Inbox») belong to an Inbox card; this card is assigned, so its menu shows the three priorities as bare segments. */
-    requiredText: ["Idempotent refunds", "Inbox", "Done", "High", "Normal", "Low", "Appearance", "Pipeline actions", "keeps working"],
+    requiredText: ["Idempotent refunds", "Pause", "Open stages", "Rename", "Move", "Hide from board"],
     absentText: ["tmux", "Untitled task", "resume ·", "Top of the Inbox", "Bottom of the Inbox"],
     prepare: async (page) => {
       await foldOrchestrator(page);
       await page.waitForTimeout(500);
       await clickLabel(page, "Actions for «Idempotent refunds»");
-      await page.waitForSelector('[role="menu"]');
+      await page.waitForSelector('[data-group-menu="card"]');
       await page.waitForTimeout(400);
     },
-    /* The card's own column: the menu and the cards beside it read at README width. */
-    crop: cropToColumns(["assigned"]),
-    description: "A task card's ⋯ menu: the columns in a row, icon actions with what hiding leaves running, the priorities, and the sections that open in place.",
+    /* The card's own column and the one the menu stands over. */
+    crop: cropToColumns(["assigned", "blocked"]),
+    description: "A task card's ⋯ menu beside its card: the pipeline first, then the task, then what takes the card away.",
   },
   {
     id: "accounts",
