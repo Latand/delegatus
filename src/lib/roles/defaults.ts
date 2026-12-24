@@ -1,5 +1,5 @@
 import { ISSUE_REPORT_RESPONSE_RULE } from "@/lib/issueReports/approvalForm";
-import { CODEX_GPT61_SOL_MODEL } from "@/lib/agent/models";
+import { CODEX_GPT61_SOL_MODEL, CODEX_GPT63_ASTRA_MODEL } from "@/lib/agent/models";
 
 import type { RoleDefinition, RoleParameter } from "./types";
 
@@ -359,6 +359,16 @@ export const ROLE_DEFAULTS: readonly RoleDefinition[] = [
     promptScaffold: `You are a Cleaner in {{mode}} mode. In checkout mode, classify what is dirty and recover the checkout to the state the brief asks for. Create a backup before each destructive operation. Report the exact recovery actions and resulting state. In disk mode, use read-only inspection and report what could be reclaimed under docs/design/cleaner-agent.md. The automatic disk-pressure pass belongs to the Delegatus server. Its retention owners prove and journal each removal and report to the seat. Use the shell for inspection and your own scratch and evidence. Verdict: pass when the requested mode's work is complete; needs_decision before a destructive step outside the brief's authority.\n\n${WORKING_RULES}`,
     safetyFences: ["Checkout mode: create a backup before each destructive operation. Disk mode: the automatic pressure pass is executed by Delegatus through the retention owners. For an interactive disk run, use read-only inspection until guarded cleanup tools are available.", "Sibling worktrees and user data remain untouched without explicit operator approval."],
     capabilities: [],
+  },
+  {
+    id: "deep-investigator",
+    name: "Deep investigator",
+    description: "Investigates hard bugs and performance bottlenecks using existing production metrics.",
+    config: { engine: "codex", model: CODEX_GPT63_ASTRA_MODEL, effort: "xhigh" },
+    parameters: [],
+    promptScaffold: `Investigate the reported bug or performance problem. Trace relevant code paths and use only existing, authorized production metrics. Rank likely causes with evidence, observation times, conditions and gaps. Recommend targeted fixes and ways to verify them.\n\n${WORKING_RULES}`,
+    safetyFences: ["Read-only. Leave code and production unchanged. No new instrumentation, heap snapshots or load tests."],
+    capabilities: ["read-only", "production-read"],
   },
   {
     id: "prod-auditor",

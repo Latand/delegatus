@@ -1985,6 +1985,8 @@ export const uk: Record<keyof typeof en, Message> = {
   "onboarding.agents.role.visualCritic": "Критик вигляду",
   "roleCopy.cleaner.name": "Клінер",
   "roleCopy.cleaner.description": "Безпечно відновлює брудний чекаут за контрактом із бекапами.",
+  "roleCopy.deep-investigator.name": "Дослідник складних проблем",
+  "roleCopy.deep-investigator.description": "Досліджує складні помилки й вузькі місця продуктивності за наявними метриками продакшену.",
   "roleCopy.prod-auditor.name": "Прод-аудитор",
   "roleCopy.prod-auditor.description": "Проводить розслідування на проді лише в режимі читання, з доказами.",
   "roleCopy.prod-auditor.param.questions.label": "Питання",

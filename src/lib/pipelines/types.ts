@@ -48,6 +48,7 @@ export type PipelineRoleId =
   | "builder"
   | "architect"
   | "cleaner"
+  | "deep-investigator"
   | "prod-auditor"
   | "deployer"
   | "merger"

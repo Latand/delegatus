@@ -190,6 +190,7 @@ import { createStageInputExec } from "./stageInputExec";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
+import { persistentRefusal, roleEffortScale } from "@/lib/agent/efforts";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
 import { isReadOnlyLockedRole } from "@/lib/roles/locks";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
@@ -5502,6 +5503,7 @@ export function adoptAttempt(
   if (!source) return null;
   const effectiveRole = structuredClone(source.effectiveRole ?? stage.effectiveRole);
   if (conversationRef.runtime) {
+    if (persistentRefusal(effectiveRole.roleId, conversationRef.runtime.effort)) return null;
     delete effectiveRole.serviceTier;
     delete effectiveRole.serviceTierSource;
     delete effectiveRole.preferredServiceTier;
@@ -21249,6 +21251,15 @@ async function applyPipelinePatch(
         if (!model || !effort) return { error: "apply now requires a resolved model and effort; select them explicitly", status: 400 };
         const preferredId = generation?.accountId ?? null;
         const serviceTier = turboTierOnly && req.serviceTier === null ? null : target.effectiveRole.serviceTier ?? null;
+        // A pending role edit belongs to the next attempt. An immediate switch
+        // must also be authorized for the role bound to the running attempt.
+        if (effort === "persistent") {
+          const refusal = persistentRefusal(live.effectiveRole.roleId, effort) ?? persistentRefusal(target.effectiveRole.roleId, effort);
+          if (refusal) return { error: refusal, status: 400 };
+          if (!roleEffortScale(live.effectiveRole.roleId, engine, model)?.includes(effort)) {
+            return { error: "persistent requires Codex GPT-6.3 Astra", status: 400 };
+          }
+        }
         const tierAccounts = engine === "codex" && serviceTier ? listCodexAccounts() : [];
         const offers = engine === "codex" && serviceTier ? tierOffers(tierAccounts, model, serviceTier) : null;
         // A pool offering the tier does not prove the preferred account offers it.

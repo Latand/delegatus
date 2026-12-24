@@ -6,6 +6,7 @@ export const ROLE_IDS = [
   "builder",
   "architect",
   "cleaner",
+  "deep-investigator",
   "prod-auditor",
   "deployer",
   "merger",

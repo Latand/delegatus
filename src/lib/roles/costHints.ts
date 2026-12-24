@@ -33,7 +33,7 @@ export function modelSizeClass(model: string): 1 | 2 | 3 {
   return MODEL_SIZE.find(([pattern]) => pattern.test(id))?.[1] ?? 3;
 }
 
-const EFFORT_RANK: Record<string, number> = { minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4, ultra: 4 };
+const EFFORT_RANK: Record<string, number> = { minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4, ultra: 4, persistent: 4 };
 
 /** Rank of an effort tier on the canonical order; an unknown tier counts as high. */
 export function effortRank(effort: string): number {

@@ -556,7 +556,7 @@ export async function dispatchStructuredControl(
           })()
         : undefined;
     const reconfiguration = request.action === "reconfigure"
-      ? reconfigurationFromBody(reconfigurableEngine!, request.reconfiguration ?? {}, catalogModelEfforts)
+      ? reconfigurationFromBody(reconfigurableEngine!, request.reconfiguration ?? {}, catalogModelEfforts, conversation.agentRole)
       : null;
     if (reconfiguration && !reconfiguration.value) {
       return { status: 400, body: { error: reconfiguration.error ?? "invalid configuration" } };

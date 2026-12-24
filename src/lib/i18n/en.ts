@@ -2004,6 +2004,8 @@ export const en = {
   "onboarding.agents.role.visualCritic": "Visual critic",
   "roleCopy.cleaner.name": "Cleaner",
   "roleCopy.cleaner.description": "Safely recovers a dirty checkout under a backup contract.",
+  "roleCopy.deep-investigator.name": "Deep investigator",
+  "roleCopy.deep-investigator.description": "Investigates hard bugs and performance bottlenecks using existing production metrics.",
   "roleCopy.prod-auditor.name": "Prod auditor",
   "roleCopy.prod-auditor.description": "Performs a read-only evidence-backed production investigation.",
   "roleCopy.prod-auditor.param.questions.label": "Questions",

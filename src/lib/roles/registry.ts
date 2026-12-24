@@ -1,4 +1,4 @@
-import { effortScale } from "@/lib/agent/efforts";
+import { persistentRefusal, roleEffortScale } from "@/lib/agent/efforts";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { validateLaunchModel } from "@/lib/agent/models";
@@ -204,12 +204,14 @@ export function configForParams(definition: RoleDefinition, params: RoleParamVal
 function resolveConfig(definition: RoleDefinition, params: RoleParamValues, explicit: ExplicitRoleConfig): { ok: true; value: RoleConfig } | { ok: false; error: string } {
   const config = { ...configForParams(definition, params), ...explicit };
   if (config.engine !== "claude" && config.engine !== "codex" && config.engine !== "antigravity") return { ok: false, error: "engine must be claude, codex or antigravity" };
+  const refusal = persistentRefusal(definition.id, config.effort);
+  if (refusal) return { ok: false, error: refusal };
   const locked = roleEngineRefusal(definition.id, config.engine);
   if (locked) return { ok: false, error: locked };
   const model = validateLaunchModel(config.engine, config.model);
   if ("error" in model) return { ok: false, error: model.error };
   config.model = model.model;
-  const scale = effortScale(config.engine, config.model)!;
+  const scale = roleEffortScale(definition.id, config.engine, config.model)!;
   if (!scale.includes(config.effort)) return { ok: false, error: `effort for ${config.engine} must be one of: ${scale.join(", ")}` };
   return { ok: true, value: config };
 }
@@ -239,6 +241,8 @@ export function listRoles(): RoleDefinition[] {
 
 /** Resolve a role-shaped spawn body before the route creates a CLI spec. */
 export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; confirm?: unknown; engine?: unknown; model?: unknown; effort?: unknown; project?: unknown; cwd?: unknown }): SpawnRoleResolution {
+  const refusal = persistentRefusal(body.role, body.effort);
+  if (refusal) return { ok: false, error: refusal };
   if (body.role === undefined || body.role === null || body.role === "") return { ok: true, value: null };
   if (typeof body.role !== "string") return { ok: false, error: "role must be a string" };
   const project = typeof body.project === "string" ? body.project : typeof body.cwd === "string" ? projectForCwd(body.cwd) ?? "" : "";

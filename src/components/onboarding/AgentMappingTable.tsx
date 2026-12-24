@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { replaceRoleCatalog, type RoleCatalogItem } from "@/components/DraftAgentPane";
 import { EngineMark } from "@/components/EngineMark";
 import type { AccountOption } from "@/hooks/useEngineAccounts";
-import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
+import { clampEffortToScale, roleEffortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { costClass, effortRank, tightestHeadroom, type CostClass } from "@/lib/roles/costHints";
@@ -106,7 +106,7 @@ export const MAPPING_GROUPS: readonly { id: MappingGroupId; rows: readonly RowKe
   { id: "review", rows: [{ roleId: "reviewer" }, { roleId: "reviewer", variant: "trivial" }, { roleId: "verifier" }] },
   { id: "design", rows: [{ roleId: "architect" }, { roleId: "visual-critic" }] },
   { id: "coordinate", rows: [{ roleId: "orchestrator" }] },
-  { id: "rare", rows: [{ roleId: "cleaner" }, { roleId: "prod-auditor" }, { roleId: "deployer" }, { roleId: "maintainer" }, { roleId: "merger" }, { roleId: "issue-reporter" }] },
+  { id: "rare", rows: [{ roleId: "cleaner" }, { roleId: "deep-investigator" }, { roleId: "prod-auditor" }, { roleId: "deployer" }, { roleId: "maintainer" }, { roleId: "merger" }, { roleId: "issue-reporter" }] },
 ];
 
 const GROUPS = MAPPING_GROUPS;
@@ -134,6 +134,7 @@ export function rowLabel(row: RowKey, t: TFunction): string {
     curator: "onboarding.agents.role.curator",
     maintainer: "onboarding.agents.role.maintainer",
     cleaner: "onboarding.agents.role.cleaner",
+    "deep-investigator": "roleCopy.deep-investigator.name",
     "prod-auditor": "onboarding.agents.role.prodAuditor",
     deployer: "onboarding.agents.role.deployer",
     merger: "onboarding.agents.role.merger",
@@ -468,7 +469,7 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
   onChange: (config: RoleConfig) => void;
   selectClass?: string;
 }): { engineControl: React.ReactNode; modelSelect: React.ReactNode; effortSelect: React.ReactNode } {
-  const scale = effortScale(config.engine, config.model) ?? [];
+  const scale = roleEffortScale(row.roleId, config.engine, config.model) ?? [];
   const models = modelOptions(row, config.engine, config.model);
   const modelSelect = (
     <select
@@ -526,7 +527,7 @@ function RowControls({ row, config, shipped, moved, reset, promptCustom, statuse
   const changed = !moved && shipped !== null && !sameRuntime(config, shipped);
   const status = statuses[config.engine];
   const absent = engineAbsent(status);
-  const scale = effortScale(config.engine, config.model) ?? [];
+  const scale = roleEffortScale(row.roleId, config.engine, config.model) ?? [];
   const nudge = !sameRuntime(config, shipped) && costClass(config) === "very-heavy" && effortRank(config.effort) > effortRank("high") && scale.includes("high");
   const { engineControl, modelSelect, effortSelect } = runtimeControls({ row, config, label, statuses, compact: layout !== "card", t, onChange });
   /* The state sits on its own line under the name, so the longest Ukrainian

@@ -32,6 +32,7 @@ test("fresh installs and config:null resets restore every shipped role and varia
       legatus: codex("gpt-6.1-sol", "high"),
       cleaner: codex("gpt-6.1-sol", "high"),
       curator: codex("gpt-6.1-sol", "high"),
+      "deep-investigator": codex("gpt-6.3-astra", "xhigh"),
       "prod-auditor": codex("gpt-6.1-sol", "xhigh"),
       deployer: codex("gpt-6.1-sol", "medium"),
       merger: codex("gpt-6.1-sol", "high"),
@@ -576,5 +577,17 @@ test("a settings import whose audit record cannot be stored is refused when the 
     fs.mkdirSync(path.join(state, AUDIT));
     const append = prepareImportedRoleAudit([{ id: "reviewer", override: { config: codex } }], TRANSFER_ROLE_WRITER)!;
     expect(append).toThrow(RoleAuditError);
+  });
+});
+
+test("persistent role overrides round-trip through the existing base schema", () => {
+  withStateDir("llv-investigation-", () => {
+    const config = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+    saveRoleMapping({ "deep-investigator": { config } });
+    expect(loadRoleOverrides().schemaVersion).toBe(1);
+    expect(resolveSpawnRole({ role: "deep-investigator" })).toMatchObject({ ok: true, value: { config } });
+    expect(() => saveRoleMapping({ builder: { config } })).toThrow("deep-investigator");
+    expect(() => saveRoleMapping({ reviewer: { variants: { trivial: config } } })).toThrow("deep-investigator");
+    expect(loadRoleOverrides().overrides).toEqual({ "deep-investigator": { config } });
   });
 });
