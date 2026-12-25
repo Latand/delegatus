@@ -24,7 +24,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import path from "node:path";
-import { pipelineHasPullRequest } from "@/lib/forge/resolve";
+import { indexMergeHolds, pipelineHasPullRequest } from "@/lib/forge/resolve";
 import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
@@ -1561,7 +1561,7 @@ function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
      actionable (running, needs_decision, visible drafts) stays hot. */
   const settledAt = pipeline.closedAt ?? (pipeline.state === "draft" ? pipeline.hiddenAt : null);
   if (!settledAt) return false;
-  const parsed = Date.parse(settledAt);
+  const parsed = Math.max(Date.parse(settledAt), pipeline.mergeReleasedAt ? Date.parse(pipeline.mergeReleasedAt) : 0);
   return Number.isFinite(parsed) && nowMs - parsed > SETTLED_PIPELINE_ARCHIVE_AFTER_MS;
 }
 
@@ -1572,9 +1572,12 @@ export async function archiveSettledPipelines(
   nowMs = Date.now(),
   options: { beforeCommit?: () => void } = {},
 ): Promise<number> {
+  // Retain both the lane that can release the hold and the owner that must resume.
+  const heldBy = indexMergeHolds(await selectForgePipelines("holds"));
   return withViewerOperation("pipelines.controller-read", () => pipelineStore().moveMatchingTo(
     archiveStore(),
-    (pipeline) => pipelineSettledForArchive(pipeline, nowMs),
+    pipeline => pipelineSettledForArchive(pipeline, nowMs)
+      && !((pipeline.state === "completed" || pipeline.delivery?.target.pr || pipeline.merge?.prNumber) && heldBy(pipeline)),
     options,
   ));
 }

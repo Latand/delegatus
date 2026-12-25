@@ -100,12 +100,25 @@ test("C: controller creates and links a delivery PR before advancing to review",
     expect(p.delivery?.target.pr).toBe(17);
     expect(p.cursor?.stageId).toBe("review");
     const create = f.calls.find(a => a[1] === "create")!;
+    expect(Object.hasOwn(p, "mergeHeldBy")).toBe(false);
     expect(create).toContain("--body-file"); expect(create[create.indexOf("--head") + 1]).toBe(p.branch);
     expect(create).toContain("--draft");
     expect(create[create.indexOf("--base") + 1]).toBe(p.baseBranch);
   } finally { f.close(); }
 });
 
+
+test("a lane held from creation opens a draft and keeps running through review", async () => {
+  const f = await fixture(undefined, false, true);
+  try {
+    await f.commit();
+    const p = await f.finish();
+    expect(p.mergeHeldBy).toBe("creator");
+    expect(p.cursor?.stageId).toBe("review");
+    expect(p.delivery?.target.pr).toBe(17);
+    expect(f.calls.find(args => args[1] === "create")).toContain("--draft");
+  } finally { f.close(); }
+});
 
 test("C: an existing delivery PR is discovered without another create", async () => {
   const f = await fixture();

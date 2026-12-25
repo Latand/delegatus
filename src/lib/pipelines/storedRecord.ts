@@ -421,7 +421,6 @@ function isAttempt(value: unknown, index: number): boolean {
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&
     isSpawnAdmissionBudget(attempt.spawnAdmissionBudget) &&
-    isStageCommitWait(attempt.stageCommitWait) &&
     isStageReport(attempt.report) &&
     isRetiredLaunches(attempt.retiredLaunches) &&
     isStartupOwnerWait(attempt.startupOwnerWait) &&
@@ -460,15 +459,6 @@ function isRoleMemoryDelivery(value: unknown): boolean {
   const delivery = value as Record<string, unknown>;
   return [delivery.launchId, delivery.conversationId, delivery.transcript].every(item => typeof item === "string" && item.length > 0)
     && (delivery.retryClaimId === null || typeof delivery.retryClaimId === "string" && delivery.retryClaimId.length > 0);
-}
-
-function isStageCommitWait(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const wait = value as Record<string, unknown>;
-  return typeof wait.retryAt === "string" && Number.isFinite(Date.parse(wait.retryAt))
-    && typeof wait.detail === "string" && Number.isSafeInteger(wait.failures) && Number(wait.failures) > 0
-    && (wait.lockedIndexHead === undefined || typeof wait.lockedIndexHead === "string" && /^[a-f0-9]{40}$/.test(wait.lockedIndexHead));
 }
 
 function isStartupOwnerWait(value: unknown): boolean {
@@ -1215,6 +1205,8 @@ function isPipelineShape(value: unknown): value is Pipeline {
     (pipeline.reviewPending === undefined || isReviewPending(pipeline.reviewPending)) &&
     (pipeline.reviewGrants === undefined || (Array.isArray(pipeline.reviewGrants) && pipeline.reviewGrants.every(isReviewGrant))) &&
     (pipeline.reviewAcceptances === undefined || (Array.isArray(pipeline.reviewAcceptances) && pipeline.reviewAcceptances.every(isReviewAcceptance))) &&
+    (pipeline.mergeHeldBy === undefined || pipeline.mergeHeldBy === "creator" || pipeline.mergeHeldBy === "project seat" || pipeline.mergeHeldBy === "operator") &&
+    (pipeline.mergeReleasedAt === undefined || typeof pipeline.mergeReleasedAt === "string" && Number.isFinite(Date.parse(pipeline.mergeReleasedAt))) &&
     (pipeline.merge === undefined || isPipelineMerge(pipeline.merge)) &&
     (pipeline.issueDelivery === undefined || (Array.isArray(pipeline.issueDelivery) && pipeline.issueDelivery.every(isIssueDelivery))) &&
     (pipeline.finishesTaskIds === undefined || (isStringList(pipeline.finishesTaskIds) && new Set(pipeline.finishesTaskIds).size === pipeline.finishesTaskIds.length)) &&

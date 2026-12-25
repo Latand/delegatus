@@ -183,10 +183,11 @@ export async function commitAndAdoptStageBranch(
   const source = adoption?.branch ?? checkedOut;
   const deliveryBranch = pipeline.delivery?.disposition === "owner"
     ? pipeline.delivery.target.branch.replace(/^refs\/heads\//, "") : null;
+  const retry = attempt?.artifactUnstageRetry;
+  if (retry && (adoption || checkedOut !== attempt?.report?.provenance.branch
+    || (source !== pipeline.branch && source !== deliveryBranch)))
+    return { ok: false, error: "the branch no longer matches the saved pass report" };
   const refused = (reason: string): PipelineGitResult => ({ ok: false, error: `adopting the stage branch: ${reason}` });
-  const lockedHead = attempt?.stageCommitWait?.lockedIndexHead;
-  if (lockedHead && (adoption || checkedOut !== pipeline.branch && checkedOut !== deliveryBranch))
-    return refused("the stage branch changed while waiting for the Git index");
   const names = new Set([pipeline.branch, source, ...(deliveryBranch ? [deliveryBranch] : [])]);
   const deliveryTarget = pipeline.delivery?.target;
   const exactCollision = (other: Pipeline) => other.worktreeDir === cwd
@@ -263,15 +264,15 @@ export async function commitAndAdoptStageBranch(
     });
     if (pushed) {
       if (!pushed.ok && pushed.deferred) pipeline.stateDetail = pushed.error;
-      if (pushed.ok && attempt.report) attempt.report.provenance = { ...attempt.report.provenance, head: pushed.sha };
+      if (pushed.ok && !retry && attempt.report) attempt.report.provenance = { ...attempt.report.provenance, head: pushed.sha };
       return pushed;
     }
   }
   // The proof and ordinary committer share one parent. Its existing head guard
   // also applies to clean worktrees, which otherwise accept a late foreign tip.
   const commitOwned = async (): Promise<PipelineGitResult> => {
-    // Recovery may only clean the controller paths on the original clean pass.
-    if (lockedHead) return commitPipelineStage(pipeline, stageId, false, exec, [], lockedHead);
+    // Keep the ownership checks above, but never commit edits made after the report.
+    if (retry) return commitPipelineStage(pipeline, stageId, false, exec, [], retry.head);
     const result = await commitPipelineStage(pipeline, stageId, true, exec, undefined, custodyHead, receiptFile, control);
     if (!result.ok && custodyHead !== null && result.error === `read-only stage ${stageId} created a commit`) {
       return { ...result, error: "settling the stage push: the lane head raced the attempt proof; both tips are preserved" };

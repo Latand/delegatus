@@ -49,6 +49,7 @@ Object.assign(globalThis, {
 setRuntimeUiEnabledForTests(false);
 
 const { OverviewBoard } = await import("./OverviewBoard");
+const { readFleet } = await import("./navigation/fleet");
 
 let root: Root | null = null;
 afterEach(() => {
@@ -65,7 +66,7 @@ function render(loaded: boolean): HTMLElement {
   dom.document.body.appendChild(host);
   root = createRoot(host as unknown as Element);
   flushSync(() => root!.render(
-    <OverviewBoard files={[]} projectCatalog={[]} pipelines={[]} workflows={[]} archivedProjects={new Set()} loaded={loaded} now={1_000} onSelectProject={() => {}} />,
+    <OverviewBoard files={[]} projectCatalog={[]} pipelines={[]} workflows={[]} archivedProjects={new Set()} loaded={loaded} now={1_000} fleet={readFleet([], 1_000, [])} onSelectProject={() => {}} />,
   ));
   return host as unknown as HTMLElement;
 }
@@ -78,15 +79,15 @@ for (const surface of ["desktop", "phone"] as const) {
     expect(host.textContent).not.toContain(en["overview.firstRunTitle"]);
     expect(host.textContent).not.toContain(en["common.nothingRunning"]);
     expect(host.querySelector('[aria-busy="true"]')).not.toBeNull();
-    expect(host.querySelector(phone ? '[data-skeleton="phone-kanban"]' : "[data-kanban-skeleton]")).not.toBeNull();
+    expect(host.querySelector(phone ? '[data-skeleton="phone-kanban"]' : "[data-overview-skeleton]")).not.toBeNull();
   });
 }
 
-test("desktop: the subtitle says loading, in en and uk, and the first run waits for a certified empty answer", () => {
+test("desktop: the empty columns stand under their names, in en and uk, and the first run waits for a certified empty answer", () => {
   const host = render(false);
-  expect(host.textContent).toContain(en["common.loadingCap"]);
+  expect(host.textContent).toContain(en["overview.inProgress"]);
   flushSync(() => setLocale("uk"));
-  expect(host.textContent).toContain(translate("uk", "common.loadingCap"));
+  expect(host.textContent).toContain(translate("uk", "overview.inProgress"));
   flushSync(() => root!.unmount());
   root = null;
   const answered = render(true);
@@ -107,7 +108,7 @@ test("phone: ⋯ lists Hidden tasks only once the board has answered", () => {
   dom.document.body.appendChild(host);
   root = createRoot(host as unknown as Element);
   const draw = (loaded: boolean) => flushSync(() => root!.render(
-    <OverviewBoard files={files} projectCatalog={[]} pipelines={[]} workflows={[]} archivedProjects={new Set()} loaded={loaded} now={1_000} onSelectProject={() => {}} />,
+    <OverviewBoard files={files} projectCatalog={[]} pipelines={[]} workflows={[]} archivedProjects={new Set()} loaded={loaded} now={1_000} fleet={readFleet([], 1_000, [])} onSelectProject={() => {}} />,
   ));
   const hiddenRow = () => dom.document.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-open="hidden"]');
   const openMenu = () => flushSync(() => (host.querySelector('[data-mobile2-open="menu"]') as unknown as HTMLElement).click());

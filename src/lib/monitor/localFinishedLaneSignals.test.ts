@@ -35,7 +35,7 @@ function repository(name: string) {
   return { cwd, git, write, base, tip, context };
 }
 
-const scenarios = ["unlanded", "ancestor", "squash", "batch", "later-edit", "patch-equivalent", "patch-whitespace", "partial", "merged-record", "cached-merged",
+const scenarios = ["unlanded", "merge-hold", "ancestor", "squash", "batch", "later-edit", "patch-equivalent", "patch-whitespace", "partial", "merged-record", "cached-merged",
   "lane-merge-clean", "lane-merge-resolution", "lane-merge-resolution-delivered", "dismissed-decision-then-completed",
   "cached-open", "cached-closed", "dismissed-closed-pr", "explicitly-closed", "unrelated-merged", "reused-branch", "internal-research", "internal-prototype", "comparison",
   "local-base", "missing-base", "no-common-base", "refresh-merged", "refresh-internal", "internal-with-pr", "readonly-no-pr",
@@ -174,6 +174,13 @@ test.each([...scenarios])("finished lane delivery: %s", async scenario => {
     lane = { ...finished, dismissedAt };
   }
   let observation = await gather();
+  if (scenario === "merge-hold") {
+    const signal = `local-unmerged-lane:${lane.id}`;
+    expect(observation!.signals.some(item => item.id === signal)).toBe(true);
+    lane = { ...lane, mergeHeldBy: "creator" };
+    expect((await gather())!.signals.some(item => item.id === signal)).toBe(false);
+    observation = await refreshSeatTickEvidence(observation!, rig.deps.sources!);
+  }
   if (scenario === "dismissed-closed-pr" || scenario === "dismissed-decision-then-completed") {
     const signalId = `local-unmerged-lane:${lane.id}`;
     expect(observation!.signals.find(signal => signal.id === signalId)?.episode).toBe(`main:${tip}`);
