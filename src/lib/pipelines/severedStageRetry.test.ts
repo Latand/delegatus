@@ -38,7 +38,7 @@ const { bindClaudeHostPersistence, claudeHostColumns } = await import("@/lib/run
 const { orphanWriterTree } = await import("@/lib/runtime/fixtures/orphanWriterTree");
 const { stopFixtureIdentity } = await import("@/lib/testing/fixtureProcess");
 const { startUnreapedChild } = await import("@/lib/testing/unreapedChild");
-const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
+const { createPipelineFromRequest, defaultPipelinePorts, drainStageActivations, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
 const { registerPipelineTick } = await import("./controllerSignal");
 const { hasRuntimeSwitchKill } = await import("./runtimeSwitch");
@@ -854,17 +854,23 @@ test.each(["captured", "reused pid"] as const)(
   }, 20_000,
 );
 
-test.skipIf(process.platform !== "linux").each(["next stage", "explicit stop", "runtime switch", "reused root", "old boot", "new owner"] as const)(
+test.skipIf(process.platform !== "linux").each([
+  "next stage", "explicit stop", "runtime switch", "reused root", "old boot", "old boot without root",
+  "new owner", "missing root", "new operation",
+] as const)(
   "after the stage engine exits, only its scope still holds the detached writer (%s)", async scenario => {
     const { stage, tree, target, row, blocking, exit } = await detachedStageWriter();
     const exists = fs.existsSync;
     const files = spyOn(fs, "existsSync");
     try {
       await exit();
+      const oldBoot = scenario === "old boot" || scenario === "old boot without root";
       const scope = { unit: "delegatus-agent-claude-0123456789ab.scope",
-        bootEpoch: scenario === "old boot" ? "previous-boot" : tree.engine.bootEpoch! };
+        bootEpoch: oldBoot ? "previous-boot" : tree.engine.bootEpoch! };
       const root = scenario === "reused root" ? { ...tree.tool, startIdentity: `${tree.tool.startIdentity}-previous` } : tree.engine;
-      stage.registry.upsert({ ...row(), structuredHost: { ...row().structuredHost!, process: root, exitProcess: root, scope } });
+      const missing = scenario === "missing root" || scenario === "old boot without root";
+      stage.registry.upsert({ ...row(), structuredHostOperationId: stage.launchId, structuredHost: { ...row().structuredHost!,
+        process: missing ? null : root, exitProcess: missing ? undefined : root, scope } });
       // Model systemd's transient file and collection for this unit alone.
       // Both the engine and its detached writer are real.
       const unitFile = `/run/user/${process.getuid?.()}/systemd/transient/${scope.unit}`;
@@ -879,6 +885,7 @@ test.skipIf(process.platform !== "linux").each(["next stage", "explicit stop", "
             stage.registry.upsert({ ...row(), claimEpoch: 2, claimOwner: "structured-host:replacement",
               structuredHost: { ...row().structuredHost!, writerClaimEpoch: 2 } });
           }
+          if (scenario === "new operation") stage.registry.upsert({ ...row(), structuredHostOperationId: "replacement" });
           options.authorize();
           expect(unit).toEqual(scope);
           units.push(unit.unit);
@@ -888,16 +895,23 @@ test.skipIf(process.platform !== "linux").each(["next stage", "explicit stop", "
       expect(await stopPipelineStageAgent(target, { ...probes, automatic: true })).toEqual({ outcome: "not-running" });
       expect(tree.toolAlive()).toBe(true);
       expect(units).toEqual([]);
-      if (scenario === "old boot") expect(blocking()).toBeNull();
+      if (oldBoot) expect(blocking()).toBeNull();
       else expect(blocking()).toContain(scope.unit);
       const stopped = scenario === "explicit stop" ? await stopPipelineStageAgent(target, probes)
         : scenario === "runtime switch" ? await stopPipelineStageAgent(target, { ...probes, automatic: true, endExitedScope: true })
         : await stopSettledPipelineStageWriter(target, probes);
-      const spared = scenario === "reused root" || scenario === "old boot" || scenario === "new owner";
+      const spared = scenario === "reused root" || oldBoot || scenario === "new owner"
+        || scenario === "missing root" || scenario === "new operation";
       expect(signals).toEqual([]);
       expect(units).toEqual(spared ? [] : [scope.unit]);
       expect(tree.toolAlive()).toBe(spared);
-      if (scenario === "new owner") {
+      if (scenario === "missing root" || scenario === "new operation") {
+        expect(stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining(
+          scenario === "missing root" ? "no host process" : "no longer owns") });
+        expect(blocking()).toContain(scope.unit);
+        await stopFixtureIdentity(tree.tool);
+        expect(blocking()).toBeNull();
+      } else if (scenario === "new owner") {
         expect(stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining("structured scope target changed") });
         expect(row()).toMatchObject({ claimEpoch: 2, structuredHost: { scope } });
       } else if (scenario === "reused root") {
@@ -912,6 +926,119 @@ test.skipIf(process.platform !== "linux").each(["next stage", "explicit stop", "
       await tree.stop();
     }
   }, 20_000,
+);
+
+test.skipIf(process.platform !== "linux").each(["before the stop", "with a captured writer", "during the stop"] as const)(
+  "an exited stage cannot stop a successor that resumed %s", async when => {
+    const { stage, tree, target, row, blocking, exit } = await detachedStageWriter();
+    const exists = fs.existsSync;
+    const files = spyOn(fs, "existsSync");
+    let next: Awaited<ReturnType<typeof orphanWriterTree>> | undefined;
+    try {
+      await exit();
+      next = await orphanWriterTree();
+      await stopFixtureIdentity(next.engine);
+      const successor = next;
+      const scope = { unit: "delegatus-agent-original.scope", bootEpoch: tree.engine.bootEpoch! };
+      const resumed = { unit: "delegatus-agent-resumed.scope", bootEpoch: successor.engine.bootEpoch! };
+      stage.registry.upsert({ ...row(), structuredHostOperationId: stage.launchId, structuredHost: { ...row().structuredHost!, scope } });
+      const directory = `/run/user/${process.getuid?.()}/systemd/transient/`;
+      files.mockImplementation(file => file === directory + scope.unit ? tree.toolAlive()
+        : file === directory + resumed.unit ? successor.toolAlive() : exists(file));
+      const resume = () => {
+        const request = beginLegacySpawnFixture(stage.registry, { engine: "claude", transport: "structured",
+          cwd: stage.worktreeDir, accountId: null, conversationId: stage.conversationId, purpose: "resume-successor" });
+        if (request.kind !== "created") throw new Error("resume was refused");
+        const sessionId = [8, 4, 4, 4, 12].map(size => "2".repeat(size)).join("-");
+        const key = { engine: "claude" as const, sessionId };
+        const artifactPath = path.join(path.dirname(stage.transcript), `${key.sessionId}.jsonl`);
+        fs.writeFileSync(artifactPath, "");
+        const result = stage.registry.settleSpawn(request.receipt.launchId, { ...row(), key, artifactPath,
+          structuredTerminationSurvivors: when === "with a captured writer" ? [successor.tool] : [],
+          structuredHostOperationId: request.receipt.launchId, structuredHost: { ...row().structuredHost!,
+            process: successor.engine, exitProcess: successor.engine, scope: resumed } });
+        if (result.kind !== "settled") throw new Error("resume did not settle");
+        expect(result.conversation.generations).toHaveLength(2);
+        expect(result.conversation.generations.at(-1)?.id).toBe(sessionId);
+      };
+      if (when !== "during the stop") resume();
+      const commands: string[] = [];
+      const probes: import("./engine").StageStopProbes = { client: null, termination: {
+        signal: pid => { commands.push(String(pid)); },
+        stopScope: async (unit, options) => {
+          await options.authorizeAsync?.();
+          if (when === "during the stop") resume();
+          options.authorize();
+          commands.push(unit.unit);
+        },
+      } };
+      const result = when !== "during the stop" ? await stopSettledPipelineStageWriter(target, probes)
+        : await stopPipelineStageAgent(target, probes);
+      expect(commands).toEqual([]);
+      expect(result).toMatchObject({ outcome: "failed", error: expect.stringContaining("no longer owns") });
+      expect(blocking()).toContain(scope.unit);
+      expect(tree.toolAlive()).toBe(true);
+      expect(successor.toolAlive()).toBe(true);
+      await stopFixtureIdentity(tree.tool);
+      expect(blocking()).toContain(when === "with a captured writer" ? String(successor.tool.pid) : resumed.unit);
+    } finally {
+      files.mockRestore();
+      await tree.stop();
+      await next?.stop();
+    }
+  }, 20_000,
+);
+
+test.skipIf(process.platform !== "linux").each(["dead registry row", "terminal transcript"] as const)(
+  "close keeps a failed scope stop visible despite a %s until collection", async evidence => {
+    const fixture = await passedStageWithCapturedTree([], () => async () => ({ outcome: "not-running" }));
+    const { stage, ports, rowKey, root } = fixture;
+    const exists = fs.existsSync;
+    const files = spyOn(fs, "existsSync");
+    try {
+      await stopFixtureIdentity(root);
+      await stopFixtureIdentity(fixture.helperIdentity);
+      await Promise.all([stage.child.exited, fixture.helper.exited]);
+      const entry = stage.registry.readOnlySnapshot().entries[rowKey]!;
+      const scope = { unit: "delegatus-agent-close.scope", bootEpoch: root.bootEpoch! };
+      stage.registry.upsert({ ...entry, status: "dead", structuredHostOperationId: stage.launchId,
+        structuredHost: { ...entry.structuredHost!, exitProcess: root, scope } });
+      let loaded = true;
+      const unitFile = `/run/user/${process.getuid?.()}/systemd/transient/${scope.unit}`;
+      files.mockImplementation(file => file === unitFile ? loaded : exists(file));
+      ports.stageHostResident = evidence === "dead registry row" ? defaultPipelinePorts().stageHostResident : async () => true;
+      ports.durableTurnEvidence = async () => ({ turn: "terminal", message: null, terminalProviderMessage: fixture.turnEnd });
+      let tries = 0;
+      ports.stopStageAgent = target => stopPipelineStageAgent(target, { client: null, termination: {
+        signal: () => { throw new Error("unexpected signal"); },
+        stopScope: async (unit, options) => {
+          await options.authorizeAsync?.();
+          options.authorize();
+          expect(unit).toEqual(scope);
+          if (++tries === 1) throw new Error("agent scope survived termination");
+          loaded = false;
+        },
+      } });
+      const close = async () => {
+        expect((await patchPipeline(loadPipelines()[0]!.id, { action: "close" }, ports)).error).toBeUndefined();
+        await drainStageActivations(ports);
+        return loadPipelines()[0]!;
+      };
+      const failed = await close();
+      expect(failed.closeReport?.alreadyStopped).toEqual([]);
+      expect(failed.closeReport?.stillRunning).toHaveLength(1);
+      expect(failed.stateDetail).toContain("agent scope survived termination");
+      expect(ports.stageHostTreeStillRunning!([stage.conversationId])).toContain(scope.unit);
+      const confirmed = await close();
+      expect(tries).toBe(2);
+      expect(confirmed.closeReport?.stopped).toHaveLength(1);
+      expect(confirmed.closeReport?.stillRunning).toEqual([]);
+      expect(ports.stageHostTreeStillRunning!([stage.conversationId])).toBeNull();
+    } finally {
+      files.mockRestore();
+      await fixture.cleanup();
+    }
+  }, 30_000,
 );
 
 /* #2790: the launch itself is the last fence. A replacement reserved by a

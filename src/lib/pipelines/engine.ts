@@ -1332,7 +1332,8 @@ function exitedEngineScope(entry: AgentRegistryEntry | undefined): string | null
   const host = entry?.structuredHost;
   if (process.platform !== "linux" || !process.getuid || (!host?.scope && !host?.memory?.unit)) return null;
   const root = host.process ?? host.exitProcess;
-  if (!root || processIdentityMayRun(root)) return null;
+  // A missing root prevents signalling, but cannot prove the unit is empty.
+  if (root && processIdentityMayRun(root)) return null;
   let scope;
   try { scope = recordedAgentScope(host); } catch { return null; }
   if (!scope?.bootEpoch || scope.bootEpoch !== systemBootEpoch()) return null;
@@ -1351,7 +1352,9 @@ export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefin
     return `its engine process ${engine.pid} is still running with no stream`;
   }
   const scope = exitedEngineScope(entry);
-  if (scope) return `its exited engine left processes running in ${scope}`;
+  if (scope) return entry.structuredHost?.process || entry.structuredHost?.exitProcess
+    ? `its exited engine left processes running in ${scope}`
+    : `its scope ${scope} is still loaded without a recorded host process identity`;
   return null;
 }
 
@@ -1856,7 +1859,7 @@ export async function stopSettledPipelineStageWriter(
     if (!probe) return { outcome: "not-running" };
     if (!probe.resident()) {
       return probe.exitedScope()
-        ? await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true })
+        ? await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true }, probes.observationGuard)
         : { outcome: "not-running" };
     }
     const registry = agentRegistry();
@@ -1963,7 +1966,9 @@ async function stopStageHostByRecordedIdentity(
   if (!target.launchId) {
     return refused("unresolved ownership: the attempt records no launch identity, so the host cannot be bound to a Viewer launch");
   }
-  const receipt = registry.readOnlySnapshot().receipts[target.launchId] ?? null;
+  const { launchId, agentPath } = target;
+  const snapshot = registry.readOnlySnapshot();
+  const receipt = snapshot.receipts[launchId] ?? null;
   if (!receipt) {
     return refused(`unresolved ownership: no launch receipt exists for launch ${target.launchId}`);
   }
@@ -1976,12 +1981,18 @@ async function stopStageHostByRecordedIdentity(
     return refused(`${built.error}; ${generation}`);
   }
   const { ref } = built;
+  // A resumed conversation can have a different launch and scope. Check this
+  // even when a captured survivor also led us down the identity path.
+  const scope = recordedAgentScope(snapshot.entries[sessionKeyId(probe.key)]?.structuredHost);
   /* Asked now, and again by the termination after each await and before each
      signal: the row must still name this exact process as this conversation's
      current host, and the conversation must not hold an orchestrator seat. */
   const authorize = (): { status: 403 | 409; error: string } | null => {
     const changed = observationGuard?.();
     if (changed) return changed;
+    if (scope && (ref.conversationId !== probe.conversationId || agentPath !== probe.transcriptPath || !probe.launchMatches(launchId))) {
+      return { status: 409, error: "the stage launch no longer owns the recorded scope" };
+    }
     const current = structuredHostKillRefFromRegistry(probe.key);
     if (!current.ok) return { status: 409, error: `authority lost before signalling: ${current.error}` };
     if (current.ref.pid !== ref.pid
@@ -18993,6 +19004,15 @@ async function stopCloseHost(candidate: StageHostCandidate, close: PipelineClose
   if (unresolved) {
     close.stillRunning.push({ ...target, error: unresolved });
     return;
+  }
+  // Neither a dead stream nor a terminal turn proves a detached writer exited.
+  if (result.outcome === "failed" || result.outcome === "not-running") {
+    const conversation = target.conversationId ?? (target.agentPath && ports.conversationIdForPath(target.agentPath));
+    const running = conversation && ports.stageHostTreeStillRunning?.([conversation]);
+    if (running) {
+      close.stillRunning.push({ ...target, error: result.outcome === "failed" ? `${result.error}; ${running}` : running });
+      return;
+    }
   }
   if (result.outcome === "stopped") {
     close.stopped.push(target);
