@@ -3496,7 +3496,7 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
         state: "handoff",
         error: null,
         at,
-      }], at);
+      }], at, { legatusProject: assertServiceTask && task?.project });
       if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
       return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
     });

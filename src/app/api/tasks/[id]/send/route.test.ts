@@ -136,7 +136,7 @@ test("one authorized task fan-out records one durable operator gesture across re
 
 /* docs/design/linked-installs.md M.4 seam 3: handing a task to agents is
    work on it, so only the machine the task names does it. */
-test("a task another linked machine runs is refused before any delivery; its own machine delivers", async () => {
+test("a task another linked machine runs, and a Legatus task, are refused before any delivery; its own machine delivers", async () => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "llv-task-send-elsewhere-"));
   const prior = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = state;
@@ -173,6 +173,16 @@ test("a task another linked machine runs is refused before any delivery; its own
     expect(deliveries).toBe(0);
     writeSelf(peer);
     expect((await send()).status).toBe(200);
+    // A service task's text goes to nobody, whatever machine it names.
+    const delivered = deliveries;
+    task.project = "legatus:fixture";
+    const service = await send();
+    expect(service.status).toBe(403);
+    const body = await service.text();
+    expect(JSON.parse(body)).toMatchObject({ code: "TASK_PROJECT_REFUSED" });
+    expect(body).not.toContain(task.text);
+    expect(deliveries).toBe(delivered);
+    task.project = "project-fixture";
     expect(deliveries).toBe(1);
   } finally {
     if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior;

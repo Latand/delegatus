@@ -3,6 +3,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { NextRequest } from "next/server";
 
 import type { Pipeline } from "@/lib/pipelines/types";
+import { applyAssignmentPatches, removeAssignment } from "@/lib/tasks/commands";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { DELETE, PATCH, POST } from "./route";
@@ -144,4 +145,35 @@ test("PATCH dismisses a launch its own failure already marked failed, and clears
   expect(response.status).toBe(200);
   expect(tasks[0]).toMatchObject({ status: "inbox", assignments: [{ state: "failed", error: "launch did not start (dismissed)" }] });
   expect(cleared).toEqual([expect.objectContaining({ launchId: "launch-ghost", conversationId: "conversation_ghost" })]);
+});
+
+test("a Legatus task is refused through every ordinary assignment write, before a pipeline or a response", async () => {
+  const task = ghostTask({ project: "legatus:fixture", text: "Service reminder" });
+  let writes = 0, bindings = 0, cleared = 0;
+  const mutateTasks = (mutator: (current: BoardTask[]) => { tasks?: BoardTask[]; result: unknown }) => {
+    const mutation = mutator([task]);
+    if (mutation.tasks) writes++;
+    return mutation.result;
+  };
+  const request = (method: string, body: unknown) => new NextRequest("http://127.0.0.1/api/tasks/ghost/assignment", {
+    method, headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const context = { params: Promise.resolve({ id: task.id }) };
+  const attached = await POST.withDependencies(request("POST", { path: "/sessions/builder.jsonl" }), context, {
+    loadTasks: () => [task], mutateTasks,
+    spawnParamsForPath: () => ({ repoDir: "/repo", engine: "codex" as const, model: null, effort: null, srcPath: "/sessions/builder.jsonl" }),
+    ensureTaskPipelineForAssignment: async () => { bindings++; return { pipeline: { id: "pipeline-test" } as Pipeline }; },
+  } as unknown as Parameters<typeof POST.withDependencies>[2]);
+  const dismissed = await PATCH.withDependencies(request("PATCH", { launchId: task.assignments[0]!.launchId, dismiss: "launch-did-not-start" }), context, {
+    mutateTasks, transcriptExists: () => false, linkedPipeline: () => false, clearAttention: async () => { cleared++; },
+  } as unknown as Parameters<typeof PATCH.withDependencies>[2]);
+  for (const response of [attached, dismissed]) {
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(await response.json())).not.toContain("Service reminder");
+  }
+  expect({ writes, bindings, cleared }).toEqual({ writes: 0, bindings: 0, cleared: 0 });
+  // An unmatched handle used to answer with the whole task.
+  expect(removeAssignment([task], task.id, { path: "/sessions/unrelated.jsonl" })).toMatchObject({ ok: false, status: 403, code: "TASK_PROJECT_REFUSED" });
+  expect(applyAssignmentPatches([task], task.id, [], undefined, { legatusProject: "legatus:other" })).toMatchObject({ ok: false, status: 403 });
+  expect(applyAssignmentPatches([task], task.id, [], undefined, { legatusProject: task.project }).ok).toBe(true);
 });

@@ -14,7 +14,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { listFiles } from "@/lib/scanner";
 import { attachmentPath } from "@/lib/tasks/attachments";
 import { runsElsewhere } from "@/lib/links/linked";
-import { applyAssignmentPatches } from "@/lib/tasks/commands";
+import { applyAssignmentPatches, legatusTaskRefusal } from "@/lib/tasks/commands";
 import { isoNow, taskDeliveryText } from "@/lib/tasks/helpers";
 import { assembleSendResults, type TaskSendTargetOutcome } from "@/lib/tasks/send";
 import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
@@ -87,6 +87,8 @@ async function postTaskSend(
   const { id } = await ctx.params;
   const task = dependencies.loadTasks().find((item) => item.id === id);
   if (!task) return NextResponse.json({ error: "task not found" }, { status: 404 });
+  const service = legatusTaskRefusal(task);
+  if (service) return NextResponse.json({ error: service.error, code: service.code }, { status: service.status });
   /* Handing a task to agents is work on it: only the machine it names does
      that (docs/design/linked-installs.md M.4 seam 3). */
   const elsewhere = runsElsewhere(task);

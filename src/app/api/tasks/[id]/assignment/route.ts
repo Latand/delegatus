@@ -11,7 +11,7 @@ import { loadPipelinesForProjection } from "@/lib/pipelines/store";
 import type { TaskPipelineSpawnParams } from "@/lib/pipelines/taskBinding";
 import { taskForResponse } from "@/lib/prototypeReview/read";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { applyAssignmentPatches, assignmentRefFromBody, dismissUnstartedLaunch, removeAssignment, type AssignmentPatch } from "@/lib/tasks/commands";
+import { applyAssignmentPatches, assignmentRefFromBody, dismissUnstartedLaunch, legatusTaskRefusal, removeAssignment, type AssignmentPatch } from "@/lib/tasks/commands";
 import { isoNow } from "@/lib/tasks/helpers";
 import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -85,6 +85,8 @@ async function postAssignment(
   const { id } = await ctx.params;
   const task = dependencies.loadTasks().find((candidate) => candidate.id === id);
   if (!task) return NextResponse.json({ error: "task not found" }, { status: 404 });
+  const service = legatusTaskRefusal(task);
+  if (service) return NextResponse.json({ error: service.error, code: service.code }, { status: service.status });
   const existingAssignment = task.assignments.some((assignment) => assignment.path === path);
   if (!existingAssignment) {
     const spawnParams = dependencies.spawnParamsForPath(path);

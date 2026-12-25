@@ -708,7 +708,8 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
-  if (isLegatusProject(task.project) && task.project !== options.legatusProject) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
+  const service = legatusTaskRefusal(task, options.legatusProject);
+  if (service) return service;
   if (input.status === "done" && task.status !== "done" && hasUndeliveredDecision(task)) {
     const error = new TaskDecisionUndeliveredError();
     return { ok: false, status: error.status, code: error.code, field: "status", error: error.message };
@@ -999,6 +1000,14 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   return { ok: true, tasks, task: updated, ...(notes.length ? { notes } : {}) };
 }
 
+/** A service task answers only to a caller that proved it holds the current
+ * Legatus seat and names its project. The key decides alone, so switching
+ * Legatus off opens nothing. */
+export function legatusTaskRefusal(task: Pick<BoardTask, "project">, legatusProject?: string): (TaskRefusal & { code: "TASK_PROJECT_REFUSED" }) | null {
+  return isLegatusProject(task.project) && task.project !== legatusProject
+    ? { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" } : null;
+}
+
 export interface MembershipDeps {
   now?: () => string;
   id?: () => string;
@@ -1090,6 +1099,8 @@ export function removeAssignment(existing: BoardTask[], id: string, handle: stri
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const ref: AssignmentRef = typeof handle === "string" ? { path: handle } : handle;
   const task = existing[index]!;
+  const service = legatusTaskRefusal(task);
+  if (service) return service;
   const assignments = task.assignments.filter((assignment) => !assignmentMatchesRef(assignment, ref));
   if (assignments.length === task.assignments.length) return { ok: true, tasks: existing, task };
   const removed = task.assignments.filter((assignment) => assignmentMatchesRef(assignment, ref));
@@ -1115,6 +1126,8 @@ export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: A
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   if (ref.launchId == null && ref.conversationId == null) return { ok: false, error: "launchId or conversationId is required", status: 400 };
   const task = existing[index]!;
+  const service = legatusTaskRefusal(task);
+  if (service) return service;
   let matched = false;
   const assignments = task.assignments.map((assignment) => {
     /* A launch that failed on its own is already a failed row carrying its
@@ -1189,10 +1202,13 @@ export function applyAssignmentPatches(
   id: string,
   patches: AssignmentPatch[],
   now = isoNow(),
+  options: { legatusProject?: string } = {},
 ): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
+  const service = legatusTaskRefusal(task, options.legatusProject);
+  if (service) return service;
   const assignments = mergeAssignments(task.assignments, patches);
   const hasOwner = assignments.some(
     (assignment) => assignment.state === "delivered" || assignment.state === "spawning" || assignment.state === "handoff" || assignment.state === "linked",
