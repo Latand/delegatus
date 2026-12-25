@@ -1554,10 +1554,17 @@ if (WORKSPACES) {
 const serverFetch = window.fetch.bind(window);
 const firstLinks = new URLSearchParams(location.search).get("first-links");
 const dashboardRead = firstLinks && new Promise<void>(resolve => Object.assign(window, { releaseDashboard: resolve }));
+const savedList = WORKSPACE_PARAMS.has("saved-list");
 const savedBoard = firstLinks === "saved" ? {
-  files: [], flows: [], pipelines: [],
+  files: savedList ? kanbanFiles.slice(0, 1) : [], flows: [], pipelines: [],
+  ...(savedList ? { projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }] } : {}),
   tasks: (kanbanTasks as import("@/lib/tasks/types").BoardTask[]).filter(task => task.id.startsWith("t-plain-")),
 } : null;
+if (savedBoard && savedList) {
+  board.prefs.viewMode = "list";
+  kanbanTasks.splice(0, kanbanTasks.length, ...savedBoard.tasks.map(task =>
+    task.id === "t-plain-inbox-0" ? kanbanTask("t-new", "inbox", "Review the latest ledger") : task));
+}
 let agentEvidence: Promise<{ feed: string; provenance: unknown }> | null = null;
 const deliveredAgentEvidence = () => agentEvidence ??= serverFetch("/evidence/agent-message-label")
   .then((response) => response.json() as Promise<{ feed: string; provenance: unknown }>);

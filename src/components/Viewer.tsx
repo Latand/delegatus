@@ -2148,13 +2148,13 @@ function ViewerApp() {
         ) : (
           <ProjectDashboard
             onFirstScreen={opening ? finishOpening : undefined}
-            openingFiles={opening?.files}
+            opening={opening}
             files={dashboardFiles}
             flows={flows}
-            pipelines={opening?.pipelines ?? pipelines}
+            pipelines={pipelines}
             pipelinesError={pipelinesError}
             workflows={workflows}
-            tasks={opening?.tasks ?? tasks}
+            tasks={tasks}
             conversationAliases={conversationAliases}
             projectCatalog={projectCatalog}
             projectName={projectDisplayNames[dashboardProject]}

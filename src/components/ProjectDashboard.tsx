@@ -141,7 +141,7 @@ const NO_READING_PATHS: readonly string[] = [];
 const EMPTY_LAUNCHED: ReadonlyMap<string, FileEntry> = new Map();
 
 interface Props {
-  openingFiles?: FileEntry[];
+  opening?: Pick<Props, "files" | "pipelines" | "tasks"> | null;
   onFirstScreen?: () => void;
   files: FileEntry[];
   flows: Flow[];
@@ -369,13 +369,13 @@ function EmptyProjectLeaf({
 
 function ProjectDashboardView({
   onFirstScreen,
-  openingFiles,
+  opening: savedColumn,
   files: catalogFiles,
   flows: rawFlows,
-  pipelines: rawPipelines,
+  pipelines: catalogPipelines,
   pipelinesError,
   workflows,
-  tasks,
+  tasks: catalogTasks,
   conversationAliases,
   projectCatalog: projectCatalogEntries = [],
   projectName: providedProjectName,
@@ -468,9 +468,6 @@ function ProjectDashboardView({
      which is a sibling of this dashboard and reads for itself, shares this
      one poll, because the poll belongs to the project and cwd rather than to
      a mount (`useOrchestratorSeat`). One request per interval per tab. */
-  // The seat above always reads the complete project, even while the phone
-  // is laying out only the conversations on its opening cards.
-  const files = openingFiles ?? catalogFiles;
   const desktopSeatRead = useOrchestratorSeat(isMobile ? null : project, projectCwd);
   const inlineCatalog = useMobileInlineCatalog(project, isMobile && (loaded || cached));
   /* The header never shows the canonical key (#2071): the live name, then the
@@ -487,6 +484,20 @@ function ProjectDashboardView({
      that, a neutral ellipsis rather than a verdict. */
   const projectName = knownProjectName ?? (loaded ? t("dash.projectUnnamed") : "…");
   const projectTitleNode = knownProjectName ?? (loaded ? projectName : <TitleSkeleton />);
+  /* The board arrangement (which windows, hidden/expanded, view mode, task
+     panel) now lives in the shared server store, synced across devices, with a
+     one-time seed from the old per-browser localStorage (#38). Reads stay
+     optimistic — a local edit shows at once, then PATCHes. */
+  const board = useBoardState(project);
+  // Only the bare board can use a partial model. Sheets keep the board on
+  // the navigation stack, and the saved list never mounts MobileKanban.
+  const opening = board.prefs.viewMode !== "list" && !mobileNavState.sheet ? savedColumn : null;
+  const files = opening?.files ?? catalogFiles;
+  const rawPipelines = opening?.pipelines ?? catalogPipelines;
+  const tasks = opening?.tasks ?? catalogTasks;
+  useEffect(() => {
+    if (!opening) onFirstScreen?.();
+  }, [opening, onFirstScreen]);
   /* Durable flow/pipeline records freeze member transcript paths at launch; an
      account migration rotates a conversation onto a new path and every
      projection that string-matches the frozen one (halos, decks, claiming,
@@ -510,11 +521,6 @@ function ProjectDashboardView({
   /* Its own gate: placement and navigation are separate edges and one must
      never consume the other's nonce. */
   const placeEdge = useRef(createFocusEdgeGate());
-  /* The board arrangement (which windows, hidden/expanded, view mode, task
-     panel) now lives in the shared server store, synced across devices, with a
-     one-time seed from the old per-browser localStorage (#38). Reads stay
-     optimistic — a local edit shows at once, then PATCHes. */
-  const board = useBoardState(project);
   /* Gate the board's real content on the settled state (#172): hold a skeleton
      until the scan and the persisted board arrangement have both loaded, so the
      first painted board already reflects closes, worker-stack collapse and caps
@@ -2526,7 +2532,7 @@ function ProjectDashboardView({
                    column at a time. The orchestrator card stays above the
                    tabs and the dock below until the dock takes both (§3.6). */
                 <MobileKanban
-                  onFirstScreen={onFirstScreen}
+                  onFirstScreen={opening ? onFirstScreen : undefined}
                   layout={pipelineLayout}
                   project={project}
                   groups={layoutGroups}
