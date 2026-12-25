@@ -687,10 +687,15 @@ for (const wait of ["restart-check", "registration"]) {
         setSystemTime(ADMITTED + 100 * index);
         expect(await active.send(key, spawn, key)).toMatchObject({ ok: true, outcome: "held" });
       }
+      const first = active.operationFor("first")!;
+      const before = active.progress.get(first)!.attempt;
       for (let pass = 1; pass <= 13; pass++) {
         setSystemTime(ADMITTED + pass * 5_000);
         await active.drainHeld(spawn);
       }
+      expect(active.progress.get(first)?.attempt).toBe(before);
+      const reservations = Object.values(active.registry.snapshot().heldDeliveries);
+      expect(reservations.find(item => item.command.operationId === first)?.attempts).toBe(0);
       for (const key of ["first", "second"]) {
         const id = active.operationFor(key)!;
         expect(active.journal.operationResult(id)).toBeNull();

@@ -1111,6 +1111,7 @@ function heldDrainProgress(
   const operationId = request.command?.operationId ?? request.deliveryId;
   let delivery: HeldDelivery | null | undefined;
   let attempted = false;
+  let charged: DeliveryProgressRecord | null = null;
   let written: DeliveryProgressRecord | null = null;
   /** Asked at each write, since a queue may list the operation meanwhile. */
   const queueLeads = (): boolean => {
@@ -1131,10 +1132,22 @@ function heldDrainProgress(
     if (!delivery) return;
     const counts = !attempted && !request.reconcileUncertain;
     written = recordWait(progress, registry, delivery, { reason, detail, ...(counts ? { attempted: true } : {}), ...(sinceMs !== undefined ? { sinceMs } : {}) });
+    if (counts) charged = written;
     attempted = true;
   };
   return {
     wait,
+    /** The journal queue inherits the progress counter after admission.
+        A pre-dispatch wait must leave its recovery budget intact too. */
+    deferred(outcome: HeldForRetry) {
+      if (outcome.refundAttempt && !request.reconcileUncertain) {
+        if (written && !stillOwnsRecord(progress, operationId, written)) return;
+        if (charged) progress?.releaseRecoveryAttempt?.(operationId, charged.attempt, charged.executorId);
+        // A fast registration check may have made no note yet.
+        attempted = true;
+      }
+      wait(outcome.waitReason ?? "awaiting-host", outcome.cause);
+    },
     /** A read the attempt waits on before its first recorded step. It stays
         off the record while it answers within the stall bound, as the queue's
         own reads do, so a pass does not restart the phase the send already
@@ -1204,7 +1217,7 @@ export async function deliverHeldStructuredMessage(
   const outcome = await deliverHeldAttempt(request, dependencies, registry, progress);
   if (typeof outcome === "object" && outcome) {
     if (outcome.outcome === "rejected") progress.rejected(outcome.cause);
-    else progress.wait(outcome.waitReason ?? "awaiting-host", outcome.cause);
+    else progress.deferred(outcome);
   }
   return outcome;
 }
