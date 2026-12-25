@@ -1,4 +1,5 @@
 import { fingerprint } from "@/lib/fingerprint";
+import type { WorkspacesView } from "@/lib/team/contract";
 
 /**
  * Whose catalog an `/api/files` answer is. The server stamps every answer with
@@ -34,6 +35,17 @@ export function memberAuthoritySignature(member: MemberAuthority): string {
       .sort((left, right) => byCodeUnits(left[0], right[0])),
     member.reach,
   ]);
+}
+
+/** The reader one `GET /api/team/workspaces` answer names, with the projects it
+    names for them: one answer, so its two halves can never be about two
+    members. Null when it names nobody. `role` is a later word about the same
+    member's role. */
+export function workspacesAuthority(view: WorkspacesView, role?: string): { owner: string; signature: string } | null {
+  if (view.mode === "solo") return { owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY };
+  if (!view.reader) return null;
+  return { owner: view.reader.id, signature: memberAuthoritySignature({ memberId: view.reader.id, role: role ?? view.reader.role, canManage: view.canManage,
+    managedWorkspaceIds: view.managedWorkspaceIds ?? [], workspaces: view.workspaces, reach: view.reach ?? "" }) };
 }
 
 /** The header's value. The owner stands in it in full, so two members can

@@ -7,6 +7,7 @@ import { createPortal } from "react-dom";
 
 import { ArrowDown, ChevronUp } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import type { LogTailState } from "@/hooks/useLogTail";
 import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
 import { registerLiveFeed } from "@/lib/chime";
@@ -43,7 +44,7 @@ import { orderedConversationTail } from "./conversation/tailOrder";
 import { DeputyBlock, SeatSpeakerLine } from "./conversation/DeputyBlock";
 import { interleaveDeputyBlocks, placeDeputyBlocks, resumedSeatRows } from "./conversation/deputyPlacement";
 import { useSeatDeputies } from "./orchestrator/seatDeputies";
-import { transcriptInstant } from "./feed/transcriptOrder";
+import { messageInstant, transcriptInstant } from "./feed/transcriptOrder";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import {
   publishTranscriptEchoes,
@@ -75,7 +76,7 @@ import { DiagramFrameScope } from "./feed/visual/diagramScope";
 import { openedIn } from "./feed/timeline/Timeline";
 import { stickHeadsNearTop } from "./feed/timeline/stuckHeads";
 import { TimelineRow } from "./feed/timeline/TimelineRow";
-import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
+import { FileGrantContext, LocalFilesContext, useConversationFileGrant } from "./feed/fileGrant";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
 import { useConversationGallery } from "./feed/imageGallery";
 import { GalleryOwnerProvider, ImageGalleryProvider } from "./feed/Lightbox";
@@ -139,6 +140,7 @@ function timelineSource(row: ConversationRow): FeedSource {
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
+      sentAt: row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -343,6 +345,29 @@ interface Props {
       While the pane's composer is on screen the navigator draws in the
       composer's own bottom row instead, and the slot stays empty. */
   stepsMount?: HTMLElement | null;
+  /** The lines to draw, for a conversation that is no file of this machine (a
+      cloud stage's). `file` then only describes it: no file is tailed, no
+      authorship, runtime session or deputy is looked up for it, and no path in
+      it opens a file here. */
+  tail?: LogTailState;
+  /** The supplied lines are only as of an earlier read, and what came after is
+      not known: the feed then says nothing about what happens now. */
+  stale?: boolean;
+  /** Why supplied lines are late, refused or silent: one line of the feed, at
+      its end, or at its start when it is about the earlier ones. */
+  notice?: FeedNotice | null;
+}
+
+export interface FeedNotice { kind: string; words: string; at: "start" | "end" }
+
+/* One polite line: a reader hears that steps are late once, not on every try.
+   The live region stands whether or not it has anything to say. */
+function SuppliedNotice({ notice, at }: { notice: FeedNotice | null; at: FeedNotice["at"] }) {
+  return (
+    <div role="status" aria-live="polite">
+      {notice?.at === at ? <div data-feed-notice={notice.kind}><Point tone="small"><div className="tl-line"><span className="tl-whole">{notice.words}</span></div></Point></div> : null}
+    </div>
+  );
 }
 
 /* The band at the feed's foot kept clear while the way back floats there: the
@@ -355,7 +380,7 @@ const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px
 const FEED_AWAY: CSSProperties = { overflowAnchor: "none", scrollPaddingBottom: JUMP_FADE_PX, maskImage: JUMP_FADE, WebkitMaskImage: JUMP_FADE };
 const FEED_AT_TAIL: CSSProperties = { overflowAnchor: "none" };
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null }: Props) {
+export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: Props) {
   const phone = useIsMobile();
   /* Off-screen rows skip layout and paint (`.feed-cv`) everywhere but the
      phone. The conversation window is `compact` on the phone too, so the
@@ -372,7 +397,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      flush, and retire the moment their real bubble lands. */
   const outbox = useOutbox(memoryKey ?? "");
   const assistantClaims = useCanonicalAssistantClaims(memoryKey ?? "");
-  const polledDeputies = useSeatDeputies(file?.conversationId ?? null);
+  const polledDeputies = useSeatDeputies(suppliedTail ? null : file?.conversationId ?? null);
   const deputies = deputiesProp ?? polledDeputies;
   /* Launch/delivery facts of the launch that created this conversation, or of
      the launch that is still becoming it (issue #569) — the same chips either
@@ -438,8 +463,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      artifact-only lookup would miss the live host and drop the first deltas; the
      transcript path stays a fallback for subagents that carry no bus id. */
   const runtimeSession = useRuntimeSessionForConversation(
-    file?.conversationId ?? null,
-    file?.path ?? null,
+    suppliedTail ? null : file?.conversationId ?? null,
+    suppliedTail ? null : file?.path ?? null,
   )?.session ?? null;
   const runtimeLiveTurn = runtimeSession?.liveTurn ?? null;
   /* Liveness for the in-flight exemption (issue #674 review): a `streaming`
@@ -450,7 +475,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   /* The scroll magnet lives per feed instance, so each column remembers its
      own state across polls: glued to the live tail, or released by the user.
      A remount inherits the transcript's remembered state. */
-  const [magnet, setMagnetState] = useState(() => (memoryKey ? (scrollMemory.get(memoryKey)?.magnet ?? follow) : follow));
+  /* Supplied lines are held nowhere once their window closes, so there is no
+     place in them to come back to: such a feed opens where `follow` says. */
+  const scrollKey = suppliedTail ? null : memoryKey;
+  const [magnet, setMagnetState] = useState(() => (scrollKey ? (scrollMemory.get(scrollKey)?.magnet ?? follow) : follow));
   /* The transcript the tail reads (issue #1100): while the board still
      projects the launch placeholder `spawn:<launchId>` — a path nothing can
      read — the matching runtime session already names the canonical artifact
@@ -473,11 +501,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const tailPath = tailFile?.path ?? null;
   /* Released reader must never lose lines above the viewport: the tail cap
      applies only while the magnet holds the bottom in view anyway. */
-  const tail = logFeedDependencies().useLogTail(
-    tailFile,
+  const fileTail = logFeedDependencies().useLogTail(
+    suppliedTail ? null : tailFile,
     paused,
     magnet ? (compact ? TAIL_CAP : FOCUS_CAP) : 0,
   );
+  const tail = suppliedTail ?? fileTail;
   const scroller = useRef<HTMLDivElement | null>(null);
   const readerAnchor = useRef<ReaderAnchor | null>(null);
   /* Where the feed's own anchor write left the scroll offset. The first scroll
@@ -583,9 +612,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
          that is still landing, or waiting for older history, is over. */
       releaseOwnStep.current();
     }
-    if (memoryKey) {
-      const remembered = scrollMemory.get(memoryKey);
-      rememberScroll(memoryKey, {
+    if (scrollKey) {
+      const remembered = scrollMemory.get(scrollKey);
+      rememberScroll(scrollKey, {
         magnet: value,
         fromBottom: remembered?.fromBottom ?? 0,
         anchor: value ? null : (remembered?.anchor ?? null),
@@ -658,7 +687,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     }
     gestureRestPending.current = false;
     readerAnchor.current = readerAnchorAt(el, `${memoryKey}\0${tailPath}`);
-    if (memoryKey && tailPath) rememberScroll(memoryKey, {
+    if (scrollKey && tailPath) rememberScroll(scrollKey, {
       magnet: false,
       fromBottom: distanceFromBottom(el),
       anchor: viewportAnchor(el, tailPath),
@@ -796,14 +825,14 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   }, [tailPath, initialCount, firstPaintCount, rampVisibleTo]);
   /* Same instance, new transcript: pick up that transcript's remembered state. */
   useEffect(() => {
-    if (!memoryKey) return;
-    const remembered = scrollMemory.get(memoryKey)?.magnet ?? follow;
+    if (!scrollKey) return;
+    const remembered = scrollMemory.get(scrollKey)?.magnet ?? follow;
     if (remembered !== magnetRef.current) {
       magnetRef.current = remembered;
        
       setMagnetState(remembered);
     }
-  }, [tailPath, memoryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tailPath, scrollKey]); // eslint-disable-line react-hooks/exhaustive-deps
   /* External Follow transitions from the focus header drive the same magnet.
      A compact pane's constant true value leaves remount memory authoritative. */
   useEffect(() => {
@@ -858,20 +887,23 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      earlier comes back with its parse intact — taken from the pool here, given
      back when the key changes or the feed unmounts — so a switch paints the
      previous rows without re-parsing the retained window. The key is exactly
-     the parse configuration above; a session is owned by one mount at a time. */
+     the parse configuration above; a session is owned by one mount at a time.
+     Supplied lines have no such second visit: their session goes with the
+     mount, and the pool keeps its places for transcripts of this machine. */
+  const pooled = !suppliedTail;
   const sessionKey = file && tailPath ? [tailPath, file.engine, file.fmt, showSvc ? "1" : "0", lf, locale].join("\u0000") : null;
   const session: FeedSession | null = useMemo(
     () => (file && sessionKey
-      ? takeFeedSession(sessionKey) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })
+      ? (pooled ? takeFeedSession(sessionKey) : null) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })
       : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessionKey],
+    [sessionKey, pooled],
   );
   useEffect(() => {
-    if (!sessionKey || !session) return;
+    if (!sessionKey || !session || !pooled) return;
     claimFeedSession(sessionKey, session);
     return () => releaseFeedSession(sessionKey, session);
-  }, [sessionKey, session]);
+  }, [sessionKey, session, pooled]);
   const canonicalFeed = useMemo(
     () => session?.feed(tail.lines, tail.linesStart) ?? EMPTY_FEED,
     [session, tail.lines, tail.linesStart],
@@ -905,7 +937,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     [outbox],
   );
   const provenanceLookup = useDeliveredMessageProvenance(
-    file?.engine === "claude" || file?.engine === "codex" ? tailPath : null,
+    !suppliedTail && (file?.engine === "claude" || file?.engine === "codex") ? tailPath : null,
     unsplitFeed.items,
     awaitingSubmissions,
   );
@@ -1039,7 +1071,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     let initializedRestore = false;
     if (tailPath && len && restoreInitializedPathRef.current !== tailPath) {
       restoreInitializedPathRef.current = tailPath;
-      const remembered = memoryKey ? scrollMemory.get(memoryKey) : undefined;
+      const remembered = scrollKey ? scrollMemory.get(scrollKey) : undefined;
       pendingRestoreRef.current = !magnet && remembered && (remembered.fromBottom > 0 || remembered.anchor)
         ? { path: tailPath, ...remembered, applied: false }
         : null;
@@ -1563,6 +1595,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
       const at = "ts" in item ? timestampMilliseconds(item.ts) : null;
+      const sentAt = messageInstant(record);
       if (holdsMandate && heldCard && item === firstMandateRecord) return [{ kind: "item", key, anchorKey, record, item: heldCard } as ConversationRow];
       if (item.kind === "sysmsg" && item.deliveredMessage?.engineMessageId
         && withheldNativeRecords.has(item.deliveredMessage.engineMessageId)) return [];
@@ -1620,6 +1653,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             entry: boundEntry,
             canonical: {
               at,
+              sentAt,
               text: canonicalText,
               selectedContext: provenanceLookup.forItem(item)?.selectedContext
                 ?? boundEntry.selectedContext
@@ -1639,7 +1673,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             anchorKey: null,
             src,
             entry: boundEntry,
-            canonical: { at, text: canonicalText },
+            canonical: { at, sentAt, text: canonicalText },
           } as ConversationRow,
           { kind: "item", key: rowKey, anchorKey, record, item, speakText, speechIndex, speakOffset, speechId } as ConversationRow,
         ];
@@ -1672,6 +1706,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           entry: bound ?? null,
           canonical: {
             at,
+            sentAt,
             text: item.text,
             selectedContext: (item.kind === "user" ? item.selectedContext : undefined)
               ?? provenanceLookup.forItem(item)?.selectedContext
@@ -1788,9 +1823,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const parts = useMemo(() => answerParts(rows), [rows]);
   const [openedSteps, toggleSteps] = useOpenedSteps(memoryKey);
   const surface = useMemo(() => ({
-    phone, engine: (file?.engine ?? "claude") as FeedEngine, cwd: file?.cwd ?? null,
+    phone, engine: (file?.engine ?? "claude") as FeedEngine, cwd: file?.cwd ?? null, stale,
     toggle: (keys: readonly string[], open: boolean) => { setReaderIn(null); toggleSteps(keys, open); },
-  }), [phone, file?.engine, file?.cwd, toggleSteps]);
+  }), [phone, file?.engine, file?.cwd, stale, toggleSteps]);
   useLayoutEffect(() => {
     rowsRef.current = rows;
     /* A feed that opens away from its tail has seen what it opened with. */
@@ -1949,6 +1984,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <MessageProvenanceProvider value={provenanceLookup}>
     <ImageGalleryProvider value={gallery}>
     <FileGrantContext.Provider value={fileGrant}>
+    <LocalFilesContext.Provider value={!suppliedTail}>
     <MandateConversationContext.Provider value={memoryKey}>
     <SpeechScope.Provider value={file?.path ?? null}>
     <TimelineContext.Provider value={surface}>
@@ -2078,8 +2114,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             if ((settling || glueOwnScroll) && !userInitiated) glue();
             else setMagnet(false);
           }
-          if (memoryKey && file && (!settling || userInitiated)) {
-            rememberScroll(memoryKey, {
+          if (scrollKey && file && (!settling || userInitiated)) {
+            rememberScroll(scrollKey, {
               magnet: magnetRef.current,
               fromBottom,
               anchor: magnetRef.current ? null : viewportAnchor(el, tailPath ?? file.path),
@@ -2172,6 +2208,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
               <div className="mb-3 text-center text-[11px] text-muted">{t("feed.startOfConvo")}</div>
             ) : null}
             {compact ? null : <TaskHeader file={file} />}
+            {suppliedTail ? <SuppliedNotice notice={notice} at="start" /> : null}
             {/* ONE list: the transcript's rows and the operator's own submitted
                 rows are siblings in the same parent, reconciled by one set of
                 keys. That is what lets a message the operator sent keep its DOM
@@ -2217,7 +2254,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                       menuScope={memoryKey ?? undefined}
                       entry={from.entry}
                       canonical={from.canonical}
-                      at={item.at}
+                      at={item.sentAt ?? item.at}
                       pictures={item.pictures.length || item.files.length ? [...item.pictures, ...item.files] : undefined}
                       switchHold={outboxSwitchHold}
                       session={outboxSession}
@@ -2289,13 +2326,14 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                  instead of the word «Loading…». A tail read before paints at
                  once from `logTailStore` and never reaches this branch. */
               <FeedSkeleton className="min-h-[40vh]" />
-            ) : (
+            ) : suppliedTail && (tail.error || notice) ? null : (
+              /* Above: whoever supplies the lines says why there are none, once, in its own words. */
               <div className="mt-[14vh] text-center text-muted">
                 {tail.loading
                   ? t("common.loadingCap")
                   : tail.error
                     ? t("feed.readFailed", { error: tail.error })
-                    : tail.size === 0
+                    : tail.size === 0 && !tail.hasMore
                     ? t("feed.noOutput")
                     : feed.hiddenServiceCount
                       ? t("feed.onlyService", { count: feed.hiddenServiceCount })
@@ -2312,6 +2350,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                 ) : null}
               </div>
             )}
+            {suppliedTail ? <SuppliedNotice notice={notice} at="end" /> : null}
             {/* Held while a compact feed loads: the card sits under the rows, so
                 it would be drawn below the skeleton and step up to the
                 transcript's end when the read lands. It arrives with the rows,
@@ -2320,7 +2359,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             {feed.items.length && !file.pendingQuestion && !file.waitingInput && endedQuestion ? (
               <Point tone="small"><div className="tl-line">{endedQuestion}</div></Point>
             ) : null}
-            {feed.items.length || windowTail ? (
+            {!stale && (feed.items.length || windowTail) ? (
               <LivePoint key={memoryKey} file={file} running={turnRuns} step={stepOf(rows)}
                 ended={file.activity !== "recent" ? null : isAwaitingUser(file) ? "done" : isSubagent(file) && file.proc !== "running" ? "returned" : null} />
             ) : null}
@@ -2340,6 +2379,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     </TimelineContext.Provider>
     </SpeechScope.Provider>
     </MandateConversationContext.Provider>
+    </LocalFilesContext.Provider>
     </FileGrantContext.Provider>
     </ImageGalleryProvider>
     </MessageProvenanceProvider>

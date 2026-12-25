@@ -523,6 +523,76 @@ test("stage metadata passes through trusted text and sensitive-key redaction", a
   expect(stage.role!.params.password).toBe("demo-x");
 });
 
+async function retryReads() {
+  const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
+  const { publicationChallenge } = await import("@/lib/pipelines/publicationGrant");
+  setSystemTime(new Date("2026-10-12T12:00:00Z"));
+  const pipeline = reviewedPipeline();
+  setSystemTime();
+  pipeline.srcConversationId = "conversation_creator";
+  pipeline.lastPassedCommit = "a".repeat(40);
+  pipeline.publicationRetryGate = { after: "failed" };
+  pipeline.delivery = {
+    target: { repository: pipeline.project, remote: "origin", branch: pipeline.branch },
+    disposition: "owner", publish: "enabled", ownerId: pipeline.id, epoch: 1, active: true, journal: [],
+    operation: { id: "failed", epoch: 1, sha: pipeline.lastPassedCommit, state: "settled" },
+  };
+  const domain: import("./bindings").ViewerMcpDomainDependencies = {
+    ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "builder" }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "builder" }),
+    readPipelineRecord: id => id === pipeline.id ? pipeline : null,
+    patchPipeline: async () => ({ pipeline }),
+  };
+  const service = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+  const challenge = publicationChallenge(pipeline);
+  expect(challenge).toHaveLength(64);
+  return { pipeline, service, challenge };
+}
+
+test("publication retry challenges from compact and stage reads satisfy the publish schema", async () => {
+  const { TOOL_INPUT_SCHEMAS } = await import("./server");
+  const { pipeline, service, challenge } = await retryReads();
+  const pipelineId = pipeline.id, acceptedSha = pipeline.lastPassedCommit;
+  for (const scope of [{}, { stageId: "build" }, { full: true }]) {
+    const answer = await service.callTool("get_pipeline", { pipelineId, publicationRetrySha: acceptedSha, ...scope });
+    if (!answer.ok) throw new Error(answer.error);
+    expect(answer.publicationRetryChallenge).toBe(challenge);
+    expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ pipelineId, action: "publish", clientRequestId: "retry",
+      acceptedSha, publicationRetryChallenge: answer.publicationRetryChallenge }).success).toBe(true);
+  }
+});
+
+test("publication retry challenges follow current decision authority across reads and receipts", async () => {
+  const { pipeline, service, challenge } = await retryReads();
+  const pipelineId = pipeline.id;
+  const read = (clientRequestId: string) => service.callTool("get_pipeline", { pipelineId, full: true, clientRequestId });
+  const list = (clientRequestId: string) => service.callTool("list_pipelines", { ids: [pipelineId], statusOnly: true, clientRequestId });
+  const action = (clientRequestId: string) => service.callTool("pipeline_action", { pipelineId, action: "pause", clientRequestId });
+  expect(await read("before")).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+  expect(await list("list-before")).toMatchObject({ ok: true, pipelines: [{ id: pipelineId, publicationRetryChallenge: challenge }] });
+  expect(await action("pause-before")).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+  pipeline.srcConversationId = "conversation_successor";
+  for (const scope of [{}, { stageId: "build" }, { full: true }]) {
+    const answer = await service.callTool("get_pipeline", { pipelineId, ...scope, publicationRetrySha: pipeline.lastPassedCommit,
+      actor: { kind: "operator" } });
+    expect(answer).toMatchObject({ ok: true, pipelineId, requirePublicationRetryGrant: true });
+    expect(answer).not.toHaveProperty("publicationRetryChallenge");
+  }
+  for (const answer of [await read("after"), await read("before"), await action("pause-after"), await action("pause-before")]) {
+    expect(answer).toMatchObject({ ok: true, pipelineId, requirePublicationRetryGrant: true });
+    expect(answer).not.toHaveProperty("publicationRetryChallenge");
+  }
+  for (const listed of [await list("list-after"), await list("list-before")]) {
+    expect(listed).toMatchObject({ ok: true, pipelines: [{ id: pipelineId, requirePublicationRetryGrant: true }] });
+    expect(JSON.stringify(listed)).not.toContain("publicationRetryChallenge");
+  }
+  pipeline.srcConversationId = "conversation_creator";
+  expect(await read("before")).toMatchObject({ ok: true, replayed: true, publicationRetryChallenge: challenge });
+  pipeline.publicationRetryGate = { after: "another-failure" };
+  expect(await read("before")).not.toHaveProperty("publicationRetryChallenge");
+});
+
 test("health-probe authorization still refuses every pipeline read before its binding runs", async () => {
   const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
   const bindings = viewerMcpBindings();

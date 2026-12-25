@@ -191,9 +191,13 @@ export function MessageRow({ item }: { item: MessageItem }) {
   const record = item.entry?.item;
   const source = record ? resolveDeliveredItem(record, provenance) : null;
   if (item.from === "agent") return <AgentMessageRow item={item} source={source?.kind === "tmsg" ? source : null} />;
+  /* A picture sent without words names its delivery on the entry alone. */
+  const delivery = item.entry?.submissionDedup ? provenance.submissionFor(item.entry.submissionDedup)
+    : item.entry?.deliveryId ? provenance.messageFor?.(item.entry.deliveryId)?.submissionId : null;
+  const sender = (record ? provenance.senderFor(record) : null) ?? provenance.senderForSubmission(delivery);
   const memory = record ? provenance.memoryOn?.(record) : undefined;
   return (
-    <UserMessageRow text={item.text} at={item.at} pictures={[...item.pictures, ...item.files]} sender={record ? provenance.senderFor(record) : null}
+    <UserMessageRow text={item.text} at={item.sentAt ?? item.at} pictures={[...item.pictures, ...item.files]} sender={sender}
       selectedContext={source?.kind === "user" ? source.selectedContext ?? null : null}
       spoken={source?.kind === "tmsg" && source.voiceRelay ? t("render.voiceDelegatusLabel") : undefined}
       below={memory && (memory.added.length || memory.none) ? <MemoryOnMessage memory={memory} mobile={phone} /> : undefined} />
@@ -243,8 +247,9 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
     compact.trigger ? t(compact.trigger === "auto" ? "render.compactAuto" : "render.compactManual") : "",
     compact.preTokens ? t("render.compactPre", { n: Math.round(compact.preTokens / 1000) }) : "",
   ].filter(Boolean).join(", ") : item.event !== "system" ? ""
-    /* A record with no name of its own says how it begins. */
-    : item.label === t("render.system") ? item.text.trim().split("\n", 1)[0]!.slice(0, 160) : item.label;
+    /* A record with no name of its own says how it begins. A Codex record of the
+       `system` role carries that word as its name, in every language. */
+    : item.label === "system" || item.label === t("render.system") ? item.text.trim().split("\n", 1)[0]!.slice(0, 160) : item.label;
   if (item.event === "note") return <Point tone="small" data-notice="note"><div className="tl-line"><span className="tl-whole">{md(item.text)}</span></div></Point>;
   return <EventRow title={detail ? `${title}: ${detail}` : title} body={item.event === "earlier" ? "" : item.text} tone={item.event === "retry" ? "warning" : "small"} data-notice={item.event} />;
 }

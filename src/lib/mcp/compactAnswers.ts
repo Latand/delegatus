@@ -17,7 +17,6 @@ import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota"
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import type { AgentLivenessRecord, AgentLivenessSnapshot } from "@/lib/lifecycle/liveness";
-import { publicationChallenge } from "@/lib/pipelines/publicationGrant";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { boundedStageExecution, clampChars, clampLine, cloudAttemptRead } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
@@ -35,7 +34,7 @@ const SUMMARY_CHARS = 2_000;
 export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
-    ...(pipeline.publicationRetryGate ? { requirePublicationRetryGrant: true, publicationRetryChallenge: publicationChallenge(pipeline) } : {}),
+    ...(pipeline.publicationRetryGate ? { requirePublicationRetryGrant: true } : {}),
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
       state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
       ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),

@@ -597,6 +597,8 @@ function curatorDisclosureResult(tool: string, args: McpToolArgs, authority: Mcp
 export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) => Promise<McpToolPayload>) & {
   /** Server-derived caller and project, captured before consulting a receipt. */
   receiptIdentity?: () => string;
+  /** A saved answer can outlive the caller's authority over its lane. */
+  currentPublicationChallenge?: (pipelineId: string, sha?: string) => string | undefined;
   /** Pin a project selected by this tool, including an implicit selection. */
   captureReceiptTarget?: (args: McpToolArgs) => McpReceiptAccess;
   captureBoardRead?: (args: McpToolArgs, context: McpToolCallContext) => McpBoardRead;
@@ -3114,8 +3116,8 @@ function recoveryAnswer(
   return { ...shared, ok: true, toolName, clientRequestId: requestId, replayed };
 }
 
-/** Generic board replies cannot expose task-private review history. */
-function withoutPrototypeTaskFields<T>(value: T): T {
+/** Omit task-private review history and recheck challenges in retained replies. */
+function publicAnswerFields<T>(value: T, currentChallenge?: McpToolBinding["currentPublicationChallenge"], sha?: string): T {
   const seen = new WeakMap<object, unknown>();
   const visit = (item: unknown): unknown => {
     if (!item || typeof item !== "object") return item;
@@ -3131,6 +3133,10 @@ function withoutPrototypeTaskFields<T>(value: T): T {
     const copy: Record<string, unknown> = {}; seen.set(item, copy);
     for (const [key, child] of Object.entries(record)) {
       if (task && ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"].includes(key)) continue;
+      if (key === "publicationRetryChallenge" && currentChallenge) {
+        const id = record.pipelineId ?? record.id;
+        if (typeof id !== "string" || typeof child !== "string" || child !== currentChallenge(id, sha)) continue;
+      }
       Object.defineProperty(copy, key, { value: visit(child), enumerable: true, writable: true, configurable: true });
     }
     return copy;
@@ -3188,7 +3194,8 @@ export function createMcpToolService(
           throw new McpToolRefusal(scopeError, scopeRefusal);
         }
       });
-      let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
+      let result = publicAnswerFields({ ...record.result, replayed: true }, bindings[tool].currentPublicationChallenge,
+        typeof effective.publicationRetrySha === "string" ? effective.publicationRetrySha : undefined);
       if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
@@ -3275,7 +3282,8 @@ export function createMcpToolService(
         const imageGuard = relayImageGuard(result);
         const imageNote = relayImageNote(result);
         if (!result.replayed) result = bindMcpPageCursorResult(typedTool, result, pageCaller);
-        result = withoutPrototypeTaskFields(result);
+        result = publicAnswerFields(result, binding.currentPublicationChallenge,
+          typeof effectiveArgs.publicationRetrySha === "string" ? effectiveArgs.publicationRetrySha : undefined);
         if (!isOriginalKeyLookupResult(result)) {
           context.assertResult?.(result);
         }
@@ -5434,6 +5442,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   get_pipeline: z.object({
     full: z.boolean().optional().describe("true returns the complete pipeline, including prompts, transcripts, delivery and work links."),
+    publicationRetrySha: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("Request publicationRetryChallenge for this exact clean HEAD on the current attempt, including a merged or new continuation. Supply the same full SHA as acceptedSha on publish."),
     clientRequestId: clientRequestIdSchema.optional(),
     pipelineId: entityIdSchema,
     stageId: z.string().min(1).optional()

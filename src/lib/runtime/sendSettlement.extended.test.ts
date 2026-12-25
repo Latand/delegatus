@@ -1572,7 +1572,7 @@ for (const corruption of ["missing-binding", "missing-parts", "omitted-member", 
     if (corruption === "batch-id") batch.id = "inbox_invalid";
     ledger.recordQueued(active.generationId, batch, "turn-started");
     if (corruption !== "no-echo") ledger.confirmDelivered(active.generationId, batch.id, "negative-echo");
-    const evidence = structuredClone(active.registry.readOnlySnapshot());
+    const evidence = active.registry.snapshot();
     // Exercise the reader as well as the writer's Claude-only admission gate.
     if (corruption === "codex") evidence.deliveryOperationOwners[members[0]!.id]!.batchId = batch.id;
     expect(await confirmedSend(evidence, members[0]!.id)).toBe(false);
@@ -2756,7 +2756,7 @@ test("native combined result settles original receipts with the shared turn afte
     expect(active.journal.effectBatch(100)).toEqual(effects);
     // An exact native proof cannot bypass explicit discard or a different payload.
     for (const mutation of ["discard", "digest", "generation"]) {
-      const file = structuredClone(registry.readOnlySnapshot());
+      const file = registry.snapshot();
       const owner = file.deliveryOperationOwners[members[0]!.operationId]!;
       if (mutation === "discard") owner.terminalReason = "delivery-discarded";
       if (mutation === "digest") owner.contentDigest = "0".repeat(64);

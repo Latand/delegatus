@@ -609,6 +609,140 @@ test.each(["answer", "reset", "local"] as const)("a gated continuation preserves
   } finally { await f.cleanup(); }
 }, 90_000);
 
+test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement continuation after %s", async route => {
+  const f = await partialCloudBuilder(`continuation-replacement-${route}`);
+  try {
+    const { h, git, submits } = f, id = lane().id, first = await f.head();
+    savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+    const retry = () => patchPipeline(id, { action: "retry-stage" }, h.ports);
+    const { viewerMcpBindings, productionDomainDependencies, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
+    const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+    const domain: import("@/lib/mcp/bindings").ViewerMcpDomainDependencies = {
+      ...productionDomainDependencies,
+      callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "builder" }),
+      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "builder" }),
+      patchPipeline: (id, req, _ports, actor, assert) => rawPatchPipeline(id, req, h.ports, actor, assert),
+    };
+    const service = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+    const read = async (publicationRetrySha?: string, scope: { full?: boolean; stageId?: string } = {}) => {
+      const answer = await service.callTool("get_pipeline", { pipelineId: id, publicationRetrySha, ...scope });
+      if (!answer.ok) throw new Error(answer.error);
+      expect(answer.publicationRetryChallenge).toHaveLength(64);
+      if (typeof answer.publicationRetryChallenge !== "string") throw new Error("Missing retry challenge");
+      return answer.publicationRetryChallenge;
+    };
+    let remote = first, refused = first;
+    if (route === "merge") {
+      const tree = await git(f.worktree(), "rev-parse", `${f.base}^{tree}`);
+      remote = await git(f.worktree(), "commit-tree", tree, "-p", f.base, "-m", "Other published work");
+      await git(f.worktree(), "push", "origin", `${remote}:refs/heads/${lane().branch}`);
+      expect((await f.publish(first)).error).toContain("fetch and merge");
+    } else {
+      expect((await f.publish(first)).error).toBeUndefined();
+      refused = await seatCommit(f);
+      const allow = refusePushes(f.origin);
+      expect((await f.publish(refused)).error).toContain("REFUSED-BY-POLICY");
+      allow();
+    }
+    const old = await read(), original = lane(), after = original.publicationRetryGate!.after;
+    expect(old).toBeTruthy();
+    expect(after).toBeTruthy();
+    if (route === "merge") {
+      await git(f.worktree(), "fetch", "origin", lane().branch);
+      await git(f.worktree(), "merge", "--no-edit", "FETCH_HEAD");
+    } else {
+      await git(f.worktree(), "reset", "--hard", first);
+      f.diff(diffOf("two", "partial"));
+      expect((await retry()).error).toBeUndefined();
+      await f.settle(h);
+      expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+      await stagePartialDiff(git);
+      await git(f.worktree(), "commit", "-m", "Continue from the previous published head");
+    }
+    const clean = await f.head(), before = lane(), failed = before.runs[0]!.attempts;
+    expect(before.publicationRetryGate?.after).toBe(after);
+    expect(await git(f.worktree(), "status", "--porcelain")).toBe("");
+    const publish = (publicationRetryChallenge: string, acceptedSha = clean) =>
+      rawPatchPipeline(id, { action: "publish", acceptedSha, publicationRetryChallenge }, h.ports, operator);
+    expect((await publish(old)).status).toBe(409);
+    const challenge = await read(clean);
+    expect(challenge).toBeTruthy();
+    for (const scope of [{ full: true }, { stageId: "build" }]) {
+      expect(await read(clean, scope)).toBe(challenge);
+    }
+    const { GET } = await import("@/app/api/pipelines/[id]/route");
+    const { NextRequest } = await import("next/server");
+    const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+    const response = await GET(new NextRequest(`http://127.0.0.1/api/pipelines/${id}?publicationRetrySha=${clean}`,
+      { headers: { cookie: `llv_operator=${soloBrowserSession()}` } }),
+      { params: Promise.resolve({ id }) });
+    expect(await response.json()).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+    if (route === "reset") {
+      // Even a challenge for the right SHA must have the current attempt.
+      expect((await publish(publicationChallenge(original, clean)!)).status).toBe(409);
+    }
+    const early = await retry();
+    expect(early.status).toBe(409);
+    expect(early.error).toContain(`publicationRetrySha=${clean}`);
+    expect((await publish(challenge, refused)).status).toBe(409);
+    expect((await publish(challenge, clean.slice(0, 10))).status).toBe(409);
+    const request = { action: "publish" as const, acceptedSha: clean, publicationRetryChallenge: challenge };
+    expect((await rawPatchPipeline(id, request, h.ports, agentWithoutRole)).status).toBe(403);
+    expect((await rawPatchPipeline(id, request, h.ports, operator, undefined, undefined, false)).status).toBe(403);
+    fs.writeFileSync(path.join(f.worktree(), "unsaved.txt"), "keep\n");
+    expect((await publish(challenge)).status).toBe(409);
+    fs.rmSync(path.join(f.worktree(), "unsaved.txt"));
+    // Keep just one side of the merge, or drop the published start of attempt 2.
+    const tree = await git(f.worktree(), "rev-parse", `${clean}^{tree}`);
+    for (const parent of route === "merge" ? [remote, first] : [f.base]) {
+      const dropped = await git(f.worktree(), "commit-tree", tree, "-p", parent, "-m", "Missing history");
+      await git(f.worktree(), "reset", "--hard", dropped);
+      const rejected = await publish(await read(dropped), dropped);
+      expect(rejected.status).toBe(409);
+      expect(rejected.error).toContain(parent === remote ? first : remote);
+    }
+    await git(f.worktree(), "reset", "--hard", clean);
+    expect(await f.remoteHead()).toBe(remote);
+    expect(lane()).toEqual(before);
+    let pushes = 0;
+    const exec = h.ports.exec;
+    h.ports.exec = async (command, args, ...rest) => {
+      if (command === "git" && args[0] === "push") pushes++;
+      return exec(command, args, ...rest);
+    };
+    const admitted = await service.callTool("pipeline_action", { pipelineId: id, clientRequestId: "publish-replacement", ...request });
+    expect(admitted.ok, admitted.ok ? "" : admitted.error).toBe(true);
+    expect(challenge).not.toBe(old);
+    expect((await publish(challenge)).status).toBe(409);
+    await f.settle(h);
+    expect((await publish(old)).status).toBe(409);
+    expect((await publish(challenge)).status).toBe(409);
+    expect(pushes).toBe(1);
+    expect(await f.remoteHead()).toBe(clean);
+    await git(f.worktree(), "merge-base", "--is-ancestor", remote, clean);
+    await git(f.worktree(), "merge-base", "--is-ancestor", first, clean);
+    expect(attempt().headContinuation).toMatchObject({ sha: clean, parentSha: f.base });
+    expect((await retry()).error).toBeUndefined();
+    await step(h);
+    await submitted(h);
+    expect(submits.map(input => input.headSha)).toEqual(route === "merge" ? [f.base, clean] : [f.base, first, clean]);
+    expect(attempt().cloud?.continuedFrom).toEqual({ sha: clean, parentSha: f.base, attempt: failed.length });
+    const continued = lane();
+    expect(continued.lastPassedCommit).toBe(f.base);
+    expect(continued.reviewPending).toEqual(before.reviewPending);
+    expect(continued.reviewGrants).toEqual(before.reviewGrants);
+    expect(continued.reviewAcceptances).toEqual(before.reviewAcceptances);
+    for (const [i, prior] of failed.entries()) {
+      const retained = continued.runs[0]!.attempts[i]!;
+      expect(retained.verdict).toEqual(prior.verdict);
+      expect(retained.verdict?.status).toBe("fail");
+      expect(retained.acceptedForReview).not.toBe(true);
+      expect(retained.expectedReviewHeadSha).toEqual(prior.expectedReviewHeadSha);
+      expect(retained.reviewHeadSha).toEqual(prior.reviewHeadSha);
+    }
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 /** Another lane for the same branch, as creation records it. */
 async function competingLane(name: string, owner = lane()) {
   const { buildPipeline, createPipelineWithDelivery } = await import("./store");

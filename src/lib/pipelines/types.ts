@@ -468,6 +468,10 @@ export type PipelineStageAttempt = {
   memoryCap?: import("@/lib/runtime/agentMemoryConfig").AgentMemoryCap;
   n: number;
   cloud?: import("./cloudStage").CloudStageAttempt;
+  /** What the controller last applied to the tasks for this submission, so later
+      passes read none. A start itself is recorded on the task (`cloudStarts`);
+      losing this only repeats a write that changes nothing. */
+  cloudTaskSync?: { state: "started" | "returned"; taskIds: string[] };
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
   suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;

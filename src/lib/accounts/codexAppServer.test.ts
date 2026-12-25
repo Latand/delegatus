@@ -338,6 +338,52 @@ test("out-of-order responses stay attached to their request ids", async () => {
   client.close();
 });
 
+test("the daily usage read asks account/usage/read alone, with no thread, and takes the provider's days", async () => {
+  const { child, start } = clientWith((fake, message) => {
+    if (message.method === "initialize") fake.respond(requestId(message), {});
+    if (message.method === "account/usage/read") fake.respond(requestId(message), { summary: { lifetimeTokens: 7 }, threadUsage: null,
+      dailyUsageBuckets: [{ startDate: "2026-12-21", tokens: 1_000 }, { startDate: "2026-12-22", tokens: 0 }, { startDate: "2026-12-21", tokens: 5 }] });
+  });
+  const client = await start({ protocolProfile: "quota", readProtocolVersion: () => "0.178.0" });
+  await expect(client.readDailyUsage()).resolves.toEqual(new Map([["2026-12-21", 1_005], ["2026-12-22", 0]]));
+  client.close();
+  const sent = child.writes.map((line) => JSON.parse(line) as { method: string; params?: unknown });
+  expect(sent.map((message) => message.method)).toEqual(["initialize", "initialized", "account/usage/read"]);
+  expect(sent.at(-1)).not.toHaveProperty("params");
+});
+
+test("an account total the provider does not send or sends broken is not read as zero days", async () => {
+  const answer = async (response: unknown) => {
+    const { start } = clientWith((fake, message) => {
+      if (message.method === "initialize") fake.respond(requestId(message), {});
+      if (message.method === "account/usage/read") fake.respond(requestId(message), response);
+    });
+    const client = await start({ readProtocolVersion: () => "0.178.0" });
+    try { return await client.readDailyUsage(); } finally { client.close(); }
+  };
+  await expect(answer({ summary: {}, dailyUsageBuckets: null })).resolves.toBeNull();
+  await expect(answer({ summary: {} })).resolves.toBeNull();
+  for (const response of [{}, { summary: {}, dailyUsageBuckets: {} }, { summary: {}, dailyUsageBuckets: [{ startDate: "21.12.2026", tokens: 1 }] },
+    { summary: {}, dailyUsageBuckets: [{ startDate: "2026-12-21", tokens: -1 }] }, { summary: {}, dailyUsageBuckets: [{ startDate: "2026-12-21" }] }]) {
+    await expect(answer(response)).rejects.toThrow("account/usage/read response");
+  }
+});
+
+test("rejects impossible calendar days", async () => {
+  const answer = async (startDate: string) => {
+    const { start } = clientWith((fake, message) => {
+      if (message.method === "initialize") fake.respond(requestId(message), {});
+      if (message.method === "account/usage/read") fake.respond(requestId(message), { summary: {}, dailyUsageBuckets: [{ startDate: "2026-11-30", tokens: 1 }, { startDate, tokens: 2 }] });
+    });
+    const client = await start({ readProtocolVersion: () => "0.178.0" });
+    try { return await client.readDailyUsage(); } finally { client.close(); }
+  };
+  for (const date of ["2026-11-31", "2026-11-32", "2026-02-29", "2026-13-01", "2026-00-10", "2026-11-00"]) {
+    await expect(answer(date)).rejects.toThrow("invalid daily bucket");
+  }
+  await expect(answer("2028-02-29")).resolves.toEqual(new Map([["2026-11-30", 1], ["2028-02-29", 2]]));
+});
+
 test("response ids require exact correlation while unknown and duplicate replies are quarantined", async () => {
   const mismatched = clientWith((fake, message) => {
     if (message.method === "initialize") fake.respond(requestId(message), {});

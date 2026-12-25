@@ -627,7 +627,7 @@ no-store` from `teamJson`. None of them is added to the gate's sign-in list
 
 | Route | Who | Body / query | Answer |
 |---|---|---|---|
-| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `canManage` is true for the owner |
+| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `reader` is the caller, whom the browser compares a saved board with, and `canManage` is true for the owner |
 | `POST /api/team/workspaces` | `requireOwner` | `{ id, name, color?, projects?: string[] }` | `201 { workspace }`. A replay with the same `id` and the same name answers `200` with the stored row, so a lost answer retried with its key does not create a second workspace (rule 15). The same `id` with another name is `409 id_taken` |
 | `PATCH /api/team/workspaces/[id]` (`workspaces/[id]/route.ts`) | `requireOwner` | `{ name?, color? }` | `{ workspace }` |
 | `DELETE /api/team/workspaces/[id]` | `requireOwner` | none | `{ ok: true, deleted: boolean }`; `409 workspace_not_empty`; deleting an id that is already gone answers `deleted: false` |

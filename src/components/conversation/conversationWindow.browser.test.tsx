@@ -8,7 +8,7 @@ import type { VisualEvidenceServer } from "@/components/feed/visual/evidence/dri
 
 import { translate } from "@/lib/i18n";
 import { KIND_TOKENS } from "./fixtures/timelineScene";
-import { browserCase, caseChromium as chromium, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
+import { browserCase, caseChromium as chromium, caseWebkit, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
 
 /*
  * The one rendered-evidence driver for the conversation window. Every case
@@ -35,6 +35,71 @@ const LAUNCH: LaunchOptions = {
   ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}),
 };
 const FIXTURE = "src/components/conversation/conversationWindowEvidence.fixture.tsx";
+
+/** What is wrong with a person's messages on the page: the name stands over the
+    first word on the text's edge with the avatar before it, Copy at the top
+    right, and the time or the state ends words of one line or stands under
+    words of several, all of it read from the drawn lines. A message with no
+    name keeps its time after its last word. With `whole`, a message out of
+    view is a fault too. */
+const senderFaults = (page: import("playwright-core").Page, whole = false) => page.evaluate((whole) => {
+  const faults: string[] = [];
+  const messages = [...document.querySelectorAll<HTMLElement>(".tl-own-root")];
+  const linesOf = (text: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    return [...range.getClientRects()].filter((line) => line.width > 1);
+  };
+  const view = document.querySelector("[data-log-feed-scroller]")?.getBoundingClientRect();
+  for (const message of messages) {
+    const body = message.querySelector<HTMLElement>(".tl-own-body")!, block = message.querySelector(".tl-own")!.getBoundingClientRect();
+    const sender = body.querySelector<HTMLElement>("[data-message-sender]"), copy = message.querySelector(".tl-own-side [data-copy]")?.getBoundingClientRect();
+    const said = (sender?.nextElementSibling ?? body.firstElementChild)?.textContent?.slice(0, 24);
+    const fault = (what: string) => faults.push(`"${said}": ${what}`);
+    if (whole && view && (block.top < view.top - 0.5 || block.bottom > view.bottom + 0.5)) fault(`out of view: ${block.top}–${block.bottom} of ${view.top}–${view.bottom}`);
+    const end = body.querySelector(".tl-own-time, .tl-own-status [data-delivery-line]");
+    if (!end?.textContent?.match(/\d\d:\d\d/)) { fault("no time"); continue; }
+    const words: DOMRect[] = [];
+    for (const texts = document.createTreeWalker(body, NodeFilter.SHOW_TEXT); texts.nextNode();) {
+      const text = texts.currentNode;
+      /* An attachment's caption comes after the time and is not its words. */
+      if (text.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_PRECEDING) break;
+      if (text.textContent!.trim() && !text.parentElement!.closest("[data-message-sender], .tl-own-time, .tl-own-status, .sr-only, button")) words.push(...linesOf(text));
+    }
+    const box = body.getBoundingClientRect(), edge = box.left, time = end.getBoundingClientRect(), last = words.at(-1);
+    const start = (end.closest(".tl-own-status") ?? end).getBoundingClientRect().left;
+    if (last) {
+      const drawn = words.reduce((count, line, at) => count + (at === 0 || line.top >= words[at - 1]!.bottom - 2 ? 1 : 0), 0);
+      const beside = time.top < last.bottom - 2 && time.left >= last.right + 4 && time.left <= last.right + 28;
+      /* A message cut at its beginning has the way to the rest of it in between. */
+      const foot = Math.max(last.bottom, body.querySelector("[data-closes-above]")?.getBoundingClientRect().bottom ?? 0);
+      const under = time.top >= foot - 2 && time.top <= foot + 24 && Math.abs(start - edge) <= 1;
+      const room = last.right + 10 + time.width <= box.right;
+      if (!(sender && drawn > 1 ? under : beside || (!room && time.top >= last.bottom - 2)))
+        fault(`${drawn} lines end at ${last.right}, ${last.bottom} and the time stands at ${time.left}, ${time.top}`);
+    }
+    if (!copy?.width || block.right - copy.right > 5 || copy.top - block.top > 5 || copy.top < block.top) fault("Copy is not at the top right");
+    if (!sender) { if (!message.closest("[data-row-key]")) fault("no name"); continue; }
+    const avatar = sender.querySelector("[data-member-avatar]")!.getBoundingClientRect(), label = sender.querySelector<HTMLElement>("[data-member-avatar] + span")!;
+    const name = linesOf(label.firstChild!), first = name[0]!, foot = name.at(-1)!;
+    if (Math.abs(first.left - edge) > 0.5 || (words[0] && Math.abs(words[0].left - first.left) > 2)) fault(`the name starts at ${first.left}, the text at ${words[0]?.left ?? edge}`);
+    if (avatar.right > first.left + 0.5 || avatar.left < block.left - 0.5 || Math.abs((avatar.top + avatar.bottom - first.top - first.bottom) / 2) > 1) fault(`the avatar stands at ${avatar.left}–${avatar.right}, ${avatar.top}, the name at ${first.left}, ${first.top}`);
+    const side = message.querySelector(".tl-own-side")!.getBoundingClientRect();
+    if (label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight + 1 || name.some((line) => line.right > side.left + 0.5) || getComputedStyle(label).textOverflow === "ellipsis") fault("the name is cut or runs under Copy");
+    if (words[0] && (foot.bottom > words[0].top + 1 || words[0].top - foot.bottom > 14)) fault(`the name ends at ${foot.bottom}, the text starts at ${words[0].top}`);
+  }
+  return { faults, messages: messages.length, unnamed: messages.filter((message) => !message.querySelector("[data-message-sender]")).length };
+}, whole);
+
+/** The engines a case is drawn in: `LLV_WEBKIT_BIN` adds WebKit. */
+const ENGINES = ["chromium", ...(process.env.LLV_WEBKIT_BIN ? ["webkit"] : [])] as const;
+const launchEngine = (name: string, options: LaunchOptions = LAUNCH) => name === "webkit"
+  ? caseWebkit.launch({ headless: true, executablePath: process.env.LLV_WEBKIT_BIN, ...(options.env ? { env: options.env } : {}) }) : chromium.launch(options);
+/** Pages side by side, as many as the engine's processes allow. */
+const sideBySide = async <T,>(engineName: string, pages: readonly T[], draw: (page: T) => Promise<void>) => {
+  const next = pages.values();
+  await Promise.all(Array.from({ length: engineName === "webkit" ? 2 : 6 }, async () => { for (const page of next) await draw(page); }));
+};
 
 function fixtureRasterPng(): Buffer {
   const chunk = (type: string, data: Buffer) => {
@@ -7616,12 +7681,12 @@ describe("attached pictures on the phone", () => {
 });
 
 describe("operator delivery evidence", () => {
-  browserTest("each message shows its own evidence across reload and an explicit late check", async () => {
-    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "operator-delivery");
+  for (const engineName of ENGINES) browserTest(`each message shows its own evidence across reload and an explicit late check in ${engineName}`, async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", engineName === "webkit" ? "operator-delivery-webkit" : "operator-delivery");
     fs.mkdirSync(out, { recursive: true });
     const served = await serveEvidenceFixture(path.join(process.env.TMPDIR!, "delivery-browser"), FIXTURE);
     const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const browser = await launchEngine(engineName, { ...LAUNCH, env: sockets.env });
     const measurements = [];
     try {
       for (const width of [390, 768, 1280]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
@@ -7632,7 +7697,7 @@ describe("operator delivery evidence", () => {
             : ["Прийнято", "Доставлено", "Доставку не підтверджено", "Не доставлено"];
           const ready = async () => {
             await page.locator("[data-operator-delivery=lost]").waitFor({ timeout: 5000 });
-            expect(await page.locator("[data-outbox-status]").allTextContents()).toEqual(labels);
+            expect(await page.locator("[data-operator-delivery] [data-outbox-status]").allTextContents()).toEqual(labels);
           };
           await ready();
           await page.reload();
@@ -7661,6 +7726,7 @@ describe("operator delivery evidence", () => {
           });
           measurements.push({ width, theme, lang, reading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
+          expect(await senderFaults(page)).toEqual({ faults: [], messages: 5, unnamed: 0 });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
           expect(reading).toHaveLength(3);
           for (const row of reading) expect(row.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
@@ -8165,7 +8231,7 @@ describe("the timeline feed", () => {
     probe.remove();
     return {
       faults,
-      rows: [...scroller.querySelectorAll<HTMLElement>("[data-row-key]")].map((row) => `${row.dataset.feedKind}: ${[...row.querySelectorAll("[data-call-title], [data-block-line] > .tl-cut, [data-tts-body], .tl-thought, .tl-own-body > span, [data-context-tokens], [data-duration]")].map((part) => part.textContent).join(" / ")}`),
+      rows: [...scroller.querySelectorAll<HTMLElement>("[data-row-key]")].map((row) => `${row.dataset.feedKind}: ${[...row.querySelectorAll("[data-call-title], [data-block-line] > .tl-cut, [data-tts-body], .tl-thought, .tl-own-body > span, .tl-own-line > :first-child, [data-context-tokens], [data-duration]")].map((part) => part.textContent).join(" / ")}`),
       height: scroller.scrollHeight, view: scroller.clientHeight,
     };
   }, FEED);
@@ -8216,6 +8282,61 @@ describe("the timeline feed", () => {
         claude.forEach((row, at) => { if (row !== codex[at]) faults.push(`${surface}-${scene}-${lang}: Claude reads "${row}", Codex "${codex[at]}"`); });
         if (claude.length !== codex.length) faults.push(`${surface}-${scene}-${lang}: ${claude.length} rows in Claude, ${codex.length} in Codex`);
       }));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  for (const engineName of ENGINES) browserTest(`every kind of message says who sent it and when, in ${engineName}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await launchEngine(engineName);
+    const faults: string[] = [];
+    try {
+      /* Tall enough that every message is in view at once. */
+      const places = [["wide", 1440, 3700, ""], ["column", 900, 3300, "&column=1"], ["phone", 390, 4000, ""]] as const;
+      for (const [place, width, height, query] of places) await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) => (["claude", "codex"] as const).map((engine) => ({ lang, theme, engine }))), async ({ lang, theme, engine }) => {
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&scene=people&engine=${engine}&lang=${lang}${query}`,
+          { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+        try {
+          const at = `people-${engineName}-${place}-${engine}-${lang}-${theme}`;
+          await page.locator("[data-operator-delivery=confirmed]").first().waitFor({ state: "attached" });
+          await rest(page);
+          const read = await senderFaults(page, true);
+          faults.push(...read.faults.map((fault) => `${at}: ${fault}`), ...pageErrors.map((error) => `${at}: ${error}`));
+          if (read.messages !== 8 || read.unnamed !== 1) faults.push(`${at}: ${read.messages} messages of a person, ${read.unnamed} without a name`);
+          await page.screenshot({ path: path.join(OUT, `${at}.png`) });
+        } finally { await context.close(); }
+      });
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  for (const engineName of ENGINES) browserTest(`a picture sent alone, and a command written after a message, in ${engineName}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = await launchEngine(engineName);
+    const faults: string[] = [];
+    try {
+      for (const [place, width, height] of [["wide", 1440, 900], ["phone", 390, 844]] as const) await sideBySide(engineName, LOOKS.flatMap(([lang, theme]) =>
+        ([["picture", "claude"], ["picture", "codex"], ["order", "claude"]] as const).map(([scene, engine]) => ({ lang, theme, scene, engine }))), async ({ lang, theme, scene, engine }) => {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&scene=${scene}&engine=${engine}&lang=${lang}`,
+            { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+          try {
+            const at = `${scene}-${engineName}-${place}-${engine}-${lang}-${theme}`;
+            await page.locator("[data-answer]").first().waitFor();
+            await page.locator(".tl-own-time").first().waitFor({ timeout: 5000 }).catch(() => undefined);
+            await rest(page);
+            const read = await senderFaults(page, true);
+            faults.push(...read.faults.map((fault) => `${at}: ${fault}`), ...pageErrors.map((error) => `${at}: ${error}`));
+            if (read.messages !== 1 || read.unnamed) faults.push(`${at}: ${read.messages} messages of a person, ${read.unnamed} without a name`);
+            if (scene === "order") {
+              const rows = await page.evaluate(() => [...document.querySelectorAll("[data-row-key]")].map((row) => row.querySelector(".tl-own-root") ? "message"
+                : /bun test/.test(row.textContent!) ? "early" : /git status/.test(row.textContent!) ? "late" : "answer"));
+              if (rows.join() !== "early,message,late,answer") faults.push(`${at}: the rows are ${rows.join()}`);
+            }
+            await page.screenshot({ path: path.join(OUT, `${at}.png`) });
+          } finally { await context.close(); }
+        });
     } finally { await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 240_000);

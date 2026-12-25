@@ -94,6 +94,7 @@ export interface EnvironmentSetupReceipt {
 }
 export interface EnvironmentConfiguration {
   id: string;
+  name?: string;
   repositoryId: string;
   ref: string;
   ready: boolean;
@@ -185,7 +186,7 @@ export async function openCloudEnvironmentBackend(input: HostedCloudGuard & { ac
         ...(Array.isArray(policy.egress_rules) ? { egress_rules: policy.egress_rules.map(row).flatMap(rule => typeof rule.host === "string" && /^[A-Za-z0-9.*:-]{1,253}$/.test(rule.host) ? [{ host: rule.host }] : []) } : {}) } : undefined;
     const draft = row(result.draft);
     const ready = typeof result.latest_ready_version_id === "string" && result.latest_ready_version_id === result.version_id;
-    return { id, repositoryId: repo.repository_id, ref: repo.ref.replace(/^refs\/heads\//, ""),
+    return { id, ...(typeof result.name === "string" ? { name: result.name } : {}), repositoryId: repo.repository_id, ref: repo.ref.replace(/^refs\/heads\//, ""),
       ready,
       private: result.share_settings === "private", revision: Number.isSafeInteger(result.version_revision) ? Number(result.version_revision) : 0,
       installScript: readConfigurationScript(result, ready),

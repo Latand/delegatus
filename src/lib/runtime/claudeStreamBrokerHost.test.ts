@@ -10215,6 +10215,8 @@ describe("native evidence with admission contained", () => {
     { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
     { option: true, setting: "0", version: "2.1.334", enabled: false },
     { option: undefined, setting: undefined, version: "2.1.354", enabled: true },
+    { option: undefined, setting: undefined, version: "2.1.358", enabled: true },
+    { option: true, setting: "1", version: "2.1.357", enabled: false },
     { option: true, setting: "1", version: "2.1.332", enabled: false },
     { option: true, setting: "1", version: "2.1.335", enabled: false },
     { option: true, setting: "1", version: "2.1.337", enabled: false },
