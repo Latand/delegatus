@@ -20554,6 +20554,182 @@ describe("#2166 the interface walk", () => {
     fs.writeFileSync(path.join(EVIDENCE, "slice3.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
   }, 600_000);
+
+  // Exercise both real menu paths, including every choice the Overview can offer.
+  browserTest("the tour entry explains what is missing and leaves focus on the menu", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "tour-entry");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tour-entry-")));
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const states = [
+      { name: "picker", kind: "project", action: "[data-onboarding-project]" },
+      { name: "single", kind: "project", action: "[data-walk-entry-open]" },
+      { name: "empty", kind: "project", action: "[data-walk-entry-guide]" },
+      { name: "seat", kind: "seat", action: "[data-walk-entry-create]" },
+      { name: "unreadable", kind: "unreadable", action: "[data-walk-entry-retry]" },
+    ] as const;
+    const measure = (panel: Locator) => panel.evaluate((dialog) => {
+      const box = dialog.getBoundingClientRect();
+      const clipped: string[] = [];
+      const targets = [...dialog.querySelectorAll("button,input")].map((node) => {
+        const rect = node.getBoundingClientRect();
+        if (rect.left < box.left || rect.top < box.top || rect.right > box.right || rect.bottom > box.bottom) clipped.push(node.outerHTML.slice(0, 60));
+        return Math.min(rect.width, rect.height);
+      });
+      // Canvas resolves CSS color spaces and composites translucent ink.
+      const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      const luminance = () => {
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, (part) => {
+          const value = part / 255;
+          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const contrast = (element: Element, pseudo?: string) => {
+        let surface = element;
+        while (surface !== dialog && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement!;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = getComputedStyle(surface).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        const background = luminance();
+        const style = getComputedStyle(element, pseudo);
+        ctx.globalAlpha = Number(style.opacity);
+        ctx.fillStyle = style.color;
+        ctx.fillRect(0, 0, 1, 1);
+        const text = luminance();
+        return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+      };
+      const search = dialog.querySelector<HTMLInputElement>("input:placeholder-shown");
+      const words = [...dialog.querySelectorAll("*")].filter((el) => [...el.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim()));
+      return {
+        body: dialog.querySelector<HTMLElement>("[data-walk-entry-body]")?.innerText,
+        text: (dialog as HTMLElement).innerText, targets, clipped,
+        hint: search && { text: search.placeholder, contrast: contrast(search, "::placeholder") },
+        textContrast: Math.min(...words.map((el) => contrast(el))),
+        iconContrast: Math.min(...[...dialog.querySelectorAll("svg")].map((el) => contrast(el))),
+        inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+        modal: dialog.matches(":modal"), focused: dialog.contains(document.activeElement),
+      };
+    });
+    try {
+      for (const width of [1440, 960, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const viewport = { width, height: phone ? 844 : 900 };
+        for (const spec of states) {
+          const label = `tour-entry-${spec.name}-${width}-${lang}-${theme}`;
+          const phoneCreate = phone && spec.name === "seat";
+          const savedList = phoneCreate && lang === "uk";
+          const view = spec.kind === "project" ? "&railview=overview" : savedList ? "&face=list#p=atlas" : "#p=atlas";
+          const scenario = phoneCreate ? "seat-create-cls" : "orchestrator-first";
+          const url = `${server.base}?scenario=${scenario}&install=existing&tour=${spec.name}${view}`;
+          const { page, context, pageErrors } = await openFixture(browser, url, viewport, theme, lang, "reduce", phone, 1, new Date("2026-12-03T08:48:00Z"));
+          page.setDefaultTimeout(8_000);
+          const trigger = page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first();
+          const panel = page.locator(`[data-walk-entry="${spec.kind}"]`);
+          const action = panel.locator(spec.action);
+          const open = async () => {
+            await trigger.click();
+            await page.locator(phone ? '[data-mobile2-menu-row="help"]' : "[data-rail-menu-help]").click();
+            await page.locator(phone ? '[data-mobile2-menu-row="interface-walk"]' : "[data-rail-menu-interface-walk]").click();
+            await action.first().waitFor();
+          };
+          try {
+            for (const leave of ["Escape", "close"] as const) {
+              await open();
+              const reading = { ...await measure(panel), lines: await ink(panel) };
+              readings[`${label}-${leave}`] = reading;
+              if (leave === "Escape") await page.screenshot({ path: path.join(out, `${label}.png`) });
+              expect(reading.body).toBe(translate(lang, spec.name === "empty" ? "onboarding.walk.entry.empty" : `onboarding.walk.entry.${spec.kind}`));
+              expect(reading.clipped).toEqual([]);
+              expect(reading.lines.filter((line) => line.covered || line.clipped)).toEqual([]);
+              expect(reading.lines.some((line) => line.text === reading.body?.slice(0, 60))).toBe(true);
+              expect(reading.textContrast).toBeGreaterThanOrEqual(4.5);
+              if (spec.name === "picker") {
+                expect(reading.hint?.text).toBe(translate(lang, "activity.filter.search"));
+                expect(reading.hint?.contrast ?? 0).toBeGreaterThanOrEqual(4.5);
+              }
+              expect(reading.iconContrast).toBeGreaterThanOrEqual(3);
+              expect(reading.inside && reading.modal && reading.focused).toBe(true);
+              expect(Math.min(...reading.targets)).toBeGreaterThanOrEqual(phone ? 44 : 32);
+              expect(await action.count()).toBe(spec.name === "picker" ? 3 : 1);
+              if (!phone && spec.kind === "project") {
+                expect(await page.locator("[data-rail-project]").count()).toBe(spec.name === "picker" ? 3 : spec.name === "single" ? 1 : 0);
+              }
+              if (spec.name === "single") expect(await action.innerText()).toBe(translate(lang, "onboarding.walk.entry.open", { name: "atlas-api" }));
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
+              for (const key of ["Shift+Tab", "Shift+Tab", "Tab", "Tab"]) {
+                await page.keyboard.press(key);
+                expect(await panel.evaluate((node) => node.contains(document.activeElement))).toBe(true);
+              }
+              const bounds = await trigger.boundingBox();
+              if (!bounds) throw new Error("Missing menu trigger");
+              const x = bounds.x + bounds.width / 2;
+              const y = bounds.y + bounds.height / 2;
+              if (phone) await page.touchscreen.tap(x, y);
+              else await page.mouse.click(x, y);
+              expect(await panel.isVisible()).toBe(true);
+              expect(await page.locator("[data-rail-menu-panel], [data-mobile2-sheet='menu']").count()).toBe(0);
+              if (leave === "Escape") await page.keyboard.press("Escape");
+              else await panel.locator("[data-walk-entry-close]").click();
+              await panel.waitFor({ state: "detached" });
+              expect(await trigger.evaluate((node) => node === document.activeElement)).toBe(true);
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
+            }
+            if (spec.name === "single" || spec.name === "picker" || spec.name === "seat") {
+              // Accounts has the same menu but no card to receive the draft.
+              if (phoneCreate && theme === "dark") {
+                await trigger.click();
+                await page.locator('[data-mobile2-menu-row="accounts"]').click();
+                await page.locator("[data-mobile2-accounts]").waitFor();
+                expect(await page.locator("[data-mobile2-seat-card]").count()).toBe(0);
+              }
+              await open();
+              if (spec.kind === "project") await action.first().click();
+              await page.locator("[data-walk-entry-create]").click();
+              await page.locator(phone ? '[data-orchestrator-sheet-mode="create"]' : '[data-orchestrator-draft="create"]').first().waitFor();
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover], [data-walk-entry]").count()).toBe(0);
+              if (phoneCreate) {
+                await page.locator('[data-orchestrator-sheet-mode="create"] [data-orchestrator-confirm]').click();
+                // Advance the fixed fixture clock past transcript adoption.
+                await page.clock.setFixedTime(new Date("2026-12-03T08:48:03Z"));
+                await page.locator("[data-orchestrator-sheet-mode]").waitFor({ state: "detached" });
+                await page.locator('[data-mobile2-seat-tap="conversation"]').waitFor();
+                for (const [index, anchor] of ["seat", "board", "needs"].entries()) {
+                  await page.locator(`[data-walk-popover="${index + 1}"]`).waitFor();
+                  await page.locator(`[data-walk-spotlight="${anchor}"]`).waitFor();
+                  expect(await page.locator(`[data-walk-anchor="${anchor}"]`).isVisible()).toBe(true);
+                  expect(await page.locator('[data-mobile2-screen="chat"]').count()).toBe(0);
+                  await page.locator("[data-walk-primary]").click();
+                }
+                await page.locator('[data-mobile2-screen="chat"] [data-testid="mobile-focused-pane"]').waitFor();
+                expect(await page.locator("[data-walk-popover]").count()).toBe(0);
+                await page.goBack();
+                await page.locator(savedList ? "[data-conversation-list-scroll]" : "[data-mobile2-board-dock]").waitFor();
+                expect(await page.locator("[data-orchestrator-sheet-mode]").count()).toBe(0);
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await page.screenshot({ path: path.join(out, `${label}-failure.png`) });
+            failures.push(`${label}: ${String(error).slice(0, 500)} ${pageErrors.join(" ")}`);
+            if (failures.length >= 4) throw new Error(failures.join("\n"));
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "tour-entry.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
+      await browser.close();
+      sockets.close();
+      server.stop();
+    }
+    if (failures.length) throw new Error(failures.join("\n"));
+  }, 900_000);
 });
 
 describe("#2146 the orchestrator's report log beside its chat, and the Bridge reports switch", () => {

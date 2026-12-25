@@ -12,7 +12,8 @@ export type WalkStop = 1 | 2 | 3;
 const WALK_EVENT = "llv:interface-walk";
 
 /** The menu row "Interface walk": the walk on the current project when its
-    seat is live, the setup guide otherwise. */
+    seat is live. Otherwise the walk says what is missing and offers the way
+    to supply it; it never opens the setup guide in its place. */
 export function startInterfaceWalk(): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(WALK_EVENT));

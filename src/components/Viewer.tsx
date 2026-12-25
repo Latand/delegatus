@@ -967,13 +967,16 @@ function ViewerApp() {
      expanded. The draft itself takes the prefill and the pending confirm; the
      dashboard takes the Board; the phone's seat card opens its own sheet. */
   useEffect(() => onOrchestratorDraftRequest((request) => {
+    /* A mounted phone card handles the tour's Create request itself.
+       Selecting the same project again would close its new sheet via home(). */
+    if (isMobile && request.create && request.project === phoneRef.current.project && topScreen(mobileNav.getState()).kind === "board") return;
     selectProject(request.project);
     if (isMobile) return;
     expandKanbanSeat(request.project);
     rememberDockOpen(request.project, true);
     setOrchestratorOpenProject(request.project);
     setOrchestratorOpen(true);
-  }), [isMobile, selectProject]);
+  }), [isMobile, mobileNav, selectProject]);
   /* A card's «Ask» button attached a task to this project's orchestrator
      composer: show that composer. The kanban seat expands itself; here the
      dock opens for a board that has no seat on it. The shell stays on the
@@ -2225,8 +2228,8 @@ function ViewerApp() {
       {/* #1876: the setup guide. Opens by itself on a first run and from the
           menus' "Setup guide" and "Agent mapping" rows. */}
       <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />
-      {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk". */}
-      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} />
+      {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
+      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       <SelfUpdateHost />
       <LinkedSettingsHost />
