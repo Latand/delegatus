@@ -14,6 +14,7 @@ export function fakeClaudeCloud(options: {
   preparationAnswer?: (method: string, path: string, body: Row | null) => Response | Promise<Response> | null;
   beforeRun?: () => Promise<void>;
   runAnswer?: () => Response; sessionId?: string;
+  /** `{TOKEN}` in the final message becomes the assignment's receipt token. */
   exportDiff?: string; finalMessage?: string;
   /** Runs the exact export commands the assignment asked for in this checkout, as a session would. */
   exportFrom?: { cwd: string; home: string };
@@ -134,7 +135,7 @@ export function fakeClaudeCloud(options: {
       bash(id, `export-${token}`, "git add -A", `DELEGATUS-DIFF ${nonce} ${bytes.length} ${digest}\n${encoded.length}`);
       bash(id, `blocks-${token}`, "awk", encoded.map((block, index) => `DELEGATUS-DIFF-BLOCK ${nonce} ${index + 1} ${block}`).join("\n"));
     }
-    assistant(id, [{ type: "text", text: options.finalMessage ?? `Receipt ${token}\nAll checked.\n\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\`` }]);
+    assistant(id, [{ type: "text", text: options.finalMessage?.replaceAll("{TOKEN}", token) ?? `Receipt ${token}\nAll checked.\n\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\`` }]);
     endTurn(id, uuid);
   }
   function runExport(id: string, token: string, text: string, shell: { cwd: string; home: string }) {

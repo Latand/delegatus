@@ -197,6 +197,82 @@ performance gain. The clean accepted head must match the published branch before
 submission and completion. Internal, released or moved lanes fail. A first Cloud stage publishes the
 accepted base through the existing publication journal before remote checkout.
 
+### Continuing a stage that ended partial
+
+A Cloud builder that ends with a fail verdict lands its exported diff as staged
+changes in the local lane worktree and publishes nothing, so the remote lane
+branch stays on the accepted head and a Cloud retry cannot start from the
+committed work. The supported route is explicit:
+
+1. Commit the staged work in the lane worktree and leave it clean.
+2. Call `pipeline_action` `publish` with `acceptedSha` set to that worktree HEAD.
+   The lane's creator, its project's seat or the operator may ask. The lane must
+   be parked on a read-write stage attempt that did not pass; the HEAD must equal
+   the SHA and descend from the accepted head; the worktree must have no
+   uncommitted change. A read-only stage can settle only on the accepted head, so
+   its lane refuses the request before anything is submitted. The head goes through the same publication gate as any other (a fast
+   forward only, privacy and the repository's pre-push checks) and the request
+   is journaled as not accepted or reviewed. While the parked attempt still owns
+   its Cloud execution (a task that was not collected, for example after the time
+   limit, or a submission whose outcome is unknown) the request answers 409: that
+   work is bound to the head it started from and can no longer be collected once
+   the remote branch moves. The refusal names the way on, which depends on what
+   `retry-stage` would do next:
+   - A task on the runtime that owns it: run `retry-stage` first, with the lane
+     worktree on that head, so the original task is collected. When it cannot be
+     collected any more, give it up with `override-stage` to another runtime and
+     then `retry-stage`.
+   - A task whose stage was moved to another runtime: `retry-stage` now abandons
+     the task, ignores its result and starts a new attempt there. To collect it,
+     return the stage to its original runtime with `override-stage` first.
+   - A Codex Cloud submission that returned no task id: Delegatus cannot look it
+     up, and `retry-stage` refuses it on every runtime. Look in Codex Cloud for a
+     task started from that head and commit any work needed from it in the lane
+     worktree. Then `skip-stage` accepts the committed head without a verdict and
+     leaves the stage, or `close` ends the lane.
+   - A Claude Cloud submission with an unknown outcome gets one lookup. While it
+     is unspent, `retry-stage` makes it. Afterwards `resolve-decision` gives the
+     submission up; so does `retry-stage` once the stage was moved to local.
+
+   The requester's right to publish is checked again when the request is
+   recorded, so a creator replaced during the Git checks publishes nothing.
+3. When the publication has settled, call `retry-stage`. Until then
+   `retry-stage` and `resolve-decision` answer 409, because replacing the parked
+   attempt would cancel the push. Call `override-stage` before `publish` or after
+   the publication has settled: between the two it cancels the push, and the head
+   has to be published again. The new Cloud attempt starts from the published
+   head and records `cloud.continuedFrom`.
+
+The publication changes custody of a head and nothing else. `lastPassedCommit`,
+the attempt's fail verdict and the parked state stay as they were, and the head
+is recorded on that attempt as `headContinuation` (SHA, the accepted head it was
+built on, time, requester kind and the reason the stage was parked). A second
+request for the same attempt keeps the head the remote already holds under
+`published`: when the remote refuses the new one, resetting the lane worktree to
+the published head and `retry-stage` still continue from it. A push can land and
+still be recorded as failed because its reply was lost, so a request that follows
+an unconfirmed one reads the remote branch first and keeps the head found there.
+When the remote cannot be read, that request answers 409 and changes nothing;
+repeat it when the remote answers. While the
+push runs the lane says so; when it settles, also after a Viewer restart, the
+lane shows its own reason again, and a push that did not land names its cause
+first. Asking again retries it. When another lane takes the branch over before
+the push starts, the request ends there and the old lane can be retried or
+answered; it no longer owns the branch, so it cannot publish.
+
+Nothing downstream treats the published head as accepted. A continued fixer that
+fails again parks again: finding the lane still on the head it started from is
+not work to review. A draft pull request leaves draft only when its published
+head is the accepted one. A later pass still commits on top of the head and is
+accepted and reviewed on its own verdict.
+
+If the worktree no longer contains the published head, the remote lane branch is
+ahead of it and no other head can be published by fast forward. A Cloud retry and
+a new publication both refuse and name the way back: reset the lane worktree to
+the published head, then `retry-stage`. A passed stage keeps its own routes (a
+parked passed stage in committing accepts a moved head; a refused push accepts
+its clean head).
+
 The existing verdict parser and settlement path normalize findings and handle
 pass, fail, decision requests and fail edges into local or Cloud fix stages.
 Confirmed failed Codex Cloud turns, missing environments, Cloud limits and

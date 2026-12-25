@@ -23,6 +23,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { githubRunner, type GithubRunner } from "@/lib/monitor/githubEvidence";
 import { ForgeAppWriteRefused, ForgeAppTokenSource, mintForgeAppToken, forgeAppWriter, forgeWriter, type ForgeAppWriter } from "./appWrite";
 import { failEdgeExhaustion, passedBudgetFix } from "@/lib/pipelines/failEdgeBudget";
+import { headContinuationsOf } from "@/lib/pipelines/headContinuation";
 import { isReviewGate } from "@/lib/roles/sizing";
 import { hasLaterArchivedDeliveryOwner, findPipelineRecord, selectForgePipelines, loadPipelinesForList, loadPipelinesForListAsync, loadPipelinesForTasks, pipelineDeliveryLookup, withPipelineMutation } from "@/lib/pipelines/store";
 import { openPipelinesOnTask } from "@/lib/pipelines/taskFinish";
@@ -691,6 +692,19 @@ function headBeforeLocalOutput(pipeline: Pipeline): string | null {
   return typeof baseHead === "string" && /^[0-9a-f]{40}$/i.test(baseHead) && baseHead !== pipeline.lastPassedCommit ? baseHead : null;
 }
 
+/** The published head may become ready for review only when the lane accepted
+ * it. A parked lane can publish the head of a stage that did not pass, for a
+ * Cloud retry to continue; that head never leaves draft unless a later pass
+ * accepts it. A completed lane may hold its last output commit locally, so
+ * there only such a head is refused, not every head behind the accepted one. */
+function publishedHeadAccepted(pipeline: Pipeline): boolean {
+  const published = pipeline.publishedCommit;
+  if (!published) return false;
+  if (published === pipeline.lastPassedCommit || published === headBeforeLocalOutput(pipeline)) return true;
+  return pipeline.state === "completed" && (published === reviewedHead(pipeline)
+    || !pipeline.runs.some((run) => run.attempts.some((attempt) => headContinuationsOf(attempt).some((item) => item.sha === published))));
+}
+
 /** A terminal declared-output commit can remain local. The same proof admits
  * its preceding PR head before either open-PR checks or closed-PR receipts. */
 function admitLocalOutputHead(pipeline: Pipeline, merge: PipelineMerge, head: string): void {
@@ -856,10 +870,12 @@ async function reconcileDraftReadiness(
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };
-    const setDraft = (draft: boolean) => ports.write(
+    /** `accepted` is the accepted head the ready decision was made on. */
+    const setDraft = (draft: boolean, accepted?: string) => ports.write(
       ["pr", "ready", String(number), "--repo", repository, ...(draft ? ["--undo"] : [])],
       repository, () => {
-        if (!currentOwner()) throw new Error("Lane delivery changed before updating draft readiness");
+        const live = currentOwner();
+        if (!live || (!draft && (live.lastPassedCommit !== accepted || !publishedHeadAccepted(live)))) throw new Error("Lane delivery changed before updating draft readiness");
       },
     );
     try {
@@ -898,7 +914,7 @@ async function reconcileDraftReadiness(
         await reconcileDraftStop(live, expected, ports, null);
         continue;
       }
-      const reason = targetMatches
+      const reason = targetMatches && publishedHeadAccepted(live)
         ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null, unknownRequirements(currentPolicy, observed.baseBranch))
         : MERGE_REASONS.draft;
       if (reason !== null) {
@@ -906,7 +922,7 @@ async function reconcileDraftReadiness(
         continue;
       }
 
-      await setDraft(false);
+      await setDraft(false, live.lastPassedCommit);
       const after = await readMergeReadiness(repository, number, ports.run);
       const latest = currentOwner();
       if (!latest) continue;
