@@ -11,6 +11,7 @@ import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
 import { usePhoneField } from "@/hooks/usePhoneField";
 import { cardComposerCeiling, keyboardInset, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
 import { draftFromLiveField } from "@/lib/composerLiveOverlay";
+import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 /* Live VISIBLE viewport height, tracked the same way as `useIsMobile`
@@ -143,7 +144,20 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     return () => { textListeners.current.delete(onChange); };
   }, []);
   const getText = useCallback(() => draft.current, [draft]);
+  // An edit can remove a partial and a later recording can put the very same
+  // characters back. Only an uninterrupted span can still be replaced.
+  const readingPartials = useRef(Boolean(dictationScope && initialDraft));
+  const editedBeforeRead = useRef(false);
+  const pendingWords = useRef(new Map<string, { start: number; end: number } | null>());
   const publishText = useCallback((next: string) => {
+    if (readingPartials.current && !next.startsWith(draft.current)) editedBeforeRead.current = true;
+    for (const [id, span] of pendingWords.current) {
+      if (span && !next.startsWith(draft.current.slice(0, span.end))) {
+        pendingWords.current.set(id, null);
+        void dictationAudioStore()?.forgetPosition(id);
+      }
+    }
+    if (!next) { pendingWords.current.clear(); readingPartials.current = false; }
     draftRevision.current += 1;
     draft.current = next;
     for (const listener of [...textListeners.current]) listener();
@@ -245,7 +259,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     const editing = field && field.ownerDocument.activeElement === field
       && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
       ? [field.selectionStart, field.selectionEnd] as const : null;
-    setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
+    const prefix = draft.current ? draft.current.trimEnd() + " " : "";
+    setText(prefix + spoken);
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
        scroll the newest words into view — an insert always follows the text,
@@ -269,23 +284,47 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       el.setSelectionRange(end, end);
       el.scrollTop = el.scrollHeight;
     });
+    return prefix.length;
   };
   /* onUnclaimedText catches the cap auto-stop, whose transcript no stop()
      promise waits for — it goes into the input for review, never auto-sent.
      onLiveCommit lands realtime segments in the draft while still talking. */
   /* A retried transcription replaces the words a failure kept in the field for the
      same audio, where they still stand unedited; otherwise it is appended. */
-  const replaceSpoken = (text: string, shown: string) => {
+  const trackPartial = (id: string, shown: string, at?: number) => {
+    if (!shown) { pendingWords.current.delete(id); return; }
+    if (pendingWords.current.has(id)) return;
+    const valid = at !== undefined && Number.isSafeInteger(at) && at >= 0 && draft.current.startsWith(shown, at);
+    pendingWords.current.set(id, valid ? { start: at, end: at + shown.length } : null);
+    if (!valid && at !== undefined) void dictationAudioStore()?.forgetPosition(id);
+  };
+  const replaceSpoken = (text: string, shown: string, id: string) => {
+    const at = pendingWords.current.get(id)?.start;
+    pendingWords.current.delete(id);
     const current = draft.current;
-    const at = shown ? current.lastIndexOf(shown) : -1;
-    if (at < 0) { if (text) insertSpoken(text); return; }
-    if (text && text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
+    if (at === undefined || !current.startsWith(shown, at)) {
+      insertSpoken(text);
+      return;
+    }
+    if (text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
     setStatus(null);
   };
   const dictation = useDictation({
     onError: (message) => setStatus({ kind: "err", text: message }),
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
+    onPendingText: trackPartial,
+    onStoredRead: rows => {
+      for (const { id, shownText, shownStart } of rows) {
+        if (pendingWords.current.has(id)) continue;
+        // An edit during the initial read may already have removed and
+        // recreated the words before we learned their position.
+        const edited = editedBeforeRead.current;
+        if (edited && shownStart !== undefined) void dictationAudioStore()?.forgetPosition(id);
+        trackPartial(id, shownText, edited ? undefined : shownStart);
+      }
+      readingPartials.current = false;
+    },
     onRecoveredText: replaceSpoken,
     scope: dictationScope,
   });
@@ -357,7 +396,9 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     stop: dictation.stop,
     currentText: () => textRef.current,
     setText,
-    submit: submitDraft,
+    // performVoiceSend already put the new tail in the field. An earlier
+    // incomplete recording still needs review, even if this Stop succeeded.
+    submit: text => { if (!readingPartials.current && !pendingWords.current.size) return submitDraft(text); },
   });
 
   const dictationRecording = dictation.phase === "rec";
