@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import type { McpRequestBinding } from "./server";
 
+/** Admission only. A reserved launch retains its normal execution budget. */
+export const SPAWN_ADMISSION_MS = 120_000;
 export const CONTROL_REQUEST_HEADER = "x-delegatus-mcp-request";
 export const CONTROL_RECOVERY_PATH = "/api/internal/mcp-request";
 export const EVIDENCE_LIMIT = 2048;

@@ -8596,6 +8596,21 @@ export class AgentRegistry {
     return this.sqliteStore?.snapshotTitleConversations(conversationIds) ?? [];
   }
 
+  spawnAdmissionIdentity(): string | null {
+    return this.sqliteMode === "sqlite" ? this.sqliteStore!.spawnAdmissionIdentity() : null;
+  }
+
+  closeSpawnAdmission(attempt: string, dispatch: string, identity: string, waitDeadlineAt: number, assertCurrent: () => void) {
+    return this.deliveryWriteOrBusy({ label: "spawn.admission.expiry", waitDeadlineAt }, () => {
+      assertCurrent();
+      if (Date.now() >= waitDeadlineAt || this.sqliteMode !== "sqlite") throw new Error("spawn admission unavailable");
+      // A receipt predating the decision index can still own the key.
+      const receipt = this.spawnReceiptForClientAttempt(attempt);
+      if (receipt) return { receipt };
+      return { decision: this.sqliteStore!.closeSpawnAdmission(attempt, dispatch, identity) };
+    });
+  }
+
   spawnReceiptForClientAttempt(clientAttemptId: string): SpawnReceipt | null {
     return this.readKeyed(file => {
       const receipt = registryRowsMatching(file,"receipts","clientAttemptId",clientAttemptId)[0];
@@ -10108,7 +10123,8 @@ export class AgentRegistry {
           const existingTitle = durableSemanticTitle(existing.launchProfile.title);
           const requestedTitle = durableSemanticTitle(profile.title);
           const titleCompatible = !existingTitle || !requestedTitle || existingTitle === requestedTitle;
-          const compatible = existing.requestDigest === (input.requestDigest ?? null)
+          const compatible = existing.mcpDispatchId === input.mcpDispatchId
+            && existing.requestDigest === (input.requestDigest ?? null)
             && existing.engine === input.engine
             && existing.cwd === input.cwd
             && existing.transport === (input.transport ?? null)
