@@ -902,6 +902,37 @@ test("a replayed adoption keeps its original target during an ABA-shaped retry",
   expect(orchestratorSeatFor("proj-a").active?.conversationId).toBe(OLD_ID);
 });
 
+test("adoption commits before delivery, replays a lost acknowledgement and respects supersession", async () => {
+  const { deps } = dependencies();
+  await executeOrchestratorSeatRequest(spawnRequest(), deps);
+  const incumbent = orchestratorSeatFor("proj-a").active!;
+  const request = { project: "proj-a", mandate: "Coordinate work", clientRequestId: "req_adopt_replay", conversationId: OLD_ID };
+  const observations: Array<[number, string, string]> = [];
+  deps.deliver = async message => {
+    const active = orchestratorSeatFor(request.project).active!;
+    expect(active.conversationId).toBe(OLD_ID);
+    expect(active.seatEpoch).toBeGreaterThan(incumbent.seatEpoch);
+    observations.push([active.seatEpoch, message.clientMessageId, message.text]);
+    if (observations.length === 1) throw new Error("lost acknowledgement");
+    return { ok: true };
+  };
+  expect(await executeOrchestratorSeatRequest(request, deps)).toMatchObject({ status: 500, body: { error: "lost acknowledgement" } });
+  expect((await executeOrchestratorSeatRequest({ ...request, mandate: "changed" }, deps)).status).toBe(200);
+  expect((await executeOrchestratorSeatRequest(request, deps)).status).toBe(200);
+  expect(observations).toEqual([observations[0]!, observations[0]!]);
+
+  deps.deliver = async () => {
+    const next = { project: request.project, clientRequestId: "req_superseding", conversationId: OLD_ID };
+    beginOrchestratorSeatIntent({ ...next, mode: "existing", mandate: "Latest" });
+    completeOrchestratorSeatIntent({ ...next, path: null });
+    return { ok: false, error: "superseded" };
+  };
+  const replacing = { ...request, clientRequestId: "req_adopt_again", conversationId: NEW_ID };
+  const failed = await executeOrchestratorSeatRequest(replacing, deps);
+  expect(failed.status).toBeGreaterThanOrEqual(400);
+  expect(orchestratorSeatFor(request.project).active?.intent.clientRequestId).toBe("req_superseding");
+});
+
 test("a failed delivery keeps the incumbent seated and reports a recoverable state", async () => {
   const { deps } = dependencies();
   await executeOrchestratorSeatRequest(spawnRequest(), deps);

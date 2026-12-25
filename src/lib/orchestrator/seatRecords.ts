@@ -111,6 +111,8 @@ export interface OrchestratorSeat {
   model?: string | null;
   /** False only for persisted rows written before runtime identity freezing. */
   runtimeIdentityFrozen?: boolean;
+  /** Existing conversation has authority, but its mandate still needs a delivery receipt. */
+  adoptionPending?: true;
   /** Content proof for recognizing login before the first authentication check. */
   authCredentialBaseline?: SeatAuthCredentialBaseline;
   /** Connector selection frozen with this spawn intent for idempotent replay. */
@@ -279,6 +281,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
     engine,
     model,
     runtimeIdentityFrozen,
+    ...(seat.adoptionPending === true && intent.mode === "existing" ? { adoptionPending: true as const } : {}),
     authCredentialBaseline: normalizeSeatAuthCredentialBaseline(seat.authCredentialBaseline),
     ...(typeof seat.telegramGrant === "boolean" ? { telegramGrant: seat.telegramGrant } : {}),
     ...(seat.firstRun === true ? { firstRun: true as const } : {}),

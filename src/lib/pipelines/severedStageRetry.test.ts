@@ -58,6 +58,7 @@ afterAll(async () => {
   fs.rmSync(isolated, { recursive: true, force: true });
 });
 
+const priorBoot = `linux:${["00000000", "0000", "4000", "8000", "000000000001"].join("-")}:pidns:pid:[1]`;
 const TOOL_CALL_AT = "2026-08-29T03:24:00.000Z";
 const TOOL_RESULT_AT = "2026-08-29T03:24:05.000Z";
 const STAGE_HEAD = "1111111111111111111111111111111111111111";
@@ -914,6 +915,8 @@ async function passedStageWithCapturedTree(spawns: string[], stop: (ports: Pipel
     exec: (command: string, args: string[], ...rest: unknown[]) => args[0] === "branch"
       ? { code: 0, stdout: `${loadPipelines()[0]?.branch ?? ""}\n`, stderr: "" }
       : (base.exec as (...all: unknown[]) => ReturnType<PipelinePorts["exec"]>)(command, args, ...rest),
+    stageHostTermination: (target, input) => plan && !planTreeRecorded && target.conversationId === plan.conversationId
+      ? { terminated: true, checked: 1 } : base.stageHostTermination!(target, input),
     stageHostTreeStillRunning: (ids: readonly string[]) => base.stageHostTreeStillRunning!(
       plan && !planTreeRecorded ? ids.filter(id => id !== plan.conversationId) : ids),
     conversationTurnInterrupted: async () => null,
@@ -1026,10 +1029,11 @@ test.each([
   ["fix", "review", "pass", "previous-boot"],
   ["fix", "review", "pass", "timeout"],
   ["fix", "review", "pass", "late-host"],
+  ["fix", "review", "pass", "after-reservation"],
   ["fix", "review", "pass", "exit-pending"],
 ] as const)("%s -> %s (%s) confirms the previous host before reserving the launch: %s", async (from, to, edge, scenario) => {
   const previous = scenario === "previous-boot" ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
-  const previousProcess = previous && { ...captureProcessIdentity(previous.pid), bootEpoch: "previous-boot" };
+  const previousProcess = previous && { ...captureProcessIdentity(previous.pid), bootEpoch: priorBoot };
   const stage = previousProcess?.startIdentity ? severedStage({ hostProcess: { ...previousProcess, startIdentity: previousProcess.startIdentity } }) : severedStage();
   const now = Date.parse("2026-08-29T04:00:00.000Z");
   const turnEnd = { text: "Done.", ts: now + 1_000 };
@@ -1040,7 +1044,7 @@ test.each([
   fs.writeFileSync(source, "");
   const rowKey = `claude:${stage.key.sessionId}`;
   const originalIdentity = stage.registry.readOnlySnapshot().entries[rowKey]!.structuredHost!.process!;
-  const lateHost = scenario === "late-host" ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
+  const lateHost = scenario === "late-host" || scenario === "after-reservation" ? Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" }) : null;
   const identity = lateHost ? captureProcessIdentity(lateHost.pid) : originalIdentity;
   const exitUnconfirmed = scenario === "timeout" || scenario === "exit-pending";
   let stopCalls = 0;
@@ -1103,9 +1107,15 @@ test.each([
       successorLaunchId = reserved.receipt.launchId;
       const conversationId = reserved.receipt.conversationId;
       if (!conversationId) throw new Error("successor conversation was unavailable");
+      if (scenario === "after-reservation" && events.length === 0) {
+        const entry = stage.registry.readOnlySnapshot().entries[rowKey]!;
+        stage.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
+        events.push("host-reappeared");
+      }
+      await onReserved({ launchId: successorLaunchId, conversationId });
+      expect(processIdentityMayRun(identity)).toBe(false);
       events.push("launch-reserved");
       spawns.push(input.clientAttemptId);
-      await onReserved({ launchId: successorLaunchId, conversationId });
       return { launchId: successorLaunchId, conversationId, sessionId: null, transcript: null, paneId: null };
     },
   };
@@ -1129,7 +1139,7 @@ test.each([
     { kind: "agent", role: "builder", conversationId: stage.conversationId }, ports)).error).toBeUndefined();
     stage.registry.upsert({ ...stage.registry.readOnlySnapshot().entries[rowKey]!, status: "idle" });
     expect(stage.registry.readOnlySnapshot().entries[rowKey]!.structuredTerminationSurvivors).toBeUndefined();
-    if (scenario === "already-gone" || scenario === "late-host") {
+    if (scenario === "already-gone" || lateHost) {
       stage.child.kill();
       await stage.child.exited;
       expect(processIdentityStatus(originalIdentity)).toBe("dead");
@@ -1164,11 +1174,11 @@ test.each([
       expect(successorLaunchId).toBeNull();
       expect(successor).toMatchObject({ state: "needs_decision", launchId: null, priorWriterStops: [{ tries: 3 }] });
       expect(lane.stateDetail).toContain(String(identity.pid));
-      expect(lane.stateDetail).toContain("3 automatic stops");
+      expect(lane.stateDetail).toContain(scenario === "exit-pending" ? "3 checks" : "3 automatic stops");
       expect(processIdentityStatus(identity)).toBe("alive");
     } else {
       const expected = scenario === "already-gone" || previous ? ["already-gone"] : [
-        ...(scenario === "late-host" ? ["host-reappeared"] : []),
+        ...(lateHost ? ["host-reappeared"] : []),
         ...Array(scenario === "second-stop" ? 2 : 1).fill("stop-requested"), "stop-confirmed",
       ];
       expect(events).toEqual([...expected, "launch-reserved"]);
@@ -1216,6 +1226,99 @@ function seatStructuredHost(registry: InstanceType<typeof AgentRegistry>, worktr
     },
   };
 }
+
+test.each(["boot", "namespace", "scope", "released", "unreadable", "binding", "missing", "no-process", "waiter", "generation"] as const)(
+  "a fresh controller confirms prior writer evidence before admission (%s)", async scenario => {
+    const spawns: string[] = [];
+    const fixture = await passedStageWithCapturedTree(spawns, () => undefined, { frozenAt: Date.parse("2026-11-14T09:00:00Z") });
+    const { stage, rowKey, root, helperIdentity, helper } = fixture;
+    const signals: number[] = [];
+    try {
+      stage.child.kill();
+      await stage.child.exited;
+      const scope = { unit: "delegatus-agent-claude-000000000001.scope", bootEpoch: root.bootEpoch! };
+      const file = stage.registry.snapshot();
+      const entry = file.entries[rowKey]!;
+      delete entry.structuredTerminationSurvivors;
+      delete entry.hostExitProcess;
+      entry.structuredHostOperationId = stage.launchId;
+      if (scenario === "boot" || scenario === "namespace") {
+        entry.status = "live";
+        entry.structuredHost!.process = { pid: helper.pid, startIdentity: null, bootEpoch: scenario === "boot"
+          ? priorBoot
+          : helperIdentity.bootEpoch!.replace(/pid:\[\d+\]$/, "pid:[1]") };
+      }
+      if (scenario === "scope" || scenario === "unreadable") entry.structuredHost!.scope = scope;
+      if (scenario === "released") {
+        const { recordReleasedAgentScope } = await import("@/lib/runtime/agentScopeLeftovers");
+        await recordReleasedAgentScope(stage.registry.filename, { key: rowKey, root, scope, releasedAt: fixture.ports.now() });
+      }
+      if (scenario === "binding" || scenario === "no-process") {
+        entry.structuredHost!.process = null;
+        entry.status = scenario === "binding" ? "unhosted" : "live";
+        entry.pendingAction = scenario === "binding" ? "spawn" : null;
+      }
+      if (scenario === "missing") delete file.entries[rowKey];
+      if (scenario === "waiter") entry.pendingHostExits = [{ launchId: stage.launchId, process: helperIdentity }];
+      if (scenario === "generation") {
+        entry.structuredHost!.process = helperIdentity;
+        const conversation = file.conversations[stage.conversationId]!;
+        const tail = { ...conversation.generations[0]!, id: "tail", path: path.join(stage.worktreeDir, "tail.jsonl") };
+        conversation.generations.push(tail);
+        file.entries["claude:tail"] = { ...entry, key: { ...entry.key, sessionId: tail.id }, artifactPath: tail.path,
+          structuredHostOperationId: "other-launch", structuredHost: { ...entry.structuredHost!, process: root } };
+      }
+      fs.writeFileSync(stage.registry.filename, JSON.stringify(file));
+      const registry = new AgentRegistry(stage.registry.filename, undefined, undefined, { sqliteMode: "off" });
+      setAgentRegistryForTests(registry);
+      let collected = false;
+      const scopeState = async () => {
+        if (scenario === "unreadable") throw new Error("scope unavailable");
+        return collected ? "not-found" : "loaded";
+      };
+      const fresh = () => {
+        const ports = defaultPipelinePorts({ scopeState });
+        return { ...fixture.ports, stageHostTreeStillRunning: ports.stageHostTreeStillRunning,
+          stageHostTermination: ports.stageHostTermination,
+          stopSettledStageWriter: async (target: Parameters<typeof stopSettledPipelineStageWriter>[0]) =>
+            stopSettledPipelineStageWriter(target, { client: null, termination: {
+              signal: (pid, signal) => {
+                signals.push(pid);
+                if (Math.abs(pid) === helper.pid && ["waiter", "generation"].includes(scenario)) helper.kill(signal);
+              },
+              stopScope: async () => { throw new Error("scope still loaded"); },
+              sleep: async () => { if (signals.length) await helper.exited; }, graceMs: 20, deadlineMs: 80,
+            } }),
+        };
+      };
+      for (let tick = 0; tick < 9 && spawns.length === 1; tick++) {
+        await tickPipelines(fixture.endedTurns, fresh());
+        const lane = loadPipelines()[0]!;
+        if (lane.stateDetail?.includes("waiting for an earlier") && !collected && ["scope", "released", "binding"].includes(scenario)) {
+          expect(spawns).toHaveLength(1);
+          if (scenario === "binding") registry.upsert({ ...entry, pendingAction: null, status: "idle",
+            structuredHost: { ...entry.structuredHost!, process: root } });
+          else {
+            expect(lane.stateDetail).toContain(scope.unit);
+            helper.kill();
+            await helper.exited;
+          }
+          collected = true;
+        }
+        fixture.ports.advanceWallClock(5000);
+      }
+      if (["namespace", "unreadable", "missing", "no-process"].includes(scenario)) {
+        expect(spawns).toHaveLength(1);
+        expect(loadPipelines()[0]?.state).toBe("needs_decision");
+        expect(loadPipelines()[0]?.stateDetail).toContain(stage.conversationId);
+      } else {
+        expect(spawns).toHaveLength(2);
+        if (["scope", "released", "binding"].includes(scenario)) expect(collected).toBe(true);
+      }
+      expect(signals).toEqual(["waiter", "generation"].includes(scenario) ? [helper.pid] : []);
+      registry.close();
+    } finally { await fixture.cleanup(); }
+  }, 30_000);
 
 test("a passed stage's idle host whose captured tree keeps running is stopped by its recorded identities, and the next stage starts with no manual kill", async () => {
   const spawns: string[] = [];

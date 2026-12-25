@@ -55,22 +55,10 @@ export type {
  *
  * The legacy single-instance record (`./store`) stays the bridge's manager
  * pointer; a seat is the operator's durable statement that ONE conversation
- * owns ONE project's board. A seat is written in two durable steps that
- * together make designate-and-inject atomic:
- *
- *  - a PENDING INTENT, persisted before anything is spawned or delivered. It
- *    carries the mandate and the client's idempotency key, so a crash between
- *    "prompt delivered" and "seat active" is recoverable: the retry replays the
- *    same key, the delivery layer deduplicates on it, and completion happens
- *    exactly once.
- *  - ACTIVATION, which seats the conversation, records the mandate that was
- *    actually delivered, and — when a different conversation held the seat —
- *    writes a durable REVOCATION for the predecessor in the same transaction.
- *
- * Nothing here grants authority by itself: `./authority` reads seats and
- * revocations and fails closed on anything conflicting, revoked, superseded or
- * cross-project. A pending intent grants nothing, which is exactly why a
- * designation with no delivered mandate cannot exist as an authority.
+ * owns ONE project's board. A pending intent grants nothing. Activation
+ * commits the designation and any revocation together before the mandate
+ * leaves. The launch receipt or pending adoption marker keeps delivery
+ * replayable under the original request key until acknowledged.
  *
  * ABA is prevented by the seat epoch: every activation takes the next epoch
  * from a monotonic counter, and a revocation records the epoch it ended. A
@@ -352,10 +340,12 @@ export function orchestratorSeatSlotFor(project: string): {
   };
 }
 
+export const SEAT_MANDATE_REFUSED = "seat designation expired or changed before mandate delivery";
+
 /** Queue replay must still target the exact designation that admitted the mandate. */
-export function currentSeatLaunch(receipt: SpawnReceipt): boolean {
+export function currentSeatLaunch(receipt: SpawnReceipt, now = Date.now()): boolean {
   const marker = receipt.seatMandate;
-  if (!marker || !receipt.clientAttemptId) return false;
+  if (!marker || !receipt.clientAttemptId || (marker.deadlineAt !== null && !(now < marker.deadlineAt))) return false;
   const { active } = orchestratorSeatSlotFor(marker.project);
   return active?.seatEpoch === marker.seatEpoch && active.intent.clientRequestId === receipt.clientAttemptId
     && active.conversationId === receipt.conversationId && active.intent.launchId === receipt.launchId;
@@ -771,11 +761,8 @@ export type CompleteSeatIntentResult =
   | { kind: "missing" };
 
 /**
- * Activate the pending intent — the mandate has provably been delivered (or
- * durably accepted for exactly-once delivery by the spawn receipt) to
- * `conversationId`. One atomic write seats the conversation AND revokes a
- * differing predecessor, so there is no interleaving in which both, or
- * neither, hold the project.
+ * Activate the pending intent and retain the predecessor until a staged
+ * launch materializes or an adopted conversation accepts its mandate.
  */
 export function completeOrchestratorSeatIntent(input: {
   project: string;
@@ -787,6 +774,7 @@ export function completeOrchestratorSeatIntent(input: {
   model?: string | null;
   now?: string;
   preparedAuthCredentialBaseline?: SeatAuthCredentialBaseline | null;
+  adoptionPending?: true;
 }): CompleteSeatIntentResult {
   const observed = orchestratorSeatFor(input.project).pending;
   const baseline = observed && !observed.authCredentialBaseline
@@ -829,14 +817,16 @@ export function completeOrchestratorSeatIntent(input: {
        the conversation id and the mandate is delivered exactly once by the
        receipt — but it is not yet PROVEN, so the predecessor it replaced is
        kept as the rollback until it is. */
-    const provisional = pending.intent.mode === "spawn" && input.path === null;
-    if (provisional && active?.conversationId && active.conversationId !== input.conversationId) {
+    const adoption = pending.intent.mode === "existing" && input.adoptionPending;
+    const provisional = adoption || pending.intent.mode === "spawn" && input.path === null;
+    if (provisional && active?.conversationId && (adoption || active.conversationId !== input.conversationId)) {
       file.rollbacks[project] = active;
     } else {
       delete file.rollbacks[project];
     }
     const seat: OrchestratorSeat = {
       ...pending,
+      ...(adoption ? { adoptionPending: true as const } : {}),
       conversationId: input.conversationId,
       path: input.path,
       engine: pending.engine ?? (input.engine?.trim() || null),
@@ -851,6 +841,19 @@ export function completeOrchestratorSeatIntent(input: {
     delete file.pending[project];
     file.seats[project] = seat;
     return { write: true, result: { kind: "activated", seat, revoked } };
+  }));
+}
+
+/** A delayed acknowledgement can settle only the designation that sent it. */
+export function confirmSeatAdoption(seat: OrchestratorSeat): OrchestratorSeat | null {
+  return withAccountMutationLock(() => mutateSeats<OrchestratorSeat | null>(file => {
+    const active = file.seats[seat.project];
+    if (active?.seatEpoch !== seat.seatEpoch || active.conversationId !== seat.conversationId
+      || active.intent.clientRequestId !== seat.intent.clientRequestId) return { write: false, result: null };
+    if (!active.adoptionPending) return { write: false, result: active };
+    delete active.adoptionPending;
+    delete file.rollbacks[seat.project];
+    return { write: true, result: active };
   }));
 }
 
@@ -957,6 +960,8 @@ export function failOrchestratorSeatIntent(
  * orchestrator, and nothing here may unseat one of those.
  */
 export function abandonStillbornOrchestratorSeat(input: {
+  adoptionEpoch?: number;
+  launchId?: string;
   project: string;
   clientRequestId: string;
   error: string;
@@ -974,7 +979,11 @@ export function abandonStillbornOrchestratorSeat(input: {
   const project = canonicalOrchestratorProject(input.project);
   const active = file.seats[project];
   if (!active || active.intent.clientRequestId !== input.clientRequestId) return null;
-  if (active.state !== "active" || active.intent.mode !== "spawn" || active.path !== null) return null;
+  if (active.state !== "active") return null;
+  if (input.adoptionEpoch !== undefined) {
+    if (!active.adoptionPending || active.seatEpoch !== input.adoptionEpoch) return null;
+  } else if (active.intent.mode !== "spawn" || active.path !== null
+    || input.launchId !== undefined && active.intent.launchId !== input.launchId) return null;
   if (!active.conversationId) return null;
 
   const recorded = file.rollbacks[project] ?? null;

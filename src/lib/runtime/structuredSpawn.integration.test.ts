@@ -8577,7 +8577,7 @@ test("a capability write interruption before startHost retains prepublication re
   } finally { interrupted.mockRestore(); setAgentRegistryForTests(null); registry.close(); journal.close(); }
 });
 
-test.each(["pending", "expired", "withdrawn", "replaced", "superseded"] as const)(
+test.each(["pending", "expired", "withdrawn", "replaced", "superseded", "queue-expired", "queue-replaced", "queue-unknown"] as const)(
   "a staged seat releases its first message only under the committed designation (%s)", async scenario => {
     const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, orchestratorSeatFor } =
       await import("@/lib/orchestrator/seats");
@@ -8590,7 +8590,7 @@ test.each(["pending", "expired", "withdrawn", "replaced", "superseded"] as const
     const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
     const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
     const client = runtimeClient(journal);
-    const id = ["00000000", "0000", "4000", "8000", String({ pending: 1, expired: 2, withdrawn: 3, replaced: 4, superseded: 5 }[scenario]).padStart(12, "0")].join("-");
+    const id = ["00000000", "0000", "4000", "8000", String({ pending: 1, expired: 2, withdrawn: 3, replaced: 4, superseded: 5, "queue-expired": 6, "queue-replaced": 7, "queue-unknown": 8 }[scenario]).padStart(12, "0")].join("-");
     const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
     const native = captureProcessIdentity(child.pid);
     const stopChild = async () => {
@@ -8627,6 +8627,9 @@ test.each(["pending", "expired", "withdrawn", "replaced", "superseded"] as const
       if (begun.kind !== "created") throw new Error("expected a new reservation");
       const receipt = begun.receipt;
       const deliveries: string[] = [];
+      const queued = scenario.startsWith("queue-");
+      const key = { engine: "codex" as const, sessionId: id };
+      const operationId = `spawn_message_${receipt.launchId}`;
       const launching = spawnStructuredConversation({
         engine: "codex", receipt, registry, client,
         spec: { command: "codex", cwd, windowName: "rotation", engine: "codex", transcript: artifactPath },
@@ -8656,11 +8659,45 @@ test.each(["pending", "expired", "withdrawn", "replaced", "superseded"] as const
             completeOrchestratorSeatIntent({ project, clientRequestId: "next", conversationId: "conversation_other", path: null, now: at() });
           }
           await input.firstMessageAdmissionGuard?.();
+          if (queued) {
+            await client.append({ scope: { type: "session", id: receipt.conversationId }, kind: "session-status",
+              payload: { conversationId: receipt.conversationId, sessionKey: key, hostKind: "codex-app-server",
+                host: "hosted", turn: "idle", provenance: "structured", accountId: request.accountId, cwd,
+                artifactPath, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null } });
+            await client.command({ kind: "send", operationId, conversationId: receipt.conversationId,
+              idempotencyKey: `spawn_${receipt.launchId}`, text: next.seat.mandate, policy: "queue" });
+            throw new StructuredInitialMessageTimeoutError("first message still queued");
+          }
           deliveries.push(orchestratorSeatFor(project).active!.conversationId!);
         },
         processIdentity: () => captureProcessIdentity(process.pid),
       });
-      if (scenario === "pending") {
+      if (queued) {
+        await launching;
+        expect(registry.spawnReceipt(receipt.launchId)?.state).toBe("path-pending");
+        expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        if (scenario === "queue-replaced") {
+          const newer = { project, clientRequestId: "next", conversationId: "conversation_other", now: at() };
+          beginOrchestratorSeatIntent({ ...newer, mode: "existing", mandate: "Coordinate work." });
+          completeOrchestratorSeatIntent({ ...newer, path: null });
+        } else now += 1000;
+        if (scenario !== "queue-unknown") {
+          await bindStructuredDeliveryQueue([{ key, host }], { registry, client, now: () => now });
+          await kickStructuredDeliveryQueue();
+          await waitFor(() => ["failed", "delivered"].includes(journal.operationResult(operationId)?.receipt.status ?? ""));
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("failed");
+        }
+        const { recoverStagedStructuredLaunch } = await import("./structuredSpawn");
+        const recovery = stagedLaunchRecovery(registry.spawnReceipt(receipt.launchId))!;
+        for (let pass = 0; pass < 2; pass++) {
+          await recoverStagedStructuredLaunch(receipt.launchId, registry, client, { now: () => recovery.nextTryAt + pass * 5000 });
+        }
+        expect(host.sent).toEqual([]);
+        expect(registry.spawnReceipt(receipt.launchId)?.state).toBe(scenario === "queue-unknown" ? "path-pending" : "failed");
+        expect(host.releaseCount).toBe(scenario === "queue-unknown" ? 0 : 1);
+        expect(orchestratorSeatFor(project).active?.conversationId).toBe(scenario === "queue-replaced"
+          ? "conversation_other" : scenario === "queue-unknown" ? receipt.conversationId : incumbent);
+      } else if (scenario === "pending") {
         await launching;
         expect(deliveries).toEqual([receipt.conversationId]);
         expect(orchestratorSeatFor(project).active?.intent.launchId).toBe(receipt.launchId);
@@ -8673,6 +8710,7 @@ test.each(["pending", "expired", "withdrawn", "replaced", "superseded"] as const
         expect(orchestratorSeatFor(project).active?.conversationId).toBe(scenario === "replaced" || scenario === "superseded" ? "conversation_other" : incumbent);
       }
     } finally {
+      if (scenario.startsWith("queue-")) await bindStructuredDeliveryQueue([], { registry, client: null });
       setSeatCommandDependenciesForTests(null);
       setAgentRegistryForTests(null);
       await stopChild();

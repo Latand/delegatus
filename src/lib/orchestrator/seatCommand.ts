@@ -83,6 +83,7 @@ import {
   activeOrchestratorSeats,
   beginOrchestratorSeatIntent,
   completeOrchestratorSeatIntent,
+  confirmSeatAdoption,
   confirmOrchestratorSeatMaterialization,
   failOrchestratorSeatIntent,
   canonicalOrchestratorProject,
@@ -108,11 +109,11 @@ import {
  * deferred). The order is:
  *
  *  1. persist the PENDING intent (grants nothing, delivers nothing);
- *  2. reserve a launch carrying the seat epoch, or deliver to a selected
- *     existing conversation under its durable message key;
+ *  2. reserve a launch carrying the seat epoch or select an existing conversation;
  *  3. commit the designation and revoke a differing predecessor. The launch
  *     owner verifies this commit before dispatching its first message, even
  *     if it recovers the launch after the requesting process has exited.
+ *     Adoption sends under the original message key after the same commit.
  *
  * An intent that recorded an error is the exception, and deliberately so
  * (issue #1067): it is TERMINAL, so the next begin clears it into durable
@@ -637,6 +638,7 @@ async function activate(
     engine?: string | null;
     model?: string | null;
     stagedMandate?: SpawnReceipt["seatMandate"];
+    adoptionPending?: true;
   },
   dependencies: SeatCommandDependencies,
   admission?: SeatLaunchAdmission,
@@ -749,6 +751,7 @@ async function activate(
       model: input.model,
       now: dependencies.now(),
       preparedAuthCredentialBaseline,
+      adoptionPending: input.adoptionPending,
     });
     return result;
   }, { holder: "orchestrator seat activation", waitMs: dependencies.seatStoreWaitMs ?? SEAT_STORE_WAIT_MS });
@@ -780,7 +783,7 @@ export async function prepareSeatMandate(receipt: SpawnReceipt): Promise<() => v
   const dependencies = activeSeatCommandDependencies();
   const assertCurrent = () => {
     if (deadlineAt !== null && !(Date.parse(dependencies.now()) < deadlineAt)) throw new Error("seat project deadline exceeded");
-    if (!currentSeatLaunch(receipt)) {
+    if (!currentSeatLaunch(receipt, Date.parse(dependencies.now()))) {
       throw new Error("seat designation changed before mandate delivery");
     }
   };
@@ -836,6 +839,30 @@ async function reconcileAuthorityProjections(
   throw new AccountAdmissionChangedError();
 }
 
+async function deliverAdoption(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): Promise<SeatCommandResult> {
+  const { project, conversationId, path, seatEpoch, intent: { clientRequestId } } = seat;
+  const superseded = { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
+  const current = orchestratorSeatSlotFor(project).active;
+  if (!conversationId || current?.seatEpoch !== seatEpoch || current.conversationId !== conversationId
+    || current.intent.clientRequestId !== clientRequestId) return superseded;
+  if (!current.adoptionPending) return replayedSeatResponse(current);
+  // A thrown error may follow a successful send. Leave the marker in place
+  // so a restart asks the delivery ledger about the same key and bytes.
+  const delivery = await dependencies.deliver({ conversationId, path,
+    clientMessageId: `${seatMessageKeys.mandate}${clientRequestId}`,
+    text: orchestratorMandateWithRoleTable(seat.mandate, seat.roleTable ?? null) });
+  if (!delivery.ok) {
+    const error = delivery.error ?? "mandate delivery failed";
+    const rollback = abandonStillbornOrchestratorSeat({ project, clientRequestId, adoptionEpoch: seatEpoch, error, now: dependencies.now() });
+    if (!rollback) return superseded;
+    return { status: 502, body: { error, code: "mandate_delivery_failed", seat: rollback.terminalized.seat } };
+  }
+  const confirmed = confirmSeatAdoption(seat);
+  if (!confirmed) return superseded;
+  return { status: 200, body: { ok: true, state: "settled", conversationId, path,
+    delivery: delivery.outcome ?? "delivered", seat: confirmed } };
+}
+
 async function reconcileCompletedSeatReplay(
   project: string,
   clientRequestId: string,
@@ -876,6 +903,14 @@ function reconcileActiveSeatLaunch(
 ): StillbornSeatRollback | null | Promise<null> {
   const active = orchestratorSeatFor(project).active;
   if (!active?.conversationId || active.intent.mode !== "spawn" || active.path !== null) return null;
+  // A staged launch may create a readable empty transcript before its
+  // queued mandate passes the designation and deadline checks.
+  const launch = active.intent.launchId && agentRegistry().spawnReceipt(active.intent.launchId);
+  if (launch && launch.seatMandate?.seatEpoch === active.seatEpoch && launch.state !== "completed") {
+    if (launch.state !== "failed") return null;
+    return abandonStillbornOrchestratorSeat({ project, clientRequestId: active.intent.clientRequestId,
+      launchId: launch.launchId, error: launch.error ?? "seat launch failed", now: dependencies.now() });
+  }
   /* READABLE OUTRANKS EVERY RECEIPT. An admitted receipt names a conversation
      long before a transcript exists under it, and a receipt can read terminal
      while the conversation it launched is alive and answering. So the question
@@ -1410,6 +1445,7 @@ async function runOrchestratorSeatRequest(
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
   if (completedReplay) {
     admission?.assertOwner?.();
+    if (completedReplay.adoptionPending) return deliverAdoption(completedReplay, dependencies);
     return replayedSeatResponse(completedReplay);
   }
 
@@ -1491,6 +1527,7 @@ async function runOrchestratorSeatRequest(
     if (begun.kind === "completed") {
       const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
       if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
+      if (repaired.adoptionPending) return deliverAdoption(repaired, dependencies);
       return replayedSeatResponse(repaired);
     }
     if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat, dependencies);
@@ -1507,50 +1544,15 @@ async function runOrchestratorSeatRequest(
       return { status: 409, body: { error, code: "adoption_target_unavailable", seat: terminalized?.seat ?? null } };
     }
 
-    const delivery = await dependencies.deliver({
-      conversationId: deliveryTarget.conversationId,
-      path: deliveryTarget.path,
-      /* Derived, never minted: a retry after a lost response reuses the same
-         id and the delivery receipts answer it instead of delivering twice. */
-      clientMessageId: `${seatMessageKeys.mandate}${clientRequestId}`,
-      /* The intent's recorded mandate and role table are what completes: a
-         pending replay whose caller recomposed its text, or whose registry
-         changed since the first attempt, must not deliver a second variant
-         under the same clientMessageId. */
-      text: orchestratorMandateWithRoleTable(begun.seat.mandate, begun.seat.roleTable ?? null),
-    });
-    if (!delivery.ok) {
-      const error = delivery.error ?? "mandate delivery failed";
-      const terminalized = failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now());
-      return {
-        status: 502,
-        body: {
-          error,
-          code: "mandate_delivery_failed",
-          /* Recoverable, not a dead end: the incumbent (if any) still holds the
-             seat, and the selected conversation can be resumed from the board
-             before retrying. The intent this returns is TERMINAL (issue #1067)
-             and already terminalized into `intentHistory` (issue #1757), so a
-             retry — even under this same request id — composes afresh rather
-             than replaying the mandate that failed. */
-          seat: terminalized?.seat ?? null,
-        },
-      };
+    const activated = await activate({ project, clientRequestId, conversationId: deliveryTarget.conversationId,
+      path: deliveryTarget.path, adoptionPending: true }, dependencies, admission);
+    if (activated?.hold) return activated.hold;
+    // A concurrent replay can commit while activation waits for its lock.
+    const committed = activated?.seat ?? orchestratorSeatSlotFor(project).active;
+    if (!committed || committed.seatEpoch !== begun.seat.seatEpoch || committed.conversationId !== deliveryTarget.conversationId) {
+      return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
     }
-    const activated = await activate({ project, clientRequestId, conversationId: deliveryTarget.conversationId, path: deliveryTarget.path }, dependencies, admission);
-    if (!activated) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
-    if (activated.hold) return activated.hold;
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        state: "settled",
-        conversationId: deliveryTarget.conversationId,
-        path: deliveryTarget.path,
-        delivery: delivery.outcome ?? "delivered",
-        seat: activated.seat,
-      },
-    };
+    return deliverAdoption(committed, dependencies);
   }
 
   /* Spawn mode: a fresh orchestrator whose FIRST PROMPT is the mandate, so the

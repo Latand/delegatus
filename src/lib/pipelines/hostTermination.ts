@@ -11,7 +11,7 @@ import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
 
-export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
+export function recordedProcessTerminated(identity: ProcessIdentity, writer = false): boolean {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0) return false;
   try {
     const currentBoot = systemBootEpoch();
@@ -24,7 +24,7 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
     if (process.platform === "linux" && identity.bootEpoch && currentBoot && identity.bootEpoch !== currentBoot) {
       return differentKernelBoot(identity.bootEpoch, currentBoot);
     }
-    return processIdentityStatus(identity, {
+    const status = processIdentityStatus(identity, {
       pidAlive: pid => {
         if (process.platform !== "linux") return procBackend.pidAlive(pid);
         try { fs.statSync(`/proc/${pid}`); return true; }
@@ -42,14 +42,15 @@ export function recordedProcessTerminated(identity: ProcessIdentity): boolean {
       },
       processIdentity: pid => procBackend.processIdentity(pid),
       bootEpoch: () => currentBoot,
-    }) === "dead";
+    });
+    return status === "dead" || writer && procBackend.processExited(identity.pid);
   } catch { return false; }
 }
 
 /** Retained native waiters and captured descendants belong to the exit proof.
  * Unreadable kernel evidence and incomplete live identities keep it open. */
-export type HostTerminationProbe = { terminated: boolean; progress?: HostTerminationProgress; checked: number; sourceRevision?: string };
-export type HostTerminationInput = { owner: string; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
+export type HostTerminationProbe = { terminated: boolean; detail?: string; progress?: HostTerminationProgress; checked: number; sourceRevision?: string };
+export type HostTerminationInput = { owner: string; writer?: boolean; identities: readonly ProcessIdentity[]; identitySources?: readonly (readonly ProcessIdentity[])[];
   identitySourceRevision?: string; progress?: HostTerminationProgress; limit?: number;
   parkedRefusalStop?: { binding: IdleStopBinding; delivered: boolean };
   scopeState?: (unit: string) => Promise<string> };
@@ -64,7 +65,7 @@ function registryOwner(registry: ReturnType<typeof agentRegistry>): string {
 
 type LaunchEvidenceKey = { launchId: string; sessionKey: IdleStopBinding["sessionKey"]; path: string };
 
-function hostExitIdentities(entry: AgentRegistryEntry): ProcessIdentity[] {
+export function hostExitIdentities(entry: AgentRegistryEntry): ProcessIdentity[] {
   const domain = entry.structuredHost?.signalDomain;
   // The writer claim belongs to the Viewer and can outlive this host.
   return [entry.structuredHost?.process, entry.structuredHost?.exitProcess, entry.paneAgent, entry.hostExitProcess,
@@ -139,7 +140,8 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       const scope = recordedAgentScope(entry.structuredHost);
       if (scope) scopes.set(`${scope.unit}\u0000${scope.bootEpoch ?? ""}`, scope);
       const recorded = hostExitIdentities(entry);
-      if (!recorded.length && !["dead", "unhosted"].includes(entry.status)) return unknown;
+      if (!recorded.length && (!["dead", "unhosted"].includes(entry.status)
+        || input.writer && !entry.pendingHostExits?.length && !entry.structuredTerminationSurvivors?.length)) return unknown;
       if (recorded.length) registryIdentitySources.push(recorded);
       if (entry.pendingHostExits?.length) {
         const exits = launchKey
@@ -168,17 +170,18 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
     // unconfirmed.
     for (const scope of scopes.values()) {
       if (!scope) continue;
+      const held = { ...unknown, detail: `scope ${scope.unit} has not been confirmed collected` };
       const currentBoot = systemBootEpoch();
       if (scope.bootEpoch && currentBoot && scope.bootEpoch !== currentBoot) {
         if (differentKernelBoot(scope.bootEpoch, currentBoot)) continue;
-        return unknown;
+        return held;
       }
       try {
         const loadState = input.scopeState ? await input.scopeState(scope.unit)
           : await agentScopeCommand(["show", "--value", "-p", "LoadState", scope.unit]);
         if (!inputCurrent() || !sourceCurrent()) return unknown;
-        if (loadState !== "not-found") return unknown;
-      } catch { return unknown; }
+        if (loadState !== "not-found") return held;
+      } catch { return held; }
     }
     const preparationCost = (current?.generations.length ?? 0) + entries.length + scopes.size;
     if (preparationCost >= limit) return unknown;
@@ -209,7 +212,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         at -= identities.length;
       }
       if (!identity) return unknown;
-      if (!recordedProcessTerminated(identity)) break;
+      if (!recordedProcessTerminated(identity, input.writer)) break;
       next++;
     }
     if (!inputCurrent() || !sourceCurrent()) return unknown;
