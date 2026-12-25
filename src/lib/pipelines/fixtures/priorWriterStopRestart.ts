@@ -30,6 +30,7 @@ import { loadPipelines } from "../store";
 
 type Config = {
   registryPath: string;
+  scopeState?: "not-found";
   /** The first process's wall clock when it handed over, as the lane recorded it. */
   clockAt: string;
   worktreeDir: string;
@@ -56,7 +57,7 @@ const stops: string[] = [];
 const keys: string[] = [];
 const sent: Array<[number, string]> = [];
 const spawned: string[] = [];
-const defaults = defaultPipelinePorts();
+const defaults = defaultPipelinePorts(config.scopeState ? { scopeState: async () => config.scopeState! } : {});
 const ports: PipelinePorts = {
   ...defaults,
   engineReadiness: () => "connected",
@@ -99,13 +100,16 @@ const ports: PipelinePorts = {
   stopSettledStageWriter: (target, operationId) => {
     stops.push(target.conversationId!);
     keys.push(operationId);
+    const signalLands = target.conversationId === config.signalsLandFor;
+    let elapsed = 0;
     return stopSettledPipelineStageWriter(target, {
       operationId, client: null,
       termination: {
         signal: (pid, signal) => {
           sent.push([pid, signal]);
-          if (target.conversationId === config.signalsLandFor) process.kill(pid, signal);
+          if (signalLands) process.kill(pid, signal);
         },
+        ...(!signalLands ? { now: () => elapsed, sleep: async (ms: number) => { elapsed += ms; } } : {}),
         graceMs: 20, deadlineMs: 80,
       },
     });

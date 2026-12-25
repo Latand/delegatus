@@ -352,6 +352,9 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  /** Trusted seat admission. A restarted dispatcher must verify the same
+      designation before sending the launch's first message. */
+  seatMandate?: { project: string; seatEpoch: number; deadlineAt: number | null };
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -649,6 +652,7 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
+  seatMandate?: SpawnReceipt["seatMandate"];
   /** Project of a direct operator launch, attested by the Viewer. */
   operatorLaunchWakeProject?: string;
   engine: AgentEngine;
@@ -10112,6 +10116,8 @@ export class AgentRegistry {
             && existing.engine === input.engine
             && existing.cwd === input.cwd
             && existing.transport === (input.transport ?? null)
+            && existing.seatMandate?.seatEpoch === input.seatMandate?.seatEpoch
+            && existing.seatMandate?.project === input.seatMandate?.project
             && existing.accountPin === (input.accountPin === true)
             && existing.explicitProject === explicitProject
             && (existing.supersedes?.conversationId ?? null) === supersedes
@@ -10238,6 +10244,7 @@ export class AgentRegistry {
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
         ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
+        ...(input.seatMandate ? { seatMandate: { ...input.seatMandate } } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,

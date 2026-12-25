@@ -3,7 +3,7 @@ import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentS
 import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
-import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { currentSeatLaunch, readOrchestratorSeatFileOrNull, SEAT_MANDATE_REFUSED } from "@/lib/orchestrator/seats";
 import { cancelSendFailureNotice, initializeSendFailureNotices, recordSendFailureNotice, sendFailureWarningSuppressed, sweepSendFailureNotices } from "./sendFailureNotice";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
 import { withHostStopOrigin } from "./hostExit";
@@ -1137,6 +1137,13 @@ export async function bindStructuredDeliveryQueue(
   };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));
   const currentHostClaim = structuredHostClaim(registry);
+  const authorizeMandate = (operationId: string, conversationId: string) => {
+    if (!operationId.startsWith("spawn_message_")) return;
+    const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+    if (receipt?.seatMandate && (receipt.conversationId !== conversationId || !currentSeatLaunch(receipt, nativeNow())))
+      throw new StructuredSendRefusedError(SEAT_MANDATE_REFUSED);
+    return receipt;
+  };
   const nativeQueueExecutor = new NativeQueueExecutor({
     client,
     writerClaim: currentHostClaim,
@@ -1149,6 +1156,7 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
       authorizeAccountDispatch(conversationId, operationId);
+      authorizeMandate(operationId, conversationId);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
       if (reason !== LEGATUS_ACCESS_CHANGED) return;
@@ -1501,7 +1509,7 @@ export async function bindStructuredDeliveryQueue(
           throw new StructuredSendRefusedError(isLegatusHandoffKey(clientMessageId ?? operationId)
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (!operationId.startsWith("spawn_message_")) return;
-        const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+        const receipt = authorizeMandate(operationId, conversationId);
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
           throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
       },

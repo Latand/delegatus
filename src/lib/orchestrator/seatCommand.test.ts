@@ -899,6 +899,38 @@ test("a replayed adoption keeps its original target during an ABA-shaped retry",
   expect(orchestratorSeatFor("proj-a").active?.conversationId).toBe(OLD_ID);
 });
 
+test("adoption commits before delivery, replays a lost acknowledgement and respects supersession", async () => {
+  const { deps } = dependencies();
+  await executeOrchestratorSeatRequest(spawnRequest(), deps);
+  const incumbent = orchestratorSeatFor("proj-a").active!;
+  const request = { project: "proj-a", mandate: "Coordinate work", clientRequestId: "req_adopt_replay", conversationId: OLD_ID };
+  const observations: Array<[number, string, string]> = [];
+  deps.deliver = async message => {
+    const active = orchestratorSeatFor(request.project).active!;
+    expect(active.conversationId).toBe(OLD_ID);
+    expect(active.seatEpoch).toBeGreaterThan(incumbent.seatEpoch);
+    observations.push([active.seatEpoch, message.clientMessageId, message.text]);
+    if (observations.length === 1) throw new Error("lost acknowledgement");
+    return { ok: true };
+  };
+  expect(await executeOrchestratorSeatRequest(request, deps)).toMatchObject({ status: 500, body: { error: "lost acknowledgement" } });
+  expect(await executeOrchestratorSeatRequest({ ...request, mandate: "changed" }, deps))
+    .toMatchObject({ status: 200, body: { replayed: true } });
+  expect((await executeOrchestratorSeatRequest(request, deps)).status).toBe(200);
+  expect(observations).toEqual([observations[0]!, observations[0]!]);
+
+  deps.deliver = async () => {
+    const next = { project: request.project, clientRequestId: "req_superseding", conversationId: OLD_ID };
+    beginOrchestratorSeatIntent({ ...next, mode: "existing", mandate: "Latest" });
+    completeOrchestratorSeatIntent({ ...next, path: null });
+    return { ok: false, error: "superseded" };
+  };
+  const replacing = { ...request, clientRequestId: "req_adopt_again", conversationId: NEW_ID };
+  const failed = await executeOrchestratorSeatRequest(replacing, deps);
+  expect(failed.status).toBeGreaterThanOrEqual(400);
+  expect(orchestratorSeatFor(request.project).active?.intent.clientRequestId).toBe("req_superseding");
+});
+
 test("a failed delivery keeps the incumbent seated and reports a recoverable state", async () => {
   const { deps } = dependencies();
   await executeOrchestratorSeatRequest(spawnRequest(), deps);
@@ -4208,4 +4240,33 @@ test("a rotation key that already names another project's seat change is refused
     expect(orchestratorSeatFor("proj-b")).toMatchObject({ active: null, pending: null });
     expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
   } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a rotation that returns on the project deadline keeps the incumbent through reconciliation", async () => {
+  const { SeatTickWork } = await import("@/lib/monitor/seatTickWork");
+  const { old, automaticReplacement } = strandedSeatFixture();
+  const project = "proj-a", clientRequestId = "deadline-rotation";
+  let elapsed = 0;
+  const work = new SeatTickWork(project, 5000, () => elapsed);
+  let launchId: string | null = null;
+  const { deps, recorded } = dependencies({
+    automaticReplacementHold: () => null,
+    now: () => new Date(Date.parse(AT) + elapsed).toISOString(),
+    spawn: async (_body, _autonomous, admission) => {
+      admission?.assertReservation?.();
+      launchId = "late-launch";
+      elapsed = 5000;
+      return { status: 200, body: { ok: true, conversationId: NEW_ID, path: sandbox, launchId } };
+    },
+    launchSettlement: () => launchId ? { kind: "settled", conversationId: NEW_ID, launchId, path: sandbox } : { kind: "unreserved" },
+  });
+  try {
+    const result = await work.run(() => executeOrchestratorRotation({ project, clientRequestId, cwd: sandbox,
+      expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps, null, { autonomous: true, automaticReplacement }));
+    expect(result.body.error).toContain("deadline");
+    await reconcileOrchestratorSeatLaunch(project, deps);
+    expect(orchestratorSeatFor(project)).toMatchObject({ active: { conversationId: old.id }, pending: null });
+    expect(orchestratorSeatFor(project).history.at(-1)?.seat.intent).toMatchObject({ clientRequestId, launchId });
+    expect(recorded.identityStamps).toHaveLength(0);
+  } finally { work.close(); }
 });

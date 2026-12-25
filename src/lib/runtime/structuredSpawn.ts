@@ -72,6 +72,8 @@ import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import { hasUserAuthoredMessage } from "@/lib/session/reader";
+import { abandonStillbornOrchestratorSeat, SEAT_MANDATE_REFUSED } from "@/lib/orchestrator/seats";
+import { SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { withoutOperationLease } from "@/lib/operationLease";
@@ -955,7 +957,8 @@ export async function reconcileStructuredSpawnReplay(
       reap: { releaseHost: options.releaseHost, terminateHostProcess: options.terminateHostProcess, assertActive },
     });
     assertActive();
-    return { ...recovered, initialMessage: recovered.state === "completed" ? "delivered" : "queued" };
+    return { ...recovered, initialMessage: recovered.state === "completed" ? "delivered"
+      : recovered.state === "failed" || recovered.state === "conflicted" ? "failed" : "queued" };
   }
   if (current.state === "completed") {
     const operation = await evidenceOrNull(client.operationStatus(launchId));
@@ -1909,6 +1912,7 @@ export interface StructuredSpawnInput {
       runtime admission returns, before the host starts, and once the host is
       set up, before it is published, by this call or by its staged probe. */
   authorize?: () => void | Promise<void>;
+  beforeHostStart?: () => void;
   /** Guard durable first-message admission during staged recovery. */
   firstMessageAdmissionGuard?: () => void | Promise<void>;
   firstMessageAdmissionGuardAsync?: () => Promise<void>;
@@ -1952,6 +1956,7 @@ function admittedStructuredLaunchInput(input: StructuredSpawnInput): StructuredS
 /** Memory preparation yields before native dispatch; a cancelled or changed
     receipt must not open an engine from its earlier options. */
 function assertMemoryPreparedStartCurrent(input: StructuredSpawnInput): void {
+  input.beforeHostStart?.();
   const current = admittedStructuredLaunchInput(input).receipt;
   if (["completed", "failed", "conflicted"].includes(current.state)
     || (input.receipt.admissionOwner && (!current.admissionOwner
@@ -3191,6 +3196,11 @@ export async function failStagedResume(
     failUnreadOperation: true,
   });
   if (failed.claimed) stagedContinuations.delete(launchId);
+  if (failed.receipt?.state === "failed" && failed.receipt.seatMandate && failed.receipt.clientAttemptId) {
+    abandonStillbornOrchestratorSeat({ project: failed.receipt.seatMandate.project,
+      clientRequestId: failed.receipt.clientAttemptId, launchId, launchConversationId: failed.receipt.conversationId,
+      launchEpoch: failed.receipt.seatMandate.seatEpoch, error: reason });
+  }
   return failed;
 }
 export async function writeStagedRecovery(registry: AgentRegistry, launchId: string, recovery: StagedLaunchRecovery, recoveryFence?: Parameters<AgentRegistry["preserveSpawnArtifactOwnership"]>[2]): Promise<boolean> {
@@ -3288,6 +3298,34 @@ export async function recoverStagedStructuredLaunch(
     // Foreground setup owns this launch until it explicitly hands recovery
     // back. A different live process cannot race its publication or send.
     if (receipt.admissionOwner && processIdentityStatus(receipt.admissionOwner) !== "dead") return receipt;
+    // A timed-out caller leaves the original message in the queue. Only a
+    // definitive pre-write refusal can retire its still-live writer. Check
+    // even stopped observations left by an earlier Viewer generation.
+    if (receipt.seatMandate && receipt.state === "path-pending" && recovery?.phase === "uncertain" && receipt.key) {
+      const operationId = `spawn_message_${launchId}`;
+      const message = (await client.operationStatus(operationId, { currentRetryLeaf: true }).catch(() => null))?.receipt;
+      options.assertActive?.();
+      if (message?.operationId === operationId && message.kind === "send" && message.conversationId === receipt.conversationId
+        && message.status === "failed" && !message.deliveryUnverified
+        && (message.reason === SEAT_MANDATE_REFUSED || message.reason === SEND_SEAT_REVOKED_REASON
+          || message.reason === "seat designation changed before mandate delivery")) {
+        const key = sessionKeyId(receipt.key);
+        const before = initial.entries[key];
+        const failed = await failStagedResume(launchId, registry, client, message.reason, {
+          ...options.reap, assertActive: options.assertActive,
+          recoveryFence: (file, current) => {
+            const writer = file.entries[key];
+            return current.state === "path-pending" && current.error === receipt.error
+              && current.conversationId === receipt.conversationId && !!current.key && sessionKeyId(current.key) === key
+              && current.artifactPath === receipt.artifactPath && current.seatMandate?.seatEpoch === receipt.seatMandate?.seatEpoch
+              && (!current.admissionOwner || processIdentityStatus(current.admissionOwner) === "dead")
+              && writer?.structuredHostOperationId === launchId && writer.claimEpoch === before?.claimEpoch
+              && writer.claimOwner === before?.claimOwner && (options.reap?.recoveryFence?.(file, current) ?? true);
+          },
+        });
+        return failed.receipt ?? read();
+      }
+    }
     const memberships = registry.readOnlySnapshot().memberships[registry.canonicalConversationId(receipt.conversationId)] ?? [];
     const pipelineMember = memberships.some((membership) => membership.kind === "pipeline");
     /* Before the gates below: a launch that no process can advance is exactly
@@ -3458,7 +3496,10 @@ export async function recoverStagedStructuredLaunch(
       let curatorAuthorize: () => void;
       try {
         const curator = await curatorReceiptAdmission(receipt, registry, options.curationSources);
+        const seat = receipt.seatMandate
+          ? await (await import("@/lib/orchestrator/seatCommand")).prepareSeatMandate(receipt) : undefined;
         curatorAuthorize = () => {
+          seat?.();
           assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
             ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)], undefined, () => proactiveConversationContext(receipt.conversationId, registry, { id: receipt.accountId, engine: receipt.engine as "claude" | "codex", model: receipt.launchProfile.model }));
           curator();
@@ -3868,6 +3909,7 @@ export async function spawnStructuredConversation(
       }, durableSetupTimeoutMs);
       durableSetupTimer.unref?.();
     });
+    input.beforeHostStart?.();
     hostStartRequested = true;
     nativeSetupPending = true;
     /* Only a waiter held at its start gate can precede the first process
@@ -4087,6 +4129,7 @@ export async function spawnStructuredConversation(
       ? RESUME_PUBLICATION_BOUND_MS : STAGED_RECOVERY_BUDGET_MS);
     const launchDeadlineExpired = () => now() >= publicationDeadline;
     await writeStagedRecovery(input.registry, operationId, recovery);
+    let seat: (() => void) | undefined;
     const deliverCurrentFirst = async (
       eligible: () => boolean = () => true,
       deliver: typeof deliverFirst = deliverFirst,
@@ -4102,7 +4145,11 @@ export async function spawnStructuredConversation(
         });
       }
       const revision = deliveryInput.roleMemoryRevision;
+      if (!seat && input.receipt.seatMandate) {
+        seat = await (await import("@/lib/orchestrator/seatCommand")).prepareSeatMandate(input.receipt);
+      }
       const authorizeAdmission = () => {
+        seat?.();
         if (deadlineExpired()) throw stagedLaunchDeadlineError();
         if (!ownsLaunch() || !eligible()) throw stagedLaunchAuthorityLostError();
         if (revision && roleMemoryRevisionToken() !== revision) throw new RoleMemoryChanged();
@@ -4112,6 +4159,7 @@ export async function spawnStructuredConversation(
         authorizeAdmission();
       };
       const authorizeDispatch = authorizeAdmissionAsync;
+      if (seat) authorizeAdmission();
       return await deliver({ ...deliveryInput, authorize: authorizeDispatch,
         firstMessageAdmissionGuard: authorizeAdmission,
         firstMessageAdmissionGuardAsync: authorizeAdmissionAsync,
@@ -4139,6 +4187,13 @@ export async function spawnStructuredConversation(
     binding.unregister = await withinDurableSetup(publishAuthorized());
     forgetUnpublishedHost();
     if (!ownsLaunch()) throw new Error("staged launch was released before publication completed");
+    // A restart while designation is being committed can still resume this
+    // unpublished message. Record uncertainty only once dispatch is possible.
+    if (input.receipt.seatMandate) {
+      const { prepareSeatMandate } = await import("@/lib/orchestrator/seatCommand");
+      seat = await withinDurableSetup(prepareSeatMandate(input.receipt));
+      if (!ownsLaunch()) throw stagedLaunchAuthorityLostError();
+    }
     await writeStagedRecovery(input.registry, operationId, { ...recovery, phase: "uncertain", reason: "first-message acknowledgement pending" });
     let initialMessage: void | "held";
     let uncertainFirstMessage = false;
@@ -4418,9 +4473,14 @@ export async function spawnStructuredConversation(
         const terminalFreshLaunch = input.receipt.purpose === "launch";
         if (projectionSucceeded || terminalFreshLaunch) {
           if (key) {
-            await input.registry.failStructuredSpawnOffLoop(input.receipt.launchId, failureReason, {
+            const failed = await input.registry.failStructuredSpawnOffLoop(input.receipt.launchId, failureReason, {
               retainRegisteredHost: cleanupError !== null,
             });
+            if (failed.receipt?.state === "failed" && failed.receipt.seatMandate && failed.receipt.clientAttemptId) {
+              abandonStillbornOrchestratorSeat({ project: failed.receipt.seatMandate.project,
+                clientRequestId: failed.receipt.clientAttemptId, launchId: input.receipt.launchId,
+                launchConversationId: failed.receipt.conversationId, launchEpoch: failed.receipt.seatMandate.seatEpoch, error: failureReason });
+            }
           } else {
             if (foregroundAdmissionOwner) {
               const settled = await settleFreshLaunchFailure(input.registry, input.receipt.launchId,

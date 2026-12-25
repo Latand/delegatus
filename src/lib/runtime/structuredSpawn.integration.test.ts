@@ -8576,3 +8576,164 @@ test("a capability write interruption before startHost retains prepublication re
     expect(starts).toBe(0);
   } finally { interrupted.mockRestore(); setAgentRegistryForTests(null); registry.close(); journal.close(); }
 });
+
+test.each(["pending", "expired", "withdrawn", "replaced", "superseded", "queue-expired", "queue-replaced", "queue-unknown", "queue-current"] as const)(
+  "a staged seat releases its first message only under the committed designation (%s)", async scenario => {
+    const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, orchestratorSeatFor } =
+      await import("@/lib/orchestrator/seats");
+    const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
+    const { setSeatCommandDependenciesForTests, productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
+    const project = `seat-launch-${scenario}`;
+    const cwd = path.join(sandbox, project);
+    fs.mkdirSync(cwd, { recursive: true });
+    const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+    const client = runtimeClient(journal);
+    const id = ["00000000", "0000", "4000", "8000", String({ pending: 1, expired: 2, withdrawn: 3, replaced: 4, superseded: 5, "queue-expired": 6, "queue-replaced": 7, "queue-unknown": 8, "queue-current": 9 }[scenario]).padStart(12, "0")].join("-");
+    const artifactPath = path.join(cwd, `session-${id}.jsonl`);
+    const child = Bun.spawn([process.execPath, "-e", "process.stdin.resume()"], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    const native = captureProcessIdentity(child.pid);
+    const stopChild = async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await child.exited;
+    };
+    const host = new class extends RoundTripHost {
+      override async health(): Promise<HostState> {
+        return { ...await super.health(), pid: native.pid, processStartIdentity: native.startIdentity };
+      }
+      override async release() {
+        await stopChild();
+        await super.release();
+      }
+    }("codex", artifactPath, id);
+    const clientRequestId = `rotate-${scenario}`;
+    const incumbent = `conversation_incumbent-${scenario}`;
+    let now = Date.parse("2026-07-29T12:00:00Z");
+    const at = () => new Date(now).toISOString();
+    setAgentRegistryForTests(registry);
+    setSeatCommandDependenciesForTests({ ...productionSeatCommandDependencies, now: at,
+      startBoardReport: undefined, automaticReplacementHold: () => null });
+    try {
+      beginOrchestratorSeatIntent({ project, clientRequestId: project, mode: "existing", mandate: "Coordinate work.", now: at() });
+      const old = completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: incumbent, path: null, now: at() });
+      if (old.kind !== "activated") throw new Error("expected an incumbent");
+      const next = beginOrchestratorSeatIntent({ project, clientRequestId, mode: "spawn", engine: "codex", model: "gpt-5.6-luna",
+        mandate: "Continue work.", automaticReplacement: { conversationId: incumbent, seatEpoch: old.seat.seatEpoch }, now: at() });
+      if (next.kind !== "begun") throw new Error("expected a pending seat");
+      const request = { engine: "codex" as const, cwd, transport: "structured" as const, accountId: "account-a",
+        role: "orchestrator", explicitProject: project, clientAttemptId: clientRequestId,
+        seatMandate: { project, seatEpoch: next.seat.seatEpoch, deadlineAt: now + 1000 } };
+      const begun = beginLegacySpawnFixture(registry, request);
+      if (begun.kind !== "created") throw new Error("expected a new reservation");
+      const receipt = begun.receipt;
+      const deliveries: string[] = [];
+      const queued = scenario.startsWith("queue-");
+      const key = { engine: "codex" as const, sessionId: id };
+      const operationId = `spawn_message_${receipt.launchId}`;
+      const launching = spawnStructuredConversation({
+        engine: "codex", receipt, registry, client,
+        spec: { command: "codex", cwd, windowName: "rotation", engine: "codex", transcript: artifactPath },
+        account: { engine: "codex", accountId: request.accountId, kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
+        ["prompt"]: next.seat.mandate,
+      }, {
+        now: () => now,
+        startHost: async () => {
+          if (scenario === "expired") now += 1000;
+          if (scenario === "withdrawn") failOrchestratorSeatIntent(project, clientRequestId, "rotation cancelled", at());
+          if (scenario === "replaced") completeOrchestratorSeatIntent({ project, clientRequestId, conversationId: "conversation_other",
+            launchId: receipt.launchId, path: null, now: at() });
+          return host;
+        },
+        bindHost: async (store, key, running, owner, epoch) => {
+          const state = await running.health();
+          store.setStructuredHostClaimed(key, { kind: "codex-app-server", endpoint: state.endpoint,
+            process: native, eventCursor: state.eventCursor,
+            protocolVersion: state.protocolVersion, writerClaimEpoch: epoch, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+          "idle", owner, epoch);
+          return () => {};
+        },
+        publishHost: async () => async () => {},
+        deliverFirst: async input => {
+          if (scenario === "superseded") {
+            beginOrchestratorSeatIntent({ project, clientRequestId: "next", mode: "existing", mandate: "Coordinate work.", now: at() });
+            completeOrchestratorSeatIntent({ project, clientRequestId: "next", conversationId: "conversation_other", path: null, now: at() });
+          }
+          await input.firstMessageAdmissionGuard?.();
+          if (queued) {
+            await client.append({ scope: { type: "session", id: receipt.conversationId }, kind: "session-status",
+              payload: { conversationId: receipt.conversationId, sessionKey: key, hostKind: "codex-app-server",
+                host: "hosted", turn: "idle", provenance: "structured", accountId: request.accountId, cwd,
+                artifactPath, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null } });
+            await client.command({ kind: "send", operationId, conversationId: receipt.conversationId,
+              idempotencyKey: `spawn_${receipt.launchId}`, text: next.seat.mandate, policy: "queue" });
+            throw new StructuredInitialMessageTimeoutError("first message still queued");
+          }
+          deliveries.push(orchestratorSeatFor(project).active!.conversationId!);
+        },
+        processIdentity: () => captureProcessIdentity(process.pid),
+      });
+      if (queued) {
+        await launching;
+        expect(registry.spawnReceipt(receipt.launchId)?.state).toBe("path-pending");
+        expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        expect(registry.spawnReceipt(receipt.launchId)?.key).toEqual(key);
+        expect(registry.conversation(receipt.conversationId)?.generations.at(-1)?.id).toBe(id);
+        let paused = true;
+        const batch = client.effectBatch.bind(client);
+        client.effectBatch = async (...args) => paused ? [] : batch(...args);
+        await bindStructuredDeliveryQueue([{ key, host }], { registry, client, now: () => now });
+        expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+        const { structuredDeliveryHostForConversation } = await import("./structuredDeliveryController");
+        expect(structuredDeliveryHostForConversation(receipt.conversationId, registry)).toBe(host);
+        expect((await host.health()).status).toBe("idle");
+        if (scenario === "queue-replaced") {
+          const newer = { project, clientRequestId: "next", conversationId: "conversation_other", now: at() };
+          beginOrchestratorSeatIntent({ ...newer, mode: "existing", mandate: "Coordinate work." });
+          completeOrchestratorSeatIntent({ ...newer, path: null });
+        } else now += scenario === "queue-current" ? 999 : 1000;
+        if (scenario !== "queue-unknown") {
+          paused = false;
+          await kickStructuredDeliveryQueue();
+          await waitFor(() => ["failed", "delivered"].includes(journal.operationResult(operationId)?.receipt.status ?? ""));
+          if (scenario === "queue-current") {
+            expect(host.sent.map(entry => entry.text)).toEqual([next.seat.mandate]);
+            expect(journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+            return;
+          }
+          expect(journal.operationResult(operationId)?.receipt.status).toBe("failed");
+          if (scenario === "queue-expired") {
+            const { SEAT_MANDATE_REFUSED } = await import("@/lib/orchestrator/seats");
+            expect(journal.operationResult(operationId)?.receipt.reason).toBe(SEAT_MANDATE_REFUSED);
+          }
+        }
+        const { recoverStagedStructuredLaunch } = await import("./structuredSpawn");
+        const recovery = stagedLaunchRecovery(registry.spawnReceipt(receipt.launchId))!;
+        for (let pass = 0; pass < 2; pass++) {
+          await recoverStagedStructuredLaunch(receipt.launchId, registry, client, { now: () => recovery.nextTryAt + pass * 5000 });
+        }
+        expect(host.sent).toEqual([]);
+        expect(registry.spawnReceipt(receipt.launchId)?.state).toBe(scenario === "queue-unknown" ? "path-pending" : "failed");
+        expect(host.releaseCount).toBe(scenario === "queue-unknown" ? 0 : 1);
+        expect(orchestratorSeatFor(project).active?.conversationId).toBe(scenario === "queue-replaced"
+          ? "conversation_other" : scenario === "queue-unknown" ? receipt.conversationId : incumbent);
+      } else if (scenario === "pending") {
+        await launching;
+        expect(deliveries).toEqual([receipt.conversationId]);
+        expect(orchestratorSeatFor(project).active?.intent.launchId).toBe(receipt.launchId);
+      } else {
+        await expect(launching).rejects.toThrow(/seat|designation/);
+        expect(deliveries).toEqual([]);
+        expect(host.releaseCount).toBe(1);
+        expect(child.signalCode).toBe("SIGTERM");
+        expect(registry.spawnReceipt(receipt.launchId)?.state).toBe("failed");
+        expect(orchestratorSeatFor(project).active?.conversationId).toBe(scenario === "replaced" || scenario === "superseded" ? "conversation_other" : incumbent);
+      }
+    } finally {
+      if (scenario.startsWith("queue-")) await bindStructuredDeliveryQueue([], { registry, client: null });
+      setSeatCommandDependenciesForTests(null);
+      setAgentRegistryForTests(null);
+      await stopChild();
+      registry.close();
+      journal.close();
+    }
+  });
