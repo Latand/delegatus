@@ -310,7 +310,7 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 923 files: 650 with asynchronous primitives and
+The recorded census contains 924 files: 651 with asynchronous primitives and
 273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
@@ -515,6 +515,7 @@ repeated for this inventory correction.
 | `src/runtime-host/hostRollback.test.ts` | 253, 279 | owned |
 | `src/runtime-host/journal.test.ts` | 2201, 2306, 2371, 3957 | owned |
 | `src/runtime-host/journalStartup.test.ts` | 78 | owned; preload records the original Bun handle before return, the interrupted backfill child deliberately signals itself and its exit is awaited inside the private runner service |
+| `src/runtime-host/journalVacuum.test.ts` | 126, 240 | owned. The test stops the bundled host and the simulated parent through their Bun handles and awaits exit. It observes the worker by process identity while SQLite is locked. The runner contains descendants. Synchronous builds and probes at 82, 173 and 221 have timeouts. |
 | `src/runtime-host/mcpProbeStdioTransport.ts` | 70 | contained helper |
 | `src/runtime-host/mcpRuntimeRelease.test.ts` | 78, 120, 175, 280, 318 | owned |
 | `src/runtime-host/runtimeHostFence.test.ts` | 60, 115, 124 | owned |
@@ -1343,6 +1344,7 @@ this disposition does not change their production process contract.
 | `src/lib/runtime/copilotAcpHost.ts` | Product structured host launch port; test calls captured before spawn returns and service owns descendants |
 | `src/lib/selfUpdate/git.ts` | Product revision queries; synchronous test calls contained, no long-lived fixture |
 | `src/lib/workflows/provision.ts` | Product workflow provisioning; real test primitive calls contained by preload/service |
+| `src/runtime-host/journalVacuum.ts` | Production journal maintenance launcher at 133. The launcher awaits the worker's exit and drains stderr. A parent-death signal configured by `setpriv` or an IPC disconnect stops the worker when the host exits. Test invocations stay in the owning test service. |
 | `src/runtime-host/main.ts` | Production runtime-host entry point; fixture/rehearsal/test launches contained by owning service |
 | `bin/helper-lease-windows.mjs` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
 | `bin/helper-lease.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
