@@ -1,6 +1,6 @@
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname, join } from "node:path";
-import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { IncompatibleSchemaError, schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
@@ -11,7 +11,7 @@ import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIEL
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
+import { SessionHostMetadata, sessionHostIndexes, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
@@ -592,7 +592,8 @@ const sessionArtifactIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS session_artifact_path ON entities(json_extract(state_json, '$.artifactPath'), id) WHERE kind = 'session'`,
 ]);
 
-const operationRetryIndexes = declaredIndexes([
+const journalOperationIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
   `CREATE INDEX IF NOT EXISTS operations_retry_parent
         ON operations(json_extract(receipt_json, '$.retryOfOperationId'), event_seq DESC)`,
   `CREATE INDEX IF NOT EXISTS outbox_conversation_sequence
@@ -692,7 +693,6 @@ export class RuntimeJournal {
     this.maxEvents = options.maxEvents ?? 20_000;
     this.now = options.now ?? (() => Date.now());
     this.structuredHosts = options.structuredHosts ?? structuredHostsEnabled();
-    this.secretKey = loadSecretKey(filename);
     /* The busy wait is set before anything that reads the file. Switching to
        WAL reads the wal-index, and a peer that is the file's only connection
        (a read-only reader included) rebuilds that index under the recovery
@@ -701,7 +701,18 @@ export class RuntimeJournal {
        Bun reports only the last failure of a batch, and a lock that outlasts
        the wait anywhere in the open ends it by name. */
     try {
-      for (const pragma of [`busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`, "journal_mode = WAL", "synchronous = FULL", "foreign_keys = ON", "auto_vacuum = INCREMENTAL"]) {
+      this.db.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+      // A refused open must stop before native queue reconciliation writes
+      // any holds, even when the missing index belongs to a later step.
+      const directory = dirname(filename);
+      if (!mayRunStateStartupMutation(directory)) {
+        for (const group of [journalDeploymentIndexes, journalEventIndexes, journalOperationIndexes, sessionArtifactIndexes, sessionHostIndexes]) {
+          group.assertRepairAuthority(this.db, directory);
+        }
+        installDeploymentListIndex(this.db); // checks authority before migration
+      }
+      this.secretKey = loadSecretKey(filename);
+      for (const pragma of ["journal_mode = WAL", "synchronous = FULL", "foreign_keys = ON", "auto_vacuum = INCREMENTAL"]) {
         this.db.exec(`PRAGMA ${pragma}`);
       }
       this.nativeQueue = new NativeQueueJournal(this.db);
@@ -712,9 +723,6 @@ export class RuntimeJournal {
       }
       /* One statement per exec, as above: a table creation refused for a
          peer's lock must not be replaced by a later statement's outcome. */
-      journalDeploymentIndexes.assertRepairAuthority(this.db, dirname(filename));
-      journalEventIndexes.assertRepairAuthority(this.db, dirname(filename));
-      operationRetryIndexes.assertRepairAuthority(this.db, dirname(filename));
       if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='deployment_list_recent'").get()) {
         const version = this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version.split(".").map(Number);
         if (version[0] === 3 && version[1]! < 42) {
@@ -751,7 +759,6 @@ export class RuntimeJournal {
           receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
           UNIQUE(conversation_id, idempotency_key)
         )`,
-        `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
         `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
           operation_id TEXT PRIMARY KEY,
           winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
@@ -784,7 +791,7 @@ export class RuntimeJournal {
       this.migrateOperationIdempotencyScope();
       this.migrateOperationOrphanedSince();
       this.migrateOperationProjectionPending();
-      operationRetryIndexes.install(this.db, dirname(filename));
+      journalOperationIndexes.install(this.db, dirname(filename));
       this.migrateLegacyEvents();
       this.migrateEntityUpdatedAt();
       installEntityWriteSchema(this.db, dirname(filename));

@@ -2,8 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
-import { assertNotOperatorStateUnderTest } from "@/lib/stateOwnership";
+import { assertNotOperatorStateUnderTest, assertStateStartupMutation } from "@/lib/stateOwnership";
 import { assertRetentionTestPath } from "@/lib/retentionTestSafety";
+import { declaredIndexes } from "@/lib/state/declaredIndexes";
+
+const temporaryDataIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS candidates_due ON candidates(checkedAt,directory)",
+  "CREATE INDEX IF NOT EXISTS namespaces_due ON namespaces(checkedAt,directory)",
+]);
 
 export type TemporaryDataKind = "lane-evidence" | "agent-evidence" | "journal" | "ownerless-copy" | "legacy-attempt-copy";
 export type TemporaryDataCandidate = {
@@ -19,19 +25,22 @@ export class TemporaryDataStore {
   constructor(readonly filename = statePath("temporary-data.sqlite")) {
     assertRetentionTestPath(filename);
     assertNotOperatorStateUnderTest(path.dirname(filename), "temporary data retention");
+    if (!fs.existsSync(filename)) assertStateStartupMutation(path.dirname(filename), "temporary data retention initialization");
     fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     const sqlite = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
     this.db = new sqlite.Database(filename, { create: true });
-    this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL");
-    this.db.exec(`CREATE TABLE IF NOT EXISTS candidates (
-      directory TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
-      identity TEXT NOT NULL, adoptedAt REAL NOT NULL, checkedAt REAL NOT NULL, bytes REAL NOT NULL, reason TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS candidates_due ON candidates(checkedAt,directory);
-      CREATE TABLE IF NOT EXISTS namespaces(directory TEXT PRIMARY KEY,kind TEXT NOT NULL,owner TEXT NOT NULL,cursor TEXT NOT NULL,checkedAt REAL NOT NULL);
-      CREATE INDEX IF NOT EXISTS namespaces_due ON namespaces(checkedAt,directory);
-      CREATE TABLE IF NOT EXISTS agent_bindings(hash TEXT PRIMARY KEY,launchId TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
-    fs.chmodSync(filename, 0o600);
+    try {
+      temporaryDataIndexes.assertRepairAuthority(this.db, path.dirname(filename));
+      this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL");
+      this.db.exec(`CREATE TABLE IF NOT EXISTS candidates (
+        directory TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
+        identity TEXT NOT NULL, adoptedAt REAL NOT NULL, checkedAt REAL NOT NULL, bytes REAL NOT NULL, reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS namespaces(directory TEXT PRIMARY KEY,kind TEXT NOT NULL,owner TEXT NOT NULL,cursor TEXT NOT NULL,checkedAt REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS agent_bindings(hash TEXT PRIMARY KEY,launchId TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
+      temporaryDataIndexes.install(this.db, path.dirname(filename));
+      fs.chmodSync(filename, 0o600);
+    } catch (error) { this.db.close(); throw error; }
   }
   close() { this.db.close(); }
   get(directory: string) { return this.db.query<TemporaryDataCandidate, [string]>("SELECT * FROM candidates WHERE directory=?").get(directory); }

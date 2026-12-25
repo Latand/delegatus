@@ -228,6 +228,16 @@ const registryGenerationIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_generation_identities_owner ON registry_generation_identities(conversation_id)",
 ]);
 
+const registryTerminationIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS registry_termination_entry ON registry_termination_generations(entry_key)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_conversation_entry ON registry_termination_generations(conversation_id,entry_key)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_path ON registry_termination_generations(path)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_paths_owner ON registry_termination_paths(conversation_id)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_entries_path ON registry_termination_entries(path)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_owners_page ON registry_termination_owners(conversation_id,ordinal)",
+  "CREATE INDEX IF NOT EXISTS registry_termination_owners_entry ON registry_termination_owners(entry_key)",
+]);
+
 /** Write-maintained host evidence. Readers never expand a conversation's JSON
  * generations to discover either its version or its next bounded window.
  * Triggers also cover predecessor writers and hot/archive moves. */
@@ -240,27 +250,21 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
       conversation_id TEXT NOT NULL, ordinal INTEGER NOT NULL, id TEXT NOT NULL, path TEXT NOT NULL,
       entry_key TEXT NOT NULL, PRIMARY KEY(conversation_id, ordinal)
     );
-    CREATE INDEX IF NOT EXISTS registry_termination_entry ON registry_termination_generations(entry_key);
-    CREATE INDEX IF NOT EXISTS registry_termination_conversation_entry ON registry_termination_generations(conversation_id,entry_key);
-    CREATE INDEX IF NOT EXISTS registry_termination_path ON registry_termination_generations(path);
     CREATE TABLE IF NOT EXISTS registry_termination_paths (
       conversation_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(path, conversation_id)
     );
-    CREATE INDEX IF NOT EXISTS registry_termination_paths_owner ON registry_termination_paths(conversation_id);
     CREATE TABLE IF NOT EXISTS registry_termination_entries (
       entry_key TEXT PRIMARY KEY, path TEXT, metadata TEXT NOT NULL, survivors INTEGER NOT NULL, exits INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS registry_termination_entries_path ON registry_termination_entries(path);
     CREATE TABLE IF NOT EXISTS registry_termination_owners (
       ordinal INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL, entry_key TEXT NOT NULL,
       UNIQUE(conversation_id,entry_key)
     );
-    CREATE INDEX IF NOT EXISTS registry_termination_owners_page ON registry_termination_owners(conversation_id,ordinal);
-    CREATE INDEX IF NOT EXISTS registry_termination_owners_entry ON registry_termination_owners(entry_key);
     CREATE TABLE IF NOT EXISTS registry_termination_identities (
       entry_key TEXT NOT NULL, source TEXT NOT NULL, ordinal INTEGER NOT NULL, identity_json TEXT,
       PRIMARY KEY(entry_key,source,ordinal)
     );
+    ${registryTerminationIndexes.statements.join(";\n")};
   `);
   const refresh = (key: string) => `
     DELETE FROM registry_termination_owners WHERE conversation_id=${key};
@@ -389,6 +393,10 @@ const nativeCallerHost = `collection='entries'
   ${nativeCallerHostCustodyFilter}`;
 const NATIVE_CALLER_ARTIFACTS_V1_VERSION = "1";
 const NATIVE_CALLER_ARTIFACTS_REVISION = "2";
+const nativeCallerIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS ${nativeCallerHostV1Index} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHostV1}`,
+  `CREATE INDEX IF NOT EXISTS ${nativeCallerHostIndex} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHost}`,
+]);
 const registryCallerIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_caller_roots_latest ON registry_caller_roots(updated_at DESC,row_order DESC)",
   "CREATE INDEX IF NOT EXISTS registry_caller_structured_pid ON registry_rows(collection,json_extract(value_json,'$.structuredHost.process.pid'),row_order)",
@@ -437,8 +445,7 @@ function installNativeCallerArtifacts(db: BunDatabase): void {
   // the previous release checks `!== '1'` and runs non-IF-NOT-EXISTS DDL.
   // Track this schema revision separately under native_caller_artifacts_revision.
   db.exec(`
-    CREATE INDEX IF NOT EXISTS ${nativeCallerHostV1Index} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHostV1};
-    CREATE INDEX IF NOT EXISTS ${nativeCallerHostIndex} ON registry_rows(${nativeCallerHostPath}) WHERE ${nativeCallerHost};
+    ${nativeCallerIndexes.statements.join(";\n")};
     CREATE TABLE IF NOT EXISTS registry_native_host_paths (path TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS registry_native_host_path_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL);
     DROP TRIGGER IF EXISTS registry_native_host_paths_insert;
@@ -514,6 +521,7 @@ const launchSetupRows = `collection='receipts' AND (
 )`;
 const registryLaunchSetupIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS registry_launch_setup_by_key_v3 ON registry_rows(row_key) WHERE ${launchSetupRows}`,
+  `CREATE INDEX IF NOT EXISTS registry_operator_launch_wakes ON registry_rows(${operatorLaunchWakeOrder}) WHERE ${pendingOperatorLaunch}`,
 ]);
 const registryRowIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS registry_busy_carriers ON registry_rows(collection,${carrierTurn},row_order,row_key,${Object.values(carrierColumns).join(",")}) WHERE ${busyCarrierRows}`,
@@ -2273,9 +2281,12 @@ export class SqliteAgentRegistryStore {
         // The current connection may reopen a database restored from a
         // predecessor that had no launch-setup index.
         if (options.allowArchiveMigration !== false) registryLaunchSetupIndexes.install(db, path.dirname(filename));
-        if (options.allowArchiveMigration !== false) db.exec(
-          `CREATE INDEX IF NOT EXISTS registry_operator_launch_wakes ON registry_rows(${operatorLaunchWakeOrder}) WHERE ${pendingOperatorLaunch}`,
-        );
+        // Current triggers require the v2 index even for ordinary writes.
+        // Repair before any migration can write registry_rows. A restricted
+        // opener of a previous release must still see its v1-only schema.
+        if (db.query("SELECT 1 FROM registry_meta WHERE key='native_caller_artifacts_revision' AND value=?").get(NATIVE_CALLER_ARTIFACTS_REVISION)) {
+          nativeCallerIndexes.install(db, path.dirname(filename));
+        }
         // A restored pre-upgrade database can arrive under a held connection.
         // Install the journal on each connection, including one opened after a
         // file replacement, before any mutation can use it.
@@ -2505,7 +2516,9 @@ export class SqliteAgentRegistryStore {
     if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_generation_identities'").get()) {
       registryGenerationIndexes.install(this.db, path.dirname(filename));
     }
-    if (options.allowArchiveMigration !== false && this.meta("termination_projection_version") !== "4") {
+    if (this.meta("termination_projection_version") === "4") {
+      registryTerminationIndexes.install(this.db, path.dirname(filename));
+    } else if (options.allowArchiveMigration !== false) {
       assertStateStartupMutation(path.dirname(filename), "agent registry termination projection");
       withStartupTransaction(this.db, () => installTerminationProjection(this.db, this.recordsSource));
     }

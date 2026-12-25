@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { declaredIndexes } from "./declaredIndexes";
 
 function someAttempt(value: string, predicate: string): string {
   return `EXISTS (SELECT 1 FROM json_each(${value}, '$.runs') run,
@@ -53,6 +54,14 @@ export function pipelineControllerObligationSql(value: string): string {
 }
 export type PipelineControllerSelection = keyof ReturnType<typeof predicates>;
 
+// The triggers mark completed backfills. Losing a lookup must never replay
+// those backfills or reset the scheduler's durable enqueue order.
+export const provisioningIndexes = declaredIndexes([
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_slot_due ON pipeline_provision_slot(due_at,row_key) WHERE due_at IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_slot_cache ON pipeline_provision_slot(cache_identity,row_key) WHERE cache_identity IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS pipeline_provision_wait_head ON pipeline_provision_wait(resource,sequence,row_order,row_key)",
+]);
+
 /** The slot projection can be read while the ordinary lane walk is excluded.
  * Old writers maintain it through the same row triggers. */
 export function installProvisioningSlotIndex(db: Database, directory: string): void {
@@ -60,9 +69,7 @@ export function installProvisioningSlotIndex(db: Database, directory: string): v
   if (!mayRunStateStartupMutation(directory)) return;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_provision_slot (
     row_key TEXT PRIMARY KEY, due_at INTEGER, cache_identity TEXT
-  );
-  CREATE INDEX IF NOT EXISTS pipeline_provision_slot_due ON pipeline_provision_slot(due_at,row_key) WHERE due_at IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS pipeline_provision_slot_cache ON pipeline_provision_slot(cache_identity,row_key) WHERE cache_identity IS NOT NULL`);
+  )`);
   const select = (row: string, from = "") => {
     const at = (field: string) => `json_extract(${row}.value_json,'$.${field}')`;
     return `SELECT ${row}.row_key,
@@ -92,8 +99,7 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
   if (!mayRunStateStartupMutation(directory)) return false;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_provision_wait (
     row_key TEXT PRIMARY KEY, resource TEXT NOT NULL, sequence INTEGER NOT NULL, row_order INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS pipeline_provision_wait_head ON pipeline_provision_wait(resource,sequence,row_order,row_key)`);
+  )`);
   const eligibleResource = (row: string) => `CASE WHEN json_valid(${row}) THEN CASE
     WHEN json_extract(${row},'$.state')='provisioning' AND json_extract(${row},'$.hiddenAt') IS NULL
       AND json_extract(${row},'$.closedAt') IS NULL THEN json_extract(${row},'$.provisioningJob.resource') END END`;
@@ -132,8 +138,10 @@ export function installPipelineControllerIndex(db: Database, directory: string):
   if (!mayRunStateStartupMutation(directory)) return;
   db.exec("CREATE TABLE IF NOT EXISTS pipeline_controller_work_meta (version INTEGER NOT NULL)");
   const version = db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version;
-  if (objects.size === 5 && version === 2) return;
-  const installed = objects.size === 5 && version === 2;
+  const installed = version === 2 && objects.has("pipeline_controller_work")
+    && objects.has("pipeline_controller_work_insert") && objects.has("pipeline_controller_work_update")
+    && objects.has("pipeline_controller_work_delete");
+  if (installed && objects.has("pipeline_controller_work_order")) return;
   db.exec(`CREATE TABLE IF NOT EXISTS pipeline_controller_work (
     kind TEXT NOT NULL, row_key TEXT NOT NULL, row_order INTEGER NOT NULL,
     PRIMARY KEY(kind, row_key)
@@ -145,6 +153,7 @@ export function installPipelineControllerIndex(db: Database, directory: string):
       DELETE FROM pipeline_controller_work`);
   }
   db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
+  if (installed) return;
   const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
     .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
   const inserts = (value: string, key: string, order: string, collection: string) => `
@@ -164,10 +173,8 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     WHEN OLD.collection = 'pipelines' BEGIN
       DELETE FROM pipeline_controller_work WHERE row_key = OLD.row_key;
     END`);
-  if (!installed) {
-    db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
-      SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
-      WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
-  }
+  db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
+    SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
+    WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
   db.exec("DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (2)");
 }

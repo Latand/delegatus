@@ -32,7 +32,7 @@ import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
 import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
-import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
+import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, provisioningIndexes, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
@@ -1023,8 +1023,8 @@ function openRawDatabase(filename: string): Database {
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
+          && ((names.has("pipeline_provision_wait_update") && names.has("pipeline_provision_slot_update"))
+            || !mayRunStateStartupMutation(path.dirname(filename)))
           && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
             || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
@@ -1036,7 +1036,19 @@ function openRawDatabase(filename: string): Database {
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) {
+          // Repair a lost lookup without replaying the state schema migration.
+          const directory = path.dirname(filename);
+          if (!provisioningIndexes.ready(names) && mayRunStateStartupMutation(directory)) {
+            assertSqliteInitializationAuthority(filename);
+            db.exec("BEGIN IMMEDIATE");
+            provisioningIndexes.install(db, directory);
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(directory, "provisioning index publication");
+            db.exec("COMMIT");
+          }
+          return installRoleViews();
+        }
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
@@ -1071,6 +1083,7 @@ function openRawDatabase(filename: string): Database {
         installPipelineControllerIndex(db, path.dirname(filename));
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
+        provisioningIndexes.install(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
         // in place without changing existing queue clocks or cursors.
         installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));

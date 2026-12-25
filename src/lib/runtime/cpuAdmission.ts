@@ -281,7 +281,8 @@ export class CpuAdmissionQueue {
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
         return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
           && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission")
-          && !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications_expiry'").get();
+          && this.db.query<{ n: number }, []>(`SELECT count(*) AS n FROM sqlite_master WHERE type='index'
+            AND name IN ('deferred_publications_fifo','deferred_publications_expiry','tickets_priority_seq')`).get()?.n === 3;
       };
       if (!schemaReady()) {
         const opened = this.now();
@@ -345,8 +346,10 @@ export class CpuAdmissionQueue {
             const next = this.db.query<{ next: number }, []>("SELECT COALESCE(MAX(fifo_seq), 0) + 1 AS next FROM tickets").get()!.next;
             this.db.query("INSERT INTO ticket_order VALUES (1, ?)").run(next);
           }
-          this.db.exec("DROP TRIGGER IF EXISTS tickets_fifo");
-          this.db.exec(TICKETS_FIFO);
+          if (this.db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='tickets_fifo'").get()?.sql !== TICKETS_FIFO) {
+            this.db.exec("DROP TRIGGER IF EXISTS tickets_fifo");
+            this.db.exec(TICKETS_FIFO);
+          }
           if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'legacy_gate_retired'").get()) {
             // Historical shells delete their own command ticket when claiming.
             // A cancellation is also a possible claim until that identity exits.

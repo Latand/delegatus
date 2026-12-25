@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { statePath } from "../configDir";
+import { assertStateStartupMutation, stateOwner } from "../stateOwnership";
 
 export type ProtectionMarker = { version: string; content?: Buffer };
 const inventoryRoot = (original: string) => statePath("attempt-protection", createHash("sha256").update(original).digest("hex"));
@@ -27,6 +28,9 @@ export class AttemptProtectionInventory {
   constructor(private directory: string, version: string, private original = directory, checkBudget: () => void = () => {}) {
     this.admitted(directory);
     const file = filename(directory, original), binding = JSON.stringify([directory, version]);
+    // The sweep helper owns these per-directory scratch databases. It creates
+    // them lazily as traversal reaches a directory, including quarantine.
+    if (stateOwner() !== "tool") assertStateStartupMutation(path.dirname(file), "attempt protection inventory");
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = openInventory(file);
     fs.chmodSync(file, 0o600);

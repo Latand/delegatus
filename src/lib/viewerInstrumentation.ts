@@ -669,7 +669,9 @@ export async function startCurrentReleaseControllers(
     const tempSweep = await loaded(loaders.loadTempSweep?.());
     if (tempSweep) {
       const { AttemptTempStore } = await import("./runtime/attemptTempRetention");
+      const { TemporaryDataStore } = await import("./runtime/temporaryDataStore");
       new AttemptTempStore().close();
+      new TemporaryDataStore().close();
       options.onStep?.();
     }
     tempSweep?.startTempSweep();
