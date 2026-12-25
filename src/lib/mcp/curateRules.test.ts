@@ -286,6 +286,34 @@ async function committedSdkFixture(store = new MemoryMcpReceiptStore(), seed?: (
   } };
 }
 
+test("SDK curator can retain and layer all 513 active rules in one role-wide scope", async () => {
+  const scope = "role:*:builder";
+  const order = Array.from({ length: 513 }, (_, i) => `r_${i.toString(16).padStart(16, "0")}`);
+  const f = await committedSdkFixture(undefined, (_, seedId) => {
+    roleMemoryCollection()!.boundedPatch(600, tx => {
+      const seed = tx.get(`r:${seedId}`);
+      if (seed?.kind !== "rule") throw Error("missing fixture rule");
+      order.forEach((id, i) => tx.put({ ...seed, id, scope, rule: `Check the ledger for record ${String(i).padStart(3, "0")}.` }));
+      tx.put({ kind: "scope", scope, revision: 1, active: order.slice().reverse(), history: [] });
+    });
+  });
+  try {
+    const layer = [{ id: order[0], layer: "principle" }];
+    const scopes = [{ scope, revision: 1, order }];
+    const args = { action: "apply", clientRequestId: "full-role-order", scopes, layer };
+    const schema = TOOL_INPUT_SCHEMAS.curate_rules;
+    expect(schema.safeParse({ ...args, layer: order.map(id => ({ id, layer: "practice" })) }).success).toBe(true);
+    expect(schema.safeParse({ ...args, scopes: [{ scope, revision: 1, order: order.concat(order, order) }] }).success).toBe(false);
+    expect(schema.safeParse({ ...args, layer: Array(2000).fill(layer[0]) }).success).toBe(false);
+    expect(await f.call({ ...args, clientRequestId: "incomplete-role-order", scopes: [{ scope, revision: 1, order: order.slice(1) }] }))
+      .toMatchObject({ ok: false, details: { code: "CURATE_PARTITION" } });
+    expect(await f.call(args)).toMatchObject({ ok: true, counts: { changed: 1, archived: 0 } });
+    expect(readPass(f.pass.id)!.counts.changed).toBe(1);
+    expect(roleMemoryCollection()!.get(`s:${scope}`)).toMatchObject({ revision: 2, active: order.slice().reverse() });
+    expect(roleMemoryCollection()!.get(`r:${order[0]}`)).toMatchObject({ layer: "principle" });
+  } finally { await f.close(); }
+});
+
 test("SDK curator reads a live-sized backlog of budget archives at a deliberate pace and commits the scope", async () => {
   const { CUSTODY_NOW } = await import("@/lib/memory/curation/custody.fixture");
   const { readAttribution } = await import("@/lib/readAttribution");

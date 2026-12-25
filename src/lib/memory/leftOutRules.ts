@@ -58,17 +58,20 @@ function subjects(rules: readonly RoleMemoryRule[]): string[] {
 
 const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 
-/** Empty when nothing was left out. */
-export function leftOutLine(rules: readonly RoleMemoryRule[], scopes: readonly { scope: string }[]): string {
+/** Frozen selections retain the notice, without the omitted rules' texts or ids.
+ * The only new omissions on resume are cuts from the surviving delivered set. */
+export function leftOutLine(rules: readonly RoleMemoryRule[], scopes: readonly { scope: string }[], prior = ""): string {
+  if (!rules.length) return prior;
   const left = [...new Map(rules.map(rule => [rule.id, rule])).values()];
-  if (!left.length) return "";
+  const saved = /^Left out of this block: (\d+) more active rules?(?: \(([^)]+)\))?(?:, (\d+) of them swarm rules)?/.exec(prior);
+  const count = Number(saved?.[1] ?? 0) + left.length;
   // Rules shipped with Delegatus are not in the searched store.
-  const shipped = left.filter(rule => scopeKind(rule.scope) === "swarm").length;
+  const shipped = Number(saved?.[3] ?? 0) + left.filter(rule => scopeKind(rule.scope) === "swarm").length;
   const key = scopes.map(({ scope }) => scopeKind(scope) === "project" ? scopeProject(scope) : null).find(Boolean);
   const project = key && byteLength(key) <= 120 && !/\s/u.test(key) ? key : null;
-  const about = subjects(left);
+  const about = [...new Set([...(saved?.[2]?.split(", ") ?? []), ...subjects(left)])].slice(0, SUBJECTS);
   while (true) {
-    const line = `${OPENING}${left.length} more active rule${left.length === 1 ? "" : "s"}${about.length ? ` (${about.join(", ")})` : ""}${shipped ? `, ${shipped} of them swarm rules that search does not hold` : ""}. Find one with search_memory: ${project ? `project ${project}, ` : ""}kind instruction, one or two words or a rule id.`;
+    const line = `${OPENING}${count} more active rule${count === 1 ? "" : "s"}${about.length ? ` (${about.join(", ")})` : ""}${shipped ? `, ${shipped} of them swarm rules that search does not hold` : ""}. Find one with search_memory: ${project ? `project ${project}, ` : ""}kind instruction, one or two words or a rule id.`;
     if (byteLength(line) <= LINE_MAX_BYTES || !about.length) return line;
     about.pop();
   }

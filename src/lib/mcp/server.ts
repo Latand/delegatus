@@ -73,7 +73,7 @@ import {
 import { PIPELINE_ACTIONS, PIPELINE_DISALLOWED_ROLE_IDS, PIPELINE_FAIL_EDGE_EXHAUSTIONS, STAGE_FINDING_SEVERITIES } from "@/lib/pipelines/types";
 import { procBackend } from "@/lib/proc";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
-import { lessonTextLength, RULE_LAYERS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS } from "@/lib/memory/roleTypes";
+import { lessonTextLength, ROLE_MEMORY_BOUNDS, RULE_LAYERS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS } from "@/lib/memory/roleTypes";
 import { ROLE_IDS, type RoleId } from "@/lib/roles/types";
 import { SELECTED_TAIL_MAX_LINES } from "@/lib/selection/limits";
 import { renderTaskColorRule } from "@/lib/tasks/colorRule";
@@ -4954,6 +4954,9 @@ const taskSummaryInputSchema = z.object({
   left: storedUtf16Text(TASK_SUMMARY_LEFT_LIMIT, 0, collapseSpaces, "whitespace collapse and trimming").optional(),
 });
 
+// A curator must be able to keep and layer a whole scope in one partition.
+// Even ignoring ids and line formatting, every new rule costs RULE_MIN_CHARS.
+const curatorScopeCapacity = Math.floor(Math.max(...Object.values(ROLE_MEMORY_BOUNDS)) / RULE_MIN_CHARS);
 const curatorArchiveSchema = z.array(z.object({ id: z.string(), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"]), against: z.string().optional(), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional();
 
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
@@ -5320,7 +5323,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     action: z.enum(["read", "apply"]),
     scope: z.string().min(1).max(512).optional(), cursor: z.string().max(2048).optional(),
-    scopes: z.array(z.object({ scope: z.string().min(1).max(512), revision: z.number().int().nonnegative(), order: z.array(z.string().min(1).max(128)).max(512) }).strict()).min(1).max(64).optional(),
+    scopes: z.array(z.object({ scope: z.string().min(1).max(512), revision: z.number().int().nonnegative(), order: z.array(z.string().min(1).max(128)).max(curatorScopeCapacity) }).strict()).min(1).max(64).optional(),
     rewrite: z.array(z.object({ id: z.string(), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     merge: z.array(z.object({ into: z.string(), from: z.array(z.string()).min(1).max(512), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     move: z.array(z.object({ id: z.string(), to: z.string(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
@@ -5336,7 +5339,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     drop: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate"]), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true), forRoom: z.boolean().optional() }).strict()).max(40).optional(),
     defer: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512) }).strict()).max(40).optional(),
     restore: z.array(z.string()).max(512).optional(),
-    layer: z.array(z.object({ id: z.string().min(1).max(128), layer: z.enum(RULE_LAYERS), parent: z.string().min(1).max(128).optional() }).strict()).max(512).optional(),
+    layer: z.array(z.object({ id: z.string().min(1).max(128), layer: z.enum(RULE_LAYERS), parent: z.string().min(1).max(128).optional() }).strict()).max(curatorScopeCapacity).optional(),
     problem: z.array(z.object({ id: z.string(), statement: lessonTextSchema(1, PROBLEM_MAX_CHARS), evidence: lessonTextSchema(1, PROBLEM_EVIDENCE_MAX_CHARS), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
   }).strict().refine(args => args.action === "read" ? ![args.scopes, args.rewrite, args.merge, args.move, args.split, args.archive, args.reviewArchive, args.restore, args.layer, args.problem, args.adopt, args.adoptDecision, args.drop, args.defer].some(value => value !== undefined) : !!args.scopes && args.scope === undefined && args.cursor === undefined, "read takes scope/cursor; apply takes scopes and editorial operations"),
   leave_lesson: z.object({

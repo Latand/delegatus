@@ -75,13 +75,13 @@ function* cutOrder(selected: { rules: RoleMemoryRule[] }[], protectedIds?: Reado
 }
 
 /** The candidates include rules omitted during packing. A frozen selection
- * carries its original line instead, even after a delivered rule is withdrawn. */
-export function renderLearnedRulesSelection(scopes: RenderScopes, maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, pool: readonly RoleMemoryRule[] | string = scopes.flatMap(entry => entry.rules)) {
+ * carries its original line alongside any additional cuts on resume. */
+export function renderLearnedRulesSelection(scopes: RenderScopes, maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, pool: readonly RoleMemoryRule[] = scopes.flatMap(entry => entry.rules), priorNotice = "") {
   const selected = scopes.map(entry => ({ scope: entry.scope, rules: [...entry.rules] }));
   const render = () => {
-    if (typeof pool === "string") return renderBlock(selected, reader, pool);
+    if (!pool.length) return renderBlock(selected, reader, priorNotice);
     const ids = new Set(selected.flatMap(entry => entry.rules.map(rule => rule.id)));
-    return renderBlock(selected, reader, leftOutLine(pool.filter(rule => !ids.has(rule.id)), scopes));
+    return renderBlock(selected, reader, leftOutLine(pool.filter(rule => !ids.has(rule.id)), scopes, priorNotice));
   };
   let block = render();
   let bytes = byteLength(block);

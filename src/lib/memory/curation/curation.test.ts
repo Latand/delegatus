@@ -16,7 +16,7 @@ import { input as tickInput } from "@/lib/boardMaintenance/testFixture";
 import { roleIsClean } from "../eligibility";
 import { ROLE_MEMORY_BOUNDS, CURATION_INTERVAL_MS, type RoleMemoryRule, type RuleSource } from "../roleTypes";
 import { legacyAcceptedRules, legacySeatCopies, scopeChars } from "../roleConsolidate";
-import { canonicalScope, joinMovedScopes, leaveLessons, newRuleId, projectView, recordLessonRequest, learnedRulesBlock, learnedRulesSnapshot, roleMemoryCollection, roleScope, projectScope, restoreRule, deleteRule, storedLessonTexts } from "../roleStore";
+import { canonicalScope, joinMovedScopes, leaveLessons, newRuleId, projectView, recordLessonRequest, revertRule, learnedRulesBlock, learnedRulesSnapshot, roleMemoryCollection, roleScope, projectScope, restoreRule, deleteRule, storedLessonTexts } from "../roleStore";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { claimPass, curationCollection, readPassAuthority, currentPassAuthority, machinePassAuthority, passForConversationAuthority, currentPass, curationPanelRuns, curationStatus, curationStatusCooperatively, curationView, machinePass, patchPass, readPass, type CuratorPass } from "./store";
 import { curatorCallerOf } from "./guard";
@@ -1403,6 +1403,42 @@ test("a pass layers rules and links them to a principle, and its undo restores w
   ended(p); expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([]);
   expect([principle, practice, specific].map(id => [row(id).layer, row(id).parent])).toEqual([[undefined, undefined], [undefined, undefined], ["practice", undefined]]);
 });
+test("curation counts distinct effective layer and parent changes in the result and the stored pass", () => {
+  const scope = "role:*:builder";
+  const id = fixture(scope, { id: "r_0000000000000001" }), p = pass();
+  const order = { [scope]: [id] };
+  const layer = [{ id, layer: "principle" as const }];
+  expect(applyCuration(p, input(order, { layer }), at(100)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(1);
+  expect(applyCuration(p, input(order, { layer }), at(200)).counts.changed).toBe(0);
+  expect(readPass(p.id)!.counts.changed).toBe(1);
+  const parent = fixture(scope, { id: "r_0000000000000002", layer: "principle" });
+  const both = { [scope]: [id, parent] };
+  const rewrite = [{ id, rule: "Read the current scope before applying stored guidance.", note: "Clarify the check." }];
+  expect(applyCuration(p, input(both, { rewrite, layer: [{ id, layer: "practice", parent }] }), at(300)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(2);
+  expect(applyCuration(p, input(both, { layer: [{ id, layer: "practice" }] }), at(400)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(3);
+});
+
+test("reverting wording after a move restores only metadata valid in the current scope", () => {
+  const wide = "role:*:builder", local = projectScope(PROJECT);
+  const principle = fixture(wide, { id: "r_0000000000000001", layer: "principle" });
+  const id = fixture(wide, { id: "r_0000000000000002", layer: "specific", parent: principle });
+  const p = pass();
+  applyCuration(p, input({ [wide]: [], [local]: [id, principle] }, {
+    move: [id, principle].map(id => ({ id, to: local, note: "The condition applies to this project." })),
+    rewrite: [id, principle].map(id => ({ id, rule: "Read the current scope before applying stored guidance.", note: "Clarify the check." })),
+    layer: [id, principle].map(id => ({ id, layer: "practice" as const })),
+  }), at(100));
+  const restored = revertRule(row(principle).versions![0], at(200));
+  expect(restored.layer).toBeUndefined();
+  expect(restored.scope).toBe(local);
+  const child = revertRule(row(id).versions![0], at(300));
+  expect(child.layer).toBe("specific");
+  expect(child.parent).toBeUndefined();
+});
+
 test("a layer is refused where it cannot hold, and nothing is stored", () => {
   const scope = roleScope(PROJECT, "builder"), everywhere = "role:*:builder", project = projectScope(PROJECT);
   const principle = fixture(everywhere, { layer: "principle" }), long = fixture(everywhere, { rule: `${text} ${"Then read the owner again. ".repeat(6)}`.trim() });
@@ -1446,6 +1482,7 @@ test("a new part and its principle can be layered in the call that splits them",
   const part = `split:${one}:1`;
   const parts = { split: [{ id: one, note: "Separate the principle from its local detail.", parts: [{ to: everywhere, rule: text }, { to: scope, rule: detail }] }] };
   const result = applyCuration(p, input({ [everywhere]: [one], [scope]: [part] }, { ...parts, layer: [{ id: part, layer: "specific", parent: one }] }), at(100));
+  expect(result.counts.changed).toBe(2);
   expect(row(one).layer).toBe("principle");
   expect(row(result.placeholders[part])).toMatchObject({ layer: "specific", parent: one, rule: detail });
 });

@@ -218,6 +218,51 @@ test("a resumed start keeps its nesting and count after a pass relabels rules, a
   expect([delivered.has(specific.id), delivered.has(other.id)]).toEqual([true, false]);
 });
 
+test("resizing a frozen fallback keeps prior omissions and counts the extra cut when a section grows", async () => {
+  const principle = rule(1, "machine", { layer: "principle", rule: "Check the ledger before changing the status." });
+  const child = rule(2, PROJECT_SCOPE, { layer: "specific", parent: principle.id, rule: "Inspect every timestamp before applying a change." });
+  const short = rule(3, PROJECT_SCOPE, { rule: "Verify receipt dates." });
+  // Leave two bytes free. Removing the short line introduces a longer placeholder
+  // because the remaining project rule is nested in the machine section.
+  const filler = Array.from({ length: 32 }, (_, i) => rule(i + 4, EVERYWHERE, { rule: i < 4
+    ? `Check the ledger for record ${i} `.padEnd(i === 0 ? 244 : 242, "x")
+    : `Check the ledger for record ${i} ${"界".repeat(262)}` }));
+  const all = [principle, child, short, ...filler];
+  store(all);
+  const { prepareRoleSelection, selectionCandidate, frozenSelection } = await import("./roleSelection");
+  await prepareRoleSelection();
+  const snapshot = learnedRulesSnapshot(LAYERED_PROJECT, "builder");
+  const failed = await selectRoleMemory(snapshot.candidates, "ledger", { localOnly: true, timeoutMs: 0 });
+  expect(failed).toMatchObject({ selector: "whole", reason: "selector-timeout" });
+  const projected = selectedSnapshot(snapshot, failed);
+  const start = attempt(), profile = { learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } };
+  const before = frozenSelection({ ...selectionCandidate(start.attempt!, snapshot), ...failed,
+    block: projected.block, entries: projected.entries }, snapshot);
+  expect(bytes(before.block)).toBe(23_998);
+  expect(blockLayout(before.block).omitted).toBe(2);
+
+  deleteRule(short.id, NOW);
+  const after = (await learnedRulesForLaunchProfile(profile, start))!;
+  const delivered = ruleLines(after).sort();
+  expect(bytes(after)).toBeLessThanOrEqual(24_000);
+  expect(after.match(/^Left out of this block:/gm)).toHaveLength(1);
+  expect(after).toContain("search_memory");
+  expect(delivered).toHaveLength(31);
+  expect(delivered).not.toContain(short.id);
+  expect(blockLayout(after)).toEqual({ omitted: all.length - 1 - delivered.length, parents: new Map([[child.id, principle.id]]) });
+  expect(memorySelection(start.attempt!)!.entries.map(([, id]) => id).sort()).toEqual(delivered);
+  expect(memoryDeliveries()[0].delivery.rules.map(row => row.id).sort()).toEqual(delivered);
+  expect(await learnedRulesForLaunchProfile(profile, start)).toBe(after);
+  const { MemoryIndex } = await import("./index");
+  const index = new MemoryIndex();
+  try {
+    for (const { id } of filler.filter(row => !delivered.includes(row.id))) {
+      const result = await index.search({ project: LAYERED_PROJECT, query: id, kind: "instruction" });
+      expect(result.items[0]?.id).toBe(id);
+    }
+  } finally { index.close(); }
+});
+
 test("an agent's new wording of a principle leaves the always-on set until a pass, and a revert returns it", () => {
   const principle = rule(1, "machine", { layer: "principle" }), practice = rule(2, HERE, { layer: "practice", parent: principle.id });
   const collection = store([principle, practice]);
@@ -230,8 +275,18 @@ test("an agent's new wording of a principle leaves the always-on set until a pas
   const rewritten = rewrite(principle.id, "one");
   expect(rewritten.layer).toBeUndefined();
   expect(alwaysOn([rewritten])).toEqual(new Set());
-  expect(rewrite(practice.id, "two")).toMatchObject({ layer: "practice", parent: principle.id });
-  expect(revertRule(rewritten.versions![0], NOW)).toMatchObject({ rule: principle.rule, layer: "principle" });
+  const practiceEdit = rewrite(practice.id, "two");
+  expect(practiceEdit).toMatchObject({ layer: "practice", parent: principle.id });
+  const restored = revertRule(rewritten.versions![0], NOW);
+  expect(restored).toMatchObject({ rule: principle.rule, layer: "principle" });
+  expect(alwaysOn([restored])).toContain(principle.id);
+  const agent = revertRule(restored.versions!.at(-1)!, NOW);
+  expect(agent.rule).toBe(rewritten.rule);
+  expect(agent.layer).toBeUndefined();
+  expect(alwaysOn([agent])).toEqual(new Set());
+  expect(revertRule(practiceEdit.versions![0], NOW).parent).toBeUndefined();
+  revertRule(rewritten.versions![0], NOW);
+  expect(revertRule(practiceEdit.versions![0], NOW).parent).toBe(principle.id);
 });
 
 test("a full version 1 store reopens with every line and membership unchanged after a limited start", async () => {

@@ -71,6 +71,8 @@ the layer and the parent; rule ids and texts are the same through both.
 - `src/lib/memory/roleSelection.ts` keeps the fast initialization check from
   main. A frozen start preserves the original notice from #5508 and rebuilds
   the original nesting from #5426 when a delivered rule is withdrawn.
+  If a section placeholder grows enough to force another cut, the same
+  notice adds those omissions to its saved count.
 - `src/lib/memory/roleLaunch.ts` keeps the complete standing orders from
   main under their own limit. The learned block and any form guidance share
   the 24 000 bytes. `roleSelect.ts` runs BM25 locally for launches even when

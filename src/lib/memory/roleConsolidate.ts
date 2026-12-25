@@ -1,4 +1,4 @@
-import { holdsPrinciples } from "./roleScopes";
+import { holdsPrinciples, parentReadableFrom } from "./roleScopes";
 import { PRINCIPLE_MAX_CHARS, type RoleMemoryRow, type RoleMemoryRule, type RuleLeftReason } from "./roleTypes";
 
 /* Exact duplicates combine without a model. Distinct lessons wait for the
@@ -87,6 +87,12 @@ export function ruleLine(rule: Pick<RoleMemoryRule, "id" | "rule" | "why">): str
     a move or an operator rewrite cannot leave a long rule always delivered. */
 export function isPrinciple(rule: Pick<RoleMemoryRule, "layer" | "scope" | "rule">): boolean {
   return rule.layer === "principle" && holdsPrinciples(rule.scope) && codePoints(rule.rule) <= PRINCIPLE_MAX_CHARS;
+}
+
+/** A link survives only while every reader of the child can read its principle. */
+export function isRuleParent(row: RoleMemoryRow | null | undefined, child: Pick<RoleMemoryRule, "id" | "scope">): boolean {
+  return row?.kind === "rule" && !row.versionOf && row.state === "active"
+    && row.id !== child.id && isPrinciple(row) && parentReadableFrom(row.scope, child.scope);
 }
 
 /** The size of a scope as injected: its rule lines, in code points. */

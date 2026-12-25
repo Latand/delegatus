@@ -15,7 +15,7 @@ import { waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
-import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
+import { appendRule as appendWithPolicy, archivedRule, isPrinciple, isRuleParent, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
@@ -430,12 +430,20 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   // A layer is the curator's word about one text. An agent's new wording of a
   // principle is selected like any practice until a pass layers it again, and
   // a revert to the layered text brings its layer back.
-  const { layer, parent, ...held } = current;
-  const kept = revisedBy.by === "agent" && layer === "principle" ? {}
-    : layer || !revisedBy.revertedTo ? { layer, parent } : { layer: text.layer, parent: text.parent };
-  const updated: RoleMemoryRule = { ...held, ...(kept.layer ? { layer: kept.layer } : {}), ...(kept.parent ? { parent: kept.parent } : {}), rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
+  const updated: RoleMemoryRule = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
+  if (revisedBy.revertedTo) {
+    // Restore the saved wording's own metadata, including absence. Its scope
+    // may have changed and a former parent may have been withdrawn.
+    delete updated.layer;
+    delete updated.parent;
+    if (text.layer && (text.layer !== "principle" || isPrinciple({ ...updated, layer: text.layer }))) updated.layer = text.layer;
+    if (text.parent && text.layer !== "principle" && isRuleParent(tx.get(`r:${text.parent}`), updated)) updated.parent = text.parent;
+  } else if (revisedBy.by === "agent" && current.layer === "principle") {
+    delete updated.layer;
+    delete updated.parent;
+  }
   tx.put(updated);
   return { updated, version };
 }
