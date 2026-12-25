@@ -1,8 +1,9 @@
 export type PauseResumeActor =
   | { kind: "operator" }
   /** `via.deputy` is the seat's parallel self acting under the seat's id
-      (docs/design/ghost-seat.md §4 rule 2), kept so the act stays its own. */
-  | { kind: "agent"; role: string | null; conversationId: string | null; via?: { deputy: string }; designatedSeat?: true };
+      (docs/design/ghost-seat.md §4 rule 2), kept so the act stays its own.
+      `seatEpoch` is the seat's own, verified when it paused a lane. */
+  | { kind: "agent"; role: string | null; conversationId: string | null; via?: { deputy: string }; designatedSeat?: true; seatEpoch?: number };
 
 export const OPERATOR_PAUSE_RESUME_ACTOR: PauseResumeActor = { kind: "operator" };
 

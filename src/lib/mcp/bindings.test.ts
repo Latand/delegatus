@@ -2668,6 +2668,29 @@ test("a refused pipeline close exposes its host report through MCP, not only pro
   expect(pauseActor).toEqual({ kind: "agent", role: "orchestrator", conversationId: "conversation_orchestrator" });
 });
 
+test("a pause records the epoch of the seat that made it, and none for its deputy", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "seat-pause-epoch-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
+  const project = "seat-pause", conversationId = "conversation_pausing_seat", clientRequestId = "seat-pause-designation";
+  beginOrchestratorSeatIntent({ project, mandate: "own the board", clientRequestId, mode: "existing", conversationId });
+  completeOrchestratorSeatIntent({ project, conversationId, clientRequestId, path: null });
+  const seatEpoch = orchestratorSeatFor(project).active!.seatEpoch;
+  const actors: unknown[] = [];
+  for (const via of [undefined, { deputy: "conversation_deputy" }]) {
+    const bindings = viewerMcpBindings(undefined, undefined, {
+      patchPipeline: async (_id: string, _request: unknown, _ports: unknown, actor: unknown) => {
+        actors.push(actor);
+        return { pipeline: { id: "pipeline_1", state: "paused" } };
+      },
+      callerAttribution: () => ({ kind: "manager", conversationId, role: "orchestrator", ...(via ? { via } : {}) }),
+    } as never);
+    await bindings.pipeline_action({ clientRequestId: `pause-${via?.deputy ?? "seat"}`, pipelineId: "pipeline_1", action: "pause" });
+  }
+  const seat = { kind: "agent", role: "orchestrator", conversationId };
+  expect(actors).toEqual([{ ...seat, seatEpoch }, { ...seat, via: { deputy: "conversation_deputy" } }]);
+});
+
 test("skip-stage keeps orchestrator role separate from verified seat designation", async () => {
   const actors: unknown[] = [];
   for (const caller of [

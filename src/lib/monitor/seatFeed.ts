@@ -43,9 +43,11 @@ export function laneEntity(lane: Pipeline): FeedEntity {
   const edits: FieldEdits = {};
   if (actor?.kind === "operator" || actor?.kind === "agent" && actor.role !== PIPELINE_CONTROLLER_ROLE) {
     const conversationId = actor.kind === "agent" ? actor.via?.deputy ?? actor.conversationId : null;
+    const seatEpoch = actor.kind === "agent" && !actor.via ? actor.seatEpoch : undefined;
     for (const field of ["state", "pauseAuthor", "condition"]) {
       edits[field] = { by: actor.kind, at: lane.pausedAt ?? lane.createdAt, revision: 1,
-        valueHash: fieldHash(values[field]!), ...(conversationId ? { conversationId } : {}) };
+        valueHash: fieldHash(values[field]!), ...(conversationId ? { conversationId } : {}),
+        ...(seatEpoch !== undefined ? { seatEpoch } : {}) };
     }
   }
   return { kind: "lane", id: lane.id, values, edits };

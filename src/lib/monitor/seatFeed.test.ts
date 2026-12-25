@@ -157,6 +157,27 @@ test("new lane attempts land once and subsequent pauses retain their actor", asy
   expect(feedAuthor(observe().units[0]!, seat)).toBe("system");
 });
 
+test("a seat's own lane pause predicts no wake; a deputy's or an earlier seat's still counts", async () => {
+  const f = fixture();
+  const settings = defaultSeatTickSettings(project);
+  const lane = testLane(1);
+  const observe = () => f.store.observe(feedBoard([], [lane], linked), settings, seat, now);
+  observe();
+  lane.state = "paused";
+  lane.pausedAt = at;
+  lane.pause = { reason: "Wait", resumeCondition: { kind: "date", at },
+    actor: { kind: "agent", role: "orchestrator", conversationId: seat.conversationId, seatEpoch: seat.seatEpoch } };
+  const own = observe();
+  expect(own.counts).toMatchObject({ pending: 3, self: 3 });
+  expect(await own.forecast(now - 3_600_000, 600_000)).toBeUndefined();
+  const { actor } = lane.pause;
+  for (const other of [{ seatEpoch: seat.seatEpoch - 1 }, { seatEpoch: undefined }, { via: { deputy: "deputy" } }]) {
+    lane.pause.actor = { ...actor!, ...other } as typeof actor;
+    expect(observe().units.map(unit => feedAuthor(unit, seat))).toEqual(["agent", "agent", "agent"]);
+  }
+  expect(await observe().forecast(now - 3_600_000, 600_000)).toBe("routine");
+});
+
 test("a routine lane change after a simulated urgent wake waits for its deadline", async () => {
   const f = fixture();
   f.create("card");
