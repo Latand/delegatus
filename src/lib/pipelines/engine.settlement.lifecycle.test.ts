@@ -110,7 +110,7 @@ test("a pinned usage-limited stage waits on its account and names the reset (#13
   expect(selectionCalls).toBe(0);
 });
 
-test.each(["released", "staged handoff", "unknown head", "wrong report", "pending publication",
+test.each(["released", "staged handoff", "replacement", "no journal", "journal conflict", "unknown head", "wrong report", "pending publication",
   "lost ownership", "moved head", "dirty", "reset race", "offline"] as const)(
   "retry-stage preserves the reported pass when the controller artifact reset hits index.lock (%s)", async mode => {
     const box = await realWorktreeLane("artifact-reset", BUILD_ONLY, "remote-branch");
@@ -137,8 +137,10 @@ test.each(["released", "staged handoff", "unknown head", "wrong report", "pendin
         return result;
       };
       const summary = "Finished the change";
-      expect((await engineModule.reportStageCompletion({ verdict: "pass", summary },
-        { kind: "agent", role: "builder", conversationId: worker.conversationId }, h.ports)).error).toBeUndefined();
+      const report = (summary: string) => engineModule.reportStageCompletion({ verdict: "pass", summary },
+        { kind: "agent", role: "builder", conversationId: worker.conversationId }, h.ports);
+      if (mode === "replacement") expect((await report("Initial summary")).error).toBeUndefined();
+      expect((await report(summary)).error).toBeUndefined();
       const handoff = ".artifacts/pipeline-stage-inputs/private/input.txt";
       if (mode === "staged handoff") {
         fs.mkdirSync(path.dirname(path.join(worktree, handoff)), { recursive: true });
@@ -157,7 +159,17 @@ test.each(["released", "staged handoff", "unknown head", "wrong report", "pendin
       expect(attempt.report).toMatchObject({ summary, provenance: { head } });
       expect(pushes).toBe(0);
 
-      if (mode === "unknown head" || mode === "wrong report" || mode === "pending publication" || mode === "lost ownership") {
+      if (mode === "journal conflict") {
+        expect(parked.stageReports?.at(-1)).toMatchObject({ stageId: "build", attempt: 1, seq: 1 });
+        attempt.report!.seq = 2;
+        savePipelines([parked]);
+        fs.unlinkSync(lock);
+        const refused = await retry();
+        await tickPipelines([], h.ports);
+        await tickPipelines([], h.ports);
+        expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("report sequence") });
+        expect(read().publishedCommit).toBe(parked.publishedCommit);
+      } else if (mode === "unknown head" || mode === "wrong report" || mode === "pending publication" || mode === "lost ownership") {
         const delivery = parked.delivery!;
         if (mode === "unknown head") attempt.report!.provenance.head = null;
         if (mode === "wrong report") attempt.report!.verdict = { status: "fail" };
@@ -169,6 +181,11 @@ test.each(["released", "staged handoff", "unknown head", "wrong report", "pendin
         // The pre-existing publisher owns its next tick. Refusal leaves its reservation intact.
         expect(read().delivery!.operation).toEqual(delivery.operation);
       } else {
+        if (mode === "no journal") {
+          delete parked.stageReports;
+          savePipelines([parked]);
+        }
+        if (mode === "replacement") expect(parked.stageReports?.map(entry => entry.seq)).toEqual([1, 2]);
         if (mode === "released") {
           expect((await retry()).error).toBeUndefined();
           const locked = await restartedTick(h.ports.now(), "commit-free", box.repo, box.id);
@@ -194,7 +211,7 @@ test.each(["released", "staged handoff", "unknown head", "wrong report", "pendin
         n: 1, launchId: worker.launchId, verdict: { status: "pass" }, output: attempt.output,
       });
       expect(settled.runs[0]!.attempts[0]!.report).toEqual(attempt.report);
-      if (mode === "released" || mode === "staged handoff") {
+      if (mode === "released" || mode === "staged handoff" || mode === "replacement" || mode === "no journal") {
         expect(settled).toMatchObject({ state: "completed", lastPassedCommit: head, publishedCommit: head });
         expect(await git(box.origin, "rev-parse", settled.delivery!.target.branch)).toBe(head);
         expect(pushes).toBe(1);

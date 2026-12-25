@@ -7731,6 +7731,10 @@ function artifactRetryRefusal(pipeline: Pipeline, attempt: PipelineStageAttempt)
   if (attempt.verdict?.status !== "pass" || report?.verdict.status !== "pass"
     || report.actor.kind !== "agent" || !attempt.conversationId || report.actor.conversationId !== attempt.conversationId
     || (retry && retry.reportSeq !== report.seq)) return "the saved pass report does not match the stage attempt";
+  const latest = pipeline.stageReports?.findLast(entry =>
+    entry.stageId === pipeline.cursor?.stageId && entry.attempt === attempt.n);
+  if (latest && latest.seq !== report.seq)
+    return `the saved pass report sequence ${report.seq} conflicts with journal sequence ${latest.seq} for this attempt`;
   if (!/^[0-9a-f]{40}$/.test(report.provenance.head ?? "") || (retry && retry.head !== report.provenance.head))
     return "the saved pass report has no verifiable commit head";
   if (report.provenance.uncommitted?.length !== 0) return "the saved pass report does not establish a clean worktree";
