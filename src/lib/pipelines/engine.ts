@@ -20151,6 +20151,24 @@ async function resolveDecision(
 
 const SURVIVOR_NEXT_STEP = "repeat this action once those processes have ended";
 
+/** A stale request can still name a usable next action for the observed HEAD.
+ * Cloud must collect outstanding work or publish a continuation before retry. */
+function mismatchedHeadNextStep(pipeline: Pipeline, head: string): string {
+  const operation = pipeline.delivery?.operation;
+  if (operation?.state === "pending" || operation?.state === "running" || terminalReviewPark(pipeline)) {
+    return refusedHeadNextStep(pipeline, head);
+  }
+  const custody = cloudCustodyPublicationRefusal(pipeline);
+  if (custody) return custody;
+  const stage = currentStage(pipeline);
+  if (stage && isCloudRuntime(stage.runtime) && head !== pipeline.lastPassedCommit
+    && failedStageContinuationAttempt(pipeline)
+    && !(pipeline.publishedCommit === head && cloudContinuationOf(pipeline, stage, head))) {
+    return FAILED_HEAD_CONTINUATION_WAY;
+  }
+  return refusedHeadNextStep(pipeline, head);
+}
+
 /** What does work, in the lane's present state, for a caller whose acceptedSha
  * was refused. Only a custody park takes any reviewed HEAD in place, and the
  * publisher pushes the passed commit only from a worktree that stands on it. */
@@ -20626,7 +20644,7 @@ async function applyPipelinePatch(
       if (!head.ok) return { error: head.error, status: 409 };
       const resolved = resolveShortId([pipeline.lastPassedCommit, head.sha], req.acceptedSha);
       if (resolved.kind === "ambiguous") return { error: `acceptedSha is ambiguous (${resolved.candidates.join(", ")}); pass more characters`, code: "short_id_ambiguous", field: "acceptedSha", status: 409 };
-      if (resolved.kind === "none") return { error: `acceptedSha matches neither passed ${shortId(pipeline.lastPassedCommit)} nor HEAD ${shortId(head.sha)}; ${refusedHeadNextStep(pipeline, head.sha)}`, status: 409 };
+      if (resolved.kind === "none") return { error: `acceptedSha matches neither passed ${shortId(pipeline.lastPassedCommit)} nor HEAD ${shortId(head.sha)}; ${mismatchedHeadNextStep(pipeline, head.sha)}`, status: 409 };
       accepted = resolved.value;
     }
     const moved = accepted !== pipeline.lastPassedCommit;
@@ -20652,7 +20670,7 @@ async function applyPipelinePatch(
     const acceptedHeadRefusal = async (): Promise<string | null> => {
       const head = await currentPipelineBranchHead(pipeline, ports.exec);
       if (!head.ok) return head.error;
-      if (head.sha !== accepted) return `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}; ${refusedHeadNextStep(pipeline, head.sha)}`;
+      if (head.sha !== accepted) return `worktree HEAD ${shortId(head.sha)} does not equal acceptedSha ${shortId(accepted)}; ${mismatchedHeadNextStep(pipeline, head.sha)}`;
       if (!custodyAcceptance && !failedContinuation) return null;
       // The stage committer never ran; nothing uncommitted may be left behind.
       const status = await ports.exec("git", ["status", "--porcelain", "--untracked-files=all"], pipeline.worktreeDir, pipelineLiteralGitEnv());

@@ -151,6 +151,34 @@ test.each(["operator", "creator"] as const)("a failed Cloud stage's committed he
   } finally { await f.cleanup(); }
 }, 90_000);
 
+test.each(["stale", "changed"] as const)("a %s SHA directs a failed Cloud builder to publish before retrying", async shape => {
+  const f = await partialCloudBuilder(`continuation-hint-${shape}`);
+  try {
+    const { ports } = f.h, exec = ports.exec, first = await f.head();
+    let head = first;
+    ports.exec = async (command, args, ...rest) => {
+      const result = await exec(command, args, ...rest);
+      if (shape === "changed" && head === first && args[0] === "rev-parse" && args[1] === "HEAD") {
+        head = await seatCommit(f);
+      }
+      return result;
+    };
+    const refused = await f.publish(shape === "changed" ? first : "f".repeat(40));
+    ports.exec = exec;
+    if (shape === "changed") expect(head).not.toBe(first);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("pipeline_action publish");
+    expect(refused.error).not.toContain("use retry-stage");
+    expect((await f.publish(head)).error).toBeUndefined();
+    expect(await f.remoteHead()).toBe(head);
+    expect((await f.publish("f".repeat(40))).error).toContain("use retry-stage");
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+    await submitted(f.h);
+    expect(attempt().n).toBe(2);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 test("publishing a failed stage's head refuses every unsafe request and changes nothing", async () => {
   const f = await partialCloudBuilder("continuation-guards");
   try {
@@ -1085,7 +1113,7 @@ test("a held task that retry-stage cannot collect names the way to give it up", 
   } finally { await f.cleanup(); }
 }, 90_000);
 
-test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknown keeps its custody: publish is refused (%s record)", async shape => {
+test.each(["recorded", "legacy", "stale"] as const)("a submission whose outcome is unknown keeps its custody: publish is refused (%s record)", async shape => {
   const f = await cloudBuilder(`continuation-unknown-${shape}`, [builder]);
   try {
     const { h, submits } = f;
@@ -1104,20 +1132,23 @@ test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknow
     }
     const base = lane().lastPassedCommit;
     const head = await seatCommit(f);
-    const refused = await f.publish(head);
+    const refused = await f.publish(shape === "stale" ? "f".repeat(40) : head);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("a Codex Cloud submission whose outcome is unknown");
+    expect(refused.error).not.toContain("use retry-stage");
     expect(refused.error).not.toContain("Run retry-stage first");
     expect(refused.error).toContain("retry-stage refuses it on every runtime");
     await f.settle(h);
     expect(await f.remoteHead()).toBe(base);
     expect(attempt().headContinuation).toBeUndefined();
-    // Both actions read the same custody, also after the stage moved to another runtime.
-    const retry = () => patchPipeline(lane().id, { action: "retry-stage" }, h.ports);
-    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
-    expect((await f.publish(head)).error).toBe(refused.error);
+    if (shape !== "stale") {
+      // Both actions read the same custody, also after the stage moved to another runtime.
+      const retry = () => patchPipeline(lane().id, { action: "retry-stage" }, h.ports);
+      expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+      expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
+      expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+      expect((await f.publish(head)).error).toBe(refused.error);
+    }
     expect(submits).toHaveLength(1);
     // The way out it names: the seat accepts the committed head and leaves the stage.
     expect(refused.error).toContain("skip-stage");
