@@ -9,6 +9,7 @@ import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
 import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
+import { recoverableRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
@@ -53,7 +54,7 @@ export function hostTurnCompleted(row: Readonly<Pick<WorkRow, "hostKey" | "turnR
  * accounting clock. A file append or a resume notice alone proves nothing. */
 export async function nativeWorkProgress(row: Readonly<WorkRow>, from: number, until: number,
   transcriptPath: string, ledgers = statePath("structured-host-events")) {
-  const match = row.hostKey?.match(/^(claude|codex):(.+)$/);
+  const match = (row.hostKey ?? row.attemptKey)?.match(/^(claude|codex):(.+)$/);
   if (!match || !row.conversationId || !(from < until)) return;
   const [, engine, session] = match;
   const inside = (value: unknown) => {
@@ -61,12 +62,22 @@ export async function nativeWorkProgress(row: Readonly<WorkRow>, from: number, u
     return at !== null && at >= from && at < until;
   };
   const ledger = await readStableTailRecords(join(ledgers, encodeURIComponent(session) + ".jsonl"));
-  if (ledger.records.some(event => event.kind === "turn-started" && Number.isSafeInteger(event.seq)
-    && typeof event.turnId === "string" && event.turnId && event.turnId !== row.turnRef && inside(event.accountingAt))) {
-    return recovered("A new turn started after restart");
-  }
-  const tail = await readStableTailRecords(transcriptPath);
   const codex = engine === "codex";
+  const starts = new Set<string>();
+  for (const event of ledger.records) {
+    if (!Number.isSafeInteger(event.seq) || typeof event.turnId !== "string" || !event.turnId
+      || event.turnId === row.turnRef || !inside(event.accountingAt)) continue;
+    if (event.kind === "turn-started") {
+      if (codex) return recovered("A new turn started after restart");
+      // Claude announces a write to stdin before the child reads it. Only
+      // the broker's matching consumption echo confirms that turn.
+      starts.add(event.turnId);
+    } else if (event.kind === "item" && event.phase === "completed" && starts.has(event.turnId)) {
+      const echo = event.deliveryEcho as { operationId?: unknown; at?: unknown } | undefined;
+      if (echo?.operationId === event.turnId && inside(echo.at)) return recovered("A new turn started after restart");
+    }
+  }
+  const tail = await readStableTailRecords(transcriptPath, 262_144, { backfill: row.backfill ?? null });
   for (const record of tail.records) {
     if (!inside(record.timestamp) || record.isApiErrorMessage || record.isSidechain || record.isMeta
       || record.sessionId && record.sessionId !== session) continue;
@@ -77,6 +88,10 @@ export async function nativeWorkProgress(row: Readonly<WorkRow>, from: number, u
       if (typeof type !== "string" || type.endsWith("_output") || type.endsWith("_end")) continue;
     } else if (record.type !== "assistant") continue;
     if (isAgentWorkRecord(record, codex)) return recovered("The agent wrote new work after restart");
+  }
+  if (tail.integrity === "complete" && tail.backfill
+    && (tail.backfill.before !== row.backfill?.before || tail.backfill.size !== row.backfill?.size)) {
+    return { backfill: tail.backfill };
   }
 }
 
@@ -202,7 +217,11 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
         host.owner = "pipeline controller";
         host.watching = false;
       } else {
+        // Preserve the generation for native reads. A host key would also
+        // require an epoch and break the handoff's stage-only match.
+        const engine = attempt.effectiveRole?.engine;
         identities.push({ conversationId: attempt.conversationId, stage, hostKey: null, claimEpoch: null,
+          ...(engine && attempt.sessionId ? { attemptKey: `${engine}:${attempt.sessionId}` } : {}),
           turnRef: null, watching: false, owner: "pipeline controller" });
       }
     }
@@ -245,9 +264,10 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     if (lane?.state === "closed") return givenUp("The pipeline closed before the replacement received its turn");
     return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
   }
-  // A stage can recover without the restart link: its own verdict moved the
-  // lane on, or the controller started another attempt by another path.
-  if (attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
+  // A mechanical decision can still receive a lateStageReport.
+  const placeholder = attempt.verdict?.status === "needs_decision" && !attempt.verdict.findings?.length
+    && (attempt.pausedHostExit || recoverableRuntimeSwitch(attempt));
+  if (attempt.verdict && !placeholder && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
   const later = attempts?.findLast(candidate => !candidate.historical && candidate.n > attempt.n);
   if (later) {
     if (inWindow(later.report?.at)) return recovered(`Fresh attempt ${later.n} reported its outcome`);
@@ -350,11 +370,12 @@ export function checkoutWorkEvidence(ports = durable): WorkEvidence {
 }
 
 async function conversationProgress(row: Readonly<WorkRow>, from: number, until: number) {
-  if (!row.conversationId || !row.hostKey) return;
+  const key = row.hostKey ?? row.attemptKey;
+  if (!row.conversationId || !key) return;
   const id = row.conversationId as `conversation_${string}`;
   const conversation = agentRegistry().conversation(id, { skipColdKeyInitialization: true });
   if (!conversation || conversation.id !== id || conversation.supersededBy) return;
-  const generation = conversation.generations.find(item => `${conversation.engine}:${item.id}` === row.hostKey);
+  const generation = conversation.generations.find(item => `${conversation.engine}:${item.id}` === key);
   if (!generation) return;
   return nativeWorkProgress(row, from, until, generation.path);
 }

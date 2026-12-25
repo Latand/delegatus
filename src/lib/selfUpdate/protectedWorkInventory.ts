@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { join } from "node:path";
+import type { TailBackfill } from "@/lib/scanner/activity";
 import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { DeploymentWorkItem, DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 
 export const PROTECTED_WORK_BUDGET_MS = 5 * 60_000;
 export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" | "stage" | "owner"> & {
   process?: ProcessIdentity | null;
+  attemptKey?: string;
   reviewer?: { flowId: string; round: number | null };
   claimEpoch: number | null;
   turnRef: string | null;
@@ -15,6 +17,7 @@ export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" 
 };
 
 export interface WorkRow extends CutIdentity {
+  backfill?: TailBackfill;
   completedAtHandoff?: true;
   /** Startup could not decide this row when it sealed the handoff, or later. */
   undecidedAtHandoff?: true;
@@ -61,18 +64,26 @@ export function compactWorkVerdict(verdict: DeploymentWorkVerdict): DeploymentWo
   }) };
 }
 
-export function summarizeInventory(report: WorkInventory): DeploymentWorkVerdict {
+// Shared history and apply intents carry a fixed preview. Only the selected
+// deployment expands its inventory for a caller.
+const PREVIEW_SIZE = 4;
+export function workPreview(work: DeploymentWorkVerdict): DeploymentWorkVerdict {
+  return work.items.length <= PREVIEW_SIZE ? work : { ...work, items: work.items.slice(0, PREVIEW_SIZE) };
+}
+
+export function summarizeInventory(report: WorkInventory, detail: "preview" | "all" = "preview"): DeploymentWorkVerdict {
   const members = report.rows.filter((row): row is WorkRow & { state: DeploymentWorkItem["state"] } => row.state !== "not_interrupted");
   const recovered = members.filter(row => row.state === "recovered").length;
   const givenUp = members.filter(row => row.state === "given_up").length;
   const owed = members.length - recovered - givenUp;
+  const ordered = [...members.filter(row => row.state !== "recovered"), ...members.filter(row => row.state === "recovered")];
+  const items = detail === "all" ? ordered : ordered.slice(0, PREVIEW_SIZE);
   return compactWorkVerdict({
     ...(report.noRestart ? { noRestart: true } : {}),
     state: !report.settledAt ? "observing" : owed || givenUp || report.inventoryError ? "needs_decision" : "recovered",
     cutAt: report.cutAt, deadlineAt: report.deadlineAt, settledAt: report.settledAt,
     recovered, owed, givenUp, ...(report.inventoryError ? { inventoryError: report.inventoryError } : {}),
-    items: [...members.filter(row => row.state !== "recovered"), ...members.filter(row => row.state === "recovered")]
-      .map(({ conversationId, hostKey, stage, owner, state, reason }) => ({ conversationId, hostKey, stage, owner, state, reason })),
+    items: items.map(({ conversationId, hostKey, stage, owner, state, reason }) => ({ conversationId, hostKey, stage, owner, state, reason })),
     inventory: `self-update/${inventoryName(report.deploymentId)}`,
   });
 }

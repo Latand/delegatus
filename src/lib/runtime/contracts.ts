@@ -1082,7 +1082,7 @@ export interface DeploymentWorkVerdict {
   owed: number;
   givenUp: number;
   inventoryError?: string;
-  /** Every counted identity, with unresolved work first. Older receipts may contain only a sample. */
+  /** Status replies expand the stored preview to every counted identity, unresolved first. */
   items: DeploymentWorkItem[];
   /** Relative to the installation state directory. */
   inventory: string;

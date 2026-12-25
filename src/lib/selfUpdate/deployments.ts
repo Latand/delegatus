@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import type { ApplyIntent } from "./apply";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { compactWorkVerdict, readInventory, summarizeInventory } from "./protectedWorkInventory";
+import { compactWorkVerdict, readInventory, summarizeInventory, workPreview } from "./protectedWorkInventory";
 import { readCompact, workAtDeadline } from "./protectedWorkStore";
 
 function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] {
@@ -17,16 +17,17 @@ function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdic
   if (cut.noRestart) return compactWorkVerdict(cut);
   const latest = readCompact(directory, id);
   let work = latest?.cutAt === cut.cutAt ? latest : cut;
-  // Older receipts kept only four examples. Expand a returned receipt from
-  // its own inventory, without reading the inventories of the other deployments.
+  if (work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)) {
+    work = workAtDeadline(directory, id, work);
+  }
+  // Expand after settlement, which can add handoff rows at the deadline.
   if (!latest || work.items.length < work.owed + work.givenUp + work.recovered) {
     try {
       const report = readInventory(directory, id);
-      if (report.cutAt === cut.cutAt && (!work.settledAt || report.settledAt === work.settledAt)) work = summarizeInventory(report);
+      if (report.cutAt === cut.cutAt && (!work.settledAt || report.settledAt === work.settledAt)) work = summarizeInventory(report, "all");
     } catch { /* The last durable receipt still owns the deadline. */ }
   }
-  return compactWorkVerdict(work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)
-    ? workAtDeadline(directory, id, work) : work);
+  return compactWorkVerdict(work);
 }
 
 export function checkoutDeployments(directory: string, now: number | null = Date.now()): ViewerDeploymentStatus[] {
@@ -53,8 +54,9 @@ export function checkoutDeploymentByIdempotencyKey(directory: string, idempotenc
 export function saveCheckoutDeployment(directory: string, status: ViewerDeploymentStatus): void {
   const rows = storedCheckoutDeployments(directory);
   const index = rows.findIndex(row => row.deploymentId === status.deploymentId);
-  if (index < 0) rows.push(status);
-  else rows[index] = { ...status, ...(rows[index].protectedWork && !status.protectedWork?.noRestart ? { protectedWork: rows[index].protectedWork } : {}) };
+  const previous = rows[index]?.protectedWork;
+  const work = previous && !status.protectedWork?.noRestart ? previous : status.protectedWork;
+  rows[index < 0 ? rows.length : index] = { ...status, ...(work && { protectedWork: workPreview(work) }) };
   writeJsonDurably(join(directory, "deployments.json"), rows, { space: 0 });
 }
 export function settleCheckoutDeployment(directory: string, intent: ApplyIntent): void {

@@ -17,6 +17,34 @@ const SAMPLE_MS = 10_000;
 const LATE_SAMPLE_MS = 60_000;
 const latestSwitch = (dir: string) => join(dir, "protected-work", "latest-switch.json");
 
+type Switch = { id: string; cutAt: string };
+function readSwitch(dir: string): (Switch & { previous?: Switch }) | undefined {
+  const file = latestSwitch(dir);
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+}
+
+// A prepared switch fences its predecessor immediately. Only a proven
+// refusal of that same switch can reopen the predecessor's window.
+function undoRefusedSwitch(dir: string, id: string) {
+  const file = latestSwitch(dir);
+  if (!existsSync(file)) return;
+  withFileTransactionAttempt(file, "deployment switch is busy", () => {
+    const current = readSwitch(dir);
+    if (current?.id !== id) return;
+    const prior = current.previous;
+    if (!prior) return rmSync(file, { force: true });
+    const pending = pendingFile(dir, prior.id);
+    if (existsSync(pending)) {
+      const marker = readPending(dir, prior.id);
+      if (marker.verdict.cutAt === prior.cutAt && marker.nextCutAt === Date.parse(current.cutAt)) {
+        delete marker.nextCutAt;
+        writeJsonDurably(pending, marker);
+      }
+    }
+    writeJsonDurably(file, prior);
+  });
+}
+
 function successorStart(dir: string, report: WorkInventory) {
   const file = join(handoffDirectory(dir, report.deploymentId), "successor");
   if (existsSync(file)) {
@@ -41,7 +69,7 @@ export interface WorkEvidence {
   cutsFinal?(): boolean;
 }
 
-export type WorkObservation = Partial<Pick<WorkRow, "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">>;
+export type WorkObservation = Partial<Pick<WorkRow, "backfill" | "obligationId" | "watching" | "stage" | "owner" | "state" | "reason">>;
 
 /** The dispatching process records demotion. Its first successor records
     startup recognition when the native launcher stopped the old Viewer directly. */
@@ -171,7 +199,10 @@ export class CheckoutWorkObserver {
     try {
       if (mode === "no-restart") {
         this.discardPrepared();
-        return saveObservation(this.dir, id, { ...empty, noRestart: true });
+        undoRefusedSwitch(this.dir, id);
+        const verdict = saveObservation(this.dir, id, { ...empty, noRestart: true });
+        this.schedule(0);
+        return verdict;
       }
       if (existsSync(pendingFile(this.dir, id))) return readPending(this.dir, id).verdict;
       const existing = readCompact(this.dir, id);
@@ -190,7 +221,12 @@ export class CheckoutWorkObserver {
         verdict = summarizeInventory(report);
       }
       if (!verdict.settledAt) {
-        writeJsonDurably(latestSwitch(this.dir), { id, cutAt: verdict.cutAt });
+        const file = latestSwitch(this.dir);
+        withFileTransactionAttempt(file, "deployment switch is busy", () => {
+          const prior = readSwitch(this.dir);
+          const previous = prior && { id: prior.id, cutAt: prior.cutAt };
+          writeJsonDurably(file, { id, cutAt: verdict.cutAt, previous });
+        });
         for (const prior of pendingIds(this.dir)) {
           const marker = readPending(this.dir, prior);
           if (!marker.nextCutAt) writeJsonDurably(pendingFile(this.dir, prior), { ...marker, nextCutAt: Date.parse(verdict.cutAt) });
@@ -262,7 +298,9 @@ export class CheckoutWorkObserver {
     try {
       observation = this.evidence.read(row, Date.parse(report.cutAt), next, report.generation !== generation);
     } catch { observation = { reason: "Recovery evidence is unavailable" }; }
-    if (observation.state || row.watching && !observation.obligationId || from === null || !this.evidence.progress) return observation;
+    const parked = row.stage && observation.state === "given_up";
+    if (observation.state && !parked || row.watching && !observation.obligationId
+      || from === null || !this.evidence.progress) return observation;
     const until = Math.min(next, this.now() + 1);
     const remaining = Math.min(SAMPLE_MS, budgetEnd - this.now());
     if (remaining <= 0 || from >= until) return observation;
@@ -290,8 +328,8 @@ export class CheckoutWorkObserver {
     const { id, cutAt } = JSON.parse(readFileSync(marker, "utf8"));
     if (typeof id !== "string" || existsSync(pendingFile(this.dir, id))) return false;
     const current = readCompact(this.dir, id);
-    if (!current?.settledAt || current.cutAt !== cutAt || !current.owed) return false;
-    if (this.now() <= Date.parse(current.deadlineAt)) return true;
+    if (!current?.settledAt || current.cutAt !== cutAt || !(current.owed || current.givenUp)) return false;
+    if (this.now() <= Date.parse(current.settledAt)) return true;
     const file = join(this.dir, inventoryName(id));
     const version = fileToken(file);
     const report = readInventory(this.dir, id);
@@ -299,14 +337,19 @@ export class CheckoutWorkObserver {
     const from = successorStart(this.dir, report);
     const budgetEnd = this.now() + SAMPLE_MS;
     // A crash between the detail and receipt writes leaves the count behind.
-    let changed = current.owed !== report.rows.filter(row => row.state === "owed").length;
+    const eligible = (row: WorkRow) => row.state === "owed" || row.state === "given_up" && !!row.stage;
+    let changed = current.recovered !== report.rows.filter(row => row.state === "recovered").length;
     for (const [index, row] of report.rows.entries()) {
-      if (row.state !== "owed") continue;
+      if (!eligible(row)) continue;
       if (index && index % 8 === 0) await yieldTurn();
-      if (!this.active || binding !== fileToken(marker)) return false;
+      if (!this.active || binding !== fileToken(marker)) return true;
       const evidence = await this.recovery(row, report, this.now() + 1, from, budgetEnd);
+      if (!this.active || binding !== fileToken(marker)) return true;
       if (evidence.state === "recovered") {
         Object.assign(row, evidence);
+        changed = true;
+      } else if (evidence.backfill) {
+        row.backfill = evidence.backfill;
         changed = true;
       }
     }
@@ -315,7 +358,7 @@ export class CheckoutWorkObserver {
         if (binding === fileToken(marker) && version === fileToken(file)) saveObservation(this.dir, id, report);
       });
     }
-    return report.rows.some(row => row.state === "owed");
+    return report.rows.some(eligible);
   }
 
   private async observe(id: string) {

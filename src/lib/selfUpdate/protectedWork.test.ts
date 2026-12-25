@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { FileRuntimeEventStore } from "@/lib/runtime/eventStore";
+import { createEngineHostLedgerProjection } from "@/lib/runtime/engineHostEvents";
 import { compactDeployment } from "@/lib/mcp/compactAnswers";
 import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
 import { structuredRestartFixture } from "@/lib/runtime/startupRecipient.fixture";
@@ -9,7 +11,7 @@ import { initializeRecipientInterruptionIndex, interruptionObligationStore, reci
   STAGE_CUT_RESOLUTION } from "@/lib/runtime/interruptionObligations";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { ApplyController } from "./apply";
-import { checkoutDeployments, saveCheckoutDeployment } from "./deployments";
+import { checkoutDeploymentByIdempotencyKey, checkoutDeployments, saveCheckoutDeployment } from "./deployments";
 import type { LauncherRecord } from "./launcher";
 import { CheckoutWorkObserver, deploymentHandoff, type WorkEvidence } from "./protectedWork";
 import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
@@ -590,7 +592,8 @@ test.each(["fresh attempt", "verdict", "withdrawn record and restart replacement
   const f = fixture([]);
   const stage = { pipelineId: "lane", stageId: "build", attempt: 1 };
   const conversationId = "conversation_stage_1";
-  const attempt = { n: 1, state: "running", conversationId, launchId: "first" } as PipelineStageAttempt;
+  const attempt = { n: 1, state: "running", conversationId, launchId: "first",
+    effectiveRole: { engine: "codex" }, sessionId: "stage-1" } as PipelineStageAttempt;
   const run = { stageId: "build", attempts: [attempt] };
   const lane = { id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [run] } as Pipeline;
   f.stages.push(lane);
@@ -702,7 +705,9 @@ test("after restart a new turn and agent records count while resume metadata and
   const answer = { type: "assistant", message: { content: [{ type: "tool_use", name: "read" }] }, timestamp: iso(at) };
   write(path(0), answer);
   write(path(1), { ...answer, message: { content: "Done" } });
-  write(join(ledgers, "host-2.jsonl"), { kind: "turn-started", turnId: "fresh", seq: 1, accountingAt: iso(at) });
+  const ledger = new FileRuntimeEventStore(ledgers);
+  const project = createEngineHostLedgerProjection();
+  ledger.append("host-2", project({ kind: "turn-started", turnId: "fresh", seq: 1, accountingAt: iso(at) }));
   write(path(3), { type: "system", subtype: "turn_duration", timestamp: iso(at) });
   write(path(4), { ...answer, timestamp: iso(start + 1) });
   write(join(ledgers, "host-5.jsonl"), { kind: "turn-started", turnId: "turn-5", seq: 1, accountingAt: iso(at) });
@@ -712,6 +717,16 @@ test("after restart a new turn and agent records count while resume metadata and
   write(join(handoff, "successor"), { generation: "next", startedAt: start + 60_000 });
   f.clock.now = at;
   observer.start();
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ recovered: 2, owed: 4 });
+  const echo = (seq: number, operationId: string) => ledger.append("host-2", project({
+    kind: "item", turnId: "fresh", seq, phase: "completed", accountingAt: iso(at), item: { type: "user" },
+    deliveryEcho: { operationId, at: iso(at), attachedAt: iso(at) },
+  }));
+  echo(2, "another");
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ recovered: 2, owed: 4 });
+  echo(3, "fresh");
   await observer.sample();
   expect(f.status(id).protectedWork).toMatchObject({ recovered: 3, owed: 3 });
   expect(f.inventory(id).rows.slice(0, 3).map(row => row.reason)).toEqual([
@@ -723,6 +738,38 @@ test("after restart a new turn and agent records count while resume metadata and
   write(path(3), { ...answer, timestamp: iso(f.clock.now) });
   await observer.sample();
   expect(f.status(id).protectedWork).toMatchObject({ recovered: 4, owed: 2, settledAt: iso(start + PROTECTED_WORK_BUDGET_MS) });
+});
+
+test("a Claude write without consumption stays owed until the continuation fails", async () => {
+  const agent = { ...host(1), hostKey: "claude:worker" };
+  const f = fixture([agent]);
+  const id = "checkout-no-echo";
+  f.deploy(id);
+  const path = join(f.root, "transcript.jsonl");
+  const store = interruptionObligationStore(f.cuts);
+  const cut = store.record({
+    engine: "claude", conversationId: "conversation_worker_1", path, hostKey: agent.hostKey,
+    claimEpoch: agent.claimEpoch, turnRef: agent.turnRef, owner: null, seat: null,
+    checkpoint: { lastEventAt: start, lastEventKind: "item" }, boundary: "release",
+    reason: "viewer-restart", recordedAt: iso(start),
+  }).obligation;
+  store.update(cut.id, { state: "submitted", operationId: "retry" });
+  await initializeRecipientInterruptionIndex(f.cuts);
+  writeFileSync(join(f.dir, "protected-work", "handoffs", `deployment-${id}`, "successor"),
+    JSON.stringify({ generation: "next", startedAt: start }));
+  f.clock.now++;
+  new FileRuntimeEventStore(f.root).append("worker", createEngineHostLedgerProjection()({
+    kind: "turn-started", turnId: "retry", seq: 1, accountingAt: iso(f.clock.now),
+  }));
+  const observer = f.reader({ ...f.evidence, progress: (row, from, until) => nativeWorkProgress(row, from, until, path, f.root) });
+  observer.start();
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ owed: 1, recovered: 0 });
+  f.clock.now += 10_000;
+  store.update(cut.id, { state: "failed", resolvedAt: iso(f.clock.now), resolution: "timeout" });
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "needs_decision", recovered: 0, givenUp: 1,
+    items: [{ conversationId: agent.conversationId, owner: agent.owner, reason: "The interruption continuation failed" }] });
 });
 
 test("delivery proof follows a dated destination receipt for the exact generation, key and launch", () => {
@@ -798,11 +845,18 @@ test("Codex resume replay, tool output, stale records and a torn tail cannot pro
   expect(await progress()).toMatchObject({ state: "recovered" });
 });
 
-test("a cold successor reads a late reply through the captured registry generation", () => {
+test.each(["host", "stage", "unrelated", "silent"] as const)
+("a cold successor checks a late reply against the captured registry generation (%s)", shape => {
   const f = fixture([]);
   const { registry, sessionId, artifactPath, conversation } = structuredRestartFixture(f.root, "claude");
   registry.close();
-  f.hosts.push({ ...host(1), conversationId: conversation.id, hostKey: `claude:${sessionId}`, turnRef: null });
+  if (shape === "host") f.hosts.push({ ...host(1), conversationId: conversation.id, hostKey: `claude:${sessionId}`, turnRef: null });
+  else {
+    const attempt = { n: 1, state: "running", effectiveRole: { engine: "claude" }, conversationId: conversation.id,
+      sessionId: shape === "unrelated" ? "another" : sessionId, agentPath: artifactPath } as PipelineStageAttempt;
+    f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" },
+      runs: [{ stageId: "build", attempts: [attempt] }] } as Pipeline);
+  }
   const id = "checkout-cold-reply";
   f.deploy(id);
   const run = (now: number) => {
@@ -828,8 +882,107 @@ test("a cold successor reads a late reply through the captured registry generati
   run(start + 100);
   f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
   expect(f.status(id).protectedWork?.owed).toBe(1);
-  writeFileSync(artifactPath, JSON.stringify({ type: "assistant", sessionId, timestamp: iso(f.clock.now + 1),
+  if (shape !== "silent") writeFileSync(artifactPath, JSON.stringify({ type: "assistant", sessionId, timestamp: iso(f.clock.now + 1),
     message: { content: "Finished" } }) + "\n");
-  run(f.clock.now + 2);
-  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 1, owed: 0 });
+  run(start + 17 * 60_000);
+  expect(f.status(id).protectedWork).toMatchObject(shape === "silent" || shape === "unrelated"
+    ? { state: "needs_decision", owed: 1 } : { state: "recovered", recovered: 1, owed: 0 });
+});
+
+test.each(["paused exit", "runtime switch", "provider", "agent"] as const)
+("parked stage evidence distinguishes a controller decision from an agent verdict (%s)", async shape => {
+  const f = fixture([]);
+  const attempt = { n: 1, state: "running", conversationId: host(1).conversationId } as PipelineStageAttempt;
+  const lane = { id: "lane", state: "running", cursor: { stageId: "build", state: "running" },
+    runs: [{ stageId: "build", attempts: [attempt] }] } as Pipeline;
+  f.stages.push(lane);
+  const id = "checkout-park";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.clock.now += 1000;
+  lane.state = "needs_decision";
+  Object.assign(attempt, { state: "needs_decision", completedAt: iso(f.clock.now), error: "interrupted",
+    verdict: shape === "provider" ? null : { status: "needs_decision", findings: [] } });
+  if (shape === "paused exit") attempt.pausedHostExit = "host exited";
+  if (shape === "runtime switch") Object.assign(attempt, { runtimeSwitches: [{ phase: "failed", outcome: attempt.error }] });
+  f.writer.start();
+  await f.writer.sample();
+  f.writer.stop();
+  const original = f.status(id);
+  if (shape === "agent") {
+    expect(original.protectedWork).toMatchObject({ state: "recovered", recovered: 1 });
+    return;
+  }
+  expect(original.protectedWork).toMatchObject({ state: "needs_decision", owed: 0, givenUp: 1, recovered: 0,
+    items: [{ conversationId: attempt.conversationId, owner: "pipeline controller", reason: "The stage controller requires an operator decision" }] });
+  f.clock.now = start + 17 * 60_000;
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status(id).protectedWork).toEqual(original.protectedWork);
+  attempt.report = { at: iso(f.clock.now), verdict: { status: "pass" } } as PipelineStageAttempt["report"];
+  await reader.sample();
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", updatedAt: original.updatedAt,
+    protectedWork: { state: "recovered", recovered: 1, owed: 0, givenUp: 0, deadlineAt: original.protectedWork!.deadlineAt,
+      settledAt: iso(start + 1000), items: [{ reason: "The interrupted attempt reported its outcome" }] } });
+});
+
+test.each(["pending", "settled"] as const)("a refused switch preserves the preceding %s observation window", async phase => {
+  const f = fixture([host(1)]);
+  const id = "checkout-original";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.clock.now += phase === "settled" ? PROTECTED_WORK_BUDGET_MS + 1 : 1000;
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+  const request = join(f.dir, "request-install.json");
+  expect(() => f.dispatch("checkout-collision", f.writer, () => writeFileSync(request, "{}"))).toThrow();
+  expect(f.status("checkout-collision").protectedWork?.noRestart).toBe(true);
+  f.clock.now++;
+  const cut = f.record(1);
+  f.deliver(cut.conversationId, cut.id);
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", owed: 0, recovered: 1 });
+});
+
+test.each(["work", "result only", "torn", "late work"] as const)("bounded transcript reads revisit work behind large results (%s)", async shape => {
+  const f = fixture([{ ...host(1), hostKey: "claude:worker" }]);
+  const id = "checkout-large";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  writeFileSync(join(f.dir, "protected-work", "handoffs", `deployment-${id}`, "successor"),
+    JSON.stringify({ generation: "next", startedAt: start }));
+  f.clock.now += shape === "late work" ? 11 * 60_000 : 1000;
+  const file = join(f.root, "worker-transcript.jsonl");
+  const work = { type: "assistant", timestamp: iso(f.clock.now), message: { content: [{ type: "tool_use", name: "Read" }] } };
+  const result = { type: "user", timestamp: iso(f.clock.now), message: { content: [{ type: "tool_result", content: "x".repeat(140000) }] } };
+  writeFileSync(file, (shape === "result only" ? "" : JSON.stringify(work) + "\n") + (JSON.stringify(result) + "\n").repeat(4)
+    + (shape === "torn" ? "{" : ""));
+  const evidence = { ...f.evidence, progress: (row, from, until) => nativeWorkProgress(row, from, until, file, f.root) } satisfies WorkEvidence;
+  for (let i = 0; i < 7; i++) {
+    const reader = f.reader(evidence);
+    reader.start();
+    await reader.sample();
+    reader.stop();
+    f.clock.now += 60_000;
+  }
+  expect(f.status(id).protectedWork).toMatchObject(shape.endsWith("work") ? { recovered: 1, owed: 0 } : { recovered: 0, owed: 1 });
+});
+
+test("shared deployment records stay bounded while named and compact replies include every agent", () => {
+  const f = fixture(Array.from({ length: 84 }, (_, i) => host(i)));
+  const id = "checkout-many";
+  f.deploy(id);
+  const read = (file: string) => JSON.parse(readFileSync(join(f.dir, file), "utf8"));
+  expect(read("apply.json").protectedWork.items.length).toBeLessThanOrEqual(4);
+  expect(read("deployments.json")[0].protectedWork.items.length).toBeLessThanOrEqual(4);
+  for (const delay of [0, PROTECTED_WORK_BUDGET_MS]) {
+    f.clock.now = start + delay;
+    setSystemTime(new Date(f.clock.now));
+    const named = checkoutDeploymentByIdempotencyKey(f.dir, id)!;
+    expect(named.protectedWork?.items.map(row => row.hostKey).sort()).toEqual(f.hosts.map(row => row.hostKey).sort());
+    expect(compactDeployment(named).protectedWork).toEqual(named.protectedWork);
+    expect(viewerDeploymentSummary(named).protectedWork).toEqual(named.protectedWork);
+  }
 });
