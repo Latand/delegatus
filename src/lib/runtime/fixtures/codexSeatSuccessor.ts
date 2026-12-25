@@ -142,6 +142,8 @@ async function accept(message: JsonObject): Promise<void> {
   if (message.method === "thread/start" || message.method === "thread/resume") {
     captureViewerServer(params);
     respond(message.id, {
+      cwd: params?.cwd, runtimeWorkspaceRoots: [params?.cwd],
+      sandbox: { type: "readOnly", networkAccess: false }, approvalPolicy: "never", approvalsReviewer: "user",
       thread: {
         id: threadId,
         path: transcriptPath,

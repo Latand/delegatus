@@ -12,6 +12,7 @@ import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
 import { readStartupPendingOperationSet, startupPendingOperationSetDigest } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
+import { codexHostLaunchProfile, codexResumeReviewer } from "./codexLaunchAccess";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
 import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys } from "./orphanedHostAlarm";
@@ -4277,8 +4278,9 @@ async function adoptStructuredHostsPass(
         const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
         const seatProject = seatMembership?.containerId ?? null;
         const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
+        const originalProfile = codexHostLaunchProfile(registry, entry);
         const launchProfile = roleMemoryProfileForIdentity(
-          entry.launchProfile,
+          originalProfile,
           memoryRole,
           memoryProject,
           Boolean(seatMembership && seatMembership.containerId === memoryProject),
@@ -4293,9 +4295,10 @@ async function adoptStructuredHostsPass(
           return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
             mcpServers: launchProfile?.mcpServers ?? ["viewer"], plugins: launchProfile?.plugins ?? [] };
         }
+        const approvalsReviewer = codexResumeReviewer(originalProfile);
         const capability = (await registry.deliveryWriteOrBusy({ label: "registry.rotateSpawnCapabilityForPath" }, registry.rotateSpawnCapabilityForPath.bind(registry, entry.artifactPath)));
         const access = await materializeOwnedStructuredHostAccess(
-          structuredHostAccessPolicy(launchProfile),
+          structuredHostAccessPolicy(originalProfile),
           stageEnvironment,
           capability,
           () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), stageEnvironment.LLV_STAGE_GIT_RECEIPT),
@@ -4310,6 +4313,7 @@ async function adoptStructuredHostsPass(
           serviceTier: launchProfile ? launchServiceTier(launchProfile) : undefined,
           effort: launchProfile?.effort ?? undefined,
           approvalPolicy: launchProfile?.permissionMode ?? undefined,
+          approvalsReviewer,
           allowSubagents: launchProfile?.allowSubagents ?? false,
           operatorDecisionForms: operatorDecisionFormsRequired(conversation?.agentRole, entry.artifactPath),
           cleanMemory: launchProfile?.cleanMemory === true,
@@ -4332,8 +4336,10 @@ async function adoptStructuredHostsPass(
           ? registry.diskCleanerReceiptForConversation(conversation.id) ?? registry.spawnReceiptForHost(entry.key)
           : null;
         if (launchProfile?.agentMemoryRoleParams?.mode === "disk") {
-          if (!cleanerReceipt) throw new Error("disk cleaner launch receipt is unavailable during startup adoption");
-          await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: entry.cwd, launchProfile }, registry }, access, options, cleanerReceipt);
+          try {
+            if (!cleanerReceipt) throw new Error("disk cleaner launch receipt is unavailable during startup adoption");
+            await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: entry.cwd, launchProfile }, registry }, access, options, cleanerReceipt, true);
+          } catch (error) { access.cleanup(); throw error; }
           assertActive();
         }
         return options;

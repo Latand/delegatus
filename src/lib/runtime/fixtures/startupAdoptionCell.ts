@@ -19,7 +19,7 @@ export async function startupAdoptionCell(directory: string, engine: "codex" | "
   const sessionId = randomUUID();
   const artifactPath = path.join(root, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, "");
-  const launchProfile = emptyLaunchProfile({ cwd: root });
+  const launchProfile = emptyLaunchProfile({ cwd: root, readOnly: false });
   registry.reconcileConversations([{ engine, path: artifactPath, accountId: null, launchProfile,
     turn: { state: "terminal", source: "lifecycle", terminalAt: "2026-10-07T00:00:00.000Z" }, observedAt: "2026-10-07T00:00:00.000Z" }]);
   const conversation = registry.conversationForPath(artifactPath)!;

@@ -52,6 +52,7 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { codexHostLaunchProfile, codexReconnectAccess, codexResumeReviewer, CodexReconnectPolicyError } from "./codexLaunchAccess";
 import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
@@ -731,12 +732,16 @@ async function recoverCandidate(
                 () => registry.releaseStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch));
             };
             try {
-              if (!registry.ownsStructuredHostClaim(current.key, claim.claimOwner, claim.claimEpoch)) {
-                throw new StructuredRecoverySupersededError();
-              }
+              const assertClaim = () => {
+                if (!registry.ownsStructuredHostClaim(current!.key, claim.claimOwner!, claim.claimEpoch)) {
+                  throw new StructuredRecoverySupersededError();
+                }
+              };
+              assertClaim();
               request.acceptSuccessorClaim?.(current.key);
               request.admissionGuard?.(current.key);
               authorize();
+              const reconnectAccess = codexReconnectAccess(registry, claim);
               const retainedProtocolVersion = claim.structuredHost.protocolVersion;
               host = await CodexAppServerHost.adopt(current.key.sessionId, {
                 omitSkillsInstructions: current.spec.launchProfile?.omitSkillsInstructions === true
@@ -747,11 +752,14 @@ async function recoverCandidate(
                 plugins: current.spec.launchProfile?.plugins ?? [],
                 env: { ...withoutUnsupportedApiCredentials(account.env),
                   ...await stageGitEnvironment(registry, current.conversationId, entry.structuredHostOperationId, current.spec.cwd) }, socketOwner,
-                assertCurrent: authorize,
+                reconnectAccess,
+                assertCurrent: () => { assertClaim(); authorize(); },
                 initialEventCursor: claim.structuredHost.eventCursor,
                 readProtocolVersion: () => retainedProtocolVersion ?? "unknown",
                 memoryCell: structuredHostCell(registry, "codex", sessionKeyId(current.key), current.conversationId),
               });
+              assertClaim();
+              authorize();
               await bindCodexHostPersistence(registry, current.key, host, claim.claimOwner, claim.claimEpoch);
               const owns = async () => {
                 authorize();
@@ -886,6 +894,14 @@ async function recoverCandidate(
       if (!current) return null;
     }
     if (!client) throw new Error("structured recovery runtime host is unavailable");
+    if (current.engine === "codex") {
+      const entry = registry.structuredRecoveryFacts(current.key).entries[sessionKeyId(current.key)];
+      if (!entry || entry.artifactPath !== current.path)
+        throw new CodexReconnectPolicyError("Cannot resume Codex without a saved launch for this conversation.");
+      current.spec.launchProfile = codexHostLaunchProfile(registry, entry, current.spec.launchProfile);
+      codexResumeReviewer(current.spec.launchProfile);
+      current.spec.cwd = current.spec.launchProfile.cwd;
+    }
     /* #1279: a resume whose conversation RECORDS an account continues on it —
        the session lives in that home and nothing is being chosen. A resume of a
        conversation that records none was choosing one, silently, from engine

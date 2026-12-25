@@ -90,7 +90,8 @@ export class FakeAppServer extends EventEmitter {
   modelList: unknown[] = [{ id: "gpt-5.3-codex-spark", isDefault: true, inputModalities: ["text"] }];
   modelListFailuresRemaining = 0;
   threadModel: string | null = null;
-  threadResponseExtra: Record<string, unknown> = {};
+  threadResponseExtra?: Record<string, unknown>;
+  permissions: Record<string, { extends: string; filesystem: Record<string, string> }> = {};
   beforeTurnStartReply: ((turnId: string) => void) | null = null;
   realtimeStartError: string | null = null;
   realtimeStartDelayMs: number | null = null;
@@ -175,6 +176,21 @@ export class FakeAppServer extends EventEmitter {
     this.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
   }
 
+  private accessResponse(params: Record<string, unknown>) {
+    const id = String(params.permissions);
+    const profile = this.permissions[id];
+    const readOnly = profile?.extends === ":read-only";
+    return {
+      cwd: params.cwd, runtimeWorkspaceRoots: [params.cwd],
+      approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+      activePermissionProfile: profile ? { id, extends: profile.extends } : null,
+      sandbox: profile || params.sandbox === "workspace-write"
+        ? { type: "workspaceWrite", networkAccess: false, excludeTmpdirEnvVar: readOnly, excludeSlashTmp: readOnly,
+          writableRoots: Object.keys(profile?.filesystem ?? {}) }
+        : params.sandbox === "read-only" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" },
+    };
+  }
+
   private accept(message: Record<string, unknown>): void {
     this.requests.push(message);
     this.emit("client-request", message);
@@ -224,11 +240,14 @@ export class FakeAppServer extends EventEmitter {
     }
     if (method === "config/read") return this.respond(message.id, {
       config: {
+        permissions: this.permissions,
         mcp_servers: this.mcpServers,
         shell_environment_policy: this.shellPolicy,
         features: this.features,
       },
     });
+    if (method === "thread/settings/update") return this.respond(message.id, {});
+    if (method === "thread/loaded/list") return this.respond(message.id, { data: [this.resumedThreadId] });
     if (method === "thread/start" || method === "thread/resume") {
       const id = method === "thread/resume" ? this.resumedThreadId : this.threadId;
       const excludeTurns = Boolean((message.params as { excludeTurns?: boolean } | undefined)?.excludeTurns);
@@ -242,7 +261,7 @@ export class FakeAppServer extends EventEmitter {
         }
       }
       return this.respond(message.id, {
-        ...this.threadResponseExtra,
+        ...(this.threadResponseExtra ?? this.accessResponse(message.params as Record<string, unknown>)),
         ...(this.threadModel ? { model: this.threadModel } : {}),
         thread: {
           id,
@@ -446,6 +465,8 @@ export class FakeAppServer extends EventEmitter {
 
 export function fakeSpawn(server: FakeAppServer, captured?: { args?: string[]; options?: SpawnOptionsWithoutStdio }) {
   return (_command: string, args: string[], options: SpawnOptionsWithoutStdio) => {
+    const profile = args.find(arg => arg.startsWith("permissions."));
+    if (profile) server.permissions = (Bun.TOML.parse(profile) as Pick<FakeAppServer, "permissions">).permissions;
     if (captured) {
       captured.args = args;
       captured.options = options;

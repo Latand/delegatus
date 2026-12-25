@@ -6,6 +6,8 @@ import path from "node:path";
 
 import { emptyLaunchProfile, migrationSuccessorLaunchProfile, sameProviderReceiptOutcome, type NativeGeneration, type ProviderReceipt, type SuccessorProviderPort } from "./contracts";
 import {
+  captureCodexSourceAuthority,
+  SourceOwnershipChangedError,
   preflightCodexSource,
   authorizeCodexForkRetry,
   persistedCodexOperationJournal,
@@ -28,7 +30,10 @@ import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOT
 import { setTelegramLaunchRepairForTests } from "@/lib/telegram/launchReadiness";
 import { clearTelegramConnection, deleteTelegramSession, saveTelegramSession, writeTelegramConnection, TELEGRAM_CONNECTOR_TOKEN_ENV } from "@/lib/telegram/sessionStore";
 import * as structuredSpawn from "@/lib/runtime/structuredSpawn";
-import { advanceConversationMigration } from "./coordinator";
+import { advanceConversationMigration, reconcileMigrationInventory } from "./coordinator";
+import { accountManager } from "@/lib/accounts/manager";
+import { fakeSpawn, FakeAppServer, MemoryEventStore } from "@/lib/runtime/codexAppServerHost.fixture";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import type { EngineHost, HostState } from "@/lib/runtime/engineHost";
 import { StructuredDeliveryControllerUnavailableError } from "@/lib/runtime/structuredDeliveryController";
 
@@ -161,6 +166,8 @@ function titledProviderSource(source: NativeGeneration): NativeGeneration {
     ...source,
     launchProfile: emptyLaunchProfile({
       ...source.launchProfile,
+      cwd: path.dirname(source.path),
+      sandbox: "restricted",
       title: source.launchProfile.title ?? "Migrate provider fixture",
     }),
   };
@@ -223,7 +230,7 @@ test.each(["allowed", "revoked", "ownership-error", "cleanup-error"] as const)("
   });
   const receipt: ProviderReceipt = { operationId: "publication-custody", nativeId: "successor", path: path.join(target.transcriptRoot, "successor.jsonl"),
     continuityPaths: [], historyHash: "fixture", host: { kind: "codex-app-server", identity: "successor", epoch: 1, verifiedAt: "2026-11-07T10:00:00.000Z" } };
-  const input = { engine: "codex" as const, conversationId: "conversation_publication" as const, targetAccountId: "target", launchProfile: emptyLaunchProfile({ cwd: base }),
+  const input = { engine: "codex" as const, conversationId: "conversation_publication" as const, targetAccountId: "target", launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
     ownsOperation: async () => {
       const answer = owned;
       if (++checks === 2 && mode !== "allowed") {
@@ -251,7 +258,72 @@ test.each(["allowed", "revoked", "ownership-error", "cleanup-error"] as const)("
   } finally { registry.close(); fs.rmSync(base, { recursive: true, force: true }); }
 });
 
-test.each(["operator", "profile", "legacy-role"] as const)("Codex published migration skills policy: %s", async (kind) => {
+test("a change to the original reviewer invalidates migration authority even when custody is unchanged", () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "migration-authority-"));
+  roots.push(cwd);
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  try {
+    const id = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
+    const artifactPath = path.join(cwd, `rollout-${id}.jsonl`);
+    const conversation = registry.ensureConversation("codex", artifactPath, "source");
+    const source = conversation.generations.at(-1)!;
+    const profile = emptyLaunchProfile({ cwd, sandbox: "restricted", allowSubagents: true, permissionMode: "on-request", codexApprovalsReviewer: "user" });
+    const row = { key: { engine: "codex" as const, sessionId: source.id }, artifactPath, cwd, accountId: "source",
+      launchProfile: profile, status: "dead" as const, host: null, claimEpoch: 0, claimOwner: null, pendingAction: null };
+    registry.upsert(row);
+    const assertCurrent = captureCodexSourceAuthority(registry, conversation.id, source);
+    registry.upsert({ ...row, launchProfile: { ...profile, title: "Updated title" } });
+    assertCurrent();
+    registry.upsert({ ...row, launchProfile: { ...profile, codexApprovalsReviewer: "auto_review" } });
+    expect(assertCurrent).toThrow(SourceOwnershipChangedError);
+  } finally { registry.close(); }
+});
+
+test("a terminal scan with no launch evidence refuses account migration before any native client or publication", async () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "migration-observation-"));
+  roots.push(cwd);
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const source = accountRoot("codex", cwd, "source");
+  const target = accountRoot("codex", cwd, "target");
+  const id = ["bbbbbbbb", "bbbb", "4bbb", "8bbb", "bbbbbbbbbbbb"].join("-");
+  const file = path.join(source.transcriptRoot, `rollout-${id}.jsonl`);
+  const owner = spyOn(accountManager, "resolveTranscriptOwner").mockReturnValue(source);
+  const calls: string[] = [];
+  const provider = new RegisteredSuccessorProvider({
+    accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => source }, registry,
+    startCodex: async () => { calls.push("native"); throw new Error("unexpected native client"); },
+    publishCodexHost: async () => { calls.push("publish"); throw new Error("unexpected publication"); },
+    claudeStatus: async () => ({ loggedIn: false }), now: () => "2026-10-30T00:00:00Z",
+  });
+  try {
+    fs.writeFileSync(file, [
+      { type: "session_meta", payload: { id, cwd } },
+      { type: "turn_context", payload: { cwd, sandbox_policy: { type: "read-only" }, approval_policy: "on-request" } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ].map(row => JSON.stringify({ timestamp: "2026-10-30T00:00:00Z", ...row })).join("\n") + "\n");
+    const stat = fs.statSync(file);
+    const snapshot = await reconcileMigrationInventory(registry, [{ engine: "codex", path: file, cwd, model: null,
+      size: stat.size, mtime: stat.mtimeMs / 1000, parent: null, project: "fixture" } as import("@/lib/types").FileEntry], { deferBoardRepair: true });
+    const conversation = Object.values(snapshot.conversations)[0]!;
+    expect(snapshot.entries).toEqual({});
+    expect(snapshot.receipts).toEqual({});
+    registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual", requestId: "scan",
+      scope: "all", expectedRevision: registry.engineRouting("codex").revision });
+    const result = await advanceConversationMigration(conversation.id, registry, provider);
+    expect(result.migration).toMatchObject({ phase: "failed-recoverable", errorCode: "codex-launch-access",
+      error: expect.stringContaining("original access settings") });
+    expect(result.generations).toHaveLength(1);
+    const receipt: ProviderReceipt = { operationId: "retry", nativeId: id, path: file, historyHash: "fixture", continuityPaths: [],
+      host: { kind: "codex-app-server", identity: id, epoch: 1, verifiedAt: "2026-10-30T00:00:00Z" } };
+    const retry = { engine: "codex" as const, conversationId: conversation.id, launchProfile: result.generations[0]!.launchProfile, targetAccountId: "target" };
+    await expect(provider.verify(receipt, retry)).rejects.toThrow("original access settings");
+    await expect(provider.publishHost(receipt, retry)).rejects.toThrow("original access settings");
+    expect(calls).toEqual([]);
+  } finally { owner.mockRestore(); registry.close(); }
+});
+
+for (const sandbox of ["full", "restricted"] as const)
+test.each(["operator", "profile", "legacy-role"] as const)(`Codex published migration keeps ${sandbox} access and skills policy: %s`, async (kind) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "migration-skills-"));
   roots.push(base);
   const target = accountRoot("codex", base, "target");
@@ -268,9 +340,19 @@ test.each(["operator", "profile", "legacy-role"] as const)("Codex published migr
   registry.completeSpawn(begun.receipt.launchId, { key: { engine: "codex", sessionId: sourceId }, artifactPath: sourcePath,
     cwd: base, accountId: target.accountId, status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
   let omitted: boolean | undefined;
+  const reviewer = sandbox === "restricted" ? "user" : "auto_review";
+  fs.writeFileSync(path.join(target.home, "config.toml"), `approvals_reviewer="${reviewer === "user" ? "auto_review" : "user"}"`);
+  const originalAdopt = CodexAppServerHost.adopt.bind(CodexAppServerHost);
+  const restore = setCodexFeatureReaderForTest(() => []);
+  const server = new FakeAppServer(nativeId);
+  server.threadResponseExtra = kind === "operator" ? {} : { approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } };
   const adopt = spyOn(CodexAppServerHost, "adopt").mockImplementation(async (_id, options) => {
+    expect(options).toMatchObject({ approvalPolicy: "on-request", serviceTier: "default",
+      ...(sandbox === "full" ? { sandbox: "danger-full-access" } : { permissionProfile: "llv-stage", sandbox: "workspace-write" }) });
+    if (sandbox === "full") expect(options.permissionProfile).toBeUndefined();
     omitted = options.omitSkillsInstructions === true;
-    throw new Error("captured skills policy");
+    return originalAdopt(_id, { ...options, eventStore: new MemoryEventStore(), readProtocolVersion: () => "0.180.0",
+      spawnProcess: fakeSpawn(server) });
   });
   const provider = new RegisteredSuccessorProvider({
     accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => target }, registry,
@@ -281,10 +363,13 @@ test.each(["operator", "profile", "legacy-role"] as const)("Codex published migr
     host: { kind: "codex-app-server", identity: nativeId, epoch: 1, verifiedAt: "2026-11-11T00:00:00.000Z" } } as ProviderReceipt;
   try {
     await expect(provider.publishHost(receipt, { engine: "codex", conversationId: begun.receipt.conversationId,
-      targetAccountId: target.accountId, launchProfile: emptyLaunchProfile({ cwd: base, omitSkillsInstructions: kind === "profile" }) }))
-      .rejects.toThrow("captured skills policy");
+      targetAccountId: target.accountId, launchProfile: emptyLaunchProfile({ cwd: base, sandbox, permissionMode: "on-request", allowSubagents: true, codexApprovalsReviewer: reviewer, serviceTier: "default", omitSkillsInstructions: kind === "profile" }) }))
+      .rejects.toThrow("access settings could not be verified");
     expect(omitted).toBe(kind !== "operator");
-  } finally { adopt.mockRestore(); registry.close(); }
+    expect(server.requests.find(r => r.method === "thread/resume")?.params).toMatchObject({ approvalsReviewer: reviewer,
+      approvalPolicy: "on-request", ...(sandbox === "full" ? { sandbox: "danger-full-access" } : { permissions: "llv-stage" }) });
+    expect(server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start")).toHaveLength(0);
+  } finally { restore(); adopt.mockRestore(); registry.close(); }
 });
 
 test("Codex successor host publication is single-owner and cleanup releases that owner", async () => {
@@ -322,7 +407,7 @@ test("Codex successor host publication is single-owner and cleanup releases that
     engine: "codex" as const,
     conversationId: "conversation_published_host" as const,
     targetAccountId: "target",
-    launchProfile: emptyLaunchProfile({ cwd: base }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
   };
 
   await Promise.all([provider.publishHost(receipt, input), provider.publishHost(receipt, input)]);
@@ -367,7 +452,7 @@ test.each(["codex", "claude"] as const)("%s account migration refreshes an adopt
   };
   await provider.publishHost(receipt, {
     engine, conversationId: conversation.id, targetAccountId: target.accountId,
-    launchProfile: emptyLaunchProfile({ cwd: base, cleanMemory: true, learnedRules: { project: "former-stage-project", roleId: "reviewer" } }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false, cleanMemory: true, learnedRules: { project: "former-stage-project", roleId: "reviewer" } }),
   });
   expect(receivedProfile?.cleanMemory).toBe(false);
   expect(receivedProfile?.learnedRules).toEqual({ project, roleId: "orchestrator" });
@@ -380,7 +465,7 @@ test.each(["codex", "claude"] as const)("%s migration keeps an undesignated pipe
   const registry = new AgentRegistry(path.join(base, "provider-registry.json"));
   const begun = beginLegacySpawnFixture(registry, {
     engine, cwd: base, role: "orchestrator", explicitProject: "pipeline-project",
-    launchProfile: { cleanMemory: true, learnedRules: { project: "pipeline-project", roleId: "builder" } },
+    launchProfile: { readOnly: false, cleanMemory: true, learnedRules: { project: "pipeline-project", roleId: "builder" } },
     memberships: [{ kind: "pipeline", containerId: "pipeline-run", role: "orchestrator", slot: "review:1",
       stageId: "review", stageOrder: 1, round: 1, parentConversationId: null }],
   });
@@ -451,7 +536,7 @@ test("Claude successor cleanup releases its published broker owner", async () =>
     engine: "claude",
     conversationId: "conversation_published_claude_host",
     targetAccountId: "target",
-    launchProfile: emptyLaunchProfile({ cwd: base }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
   });
   await provider.cleanup(receipt);
 
@@ -797,7 +882,7 @@ test.each([false, true])("a migrated Claude successor preserves predecessor iden
     engine: "claude" as const,
     conversationId: launch.conversationId,
     targetAccountId: "target",
-    launchProfile: emptyLaunchProfile({ cwd: base }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
   };
   const structuredFlag = process.env.LLV_STRUCTURED_HOSTS;
   process.env.LLV_STRUCTURED_HOSTS = "1";
@@ -905,7 +990,7 @@ test("a second provider instance that republishes a successor discards its pendi
     engine: "claude" as const,
     conversationId: launch.conversationId,
     targetAccountId: "target",
-    launchProfile: emptyLaunchProfile({ cwd: base }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
   };
   const structuredFlag = process.env.LLV_STRUCTURED_HOSTS;
   process.env.LLV_STRUCTURED_HOSTS = "1";
@@ -1017,7 +1102,7 @@ test.each(["codex", "claude"] as const)("a %s migration successor confirms its m
       host: engine === "codex"
         ? { kind: "codex-app-server", identity: nativeId, epoch: 1, verifiedAt: "2026-10-07T09:00:00.000Z" }
         : { kind: "claude-fork", identity: nativeId, epoch: 1, verifiedAt: "2026-10-07T09:00:00.000Z" } } as ProviderReceipt;
-    return provider.publishHost(receipt, { engine, conversationId: conversationId as `conversation_${string}`, targetAccountId: "target", launchProfile: emptyLaunchProfile({ cwd: base, allowSubagents: true, ...(engine === "codex" ? { omitSkillsInstructions: true } : {}), learnedRules: { project: lessonSource.project, roleId: lessonSource.roleId } }) });
+    return provider.publishHost(receipt, { engine, conversationId: conversationId as `conversation_${string}`, targetAccountId: "target", launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false, allowSubagents: true, ...(engine === "codex" ? { omitSkillsInstructions: true } : {}), learnedRules: { project: lessonSource.project, roleId: lessonSource.roleId } }) });
   };
   const saved = { structured: process.env.LLV_STRUCTURED_HOSTS, cpu: process.env.LLV_AGENT_CPU, memory: process.env.LLV_AGENT_MEMORY };
   Object.assign(process.env, { LLV_STRUCTURED_HOSTS: "1", LLV_AGENT_CPU: "auto", LLV_AGENT_MEMORY: "off" });
@@ -1093,7 +1178,7 @@ test("a Codex successor whose launch environment cannot be built hands the prede
       engine: "codex",
       conversationId: launch.conversationId,
       targetAccountId: "target",
-      launchProfile: emptyLaunchProfile({ cwd: base }),
+      launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
     })).rejects.toThrow("scratch directory unavailable");
     expect(materialize).toHaveBeenCalledTimes(1);
     const digest = crypto.createHash("sha256").update(before).digest("hex");
@@ -1146,7 +1231,7 @@ test("a fenced Claude publication keeps receipt cleanup available", async () => 
     engine: "claude",
     conversationId: "conversation_fenced_claude_publication",
     targetAccountId: "target",
-    launchProfile: emptyLaunchProfile({ cwd: base }),
+    launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
     ownsOperation: async () => {
       ownershipChecks += 1;
       return ownershipChecks === 1;
@@ -1214,7 +1299,8 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} migration r
   fs.chmodSync(target.transcriptRoot, 0o775);
   const provider = new RegisteredSuccessorProvider({ ...fixture.dependencies,
     accounts: { resolveTranscriptOwner: () => source, resolveSpawn: () => target } });
-  await expect(provider.create({ ...fixture.input, engine, source: { ...fixture.input.source, path: sourcePath }, targetAccountId: "unsafe-target" }))
+  await expect(provider.create({ ...fixture.input, engine, source: { ...fixture.input.source, path: sourcePath,
+    launchProfile: { ...fixture.input.source.launchProfile, readOnly: false } }, targetAccountId: "unsafe-target" }))
     .rejects.toThrow("target transcript root failed safety checks");
   expect(fs.statSync(target.home).mode & 0o777).toBe(0o700);
   expect(fs.statSync(target.transcriptRoot).mode & 0o777).toBe(0o775);
@@ -1328,7 +1414,7 @@ test("Claude cleanup cancels only the pane PID recorded by the losing receipt", 
       engine: "claude",
       conversationId: "conversation_cleanup_fence",
       targetAccountId: "target",
-      launchProfile: emptyLaunchProfile({ cwd: base }),
+      launchProfile: emptyLaunchProfile({ cwd: base, readOnly: false }),
     });
   } finally {
     if (structuredFlag === undefined) delete process.env.LLV_STRUCTURED_HOSTS;
@@ -1495,7 +1581,7 @@ test.each([0, 2, -2])("Codex cross-account successor stages paginated history wi
       id: sourceId,
       path: sourcePath,
       accountId: source.accountId,
-      launchProfile: migrationSuccessorLaunchProfile(emptyLaunchProfile({ cwd: base, title: "History fixture" })),
+      launchProfile: migrationSuccessorLaunchProfile(emptyLaunchProfile({ cwd: base, readOnly: false, title: "History fixture" })),
       historyHash: null,
       host: null,
       createdAt: "2026-08-31T19:00:00.000Z",
@@ -1517,7 +1603,8 @@ test.each([0, 2, -2])("Codex cross-account successor stages paginated history wi
   expect(continuityPaths).toEqual(receipt.continuityPaths);
 });
 
-test.each([false, true])("Codex successor provider accepts authenticated ChatGPT account responses and standard 0755 roots (delegated=%s)", async (delegated) => {
+for (const [sandbox, expected] of [["full", "danger-full-access"], ["restricted", "workspace-write"], [null, "read-only"]] as const)
+test.each([false, true])(`Codex successor validates ${expected} access on authenticated roots (delegated=%s)`, async (delegated) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-codex-"));
   roots.push(base);
   const source = accountRoot("codex", base, "source");
@@ -1554,7 +1641,7 @@ test.each([false, true])("Codex successor provider accepts authenticated ChatGPT
     now: () => "2026-07-10T12:00:00.000Z",
     journalRoot: path.join(base, "provider-journal"),
   });
-  const profile = migrationSuccessorLaunchProfile(emptyLaunchProfile({ omitSkillsInstructions: delegated, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", permissionMode: "never", readOnly: true, title: "Codex", goal: { objective: "Ship", status: "active", tokensUsed: null, timeUsedSeconds: null } }));
+  const profile = migrationSuccessorLaunchProfile(emptyLaunchProfile({ omitSkillsInstructions: delegated, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", sandbox, readOnly: sandbox === null, title: "Codex", goal: { objective: "Ship", status: "active", tokensUsed: null, timeUsedSeconds: null } }));
   const recorded: string[] = [];
   const input = {
     engine: "codex",
@@ -1564,6 +1651,9 @@ test.each([false, true])("Codex successor provider accepts authenticated ChatGPT
     source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: profile, historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   } as Parameters<SuccessorProviderPort["create"]>[0] & { recordContinuityPath(pathname: string): void };
+  await expect(provider.create({ ...input, source: { ...input.source, launchProfile: emptyLaunchProfile() } }))
+    .rejects.toThrow("original access settings are missing or invalid");
+  expect(recorded).toEqual([]);
   await expect(provider.create(input)).rejects.toThrow("target Codex account is not authenticated");
   const stagedSourcePath = path.join(target.transcriptRoot, "2026", "07", "10", `rollout-${sourceId}.jsonl`);
   const failedTargetCopy = path.join(target.transcriptRoot, "2026", "07", "10", `rollout-${forkId}.jsonl`);
@@ -1581,7 +1671,7 @@ test.each([false, true])("Codex successor provider accepts authenticated ChatGPT
   expect(calls).toContain("target:goal");
   expect(threadName as string | null).toBe("migration successor · Ship");
   expect(forkOptions).toEqual(delegated ? { omitSkillsInstructions: true } : {});
-  expect(resumeOptions).toEqual({ ...(delegated ? { omitSkillsInstructions: true } : {}), assertCurrent: expect.any(Function), path: receipt.path, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", sandbox: "read-only" });
+  expect(resumeOptions).toEqual({ ...(delegated ? { omitSkillsInstructions: true } : {}), assertCurrent: expect.any(Function), path: receipt.path, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", approvalsReviewer: "user", verifyAccess: expect.any(Function), sandbox: expected });
   expect(goalOptions).toEqual({ objective: "Ship", status: "active" });
   await provider.verify(receipt, { engine: "codex", targetAccountId: "target", launchProfile: profile });
   expect(calls.filter((call) => call === "target:read").length).toBeGreaterThanOrEqual(2);
@@ -1619,7 +1709,7 @@ test("a definite Codex fork rejection can retry the same operation", async () =>
     startCodex: async () => client(), claudeStatus: async () => ({ loggedIn: false }),
     now: () => "2026-07-10T12:00:00.000Z", journalRoot: path.join(base, "journal"),
   });
-  const input = { engine: "codex" as const, operationId: "definite-fork-retry", conversationId: "conversation_definite" as const, targetAccountId: "target", source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null }, recordContinuityPath() {} };
+  const input = { engine: "codex" as const, operationId: "definite-fork-retry", conversationId: "conversation_definite" as const, targetAccountId: "target", source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null }, recordContinuityPath() {} };
   await expect(provider.create(input)).rejects.toThrow("request rejected before dispatch");
   await expect(provider.create(input)).resolves.toMatchObject({ nativeId: forkId });
   expect(forkCalls).toBe(2);
@@ -1663,7 +1753,7 @@ test("concurrent Codex creates publish one successor for the same operation", as
     operationId: "concurrent-operation",
     conversationId: "conversation_test" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath() {},
   };
 
@@ -1705,7 +1795,7 @@ test("a fresh 51-conversation Codex drain skips recovery history scans", async (
     scanCodexForkArtifacts() { scanCalls += 1; return []; },
     now: () => "2026-07-10T12:00:00.000Z",
   });
-  const generation = { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null };
+  const generation = { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null };
 
   for (let index = 0; index < 51; index += 1) {
     await provider.create({
@@ -1767,7 +1857,7 @@ test("first Codex operation fsyncs every newly created journal directory entry",
       operationId: "journal-first-operation",
       conversationId: "conversation_journal_fsync",
       targetAccountId: "target",
-      source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+      source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
       recordContinuityPath() {},
     });
   } finally {
@@ -1855,7 +1945,7 @@ test("Codex successor provider recovers a validated fork created before exact re
     engine: "codex",
     path: pathname,
     accountId,
-    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, project: "repo" }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-10T12:01:00.000Z",
   });
@@ -1936,7 +2026,7 @@ test("Codex successor provider reuses one published copy after a crash", async (
       engine: "codex",
       path: forkPath,
       accountId: "source",
-      launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+      launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, project: "repo" }),
       turn: { state: "idle", source: "empty", terminalAt: null },
       observedAt: "2026-07-10T12:01:00.000Z",
     },
@@ -1944,7 +2034,7 @@ test("Codex successor provider reuses one published copy after a crash", async (
       engine: "codex",
       path: receipt.path,
       accountId: "target",
-      launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+      launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, project: "repo" }),
       turn: { state: "idle", source: "empty", terminalAt: null },
       observedAt: "2026-07-10T12:01:00.000Z",
     },
@@ -1987,7 +2077,7 @@ test("Codex successor provider rejects an unregistered fork path before recordin
     operationId: "foreign-fork",
     conversationId: "conversation_test",
     targetAccountId: "target",
-    source: { id: "source", path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: "source", path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname) { recorded.push(pathname); },
   })).rejects.toThrow("unsafe-source");
   expect(recorded).toEqual([]);
@@ -2035,7 +2125,7 @@ test("a retry under a fresh operation identity recovers the fork the failed atte
     operationId,
     conversationId: "conversation_cross_operation" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   });
 
@@ -2113,7 +2203,7 @@ test("orphan forks whose provenance died with their journals are re-forked once 
     operationId: "orphan-recovery",
     conversationId,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   });
 
@@ -2142,7 +2232,7 @@ test("orphan forks whose provenance died with their journals are re-forked once 
     operationId: "orphan-recovery",
     conversationId,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   });
 
@@ -2212,7 +2302,7 @@ test("orphan forks recorded by journals that predate conversation identity are s
     operationId: "legacy-recovery",
     conversationId: "conversation_legacy_journals",
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   });
 
@@ -2276,7 +2366,7 @@ test("two forks inside one operation's own window resolve to the newest", async 
     operationId: "same-operation-ambiguity",
     conversationId: "conversation_same_operation" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   };
 
@@ -2332,7 +2422,7 @@ test("an explicit retry reauthorizes one fork after an unknown outcome produced 
     operationId: "empty-unknown-operation",
     conversationId: "conversation_empty_unknown" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath() {},
   };
 
@@ -2392,7 +2482,7 @@ test("a late artifact from the first uncertain attempt is adopted after an opera
     operationId: "late-fork-operation",
     conversationId: "conversation_late_fork" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath() {},
   };
 
@@ -2491,7 +2581,7 @@ test("a retry re-forks when the source gained turns while the migration was park
     operationId,
     conversationId: "conversation_parked_advance" as const,
     targetAccountId: "target",
-    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", readOnly: false, title: "Migrate provider fixture" }), historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   });
 

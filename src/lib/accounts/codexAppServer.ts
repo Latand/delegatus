@@ -495,6 +495,8 @@ export class CodexAppServerClient {
     fast?: boolean | null;
     serviceTier?: string | null;
     approvalPolicy?: string | null;
+    approvalsReviewer?: "user" | "auto_review";
+    verifyAccess?: (response: unknown) => void;
     sandbox?: string | null;
     /** Local authority only; never serialized into the provider request. */
     assertCurrent?: () => void;
@@ -505,6 +507,7 @@ export class CodexAppServerClient {
     });
     const config = {
       ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true),
+      ...(options.approvalsReviewer ? { approvals_reviewer: options.approvalsReviewer } : {}),
       ...(options.effort ? { model_reasoning_effort: options.effort } : {}),
     };
     const resumeParams = {
@@ -514,6 +517,7 @@ export class CodexAppServerClient {
       ...(options.model ? { model: options.model } : {}),
       ...(options.serviceTier ? { serviceTier: options.serviceTier === "standard" ? "default" : options.serviceTier } : options.fast != null ? { serviceTier: options.fast ? "priority" : "standard" } : {}),
       ...(options.approvalPolicy ? { approvalPolicy: options.approvalPolicy } : {}),
+      ...(options.approvalsReviewer ? { approvalsReviewer: options.approvalsReviewer } : {}),
       ...(options.sandbox ? { sandbox: options.sandbox } : {}),
       config,
     };
@@ -528,6 +532,7 @@ export class CodexAppServerClient {
       options.assertCurrent?.();
       response = await this.request("thread/resume", { ...resumeParams, excludeTurns: true });
     }
+    options.verifyAccess?.(response);
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/resume response is malformed");
     return { id: requiredString(thread, "id", "thread/resume"), path: typeof thread.path === "string" ? thread.path : null };

@@ -78,6 +78,8 @@ export interface LaunchProfile {
   fast: boolean | null;
   serviceTier?: string | null;
   permissionMode: string | null;
+  /** Account choice resolved by the original structured Codex launch. */
+  codexApprovalsReviewer?: "user" | "auto_review";
   /** Legacy launches use this as their engine restriction. Pipeline launches
       with an explicit sandbox use it as durable repository-policy metadata. */
   readOnly: boolean | null;

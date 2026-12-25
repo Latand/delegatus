@@ -40,7 +40,7 @@ function registryWithConversation(accountId = "default", engine: "codex" | "clau
     engine,
     path: artifactPath,
     accountId,
-    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo", readOnly: false }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);
@@ -3054,8 +3054,36 @@ test("a held message whose resume keeps failing stays queued, then fails with th
   registry.close();
 });
 
+function recordSettledCodexLaunch(registry: AgentRegistry, conversation: ReturnType<typeof registryWithConversation>["conversation"]) {
+  const generation = conversation.generations.at(-1)!;
+  registry.upsert({
+    key: { engine: "codex", sessionId: generation.id }, artifactPath: generation.path,
+    cwd: generation.launchProfile.cwd, accountId: generation.accountId,
+    launchProfile: { ...generation.launchProfile, sandbox: "restricted" },
+    status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
+  });
+}
+
+test("a scan alone cannot authorize a reclaimed Codex message", async () => {
+  const { registry, conversation } = registryWithConversation();
+  const client = {
+    readSession: sessionReader(async () => ({ ...snapshot(), sessions: [] })),
+  } as unknown as RuntimeHostClient;
+  try {
+    const sent = await enqueueStructuredMessage({
+      path: artifactPath, conversationId: conversation.id, clientMessageId: "no-launch", text: "resume", hasImages: false,
+    }, { enabled: () => true, client: () => client, registry: () => registry,
+      recover: (request, dependencies) => recoverDeadStructuredConversation(request, { ...dependencies, transportAvailable: () => true }),
+    });
+    expect(sent).toMatchObject({ ok: false, outcome: "failed", error: expect.stringContaining("without a saved launch") });
+    expect(registry.snapshot().receipts).toEqual({});
+    expect(Object.values(registry.snapshot().heldDeliveries)).toMatchObject([{ state: "failed", text: "" }]);
+  } finally { registry.close(); }
+});
+
 test("a terminal resume failure fences its reservation before a competing resend can drain", async () => {
   const { registry, conversation } = registryWithConversation();
+  recordSettledCodexLaunch(registry, conversation);
   const dead = snapshot(conversation.id);
   /* Missing runtime rows take the reclaimed helper directly; a dead row
      alone takes the separate refresh/recovery branch. */
@@ -3217,6 +3245,7 @@ test("an absent runtime client and owner settles its assigned reservation with t
    the second probe. */
 test("the first send to a reclaimed conversation waits for the resume it raised and is delivered once", async () => {
   const { registry, conversation } = registryWithConversation();
+  recordSettledCodexLaunch(registry, conversation);
   let published = false;
   let probes = 0;
   const commands: { operationId: string }[] = [];
@@ -3859,7 +3888,7 @@ test("a dead-host send of text AND an image is durable before a failing resume, 
     engine: "codex",
     path: artifactPath,
     accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo", readOnly: false }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);

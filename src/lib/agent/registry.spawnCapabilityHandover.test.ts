@@ -18,7 +18,7 @@ const digest = (value: string) => crypto.createHash("sha256").update(value).dige
 test.each(["off", "sqlite"] as const)("%s: rollback publication without a pending capability revokes predecessor HTTP identity only at commit", async (sqliteMode) => {
   const filename = path.join(root, crypto.randomUUID(), "registry.json");
   const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode });
-  const launch = registry.beginSpawn("codex", root, { cwd: root, title: "Rollback identity" });
+  const launch = registry.beginSpawn("codex", root, { cwd: root, readOnly: false, title: "Rollback identity" });
   const nativeId = crypto.randomUUID();
   registry.settleSpawn(launch.launchId, {
     key: { engine: "codex", sessionId: nativeId }, artifactPath: path.join(root, `${nativeId}.jsonl`),
@@ -44,7 +44,7 @@ test.each(["off", "sqlite"] as const)("%s: rollback publication without a pendin
   try {
     await provider.publishHost(receipt, {
       engine: "codex", conversationId: launch.conversationId, targetAccountId: "target",
-      launchProfile: emptyLaunchProfile({ cwd: root }),
+      launchProfile: emptyLaunchProfile({ cwd: root, readOnly: false }),
     });
     const reloaded = new AgentRegistry(filename, undefined, undefined, { sqliteMode });
     setAgentRegistryForTests(reloaded);

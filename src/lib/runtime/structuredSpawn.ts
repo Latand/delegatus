@@ -78,6 +78,7 @@ import { withoutOperationLease } from "@/lib/operationLease";
 import { recordBlockingWait } from "@/lib/blockingWaits";
 
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
+import { assertCodexLaunchProfile, codexResumeReviewer, CodexReconnectPolicyError } from "./codexLaunchAccess";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
 import { isRuntimeHostTransportFailure, withRuntimeRecoveryReads, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { supervisedRuntimeHostUnavailableReason } from "./flags";
@@ -411,18 +412,27 @@ export async function prepareDiskCleanerHost(
   access: StructuredHostAccessMaterialization,
   options: CodexAppServerHostOptions,
   expectedReceipt: SpawnReceipt | null,
+  successor = expectedReceipt?.purpose !== "launch",
 ): Promise<CleanerSandboxObservation | null> {
-  if (!assertDiskCleanerAccess(input)) return null;
+  if (!assertDiskCleanerAccess(input)) {
+    if (input.spec.launchProfile?.agentMemoryRoleParams?.mode === "disk") throw new CodexReconnectPolicyError();
+    return null;
+  }
   options.cwd = structuredHostWorkingDirectory(input, access);
   options.sandbox = access.codex.sandbox;
   options.permissionProfile = access.codex.permissionProfile;
   options.permissionProfileConfig = access.codex.permissionProfileConfig;
-  if (!expectedReceipt) throw new Error("disk cleaner launch receipt is unavailable for sandbox observation");
+  if (!expectedReceipt || (successor && !expectedReceipt.cleanerSandbox)) {
+    throw new CodexReconnectPolicyError("Cannot resume the disk cleaner without its original sandbox decision.");
+  }
+  const saved = expectedReceipt.cleanerSandbox;
   let observation: CleanerSandboxObservation = { mode: "restricted", reason: null };
-  try {
+  if (saved?.mode === "unsandboxed") observation = saved;
+  else try {
     const probeEnv = { ...(options.env ?? process.env), ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) };
     await assertCleanerSandboxAvailable({ ...options, env: probeEnv });
   } catch (error) {
+    if (saved) throw new CodexReconnectPolicyError("Cannot resume the disk cleaner because its original restricted sandbox is unavailable.");
     observation = { mode: "unsandboxed", reason: hardenedRedact(error instanceof Error ? error.message : String(error)).slice(0, 4096) };
   }
   await input.registry.recordCleanerSandboxOffLoop(expectedReceipt.launchId, observation, expectedReceipt);
@@ -2803,6 +2813,11 @@ export async function defaultStartHost(
     ? () => { admittedStructuredLaunchInput(input); }
     : undefined;
   const resumeSessionId = structuredResumeSessionId(input);
+  let approvalsReviewer: LaunchProfile["codexApprovalsReviewer"];
+  if (resumeSessionId && input.engine === "codex") {
+    assertCodexLaunchProfile(profile, input.spec.cwd);
+    approvalsReviewer = codexResumeReviewer(profile);
+  }
   const initialEventCursor = resumeSessionId
     ? startupHostSnapshot(input.registry, { engine: input.engine, sessionId: resumeSessionId }).entries[sessionKeyId({ engine: input.engine, sessionId: resumeSessionId })]?.structuredHost?.eventCursor
     : undefined;
@@ -2837,6 +2852,7 @@ export async function defaultStartHost(
       ...access.codex,
       ...access.host,
       approvalPolicy: profile.permissionMode ?? undefined,
+      approvalsReviewer,
       initialEventCursor,
       env,
       ...engineProcess.codex,
@@ -4028,7 +4044,7 @@ export async function spawnStructuredConversation(
       claimEpoch: stagedClaimEpoch,
       claimOwner: stagedClaimOwner,
       pendingAction: "spawn",
-    })));
+    }, host instanceof CodexAppServerHost ? host.approvalsReviewer : undefined)));
     if (staged.kind === "conflict") throw new Error(`structured spawn registry conflict: ${staged.code}`);
     const stagedPath = identityMaterializationFence().allowsReceipt(staged.receipt, { structured: true })
       ? identity.path

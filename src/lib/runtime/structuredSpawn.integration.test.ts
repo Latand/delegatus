@@ -1716,7 +1716,7 @@ test.each(["codex", "claude"] as const)("%s stale-live recovery converges regist
   const conversation = registry.ensureConversation(engine, artifactPath, accountId);
   const key = { engine, sessionId } as const;
   const staleProcess = { pid: 2_000_000_000, startIdentity: `${engine}-stale-start` };
-  const launchProfile = emptyLaunchProfile({ cwd });
+  const launchProfile = emptyLaunchProfile({ cwd, readOnly: false });
   registry.upsert({
     key,
     artifactPath,
@@ -2853,7 +2853,7 @@ test("structured successor resume forwards the 942-record registry cursor into h
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeClient(journal);
-  const launchProfile = emptyLaunchProfile({ cwd, model: "gpt-5.6-luna" });
+  const launchProfile = emptyLaunchProfile({ cwd, readOnly: false, model: "gpt-5.6-luna" });
   const conversation = registry.ensureConversation("codex", artifactPath, "codex-subscription");
   registry.upsert({
     key: { engine: "codex", sessionId },
@@ -7433,7 +7433,7 @@ async function parkedPipelineResume(label: string) {
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
   const client = runtimeClient(journal);
-  const launchProfile = emptyLaunchProfile({ cwd });
+  const launchProfile = emptyLaunchProfile({ cwd, readOnly: false });
   const conversation = registry.ensureConversation("codex", artifactPath, "codex-subscription");
   registry.rememberMembership(conversation.id, {
     kind: "pipeline", containerId: `pipeline-${id}`, role: "builder", slot: "build:1",
@@ -7614,7 +7614,7 @@ test("default host launch carries the exact tier on fresh and resumed profiles",
   for (const resumed of [false, true]) {
     const cwd = fs.mkdtempSync(path.join(sandbox, "tier-host-"));
     const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
-    const launchProfile = emptyLaunchProfile({ cwd, model: "gpt-6-astra", serviceTier: "ultrafast", fast: true });
+    const launchProfile = emptyLaunchProfile({ cwd, readOnly: false, model: "gpt-6-astra", serviceTier: "ultrafast", fast: true });
     const sessionId = crypto.randomUUID();
     const transcript = resumed ? path.join(cwd, `rollout-${sessionId}.jsonl`) : null;
     if (transcript) fs.writeFileSync(transcript, JSON.stringify({ type: "session_meta", payload: { id: sessionId } }) + "\n");
@@ -7657,7 +7657,7 @@ async function fencedResumeRecovery(
     artifactPath,
     cwd,
     accountId,
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: null,
@@ -7884,7 +7884,7 @@ async function fencedMigrationPublication(
     engine,
     path: sourcePath,
     accountId: "account-a",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-10-05T12:00:00.000Z",
   }]);
@@ -7915,7 +7915,7 @@ async function fencedMigrationPublication(
   const publish = async (input: { receipt: ProviderReceipt; ownsOperation?: () => Promise<boolean> }) => {
     registry.upsert({
       key, artifactPath: input.receipt.path, cwd, accountId: "account-b",
-      launchProfile: emptyLaunchProfile({ cwd }), status: "unhosted", host: null, structuredHost: null,
+      launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "unhosted", host: null, structuredHost: null,
       claimEpoch: 0, claimOwner: null, pendingAction: null,
       structuredHostOperationId: `migration-operation-${sourceId}`,
     });

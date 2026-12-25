@@ -26,7 +26,7 @@ import { FileRuntimeEventStore } from "./eventStore";
 import type { RuntimeEvent } from "./engineHost";
 import { interruptionObligationDirectory, readInterruptionObligations } from "./interruptionObligations";
 import { dispatchStructuredControl } from "./structuredControls";
-import { materializeStructuredHostAccess, structuredResumeSessionId } from "./structuredSpawn";
+import { materializeStructuredHostAccess, structuredHostAccessPolicy, structuredResumeSessionId } from "./structuredSpawn";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { statePath } from "@/lib/configDir";
@@ -37,9 +37,11 @@ import { cpuPriorityFromEnv, readCpuPriority } from "./cpuPriority";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
+import { projectHostedRestart, runtimeJournalClient, waitFor } from "./startupRecipient.fixture";
+import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-structured-recovery-"));
 /* Publish-readiness now reads the limits cache out of the viewer state dir, so
@@ -47,6 +49,186 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-structured-recovery-"
    write the state directory the running viewer owns. */
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
 afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+const reconnectPolicies = [
+  { name: "legacy full", readOnly: false },
+  { name: "loaded full", sandboxMode: "full", loaded: true },
+  { name: "migrated restricted", sandboxMode: "restricted", migrated: true },
+  { name: "restricted handoff", sandboxMode: "restricted", handoff: true },
+  { name: "retained reviewer", sandboxMode: "restricted", reviewer: "auto_review", approval: "on-request" },
+  { name: "changed reviewer", sandboxMode: "full", reviewer: "user", approval: "on-request", drift: "reviewer", refusal: "access settings could not be verified" },
+  { name: "invalid approval", approval: "invalid", refusal: "original access settings are missing or invalid" },
+  { name: "explicit full", sandboxMode: "full", approval: "on-request", generationProfile: true },
+  { name: "legacy workspace-write", sandboxMode: "restricted", raw: true, approval: "untrusted" },
+  { name: "legacy read-only", readOnly: true, raw: true, approval: "on-request" },
+  { name: "scan-only observed profile", scanOnly: true, generationProfile: true, refusal: "original access settings are missing or invalid" },
+  { name: "named read-only with one legacy root", readOnly: true, oneRoot: true },
+  { name: "named workspace-write with paginated replay", sandboxMode: "restricted", paginated: true, approval: "on-request" },
+  { name: "already-loaded named profile", sandboxMode: "restricted", loaded: true },
+  { name: "missing authorization", missing: true, refusal: "original access settings are missing or invalid" },
+  { name: "missing native configuration", drift: "missing-config", refusal: "access settings could not be verified" },
+  { name: "unsupported native load-state proof", drift: "unsupported-load-state", refusal: "thread load state could not be verified" },
+  { name: "missing native policy", drift: "missing", refusal: "access settings could not be verified" },
+  { name: "approval drift", loaded: true, drift: "approval", refusal: "access settings could not be verified" },
+  { name: "wider sandbox", sandboxMode: "restricted", drift: "widened", refusal: "access settings could not be verified" },
+  { name: "changed writable roots", sandboxMode: "restricted", drift: "roots", refusal: "access settings could not be verified" },
+  { name: "malformed writable roots", sandboxMode: "restricted", drift: "malformed-roots", refusal: "access settings could not be verified" },
+  { name: "changed named profile", sandboxMode: "restricted", drift: "profile", refusal: "access settings could not be verified" },
+  { name: "merged named profile override", sandboxMode: "restricted", drift: "config", refusal: "access settings could not be verified" },
+] satisfies Array<{
+  name: string; sandboxMode?: "full" | "restricted"; readOnly?: boolean; raw?: boolean; approval?: string;
+  oneRoot?: boolean; paginated?: boolean; loaded?: boolean; missing?: boolean; scanOnly?: boolean;
+  migrated?: boolean; reviewer?: string; handoff?: boolean;
+  generationProfile?: boolean; drift?: string; refusal?: string;
+}>;
+
+for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process.platform === "win32")(`queued send verifies retained Codex access (${scenario.name})`, async () => {
+  loadPipelines();
+  const cwd = fs.mkdtempSync(path.join(sandbox, "policy-"));
+  const socketDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "rpc-"));
+  const socket = path.join(socketDirectory, "rpc.sock");
+  const sessionId = `aaaaaaaa-aaaa-0aaa-0aaa-${index.toString(16).padStart(12, "a")}`;
+  const key = { engine: "codex" as const, sessionId };
+  const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
+  const writeLog = path.join(cwd, "resume.jsonl");
+  const descriptor = path.join(cwd, "engine.json");
+  fs.writeFileSync(artifactPath, "");
+  fs.writeFileSync(writeLog, "");
+  const profile = scenario.scanOnly ? emptyLaunchProfile({ cwd, title: "Observed Codex thread" }) : emptyLaunchProfile({ cwd,
+    title: "Authorized Codex recovery fixture", allowSubagents: !!scenario.reviewer, ownerRelayHandoffOnly: scenario.handoff,
+    sandbox: scenario.sandboxMode ?? null, readOnly: scenario.readOnly ?? false, permissionMode: scenario.approval ?? null });
+  const approvalPolicy = scenario.approval ?? "never";
+  const access = materializeStructuredHostAccess(structuredHostAccessPolicy(profile), { NODE_ENV: "test" }, null, cwd);
+  const permission = scenario.raw ? undefined : access.codex.permissionProfile;
+  const flags = access.codex.permissionProfileConfig && !scenario.raw
+    ? Bun.TOML.parse(access.codex.permissionProfileConfig) as Record<string, unknown> : {};
+  const named = permission ? flags.permissions as Record<string, { extends: string; filesystem: Record<string, string> }> : {};
+  if (permission && scenario.oneRoot) delete named[permission]!.filesystem[access.env.LLV_EVIDENCE_DIR!];
+  const nativeNamed = permission && named[permission] ? { ...named[permission]!,
+    description: null, workspace_roots: null, network: null, credentials: null,
+    filesystem: { ...named[permission]!.filesystem, glob_scan_max_depth: null } } : null;
+  const parent = permission ? named[permission]!.extends : undefined;
+  const roots = permission ? Object.keys(named[permission]!.filesystem).sort() : [];
+  const sandboxMode = scenario.raw && scenario.readOnly ? "read-only" : access.codex.sandbox;
+  const projectedSandbox = permission || sandboxMode === "workspace-write"
+    ? { type: "workspaceWrite", networkAccess: false, writableRoots: roots, excludeTmpdirEnvVar: !!scenario.oneRoot, excludeSlashTmp: parent === ":read-only" }
+    : sandboxMode === "read-only" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
+  const selection = permission ? { permissions: permission, approvalPolicy } : { sandbox: sandboxMode, approvalPolicy };
+  const approvalsReviewer = scenario.reviewer ?? "user";
+  const effective = { approvalPolicy, approvalsReviewer, sandbox: projectedSandbox, cwd, runtimeWorkspaceRoots: [cwd],
+    activePermissionProfile: permission ? { id: permission, extends: parent } : null };
+  const driftByScenario: Record<string, Record<string, unknown>> = {
+    missing: { sandbox: null },
+    reviewer: { approvalsReviewer: "auto_review" },
+    approval: { approvalPolicy: "on-request" },
+    widened: { sandbox: { type: "dangerFullAccess" } },
+    roots: { sandbox: { ...projectedSandbox, writableRoots: [path.join(cwd, "extra"), ...roots] } },
+    "malformed-roots": { sandbox: { ...projectedSandbox, writableRoots: [...roots, { toString: null }] } },
+    profile: { activePermissionProfile: { id: "other", extends: parent } },
+  };
+  const responseDrift = driftByScenario[scenario.drift ?? ""];
+  const defaultSandbox = scenario.scanOnly ? { type: "dangerFullAccess" }
+    : projectedSandbox.type === "dangerFullAccess" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
+  fs.writeFileSync(descriptor, JSON.stringify({
+    socket, threadId: sessionId, transcriptPath: artifactPath, recipient: true,
+    policy: { ...scenario, loaded: scenario.loaded ?? false, selection, effective, responseDrift,
+      defaults: { ...effective, approvalPolicy: approvalPolicy === "never" ? "on-request" : "never", sandbox: defaultSandbox },
+      configRead: { layers: [{ name: { type: "sessionFlags" }, config: { ...flags, approvals_reviewer: approvalsReviewer,
+        ...(permission ? { default_permissions: permission } : {}) } }],
+        config: { permissions: scenario.drift === "config" ? { [permission!]: { ...named[permission!], network: { enabled: true } } }
+          : nativeNamed ? { [permission!]: nativeNamed } : named } },
+    },
+  }));
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const launchReceipt = scenario.missing || scenario.scanOnly || scenario.migrated ? null : registry.beginSpawn("codex", cwd, profile);
+  const conversation = scenario.generationProfile
+    ? registry.ensureForkedConversation("codex", artifactPath, "default", profile)
+    : registry.ensureConversation("codex", artifactPath, "default");
+  const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+  const client = { ...runtimeJournalClient(journal), producerCursor: async () => 0 };
+  const child = ownFixtureTree(spawn(process.execPath, [path.join(import.meta.dir, "fixtures/codexCallbackProcess.ts"),
+    "engine-socket", cwd, writeLog, descriptor], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+  try {
+    const owner = await new Promise<{ endpoint: string; process: ReturnType<typeof captureProcessIdentity> }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("policy fixture listener did not start")), 5_000);
+      let output = "";
+      child.stdout!.on("data", chunk => {
+        output += String(chunk);
+        if (!output.includes("\n")) return;
+        clearTimeout(timer);
+        resolve(JSON.parse(output.split("\n")[0]!));
+      });
+      child.once("exit", () => { clearTimeout(timer); reject(new Error("policy fixture listener exited")); });
+    });
+    registry.upsert({ key, artifactPath, cwd, accountId: "default", status: "idle", host: null, claimEpoch: 2,
+      ...(scenario.missing || scenario.generationProfile ? {} : { launchProfile: profile }),
+      structuredHostOperationId: scenario.migrated ? "migration" : launchReceipt?.launchId ?? null,
+      claimOwner: null, pendingAction: null, structuredHost: { kind: "codex-app-server", ...owner, eventCursor: 0,
+        protocolVersion: "0.162.1", writerClaimEpoch: 2, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
+    projectHostedRestart(journal, "codex", conversation.id, sessionId, cwd, artifactPath, "idle", "dead");
+    let lastRecovery: Pick<NonNullable<Awaited<ReturnType<typeof recoverDeadStructuredConversation>>>, "spawned" | "reconnected"> | string | null = null;
+    const recover: typeof recoverDeadStructuredConversation = (request, dependencies) => recoverDeadStructuredConversation(request, {
+      ...dependencies, transportAvailable: () => true, park: () => null,
+      resolveAccount: () => ({ engine: "codex", accountId: "default", kind: "legacy", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
+      spawn: async () => { throw new Error("policy fixture must reconnect the original native process"); },
+    }).then(result => {
+      lastRecovery = result && { spawned: result.spawned, reconnected: result.reconnected };
+      return result;
+    }, error => {
+      lastRecovery = error instanceof Error ? error.message : String(error);
+      throw error;
+    });
+    await bindStructuredDeliveryQueue([], { registry, client, recover,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+    const request = { path: artifactPath, operationId: "policy-send", clientMessageId: "policy-send",
+      conversationId: conversation.id, text: "preserve the launch policy", policy: "queue" as const };
+    const send = () => enqueueStructuredMessage(request, {
+      enabled: () => true, registry: () => registry, client: () => client, recover, requestMigrationTick: () => {},
+    });
+    const outcome = await send();
+    if (!outcome) throw new Error("the structured path did not answer the queued send");
+    await kickStructuredDeliveryQueue();
+    const resumes = fs.readFileSync(writeLog, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+    if (scenario.refusal) {
+      expect(outcome, JSON.stringify(lastRecovery)).toMatchObject({ ok: false, outcome: "failed", error: expect.stringContaining(scenario.refusal) });
+      expect(registry.startupHostSnapshot(key).entries[sessionKeyId(key)]?.claimOwner).toBeNull();
+      expect(hasStructuredDeliveryHost(key)).toBeFalse();
+      expect(processIdentityStatus(owner.process)).toBe("alive");
+      expect(await send()).toMatchObject({ ok: false, outcome: "failed", error: expect.stringContaining(scenario.refusal) });
+      await kickStructuredDeliveryQueue();
+      expect(journal.operationResult(outcome.operationId ?? request.operationId)).toBeNull();
+      expect(fs.readFileSync(artifactPath, "utf8")).toBe("");
+      const blockedBeforeResume = scenario.missing || scenario.scanOnly || scenario.approval === "invalid"
+        || ["config", "missing-config", "unsupported-load-state"].includes(scenario.drift ?? "");
+      expect(resumes).toHaveLength(blockedBeforeResume ? 0 : 1);
+    } else {
+      expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: true });
+      expect(resumes).toHaveLength(scenario.paginated ? 2 : 1);
+      for (const params of resumes) {
+        if (scenario.loaded) expect(Object.keys(params).sort()).toEqual(["config", "threadId"]);
+        else expect(params).toMatchObject({ threadId: sessionId, cwd, approvalsReviewer, ...selection });
+      }
+      if (scenario.paginated) expect(resumes[1]?.excludeTurns).toBeTrue();
+      expect(hasStructuredDeliveryHost(key), JSON.stringify({ outcome, lastRecovery })).toBeTrue();
+      expect(journal.readSession({ conversationId: conversation.id })).toMatchObject({
+        host: "hosted", sessionKey: key, writerClaim: expect.any(String),
+      });
+      expect(registry.deliveryAdmissionForKey(conversation.id, request.clientMessageId)).toMatchObject({ outcome: "admitted" });
+      const operationId = outcome.operationId ?? request.operationId;
+      await waitFor(() => journal.operationResult(operationId)?.receipt.status === "delivered", 2000);
+      expect(fs.readFileSync(artifactPath, "utf8").trim().split("\n")).toHaveLength(1);
+    }
+  } finally {
+    const host = structuredDeliveryHostForConversation(conversation.id);
+    if (host instanceof CodexAppServerHost) host.detachForViewerRestart();
+    await bindStructuredDeliveryQueue([], { client: null });
+    await stopFixtureTree(child);
+    journal.close();
+    registry.close();
+    access.cleanup();
+    fs.rmSync(socketDirectory, { recursive: true, force: true });
+  }
+}, 45_000);
 
 for (const mode of ["startup", "foreground"] as const)
 for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner", "failed-attachment", "revoked", "pipeline-busy", "pipeline-changed", "pipeline-unrelated",
@@ -65,9 +247,13 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const key = { engine: "codex" as const, sessionId };
+  const launchProfile = emptyLaunchProfile({ cwd, readOnly: false, title: "Retained Codex recovery fixture",
+    omitSkillsInstructions: scenario === "delegated" });
+  const launchReceipt = registry.beginSpawn("codex", cwd, launchProfile);
   const identity = captureProcessIdentity(process.pid);
   const endpoint = `codex-unix:${socketPath}`;
-  registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd, omitSkillsInstructions: scenario === "delegated" }),
+  registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile,
+    structuredHostOperationId: launchReceipt.launchId,
     status: "idle", host: null, claimEpoch: 2, claimOwner: null, pendingAction: null,
     structuredHost: { kind: "codex-app-server", endpoint, process: identity, eventCursor: 73,
       protocolVersion: "fixture", writerClaimEpoch: 2, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
@@ -81,6 +267,7 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
   const originalClaim = registry.readOnlySnapshot().entries[`codex:${sessionId}`]!.claimOwner;
   if (scenario === "stale-owner" && foreign) await stopFixtureTree(foreign);
   const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+  const retainedReceiptCount = Object.keys(registry.readOnlySnapshot().receipts).length;
   const client = {
     append: async (event: Parameters<RuntimeJournal["append"]>[0]) => journal.append(event),
     producerCursor: async () => 0,
@@ -190,7 +377,7 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
     expect(await adopt.mock.calls[0]?.[1].readProtocolVersion?.("unused", { NODE_ENV: "test" })).toBe("fixture");
     expect(hasStructuredDeliveryHost(key)).toBeTrue();
     expect(spawned).toBe(0);
-    expect(Object.keys(registry.readOnlySnapshot().receipts)).toHaveLength(0);
+    expect(Object.keys(registry.readOnlySnapshot().receipts)).toHaveLength(retainedReceiptCount);
     journal.executeOperation({ kind: "send", operationId: "native-live-send", idempotencyKey: "native-live-send",
       conversationId: conversation.id, text: "reach the live native listener", policy: "queue" });
     await kickStructuredDeliveryQueue();
@@ -216,7 +403,7 @@ test("recovery authorization waits outside admission and a racing revocation res
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null });
   let enter!: () => void, release!: () => void;
   const ready = new Promise<void>(resolve => { enter = resolve; });
@@ -258,7 +445,7 @@ test.each(["settled", "unsettled", "retained host", "authority refusal"] as cons
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const entry = { key: { engine: "codex" as const, sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead" as const, host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead" as const, host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null };
   registry.upsert(entry);
   const original = evidence === "authority refusal" ? new DeliveryAdmissionRefusedError("seat-rotated")
@@ -292,7 +479,7 @@ test.each(["account resolution", "spawn reservation"] as const)("a seat admissio
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null });
   let admitted = true;
   let spawns = 0;
@@ -646,7 +833,7 @@ test("ordinary recovery prefers the durable generation title over stale entry ti
     fs.writeFileSync(artifactPath, "");
     const filename = path.join(directory, "registry.json");
     let registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
-    const profile = emptyLaunchProfile({ cwd, title: "Durable issue #913 title" });
+    const profile = emptyLaunchProfile({ cwd, readOnly: false, title: "Durable issue #913 title" });
     const begun = registry.beginSpawnRequest({
       engine: "codex",
       cwd,
@@ -1024,7 +1211,7 @@ test("Codex and Claude worker and root recovery retain their original lineage sh
       const parentPath = path.join(cwd, "parent.jsonl");
       const parent = registry.ensureConversation(engine, parentPath, `${engine}-account`);
       const profile = emptyLaunchProfile({
-        cwd,
+        cwd, readOnly: false,
         parentConversationId: role === "worker" ? parent.id : null,
         role,
         title: `Recover ${engine} ${role} lineage`,
@@ -1123,7 +1310,7 @@ test("live structured ownership prevents a duplicate recovery host", async () =>
     artifactPath,
     cwd,
     accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1171,7 +1358,7 @@ test("recovery never clears a host after its ownership is revoked during writer 
   const conversation = registry.ensureConversation("codex", artifactPath, "retained-account");
   registry.upsert({
     key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "idle", host: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "idle", host: null,
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:revoked", process: { pid: process.pid, startIdentity: null },
       eventCursor: 1, protocolVersion: "v2", writerClaimEpoch: 4, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
     claimEpoch: 4, claimOwner: "structured-host:revoked", pendingAction: null,
@@ -1211,7 +1398,7 @@ test("recovery cleanup preserves its successor when ownership is revoked during 
   const holder = registryLockHolder(path.join(cwd, "registry.sqlite"));
   const conversation = registry.ensureConversation("codex", artifactPath, "retained-account");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 4, claimOwner: null, pendingAction: null });
   const account: AccountContext = { engine: "codex", accountId: "retained-account", kind: "managed",
     home: path.join(cwd, "account"), transcriptRoot: cwd, env: { NODE_ENV: "test" } };
@@ -1242,7 +1429,7 @@ test("recovery cleanup preserves its successor when ownership is revoked during 
           allowUnhosted: true,
           setupHost: { kind: "codex-app-server", endpoint: "stdio:successor", process: null, eventCursor: 0, protocolVersion: "v2",
             writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-          setupEntry: { artifactPath, cwd, accountId: "retained-account", launchProfile: emptyLaunchProfile({ cwd }) },
+          setupEntry: { artifactPath, cwd, accountId: "retained-account", launchProfile: emptyLaunchProfile({ cwd, readOnly: false }) },
         });
         if (!claim?.claimOwner) throw new Error("successor host claim was unavailable");
         input.resumeAdmission?.claimed(claim);
@@ -1278,7 +1465,7 @@ test("a live owner with a pending action stays synchronizing and never spawns a 
     artifactPath,
     cwd,
     accountId: "pending-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1346,7 +1533,7 @@ test("a terminal row with a live or unverifiable process still takes the success
     artifactPath,
     cwd,
     accountId: "terminal-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: {
@@ -1411,7 +1598,7 @@ test("issue 611: a live host parked behind a provider limit is held, not publish
     artifactPath,
     cwd,
     accountId: "parked-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1505,7 +1692,7 @@ test("issue 611: a live host whose account is spent with no reset is held on a b
     artifactPath,
     cwd,
     accountId: "spent-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1612,7 +1799,7 @@ test("a dead structured process cannot masquerade as publish-ready ownership", a
     artifactPath,
     cwd,
     accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1675,7 +1862,7 @@ test.each(["codex", "claude"] as const)("duplicate %s recovery clicks reuse one 
   fs.writeFileSync(artifactPath, "");
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation(engine, artifactPath, `${engine}-account`);
-  const profile = emptyLaunchProfile({ cwd });
+  const profile = emptyLaunchProfile({ cwd, readOnly: false });
   const key = { engine, sessionId } as const;
   registry.upsert({
     key,
@@ -1890,7 +2077,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     artifactPath,
     cwd,
     accountId: "legacy-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: null,
@@ -1904,7 +2091,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     transport: "tmux",
     conversationId: conversation.id,
     expectedArtifactPath: artifactPath,
-    launchProfile: emptyLaunchProfile({ cwd, title: "Recover legacy Codex tmux ownership" }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Recover legacy Codex tmux ownership" }),
   });
   const failedStructuredAttempt = registry.beginSpawnRequest({
     engine: "codex",
@@ -1912,7 +2099,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     transport: "structured",
     conversationId: conversation.id,
     expectedArtifactPath: artifactPath,
-    launchProfile: emptyLaunchProfile({ cwd, title: "Recover legacy Codex structured ownership" }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Recover legacy Codex structured ownership" }),
   });
   registry.failSpawn(failedStructuredAttempt.receipt.launchId, "structured launch failed before ownership");
   let spawnCalls = 0;
@@ -1983,7 +2170,7 @@ test("resume waits for a short account mutation and starts one successor", async
   const registry = new AgentRegistry(path.join(cwd, "registry.json"));
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd, title: "Resume after short mutation" }), status: "dead", host: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Resume after short mutation" }), status: "dead", host: null,
     structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
   let entered!: () => void;
   let release!: () => void;
@@ -2025,7 +2212,7 @@ test.each(["current", "owner", "epoch", "writer", "operation"] as const)("resume
   try {
     const conversation = registry.ensureConversation("codex", artifactPath, "default");
     registry.upsert({ key, artifactPath, cwd, accountId: "default",
-      launchProfile: emptyLaunchProfile({ cwd, title: "Resume from keyed custody" }), status: "dead", host: null,
+      launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Resume from keyed custody" }), status: "dead", host: null,
       structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 2, protocolVersion: "v2",
         writerClaimEpoch: 4, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
       claimEpoch: 4, claimOwner: null, pendingAction: null });
@@ -2103,7 +2290,7 @@ test("an account authorization lost after the recovery's admission ends its laun
       const conversation = registry.ensureConversation("codex", artifactPath, "recovery-account");
       registry.upsert({
         key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "recovery-account",
-        launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null,
+        launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null,
         structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 4, protocolVersion: "v2",
           writerClaimEpoch: 3, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
         claimEpoch: 3, claimOwner: null, pendingAction: null,
@@ -2185,7 +2372,7 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
   const conversation = registry.ensureConversation(engine, artifactPath, "default");
   const key = { engine, sessionId } as const;
   registry.upsert({
-    key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd }),
+    key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: options.activeTurnRef ? "live" : "idle", host: null, claimEpoch: 1,
     claimOwner: `structured-host:${JSON.stringify(options.owner)}`, pendingAction: null,
     structuredHost: {
