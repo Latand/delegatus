@@ -153,6 +153,9 @@ compatibility raises the major version.
 - **Deployments.** Finished lanes no longer count as work a deployment must
   protect, and the handoff is confirmed as soon as the interrupted agents are
   known ([#5384], [#5409]).
+- **Installed updaters.** CI checks the production build with the updater of the
+  latest release, so a build that an installed Delegatus would refuse fails
+  there first ([#5561]).
 - **Test machine and checkouts.** Stages share one checkout for comparison, and
   queue time is estimated from the machine's measured pace ([#5447], [#5464],
   [#5467]).
@@ -8965,4 +8968,5 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5533]: https://github.com/Latand/delegatus/pull/5533
 [#5535]: https://github.com/Latand/delegatus/pull/5535
 [#5547]: https://github.com/Latand/delegatus/pull/5547
+[#5561]: https://github.com/Latand/delegatus/pull/5561
 [#5567]: https://github.com/Latand/delegatus/pull/5567
