@@ -1,7 +1,7 @@
-import { publicationChallenge } from "@/lib/pipelines/publicationGrant";
+import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer, briefWarnings } from "@/lib/pipelines/briefWarnings";
-import { assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { assertWorkspaceProject, assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -71,6 +71,10 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
   }
 }
 
+function pipelineCallerProven(req: NextRequest) {
+  return Boolean(req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) || directOperatorActivityAuthority(req).ok;
+}
+
 async function workspaceGET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
@@ -94,10 +98,17 @@ async function workspaceGET(
     /* #1695 C7 and graph slice 1: the digests a guarded graph edit names as
        `expectedStageDigest` — a stage's for override-stage and set-edge, the
        whole plan's for add-stage, remove-stage and reorder-stage. */
-    assertWorkspaceReadProject(req, pipeline.project);
+    const { project } = pipeline;
+    assertWorkspaceReadProject(req, project);
     const warnings = briefWarnings(pipeline);
     const retrySha = req.nextUrl.searchParams.get("publicationRetrySha") ?? undefined;
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge: publicationChallenge(pipeline, retrySha), ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
+    const publicationRetryChallenge = publicationChallengeFor(pipeline, () => {
+      const admission = pipelineControlAdmission(req);
+      if ("refusal" in admission || !pipelineCallerProven(req) || refuseAnonymous(teamActor(req))) return null;
+      assertWorkspaceProject(req, project);
+      return admission.actor;
+    }, retrySha);
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge, ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
   } catch (error) {
     if (error instanceof WorkspaceRefusal) throw error;
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
@@ -152,7 +163,7 @@ async function workspacePATCH(
       || body.action === "publish"
       ? admission.actor
       : undefined;
-    const callerProven = Boolean(req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) || directOperatorActivityAuthority(req).ok;
+    const callerProven = pipelineCallerProven(req);
     const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
       error: result.error ?? "could not update pipeline",

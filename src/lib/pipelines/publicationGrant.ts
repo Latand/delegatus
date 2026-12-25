@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import { requireMemberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { latestOperationalStageAttempt } from "./attemptSelection";
 import { continuationAttempt, failedStageContinuationAttempt } from "./headContinuation";
@@ -33,6 +34,18 @@ export function publicationChallenge(lane: Pipeline, sha = reservedTarget(lane))
     if (!attempt || attempt.headContinuation && attempt.headContinuation.parentSha !== lane.lastPassedCommit) return undefined;
   }
   return challengeFor(lane, lane.publicationRetryGate.after, sha);
+}
+
+/** A missing or unverifiable caller can still read the lane. Resolve the
+    caller only for a held retry, using the same actor as publish. */
+export function publicationChallengeFor(lane: Pipeline, caller: () => PauseResumeActor | null, sha?: string) {
+  if (!lane.publicationRetryGate?.after) return undefined;
+  try {
+    if (!mayAnswerPipelineDecision(lane, caller(), "decision")) return undefined;
+  } catch {
+    return undefined;
+  }
+  return publicationChallenge(lane, sha);
 }
 
 function challengeFor(lane: Pipeline, after: string, target: string) {

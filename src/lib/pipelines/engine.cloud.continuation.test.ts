@@ -615,10 +615,21 @@ test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement 
     const { h, git, submits } = f, id = lane().id, first = await f.head();
     savePipelines([{ ...lane(), publicationRetryGate: {} }]);
     const retry = () => patchPipeline(id, { action: "retry-stage" }, h.ports);
-    const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
-    const read = async (publicationRetrySha?: string) => {
-      const answer = await viewerMcpBindings().get_pipeline({ pipelineId: id, publicationRetrySha });
-      return answer.publicationRetryChallenge as string;
+    const { viewerMcpBindings, productionDomainDependencies, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
+    const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+    const domain: import("@/lib/mcp/bindings").ViewerMcpDomainDependencies = {
+      ...productionDomainDependencies,
+      callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "builder" }),
+      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "builder" }),
+      patchPipeline: (id, req, _ports, actor, assert) => rawPatchPipeline(id, req, h.ports, actor, assert),
+    };
+    const service = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+    const read = async (publicationRetrySha?: string, scope: { full?: boolean; stageId?: string } = {}) => {
+      const answer = await service.callTool("get_pipeline", { pipelineId: id, publicationRetrySha, ...scope });
+      if (!answer.ok) throw new Error(answer.error);
+      expect(answer.publicationRetryChallenge).toHaveLength(64);
+      if (typeof answer.publicationRetryChallenge !== "string") throw new Error("Missing retry challenge");
+      return answer.publicationRetryChallenge;
     };
     let remote = first, refused = first;
     if (route === "merge") {
@@ -657,12 +668,13 @@ test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement 
     const challenge = await read(clean);
     expect(challenge).toBeTruthy();
     for (const scope of [{ full: true }, { stageId: "build" }]) {
-      const readBack = await viewerMcpBindings().get_pipeline({ pipelineId: id, publicationRetrySha: clean, ...scope });
-      expect(readBack.publicationRetryChallenge).toBe(challenge);
+      expect(await read(clean, scope)).toBe(challenge);
     }
     const { GET } = await import("@/app/api/pipelines/[id]/route");
     const { NextRequest } = await import("next/server");
-    const response = await GET(new NextRequest(`http://127.0.0.1/api/pipelines/${id}?publicationRetrySha=${clean}`),
+    const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+    const response = await GET(new NextRequest(`http://127.0.0.1/api/pipelines/${id}?publicationRetrySha=${clean}`,
+      { headers: { cookie: `llv_operator=${soloBrowserSession()}` } }),
       { params: Promise.resolve({ id }) });
     expect(await response.json()).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
     if (route === "reset") {
@@ -698,7 +710,8 @@ test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement 
       if (command === "git" && args[0] === "push") pushes++;
       return exec(command, args, ...rest);
     };
-    expect((await publish(challenge)).error).toBeUndefined();
+    const admitted = await service.callTool("pipeline_action", { pipelineId: id, clientRequestId: "publish-replacement", ...request });
+    expect(admitted.ok, admitted.ok ? "" : admitted.error).toBe(true);
     expect(challenge).not.toBe(old);
     expect((await publish(challenge)).status).toBe(409);
     await f.settle(h);
@@ -714,12 +727,18 @@ test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement 
     await submitted(h);
     expect(submits.map(input => input.headSha)).toEqual(route === "merge" ? [f.base, clean] : [f.base, first, clean]);
     expect(attempt().cloud?.continuedFrom).toEqual({ sha: clean, parentSha: f.base, attempt: failed.length });
-    expect(lane().lastPassedCommit).toBe(f.base);
+    const continued = lane();
+    expect(continued.lastPassedCommit).toBe(f.base);
+    expect(continued.reviewPending).toEqual(before.reviewPending);
+    expect(continued.reviewGrants).toEqual(before.reviewGrants);
+    expect(continued.reviewAcceptances).toEqual(before.reviewAcceptances);
     for (const [i, prior] of failed.entries()) {
-      const retained = lane().runs[0]!.attempts[i]!;
+      const retained = continued.runs[0]!.attempts[i]!;
       expect(retained.verdict).toEqual(prior.verdict);
       expect(retained.verdict?.status).toBe("fail");
       expect(retained.acceptedForReview).not.toBe(true);
+      expect(retained.expectedReviewHeadSha).toEqual(prior.expectedReviewHeadSha);
+      expect(retained.reviewHeadSha).toEqual(prior.reviewHeadSha);
     }
   } finally { await f.cleanup(); }
 }, 90_000);
