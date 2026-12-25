@@ -1130,8 +1130,12 @@ export async function commitPipelineStage(
     // With exclusion pathspecs, `add -A .` can reject an ignored directory
     // even when it contains tracked files. Update the index's tracked paths
     // first, then add only eligible untracked files using literal pathspecs.
-    const tracked = await exec("git", ["add", "-u", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
+    // Git 2.56 rejects add -u on an empty index. The second porcelain column
+    // tells us whether any tracked worktree change needs staging.
+    if (/^.[MTADRCU]/m.test(status.stdout)) {
+      const tracked = await exec("git", ["add", "-u", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
+      if (tracked.code !== 0) return stagingFailure(tracked);
+    }
     const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
     if (untracked.code !== 0) return stagingFailure(untracked);
     const paths = untracked.stdout.split("\0").filter(Boolean);
