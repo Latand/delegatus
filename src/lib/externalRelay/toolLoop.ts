@@ -1,3 +1,4 @@
+import { chatRightsGuard } from "./chatRights";
 import { pageReader, type PageReader, type PageReadResult } from "./pageReader";
 import { admittedSeedMedia } from "./mediaInputValidation";
 import { createHash } from "node:crypto";
@@ -52,6 +53,7 @@ export type ToolProjection = {
   round: number; tool: string; arguments?: Record<string, unknown>; page_of?: string;
   effect?: "action"; delivered?: true; execution_unknown?: true; summary?: string; expires_in_s?: number;
   outcome?: ActionOutcome;
+  refused_before_execution?: true;
   status: string; output: string; truncated: boolean; next_cursor?: string; audience?: string; code?: string;
   /** The service's reason for a failed action and the platform's text for it, as sent. */
   reason_code?: string; reason_text?: string;
@@ -83,6 +85,11 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
   const accounted = new Set<string>();
   const projected = new Set<string>();
   const results: ToolProjection[] = [];
+  const rights = chatRightsGuard(relay.id, request);
+  function presented(rows: ToolProjection[]) {
+    for (const row of rows) if (row.tool === "get_chat_rights" && row.arguments)
+      rights.presented(row, callBody(request, { tool: row.tool, arguments: row.arguments }).call_id);
+  }
   const records: RelayToolCallRecord[] = [];
   let sent = 0;
   let remaining = 16;
@@ -322,7 +329,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
     lease.signal.throwIfAborted();
     throw new Error("tool loop aborted");
   }
-  async function runCalls(calls: RoundCall[], round: number) {
+  async function runCalls(calls: RoundCall[], round: number, deferPresentation = false) {
     const allowance = Math.min(4, callsLeft());
     let roundAction: string | undefined;
     let releaseReads!: () => void;
@@ -381,9 +388,13 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
               lease.signal.throwIfAborted();
               return { result: null, page: await (runtime.pageReader ?? pageReader).readPublicPage(body.arguments!.url as string,
                 { signal: callSignal, deadlineAt: lease.deadlineAt }) };
-            })() : send(body, call.tool);
+            })() : call.tool === "change_chat_rights" && action && body.arguments
+              ? rights.change(body.arguments, body.call_id, !!lease.verificationBudget, () => send(body, call.tool))
+              : call.tool === "get_chat_rights" && body.arguments
+                ? rights.read(body.arguments, body.call_id, () => send(body, call.tool)) : send(body, call.tool);
           return onToolState ? response.finally(() => onToolState(false)) : response;
         })().then((value) => {
+          if (value.code === "rights_read_required") { cache.delete(body.call_id); sent--; }
           if (!tool.audience && (!value.result || !value.result.audience)) onProgress?.(call.tool, true, (value.page?.status ?? value.result?.status) !== "ok");
           return value;
         });
@@ -406,7 +417,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       let status = withheld && !action ? "denied" : raw?.status ?? page?.status ?? ("unknown" in value && value.unknown ? "outcome_unknown" : local ? "denied" : "error");
       if (withheld && action) terminal = true;
       let truncated = !withheld && (raw?.truncated ?? page?.truncated ?? false);
-      if (body && !accounted.has(body.call_id)) {
+      if (body && code !== "rights_read_required" && !accounted.has(body.call_id)) {
         accounted.add(body.call_id);
         const bytes = Buffer.byteLength(output);
         if (outputBytes + bytes > 65_536) {
@@ -423,6 +434,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         status, output, truncated,
         ...(page?.refusal ? { refusal: page.refusal } : {}),
         ...(action ? { effect: "action" as const } : {}),
+        ...(action && call.tool === "change_chat_rights" && !withheld && !value.unknown && raw?.status === "denied"
+          && raw.code === "not_permitted" && raw.reason_code ? { refused_before_execution: true as const } : {}),
         ...(value.outcome ? { outcome: value.outcome } : {}),
         ...(action && raw && "unknown" in value && value.unknown ? { execution_unknown: true as const } : {}),
         ...(action && raw?.delivered ? { delivered: true as const } : {}),
@@ -437,7 +450,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       };
       if (!duplicate) {
         projections.set(index, projection);
-        if (body) projected.add(body.call_id);
+        if (body && code !== "rights_read_required") projected.add(body.call_id);
       }
       if (!action && !withheld && raw?.cursor) cursors.set(raw.cursor, call.tool);
       rows.set(index, { round, tool: call.tool, page: call.cursor !== null, status: raw?.status ?? status,
@@ -463,7 +476,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       if (projection) results.push(projection);
       records.push(rows.get(index)!);
     }
+    if (!deferPresentation) presented([...projections.values()]);
     if (!calls.length) terminal = true;
   }
-  return { tools, results, records, callsLeft, runCalls, get actionSent() { return actionSent || possibleOwnerActions.size > 0; }, get sawUnknown() { return sawUnknown; } };
+  return { tools, results, records, callsLeft, runCalls, presented, get actionSent() { return actionSent || possibleOwnerActions.size > 0; }, get sawUnknown() { return sawUnknown; } };
 }

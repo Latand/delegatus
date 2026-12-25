@@ -438,6 +438,19 @@ the code:
     feature (§B.3), independently of the owner-tools switch. A service can
     add a feature without a new pairing, restart, or settings-page read.
 
+    The install advertises `chat_rights` only when offered and together with
+    `requester_context` and `relay_tool_calls`. In groups, `get_chat_rights`
+    reads administrators, member restrictions, bot rights and chat defaults.
+    The service lists `change_chat_rights` for eligible owners and trusted
+    requesters with chat access enabled. It rechecks authority on execution.
+    Changes require an explicit request. An unknown outcome closes the turn
+    to new calls. The install keeps the unresolved call ID under a key for
+    the pairing, target, chat and affected member or setting. A later turn
+    must show the model a fresh, successful member or chat defaults read
+    before accepting another change there. A read in the same batch cannot
+    authorize the write. The service exposes no read for `trusted_access`,
+    so an unresolved toggle cannot be repeated from a permissions read.
+
 ## A.3 Pairing
 
 **[delta]** The flow as revised. With a service that does not list
