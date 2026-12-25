@@ -24,7 +24,7 @@ import * as filesystem from "./attemptTempFilesystem";
 import { ATTEMPT_SCRATCH_EXPIRY_OFFSET_MS } from "./attemptScratchPolicy";
 import { attemptTempConfigParent } from "./attemptTempPaths";
 import { runAttemptTempSweep } from "./attemptTempProduction";
-import { AttemptTempStore, scheduledRootWindow, sweepAttemptTemps } from "./attemptTempRetention";
+import { AttemptTempStore, scheduledRootWindow, sweepAttemptTemps, type AttemptTempSweepOptions } from "./attemptTempRetention";
 import { finishedLane } from "./attemptTempRetention.testSupport";
 import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 
@@ -767,9 +767,9 @@ test("a completed snapshot survives a later fence timeout and a helper restart, 
   } finally { store.close(); }
 }, 60_000);
 
-const expiry = () => ({ ...ports, scheduledOnly: true, requireExpired: true, now: () => now,
-  state: async () => "expired" as const,
-  authority: async () => ({ state: "expired" as const, expiresAt: NOW - DAY, revision: "fixed", isCurrent: () => true }) });
+const expiry = (): AttemptTempSweepOptions => ({ ...ports, scheduledOnly: true, requireExpired: true, now: () => now,
+  state: async () => "expired",
+  authority: async () => ({ state: "expired", expiresAt: NOW - DAY, revision: "fixed", isCurrent: () => true }) });
 
 test.each(["original", "quarantine"])("a separate internal gitdir protects local commits and edits at %s", async phase => {
   const store = new AttemptTempStore();
