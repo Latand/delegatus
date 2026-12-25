@@ -132,6 +132,7 @@ import { conversationTurnLiveness, outstandingDeliverySince, readHostProcessEvid
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS, ORPHANED_HOST_STOP_REFUSED_HOLD_MS, reconnectableCodexOrphan, structuredHostOrphaned } from "@/lib/runtime/orphanedHost";
 import { structuredDeliveryPublicationState } from "@/lib/runtime/structuredDeliveryController";
 import { tierCutState as tierCutStateSync } from "@/lib/runtime/tierSwitch";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "@/lib/runtime/structuredDeliveryQueue";
 import { enqueueStructuredMessage, idleContinuationDeliveryRetryable } from "@/lib/runtime/structuredMessageDelivery";
 import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
@@ -19241,7 +19242,7 @@ async function admitPipelineFromRequest(
     return options.workspace ?? (options.workspaceMemberId && team
       ? memberWorkspacePrincipal(team, options.workspaceMemberId, project)
       : (options.refreshOf ? findPipelineRecord(options.refreshOf.pipelineId)?.workspace : null)
-        ?? conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as ViewerConversationId),
+        ?? turnWorkspacePrincipal((id: string) => agentRegistry().conversation(id as ViewerConversationId),
           options.briefer?.kind === "agent" ? options.briefer.conversationId : authorConversationId));
   };
   const authoringWorkspace = resolveWorkspace();

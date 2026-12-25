@@ -96,7 +96,8 @@ import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { publishFilesRevision } from "./filesRevision";
 import { parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "./structuredContent";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "./telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
+import { telegramWithheld } from "./telegramAuthority";
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
@@ -2729,7 +2730,7 @@ export async function claudeStructuredHostOptions(
   input: Pick<StructuredSpawnInput, "spec" | "account"> & Partial<Pick<StructuredSpawnInput, "receipt" | "registry">>,
   access: Pick<StructuredHostAccessMaterialization, "env" | "host">,
   initialEventCursor?: number,
-  validateTelegramGrant?: () => void,
+  validateTelegramGrant?: TelegramGrantCheck,
   agentRole?: string | null,
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
 ) {
@@ -2815,8 +2816,11 @@ export async function defaultStartHost(
     ...(memoryCell ? { memoryCell } : {}),
   }, onMemoryPrepared);
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
-  const validateTelegramGrant = profile.mcpServers.includes("telegram")
-    ? () => { admittedStructuredLaunchInput(input); }
+  const validateTelegramGrant: TelegramGrantCheck | undefined = profile.mcpServers.includes("telegram")
+    ? () => {
+      const { receipt } = admittedStructuredLaunchInput(input);
+      if (telegramWithheld(id => input.registry.conversation(id as ViewerConversationId), receipt.conversationId)) return "withheld";
+    }
     : undefined;
   const resumeSessionId = structuredResumeSessionId(input);
   const initialEventCursor = resumeSessionId

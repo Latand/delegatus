@@ -248,6 +248,8 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
+  /** The engine process was started with the owner's Telegram connector. */
+  readonly telegramConnector?: boolean;
   /** Active context placement is rejected when the native write cannot bind
       the message to the live turn; context-or-queue sends then wait for idle. */
   readonly supportsActiveTurnInject?: boolean;

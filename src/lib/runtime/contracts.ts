@@ -618,6 +618,9 @@ export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
   attentionId: string;
   resolution: unknown;
+  /** Who answered, stamped by the admission surface. Absent on answers
+      journaled before it was recorded. */
+  origin?: MessageOrigin;
 }
 
 export interface RuntimeSpawnCommand extends RuntimeCommandBase {

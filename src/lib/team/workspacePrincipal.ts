@@ -38,8 +38,12 @@ export function conversationWorkspacePrincipal(snapshot: RegistryFile | ((id: st
  * - an installation seat keeps its installation authority across human input.
  * Its parent link is the handover to the seat it replaced and carries no
  * authority: whoever designated the successor already decided that.
+ *
+ * `throughInstallationSeats` is the Telegram connector's question
+ * (telegramAuthority.ts): an ancestor that is a current installation seat then
+ * answers with its own authority too, not with its latest author.
  */
-export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore()): WorkspaceReach {
+export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string) => RegistryConversation | null), id: string | null, store = existingTeamStore(), throughInstallationSeats = false): WorkspaceReach {
   const callerId = id;
   const lookup = (key: string) => typeof snapshot === "function" ? snapshot(key)
     : Object.hasOwn(snapshot.conversations, key) ? snapshot.conversations[key] : null;
@@ -77,7 +81,7 @@ export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string
     // A designation owns the seat's authority. Human messages carry requests;
     // they do not redesignate the seat. Preserve an explicit launch restriction
     // as well, including when an installation seat adopts a member's worker.
-    if (id === callerId && seat && authorizedManagerSeats({
+    if ((id === callerId || throughInstallationSeats) && seat && authorizedManagerSeats({
       ...seat.authority,
       resolveAlias: key => lookup(key)?.id ?? key,
       conversationFacts: key => {
@@ -89,7 +93,8 @@ export function conversationWorkspaceReach(snapshot: RegistryFile | ((id: string
     }, id).length > 0) {
       const launched = profile?.workspace && !profile.workspace.fromMessage ? profile.workspace : undefined;
       const principal = launched ?? seat.workspace;
-      return principal ? bound(principal, !launched && seat.fromMessage) : { principal: null, fromMessage: false };
+      if (!principal) return { principal: null, fromMessage: false };
+      if (id === callerId) return bound(principal, !launched && seat.fromMessage);
     }
     // Ancestors and rejected designations retain the ordinary precedence:
     // fixed bindings, then the latest author, then inherited message authority.

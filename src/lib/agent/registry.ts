@@ -10233,9 +10233,11 @@ export class AgentRegistry {
         ? storedTelegramSeatGrantFor(file, existingConversation.id, this.mcpGrantPolicy)
         : false;
       const telegramSeatGrant = (input.telegramSeatGrant === true || inheritedTelegramSeatGrant)
+        && !profile.workspace
         && seatParent?.agentRole === "orchestrator"
         && seatParent.delegationDepth === 0
         && seatParentProfile?.parentConversationId == null
+        && !seatParentProfile?.workspace
         && seatParentProfile?.mcpServers.includes("telegram") === true;
       profile.mcpServers = mcpServersForStoredSession({
         origin: launchOrigin,
@@ -10244,6 +10246,7 @@ export class AgentRegistry {
         delegationDepth: childDepth,
         requested: profile.mcpServers,
         telegramSeatGrant,
+        workspaceBound: Boolean(profile.workspace),
       }, this.mcpGrantPolicy);
       let rejection: SpawnRejection | null = null;
       if (resolvedOrigin) {

@@ -1,4 +1,4 @@
-import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { agentRegistry } from "@/lib/agent/registry";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { teamActor } from "@/lib/team/actor";
@@ -57,7 +57,7 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
       const closed = await closeStuckSeatIntent(body, closer);
       return NextResponse.json(closed.body, { status: closed.status });
     }
-    const result = await handleOrchestratorRotationRequest(req, body, undefined, actor.kind === "member" ? { workspaceMemberId: actor.memberId } : actor.kind === "agent" ? { workspace: conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), actor.conversationId) ?? undefined } : undefined);
+    const result = await handleOrchestratorRotationRequest(req, body, undefined, actor.kind === "member" ? { workspaceMemberId: actor.memberId } : actor.kind === "agent" ? { workspace: turnWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), actor.conversationId) ?? undefined } : undefined);
     return NextResponse.json(result.body, { status: result.status });
   } catch (thrown) {
     const error = thrown instanceof Error ? thrown.message : String(thrown);

@@ -3114,6 +3114,23 @@ describe("CodexAppServerHost", () => {
       dispatchedRevision: null, dispatchedTurnId: null, proof: null, reason: null,
     });
 
+    test("a queued message the host starts itself occupies the thread before Codex announces its turn", async () => {
+      const threadId = "withdrawn-start-thread";
+      const server = new FakeAppServer(threadId);
+      server.userAgent = "codex_desktop_app/0.154.0 (Linux)";
+      server.paginatedHistory = true;
+      const host = await CodexAppServerHost.start({ cwd: metadataState, eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server) });
+      try {
+        const entry = queueEntry(threadId);
+        entry.versions[0]!.input = await host.nativeQueue!.prepare(entry, entry.versions[0]!);
+        expect(await host.nativeQueue!.sendWithdrawn(entry, null)).toEqual({ turnId: "turn-1" });
+        expect(await host.health()).toMatchObject({ activeTurnRef: "turn-1" });
+        await expect(host.nativeQueue!.sendWithdrawn(entry, null)).rejects.toThrow("stale-turn");
+        server.notify("turn/completed", { threadId, turn: { id: "turn-1", status: "completed", items: [] } });
+        await waitForCondition(async () => (await host.health()).activeTurnRef === null, "the turn to end");
+      } finally { await host.release(); }
+    });
+
     test("an emptied event window proves the last 128 events from its ledger", async () => {
       const threadId = "idle-proof-thread";
       const server = new FakeAppServer(threadId);

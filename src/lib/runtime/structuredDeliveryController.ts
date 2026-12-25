@@ -75,7 +75,9 @@ import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
 import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
-import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
+import { StructuredDeliveryQueue, TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
+import type { MessageOrigin } from "./messageOrigin";
+import { isTeammateInput, recordTurnInput, teammateInputHeldFromNativeQueue, telegramWithheld } from "./telegramAuthority";
 import { deliveryProgressStore, type DeliveryProgressSink, type DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryHostPage, DeliveryWake } from "./deliveryWake";
 import { DeliveryEffectPages } from "./deliveryEffectPages";
@@ -1174,6 +1176,25 @@ export async function bindStructuredDeliveryQueue(
       throw new StructuredSendRefusedError("Codex paid-credit guard reached; continue on an allowed account with capacity");
     }
   };
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+  /* A teammate's turn, or their agent's, never runs on an engine that holds the
+     owner's Telegram. Asked before a hand-over, where the queue can restart the host, and again
+     at the write, where the answer may have changed. */
+  const telegramFence = (conversationId: string, origin?: MessageOrigin): "restart" | "refused" | null => {
+    if (!hostResolver(registry, hosts)(conversationId)?.telegramConnector) return null;
+    if (telegramWithheld(lookup, conversationId)) return "restart";
+    return isTeammateInput(lookup, origin) && telegramWithheld(lookup, conversationId, true) ? "refused" : null;
+  };
+  const assertTelegramFence = (conversationId: string, origin?: MessageOrigin) => {
+    const fence = telegramFence(conversationId, origin);
+    if (fence === "refused") throw new StructuredSendRefusedError(TELEGRAM_HELD_FOR_OWNER);
+    if (fence) throw new StructuredDispatchDeferredError("the host restarts without the owner's Telegram first");
+  };
+  /* Last before the write, so a refused input records nothing. */
+  const recordTelegramTurn = (conversationId: string, origin?: MessageOrigin, opensTurn = false) => {
+    try { recordTurnInput(lookup, conversationId, origin, opensTurn, hostResolver(registry, hosts)(conversationId)?.telegramConnector === true); }
+    catch { throw new StructuredDispatchDeferredError("the turn's authorship cannot be recorded"); }
+  };
   setSeatChannelNativeWithdrawal((conversationId, operationId) => withdrawNativeSeatMessage(conversationId, operationId, client, nativeQueueExecutor));
   const currentHostClaim = structuredHostClaim(registry);
   const nativeQueueExecutor = new NativeQueueExecutor({
@@ -1182,7 +1203,9 @@ export async function bindStructuredDeliveryQueue(
     requiresDispatchGuard: (conversationId, origin, id) => id?.startsWith("project-start-message-") === true
       || (origin?.role === "legatus" && !!origin.project)
       || pipelineRequiresReaderUpgrade(conversationId, registry)
-      || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
+      || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry))
+      || teammateInputHeldFromNativeQueue(lookup, origin),
+    holdsAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
     authorizeDispatch: (conversationId, operationId, origin) => {
       if (operationId.startsWith("project-start-message-")) {
         try { assertProjectStartSend(operationId, conversationId, registry); }
@@ -1192,7 +1215,9 @@ export async function bindStructuredDeliveryQueue(
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
+      assertTelegramFence(conversationId, origin);
       authorizeAccountDispatch(conversationId, operationId);
+      recordTelegramTurn(conversationId, origin, hostResolver(registry, hosts)(conversationId)?.agentControlState?.().idle);
     },
     dispatchRefused: async (conversationId, operationId, reason) => {
       if (reason !== LEGATUS_ACCESS_CHANGED) return;
@@ -1435,7 +1460,11 @@ export async function bindStructuredDeliveryQueue(
         if (bound === null) throw new Error(REGISTRY_WRITER_BUSY);
         return bound;
       },
-      nativeQueueExecute: (command, refusalReason, note, step, settled) => nativeQueueExecutor.execute(command, refusalReason, note, step, settled),
+      nativeQueueExecute: (command, refusalReason, note, step, settled) => nativeQueueExecutor.execute(command,
+        // An edit would put the teammate's words into an entry Codex already holds.
+        refusalReason ?? (command.action === "update" && teammateInputHeldFromNativeQueue(lookup, command.origin)
+          ? TEAMMATE_EDIT_HELD : undefined), note, step, settled),
+      holdsNativeAdd: origin => teammateInputHeldFromNativeQueue(lookup, origin),
       nativeQueueReconcile: async () => {
         if (!client.nativeQueueRead) return;
         const readyHosts = nativeHostPage.next().filter(([key, host]) => {
@@ -1524,7 +1553,14 @@ export async function bindStructuredDeliveryQueue(
           || sendFailureWarningSuppressed(registry, operationId);
       },
       diagnosticError: (...args: unknown[]) => spawnDiagnosticErrorForRegistry(registry, ...args),
-      authorizeDispatch: (operationId: string, conversationId: string, origin) => {
+      telegramFence,
+      releaseHost: async (conversationId, host) => {
+        const generation = registry.conversation(conversationId as ViewerConversationId)?.generations.at(-1);
+        const engine = registry.conversation(conversationId as ViewerConversationId)?.engine;
+        if (engine && generation) await releaseStructuredDeliveryHost({ engine, sessionId: generation.id }, host);
+      },
+      authorizeDispatch: (operationId: string, conversationId: string, origin, opensTurn) => {
+        assertTelegramFence(conversationId, origin);
         if (origin?.urgent && !urgentSeatRecipient(registry, origin.conversationId, conversationId))
           throw new StructuredSendRefusedError("urgent_seat_required");
         if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) {
@@ -1546,14 +1582,16 @@ export async function bindStructuredDeliveryQueue(
         if (!ownerRelayOperationAuthorized(operationId, conversationId, clientMessageId))
           throw new StructuredSendRefusedError(isLegatusHandoffKey(clientMessageId ?? operationId)
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
-        if (!operationId.startsWith("spawn_message_")) return;
-        const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
-        if (receipt) {
-          try { assertProjectStartLaunch(receipt, registry); }
-          catch { throw new StructuredSendRefusedError("project start launch authority changed"); }
+        if (operationId.startsWith("spawn_message_")) {
+          const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+          if (receipt) {
+            try { assertProjectStartLaunch(receipt, registry); }
+            catch { throw new StructuredSendRefusedError("project start launch authority changed"); }
+          }
+          if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
+            throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
         }
-        if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
-          throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
+        recordTelegramTurn(conversationId, origin, opensTurn);
       },
       seatRecipientAsync: async conversationId => {
         const snapshot = registry.conversationDeliverySnapshot({ conversationId });

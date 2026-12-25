@@ -232,9 +232,10 @@ export function storedSessionOriginFor(input: SessionOriginInput): SessionOrigin
  * that proves it is one.
  */
 export function mcpServersForStoredSession(
-  input: SessionOriginInput & { requested?: readonly string[] | null; telegramSeatGrant?: boolean },
+  input: SessionOriginInput & { requested?: readonly string[] | null; telegramSeatGrant?: boolean; workspaceBound?: boolean },
   policy: McpGrantPolicy = MCP_GRANT_POLICY,
 ): string[] {
+  if (input.workspaceBound) return [...DEFAULT_SPAWN_MCP_SERVERS];
   /* Only the registry admission or the independent receipt/lineage decision
      may set this flag. The list itself is still bounded here. */
   if (input.telegramSeatGrant === true && storedSessionOriginFor(input) === "delegated") {
@@ -256,12 +257,12 @@ export function grantedMcpServers(value: readonly string[] | undefined | null, p
 
 /* The durable shapes this module re-decides grants on. Typed structurally and
    type-only, so the storage layers can call in without a runtime cycle. */
-type StoredGeneration = { id: string; path?: string | null; launchProfile: { mcpServers: string[]; parentConversationId: string | null } };
+type StoredGeneration = { id: string; path?: string | null; launchProfile: { mcpServers: string[]; parentConversationId: string | null; workspace?: unknown } };
 type StoredConversation = { engine: string; agentRole: string | null; delegationDepth: number | null; generations: StoredGeneration[] };
 type StoredEntry = {
   key?: { engine: string; sessionId: string } | null;
   artifactPath?: string | null;
-  launchProfile?: { mcpServers: string[] } | null;
+  launchProfile?: { mcpServers: string[]; workspace?: unknown } | null;
 };
 type StoredReceipt = {
   launchId?: string;
@@ -270,7 +271,7 @@ type StoredReceipt = {
   delegationDepth?: number | null;
   parentConversationId?: string | null;
   key?: { engine: string; sessionId: string } | null;
-  launchProfile?: { mcpServers: string[] } | null;
+  launchProfile?: { mcpServers: string[]; workspace?: unknown } | null;
   telegramSeatGrant?: boolean;
 };
 type StoredLineageEdge = {
@@ -451,6 +452,7 @@ function storedGrantOwnership(
  *    statement about how much was loaded rather than about the row itself.
  */
 function entryGrant(id: string, entry: StoredEntry, ownership: StoredGrantOwnership): string[] | null | undefined {
+  if (entry.launchProfile?.workspace) return [...DEFAULT_SPAWN_MCP_SERVERS];
   /* The embedded key is payload and the row key is storage, so a row whose
      payload names a different session has rewritten its own identity. This
      needs nothing but the row, so it denies in every view, however little of
@@ -598,6 +600,7 @@ function receiptGrant(
   if (attested && (attested.size > 1 || !attested.has(described))) return null;
   return mcpServersForStoredSession({ agentRole: receipt.agentRole, delegationDepth: receipt.delegationDepth,
     parentConversationId: receipt.parentConversationId, requested: receipt.launchProfile!.mcpServers,
+    workspaceBound: Boolean(receipt.launchProfile!.workspace),
     telegramSeatGrant: receipt.conversationId ? storedTelegramSeatGrantFor(file, receipt.conversationId, policy) : false }, policy);
 }
 
@@ -649,7 +652,7 @@ function decideStoredGrant(
   if (lineageDelegated && origin !== "delegated") return [...DEFAULT_SPAWN_MCP_SERVERS];
   return mcpServersForStoredSession({ parentConversationId: generation.launchProfile.parentConversationId,
     agentRole: conversation.agentRole, delegationDepth: conversation.delegationDepth,
-    requested: stored, telegramSeatGrant }, policy);
+    requested: stored, telegramSeatGrant, workspaceBound: Boolean(generation.launchProfile.workspace) }, policy);
 }
 
 /**

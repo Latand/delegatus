@@ -10631,7 +10631,13 @@ export function viewerMcpBindings(
     }, false, false), { authorizeReceipt: (args: McpToolArgs) => claudeCloudTaskWriteAuthority(args, domainDependencies) }),
     role_presets: async (args) => waitForStateLock("mcp.role-presets", () => rolePresetsTool(args, domainDependencies)),
     auto_updates: (args, context) => autoUpdatesTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
-    voice_tools: (args, context) => voiceTools(args, viewerControlForCall(controlDependencies, context), attributionOf(domainDependencies).conversationId ?? null),
+    voice_tools: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {
+      const caller = attributionOf(domainDependencies);
+      return voiceTools(args, viewerControlForCall(controlDependencies, context), caller.via?.deputy ?? caller.conversationId, callerCapabilityHeaders());
+    }, { receiptScope: async () => {
+      const caller = attributionOf(domainDependencies);
+      return JSON.stringify(["voice-proposal", caller.via?.deputy ?? caller.conversationId ?? receiptTransportIdentity()]);
+    } }),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
     show_visual: async (args) => showVisual(args),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),

@@ -83,7 +83,7 @@ import { listFiles } from "@/lib/scanner";
 import { projectForCwd, projectInfoFromCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -93,6 +93,7 @@ import { en } from "@/lib/i18n/en";
 import { uk } from "@/lib/i18n/uk";
 import type { ApiError } from "@/lib/types";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "./capabilityHeader";
@@ -697,8 +698,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let relatedAuthority: (string | null)[] = [];
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
+  let grantsTelegram = false;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
     dependencies.projectStartAdmission?.();
+    if (grantsTelegram && spawnActor.kind === "member") {
+      const member = existingTeamStore()?.member(spawnActor.memberId);
+      if (member?.role !== "owner" || member.status !== "active")
+        throw new TeamError("telegram_owner_required", "telegram MCP requires the installation owner's grant", 403);
+    }
     if (workspacePrincipal) {
       const allows = workspacePrincipalAccess(workspacePrincipal);
       const cwdProject = projectForCwd(cwd);
@@ -819,16 +826,24 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     workspacePrincipal = existingAttempt?.launchProfile.workspace ?? (dependencies.workspacePrincipal !== undefined ? dependencies.workspacePrincipal
       : spawnActor.kind === "member" && team
         ? memberWorkspacePrincipal(team, spawnActor.memberId, explicitProject ?? projectForCwd(cwd))
-        : conversationWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
+        : turnWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
           ? authenticatedCaller.conversationId : launcher.value?.conversationId ?? pipelineSourceConversationId ?? parentConversationId));
     authorizeLaunch();
     // A replay must retain the guarded workspace and its disk-mode identity.
     if (diskCleaner && existingAttempt && (existingAttempt.agentRole !== "cleaner" || !guardedDiskCleanerProfile(existingAttempt.launchProfile))) {
       return NextResponse.json({ error: "disk cleaner cannot reuse a writable launch" }, { status: 409 });
     }
+    const member = spawnActor.kind === "member" ? team?.member(spawnActor.memberId) : null;
+    // Browser origin and project access do not confer an installation connector.
+    const telegramRestricted = Boolean(workspacePrincipal)
+      || (spawnActor.kind === "member" && (member?.role !== "owner" || member.status !== "active"))
+      || (spawnActor.kind === "agent" && authenticatedCaller?.kind !== "agent");
+    if (requestedTelegram && telegramRestricted)
+      return refuse("telegram MCP requires the installation owner's grant");
     const seatParent = parentRecord?.agentRole === "orchestrator"
       && parentRecord.delegationDepth === 0
       && parentProfile?.parentConversationId == null
+      && !parentProfile?.workspace
       && parentProfile?.mcpServers.includes("telegram") === true;
     const seatLaunch = role.value?.role === "orchestrator" && !parentConversationId
       && authenticatedCaller?.kind !== "agent";
@@ -837,7 +852,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       agentRole: role.value?.role ?? null,
     });
-    const implicitRootTelegram = requestedMcpServers === null && sessionOrigin === "operator-root";
+    const implicitRootTelegram = !telegramRestricted && requestedMcpServers === null && sessionOrigin === "operator-root";
     /* Whether Telegram is set up on this installation decides the grant. A
        connection that is down this minute changes nothing here: the launch
        repairs it, or the host starts without the tool and gets it back on a
@@ -853,12 +868,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (telegramWanted && (engine === "copilot" || engine === "antigravity")) {
       return refuse(`telegram MCP is unsupported by the ${engine === "antigravity" ? "Antigravity" : "Copilot"} engine`);
     }
-    if (telegramWanted) {
-      if (!existingAttempt && !seatLaunch && !seatParent && sessionOriginFor({
-        origin: { kind: authenticatedCaller?.kind === "agent" ? "agent" : "operator" },
-        parentConversationId, agentRole: role.value?.role ?? null,
-      }) === "delegated") return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
-    }
+    if (telegramWanted && !existingAttempt && !seatLaunch && !seatParent && sessionOrigin === "delegated")
+      return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
     const requestedSeatGrant = requestedTelegram && seatParent;
     const telegramSeatGrant = requestedSeatGrant && !telegramLeftOut;
     if (telegramSeatGrant && authenticatedCaller?.kind === "agent"
@@ -897,7 +908,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        keep the Viewer baseline. This is the request as it was asked, which is
        what an attempt is matched by when it is replayed; the launch itself
        takes {@link grantedServers}. */
-    const requestedServers = ownerRelayHandoffOnly ? ["viewer"]
+    const requestedServers = ownerRelayHandoffOnly || telegramRestricted ? ["viewer"]
       : requestedTelegram && (existingAttempt || (telegramLeftOut && !reportClassGrant))
       ? grantedMcpServers(requestedMcpServers ?? [])
       : existingAttempt && implicitRootTelegram && !reportClassGrant
@@ -909,8 +920,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       : (seatLaunch || requestedSeatGrant) && requestedTelegram
         ? grantedMcpServers(requestedMcpServers)
       : mcpServersForSession({ origin: sessionOrigin, requested: requestedMcpServers });
-    const grantedServers = ownerRelayHandoffOnly ? ["viewer"]
-      : telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    const grantedServers = telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    grantsTelegram = grantedServers.includes("telegram");
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
       const digests = spawnRequestDigests({
         engine,

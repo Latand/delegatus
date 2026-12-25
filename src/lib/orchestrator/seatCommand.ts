@@ -1470,9 +1470,16 @@ async function runOrchestratorSeatRequest(
        binding. Otherwise a member's message stays message authority, and the
        adopted conversation is fenced by it before the mandate reaches it, so
        the fence also holds once it leaves the seat. */
-    const adoptedBinding = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile?.workspace;
+    const adoptedProfile = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile;
+    const adoptedBinding = adoptedProfile?.workspace;
     const inherited = seatWorkspace(project, admission, triggeredBy, null);
     const adopted = adoptedBinding && !adoptedBinding.fromMessage ? { ...inherited, fromMessage: false } : inherited;
+    /* The conversation was started with the owner's Telegram. A seat for
+       someone else starts its own agent, before anything is recorded here. */
+    if (adopted.principal && adoptedProfile?.mcpServers.includes("telegram")) {
+      return { status: 409, body: { error: "this conversation holds the installation owner's Telegram; start a new agent for this seat",
+        code: "telegram_owner_required", admission: "refused" } };
+    }
     if (adopted.principal && adopted.fromMessage) existingTeamStore()?.admitConversationMember(target.conversationId, adopted.principal.memberId);
     const begun = beginOrchestratorSeatIntent({
       assertOwner: admission?.assertOwner,
@@ -1594,10 +1601,10 @@ async function runOrchestratorSeatRequest(
   const hold = agentSeatLaunchHold(project, clientRequestId, triggeredBy, admission?.autonomous);
   if (hold) return hold;
   if (admission?.assertAccount) admission.assertAccount(text(rawBody.accountId));
-  /* A seat holds the grant wherever Telegram is set up, whatever its
-     connection reads this minute: the launch repairs a connection that is down
-     or starts without the tool, and the grant brings the tool back later. */
-  const telegramGrant = telegramSetUp();
+  // A fixed member designation cannot select the installation connector.
+  // Message-bound seats retain their separate Telegram bot grant.
+  const workspace = seatWorkspace(project, admission, triggeredBy, incumbent);
+  const telegramGrant = !legatus && (!workspace.principal || workspace.fromMessage) && telegramSetUp();
   /* The first orchestrator of an installation is asked to read the project and
      offer one form. Requested only for a new spawn, with no incumbent, not by an
      agent, and not on an install that predates the guide; the seat store decides
@@ -1609,14 +1616,14 @@ async function runOrchestratorSeatRequest(
     assertOwner: admission?.assertOwner,
     project,
     mandate,
-    ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
+    ...seatWorkspaceInput(workspace),
     roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     linkedRotation: rotation?.linkedRotation,
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
     model: resolvedRuntime.value.config.model,
-    telegramGrant: legatus ? false : telegramGrant,
+    telegramGrant,
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
     promptVersion,
@@ -1704,7 +1711,7 @@ async function runOrchestratorSeatRequest(
     ...Object.fromEntries(spawnFields.flatMap((field) => (rawBody[field] === undefined ? [] : [[field, rawBody[field]]]))),
     ...spawnRuntime,
     role,
-    ...(!legatus && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
+    ...(!legatus && !begun.seat.workspace && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
     roleParams: rawBody.roleParams ?? (legatus ? {} : { mode: "standard" }),
     project,
     cwd,

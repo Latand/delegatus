@@ -719,6 +719,57 @@ test("two executors rebinding an unsubmitted add to a successor perform one nati
   } finally { f.journal.close(); }
 });
 
+test("a held add follows a committed account switch, asks for a missing host and starts once on the successor", async () => {
+  const f = fixture();
+  const add = command("op-held-successor");
+  const successor = { threadId: "successor-thread", accountId: "account-b" };
+  f.journal.executeOperation(add);
+  const started: string[] = [];
+  let hosted = false, committed = false;
+  const host = { health: async () => ({ status: "idle", activeTurnRef: null, sessionKey: successor.threadId }),
+    nativeQueue: { ...f.host.nativeQueue!, queue: new NativeCodexQueue({ rpc: async () => { throw new Error("Codex's queue is not used"); } }, successor.threadId),
+      sendWithdrawn: async (entry: NativeQueueRecord) => { started.push(entry.entryId); return { turnId: "successor-turn" }; } } } as unknown as EngineHost;
+  const held = new NativeQueueExecutor({ client: f.client, holdsAdd: () => true, requiresDispatchGuard: () => true,
+    resolveHost: () => !committed ? f.host : hosted ? host : null, binding: () => committed ? successor : binding,
+    succession: () => committed ? { status: "committed", binding: successor } : null });
+  try {
+    expect(await held.execute(add)).toBe(false);
+    committed = true;
+    expect(await held.execute(add)).toBe("host-gone");
+    hosted = true;
+    await held.execute(add);
+    await held.execute(add);
+    expect([started, f.calls]).toEqual([[add.operationId], []]);
+    expect(f.journal.nativeQueueRead(conversationId)[0]).toMatchObject({ state: "dispatching", binding: successor });
+  } finally { f.journal.close(); }
+});
+
+test("stopping the agent ends a held add with a reason and never brings its host back", async () => {
+  const f = fixture();
+  const add = command("op-held-killed");
+  f.journal.executeOperation(add);
+  let hosted = true, recovered = 0;
+  const resolveHost = () => hosted ? f.host : null;
+  const executor = new NativeQueueExecutor({ client: f.client, resolveHost, binding: () => binding, holdsAdd: () => true, requiresDispatchGuard: () => true });
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, after) => f.journal.effectBatch(100, kinds, after),
+    status: async id => f.journal.operationResult(id)?.receipt ?? null,
+    transition: async (id, status, details, options) => { f.journal.transitionOperation(id, status, details, options); },
+    holdsNativeAdd: () => true,
+    nativeQueueExecute: (effect, refusal, note, step, settled) => executor.execute(effect, refusal, note, step, settled),
+  }, resolveHost, async () => { hosted = false; return true; }, undefined, async () => { recovered += 1; return true; });
+  try {
+    await queue.drain();
+    expect(f.journal.operationResult(add.operationId)?.receipt.status).toBe("queued");
+    f.journal.executeOperation({ kind: "kill", operationId: "stop", idempotencyKey: "stop", conversationId,
+      sessionKey: { engine: "codex", sessionId: binding.threadId } });
+    await queue.drain();
+    await queue.drain();
+    expect(f.journal.operationResult(add.operationId)?.receipt).toMatchObject({ status: "failed", reason: "conversation was intentionally terminated" });
+    expect([f.journal.nativeQueueRead(conversationId)[0]?.state, recovered, f.calls]).toEqual(["refused", 0, []]);
+  } finally { f.journal.close(); }
+});
+
 test("prepared successor binding survives journal reopening with original admission identity and successor proof", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "native-rebind-"));
   const filename = path.join(root, "journal.sqlite");
@@ -1811,7 +1862,7 @@ for (const refusal of [false, true]) test(`seat channel native withdrawal proves
 
 test("seat withdrawal keeps custody while an accepted native add is awaiting its acknowledgement", async () => {
   const f = fixture();
-  let dispatch: Promise<void | false> | undefined;
+  let dispatch: ReturnType<NativeQueueExecutor["execute"]> | undefined;
   try {
     const add = command("seat-channel-add-in-flight");
     f.journal.executeOperation(add);

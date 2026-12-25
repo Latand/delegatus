@@ -53,6 +53,7 @@ import {
   runtimeIdleKillMatches,
 } from "./contracts";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { admitAgentInput } from "./telegramAuthority";
 import { deadStageHostReason, recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_CODE, StageAttemptSettledError } from "./stageGitEnvironment";
 import { runtimeImageCapability, runtimeImageRefsForUploads, runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
@@ -1615,6 +1616,9 @@ export async function enqueueStructuredMessage(
     }
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", ...refusedRecipient });
   }
+  // Before any host is raised: its start reads the authority recorded here.
+  try { request = { ...request, origin: admitAgentInput(id => registry.conversation(id as ViewerConversationId), request.origin, recipient?.id) }; }
+  catch { return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "conversation authority could not be recorded", status: 503 }); }
   const callerGuard = request.admissionGuard;
   request = { ...request, admissionGuard: reconciled => {
     callerGuard?.(reconciled);
