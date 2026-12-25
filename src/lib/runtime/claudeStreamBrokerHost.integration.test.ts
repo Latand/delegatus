@@ -107,8 +107,8 @@ for (const tool of ["Bash", "AskUserQuestion", "ExitPlanMode"]) {
       const sessionId = FIXTURE_SESSION;
       const conversationId = "answer-conversation";
       const attentionId = "control-one";
-      const command = { kind: "answer" as const, conversationId, attentionId, operationId: "answer",
-        idempotencyKey: "answer", resolution: { behavior: "allow" } };
+      let command = { kind: "answer" as const, conversationId, attentionId, operationId: "answer",
+        idempotencyKey: "answer", requestBinding: null as string | null, resolution: { behavior: "allow" } };
       let journal = new RuntimeJournal(filename, { structuredHosts: true });
       let child: ChildProcessWithoutNullStreams;
       let host: ClaudeStreamBrokerHost | null = null;
@@ -173,6 +173,7 @@ for (const tool of ["Bash", "AskUserQuestion", "ExitPlanMode"]) {
       try {
         host = await start(false);
         await raise(scenario === "unidentified" ? undefined : "tool-first");
+        command = { ...command, requestBinding: host.agentAttentionBinding(attentionId) ?? null };
         const admitted = journal.executeOperation(command);
         if (scenario === "unidentified") {
           expect(admitted.receipt).toMatchObject({ status: "rejected", reason: expect.stringContaining("identity") });

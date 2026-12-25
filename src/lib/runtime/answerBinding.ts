@@ -16,5 +16,6 @@ export function acpAnswerBinding(engine: "antigravity" | "copilot", sessionId: s
   return codexRequestDigest([engine, sessionId, turnId, rpcId, toolCallId, seq]);
 }
 
-export const ANSWER_REQUEST_UNPROVEN = "Answer was not delivered because the original request identity could not be verified.";
-export const ANSWER_REQUEST_CHANGED = "Answer was not delivered because the original request was withdrawn or replaced.";
+export const ANSWER_REQUEST_UNPROVEN = "Answer was not delivered because the original request identity could not be verified. Refresh to see the current request.";
+export const ANSWER_REQUEST_CHANGED = "Answer was not delivered because the original request was withdrawn or replaced. Refresh to see the current request.";
+export const ANSWER_REQUEST_UNNAMED = "Answer was not delivered because it does not name the request it answers. Refresh, then answer the request shown now.";

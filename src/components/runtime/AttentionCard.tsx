@@ -158,7 +158,7 @@ export function AttentionCard({ attention, onApprove, onDeny, onAction, onAnswer
       {attention.request.title ? <div className="text-[13px] font-semibold text-primary">{attention.request.title}</div> : null}
 
       {attention.request.command ? (
-        <pre className="mt-2 max-h-[220px] overflow-auto whitespace-pre-wrap break-words rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12px]">
+        <pre className="mt-2 max-h-[220px] overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12px]">
           <span className="mb-1 block text-[10px] font-semibold text-secondary">{t("runtime.attention.command")}</span>
           {attention.request.command}
         </pre>

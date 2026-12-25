@@ -159,18 +159,27 @@ test("conversation_action permission answers a structured host's pending permiss
   const fixture = structuredConversation({ engine: "claude", pendingPermissions: [SAFETY_REQUEST, { ...SAFETY_REQUEST, id: "request-later", requestBinding: "b".repeat(64) }] });
   const commands: RuntimeOperationCommand[] = [];
   const client = {
+    operationStatus: async (id: string) => id === "op-legacy"
+      ? { receipt: { kind: "answer", idempotencyKey: id, conversationId: fixture.conversationId } } : null,
     command: async (command: RuntimeOperationCommand) => {
       commands.push(command);
       return { operationId: command.operationId!, receipt: { operationId: command.operationId!, status: "queued", conversationId: fixture.conversationId }, replayed: false };
     },
   } as unknown as RuntimeHostClient;
-  const dispatch = (extra: { decision?: string; requestId?: string; requestBinding?: string }, operationId: string) => dispatchStructuredControl(
+  const dispatch = (extra: { decision?: string; requestId?: string; requestBinding?: string | null }, operationId: string) => dispatchStructuredControl(
     { path: fixture.path, conversationId: "", action: "permission", operationId, ...extra },
     { registry: fixture.registry, client, enabled: () => true, kick: () => {} },
   );
 
-  /* Allow once, with no request named: the oldest pending one. */
-  expect(await dispatch({ decision: "allow" }, "op-allow")).toMatchObject({
+  /* A decision that does not say which request it was made on reaches none. */
+  for (const requestBinding of [undefined, null]) {
+    expect(await dispatch({ decision: "allow", requestId: "request-safety", requestBinding }, "op-unnamed"))
+      .toMatchObject({ status: 409, body: { error: expect.stringContaining("Refresh") } });
+  }
+  expect(commands).toEqual([]);
+
+  /* Allow once, with no request id: the oldest pending one, when it is the one read. */
+  expect(await dispatch({ decision: "allow", requestBinding: SAFETY_REQUEST.requestBinding }, "op-allow")).toMatchObject({
     status: 202,
     body: { ok: true, structured: true, target: fixture.conversationId, operationId: "op-allow" },
   });
@@ -185,7 +194,7 @@ test("conversation_action permission answers a structured host's pending permiss
   });
 
   /* Deny, naming the request. */
-  await dispatch({ decision: "deny", requestId: "request-later" }, "op-deny");
+  await dispatch({ decision: "deny", requestId: "request-later", requestBinding: "b".repeat(64) }, "op-deny");
   expect(commands.at(-1)).toMatchObject({
     kind: "answer",
     attentionId: "request-later",
@@ -197,6 +206,10 @@ test("conversation_action permission answers a structured host's pending permiss
   expect(await dispatch({ decision: "allow", requestId: "request-gone" }, "op-gone")).toMatchObject({ status: 409 });
   expect(await dispatch({ decision: "allow", requestId: "request-safety", requestBinding: "b".repeat(64) }, "op-stale")).toMatchObject({ status: 409 });
   expect(commands).toHaveLength(2);
+  /* The caller of an earlier release replays an operation already admitted. */
+  expect(await dispatch({ decision: "allow" }, "op-legacy")).toMatchObject({ status: 202 });
+  expect(commands[2]).toMatchObject({ operationId: "op-legacy", attentionId: SAFETY_REQUEST.id });
+  expect(commands[2]).not.toHaveProperty("requestBinding");
 });
 
 test("conversation_action permission on a structured host with nothing pending says so", async () => {
@@ -224,7 +237,7 @@ test("conversation_action answer resolves only the host request bound to the too
   } as unknown as RuntimeHostClient;
   const resolution = { behavior: "allow", updatedInput: { answers: { "Roll out now?": "Tomorrow" } } };
   const answered = await dispatchStructuredControl(
-    { path: fixture.path, conversationId: "", action: "answer", operationId: "op-answer", requestId: "toolu_b", resolution },
+    { path: fixture.path, conversationId: "", action: "answer", operationId: "op-answer", requestId: "toolu_b", requestBinding: "a".repeat(64), resolution },
     { registry: fixture.registry, client, enabled: () => true, kick: () => {} },
   );
   expect(answered).toMatchObject({ status: 200, body: { ok: true, structured: true, target: fixture.conversationId, operationId: "op-answer" } });
@@ -244,6 +257,7 @@ test("conversation_action answer resolves only the host request bound to the too
   expect(await dispatch(structuredConversation({ engine: "claude", pendingPermissions: [SAFETY_REQUEST] }), SAFETY_REQUEST.id))
     .toMatchObject({ status: 409 });
   expect(await dispatch(fixture)).toMatchObject({ status: 400 });
+  expect(await dispatch(fixture, "toolu_b")).toMatchObject({ status: 409, body: { error: expect.stringContaining("Refresh") } });
   expect(commands).toHaveLength(1);
 });
 
@@ -259,7 +273,7 @@ test("conversation_action answer through the real control boundary never approve
     },
   } as unknown as RuntimeHostClient;
   const answer = (fixture: ReturnType<typeof structuredConversation>) => applyConversationAction(
-    { action: "answer", conversationId: "", transcriptPath: fixture.path, requestId: "toolu_old_plan", operationId: "op-plan", answer: { approve: true } },
+    { action: "answer", conversationId: "", transcriptPath: fixture.path, requestId: "toolu_old_plan", requestBinding: "a".repeat(64), operationId: "op-plan", answer: { approve: true } },
     {
       registry: () => fixture.registry,
       structuredEnabled: () => true,

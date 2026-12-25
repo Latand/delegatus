@@ -54,11 +54,11 @@ function conversationLine(file: FileEntry, reason: NonNullable<ReturnType<typeof
     case "memory":
       return `${title} — ${who} was killed out of memory${reason.header ? ` (${clip(reason.header, 80)})` : ""}; resume it or close its work with conversation_action; ${escalate}`;
     case "permission":
-      return `${title} — ${who} waits on a tool permission request${reason.header ? `: ${clip(reason.header, QUESTION_MAX)}` : ""}; answer it with conversation_action permission; ${escalate}`;
+      return `${title} — ${who} waits on a tool permission request${reason.header ? `: ${clip(reason.header, QUESTION_MAX)}` : ""}; answer it with conversation_action permission, requestId and requestBinding from agent_activity; ${escalate}`;
     case "question":
-      return `${title} — ${who} asks you in its own question control: ${nativeQuestion(file)}; answer it with conversation_action answer, requestId "${reason.id}" and answers (the option numbers per question, from 1); ${escalate}`;
+      return `${title} — ${who} asks you in its own question control: ${nativeQuestion(file)}; answer it with conversation_action answer, requestId "${reason.id}", its requestBinding from agent_activity and answers (the option numbers per question, from 1); ${escalate}`;
     case "plan":
-      return `${title} — ${who} waits on approval of its plan${file.pendingQuestion?.plan ? `: «${clip(file.pendingQuestion.plan, QUESTION_MAX)}»` : ""}; approve or reject it with conversation_action answer, requestId "${reason.id}" and approve true or false; ${escalate}`;
+      return `${title} — ${who} waits on approval of its plan${file.pendingQuestion?.plan ? `: «${clip(file.pendingQuestion.plan, QUESTION_MAX)}»` : ""}; approve or reject it with conversation_action answer, requestId "${reason.id}", its requestBinding from agent_activity and approve true or false; ${escalate}`;
     default:
       return `${title} — ${who} asks: «${clip(reason.header || "see its last message", QUESTION_MAX)}»; reply with send_message to ${id}, which reaches that conversation; ${escalate}`;
   }

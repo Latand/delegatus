@@ -658,7 +658,8 @@ describe("CopilotAcpHost", () => {
     await until(async () => (await host.health()).status === "attention", "attention");
     const state = await host.health();
     expect(state.pendingAttention).toEqual([`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`]);
-    await expect(host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`, { optionId: "not-offered" })).rejects.toThrow("did not offer");
+    await expect(host.answer(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`, { optionId: "not-offered" }))
+      .rejects.toMatchObject({ message: expect.stringContaining("did not offer"), outcome: "refused" });
     const first = host.agentAttentionBinding(`copilot-permission:${encodeURIComponent(host.identity.sessionId)}:number:77`);
     expect(first).toMatch(/^[a-f0-9]{64}$/);
     child.send({ jsonrpc: "2.0", id: 77, method: "session/request_permission", params: {

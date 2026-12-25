@@ -1413,6 +1413,7 @@ test("a failed route kick retries queued controls and messages without a host-st
       idempotencyKey: "route-answer",
       conversationId,
       attentionId: "attention-route-kick",
+      requestBinding: "a".repeat(64),
       resolution: { answer: "yes" },
     });
     journal.executeOperation({

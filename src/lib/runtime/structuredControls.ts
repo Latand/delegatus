@@ -1,4 +1,4 @@
-import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNPROVEN } from "./answerBinding";
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNNAMED, ANSWER_REQUEST_UNPROVEN } from "./answerBinding";
 import { checkpointControlFacts } from "@/lib/agentState/control";
 import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { fencePendingSends } from "./sendSettlement";
@@ -208,8 +208,8 @@ async function answerPermissionRequest(
   const attention = checkpointControlFacts(host);
   const pending = attention.attentionVerified ? host.pendingPermissions ?? [] : [];
   const selected = request.requestId ? pending.find(candidate => candidate.id === request.requestId) : pending[0];
-  if (selected && request.requestBinding !== undefined && request.requestBinding !== selected.requestBinding) {
-    return { status: 409, body: { error: request.requestBinding && selected.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
+  if (selected && request.requestBinding && request.requestBinding !== selected.requestBinding) {
+    return { status: 409, body: { error: selected.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
   }
   if (!selected) {
     return {
@@ -227,13 +227,14 @@ async function answerPermissionRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    if (!await namesItsRequest(client, request, conversationId)) return { status: 409, body: { error: ANSWER_REQUEST_UNNAMED } };
     const result = await client.command({
       kind: "answer",
       operationId,
       idempotencyKey: operationId,
       conversationId,
       attentionId: selected.id,
-      requestBinding: selected.requestBinding ?? null,
+      ...(request.requestBinding ? { requestBinding: request.requestBinding } : {}),
       resolution: decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: OPERATOR_DENY_MESSAGE },
     });
     if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {
@@ -247,6 +248,18 @@ async function answerPermissionRequest(
   } catch (error) {
     return { status: 503, body: { error: error instanceof Error ? error.message : String(error) } };
   }
+}
+
+/** Whether an answer says which request it was made on. One that names none
+    passes only as a replay of an operation the journal already admitted. */
+async function namesItsRequest(client: RuntimeHostClient, request: StructuredControlRequest, conversationId: string): Promise<boolean> {
+  if (request.requestBinding) return true;
+  if (!request.operationId) return false;
+  const previous = await client.operationStatus?.(request.operationId);
+  // Replay the old command unchanged. The journal compares its original hash
+  // atomically and refuses a new unbound answer even if the receipt disappears.
+  return previous?.receipt.kind === "answer" && previous.receipt.conversationId === conversationId
+    && previous.receipt.idempotencyKey === request.operationId;
 }
 
 /**
@@ -270,7 +283,7 @@ async function answerNativeRequest(
   const open = new Set(attention.attentionVerified ? attention.attentionIds : []);
   const bound = (host.pendingToolUses ?? [])
     .find((candidate) => candidate.toolUseId === request.requestId && open.has(candidate.id));
-  if (bound && (!bound.requestBinding || (request.requestBinding !== undefined && request.requestBinding !== bound.requestBinding))) {
+  if (bound && (!bound.requestBinding || (request.requestBinding && request.requestBinding !== bound.requestBinding))) {
     return { status: 409, body: { error: request.requestBinding && bound.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
   }
   if (!bound) {
@@ -285,13 +298,14 @@ async function answerNativeRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    if (!await namesItsRequest(client, request, conversationId)) return { status: 409, body: { error: ANSWER_REQUEST_UNNAMED } };
     const result = await client.command({
       kind: "answer",
       operationId,
       idempotencyKey: operationId,
       conversationId,
       attentionId: bound.id,
-      requestBinding: bound.requestBinding ?? null,
+      ...(request.requestBinding ? { requestBinding: request.requestBinding } : {}),
       resolution: request.resolution,
     });
     if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {

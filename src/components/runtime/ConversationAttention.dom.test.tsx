@@ -26,17 +26,18 @@ Object.assign(globalThis, {
 dom.matchMedia = ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as unknown as typeof dom.matchMedia;
 
 const attention = {
-  id: "attention-1", conversationId: "conversation-1", kind: "permission", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
+  id: "attention-1", requestBinding: "a".repeat(64), conversationId: "conversation-1", kind: "permission", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
   request: { title: "Run a command", command: "rm -rf .next", protocol: { engine: "claude" } },
 } as unknown as RuntimeAttention;
-const answers: { attentionId: string; resolution: unknown }[] = [];
+const answers: { attentionId: string; resolution: unknown; operationId: string }[] = [];
+let receipts: { operationId: string; status: string; reason: string | null }[] = [];
 let settleAnswer: (result: CommandResult) => void = () => {};
 const actual = { ...actualRuntimeHooks };
 mock.module("@/hooks/useRuntime", () => ({
   ...actual,
-  useRuntimeSession: () => ({ session: { conversationId: "conversation-1", host: { state: "alive" } }, uiState: "waiting", attentions: [attention], receipts: [], legacy: false, structuredControlsEnabled: true }),
-  answerRuntime: (_conversation: string, attentionId: string, resolution: unknown) => {
-    answers.push({ attentionId, resolution });
+  useRuntimeSession: () => ({ session: { conversationId: "conversation-1", host: { state: "alive" } }, uiState: "waiting", attentions: [attention], receipts, legacy: false, structuredControlsEnabled: true }),
+  answerRuntime: (_conversation: string, attentionId: string, resolution: unknown, operationId: string) => {
+    answers.push({ attentionId, resolution, operationId });
     return new Promise<CommandResult>((resolve) => { settleAnswer = resolve; });
   },
 }));
@@ -49,6 +50,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) act(() => root.unmount());
   document.body.replaceChildren();
   answers.length = 0;
+  receipts = [];
 });
 
 async function mount() {
@@ -56,6 +58,9 @@ async function mount() {
   document.body.append(container);
   const root = createRoot(container);
   roots.push(root);
+  await render(root);
+}
+async function render(root: Root) {
   await act(async () => root.render(<ConversationAttention file={{ path: "/c.jsonl", conversationId: "conversation-1" } as unknown as FileEntry} />));
 }
 const button = (label: string) => [...document.querySelectorAll("button")].find((node) => node.textContent?.trim() === label);
@@ -75,4 +80,53 @@ test("Allow once shows the answer at once, sends once, and a refusal brings the 
   expect(document.querySelector("[data-attention-answered]")).toBeNull();
   expect(button(en["runtime.attention.allowOnce"])?.hasAttribute("disabled")).toBe(false);
   expect(document.querySelector("[role=alert]")?.textContent).toBe("host refused");
+});
+
+test("a refusal that arrives after the answer was accepted brings the buttons back; a late one for an earlier answer changes nothing", async () => {
+  await mount();
+  const root = roots[0]!;
+  const answered = () => document.querySelector("[data-attention-answered]")?.textContent;
+  const accept = () => act(async () => { settleAnswer({ ok: true, receipt: { operationId: answers.at(-1)!.operationId, status: "pending" } } as CommandResult); });
+
+  await act(async () => { button(en["runtime.attention.allowOnce"])!.click(); });
+  const settleFirst = settleAnswer;
+  receipts = [{ operationId: answers[0]!.operationId, status: "failed", reason: "the option was not offered" }];
+  await render(root);
+  expect(answered()).toBeUndefined();
+  expect(document.querySelector("[role=alert]")?.textContent).toBe("the option was not offered");
+  expect(button(en["runtime.attention.allowOnce"])?.hasAttribute("disabled")).toBe(false);
+
+  await act(async () => { button(en["runtime.attention.deny"])!.click(); });
+  await accept();
+  expect(answers).toHaveLength(2);
+  const denied = en["runtime.attention.answered"].replace("{answer}", en["runtime.attention.deny"]);
+  expect(answered()).toBe(denied);
+  /* The first answer's own response and receipt come in late. */
+  await act(async () => { settleFirst({ ok: false, error: "host refused" } as CommandResult); });
+  receipts = [...receipts];
+  await render(root);
+  expect(answered()).toBe(denied);
+  expect(document.querySelector("[role=alert]")).toBeNull();
+
+  /* The receipt list is short: a refusal that left it stays applied. */
+  receipts = [{ operationId: answers[1]!.operationId, status: "failed", reason: "refused again" }];
+  await render(root);
+  receipts = [];
+  await render(root);
+  expect(answered()).toBeUndefined();
+  expect(button(en["runtime.attention.deny"])?.hasAttribute("disabled")).toBe(false);
+  expect(document.querySelector("[role=alert]")?.textContent).toBe("refused again");
+});
+
+test("an uncertain receipt keeps the submitted answer in place", async () => {
+  await mount();
+  await act(async () => { button(en["runtime.attention.allowOnce"])!.click(); });
+  const receipt = { operationId: answers[0]!.operationId, status: "uncertain", reason: "awaiting confirmation" };
+  await act(async () => { settleAnswer({ ok: false, receipt } as CommandResult); });
+  receipts = [receipt];
+  await render(roots[0]!);
+  expect(document.querySelector("[role=alert]")?.textContent).toBe(receipt.reason);
+  expect(button(en["runtime.attention.allowOnce"])).toBeUndefined();
+  expect(button(en["runtime.attention.deny"])).toBeUndefined();
+  expect(answers).toHaveLength(1);
 });

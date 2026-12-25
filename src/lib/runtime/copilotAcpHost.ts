@@ -43,7 +43,7 @@ import type {
   RuntimeEvent,
   SessionMaterializationEvidence,
 } from "./engineHost";
-import { normalizeQueueEntry, StructuredHostAdoptionCleanupError } from "./engineHost";
+import { normalizeQueueEntry, StructuredAnswerError, StructuredHostAdoptionCleanupError } from "./engineHost";
 import { attachRuntimeEvents, boundMap, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import {
   FileRuntimeEventStore,
@@ -711,9 +711,9 @@ export class CopilotAcpHost implements EngineHost {
         : decision === "decline" || decision === "deny" || decision === "reject"
           ? stringField(options.find((option) => stringField(option, "kind") === "reject_once"), "optionId")
           : null);
-    if (!chosen) throw new Error("Copilot permission answer names no option");
+    if (!chosen) throw new StructuredAnswerError("Copilot permission answer names no option", "refused");
     if (options.length > 0 && !options.some((option) => stringField(option, "optionId") === chosen)) {
-      throw new Error("Copilot permission answer names an option the request did not offer");
+      throw new StructuredAnswerError("Copilot permission answer names an option the request did not offer", "refused");
     }
     dispatch?.beforeWrite();
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });

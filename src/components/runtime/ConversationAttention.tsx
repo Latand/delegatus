@@ -89,13 +89,21 @@ export function questionsResolution(attention: RuntimeAttention, optionIndices: 
   return { answers };
 }
 
+type AnsweredCards = Readonly<Record<string, { label: string; operationId: string }>>;
+
+/** Takes one operation's answer back; a newer answer on the same card stays. */
+function withoutOperation(answered: AnsweredCards, operationId: string): AnsweredCards {
+  return Object.fromEntries(Object.entries(answered).filter(([, value]) => value.operationId !== operationId));
+}
+
 export function ConversationAttention({ file }: { file: FileEntry }) {
   const { t } = useLocale();
   const runtime = useRuntimeSession(conversationIdentity(file));
   /* The answer is drawn on its card at once, by attention id, until the host
      projects the resolution and the card leaves; a refusal takes it back. */
-  const [answered, setAnswered] = useState<Readonly<Record<string, { label: string; operationId: string }>>>({});
-  const [error, setError] = useState<string | null>(null);
+  const [{ answered, error }, setAnswers] = useState<{ answered: AnsweredCards; error: string | null }>({
+    answered: {}, error: null,
+  });
   /* Ids dismissed in this mount; the storage read below covers earlier ones. */
   const [dismissedIds, setDismissedIds] = useState<readonly string[]>([]);
 
@@ -114,8 +122,7 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
     const key = attention.requestBinding ?? attention.id;
     if (answered[key] !== undefined) return;
     const operationId = mintIdempotencyKey();
-    setAnswered((current) => ({ ...current, [key]: { label, operationId } }));
-    setError(null);
+    setAnswers(current => ({ answered: { ...current.answered, [key]: { label, operationId } }, error: null }));
     const result = await answerRuntime(
       runtime.session.conversationId,
       attention.id,
@@ -124,8 +131,12 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
       attention.requestBinding ?? null,
     );
     if (result.ok && !["rejected", "failed", "uncertain"].includes(result.receipt?.status ?? "")) return;
-    setAnswered((current) => { const next = { ...current }; delete next[key]; return next; });
-    setError(result.receipt?.reason ?? result.error ?? t("common.failedSend"));
+    const uncertain = result.receipt?.status === "uncertain" || result.delivery === "uncertain";
+    const reason = result.receipt?.reason ?? result.error ?? t("common.failedSend");
+    setAnswers(current => current.answered[key]?.operationId !== operationId ? current : {
+      answered: uncertain ? current.answered : withoutOperation(current.answered, operationId),
+      error: reason,
+    });
   };
   const optionLabel = (attention: RuntimeAttention, questionIndex: number, optionIndex: number) => {
     const questions = attention.request.questions ?? (attention.request.question ? [attention.request.question] : []);
@@ -143,8 +154,14 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
     setDismissedIds((current) => [...current, attention.id]);
   };
   const submitted = new Set(Object.values(answered).map(value => value.operationId));
-  const failed = runtime.receipts.find(receipt => submitted.has(receipt.operationId) && ["failed", "rejected", "uncertain"].includes(receipt.status));
-  const failureReason = error ?? failed?.reason;
+  /* An answer accepted for delivery can still be refused later. The refusal
+     takes it off the card, so the buttons return once the request is open. */
+  const refused = runtime.receipts.find(receipt => submitted.has(receipt.operationId) && ["failed", "rejected"].includes(receipt.status));
+  if (refused) {
+    setAnswers({ answered: withoutOperation(answered, refused.operationId), error: refused.reason ?? t("common.failedSend") });
+  }
+  const unconfirmed = runtime.receipts.find(receipt => submitted.has(receipt.operationId) && receipt.status === "uncertain");
+  const failureReason = error ?? unconfirmed?.reason;
   const visible = runtime.attentions.filter((attention) =>
     !dismissedIds.includes(attention.id) && !isAttentionDismissed(browserStorage(), attention));
 

@@ -1,4 +1,4 @@
-import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNPROVEN, codexAnswerBinding } from "@/lib/runtime/answerBinding";
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNNAMED, ANSWER_REQUEST_UNPROVEN, codexAnswerBinding } from "@/lib/runtime/answerBinding";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname, join } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -3319,9 +3319,11 @@ export class RuntimeJournal {
       if (!attention || attention.conversationId !== command.conversationId) {
         status = "rejected";
         reason = ANSWER_REQUEST_CHANGED;
-      } else if (command.requestBinding !== undefined && command.requestBinding !== requestBinding) {
+      } else if (requestBinding && command.requestBinding !== requestBinding) {
+        // Taking the current request's identity here would hand a decision
+        // made on an earlier request to the one that replaced it.
         status = "rejected";
-        reason = command.requestBinding && requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN;
+        reason = command.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNNAMED;
       } else if (attention.state !== "open") {
         const confirmed = confirmedAnswer(attention, codexRequestDigest(command.resolution));
         status = confirmed ? "answered" : "rejected";

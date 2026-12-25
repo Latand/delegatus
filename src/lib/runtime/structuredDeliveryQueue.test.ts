@@ -10,7 +10,8 @@ import { hostControlFactsFromHealth } from "@/lib/agentState/control";
 afterEach(() => setSystemTime());
 
 import { REGISTRY_WRITER_BUSY } from "@/lib/agent/registry";
-import { StructuredSendRefusedError, StructuredDispatchDeferredError } from "./engineHost";
+import { StructuredAnswerError, StructuredSendRefusedError, StructuredDispatchDeferredError } from "./engineHost";
+import { ANSWER_REQUEST_CHANGED } from "./answerBinding";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import type { DeliveryReceipt, EngineHost, FirstDispatchEvidence, HostState, QueueEntry, RuntimeEvent } from "./engineHost";
 import {
@@ -417,7 +418,7 @@ for (const kind of ["interrupt", "answer"] as const) {
         const command = { conversationId, operationId, idempotencyKey: operationId };
         const admitted = journal.executeOperation(kind === "interrupt"
           ? { ...command, kind, turnId: "turn-one", origin: { kind: "operator" } }
-          : { ...command, kind, attentionId: "permission-one", resolution });
+          : { ...command, kind, attentionId: "permission-one", requestBinding, resolution });
         expect(admitted.receipt.status).toBe("pending");
         expect(effects()[0]?.payload.controlBinding).toEqual({ ...sessionKey, writerClaim: "writer:1" });
         if (crashed) {
@@ -449,7 +450,7 @@ for (const kind of ["interrupt", "answer"] as const) {
         await successor.drain();
         expect(journal.operationResult(operationId)?.receipt).toMatchObject(pending
           ? { status: kind === "interrupt" ? "interrupted" : "answered" }
-          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : "Answer was not delivered because the original request was withdrawn or replaced." });
+          : { status: "failed", reason: kind === "interrupt" ? "stale-turn" : ANSWER_REQUEST_CHANGED });
         expect(writes).toEqual(!pending ? [] : kind === "interrupt"
           ? [["interrupt", "turn-one"]] : [["answer", "permission-one", resolution]]);
       } finally {
@@ -461,6 +462,60 @@ for (const kind of ["interrupt", "answer"] as const) {
     },
   );
 }
+
+test.each([
+  ["the host refuses the value", "refused", "open"],
+  ["the turn changed before the host was asked", "stale turn", "open"],
+  ["the request was replaced meanwhile", "replaced", "resolving"],
+  ["the request was withdrawn meanwhile", "withdrawn", "resolving"],
+  ["delivery is uncertain", "uncertain", "resolving"],
+  ["the host cannot deliver it", "unavailable", "resolving"],
+] as const)("an answer that failed reopens its card only on a definite refusal of the same request: %s", async (_label, cause, state) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "refused-answer-"));
+  const journal = new RuntimeJournal(path.join(root, "events.sqlite"), { structuredHosts: true });
+  const conversationId = "conversation-one", scope = { type: "session" as const, id: conversationId };
+  const republished: string[] = [], written: unknown[] = [];
+  let held: string | undefined = requestBinding, turnRead = 0;
+  const raise = (id: string) => journal.append({ scope, kind: "attention", payload: { id, requestBinding, conversationId,
+    kind: "permission", state: "open", unowned: false, createdAt: "2026-07-10T00:00:00.000Z", request: {}, turnId: "turn-one" } });
+  const adapter: EngineHost = Object.assign(host(async () => ({ outcome: "turn-started", turnId: "unused" })), {
+    agentAttentionBinding: () => held,
+    republishAttention: (id: string) => { republished.push(id); raise(id); },
+    ...(cause === "stale turn" ? { agentControlState: () => ({ ...hostControlFactsFromHealth(idleState()), turnId: turnRead++ ? null : "turn-two" }) } : {}),
+    answer: async (_id: string, value: unknown) => {
+      if (value === "corrected") { written.push(value); return; }
+      if (cause === "replaced") held = "b".repeat(64);
+      if (cause === "withdrawn") held = undefined;
+      throw new StructuredAnswerError("no such option", cause === "uncertain" || cause === "unavailable" ? cause : "refused");
+    },
+  });
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, afterEventSeq) => journal.effectBatch(100, kinds, afterEventSeq),
+    status: async id => journal.operationResult(id)?.receipt ?? null,
+    transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
+  }, () => adapter);
+  const answer = (id: string, resolution: string) => journal.executeOperation({ kind: "answer", conversationId, operationId: id,
+    idempotencyKey: id, attentionId: "permission-one", requestBinding, resolution }).receipt;
+  try {
+    journal.append({ scope, kind: "session-status", payload: { hostKind: "copilot-acp", host: "hosted", turn: "running",
+      activeTurnId: "turn-one", capabilities: { steer: true, structuredAttention: true } } });
+    raise("permission-one");
+    expect(answer("first", "bad option").status).toBe("pending");
+    await queue.drain();
+    expect(journal.operationResult("first")?.receipt.status).toBe(cause === "uncertain" ? "uncertain" : "failed");
+    expect(journal.snapshot().attentions[0]?.state).toBe(state);
+    expect(republished).toEqual(state === "open" ? ["permission-one"] : []);
+    expect(written).toEqual([]);
+    expect(answer("second", "corrected").status).toBe(state === "open" ? "pending" : "rejected");
+    await queue.drain();
+    await queue.drain();
+    expect(written).toEqual(state === "open" ? ["corrected"] : []);
+  } finally {
+    queue.retire();
+    journal.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("every regular drain reconciles the native queue before reading even an empty effect batch (#1674)", async () => {
   const order: string[] = [];

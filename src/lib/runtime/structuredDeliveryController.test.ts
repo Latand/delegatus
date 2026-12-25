@@ -119,7 +119,7 @@ for (const kind of ["interrupt", "answer"] as const) test.each([
       } });
       const operation = { operationId: kind, idempotencyKey: kind, conversationId: f.conversation.id };
       const { receipt } = f.journal.executeOperation(kind === "answer"
-        ? { ...operation, kind, attentionId, resolution: { behavior: "allow" } }
+        ? { ...operation, kind, attentionId, requestBinding: "a".repeat(64), resolution: { behavior: "allow" } }
         : { ...operation, kind, turnId });
       expect(receipt.status).toBe("pending");
       const effects = () => f.journal.effectBatch(100, [kind === "answer" ? "runtime.answer-bound" : "runtime.interrupt"]);

@@ -4647,6 +4647,16 @@ export class StructuredDeliveryQueue {
         await this.transitionUnlessSettled(effect.operationId, "uncertain", { reason: unverified }, { fromStatuses: ["delivering"] });
         return { blocked: false, terminated: false };
       }
+      if (effect.kind === "answer" && ((error instanceof StructuredAnswerError && error.outcome === "refused")
+        || (!hostCallStarted && error instanceof StructuredSendRefusedError))) {
+        const failed = await this.transitionUnlessSettled(effect.operationId, "failed", { reason }, { fromStatuses: ["delivering"] });
+        if (!failed) return { blocked: false, terminated: false };
+        // Nothing was written. While this host still holds the same request its
+        // card opens again, after the refusal, for a corrected answer.
+        try { assertOwner(); } catch { return { blocked: false, terminated: false }; }
+        if (ownsLane() && sameRequest()) host.republishAttention?.(effect.attentionId!);
+        return { blocked: false, terminated: false };
+      }
       if (error instanceof StructuredSendRefusedError || error instanceof StructuredDispatchDeferredError) {
         await this.transitionUnlessSettled(effect.operationId, "failed", { reason });
         return { blocked: false, terminated: false };

@@ -621,7 +621,7 @@ export function runtimeCompactCapability(engine: RuntimeEngine): RuntimeControlC
 
 export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
-  /** When supplied by a card or checkpoint, the journal must see the same request. */
+  /** The request the caller read. A new answer that names none, or another one, is refused. */
   requestBinding?: string | null;
   attentionId: string;
   resolution: unknown;

@@ -514,7 +514,7 @@ function pendingPermissionItems(input: SeatTickCheckInput): SeatTickItem[] {
     if (!request) return "waits on a tool permission request";
     const command = request.command ? ` \`${request.command.replace(/\s+/g, " ").slice(0, 160)}\`` : "";
     const reason = request.reason ? ` (${request.reason.replace(/\s+/g, " ").slice(0, 200)})` : "";
-    return `waits on a ${request.tool} permission request${command}${reason}; answer it with conversation_action permission`;
+    return `waits on a ${request.tool} permission request${command}${reason}; answer it with conversation_action permission, requestId and requestBinding from agent_activity`;
   };
   for (const pipeline of input.pipelines) {
     const activity = pipeline.stageActivity;

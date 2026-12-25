@@ -6274,6 +6274,7 @@ describe.each(["codex", "claude"] as const)("%s structured spawn round trip", (e
       idempotencyKey: `answer_${id}`,
       conversationId: response.conversationId,
       attentionId: "question-one",
+      requestBinding: journal.snapshot().attentions.find((attention) => attention.id === "question-one")?.requestBinding ?? null,
       resolution,
     });
     await kickStructuredDeliveryQueue();
@@ -6346,6 +6347,9 @@ describe.each(["codex", "claude"] as const)("%s structured spawn round trip", (e
     expect(secondKill).toMatchObject({ status: 202, body: { ok: true, structured: true, operationId: secondKillOperationId } });
     await completesWithin(kickStructuredDeliveryQueue(), "structured kill did not complete");
     await waitFor(() => host.releaseCount === 1);
+    // Releasing the host can precede the final journal writes for both kills.
+    await waitFor(() => [killOperationId, secondKillOperationId].every(operationId =>
+      journal.operationResult(operationId)?.receipt.status === "delivered"));
 
     expect(hasStructuredDeliveryHost({ engine, sessionId: id })).toBeFalse();
     expect(registry.snapshot().entries[`${engine}:${id}`]).toMatchObject({

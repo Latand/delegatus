@@ -23,9 +23,10 @@ export interface AnswerDispatch {
   beforeWrite(): void;
 }
 
-/** A callback result that must survive control-executor retries. */
+/** A callback result that must survive control-executor retries. `refused`:
+    the host still owns the open request and wrote nothing, so it can be answered again. */
 export class StructuredAnswerError extends Error {
-  constructor(message: string, readonly outcome: "uncertain" | "unavailable") { super(message); }
+  constructor(message: string, readonly outcome: "uncertain" | "unavailable" | "refused") { super(message); }
 }
 
 export interface InboxBatchPart {

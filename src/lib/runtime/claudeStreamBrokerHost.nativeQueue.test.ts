@@ -844,7 +844,7 @@ test.skipIf(!binary).each([
               await driveUntilReceipt(queue, "enabled-cancel", "interrupted");
             } else {
               journal.executeOperation({ kind: "answer", operationId: "enabled-answer", idempotencyKey: "enabled-answer",
-                conversationId, attentionId: attention!, resolution: mode.endsWith("permission-allow") ? { behavior: "allow" } : { behavior: "deny" } });
+                conversationId, attentionId: attention!, requestBinding: host.agentAttentionBinding(attention!) ?? null, resolution: mode.endsWith("permission-allow") ? { behavior: "allow" } : { behavior: "deny" } });
               await driveUntilReceipt(queue, "enabled-answer", "answered");
             }
           }
@@ -941,7 +941,7 @@ test.skipIf(!binary).each([
             await driveUntilReceipt(queue, "cancel-permission", "interrupted");
           } else {
             journal.executeOperation({ kind: "answer", operationId: "answer-permission", idempotencyKey: "answer-permission",
-              conversationId, attentionId: attention!, resolution: mode.endsWith("permission-allow") ? { behavior: "allow" } : { behavior: "deny" } });
+              conversationId, attentionId: attention!, requestBinding: host.agentAttentionBinding(attention!) ?? null, resolution: mode.endsWith("permission-allow") ? { behavior: "allow" } : { behavior: "deny" } });
             await driveUntilReceipt(queue, "answer-permission", "answered");
           }
         }

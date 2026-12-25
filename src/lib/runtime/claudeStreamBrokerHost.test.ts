@@ -6085,7 +6085,7 @@ describe("ClaudeStreamBrokerHost", () => {
         if (pathway === "permission-answered") {
           const attentionId = `permission-${batch}`;
           journal.executeOperation({ kind: "answer", operationId: `answer-${batch}`, idempotencyKey: `answer-${batch}`,
-            conversationId, attentionId, resolution: { behavior: "allow" } });
+            conversationId, attentionId, requestBinding: host.agentAttentionBinding(attentionId) ?? null, resolution: { behavior: "allow" } });
           await Promise.all([queue.drain(), (async () => {
             await wait(() => child.inputs.some(frame => frame.type === "control_response"
               && (frame.response as { request_id?: string })?.request_id === attentionId));
