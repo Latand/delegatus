@@ -1114,7 +1114,13 @@ test("telegram_bot_send_document publishes its own schema and the text tool's st
 
     const text = listed.tools.find((entry) => entry.name === "telegram_bot_send")!;
     expect(text.inputSchema.properties).not.toHaveProperty("document");
-    expect(text.inputSchema.required?.slice().sort()).toEqual(["chat", "clientRequestId", "text"]);
+    // `text` is optional because format rich_markdown carries `markdown` instead.
+    expect(text.inputSchema.required?.slice().sort()).toEqual(["chat", "clientRequestId"]);
+    const textProperties = text.inputSchema.properties as Record<string, { enum?: string[]; maxItems?: number; items?: { required?: string[] } }>;
+    expect(textProperties.format?.enum).toEqual(["plain", "html", "rich_markdown"]);
+    expect(textProperties.markdown).toBeDefined();
+    expect(textProperties.media?.maxItems).toBe(13);
+    expect(textProperties.media?.items?.required?.slice().sort()).toEqual(["id", "path"]);
 
     const document = { path: "/sandbox/handoff/weekly.md", caption: "Weekly" };
     const called = await client.callTool({ name: "telegram_bot_send_document", arguments: { clientRequestId: "doc-parity", chat: "team-reports", document } });

@@ -41,6 +41,9 @@ import {
   type TelegramBotErrorCode,
   type TelegramBotMemberStatus,
   type TelegramBotMediaInput,
+  type TelegramBotRichMediaInput,
+  RICH_MARKDOWN_MAX_CHARS,
+  RICH_MEDIA_MAX,
   type TelegramBotMessagesAnswer,
   type TelegramBotReceiving,
   type TelegramBotSendAnswer,
@@ -214,6 +217,21 @@ export interface TelegramFileSendInput {
   silent?: unknown;
 }
 
+export interface TelegramRichMarkdownSendInput {
+  conversationId: string | null;
+  clientRequestId: unknown;
+  chat: unknown;
+  markdown?: unknown;
+  media?: unknown;
+  replyToMessageId?: unknown;
+  topicId?: unknown;
+  silent?: unknown;
+}
+
+/** Each photo uploads as a form part named by its media id, beside these parts
+    of the Bot API request and the clone relay's own `message` part. */
+const RICH_RESERVED_IDS: ReadonlySet<string> = new Set(["chat_id", "message_thread_id", "rich_message", "reply_parameters", "disable_notification", "message"]);
+
 const GET_UPDATES_TIMEOUT_S = 50;
 const REPLY_RETRY_TIMEOUT_S = 5;
 const PHOTO_MAX_BYTES = 10_000_000;
@@ -226,12 +244,12 @@ const PHOTO_CAPTION_MAX_CHARS = 1024;
  * in the state directory, a cached QR code in a dot-directory) would be one
  * call from a chat.
  */
-async function photoBlob(filename: string, index: number, roots: readonly string[], environment: DocumentEnvironment): Promise<Blob> {
+async function photoBlob(filename: string, index: number, roots: readonly string[], environment: DocumentEnvironment, field = "images"): Promise<Blob> {
   if (!path.isAbsolute(filename)) throw new TelegramBotError("photo_invalid", `photo ${index + 1} needs an absolute local path`);
   let bytes: Buffer;
   try {
     ({ bytes } = readUnderRoots(filename, roots, environment, PHOTO_MAX_BYTES, undefined,
-      resolved => assertSafeDocumentMetadataAt([{ location: `images[${index}].resolved path`, value: resolved }])));
+      resolved => assertSafeDocumentMetadataAt([{ location: `${field}[${index}].resolved path`, value: resolved }])));
   } catch (error) {
     if (error instanceof TelegramBotError) throw error;
     if (error instanceof DocumentRefusal && (error.code === "document_outside_roots" || error.code === "document_forbidden_path")) {
@@ -1430,7 +1448,7 @@ export class TelegramBotService {
 
   /** One agent send per key at a time in this process. A same-key retry that
       arrives while the first call still runs would otherwise upload again. */
-  async #exclusiveSend<T>(kind: "text" | "media" | "document", conversationId: string | null | undefined, clientRequestId: unknown,
+  async #exclusiveSend<T>(kind: "text" | "media" | "document" | "rich", conversationId: string | null | undefined, clientRequestId: unknown,
     run: () => Promise<T>): Promise<T> {
     const id = typeof clientRequestId === "string" ? clientRequestId.trim() : "";
     if (!id) return run();
@@ -2085,6 +2103,117 @@ export class TelegramBotService {
     await selection.delivery("sent");
     const current = store.chat(chatId);
     return { chat: current?.alias ?? chatId, chatId, messageIds: sent.map((message) => message.messageId), sentAt: now.toISOString(), attributedTo, parts: sent.length, ...selection.fields(), alreadySent: false };
+  }
+
+  /** One Bot API sendRichMessage: Markdown plus up to 13 photos read from
+      under the document roots and uploaded through attach://, referenced in
+      the Markdown as tg://photo?id=<id>. The claim, allowlist, bot fallback,
+      attribution and secret screening are the media send's. Every refusal
+      happens before Telegram is called and settles the claim as failed, so a
+      corrected retry under the same key may send. */
+  async sendRichMarkdown(input: TelegramRichMarkdownSendInput): Promise<TelegramBotSendAnswer> {
+    return this.#exclusiveSend("rich", input.conversationId, input.clientRequestId, () => this.sendRichMarkdownOnce(input));
+  }
+
+  private async sendRichMarkdownOnce(input: TelegramRichMarkdownSendInput): Promise<TelegramBotSendAnswer> {
+    assertSafeDocumentMetadataAt([
+      { location: "chat", value: input.chat }, { location: "conversationId", value: input.conversationId },
+    ]);
+    const clientRequestId = checkedFileSendRequestId(input.clientRequestId);
+    const store = await this.fileSendStore(input);
+    const chat = this.resolveChat(store, input.chat);
+    assertSafeDocumentMetadataAt([{ location: "chat.title", value: chat.title }]);
+    const refusal = postRefusal(chat);
+    if (refusal) throw new TelegramBotError(refusal.code, refusal.reason);
+    if (!clientRequestId) throw new TelegramBotError("bad_request", "clientRequestId is required");
+    const callerKey = input.conversationId ?? "unidentified";
+    const sendCallerKey = `rich:${callerKey}`;
+    const attributedTo: TelegramBotAttribution = input.conversationId ? { conversationId: input.conversationId } : { unidentified: true };
+    const claim = store.claimSend(sendCallerKey, clientRequestId, chat.chatId, this.deps.now(), undefined, { resumeClonePending: true });
+    if (!claim.claimed) {
+      if (claim.row.state === "sent") {
+        const current = store.chat(claim.row.chatId);
+        return { chat: current?.alias ?? claim.row.chatId, chatId: claim.row.chatId, messageIds: claim.row.messageIds, sentAt: claim.row.sentAt ?? this.deps.now().toISOString(), attributedTo, parts: claim.row.parts, ...this.receiptFields(claim.row), alreadySent: true };
+      }
+      throw new TelegramBotError("send_uncertain", unsettledPendingText("rich message send"), { refusals: publicRefusals(claim.row.attempts) });
+    }
+
+    let markdown: string;
+    let images: Array<{ id: string; blob: Blob }>;
+    try {
+      if (typeof input.markdown !== "string" || input.markdown.trim() === "") throw new TelegramBotError("text_empty", "markdown is empty");
+      markdown = input.markdown;
+      if ([...markdown].length > RICH_MARKDOWN_MAX_CHARS) throw new TelegramBotError("text_too_long", `markdown is limited to ${RICH_MARKDOWN_MAX_CHARS} characters`);
+      const media = input.media === undefined ? [] : input.media;
+      if (!Array.isArray(media) || media.length > RICH_MEDIA_MAX) throw new TelegramBotError("photo_invalid", `a rich message carries at most ${RICH_MEDIA_MAX} photos`);
+      // Screened before any refusal below quotes an id back to the caller.
+      const entries = media.map(item => (item ?? {}) as Partial<TelegramBotRichMediaInput>);
+      assertSafeDocumentMetadataAt([
+        { location: "markdown", value: markdown },
+        ...entries.flatMap((entry, index) => [{ location: `media[${index}].id`, value: entry.id }, { location: `media[${index}].path`, value: entry.path }]),
+      ]);
+      const ids = new Set<string>();
+      for (const [index, { id, path: filename }] of entries.entries()) {
+        if (typeof id !== "string" || !/^[A-Za-z0-9_]{1,32}$/.test(id) || typeof filename !== "string")
+          throw new TelegramBotError("photo_invalid", `media ${index + 1} needs an id of 1–32 letters, digits or underscores and a path`);
+        if (RICH_RESERVED_IDS.has(id)) throw new TelegramBotError("photo_invalid", `media id ${id} is a name the upload itself uses; choose another id`);
+        if (ids.has(id)) throw new TelegramBotError("photo_invalid", `media id ${id} is used twice`);
+        ids.add(id);
+      }
+      // Each referenced id needs its upload, and each upload a reference.
+      const referenced = new Set([...markdown.matchAll(/tg:\/\/photo\?id=([A-Za-z0-9_-]+)/g)].map(match => match[1]!));
+      const unknown = [...referenced].filter(id => !ids.has(id));
+      if (unknown.length) throw new TelegramBotError("photo_invalid", `the markdown references photo ids with no media entry: ${unknown.join(", ")}`);
+      const unused = [...ids].filter(id => !referenced.has(id));
+      if (unused.length) throw new TelegramBotError("photo_invalid", `media ids the markdown never references: ${unused.join(", ")}`);
+      const roots = this.documentRoots(store).roots;
+      const environment = this.deps.documentEnvironment();
+      images = [];
+      for (const [index, item] of (media as TelegramBotRichMediaInput[]).entries()) {
+        images.push({ id: item.id, blob: await photoBlob(item.path, index, roots, environment, "media") });
+      }
+    } catch (error) {
+      if (resumeAuthority(claim).resumeClone) throw resumeLoadRefusal(error);
+      store.failSend(sendCallerKey, clientRequestId, error instanceof TelegramBotError ? error.code : "photo_invalid", []);
+      throw error;
+    }
+
+    const selection = this.selection(chat, sendCallerKey, clientRequestId, images.length ? "canSendPhotos" : "canPost", resumeAuthority(claim));
+    const transport = selection.transport;
+    const replyTo = typeof input.replyToMessageId === "number" && Number.isSafeInteger(input.replyToMessageId) && input.replyToMessageId > 0 ? input.replyToMessageId : null;
+    const topicId = typeof input.topicId === "number" && Number.isSafeInteger(input.topicId) && input.topicId > 0 ? input.topicId : null;
+    const params: Record<string, unknown> = {
+      chat_id: Number(chat.chatId),
+      ...richMessageParams({ markdown, images }, topicId),
+      ...(replyTo !== null ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+      ...(input.silent === true ? { disable_notification: true } : {}),
+    };
+    let chatId = chat.chatId;
+    const publication = this.publicationMetadata(null, "agent", `${sendCallerKey}:${clientRequestId}`, input.conversationId, replyTo);
+    let result = await transport.call<TgSent>("sendRichMessage", params);
+    if (!result.ok && result.migrateToChatId) {
+      store.migrateChat(chatId, result.migrateToChatId);
+      chatId = result.migrateToChatId;
+      selection.migrate(chatId);
+      result = await transport.call<TgSent>("sendRichMessage", { ...params, chat_id: Number(chatId) });
+    }
+    if (!result.ok) {
+      if (result.kind === "timed_out" || result.kind === "network_failed") throw new TelegramBotError("send_uncertain", cloneOutcomeText(result) ?? "Telegram did not confirm the rich message send, so it may already be posted; retry only with the same clientRequestId", { refusals: selection.fields().refusals });
+      const error = sendFailure(result);
+      store.failSend(sendCallerKey, clientRequestId, error.code, []);
+      throw new TelegramBotError(error.code, error.message, { ...error.extra, refusals: selection.fields().refusals });
+    }
+    const message = result.result;
+    if (!message || typeof message !== "object" || !Number.isSafeInteger(message.message_id) || !Number.isSafeInteger(message.date)) {
+      throw new TelegramBotError("send_uncertain", "Telegram returned an incomplete rich message receipt, so the send may already be posted", { refusals: selection.fields().refusals });
+    }
+    await this.publishConfirmed(selection.botId, message, chatId, topicId, message.text ?? markdown, { ...publication, target: selection.target });
+    const now = this.deps.now();
+    const sent = [{ messageId: message.message_id, date: message.date, text: markdown, replyToMessageId: replyTo, topicId }];
+    store.completeSend({ callerKey: sendCallerKey, clientRequestId, chatId, conversationId: input.conversationId, sent, now });
+    await selection.delivery("sent");
+    const current = store.chat(chatId);
+    return { chat: current?.alias ?? chatId, chatId, messageIds: [message.message_id], sentAt: now.toISOString(), attributedTo, parts: 1, ...selection.fields(), alreadySent: false };
   }
 
   /** One file as a Telegram document or streaming video, under the text send's claim and
