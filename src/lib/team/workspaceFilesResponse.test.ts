@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
+import { timedFiles } from "@/lib/filesTiming";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 
 import type { FilesResponse } from "@/lib/types";
@@ -278,6 +279,30 @@ test("a reader joining another session's projection keeps its own answer when th
   const again = await respond(request("second"), scope, after);
   expect(again.status).toBe(200);
   expect((await again.json()).projectDisplayNames).toEqual({ alpha: "a".repeat(2048) });
+});
+
+test("only the final member body reports its bytes and encoding times", async () => {
+  const scope = scopeFor(["alpha"]);
+  const respond = createWorkspaceFilesResponder(async (_, __, timing) => {
+    timing!.bytes = 99999;
+    timing!.saved = true;
+    return Response.json(board, { headers: { etag: '"source"' } });
+  }, () => scope);
+  const logs: string[] = [];
+  const read = timedFiles((req, timing) => {
+    timing!.caller = "member";
+    return respond(req, scope, after, timing);
+  }, { enqueue: line => logs.push(line), dropped: () => 0 });
+  const reply = await read(new Request("http://localhost/api/files?project=private", { headers: { "accept-encoding": "gzip" } }));
+  expect(logs).toHaveLength(0);
+  const answer = await sent(reply);
+  expect(answer.encoding).toBe("gzip");
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).not.toMatch(/private|alpha|source|foreign/);
+  expect(JSON.parse(logs[0]!.slice("[files timing] ".length))).toMatchObject({
+    caller: "member", saved: false, summary: false, bytes: answer.bytes.length, status: 200,
+    assembleMs: expect.any(Number), jsonMs: expect.any(Number), gzipMs: expect.any(Number), bodyMs: expect.any(Number),
+  });
 });
 
 test("a member's bytes never answer another scope that reads the same source", async () => {

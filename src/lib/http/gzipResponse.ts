@@ -43,20 +43,38 @@ function pendingBodies(): Map<string, Pending> {
    one of them, where 64 KB pieces had dozens. */
 const PIECE_BYTES = 1024 * 1024;
 
+type Handover = (bytes: number, cancelled: boolean) => void;
+const streams = new WeakMap<ReadableStream, { done?: Handover }>();
+
+/** Observe only the final route body. Internal reads and discarded projections
+ * also use byteStream. Never wrap, pull or lock a stream for diagnostics. */
+export function observeByteStream(stream: ReadableStream | null, done: Handover): boolean {
+  const state = stream && streams.get(stream);
+  if (!state) return false;
+  state.done = done;
+  return true;
+}
+
 /** The bytes in pieces, chosen when the first one is asked for. */
 export function byteStream(bytes: () => Uint8Array, cancelled?: () => void): ReadableStream<Uint8Array> {
   let body: Uint8Array | undefined, offset = 0;
-  return new ReadableStream<Uint8Array>({
+  const state: { done?: Handover } = {};
+  const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (offset) await new Promise<void>((resolve) => { setImmediate(resolve); });
       body ??= bytes();
       const end = Math.min(offset + PIECE_BYTES, body.byteLength);
       if (end > offset) controller.enqueue(body.subarray(offset, end));
       offset = end;
-      if (offset === body.byteLength) controller.close();
+      if (offset === body.byteLength) {
+        controller.close();
+        state.done?.(offset, false);
+      }
     },
-    cancel() { cancelled?.(); },
+    cancel() { cancelled?.(); state.done?.(offset, true); },
   }, { highWaterMark: 0 });
+  streams.set(stream, state);
+  return stream;
 }
 
 /** Answer `gzip` under exactly one gzip layer, or `plain` where the encoding cannot be named. */

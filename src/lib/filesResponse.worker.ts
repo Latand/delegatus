@@ -213,7 +213,12 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   /* Every reader of this body gets these bytes, so the Viewer compresses no
      board. They are made on the zlib pool while the files below are written.
      A body the parent already holds keeps the bytes made for it. */
-  const compressing = summary && certified?.etag !== etag ? gzipBody(body) : undefined;
+  const compressionStart = performance.now();
+  let gzipMs: string | undefined;
+  const compressing = summary && certified?.etag !== etag ? gzipBody(body).then(bytes => {
+    gzipMs = (performance.now() - compressionStart).toFixed(1);
+    return bytes;
+  }) : undefined;
   compressing?.catch(() => undefined); // awaited below, after work that may throw first
   const bodyFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, body);
   let delta: Record<string, string> = {};
@@ -247,6 +252,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   return {
     bodyFile,
     ...(gzipFile ? { gzipFile } : {}),
+    ...(gzipMs ? { gzipMs } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
     livenessJson: JSON.stringify(liveness),
     contentType: response.headers.get("content-type") ?? "application/json",

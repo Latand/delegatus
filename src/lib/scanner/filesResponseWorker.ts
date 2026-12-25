@@ -38,6 +38,7 @@ export type FilesResponseRepresentation = {
   body: string;
   /** The same body as gzip. Absent when the build repeated the parent's base. */
   gzip?: Uint8Array;
+  gzipMs?: string;
   contentType: string;
   etag: string;
   timing: string;
@@ -118,6 +119,7 @@ function representation(value: unknown): FilesResponseWorkerWireRepresentation |
   if (!record(value)
     || typeof value.bodyFile !== "string"
     || (value.gzipFile !== undefined && typeof value.gzipFile !== "string")
+    || (value.gzipMs !== undefined && typeof value.gzipMs !== "string")
     || typeof value.contentType !== "string"
     || typeof value.etag !== "string"
     || typeof value.timing !== "string"

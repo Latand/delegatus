@@ -156,6 +156,10 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   let profiler: ReturnType<typeof createLoopProfiler> | undefined;
   let sampledAt = last;
   const samples: MemorySample[] = [];
+  // Request readers share the first poll, so a pause already in progress
+  // at dispatch is clipped at dispatch. No history or active request list.
+  let paused = 0, poll: { paused: boolean } | undefined;
+  const gapLimit = () => process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500;
   let gapCount = 0, gapTotalMs = 0, maxGapMs = 0, omittedLabels = 0, droppedOperations = 0;
   const gapLabels = new Set<ViewerOperation>();
   const gapSites = new Set<string>();
@@ -178,9 +182,13 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const gapMs = Math.max(0, at - last - intervalMs);
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
-    const sizes = gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)
+    const late = gapMs > gapLimit();
+    if (poll) poll.paused = late;
+    poll = undefined;
+    if (late) paused += gapMs;
+    const sizes = late
       || at - sampledAt >= LOOP_MEMORY_RETENTION.intervalMs ? loopCacheSizes(heapSignals.memoryUsage().heapUsed) : undefined;
-    if (gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)) {
+    if (late) {
       const named = new Map<ViewerOperation, { name: ViewerOperation; durationMs: number; completed: boolean; count: number }>();
       for (const op of [...completed, ...active]) {
         if ((op.end ?? at) < last) continue;
@@ -334,6 +342,18 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     timer.unref();
   }
   return {
+    pauseReader() {
+      if (!timer) return () => null;
+      const start = now(), before = paused, deadline = last + intervalMs;
+      const first = poll ??= { paused: false };
+      return () => {
+        if (!timer) return null;
+        // A synchronous response can finish before the overdue tick runs.
+        const pending = now() - last - intervalMs;
+        const prefix = first.paused || (first === poll && pending > gapLimit()) ? Math.max(0, start - deadline) : 0;
+        return Math.max(0, paused - before + (pending > gapLimit() ? pending : 0) - prefix);
+      };
+    },
     pendingOperations() {
       const at = now();
       const byName = new Map<string, { name: string; count: number; oldestAgeMs: number }>();

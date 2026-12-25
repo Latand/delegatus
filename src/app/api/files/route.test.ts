@@ -1,3 +1,4 @@
+import { timedFiles } from "@/lib/filesTiming";
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
@@ -5405,11 +5406,41 @@ describe("a cold scope the projection queue refuses", () => {
     await stopTestWorker();
   });
 
+  function measuredRead() {
+    const lines: string[] = [];
+    const read = timedFiles((req, timing) => GET(req, undefined, timing), {
+      enqueue: line => lines.push(line), dropped: () => 0,
+    });
+    return { read, result: () => {
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain("cold-one");
+      return JSON.parse(lines[0]!.slice("[files timing] ".length));
+    } };
+  }
+
+  test("a queued projection charges its reader once and leaves old build times off a 304", async () => {
+    holdQueue({ maxDepth: 4 });
+    const first = measuredRead(), repeat = measuredRead();
+    const url = pinnedUrl("/sessions/cold-one.jsonl");
+    const pending = request(first.read(new Request(url)));
+    await queued(2);
+    clock += 17;
+    await releaseQueue();
+    const response = await pending;
+    const bytes = (await response.arrayBuffer()).byteLength;
+    expect(first.result()).toMatchObject({ status: 200, bytes, saved: false, queueMs: 17,
+      storesMs: expect.any(Number), assembleMs: expect.any(Number), jsonMs: expect.any(Number), gzipMs: expect.any(Number) });
+    const again = await repeat.read(new Request(url, { headers: { "if-none-match": response.headers.get("etag")! } }));
+    expect(again.status).toBe(304);
+    expect(repeat.result()).toMatchObject({ status: 304, saved: true, bytes: 0, queueMs: null, assembleMs: null, jsonMs: null, gzipMs: null });
+  });
+
   test("expires into a controlled 503 with no rows", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
     holdQueue({ maxDepth: 4 });
     try {
-      const reply = request(GET(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
+      const { read, result } = measuredRead();
+      const reply = request(read(new Request(pinnedUrl("/sessions/cold-one.jsonl"))));
       await queued(2);
       expireWaiting();
       const response = await reply;
@@ -5420,6 +5451,7 @@ describe("a cold scope the projection queue refuses", () => {
       expect(response.headers.get("server-timing")).toContain("files-worker-queue");
       const body = await response.json() as Record<string, unknown>;
       expect(body).toEqual({ error: "files projection unavailable", code: "files_projection_unavailable", reason: "expired" });
+      expect(result()).toMatchObject({ status: 503, queueMs: HELD_QUEUE_WAIT_MS + 1, bytes: Buffer.byteLength(JSON.stringify(body)) });
       const line = warn.mock.calls.map((call) => String(call[0])).find((text) => text.startsWith("[files projection]"));
       expect(line).toContain("expired for a scope with nothing to serve");
       expect(line).toContain("pinned yes, summary yes, agent no");
