@@ -394,8 +394,10 @@ for (const storage of ["settled", "archived"]) {
       teammate = launch(true);
       owner = launch(false);
       // Older versions stored the installation's connector list even on a member's receipt.
-      expect(db.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.launchProfile.mcpServers',
-        json_array('viewer','telegram')) WHERE collection='receipts' AND row_key=?`, [teammate]).changes).toBe(1);
+      const updated = db.query(`UPDATE registry_rows SET value_json=json_set(value_json,'$.launchProfile.mcpServers',
+        json_array('viewer','telegram')) WHERE collection='receipts' AND row_key=?
+        RETURNING value_json->'$.launchProfile.mcpServers' AS servers`).get(teammate);
+      expect(updated).toEqual({ servers: JSON.stringify(selected) });
       if (storage === "archived") writer.archiveInactiveRows();
       for (const id of [teammate, owner]) {
         const archived = db.query("SELECT 1 FROM registry_cold WHERE collection='receipts' AND row_key=?").get(id);
