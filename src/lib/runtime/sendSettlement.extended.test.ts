@@ -2955,6 +2955,10 @@ test("a five-week switching-account hold closes without a receipt reader and sta
         origin: { kind: "agent", role: "orchestrator", conversationId: sender.conversationId } });
     setSystemTime();
     expect(held.state).toBe("held");
+    const snapshot = active.registry.snapshot();
+    const migration = snapshot.conversations[active.conversationId]!.migration!;
+    const { heldSwitchReason } = await import("./sendSettlement");
+    expect(heldSwitchReason(snapshot, { ...held, fencedBy: "another-operation" })).toBeUndefined();
     const { settlementDeadlineForRow } = await import("./sendSettlement");
     expect(settlementDeadlineForRow(active.registry, { delivery: held })?.deadlineAt).toBe(new Date(accepted + SETTLEMENT_WINDOW_MS).toISOString());
     const now = () => Date.parse("2026-11-17T12:00:00Z");
@@ -2967,7 +2971,8 @@ test("a five-week switching-account hold closes without a receipt reader and sta
     const reopened = new AgentRegistry(active.registryPath, undefined, undefined, { sqliteMode: "sqlite" });
     try {
       expect(sendReceiptFor(reopened.deliverySnapshotForOperation(held.command.operationId), held.command.operationId))
-        .toMatchObject({ state: "failed", resend: "safe", primaryFailure: { reason: expect.stringContaining("account switch") } });
+        .toMatchObject({ state: "failed", resend: "safe", primaryFailure: { reason: expect.stringContaining(
+          `Operation ${migration.operationId} to ${migration.targetId}, phase ${migration.phase} since ${migration.startedAt ?? migration.updatedAt}`) } });
       expect(reopened.beginDeliveryAttempt(held.id, active.generationId)).toBeNull();
     } finally { reopened.close(); }
   } finally { active.close(); }

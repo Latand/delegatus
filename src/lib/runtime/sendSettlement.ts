@@ -444,6 +444,13 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
   };
 }
 
+export function heldSwitchReason(file: RegistryFile, row: HeldDelivery): string | undefined {
+  const migration = file.conversations[resolveConversationAlias(file, row.conversationId)]?.migration;
+  if (row.state !== "held" || !migration || row.fencedBy !== migration.operationId) return undefined;
+  return `Not delivered. An account switch blocked the send (${heldWaitReason(file, row)}). `
+    + `Operation ${migration.operationId} to ${migration.targetId}, phase ${migration.phase} since ${migration.startedAt ?? migration.updatedAt}.`;
+}
+
 /**
  * What a held send is waiting on, as a reason code the composer translates.
  *
@@ -1578,11 +1585,8 @@ async function settleSendReceipt(
         registry.recordDeliveryOutcome(row.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
         return true;
       }
-      const migration = current.conversations[resolveConversationAlias(current, row.conversationId)]?.migration;
-      const switchHeld = row.state === "held" && migration && row.fencedBy === migration.operationId;
-      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, switchHeld ? {
-        status: "failed", reason: `Not delivered. An account switch blocked the send (${heldWaitReason(current, row)}).`,
-      } : undefined);
+      const reason = heldSwitchReason(current, row);
+      registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost", null, reason ? { status: "failed", reason } : undefined);
       return true;
     });
     ports.assertActive?.();
