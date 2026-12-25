@@ -17,7 +17,8 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "updater-fixture-"));
   const origin = join(root, "origin");
   const cwd = join(root, "build");
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key];
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" }).trim();
   const write = (file: string, text: string) => {
     const path = join(root, file);
