@@ -351,6 +351,49 @@ function resendGuidance(
     : { duplicateRisk: true, resend: "verify-first" };
 }
 
+// These commands can only settle delivered on the turn in the persisted
+// command. Batch identities and replacement turns have different semantics.
+function boundInputTurn(file: RegistryFile, operationId: string): string | undefined {
+  const owner = file.deliveryOperationOwners[operationId];
+  const command = owner?.command;
+  if (!command?.turnId || command.operationId !== operationId
+    || file.conversations[owner.conversationId]?.engine !== "codex") return;
+  if (command.kind === "inject" || command.kind === "steer" || command.policy === "steer-if-active") return command.turnId;
+}
+
+export function matchesInputReceipt(target: string, projected: SendReceipt, result: RuntimeOperationResult | null): boolean {
+  const receipt = result?.receipt;
+  return !!receipt && result?.operationId === projected.operationId
+    && receipt.operationId === projected.operationId && receipt.idempotencyKey === projected.clientMessageId
+    && receipt.conversationId === projected.conversationId && receipt.kind === projected.kind
+    && receipt.status !== "turn-started" && receipt.turnId === target;
+}
+
+/**
+ * Whether a delivered journal receipt may settle an operation in the registry.
+ * Targeted Codex input (an injection, a steer) is delivered only on the turn
+ * its persisted command named, under its own key and kind, so a receipt for
+ * another turn, another key or another kind, or one that only says the turn
+ * started, settles nothing. The retry leaf the journal answers from carries
+ * the original operation as its presentation identity and passes. Operations
+ * with no bound turn are unaffected.
+ */
+export function deliveredReceiptMatchesBoundInput(
+  file: RegistryFile,
+  operationId: string,
+  result: Pick<RuntimeOperationResult, "operationId" | "receipt">,
+): boolean {
+  const target = boundInputTurn(file, operationId);
+  if (!target) return true;
+  const owner = file.deliveryOperationOwners[operationId];
+  const receipt = result.receipt;
+  return !!owner && receipt.operationId === result.operationId
+    && (receipt.operationId === operationId || receipt.presentationOperationId === operationId)
+    && receipt.idempotencyKey === owner.clientMessageId
+    && receipt.kind === owner.command.kind
+    && receipt.status !== "turn-started" && receipt.turnId === target;
+}
+
 /**
  * What became of one operation id, from the durable delivery record.
  *
@@ -386,13 +429,14 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
       ? delivery.state
       : owner?.terminalState ?? null;
   if (terminalState === "delivered") {
+    const turnId = boundInputTurn(file, operationId) ?? owner?.batchId;
     return {
       operationId,
       kind,
       conversationId,
       clientMessageId,
       state: "delivered",
-      ...(owner?.batchId ? { turnId: owner.batchId } : {}),
+      ...(turnId ? { turnId } : {}),
       reason: null,
       acceptedAt,
       settledAt: attempt ? attempt.settledAt : delivery?.deliveredAt ?? owner?.settledAt ?? null,
@@ -426,11 +470,13 @@ export function sendReceiptFor(file: RegistryFile, operationId: string): SendRec
       ...closedAsField(owner),
     };
   }
+  const target = boundInputTurn(file, operationId);
   return {
     operationId,
     kind,
     conversationId,
     clientMessageId,
+    ...(target ? { turnId: target } : {}),
     state: "in-flight",
     reason: delivery?.state === "held"
       ? heldWaitReason(file, delivery)
@@ -1513,6 +1559,12 @@ async function settleSendReceipt(
   const receipt = journal.readable ? journal.value?.receipt ?? null : null;
   const status = receipt?.status ?? null;
   const verdict = journalVerdict(status, receipt?.reason, receipt?.primaryFailure);
+  if (verdict?.state === "delivered") {
+    const target = boundInputTurn(snapshot, operationId);
+    if (target && !matchesInputReceipt(target, projected, journal.readable ? journal.value : null)) {
+      return projected;
+    }
+  }
   if (verdict) return settleProjection(registry, operationId, projected, verdict, "delivery-journal", deliveryRouteOf(receipt), ports.assertActive);
 
   const file = registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true });
@@ -1888,14 +1940,14 @@ export type OriginalSendEvidence =
  * send, this only looks at it.
  */
 async function projectCurrentSend(
+  snapshot: RegistryFile,
   projected: SendReceipt,
   operationId: string,
   ports: SendSettlementPorts,
 ): Promise<Evidence<SendReceipt>> {
-  const registry = ports.registry ?? agentRegistry();
   const confirmed = projected.state !== "delivered" && projected.reason !== SEND_DISCARDED_REASON
     && (projected.state === "in-flight" || projected.duplicateRisk)
-    ? await readConfirmedSendEvidence(registry.readOnlySnapshot(), operationId) : null;
+    ? await readConfirmedSendEvidence(snapshot, operationId) : null;
   if (confirmed) {
     const client = ports.client === undefined ? runtimeHostClient() : ports.client;
     if (!client) return unreadableEvidence("runtime host socket is unavailable for canonical delivery arbitration");
@@ -1917,7 +1969,7 @@ async function projectCurrentSend(
         evidence: "delivery-journal",
       } };
     }
-    const owner = registry.readOnlySnapshot().deliveryOperationOwners[operationId];
+    const owner = snapshot.deliveryOperationOwners[operationId];
     return { readable: true, value: { ...projected, state: "delivered", reason: null,
       ...(owner?.batchId ? { turnId: owner.batchId } : {}),
       ...routeFields(arbitration.value?.route),
@@ -1935,8 +1987,13 @@ async function projectCurrentSend(
   const verdict = journalVerdict(receipt?.status ?? null, receipt?.reason, receipt?.primaryFailure);
   if (!verdict) return { readable: true, value: { ...projected, evidence: "delivery-journal", ...routeFields(receipt) } };
   if (verdict.state === "delivered") {
+    const target = boundInputTurn(snapshot, operationId);
+    if (target && !matchesInputReceipt(target, projected, journal.value)) {
+      return unreadableEvidence("delivery receipt identity is unverified");
+    }
+    const turnId = target ?? snapshot.deliveryOperationOwners[operationId]?.batchId;
     return { readable: true, value: { ...projected, state: "delivered", reason: null,
-      ...(registry.readOnlySnapshot().deliveryOperationOwners[operationId]?.batchId ? { turnId: registry.readOnlySnapshot().deliveryOperationOwners[operationId]!.batchId } : {}), duplicateRisk: false, resend: "not-needed", evidence: "delivery-journal", ...routeFields(receipt) } };
+      ...(turnId ? { turnId } : {}), duplicateRisk: false, resend: "not-needed", evidence: "delivery-journal", ...routeFields(receipt) } };
   }
   return {
     readable: true,
@@ -1961,6 +2018,6 @@ export async function resolveOriginalSend(
   if (!snapshot.readable) return { kind: "unreadable", reason: snapshot.reason };
   const found = lookupOriginalSend(snapshot.value, binding);
   if (found.kind !== "found") return found;
-  const current = await projectCurrentSend(found.receipt, found.operationId, ports);
+  const current = await projectCurrentSend(snapshot.value, found.receipt, found.operationId, ports);
   return { ...found, current };
 }

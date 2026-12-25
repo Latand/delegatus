@@ -20,7 +20,7 @@ import { writeProfile } from "./runtimeProfile";
 import { adoptComposerState, appendComposerDraft, ConversationComposer } from "./ConversationComposer";
 import { CONTEXT_AUTO_STORAGE_KEY } from "./composerContextMode";
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
-import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
+import { enqueueOutbox, readOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
 
 /**
@@ -278,8 +278,8 @@ const file = {
   waitingInput: null,
 } as FileEntry;
 
-async function mount(): Promise<{ host: HTMLElement; root: Root }> {
-  globalThis.fetch = (async (input: string) => {
+async function mount(transport?: typeof fetch): Promise<{ host: HTMLElement; root: Root }> {
+  globalThis.fetch = transport ?? (async (input: string) => {
     return new Promise(() => {}) as unknown as Response;
   }) as unknown as typeof fetch;
   const host = document.createElement("div");
@@ -418,11 +418,12 @@ test("the existing submissions keep their meanings beside the new action", async
   const { host, root } = await mount();
   await type(host, "answer me");
 
-  /* Enter still sends, and a send still interrupts the running turn. */
+  /* Enter preserves the draft until a deliberate action. */
   await settle(() => press(textarea(host), "Enter"));
   await settle(() => {});
-  expect(sends).toHaveLength(1);
-  expect(sends[0]).toMatchObject({ policy: "interrupt-active" });
+  expect(sends).toEqual([]);
+  expect(textarea(host).value).toBe("answer me");
+  expect(readOutbox(CARD)).toHaveLength(0);
   expect(injections).toEqual([]);
 
   /* Alt+Enter still hands the draft to Codex's own queue. */
@@ -522,7 +523,7 @@ test("a refusal gives the draft back instead of reporting success", async () => 
 });
 
 test.each([
-  { reason: "stale-turn", message: "the delivery key was stale" },
+  { reason: "stale-turn", message: "The turn changed or its identity is unavailable" },
   { reason: "stale-generation", message: "the delivery key was stale" },
   { reason: "live-context-not-acknowledged", message: "The current turn could not confirm context delivery. Your draft is back." },
 ])("a writer refusal ($reason) restores the context draft and attachment", async ({ reason, message }) => {
@@ -560,9 +561,9 @@ test("every way to send stays reachable: the menu scrolls instead of overflowing
   const menu = host.ownerDocument.querySelector('[data-testid="composer-more-actions-menu"]') as HTMLElement;
   expect(menu).toBeTruthy();
   const items = [...menu.querySelectorAll('[role="menuitem"]')];
-  /* Queue, inject, steer and quick-ack, the most a Codex conversation offers, after the agent's own actions. */
+  /* Queue, inject, steer, replace and quick-ack, the most a Codex conversation offers, after the agent's own actions. */
   const labels = items.map((item) => item.textContent ?? "");
-  for (const key of ["queue.queueMessage", "inject.action", "queue.steerMessage", "composer.quickAckLabel"] as const) expect(labels.some((label) => label.includes(translate("en", key)))).toBe(true);
+  for (const key of ["queue.queueMessage", "inject.action", "queue.steerMessage", "queue.interruptResendMessage", "composer.quickAckLabel"] as const) expect(labels.some((label) => label.includes(translate("en", key)))).toBe(true);
   /* Bounded and scrollable, so the head of the list cannot be pushed past the
      top of a short viewport with no way to reach it. */
   expect(menu.style.maxHeight).toContain("100dvh");
@@ -603,7 +604,7 @@ function injectionReceipt(status: "queued" | "delivered" | "failed", revision = 
   const request = injections[0]!;
   return { conversationId: CARD, idempotencyKey: String(request.idempotencyKey),
     operationId: String(injectAnswer.operationId ?? "inject-1"), kind: "inject" as const,
-    status, revision, at: new Date().toISOString() };
+    turnId: request.turnId as string | null, status, revision, at: "2026-09-28T10:00:00.000Z" };
 }
 async function confirmInjection(root: Root): Promise<void> {
   durableReceipts = [injectionReceipt("delivered")];
@@ -642,6 +643,7 @@ test("a document already on its way into the context cannot be submitted again w
 
   await settle(() => releaseInjection?.());
   expect(host.textContent).toContain("design-notes.md");
+  turn = "idle";
   await confirmInjection(root);
   /* Delivered: the document left with the injection, so the fence lifts and
      the typed message sends on its own. */
@@ -670,9 +672,13 @@ test.each([
   await stageFile(host, "later.md", "later");
 
   await settle(() => releaseInjection?.());
+  expect(textarea(host).value).toBe("");
+  const original = readOutbox(CARD).find(entry => entry.intent === "context")!;
+  expect(original.state).toBe("failed");
+  await settle(() => messageRowRecovery(CARD)!.editContext!(original.id));
   expect(textarea(host).value).toBe("read the notes");
-  expect(readOutbox(CARD).filter((entry) => entry.intent === "context")).toEqual([]);
-  expect(host.textContent ?? "").toContain(answer.error);
+  turn = "idle";
+  await settle(() => root.render(<ConversationComposer file={{ ...file }} />));
   expect(host.textContent).toContain("design-notes.md");
   expect(host.textContent).toContain("later.md");
 
@@ -796,6 +802,9 @@ test.each([
     expect(sessionStorage.getItem(`llvDraftFiles:${CARD}`)).not.toContain("design-notes.md");
   } else {
     expect(host.textContent).toContain("design-notes.md");
+    expect(textarea(host).value).toBe("");
+    expect(readOutbox(CARD)).toMatchObject([{ state: "failed", text: "read the notes" }]);
+    await settle(() => messageRowRecovery(CARD)!.editContext!(String(injections[0]!.idempotencyKey)));
     expect(textarea(host).value).toBe("read the notes");
     expect(readOutbox(CARD).filter(entry => entry.intent === "context")).toEqual([]);
   }
@@ -885,7 +894,7 @@ function holdComposerPayloadLocks(): { release: () => void; restore: () => void 
 }
 
 test("Add to context sends nothing while an ordinary send is still saving the same document", async () => {
-  turn = "running";
+  turn = "idle";
   const held = holdComposerPayloadLocks();
   try {
     const { host, root } = await mount();
@@ -1020,7 +1029,11 @@ test("a context request that never reached the server returns its words and send
     admissionAnswer = { outcome: "not-executed" };
     await settle(() => messageRowRecovery(CARD)!.check(key));
     expect(admissionLookups).toEqual([{ conversationId: CARD, key }]);
-    expect(textarea(host).value).toBe("later words\n\nread the notes");
+    expect(textarea(host).value).toBe("later words");
+    expect(readOutbox(CARD)).toMatchObject([{ state: "failed", text: "read the notes" }]);
+    await type(host, "");
+    await settle(() => messageRowRecovery(CARD)!.editContext!(key));
+    expect(textarea(host).value).toBe("read the notes");
     expect(host.textContent).toContain("design-notes.md");
     expect(sessionStorage.getItem(`llvContextDocumentFences:${CARD}`)).toBeNull();
     expect(readOutbox(CARD).filter(entry => entry.intent === "context")).toEqual([]);
@@ -1044,7 +1057,7 @@ test("a context admission lookup holds its documents until the original operatio
     await settle(() => messageRowRecovery(CARD)!.check(key));
     expect(admissionLookups).toEqual([{ conversationId: CARD, key }]);
     expect(readOutbox(CARD)[0]).toMatchObject({ id: key, operationId: "inject-found", state: "delivering" });
-    expect(readOutbox(CARD)[0]!.deliveryUncertain).toBeUndefined();
+    expect(readOutbox(CARD)[0]!.deliveryUncertain).toBe(true);
     expect(sessionStorage.getItem(`llvContextDocumentFences:${CARD}`)).not.toBeNull();
     await type(host, "later words");
     await settle(() => press(textarea(host), "Enter"));
@@ -1296,6 +1309,8 @@ test.each([false, true])("an unwritten document fence follows identity adoption 
     await openSendMenu(host);
     await settle(() => menuAction(host, "Add to context")!.click());
     expect(sessionStorage.getItem(`llvContextDocumentFences:${file.path}`)).toBeNull();
+    expect(injections).toHaveLength(0);
+    expect(textarea(host).value).toBe("read the notes");
     if (!quotaRemains) Object.assign(globalThis, { sessionStorage: originalStorage });
     observed = {};
     await settle(() => root.render(<ConversationComposer file={{ ...file }} />));
@@ -1303,8 +1318,13 @@ test.each([false, true])("an unwritten document fence follows identity adoption 
     await stageFile(host, "renamed-notes.md", "# notes\n");
     await openSendMenu(host);
     await settle(() => menuAction(host, "Add to context")!.click());
-    expect(injections).toHaveLength(1);
     Object.assign(globalThis, { sessionStorage: originalStorage });
+    if (quotaRemains) {
+      expect(injections).toHaveLength(0);
+      expect(host.textContent).toContain("renamed-notes.md");
+      return;
+    }
+    expect(injections).toHaveLength(1);
     const key = String(injections[0]!.idempotencyKey);
     durableReceipts = [{ conversationId: CARD, idempotencyKey: key, operationId: "inject-observed",
       kind: "inject", status: "delivered", revision: 2, at: new Date().toISOString() }];
@@ -1325,13 +1345,15 @@ test("a proven context refusal preserves words typed while the answer was pendin
     await stageFile(host, "design-notes.md", "# notes\n");
     await openSendMenu(host);
     await settle(() => menuAction(host, "Add to context")!.click());
-    await type(host, "later words");
+    await type(host, "later words  ");
+    textarea(host).setSelectionRange(2, 5);
     await settle(() => releaseInjection?.());
-    expect(textarea(host).value).toBe("later words\n\noriginal words");
-    expect(readOutbox(CARD).filter(entry => entry.intent === "context")).toEqual([]);
+    expect(textarea(host).value).toBe("later words  ");
+    expect([textarea(host).selectionStart, textarea(host).selectionEnd]).toEqual([2, 5]);
+    expect(readOutbox(CARD)).toMatchObject([{ intent: "context", state: "failed", text: "original words" }]);
     expect(host.textContent).toContain("design-notes.md");
-    await settleUntil(() => sends.length > 0, () => press(textarea(host), "Enter"));
-    expect(sends[0]!.text).toBe("later words\n\noriginal words");
+    expect(injections).toHaveLength(1);
+    expect(sends).toEqual([]);
   } finally { await act(async () => root.unmount()); }
 });
 
@@ -1344,7 +1366,7 @@ test("a real-writer placement refusal restores the context draft and shows its r
     await settle(() => menuAction(host, "Add to context")!.click());
     expect(injections).toHaveLength(1);
     injectAnswer = { ok: false, status: 409, operationId: "inject-live-refused",
-      receipt: { ...injectionReceipt("failed"), reason: "live-context-placement-unavailable" } };
+      receipt: { ...injectionReceipt("failed"), operationId: "inject-live-refused", reason: "live-context-placement-unavailable" } };
     await settle(() => releaseInjection?.());
     await settleUntil(() => textarea(host).value.includes("keep this for the current turn"));
     expect(textarea(host).value).toBe("keep this for the current turn");
@@ -1564,5 +1586,115 @@ test.each(["{}", '{"operationId":"incomplete'].flatMap(body =>
       expect(sessionStorage.getItem(`llvContextDocumentFences:${CARD}`)).not.toBeNull();
     }
     expect(injections).toHaveLength(1);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("an explicit steer keeps the running target on the submitted message", async () => {
+  turn = "running";
+  const { host, root } = await mount();
+  try {
+    await type(host, "stay here");
+    await openSendMenu(host);
+    await settleUntil(() => sends.length > 0, () => menuAction(host, "Steer the running turn")!.click());
+    expect(sends).toMatchObject([{ policy: "steer-if-active", turnId: "turn-live" }]);
+    expect(injections).toEqual([]);
+    expect(queueWrites).toEqual([]);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test.each(["getItem", "setItem", "removeItem"] as const)("denied sessionStorage.%s keeps text and files before admission", async method => {
+  const storage = globalThis.sessionStorage;
+  Object.assign(globalThis, { sessionStorage: {
+    getItem: storage.getItem.bind(storage), setItem: storage.setItem.bind(storage), removeItem: storage.removeItem.bind(storage),
+    [method]: () => { throw new Error("storage denied"); },
+  } });
+  let view: Awaited<ReturnType<typeof mount>> | undefined;
+  try {
+    view = await mount();
+    const { host } = view;
+    await type(host, "keep my words");
+    await stageFile(host, "keep.md", "notes");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    expect(textarea(host).value).toBe("keep my words");
+    expect(host.textContent).toContain("keep.md");
+    expect([injections, sends, queueWrites, readOutbox(CARD)]).toEqual([[], [], [], []]);
+  } finally {
+    Object.assign(globalThis, { sessionStorage: storage });
+    if (view) {
+      await type(view.host, "");
+      await act(async () => view!.root.unmount());
+    }
+  }
+});
+
+test.each(["delivered", "failed"] as const)("503 with an operation stays unknown through reload until matching %s", async status => {
+  turn = "running";
+  injectAnswer = { ok: false, status: 503, delivery: "uncertain", operationId: "inject-wait" };
+  const first = await mount();
+  await type(first.host, "one request");
+  await openSendMenu(first.host);
+  await settle(() => menuAction(first.host, "Add to context")!.click());
+  const key = String(injections[0]!.idempotencyKey);
+  await act(async () => first.root.unmount());
+  resetOutboxForTests();
+  const reads: string[] = [];
+  let ready = false;
+  const { root } = await mount((async (url: string, init?: RequestInit) => {
+    if (String(url).startsWith("/api/runtime/operations/")) {
+      reads.push(String(url));
+      expect(init?.method ?? "GET").toBe("GET");
+      if (ready) return Response.json({ operationId: "inject-wait", receipt: injectionReceipt(status, 3) });
+    }
+    return Response.json({}, { status: 503 });
+  }) as unknown as typeof fetch);
+  try {
+    const row = () => readOutbox(CARD).find(entry => entry.id === key);
+    expect(row()).toMatchObject({ operationId: "inject-wait", deliveryUncertain: true, turnId: "turn-live" });
+    for (const wrong of [{ operationId: "other" }, { turnId: "other" }]) {
+      durableReceipts = [{ ...injectionReceipt("delivered"), ...wrong }];
+      await settle(() => root.render(<ConversationComposer file={{ ...file }} />));
+      expect(row()?.deliveryUncertain).toBe(true);
+    }
+    durableReceipts = [];
+    await settle(() => root.render(<ConversationComposer file={{ ...file }} />));
+    ready = true;
+    await settle(() => messageRowRecovery(CARD)!.check(key));
+    expect(new Set(reads)).toEqual(new Set(["/api/runtime/operations/inject-wait"]));
+    expect(row()?.state).toBe(status);
+    expect(row()?.deliveryUncertain).toBeUndefined();
+    expect(injections).toHaveLength(1);
+    expect(sends).toEqual([]);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("not-executed cannot restore over a newer generation even when it was cleared", async () => {
+  rejectInjection = true;
+  const { root, host } = await mount();
+  try {
+    await type(host, "first");
+    await openSendMenu(host);
+    await settle(() => menuAction(host, "Add to context")!.click());
+    await type(host, "later");
+    await type(host, "");
+    admissionAnswer = { outcome: "not-executed" };
+    await settle(() => messageRowRecovery(CARD)!.check(String(injections[0]!.idempotencyKey)));
+    expect(textarea(host).value).toBe("");
+    expect(readOutbox(CARD)).toMatchObject([{ state: "failed", text: "first" }]);
+    expect(injections).toHaveLength(1);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("a plain steer restored from session storage still names the clicked turn and key", async () => {
+  turn = "running";
+  const request = { id: "steer-plain", text: "add this", images: 0, at: 1_800_000_000_000,
+    policy: "steer-if-active" as const, turnId: "turn-live" };
+  enqueueOutbox(CARD, request);
+  resetOutboxForTests();
+  expect(readOutbox(CARD)[0]).toMatchObject(request);
+  const { root } = await mount();
+  try {
+    await settleUntil(() => sends.length > 0);
+    expect(sends).toMatchObject([{ policy: request.policy, turnId: request.turnId, idempotencyKey: request.id }]);
   } finally { await act(async () => root.unmount()); }
 });

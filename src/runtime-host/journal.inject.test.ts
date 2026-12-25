@@ -54,6 +54,7 @@ function injectCommand(overrides: Record<string, unknown> = {}) {
     kind: "inject" as const,
     conversationId: "conv-one",
     idempotencyKey: "key-one",
+    turnId: null,
     text,
     contentDigest: structuredContent(text, []).contentDigest,
     ...overrides,
@@ -62,7 +63,7 @@ function injectCommand(overrides: Record<string, unknown> = {}) {
 
 test("an injection is admitted against a RUNNING turn, which is what a send is not", () => {
   const journal = journalWithSession("running", { turn: "running", inject: true });
-  const admitted = journal.executeOperation(injectCommand() as never);
+  const admitted = journal.executeOperation(injectCommand({ turnId: "turn-live" }) as never);
   /* A send against a busy host queues behind the turn; an injection has no
      reason to wait, because it never contends for the turn. */
   expect(admitted.receipt.status).toBe("queued");
@@ -88,16 +89,16 @@ test("a model change claim and live context admission arbitrate in the same jour
       model: "fixture-model", effort: "high", fast: false,
     };
     journal.executeOperation(change);
-    const first = journal.executeOperation(injectCommand({ operationId: "fixture-context-first" }));
+    const first = journal.executeOperation(injectCommand({ turnId: "turn-live", operationId: "fixture-context-first" }));
     expect(first.receipt.status).toBe("queued");
     expect(journal.effectBatch(100, ["runtime.inject"])[0]?.payload.turnId).toBe("turn-live");
     // The change may have listed its effects before the inject was admitted.
     expect(() => journal.transitionOperation(change.operationId, "applying")).toThrow("waiting for current-turn context delivery");
     journal.transitionOperation(first.operationId, "delivering");
     expect(() => journal.transitionOperation(change.operationId, "applying")).toThrow("waiting for current-turn context delivery");
-    journal.transitionOperation(first.operationId, "delivered");
+    journal.transitionOperation(first.operationId, "delivered", { turnId: "turn-live" });
     journal.transitionOperation(change.operationId, "applying");
-    const late = injectCommand({ operationId: "fixture-context-late", idempotencyKey: "key-late" });
+    const late = injectCommand({ turnId: "turn-live", operationId: "fixture-context-late", idempotencyKey: "key-late" });
     const refused = journal.executeOperation(late);
     expect(refused.receipt).toMatchObject({ status: "rejected", reason: "model-change-context-unavailable" });
     expect(journal.effectBatch(100, ["runtime.inject"])).toEqual([]);
@@ -122,7 +123,7 @@ test("an idle context injection is refused while a model change is queued", () =
 test("a dead-recipient fence cannot remove an inject after replacement writer custody is published", () => {
   const journal = journalWithSession("replacement-custody", { turn: "running", inject: true, activeTurnId: "turn-live" });
   try {
-    const admitted = journal.executeOperation(injectCommand({ operationId: "fixture-replaced-inject" }));
+    const admitted = journal.executeOperation(injectCommand({ turnId: "turn-live", operationId: "fixture-replaced-inject" }));
     expect(admitted.receipt).toMatchObject({ status: "queued", turnId: "turn-live" });
     journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
       conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
@@ -144,7 +145,7 @@ test("a pending model replacement protects a pristine injection before the new c
     const change = journal.executeOperation({ kind: "reconfigure", conversationId: "conv-one",
       operationId: "model-change-pending", idempotencyKey: "model-change-pending",
       model: "fixture-model", effort: "high", fast: false });
-    const admitted = journal.executeOperation(injectCommand({ operationId: "pending-replacement-inject" }));
+    const admitted = journal.executeOperation(injectCommand({ turnId: "turn-live", operationId: "pending-replacement-inject" }));
     journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: {
       conversationId: "conv-one", sessionKey: { engine: "codex", sessionId: "thread-one" },
       hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
@@ -314,4 +315,30 @@ test("admission freezes the thread, account and writer generation on the durable
   journal.append({ scope: runtimeScope("session", "conv-one"), kind: "session-status", payload: { writerClaim: "owner:8", accountId: "account-two" } });
   expect(journal.effectBatch(100, ["runtime.inject"])[0]!.payload.binding).toEqual(effect.payload.binding);
   journal.close();
+});
+
+test("Codex rejects missing or stale context, steer and replacement targets before creating an effect", () => {
+  const journal = journalWithSession("targets", { turn: "running", inject: true });
+  try {
+    for (const [index, command] of [
+      { kind: "inject" }, { kind: "inject", turnId: "turn-b" }, { kind: "steer" },
+      { kind: "send", policy: "idle-only", turnId: null },
+      { kind: "send", policy: "steer-if-active" }, { kind: "send", policy: "steer-if-active", turnId: "turn-b" },
+      { kind: "send", policy: "replace-turn", turnId: "turn-b" },
+      { kind: "send", policy: "interrupt-active", origin: { kind: "operator" } },
+    ].entries()) {
+      const result = journal.executeOperation({ ...command, conversationId: "conv-one", text: "note",
+        idempotencyKey: `key-${index}`, operationId: `operation-${index}` } as Parameters<RuntimeJournal["executeOperation"]>[0]);
+      expect(result.receipt).toMatchObject({ status: "rejected", reason: "stale-turn" });
+    }
+    expect(journal.effectBatch(100)).toEqual([]);
+    const command = { kind: "send", policy: "steer-if-active", turnId: "turn-live",
+      conversationId: "conv-one", text: "note", idempotencyKey: "key-steer", operationId: "operation-steer" } as const;
+    expect(journal.executeOperation(command).receipt.turnId).toBe("turn-live");
+    expect(journal.effectBatch(100)[0]!.payload).toMatchObject(command);
+    journal.transitionOperation(command.operationId, "delivering", { turnId: command.turnId });
+    expect(() => journal.transitionOperation(command.operationId, "delivered", { turnId: "turn-b" })).toThrow();
+    expect(journal.executeOperation(command).replayed).toBe(true);
+    journal.transitionOperation(command.operationId, "delivered", { turnId: command.turnId });
+  } finally { journal.close(); }
 });

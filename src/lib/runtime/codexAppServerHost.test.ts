@@ -36,7 +36,7 @@ import type { SelectedContextRef } from "@/lib/selection/selectedContext";
 import { FileRuntimeEventStore, type RuntimeEventStore } from "./eventStore";
 import { HOST_EVENT_WINDOW } from "./hostEventWindow";
 import { projectEngineHostEvent } from "./engineHostEvents";
-import type { DeliveryTimingMark, HostState, RuntimeEvent } from "./engineHost";
+import { StructuredSendRefusedError, type DeliveryTimingMark, type HostState, type RuntimeEvent } from "./engineHost";
 import { appendRuntimeLiveTurnDelta, runtimeLiveTurnItems, type RuntimeLiveTurn } from "./liveTurn";
 import { adoptCodexRegistryHosts, bindCodexHostPersistence, codexHostColumns, persistCodexHost, startCodexStructuredHost, structuredHostsEnabled } from "./registry";
 import { RuntimeJournal } from "@/runtime-host/journal";
@@ -7497,7 +7497,7 @@ describe("two-phase steering", () => {
       server.autoCompleteUserMessage = scenario === "item";
       server.persistUserMessages = scenario === "rollout";
       const origin = { kind: "agent" as const, conversationId: "conversation_sender", role: "builder" };
-      const accepted = await host.steer({ id: "supplement", text: "agent note", origin });
+      const accepted = await host.steer({ expectedTurnId: opening.turnId, id: "supplement", text: "agent note", origin });
       const request = server.requests.findLast(r => r.method === "turn/steer")!;
       const params = request.params as { clientUserMessageId: string; input: Array<{text: string}> };
       expect(params.clientUserMessageId).toBe("supplement");
@@ -7505,7 +7505,7 @@ describe("two-phase steering", () => {
       expect(decodeStoredUser(params.input[0]!.text)).toMatchObject({ deliveryDedup: deliveryDedup("supplement") });
       if (scenario === "unreadable") { fs.rmSync(server.threadPath); fs.mkdirSync(server.threadPath); }
       server.notify("turn/completed", { threadId: host.identity.threadId, turn: { id: opening.turnId, status: "completed" } });
-      expect(await accepted.observe()).toBe(scenario === "absent" ? "dropped" : scenario === "unreadable" ? "unknown" : "landed");
+      expect(await accepted.observe()).toBe(scenario === "absent" ? "dropped" : scenario === "item" ? "landed" : "unknown");
       expect((await host.health()).status).toBe("idle");
     } finally { await host.release(); fs.rmSync(directory, { recursive: true, force: true }); }
   });
@@ -7517,7 +7517,7 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.autoCompleteUserMessage = false;
-      const accepted = await host.steer({ id: "pending", text: "waiting for tools" });
+      const accepted = await host.steer({ expectedTurnId: "turn-1", id: "pending", text: "waiting for tools" });
       await new Promise(r => setTimeout(r, 35));
       expect((await host.health()).status).toBe("active");
       expect(server.signals).toEqual([]);
@@ -7537,8 +7537,66 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.steerError = { code, message: "cannot steer a compact turn", data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: "compact" } } } };
-      await expect(host.steer({ id: "refused", text: "note" })).rejects.toMatchObject({ code });
+      await expect(host.steer({ expectedTurnId: "turn-1", id: "refused", text: "note" })).rejects.toMatchObject({ code });
       expect((await host.health()).status).toBe("active");
+    } finally { await host.release(); }
+  });
+
+  test("an input refused before dispatch because the turn changed can be re-aimed by the same operation, and a dispatched one cannot", async () => {
+    const server = new FakeAppServer();
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server) });
+    const steers = () => server.requests.filter(request => request.method === "turn/steer");
+    try {
+      await host.send({ id: "opening", text: "begin" });
+      // The host moves from turn A to turn B while the first attempt prepares its input.
+      const refused = host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-1" });
+      (host as unknown as { activeTurnId: string | null }).activeTurnId = "turn-2";
+      await expect(refused).rejects.toBeInstanceOf(StructuredSendRefusedError);
+      expect(steers()).toHaveLength(0);
+      // The queue re-aims the same operation at the successor turn: no cached identity conflict, one write.
+      const accepted = await host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-2" });
+      expect(accepted.turnId).toBe("turn-2");
+      expect(steers()).toHaveLength(1);
+      expect(steers()[0]!.params).toMatchObject({ expectedTurnId: "turn-2", clientUserMessageId: "notice" });
+      // The same operation re-aimed again replays the cached write instead of writing a second time.
+      expect((await host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-2" })).turnId).toBe("turn-2");
+      expect(steers()).toHaveLength(1);
+      // After a dispatched attempt (here an RPC refusal) a different target is an identity conflict, with no second RPC.
+      server.steerError = { code: -32000, message: "active turn changed" };
+      await expect(host.steer({ id: "dispatched", text: "note", expectedTurnId: "turn-2" })).rejects.toMatchObject({ code: -32000 });
+      server.steerError = null;
+      (host as unknown as { activeTurnId: string | null }).activeTurnId = "turn-3";
+      await expect(host.steer({ id: "dispatched", text: "note", expectedTurnId: "turn-3" })).rejects.toThrow("Codex steer identity conflict");
+      expect(steers()).toHaveLength(2);
+    } finally { await host.release(); }
+  });
+
+  test("an input refused for blocking attention replays that refusal on its turn, and the same operation can be re-aimed at the successor", async () => {
+    const server = new FakeAppServer();
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server) });
+    const steers = () => server.requests.filter(request => request.method === "turn/steer");
+    try {
+      await host.send({ id: "opening", text: "begin" });
+      server.request("approval-held", "item/commandExecution/requestApproval", { command: "echo held" });
+      await Bun.sleep(0);
+      expect((await host.health()).pendingAttention).toHaveLength(1);
+      const refusal = await host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-1" }).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(StructuredSendRefusedError);
+      expect(refusal).toMatchObject({ message: "blocking attention must be answered before steering" });
+      server.notify("serverRequest/resolved", { threadId: host.identity.threadId, requestId: "approval-held" });
+      await Bun.sleep(0);
+      expect((await host.health()).pendingAttention).toEqual([]);
+      // The same operation on the same turn replays its refusal and writes nothing.
+      expect(await host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-1" }).catch((error: unknown) => error)).toBe(refusal);
+      expect(steers()).toHaveLength(0);
+      // A different payload under the same operation is still an identity conflict.
+      (host as unknown as { activeTurnId: string | null }).activeTurnId = "turn-2";
+      await expect(host.steer({ id: "notice", text: "another notice", expectedTurnId: "turn-2" })).rejects.toThrow("Codex steer identity conflict");
+      // Re-aimed at the successor turn, the same payload starts one new attempt and writes once.
+      const accepted = await host.steer({ id: "notice", text: "automatic notice", expectedTurnId: "turn-2" });
+      expect(accepted.turnId).toBe("turn-2");
+      expect(steers()).toHaveLength(1);
+      expect(steers()[0]!.params).toMatchObject({ expectedTurnId: "turn-2", clientUserMessageId: "notice" });
     } finally { await host.release(); }
   });
 
@@ -7549,7 +7607,7 @@ describe("two-phase steering", () => {
     try {
       await host.send({ id: "opening", text: "begin" });
       server.holdSteer = true;
-      await expect(host.steer({ id: "unknown", text: "note" })).rejects.toThrow();
+      await expect(host.steer({ expectedTurnId: "turn-1", id: "unknown", text: "note" })).rejects.toThrow();
       expect((await host.health()).status).toBe("dead");
     } finally { await host.release(); }
   });
@@ -7698,7 +7756,7 @@ for (const transport of ["send", "steer"] as const) {
       await host.send({ id: "initial-send", text: "Initial operator input", origin: { kind: "operator" } });
       const entry = { id: "automatic-steer", text: "Continue this turn", origin: { kind: "agent" as const, role: "pipeline" } };
       if (transport === "send") expect(await host.send(entry)).toMatchObject({ outcome: "steered", turnId: "turn-1" });
-      else expect(await (await host.steer(entry)).observe()).toBe("landed");
+      else expect(await (await host.steer({ ...entry, expectedTurnId: "turn-1" })).observe()).toBe("landed");
       expect((await durableStageTurnEvidence("codex", file))?.prompts?.map(row => row.origin)).toEqual(["external", "pipeline"]);
     } finally { await host.release(); }
   });

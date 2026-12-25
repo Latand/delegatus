@@ -298,9 +298,12 @@ test("«⋯ More actions» holds Compact, Re-check and the terminal command, nam
     const menu = await openMore(host);
     expect(menu).not.toBeNull();
     const labels = menuLabels(menu);
-    /* Stop stands beside Send while the turn runs; the menu does not offer it again. */
+    /* Stop stands beside Send while the turn runs; the menu does not offer it again.
+       It offers only the way to send that ends the turn, under its own name. */
     expect(host.querySelector("[data-composer-interrupt]")).not.toBeNull();
-    expect(labels.filter((label) => /^(Перервати|Зупинити)/.test(label))).toEqual([]);
+    const interrupting = labels.filter((label) => /^(Перервати|Зупинити)/.test(label));
+    expect(interrupting).toHaveLength(1);
+    expect(interrupting[0]).toStartWith(translate("uk", "queue.interruptResendMessage"));
     expect(labels.some((label) => label.includes("Стиснути контекст"))).toBe(true);
     expect(labels.some((label) => label.includes("Перевірити хост"))).toBe(true);
     const terminal = labels.find((label) => label.includes("Скопіювати команду для терміналу"));

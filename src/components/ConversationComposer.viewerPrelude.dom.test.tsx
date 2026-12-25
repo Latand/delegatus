@@ -64,6 +64,8 @@ function structuredView(conversationId: string): RuntimeSessionView {
       conversationId,
       hostKind: "codex-app-server",
       host: "hosted",
+      turn: "idle",
+      activeTurnId: null,
       capabilities: { imageInput: { supported: true }, runtimeSettings: { perTurnEffort: false, perTurnModel: false } },
       recentReceipts: [],
     },

@@ -1394,6 +1394,12 @@ export class RuntimeJournal {
         throw new Error("runtime operation is no longer a pristine admission");
       }
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
+      if ((status === "delivered" || status === "steered") && (command.kind === "inject" || command.kind === "steer"
+        || (command.kind === "send" && command.policy === "steer-if-active"))
+        && typeof command.turnId === "string" && details.turnId !== command.turnId
+        && this.entity<RuntimeSession>("session", command.conversationId)?.sessionKey.engine === "codex") {
+        throw new Error("delivery evidence does not name the intended turn");
+      }
       if (options.preserveOnWriterReplacement
         && (command.kind === "inject" || command.kind === "send" || command.kind === "steer")) {
         const effect = this.db.query<{ payload_json: string }, [string]>(
@@ -3159,6 +3165,24 @@ export class RuntimeJournal {
       } else {
         status = "queued";
       }
+    } else if (this.structuredHosts && session?.hostKind === "codex-app-server"
+      && (command.kind === "steer" || (command.kind === "send" && (command.policy === "steer-if-active"
+        || command.policy === "replace-turn" || command.policy === "idle-only"
+        || (command.origin?.kind === "operator" && (!command.policy || command.policy === "interrupt-active")))))) {
+      const steering = command.kind === "steer" || command.policy === "steer-if-active";
+      const targeted = steering || command.policy === "replace-turn";
+      if (session.host !== "hosted") {
+        status = "rejected"; reason = "no-claim";
+      } else if (targeted ? !command.turnId || control?.turn !== "running" || control.turnId !== command.turnId
+        : command.policy !== "idle-only" || command.turnId !== null || !control?.idle) {
+        status = "rejected"; reason = "stale-turn";
+      } else if (steering && !session.capabilities.steer) {
+        status = "rejected"; reason = "unsupported-steering";
+      } else {
+        status = command.kind === "steer" ? "pending" : "queued";
+        turnId = command.turnId ?? null;
+        if (status === "queued") queuePosition = this.queuedSendCount(command.conversationId) + 1;
+      }
     } else if (this.structuredHosts
       && command.kind === "send"
       && isStructuredHostKind(session?.hostKind)) {
@@ -3203,9 +3227,12 @@ export class RuntimeJournal {
       /* Unlike an ordinary send, an explicit `null` here IS a fence: it is the
          caller saying "only into an idle thread", which is the one way to ask
          for the history placement and be sure of getting it. */
-      } else if (command.turnId !== undefined && command.turnId !== control?.turnId) {
+      } else if (command.turnId === null ? !control?.idle
+        : !command.turnId || control?.turn !== "running" || command.turnId !== control.turnId) {
         status = "rejected";
         reason = "stale-turn";
+      } else if (command.turnId && !session.capabilities.steer) {
+        status = "rejected"; reason = "unsupported-injection";
       } else if (session.sessionKey.engine === "codex"
         && (this.modelChangeApplying(command.conversationId)
           || (this.modelChangeQueued(command.conversationId)

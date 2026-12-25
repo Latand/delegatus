@@ -344,7 +344,8 @@ function contextRowModel(t: TFunction, entry: OutboxEntry): MessageRowModel {
   const receiptUnknown = entry.deliveryReceipt ? receiptHasUnknownFate(entry.deliveryReceipt) : false;
   const unverifiedLocalFailure = entry.state === "failed" && Boolean(messageRowOperationId(entry))
     && (!receiptState || receiptState === "delivering" || receiptUnknown);
-  const uncertain = Boolean(entry.deliveryUncertain) || receiptUnknown || unverifiedLocalFailure;
+  const uncertain = Boolean(entry.deliveryUncertain) || receiptUnknown || unverifiedLocalFailure
+    || (entry.state === "delivering" && !!entry.operationId && !entry.deliveryReceipt);
   const phase: MessageRowPhase = entry.state === "delivered" || receiptState === "delivered"
     ? "confirmed"
     : uncertain

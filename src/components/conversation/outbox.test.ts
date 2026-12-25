@@ -31,6 +31,7 @@ import {
   outboxCanAdmit,
   outboxStateForReceiptStatus,
   outboxReceiptPatch,
+  awaitsTargetReceipt,
   publishTranscriptEchoes,
   readOutbox,
   resetOutboxForTests,
@@ -2394,6 +2395,38 @@ test("an unresolved identity is never claimed by text, even by a submission with
   expect(readOutbox(conversation)[0]!.retiredEchoId).toBeUndefined();
 });
 
+test("a transcript marker joins targeted input without confirming it; only its key-and-turn receipt does", () => {
+  const conversation = "conv-targeted-marker";
+  const text = "Add the release note to the plan";
+  enqueueOutbox(conversation, { id: "key-target", text, images: 0, at: 1_000, intent: "context", turnId: "turn-a" });
+  updateOutbox(conversation, "key-target", { state: "delivering", deliveryUncertain: true, operationId: "operation-target" });
+  const marker: TranscriptEchoObservation = { generation: "gen-1", id: "row:0:0", text, submissionId: "key-target" };
+  const at = new Date(2_000).toISOString();
+  const receipt = (overrides: Partial<RuntimeReceipt> = {}): RuntimeReceipt => ({
+    operationId: "operation-target", idempotencyKey: "key-target", conversationId: "conv", kind: "inject",
+    status: "delivered", turnId: "turn-a", at, revision: 3, ...overrides,
+  });
+
+  /* The marker alone: the record joins the row (one bubble) and retires nothing. */
+  expect([...transcriptEchoBindings(conversation, [marker])]).toEqual([[transcriptEchoObservationId(marker), "key-target"]]);
+  publishTranscriptEchoes(conversation, [marker]);
+  expect(readOutbox(conversation)[0]).toMatchObject({ deliveryUncertain: true, state: "delivering" });
+  expect(readOutbox(conversation)[0]!.retiredEchoId).toBeUndefined();
+  expect(awaitsTargetReceipt(readOutbox(conversation)[0]!)).toBe(true);
+
+  /* A receipt for another turn, another operation or another kind confirms nothing. */
+  for (const wrong of [{ turnId: "turn-b" }, { operationId: "operation-other" }, { kind: "send" as const }]) {
+    expect(outboxReceiptPatch(readOutbox(conversation)[0]!, "delivered", receipt(wrong), 3_000)).toBeNull();
+  }
+  expect(awaitsTargetReceipt(readOutbox(conversation)[0]!)).toBe(true);
+
+  /* A matching operation, key and turn confirms the same row, which the record then retires. */
+  updateOutbox(conversation, "key-target", outboxReceiptPatch(readOutbox(conversation)[0]!, "delivered", receipt(), 3_000)!);
+  expect(awaitsTargetReceipt(readOutbox(conversation)[0]!)).toBe(false);
+  publishTranscriptEchoes(conversation, [marker]);
+  expect(readOutbox(conversation)[0]).toMatchObject({ state: "delivered", retiredEchoId: transcriptEchoObservationId(marker) });
+});
+
 describe("operationsToReconcile", () => {
   const now = Date.parse("2026-09-22T05:00:00.000Z");
   const old = now - 9 * 60 * 60_000;
@@ -2664,17 +2697,25 @@ describe("an injection into the thread's context (composer context mode)", () =>
     expect(readOutbox(CARD).find((entry) => entry.id === "ctx-2")!.heldForSwitch).toBe(true);
   });
 
-  test("a reloaded row is never dispatchable: an unanswered one reads unconfirmed, an answered one keeps its state", () => {
+  test("reloaded context stays unconfirmed until a receipt arrives and cannot dispatch again", () => {
     inject("ctx-lost");
     inject("ctx-named");
     updateOutbox(CARD, "ctx-named", { operationId: "op-9" });
+    inject("ctx-ack");
+    updateOutbox(CARD, "ctx-ack", { operationId: "op-10", deliveryReceipt: {
+      operationId: "op-10", conversationId: CARD, idempotencyKey: "ctx-ack", kind: "inject",
+      status: "pending", at: "2026-09-05T08:00:00.000Z", revision: 1,
+    } });
     resetOutboxForTests();
     const reloaded = readOutbox(CARD);
     const lost = reloaded.find((entry) => entry.id === "ctx-lost")!;
     const named = reloaded.find((entry) => entry.id === "ctx-named")!;
     expect(lost).toMatchObject({ state: "delivering", deliveryUncertain: true, text: "the schema is in db/schema.sql" });
     expect(named).toMatchObject({ state: "delivering", operationId: "op-9" });
-    expect(named.deliveryUncertain).toBeUndefined();
+    expect(named.deliveryUncertain).toBe(true);
+    const acknowledged = reloaded.find(entry => entry.id === "ctx-ack")!;
+    expect(acknowledged.deliveryReceipt?.operationId).toBe("op-10");
+    expect(acknowledged.deliveryUncertain).toBeUndefined();
     expect(nextDispatch(reloaded)).toBeNull();
   });
 

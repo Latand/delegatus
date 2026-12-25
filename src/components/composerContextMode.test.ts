@@ -238,10 +238,11 @@ function memoryStorage(): Storage {
 }
 
 beforeEach(() => {
-  Object.assign(globalThis, { localStorage: memoryStorage(), sessionStorage: memoryStorage() });
+  Object.assign(globalThis, { window: {}, localStorage: memoryStorage(), sessionStorage: memoryStorage() });
 });
 
 afterAll(() => {
+  delete (globalThis as Record<string, unknown>).window;
   delete (globalThis as Record<string, unknown>).localStorage;
   delete (globalThis as Record<string, unknown>).sessionStorage;
 });
@@ -333,4 +334,56 @@ test("the controller's timer is cleared on dispose", () => {
   expect(timers.some((timer) => timer.live)).toBe(true);
   controller.dispose();
   expect(timers.some((timer) => timer.live)).toBe(false);
+});
+
+test("only an explicit 1 enables automatic context across mounted cards and remounts", () => {
+  const a = controllerAt(), b = controllerAt();
+  for (const value of [null, "true", "0", "1"]) {
+    if (value !== null) localStorage.setItem(CONTEXT_AUTO_STORAGE_KEY, value);
+    a.reset("one");
+    expect(a.getSnapshot().autoEnabled).toBe(value === "1");
+  }
+  b.reset("two");
+  a.feed({ reading: "running", supported: true });
+  b.feed({ reading: "idle", supported: true });
+  a.setAuto(false);
+  expect(b.getSnapshot()).toMatchObject({ autoEnabled: false, shown: "normal" });
+  expect(a.getSnapshot()).toMatchObject({ autoEnabled: false, shown: "context" });
+  b.reset("one");
+  expect(b.getSnapshot()).toMatchObject({ autoEnabled: false, shown: "context" });
+  b.reset("two");
+  expect(b.getSnapshot().shown).toBe("normal");
+  b.setAuto(true);
+  expect(a.getSnapshot().autoEnabled).toBe(true);
+  a.dispose();
+  b.dispose();
+});
+
+test("read failures default off and a failed opt-out overrides stored 1 for the page", () => {
+  const a = controllerAt(), b = controllerAt();
+  const storage = localStorage;
+  storage.setItem(CONTEXT_AUTO_STORAGE_KEY, "1");
+  const deny = () => { throw new Error("storage denied"); };
+  try {
+    Object.assign(globalThis, { localStorage: { getItem: deny } });
+    a.reset("one");
+    expect(a.getSnapshot()).toMatchObject({ autoEnabled: false, storageUnavailable: true });
+    Object.assign(globalThis, { localStorage: { getItem: deny, setItem: storage.setItem.bind(storage) } });
+    a.setAuto(true);
+    b.reset("two");
+    expect(b.getSnapshot()).toMatchObject({ autoEnabled: true, storageUnavailable: true });
+    Object.assign(globalThis, { localStorage: { getItem: () => "1", setItem: deny } });
+    a.reset("one");
+    b.reset("two");
+    a.setAuto(false);
+    a.reset("three");
+    for (const controller of [a, b]) {
+      expect(controller.getSnapshot()).toMatchObject({ autoEnabled: false, storageUnavailable: true });
+    }
+  } finally {
+    Object.assign(globalThis, { localStorage: storage });
+    a.setAuto(false);
+    a.dispose();
+    b.dispose();
+  }
 });
