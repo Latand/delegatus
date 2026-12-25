@@ -964,6 +964,8 @@ export function failOrchestratorSeatIntent(
 export function abandonStillbornOrchestratorSeat(input: {
   adoptionEpoch?: number;
   launchId?: string;
+  launchConversationId?: string;
+  launchEpoch?: number;
   project: string;
   clientRequestId: string;
   error: string;
@@ -985,7 +987,9 @@ export function abandonStillbornOrchestratorSeat(input: {
   if (input.adoptionEpoch !== undefined) {
     if (!active.adoptionPending || active.seatEpoch !== input.adoptionEpoch) return null;
   } else if (active.intent.mode !== "spawn" || active.path !== null
-    || input.launchId !== undefined && active.intent.launchId !== input.launchId) return null;
+    || input.launchId !== undefined && active.intent.launchId !== input.launchId
+    || input.launchConversationId !== undefined && active.conversationId !== input.launchConversationId
+    || input.launchEpoch !== undefined && active.seatEpoch !== input.launchEpoch) return null;
   if (!active.conversationId) return null;
 
   const recorded = file.rollbacks[project] ?? null;

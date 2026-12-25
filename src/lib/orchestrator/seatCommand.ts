@@ -909,7 +909,7 @@ function reconcileActiveSeatLaunch(
   // A staged launch may create a readable empty transcript before its
   // queued mandate passes the designation and deadline checks.
   const launch = active.intent.launchId && agentRegistry().spawnReceipt(active.intent.launchId);
-  if (launch && launch.seatMandate?.seatEpoch === active.seatEpoch && launch.state !== "completed") {
+  if (launch && launch.seatMandate?.seatEpoch === active.seatEpoch && launch.conversationId === active.conversationId && launch.state !== "completed") {
     if (launch.state !== "failed") return null;
     return abandonStillbornOrchestratorSeat({ project, clientRequestId: active.intent.clientRequestId,
       launchId: launch.launchId, error: launch.error ?? "seat launch failed", now: dependencies.now() });

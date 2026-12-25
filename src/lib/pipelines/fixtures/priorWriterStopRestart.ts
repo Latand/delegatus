@@ -30,6 +30,7 @@ import { loadPipelines } from "../store";
 
 type Config = {
   registryPath: string;
+  scopeState?: "not-found";
   /** The first process's wall clock when it handed over, as the lane recorded it. */
   clockAt: string;
   worktreeDir: string;
@@ -56,7 +57,7 @@ const stops: string[] = [];
 const keys: string[] = [];
 const sent: Array<[number, string]> = [];
 const spawned: string[] = [];
-const defaults = defaultPipelinePorts();
+const defaults = defaultPipelinePorts(config.scopeState ? { scopeState: async () => config.scopeState! } : {});
 const ports: PipelinePorts = {
   ...defaults,
   engineReadiness: () => "connected",

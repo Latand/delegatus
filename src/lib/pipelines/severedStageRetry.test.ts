@@ -1360,6 +1360,7 @@ test.each([
   const exitUnconfirmed = scenario === "timeout" || scenario === "exit-pending";
   let stopCalls = 0;
   let successorLaunchId: string | null = null;
+  let heldLaunchId: string | null = null;
   const ports: PipelinePorts = {
     ...base,
     roleLookup: role => role === "reviewer" ? { engine: "claude", model: "opus", effort: "xhigh",
@@ -1419,6 +1420,7 @@ test.each([
       const conversationId = reserved.receipt.conversationId;
       if (!conversationId) throw new Error("successor conversation was unavailable");
       if (scenario === "after-reservation" && events.length === 0) {
+        heldLaunchId = successorLaunchId;
         const entry = stage.registry.readOnlySnapshot().entries[rowKey]!;
         stage.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: identity } });
         events.push("host-reappeared");
@@ -1493,6 +1495,10 @@ test.each([
         ...Array(scenario === "second-stop" ? 2 : 1).fill("stop-requested"), "stop-confirmed",
       ];
       expect(events).toEqual([...expected, "launch-reserved"]);
+      if (scenario === "after-reservation") {
+        expect(heldLaunchId).not.toBe(successorLaunchId);
+        expect(stage.registry.spawnReceipt(heldLaunchId!)).toMatchObject({ state: "failed" });
+      }
       expect(successorLaunchId).not.toBeNull();
       expect(successor).toMatchObject({ state: "running", launchId: successorLaunchId });
       expect(stage.registry.readOnlySnapshot().receipts[successorLaunchId!]?.state).toBe("starting");
@@ -1580,6 +1586,14 @@ test.each(["boot", "namespace", "scope", "released", "unreadable", "binding", "m
           structuredHostOperationId: "other-launch", structuredHost: { ...entry.structuredHost!, process: root } };
       }
       fs.writeFileSync(stage.registry.filename, JSON.stringify(file));
+      if (scenario === "boot") {
+        const restarted = await restartedPriorWriterStops(fixture, null);
+        expect(restarted.spawned).toHaveLength(1);
+        expect(restarted.sent).toEqual([]);
+        expect(restarted.stops).toEqual([]);
+        expect(processIdentityStatus(helperIdentity)).toBe("alive");
+        return;
+      }
       const registry = new AgentRegistry(stage.registry.filename, undefined, undefined, { sqliteMode: "off" });
       setAgentRegistryForTests(registry);
       let collected = false;
@@ -1598,7 +1612,9 @@ test.each(["boot", "namespace", "scope", "released", "unreadable", "binding", "m
                 if (Math.abs(pid) === helper.pid && ["waiter", "generation"].includes(scenario)) helper.kill(signal);
               },
               stopScope: async () => { throw new Error("scope still loaded"); },
-              sleep: async () => { if (signals.length) await helper.exited; }, graceMs: 20, deadlineMs: 80,
+              sleep: async () => {
+                if (signals.some(pid => Math.abs(pid) === helper.pid) && ["waiter", "generation"].includes(scenario)) await helper.exited;
+              }, graceMs: 20, deadlineMs: 80,
             } }),
         };
       };
@@ -1613,6 +1629,12 @@ test.each(["boot", "namespace", "scope", "released", "unreadable", "binding", "m
             expect(lane.stateDetail).toContain(scope.unit);
             helper.kill();
             await helper.exited;
+            const restarted = await restartedPriorWriterStops(fixture, null, "not-found");
+            expect(restarted.spawned).toHaveLength(1);
+            expect(restarted.sent).toEqual([]);
+            expect(signals).toEqual([]);
+            registry.close();
+            return;
           }
           collected = true;
         }
@@ -2051,8 +2073,8 @@ type RestartedStops = {
 /** The rest of a stop sequence, ticked by a fresh process
     (fixtures/priorWriterStopRestart.ts) over the same registry and store. */
 async function restartedPriorWriterStops(fixture: Awaited<ReturnType<typeof passedStageWithCapturedTree>>,
-  signalsLandFor: string | null): Promise<RestartedStops> {
-  const config = {
+  signalsLandFor: string | null, scopeState?: "not-found"): Promise<RestartedStops> {
+  const config = { scopeState,
     registryPath: fixture.stage.registryPath, clockAt: fixture.ports.now(), worktreeDir: fixture.stage.worktreeDir,
     source: fixture.source, sourceConversationId: "conversation_lane-source",
     endedTranscripts: fixture.endedTurns.map(entry => entry.path), turnEndTs: fixture.turnEnd.ts, signalsLandFor, stageHead: STAGE_HEAD,

@@ -491,7 +491,7 @@ export interface PipelinePorts {
   stageHostTermination?(target: PipelineStageHostRef, input: HostTerminationInput): HostTerminationProbe | Promise<HostTerminationProbe>;
   /** What may still run for any registry row of these conversations, or null
       when no recorded process can run. */
-  stageHostTreeStillRunning?(conversationIds: readonly string[]): string | null;
+  stageHostTreeStillRunning?(conversationIds: readonly string[], onBlock?: (path: string, launchId?: string | null) => void): string | null;
   /** Stops a settled earlier stage agent whose recorded processes still run in
       the worktree a new attempt is waiting for, by those recorded identities
       only. `deferred` while its host is in a turn. */
@@ -1492,7 +1492,8 @@ async function stageHostProbe(target: PipelineStageHostRef, settledWriter = fals
     key: { engine: conversation.engine, sessionId: generation.id },
     entryPresent: () => Boolean(registry.hostEntry(sessionKey)),
     launchMatches: launchId => {
-      const current = registry.conversation(conversation.id)?.generations.at(-1);
+      const rows = registry.conversation(conversation.id)?.generations;
+      const current = settledWriter ? rows?.find(row => row.id === generation.id) : rows?.at(-1);
       return current?.id === generation.id && current.path === generation.path
         && stageLaunchMatches({ conversationId: conversation.id, sessionId: generation.id, engine: conversation.engine, agentPath: generation.path },
           launchId, registry.hostEntry(sessionKey) ?? undefined, registry.spawnReceipt(launchId) ?? undefined);
@@ -1984,10 +1985,13 @@ export async function stopSettledPipelineStageWriter(
     if (!probe || !target.launchId) return { outcome: "not-running" };
     const registry = agentRegistry();
     const launchId = target.launchId;
+    const identity = (entry: AgentRegistryEntry | null) => JSON.stringify([entry?.structuredHost?.process,
+      entry?.structuredHostOperationId, entry?.claimOwner, entry?.claimEpoch, entry?.pendingHostExits]);
+    const original = identity(registry.hostEntry(probe.key));
     const owns = () => {
       const entry = registry.hostEntry(probe.key);
       const receipt = registry.spawnReceipt(launchId);
-      return !!entry && !entry.pendingAction && !!receipt?.key && receipt.key.engine === probe.key.engine
+      return !!entry && identity(entry) === original && !entry.pendingAction && !!receipt?.key && receipt.key.engine === probe.key.engine
         && receipt.key.sessionId === probe.key.sessionId && receipt.artifactPath === probe.transcriptPath
         && receipt.conversationId === probe.conversationId && entry.artifactPath === probe.transcriptPath
         && (!entry.structuredHostOperationId || entry.structuredHostOperationId === launchId)
@@ -3048,13 +3052,17 @@ export function defaultPipelinePorts(
     stopSettledStageWriter: (target, operationId) => withViewerOperation("pipelines.prior-writer-stop", () =>
       performanceSpans.wait("pipeline.prior-writer-stop", () =>
         stopSettledPipelineStageWriter(target, { operationId, termination: dependencies.termination }))),
-    stageHostTreeStillRunning: (conversationIds) => {
+    stageHostTreeStillRunning: (conversationIds, onBlock) => {
       for (const id of new Set(conversationIds)) {
         const conversation = id.startsWith("conversation_") && registry.conversation(id as ViewerConversationId);
         if (!conversation || !conversation.generations.length) return `${id}: host conversation is unavailable`;
         for (const generation of conversation.generations) {
-          const running = recordedHostTreeStillRunning(registry.hostEntry({ engine: conversation.engine, sessionId: generation.id }));
-          if (running) return `${id}: ${running}`;
+          const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+          const running = recordedHostTreeStillRunning(entry);
+          if (running) {
+            onBlock?.(generation.path, entry?.structuredHostOperationId);
+            return `${id}: ${running}`;
+          }
         }
       }
       return null;
@@ -3160,7 +3168,7 @@ export function defaultPipelinePorts(
       } catch { return null; }
     },
     conversationRegistered: (conversationId) => conversationId.startsWith("conversation_")
-      && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
+      && Boolean(registry.conversation(conversationId as ViewerConversationId)),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
     memoryHeadroom: (priorLimitBytes, launch) => agentMemoryHeadroom(Object.values(snapshot().entries).filter((entry) => entry.structuredHost && entry.status !== "dead" && entry.status !== "unhosted").length + 1, priorLimitBytes, launch ? agentMemoryScopes(launch) : undefined),
     conversationOutOfMemory: async (conversationId) => {
@@ -12443,14 +12451,18 @@ async function endSettledPriorWriters(
   const live = new Set([attempt, ...priorAttempts.map(({ candidate }) => candidate)]
     .filter(candidate => candidate.conversationId && !SETTLED_ATTEMPT_STATES.has(candidate.state))
     .map(candidate => candidate.conversationId!));
-  /* Newest attempt first, one entry per conversation: that attempt is the
-     agent's latest launch, and its identities are the ones a stop binds to. */
+  /* Share the conversation's retry budget. A surviving generation can
+     belong to an older attempt even when the tail has already exited. */
   const blocking = new Map<string, { stageId: string; candidate: PipelineStageAttempt; running: string }>();
   for (const { stageId, candidate } of [...priorAttempts].reverse()) {
     const conversationId = candidate.conversationId!;
     if (blocking.has(conversationId)) continue;
-    const running = gate.running(conversationId);
-    if (running) blocking.set(conversationId, { stageId, candidate, running });
+    let owner = { stageId, candidate };
+    const running = gate.running(conversationId, (path, launchId) => {
+      owner = priorAttempts.findLast(item => item.candidate.conversationId === conversationId
+        && (launchId ? item.candidate.launchId === launchId : item.candidate.agentPath === path)) ?? owner;
+    });
+    if (running) blocking.set(conversationId, { ...owner, running });
   }
   const sequences = new Map((attempt.priorWriterStops ?? []).map(stop => [stop.conversationId, stop]));
   let recorded = JSON.stringify([attempt.priorWriterStop, attempt.priorWriterStops]);
@@ -12483,7 +12495,8 @@ async function endSettledPriorWriters(
       continue;
     }
     if (sequence && unixMs(ports.now()) - unixMs(sequence.lastAt) < PRIOR_WRITER_WAIT_MS) {
-      results.set(conversationId, { suffix: `; automatic stop ${tries} of ${PRIOR_WRITER_STOP_TRIES} left them running, next at ${new Date(unixMs(sequence.lastAt) + PRIOR_WRITER_WAIT_MS).toISOString()}` });
+      const action = sequence.error?.startsWith("exit check:") ? "exit check" : "automatic stop";
+      results.set(conversationId, { suffix: `; ${action} ${tries} of ${PRIOR_WRITER_STOP_TRIES}, next at ${new Date(unixMs(sequence.lastAt) + PRIOR_WRITER_WAIT_MS).toISOString()}` });
       continue;
     }
     const target: PipelineStageHostRef = { stageId, attempt: candidate.n, conversationId, launchId: candidate.launchId ?? null,
@@ -13359,7 +13372,8 @@ function priorHostTarget({ stageId, candidate }: PriorAttempt): PipelineStageHos
  * invalidates the proof, even between two writes of the same receipt. */
 async function priorWriterGate(prior: readonly PriorAttempt[], ports: PipelinePorts) {
   const proofs = new Map<string, HostTerminationProbe>();
-  const process = (id: string) => ports.stageHostTreeStillRunning?.([id]);
+  const process = (id: string, onBlock?: (path: string, launchId?: string | null) => void) =>
+    ports.stageHostTreeStillRunning?.([id], onBlock);
   const refresh = async (item: PriorAttempt) => {
     const id = item.candidate.conversationId!;
     if (!ports.stageHostTermination || !ports.stageHostTreeStillRunning) return;
@@ -13376,8 +13390,8 @@ async function priorWriterGate(prior: readonly PriorAttempt[], ports: PipelinePo
       input.progress = proof.progress;
     }
   };
-  const running = (id: string) => {
-    const detail = process(id);
+  const running = (id: string, onBlock?: (path: string, launchId?: string | null) => void) => {
+    const detail = process(id, onBlock);
     if (detail || !ports.stageHostTermination || !ports.stageHostTreeStillRunning) return detail;
     const proof = proofs.get(id);
     return proof?.terminated && (!proof.sourceRevision || pipelineStageHostTerminationSourceCurrent(proof.sourceRevision))

@@ -957,7 +957,8 @@ export async function reconcileStructuredSpawnReplay(
       reap: { releaseHost: options.releaseHost, terminateHostProcess: options.terminateHostProcess, assertActive },
     });
     assertActive();
-    return { ...recovered, initialMessage: recovered.state === "completed" ? "delivered" : "queued" };
+    return { ...recovered, initialMessage: recovered.state === "completed" ? "delivered"
+      : recovered.state === "failed" || recovered.state === "conflicted" ? "failed" : "queued" };
   }
   if (current.state === "completed") {
     const operation = await evidenceOrNull(client.operationStatus(launchId));
@@ -3197,7 +3198,8 @@ export async function failStagedResume(
   if (failed.claimed) stagedContinuations.delete(launchId);
   if (failed.receipt?.state === "failed" && failed.receipt.seatMandate && failed.receipt.clientAttemptId) {
     abandonStillbornOrchestratorSeat({ project: failed.receipt.seatMandate.project,
-      clientRequestId: failed.receipt.clientAttemptId, launchId, error: reason });
+      clientRequestId: failed.receipt.clientAttemptId, launchId, launchConversationId: failed.receipt.conversationId,
+      launchEpoch: failed.receipt.seatMandate.seatEpoch, error: reason });
   }
   return failed;
 }
@@ -4476,7 +4478,8 @@ export async function spawnStructuredConversation(
             });
             if (failed.receipt?.state === "failed" && failed.receipt.seatMandate && failed.receipt.clientAttemptId) {
               abandonStillbornOrchestratorSeat({ project: failed.receipt.seatMandate.project,
-                clientRequestId: failed.receipt.clientAttemptId, launchId: input.receipt.launchId, error: failureReason });
+                clientRequestId: failed.receipt.clientAttemptId, launchId: input.receipt.launchId,
+                launchConversationId: failed.receipt.conversationId, launchEpoch: failed.receipt.seatMandate.seatEpoch, error: failureReason });
             }
           } else {
             if (foregroundAdmissionOwner) {
