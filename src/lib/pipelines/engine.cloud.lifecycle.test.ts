@@ -1,5 +1,6 @@
 import { expect, test, harness, loadPipelines, savePipelines, tickPipelines, patchPipeline, path, realProvisioningRepo, fs } from "./engine.fixture";
 
+import { pipelineArtifactsDir } from "./store";
 import { normalizeStages } from "./engine";
 import { pipelineControllerJobLanes, settlePipelineControllerJobs } from "./controllerJobs";
 
@@ -456,6 +457,59 @@ test("the Cloud project default skips unsupported stages and preserves frozen lo
   } finally { setPipelineStageRuntime(project, "local"); }
 });
 
+test("a failed Cloud builder keeps the diff as evidence and retries from the clean accepted head", async () => {
+  const native = await realProvisioningRepo("cloud-builder-retry");
+  try {
+    const { repo, root, git, realExec } = native;
+    fs.writeFileSync(path.join(repo, "existing.txt"), "before\n");
+    await git(repo, "add", ".");
+    await git(repo, "commit", "-m", "base");
+    const base = await git(repo, "rev-parse", "HEAD");
+    const origin = path.join(root, "origin.git");
+    await git(root, "init", "--bare", "--initial-branch=main", origin);
+    await git(repo, "remote", "add", "origin", origin);
+    await git(repo, "push", "origin", "main");
+    const { h, submits, client } = await fixture();
+    h.ports.exec = realExec;
+    h.ports.provisionExec = (await import("./git")).realProvisionExec;
+    await create(h.ports, [{ ...stage, id: "build", role: { roleId: "builder" }, access: "read-write" }] as never,
+      { publication: "remote-branch", repoDir: repo });
+    setCodexCloudEnvironmentId(lane().project, "env-fixture");
+    const patch = ["diff --git a/existing.txt b/existing.txt", "--- a/existing.txt", "+++ b/existing.txt",
+      "@@ -1 +1 @@", "-before", "+unfinished", ""].join("\n");
+    client.readDiff = async () => patch;
+    client.readFinalMessage = async () => ({ model: "gpt-6.1-sol",
+      message: 'Incomplete.\n```json\n{"status":"fail","findings":["P1 — existing.txt:1 unfinished"]}\n```' });
+    await submitted(h);
+    await step(h); await step(h);
+    expect(attempt().state).toBe("failed");
+    expect(attempt().verdict?.status).toBe("fail");
+    const receipt = attempt().cloud!.patch!;
+    expect(receipt.applied).toBeUndefined();
+    const directory = path.join(pipelineArtifactsDir(lane().id), "cloud");
+    const entries = fs.readdirSync(directory);
+    expect(entries).toHaveLength(1);
+    const file = path.join(directory, entries[0]!, receipt.digest + ".patch");
+    expect(fs.readFileSync(file, "utf8")).toBe(patch);
+    expect(await git(lane().worktreeDir, "status", "--porcelain")).toBe("");
+    expect(await git(lane().worktreeDir, "rev-parse", "HEAD")).toBe(base);
+    client.readFinalMessage = async () => ({ model: "gpt-6.1-sol", message: pass });
+    client.readDiff = async () => patch.replace("+unfinished", "+finished");
+    const submit = client.submit;
+    client.submit = async input => ({ ...await submit(input), taskId: taskId + "-retry", taskUrl: taskUrl + "-retry" });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await step(h);
+    await submitted(h, taskId + "-retry");
+    expect(attempt().n).toBe(2);
+    expect(submits.map(input => input.headSha)).toEqual([base, base]);
+    for (let i = 0; i < 8 && lane().state === "running"; i++) await step(h);
+    expect(lane().state).toBe("completed");
+    expect(await git(lane().worktreeDir, "show", "HEAD:existing.txt")).toBe("finished");
+    expect(lane().runs[0]!.attempts[0]!.cloud?.patch).toEqual(receipt);
+    expect(fs.readFileSync(file, "utf8")).toBe(patch);
+  } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
+}, 30_000);
+
 for (const [id, refuseHook, exhaustedWriter, diffOutage, lateWriter] of [["builder", false, false, false, false], ["fix", false, false, false, false],
   ["builder", true, false, false, false], ["builder", false, true, false, false], ["builder", false, false, true, false],
   ["builder", false, false, false, true]] as const)
@@ -843,7 +897,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     expect(backend.calls.filter(call => call.method === "thread/start")).toHaveLength(1);
     expect(backend.calls.some(call => call.method === "turn/start")).toBe(false);
   } finally { backend.stop(); }
-});
+}, 15_000); // The offline case exercises all 40 connect waits and their authority checks.
 
 test("a stage with a ready binding survives deferred registry connect and passes in Cloud", async () => {
   const { h } = await fixture({ enabled: false, accountId: "connect-success" });

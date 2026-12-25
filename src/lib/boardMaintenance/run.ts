@@ -137,9 +137,9 @@ function settle(run: MaintenanceRun, patch: Partial<MaintenanceRun>, ports: Boar
   patchMaintenanceRun(run.runId, { ...next, supersededTaskIds: superseded });
 }
 /** The engine the maintainer row launches on: what a refused launch ran on. */
-function maintainerEngine(): { engine?: "claude" | "codex" } {
+function maintainerEngine(project: string): { engine?: "claude" | "codex" } {
   try {
-    const resolved = resolveRole("maintainer");
+    const resolved = resolveRole("maintainer", {}, {}, undefined, project);
     const engine = resolved.ok ? resolved.value.config.engine : null;
     return engine === "claude" || engine === "codex" ? { engine } : {};
   } catch { return {}; }
@@ -257,7 +257,7 @@ async function launchRun(run: MaintenanceRun, ports: BoardMaintenancePorts): Pro
   }
   if (response.status < 200 || response.status >= 300) {
     const kind = ["project_account_refused", "ENGINE_NOT_CONNECTED", "service_tier_unavailable"].includes(String(response.body.code)) ? "no-account" : "launch-refused";
-    settle(run, { state: "failed", failure: { kind, detail: String(response.body.error ?? "spawn refused"), ...(kind === "no-account" ? maintainerEngine() : {}) } }, ports);
+    settle(run, { state: "failed", failure: { kind, detail: String(response.body.error ?? "spawn refused"), ...(kind === "no-account" ? maintainerEngine(run.project) : {}) } }, ports);
     return `maintenance: failed, ${kind}`;
   }
   patchMaintenanceRun(run.runId, { state: response.body.state === "starting" ? "launching" : "running", launchId: typeof response.body.launchId === "string" ? response.body.launchId : null, conversationId: typeof response.body.conversationId === "string" ? response.body.conversationId : null, transcriptPath: typeof response.body.path === "string" ? response.body.path : null });

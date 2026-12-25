@@ -28,14 +28,11 @@
 
 /** The one bar (§3.2): back, title cell, at most three 44 px targets. */
 export const BAR_PX = 52;
-/** The composer unit (§2 rule 8, §3.4): one box holding the field (32) and the
-    tools row (44) — chip, attach, dictate, send slot — plus its padding and the
-    14 px home inset. The inset lives INSIDE this number, which is why the
-    budget below subtracts no safe-area of its own. This is the unit at REST;
-    `MOBILE_COMPOSER_UNIT_CHROME_PX` in `lib/composerScroll` is the same box
-    counted from the other side — everything in these 109 px except the field —
-    and it is what the grow ceiling reserves so a dictated field never pushes
-    the tools row out of the box (#1483). */
+/** The composer at rest: the field's one line and its tools row, with the home
+    inset, and the 44 px row over the field (voice, counts, own steps) for most
+    of it. `phoneFieldRoom` in `lib/composerScroll` holds the live rule; this is
+    the number the persistent chrome is budgeted against, and the inset lives
+    INSIDE it, which is why the budget below subtracts no safe-area of its own. */
 export const COMPOSER_PX = 109;
 /** The one banner slot under the bar (§2 rule 3): offline, degraded, or a
     decision that arrived elsewhere. It reserves its height in flow, so it is

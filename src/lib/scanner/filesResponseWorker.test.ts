@@ -3,6 +3,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import { signalFixtureIdentity, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { applyFilesDelta } from "@/lib/filesDelta";
 import fs from "node:fs";
 import os from "node:os";
@@ -19,7 +20,15 @@ import {
   type FilesResponseWorkerRuntime,
 } from "./filesResponseWorker";
 
+import { handoverDirectory } from "./filesResponseHandover";
+
 const WORKER_PATH = path.resolve(import.meta.dir, "../filesResponse.worker.ts");
+
+/** What is left in the two directories bodies travel through. */
+function handedOver(state: string): string[] {
+  const results = path.join(state, "files-response-results");
+  return [results, handoverDirectory(results)].flatMap(directory => directory && fs.existsSync(directory) ? fs.readdirSync(directory) : []);
+}
 
 test("files response worker bundles without request-scoped spawn deferral", async () => {
   const result = await Bun.build({
@@ -364,7 +373,7 @@ test("v2 resident worker preserves the certified base across discarded builds an
     expect(restarted.delta).toBeUndefined();
     const otherScope = await buildFilesResponseInWorker({ ...changed, deltaScope: "d".repeat(40) }, runtimeFor(stateDir), recovered);
     expect(otherScope.delta).toBeUndefined();
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+    expect(handedOver(stateDir)).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -407,7 +416,7 @@ for (const retirement of ["shutdown", "drained"] as const) {
       expect(next.delta?.base).toBe(first.etag);
       expect(Buffer.byteLength(next.delta!.body)).toBeLessThan(Buffer.byteLength(next.body) / 10);
       expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-      expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+      expect(handedOver(stateDir)).toEqual([]);
     } finally {
       await stopTestWorker();
       if (retiredChild) await stopFixtureProcess(retiredChild);
@@ -459,7 +468,7 @@ test("a retired worker still answers the next revision with a delta from its per
         })]] },
       ]]);
     }
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter((name) => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter((name) => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -481,7 +490,7 @@ test("a discarded worker build cannot replace the parent's certified delta base"
     const next = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir), { body, etag });
     expect(next.delta?.base).toBe(etag);
     expect(applyFilesDelta(parent, JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally { await stopTestWorker(); fs.rmSync(stateDir, { recursive: true, force: true }); }
 });
 
@@ -510,9 +519,32 @@ test.each(["v1", "v2"] as const)("a %s build from the base this worker built nam
     }
     expect(baseFiles()).toBe(0);
     expect(filesResponseWorkerPoolDiagnostics().spawns).toBe(spawns);
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test.each(["v1", "v2"] as const)("a %s summary build hands over its gzip once: none for a body the Viewer already holds, none for a full catalog", async protocol => {
+  const stateDir = scratchState();
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "8".repeat(40),
+    ...(protocol === "v2" ? { boardEpoch: "gzip" } : {}) };
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    expect(gunzipSync(first.gzip!).toString()).toBe(first.body);
+    const again = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir), first);
+    // Free disk space is in the body, so a rebuild may differ from its base.
+    if (again.etag === first.etag) expect(again.gzip).toBeUndefined();
+    else expect(gunzipSync(again.gzip!).toString()).toBe(again.body);
+    const changed = structuredClone(scoped);
+    changed.snapshot.projectCatalog = [{ project: "інший", conversations: 0, smt: 1 }] as never;
+    const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), again);
+    expect(gunzipSync(next.gzip!).toString()).toBe(next.body);
+    expect((await buildFilesResponseInWorker(request, runtimeFor(stateDir))).gzip).toBeUndefined();
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
@@ -573,7 +605,7 @@ test("a second route bundle recovers an evicted board base in the shared worker"
     expect(next.delta?.base).toBe(first.etag);
     expect(applyBoardDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
     expect(filesResponseWorkerPoolDiagnostics()).toMatchObject({ spawns: started, builds: builds + 1 });
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => name.endsWith(".base.json"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => name.endsWith(".base.json"))).toEqual([]);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -600,7 +632,7 @@ test("a worker that no longer holds the named base refuses before building and t
     expect(applyFilesDelta(JSON.parse(first.body), JSON.parse(next.delta!.body))).toEqual(JSON.parse(next.body));
     expect(filesResponseWorkerPoolDiagnostics().builds - builds).toBe(1);
     expect(writes.mock.calls.filter(([file]) => String(file).endsWith(".base.json")).length).toBe(1);
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results")).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     writes.mockRestore();
     await stopTestWorker();
@@ -669,6 +701,23 @@ test("the production worker persists only a completed operator summary", async (
     const after = await buildFilesResponseInWorker(changed, every, fresh);
     expect(after.etag).not.toBe(fresh.etag);
     expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
+    /* Free disk bytes alone move the ETag and leave the saved board alone. */
+    const ballast = path.join(stateDir, "ballast");
+    let same = after;
+    for (let round = 0; same.etag === after.etag && round < 20; round++) {
+      fs.appendFileSync(ballast, Buffer.alloc(4 * 1024 * 1024, 1), { flush: true });
+      same = await buildFilesResponseInWorker(changed, every, same);
+    }
+    expect(same.etag).not.toBe(after.etag);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(after.etag);
+    const moved = await buildFilesResponseInWorker(scoped, every, same);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(moved.etag);
+    /* The same holds without a delta scope, where the body is plain text. */
+    await stopTestWorker();
+    const first = await buildFilesResponseInWorker(summary, every);
+    fs.appendFileSync(ballast, Buffer.alloc(4 * 1024 * 1024, 1), { flush: true });
+    await buildFilesResponseInWorker(summary, every);
+    expect((await readSummaryBootstrap(stateDir))?.etag).toBe(first.etag);
   } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
@@ -1048,7 +1097,7 @@ test("a seat source whose check budget expires leaves the resident worker alive 
     expect(filesResponseWorkerPoolDiagnostics().pid).toBe(pid);
     expect(filesResponseWorkerPoolDiagnostics().spawns - before).toBe(1);
     expect(child.exitCode === null && child.signalCode === null, "one process served every request").toBe(true);
-    expect(fs.readdirSync(path.join(state, "files-response-results"))).toEqual([]);
+    expect(handedOver(state)).toEqual([]);
   } finally {
     fs.rmSync(path.join(state, "hold"), { force: true });
     await stopTestWorker();
@@ -1128,26 +1177,112 @@ test("seat agenda worker returns operator forms beside routed asks with source f
 test("task form currency survives the real board summary and notice builders", async () => {
   const { prototypeTask } = await import("@/lib/voiceCompanion/prototypeRead.fixture");
   const { withPrototypeReviewSummaries, prototypeReviewNotices } = await import("@/lib/prototypeReview/read");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
+  const { seatTickFormPage } = await import("@/lib/monitor/seatTickForms");
+  const { emptySeatTickState } = await import("@/lib/monitor/types");
+  const { DEFAULT_SEAT_TICK_POLICY, SEAT_TICK_WAKE_INTERVAL_MS } = await import("@/lib/monitor/seatTick");
+  const { defaultSeatTickSettings, effectiveSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
   const { seatAgendaInWorker } = await import("./filesResponseWorker");
   const state = scratchState();
   const task = prototypeTask("task-summary-form", "project-a");
-  task.prototypeReviews![0]!.source = { conversationId: "publishing-seat", pipelineId: "finished-lane", stageId: "design" };
-  const lane = { id: "finished-lane", task: "Published design", state: "completed", project: "project-a", stages: [], runs: [], taskIds: [task.id], createdAt: task.createdAt };
-  const body = { files: [], pipelines: [lane], tasks: withPrototypeReviewSummaries([task], new Map()), prototypeReviewNotices: prototypeReviewNotices([task]) };
+  const round = task.prototypeReviews![0]!;
+  round.source = { conversationId: "publishing-seat", pipelineId: "finished-lane", stageId: "design" };
+  const attempt = { n: 1, historical: false, state: "passed", verdict: { status: "pass" }, startedAt: "2026-10-10T11:59:00.000Z",
+    completedAt: "2026-10-10T12:00:01.000Z" };
+  const lane = { id: "finished-lane", task: "Published design", state: "completed", cursor: null, project: "project-a",
+    stages: [{ id: "design", kind: "run", next: null }], runs: [{ stageId: "design", attempts: [attempt] }],
+    taskIds: [task.id], createdAt: attempt.startedAt, closedAt: attempt.completedAt };
+  const now = Date.parse("2026-10-10T12:05:01.000Z");
+  const body = { files: [], ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]),
+    tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now) };
   expect(body.tasks[0]).not.toHaveProperty("prototypeReviews");
+  const wakeLine = (decisionForms: Awaited<ReturnType<typeof seatAgendaInWorker>>["forms"]) => seatTickFormPage({
+    project: task.project, now, decisionForms, state: emptySeatTickState(), seat: null, pipelines: [], tasks: [],
+    events: [], pullRequests: [], pullRequestsUnavailable: null, signals: [], ownLanes: [], children: [], childrenUnavailable: null,
+    changeFingerprint: "fixture", policy: DEFAULT_SEAT_TICK_POLICY,
+    settings: effectiveSeatTickSettings(defaultSeatTickSettings(task.project), now, SEAT_TICK_WAKE_INTERVAL_MS),
+  })?.rows[0]?.line;
   try {
-    const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", Date.parse("2026-11-12T12:00:00Z") / 1000, runtimeFor(state));
-    expect(result.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: task.prototypeReviews![0]!.id } });
-    expect(result.forms.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
+    const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", now / 1000, runtimeFor(state));
+    expect(result.forms).toMatchObject({ count: 1, rows: [{ stale: false, subject: { reviewId: round.id }, evidence: [] }] });
+    expect(wakeLine(result.forms)).toContain("| current |");
+
+    const later = { ...attempt, n: 2, startedAt: "2026-10-10T12:01:00.000Z", completedAt: "2026-10-10T12:02:00.000Z" };
+    lane.runs[0]!.attempts.push({ ...later, historical: true });
+    const retained = { ...body, ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const history = await seatAgendaInWorker(JSON.stringify(retained), "project-a", now / 1000, runtimeFor(state));
+    expect(wakeLine(history.forms)).toContain("| current |");
+
+    lane.runs[0]!.attempts.push({ ...later, n: 3, startedAt: "2026-10-10T12:03:00.000Z", completedAt: "2026-10-10T12:04:00.000Z" });
+    lane.closedAt = lane.runs[0]!.attempts[2]!.completedAt;
+    const retried = { ...body, ...boardSummaryLanes([], [lane as import("@/lib/pipelines/types").Pipeline]) };
+    const moved = await seatAgendaInWorker(JSON.stringify(retried), "project-a", now / 1000, runtimeFor(state));
+    expect(moved.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: round.id },
+      evidence: [{ code: "lane-moved-past", stale: true }] });
+    expect(wakeLine(moved.forms)).toContain("| STALE: lane-moved-past");
+
+    round.source.attempt = 1;
+    lane.runs[0]!.attempts[2] = { ...later, n: 3, startedAt: round.createdAt };
+    const readRound = (publishing = lane) => seatAgendaInWorker(JSON.stringify({
+      ...body, ...boardSummaryLanes([], [publishing as import("@/lib/pipelines/types").Pipeline]),
+      tasks: withPrototypeReviewSummaries([task], new Map(), now), prototypeReviewNotices: prototypeReviewNotices([task], now),
+    }), task.project, now / 1000, runtimeFor(state));
+    const tied = await readRound();
+    expect(wakeLine(tied.forms)).toContain("| STALE: lane-moved-past");
+
+    const repair = { ...lane,
+      stages: [{ ...lane.stages[0]!, onFail: { to: "design-fix", maxRounds: 2, onExhausted: "park" } },
+        { id: "design-fix", kind: "run", next: null }],
+      runs: [{ stageId: "design", attempts: [{ ...attempt, state: "failed", verdict: { status: "fail" }, completedAt: round.createdAt }] },
+        { stageId: "design-fix", attempts: [{ ...later, n: 1, startedAt: round.createdAt,
+          activatedBy: { stageId: "design", attempt: 1, edge: "fail" } }] }],
+    };
+    expect(wakeLine((await readRound(repair)).forms)).toContain("| STALE: lane-moved-past");
+
+    lane.runs[0]!.attempts[2]!.startedAt = "2026-10-10T12:00:00.090Z";
+    const decisionAt = "2026-10-10T12:00:00.010Z";
+    const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat",
+      text: "Use the compact layout", failingSince: decisionAt };
+    round.decision = {
+      chosen: [1], answers: round.questions!.map(question => ({ questionId: question.id, options: [0] })),
+      comment: "Use the compact layout", at: decisionAt, decidedBy: { kind: "operator" }, delivery,
+    };
+    const expectDeliveryPending = async () => {
+      // The operator owes nothing here, so the count is zero while the row and its warning stay.
+      const failed = await readRound();
+      expect(failed.forms).toMatchObject({ count: 0, rows: [{
+        id: `prototype-delivery:${round.id}`, stale: false, subject: { reviewId: round.id },
+        evidence: [{ code: "undelivered", stale: false }],
+      }] });
+      expect(wakeLine(failed.forms)).toContain("| answered; delivery pending |");
+    };
+    await expectDeliveryPending();
+    task.prototypeReviews!.push({
+      ...round, id: "round-b", createdAt: "2026-10-10T12:00:00.090Z", source: { ...round.source, attempt: 3 },
+      publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+      decision: {
+        chosen: [2], answers: round.questions!.map(question => ({ questionId: question.id, options: [1] })),
+        comment: "Use the spacious layout", at: "2026-10-10T12:00:00.100Z", decidedBy: { kind: "operator" },
+        delivery: { state: "sent", clientMessageId: "next-answer", conversationId: "seat", text: "Use the spacious layout" },
+      },
+    });
+    await expectDeliveryPending();
+    for (const state of ["sent", "acknowledged"] as const) {
+      round.decision.delivery = { ...delivery, state };
+      expect((await readRound()).forms).toMatchObject({ count: 0, rows: [] });
+    }
+    task.prototypeReviews!.pop();
+    delete round.decision;
+
     const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
     const { dismissAttention } = await import("@/lib/attention/dismissals");
     const previous = loadTasks();
-    const target = { kind: "prototype" as const, taskId: task.id, reviewId: task.prototypeReviews![0]!.id };
+    const target = { kind: "prototype" as const, taskId: task.id, reviewId: round.id };
     try {
       saveTasks([task]);
       await dismissAttention(target, { kind: "operator", surface: "desktop" });
       const withdrawn = { ...body, tasks: withPrototypeReviewSummaries(loadTasks()) };
-      const next = await seatAgendaInWorker(JSON.stringify(withdrawn), "project-a", Date.parse("2026-11-12T13:00:00Z") / 1000, runtimeFor(state));
+      const next = await seatAgendaInWorker(JSON.stringify(withdrawn), "project-a", now / 1000, runtimeFor(state));
       expect(next.forms.rows).toEqual([]);
     } finally { await dismissAttention(target, { kind: "operator", surface: "desktop" }, { undo: true }); saveTasks(previous); }
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }

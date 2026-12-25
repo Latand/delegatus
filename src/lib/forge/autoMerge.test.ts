@@ -1397,7 +1397,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
       expect(h.merges()).toEqual([["pr", "merge", "11", "--repo", REPO, "--squash", "--author-email", fixtureNoreply, "--match-head-commit", HEAD_B]]);
     expect(h.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_A, HEAD_B], mergedHead: HEAD_B });
-    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B }]);
+    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B, attempt: 0 }]);
     expect(h.updates()).toHaveLength(0);
   });
 
@@ -2034,6 +2034,71 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  test("the published head of a stage that did not pass keeps the PR a draft", async () => {
+    const record = lane("parked-failed");
+    record.baseBranch = "main";
+    record.state = "needs_decision";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.lastPassedCommit = HEAD_A;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes).toEqual([]);
+    // The lane accepts the head with a later pass: the same evidence readies it.
+    h.pipeline(record.id).lastPassedCommit = HEAD_X;
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test("a completed lane whose last output commit stayed local gets its PR readied", async () => {
+    // The record a privacy rewrite of the PR text leaves: the final read-only
+    // stage committed its report locally and has no completion time.
+    const record = lane("local-output");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.stages[1]!.outputs = ["review.md"];
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test.each([
+    ["nothing accepted it", null, true, false],
+    ["a passed review judged it", HEAD_X, false, false],
+    ["the remote refused a later one", null, true, true],
+  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft, superseded) => {
+    const record = lane("completed-failed-head");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    const published = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" as const };
+    record.runs[0]!.attempts[0]!.headContinuation = superseded ? { ...published, sha: "9".repeat(40), published } : published;
+    if (reviewed) record.runs[1]!.attempts[0]!.reviewHeadSha = reviewed;
+    // A later stage moved the accepted head, so the parent no longer matches.
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(draft);
+  });
+
+  test("a head that stops being accepted before the ready write keeps the PR a draft", async () => {
+    const [record] = draftLanes([11]);
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record!], prs: [openPr(11, { isDraft: true })] });
+    const write = h.ports.write;
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").lastPassedCommit = HEAD_B;
+      return write(args, repository, guard);
+    } });
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+  });
+
   /** Completed lanes with their own PR, one per number, on one repository and base. */
   const draftLanes = (numbers: number[]) => numbers.map(number => {
     const record = lane(`draft-${number}`);
@@ -2046,6 +2111,73 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
   const tipRead = (args: string[]) => args[1] === `repos/${REPO}/branches/main` && args.at(-1) === ".commit.sha";
   const declaredRead = (args: string[]) => args[1]?.startsWith(`repos/${REPO}/contents/`) ?? false;
   const readinessRead = (args: string[]) => args[1] === "graphql";
+
+  test.each([false, true])("a hold survives manual readiness (%s) and leaves the queue free for a peer", async manual => {
+    const lanes = draftLanes([11, 12]);
+    lanes[0]!.mergeHeldBy = "creator";
+    const pr = openPr(11, { isDraft: true });
+    const h = harness({ required: ["ci"], lanes, prs: [pr, openPr(12)] });
+    await h.sweep();
+    expect(pr.isDraft).toBe(true);
+    if (manual) pr.isDraft = false;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.merge("draft-11")).toBeUndefined();
+    expect(h.merge("draft-12")?.state).toBe("merged");
+    expect(h.writes.map(write => write.args.slice(1, 3))).toEqual([["merge", "12"]]);
+
+    delete h.pipeline("draft-11").mergeHeldBy;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.merge("draft-11")?.state).toBe("merged");
+    expect(h.writes.slice(1).map(write => write.args.slice(1, 3))).toEqual(
+      manual ? [["merge", "11"]] : [["ready", "11"], ["merge", "11"]]);
+  });
+
+  test("a hold on the same number in another upstream leaves the current owner eligible", async () => {
+    const [foreign, owner] = draftLanes([11, 11]) as [Pipeline, Pipeline];
+    foreign.id = foreign.delivery!.ownerId = "foreign";
+    foreign.delivery!.target.prRepository = "other/upstream";
+    foreign.mergeHeldBy = "creator";
+    const pr = openPr(11, { isDraft: true });
+    const h = harness({ required: ["ci"], lanes: [foreign, owner], prs: [pr, pr] });
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.writes.map(write => [write.args[1], write.repository])).toEqual([["ready", REPO], ["merge", REPO]]);
+  });
+
+  test.each([true, false])("a predecessor hold appearing at dispatch fences only that PR (draft %s)", async isDraft => {
+    const [old, owner, peer] = draftLanes([11, 11, 12]) as [Pipeline, Pipeline, Pipeline];
+    old.id = old.delivery!.ownerId = "predecessor";
+    owner.delivery!.epoch++;
+    const pr = openPr(11, { isDraft });
+    const h = harness({ required: ["ci"], lanes: [old, owner, peer], prs: [pr, pr, openPr(12)] });
+    const write = h.ports.write;
+    h.ports.write = (args, repository, guard) => {
+      if (args[2] === "11") h.pipeline(old.id).mergeHeldBy = "operator";
+      return write(args, repository, guard);
+    };
+    // The first lane can reserve the writer only after its settle interval.
+    // Once fenced, the peer gets its own full interval at the queue head.
+    await h.run(2 * MERGE_SETTLE_MS + 2 * MERGE_POLL_MS, () => h.merge(peer.id)?.state === "merged");
+    expect(h.pipeline(old.id).mergeHeldBy).toBe("operator");
+    if (!isDraft) expect(h.merge(owner.id)?.state).toBe("queued");
+    expect(h.writes.map(write => write.args.slice(1, 3))).toEqual([["merge", "12"]]);
+    expect(pr.isDraft).toBe(isDraft);
+    h.ports.write = write;
+    delete h.pipeline(old.id).mergeHeldBy;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 3);
+    expect(h.writes.slice(1).map(write => write.args.slice(1, 3))).toEqual(
+      isDraft ? [["ready", "11"], ["merge", "11"]] : [["merge", "11"]]);
+  });
+
+  test("a hold taken during credential acquisition stops the ready write", async () => {
+    const h = harness({ required: ["ci"], lanes: draftLanes([11]), prs: [openPr(11, { isDraft: true })] });
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").mergeHeldBy = "project seat";
+      return h.ports.write(args, repository, guard);
+    } });
+    expect(h.pipeline("draft-11").mergeHeldBy).toBe("project seat");
+    expect(h.writes).toEqual([]);
+    expect(h.merge("draft-11")).toBeUndefined();
+  });
 
   test("draft readiness reads the required-check policy once per repository and base in a pass", async () => {
     const h = harness({ setting: { enabled: false }, rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
@@ -2134,7 +2266,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await sweepAutoMerge(ports);
     expect(attempts).toBe(1);
     failing = false;
-    h.pipeline("draft-11").publishedCommit = HEAD_X;
+    h.pipeline("draft-11").lastPassedCommit = h.pipeline("draft-11").publishedCommit = HEAD_X;
     h.prs.get(11)!.head = HEAD_X;
     await sweepAutoMerge(ports);
     // The read, then the confirmation read after marking the PR ready.

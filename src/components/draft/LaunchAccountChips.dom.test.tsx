@@ -102,7 +102,7 @@ function phone(): void {
 
 const { AgentLaunchControls, revealScrollLeft, useAgentLaunchDraft } = await import("./AgentLaunchControls");
 const { DraftRuntimePill } = await import("./DraftRuntimePill");
-const { LimitsFooter } = await import("@/components/LimitsFooter");
+const { SystemBlock } = await import("@/components/navigation/SystemBlock");
 
 type Draft = ReturnType<typeof useAgentLaunchDraft>;
 
@@ -146,18 +146,17 @@ async function key(element: Element, name: string): Promise<void> {
   await act(async () => { element.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true }) as unknown as Event); });
 }
 
-test("a chip's percent and bar are the sidebar footer's for the same account", async () => {
-  const footer = await mount(<LimitsFooter density="line" />);
+test("a chip's percent is the sidebar's for the same account", async () => {
+  const footer = await mount(<SystemBlock />);
   const { host } = await mountLaunch();
   for (const [id, left] of [["main", 92], ["work", 41], ["backup", 7]] as const) {
-    const line = footer.querySelector(`[data-engine-limits="claude"] [data-footer-account="${id}"]`)!;
+    const line = footer.querySelector(`[data-engine-limits="claude"] [data-account-line-of="${id}"]`)!;
     expect(line).not.toBeNull();
-    expect(line.querySelector("[data-meter-value]")!.textContent).toBe(`left ${left}%`);
+    expect(line.querySelector("[data-account-left]")!.textContent).toBe(`${left}%`);
     expect(percent(chip(host, id))).toBe(`${left}%`);
-    expect(bar(chip(host, id))!.getAttribute("data-meter-bar")).toBe(bar(line)!.getAttribute("data-meter-bar"));
-    expect(barFill(chip(host, id))).toBe(barFill(line));
+    expect(bar(chip(host, id))!.getAttribute("data-meter-bar")).toBe(String(left));
   }
-  /* The number takes the warning colour the footer gives it once the limit is nearly spent. */
+  /* The number takes the warning colour once the limit is nearly spent. */
   expect((chip(host, "backup").querySelector("[data-weekly-percent]") as HTMLElement).style.color).toBe("var(--color-danger)");
   expect((chip(host, "main").querySelector("[data-weekly-percent]") as HTMLElement).style.color).toBe("var(--color-primary)");
   /* The screen reader hears the percent in the chip's name; the reset waits in the hint. */

@@ -340,7 +340,7 @@ jobs:
             [[ "$("$LLV_CLAUDE_BINARY" --version)" == "$version (Claude Code)" ]]
             bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
           )
-          verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
+          verify_claude_delivery 2.1.358 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
           # Native membership, ambiguity and restart coverage follows the newest admitted version.
           admitted=$(bun -e 'import { CLAUDE_NATIVE_DELIVERY_VERSIONS } from "./src/lib/runtime/claudeNativeDelivery.ts"; console.log(CLAUDE_NATIVE_DELIVERY_VERSIONS.at(-1))')
           verify_claude_delivery "$admitted" 'combined B/C boundary|loopback API: native-enabled|native-ambiguous|native Viewer delivery-controller process restart'
@@ -492,6 +492,25 @@ jobs:
         # npm's prepack builds the Viewer and the standalone runtime together.
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
+      - name: Verify installed updater compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/verify-installed-updater.ts
+
+          # Exercise the same build with one output unknown to the release.
+          probe=$(mktemp -d updater-unknown-XXXXXXXX)
+          trap 'rm -rf -- "$probe"' EXIT
+          printf '\n/%s/\n' "$probe" >> "$(git rev-parse --git-path info/exclude)"
+          echo probe > "$probe/output.js"
+          log="$RUNNER_TEMP/installed-updater-refusal.log"
+          if bun scripts/verify-installed-updater.ts > "$log" 2>&1; then
+            echo "Installed updater check accepted an unknown ignored folder" >&2
+            exit 1
+          fi
+          cat "$log"
+          grep -Fx "Rejected ignored path: $probe/" "$log"
+
       # Each check keeps its own home, configuration, state and temp roots and
       # its own log. All of them finish, and any one of them failing fails the
       # step, with every log printed.
@@ -566,7 +585,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # The comparator gives each shard a bounded phase. A batch that touches
+        # hundreds of files needs more shards to be judged inside that bound.
+        shard: ${{ fromJSON(github.event.pull_request.changed_files > 150 && '[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]' || '[1,2,3,4,5,6]') }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:

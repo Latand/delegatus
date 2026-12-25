@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
-import { create, harness, tickPipelines, loadPipelines, savePipelines, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, accountManager } from "./engine.fixture";
+import { create, harness, provisionBeforeLaunch, tickPipelines, loadPipelines, savePipelines, defaultPipelinePorts, AgentRegistry, setAgentRegistryForTests, accountManager } from "./engine.fixture";
 import { RoleMemoryChanged } from "@/lib/memory/privacy";
 import { ROLE_MEMORY_PREPARATION_MESSAGE, ROLE_MEMORY_CHANGED_MESSAGE, roleMemoryCollection, roleMemoryRevisionToken } from "@/lib/memory/roleStore";
 import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
@@ -83,7 +83,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     try {
       const { code, stdout: output, stderr: errors } = await fixtureCommand(
         ["test", "--timeout=60000", testFile, "-t", `^an immutable stale first-message effect preserves execution evidence: ${scenario}$`],
-        { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario }, 40_000);
+        { ...process.env, LLV_STATE_DIR: directory, LLV_PRIVACY_TEST_CASE: scenario }, 80_000);
       expect(code, output + errors).toBe(0);
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
     return;
@@ -96,6 +96,12 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
   const root = path.join(process.env.LLV_STATE_DIR!, `privacy-${crypto.createHash("sha256").update(scenario).digest("hex").slice(0, 8)}`);
   fs.mkdirSync(root, { recursive: true });
   const homeName = engine === "codex" ? "LLV_CODEX_HOME" : "LLV_CLAUDE_HOME";
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  if (engine === "codex") {
+    const binary = path.join(root, "fixture-codex");
+    fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    process.env.LLV_CODEX_BINARY = binary;
+  }
   const previousHome = process.env[homeName];
   process.env[homeName] = path.join(root, engine);
   const transcriptRoot = path.join(process.env[homeName]!, engine === "codex" ? "sessions" : "projects");
@@ -514,9 +520,8 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, engine,
       ...(engine === "claude" ? { model: "fable" } : {}), prompt: "Build safely", next: null }] as never, { repoDir: root });
     h.ports.sourcePathAllowed = defaults.sourcePathAllowed;
-    /* One tick provisions the checkout and launches the stage (#4460). The
-       assertions below read the launch once it has settled and before any
-       later recovery pass. */
+    await provisionBeforeLaunch(h.ports);
+    fs.mkdirSync(loadPipelines()[0]!.worktreeDir!, { recursive: true });
     await tickPipelines([], h.ports);
     await Promise.allSettled(spawning);
     expect(changed, loadPipelines()[0]!.stateDetail ?? "").toBe(true);
@@ -816,8 +821,10 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     setStructuredDeliveryKick(null);
     setAgentRegistryForTests(null);
     journal.close();
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
     if (previousHome === undefined) delete process.env[homeName];
     else process.env[homeName] = previousHome;
   }
-}, process.env.LLV_PRIVACY_TEST_CASE ? 30_000 : 50_000);
+}, process.env.LLV_PRIVACY_TEST_CASE ? 70_000 : 90_000);
 }

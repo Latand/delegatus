@@ -83,9 +83,10 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
 export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
-  // These launch tests wait for a second Bun test process. Reserve its
-  // slot before the parent starts spending the test's wall-clock budget.
-  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|rolePrivacyEffects(?:\.part[23])?|routing|terminalBudget)\.test\.ts$/.test(relative)) return true;
+  // These controller fixtures start another Bun test process for real
+  // restarts or per-scenario isolation. Reserve its slot before the parent
+  // starts spending the test's wall-clock budget.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|mechanicalRecovery(?:\.(?:authority|launch))?|recovery|rolePrivacy|rolePrivacyEffects(?:\.part\d+)?|routing|spawnSilence|terminalBudget)\.test\.ts$/.test(relative)) return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
     || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
     || relative === "src/lib/git/agentHistoryGuard.test.ts";
@@ -1121,7 +1122,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
     const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
     const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
-      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
+      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }],
+      checkpointEnvironment.env, { reuseFileDigests: true }) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.

@@ -168,6 +168,29 @@ test("a receipt the previous release wrote (format 1) still lets the same commit
   expect(JSON.parse(readFileSync(marker, "utf8")).version).toBe(2);
 }, 20_000);
 
+// The release that installs an update is the one already running, so a build may
+// only write where every earlier updater looks: a directory it can name.
+test("the diagram frame's build output is a path an installed updater accepts", async () => {
+  const repository = join(import.meta.dir, "..", "..", "..");
+  const command = JSON.parse(readFileSync(join(repository, "package.json"), "utf8")).scripts["build:diagram-frame"] as string;
+  const output = command.split(" ").at(-1)!;
+  const root = mkdtempSync(join(tmpdir(), "llv-release-output-")); roots.push(root);
+  const git = (...args: string[]) => expect(childProcess.spawnSync("git", args, { cwd: root }).status).toBe(0);
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(root, ".gitignore"), readFileSync(join(repository, ".gitignore")));
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qm", "fixture");
+  mkdirSync(join(root, output), { recursive: true });
+  for (const name of ["renderer.js", "chunk-1nzq374x.js", "manifest.json"]) writeFileSync(join(root, output, name), "{}");
+  const listed = childProcess.spawnSync("git", ["status", "--porcelain", "--ignored=matching", "--untracked-files=all"], { cwd: root, encoding: "utf8" });
+  expect(listed.stdout.trim()).toBe(`!! ${output}/`);
+  expect(await prepareExistingRelease(root)).toBeNull();
+  // The same files one level up are what stopped the first deploy.
+  writeFileSync(join(root, ".gitignore"), "/public/diagram-frame/\n");
+  git("-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qam", "fixture");
+  expect(await prepareExistingRelease(root)).toContain("cannot be proven generated");
+});
+
 test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record", "unknown-format"])("retry preserves and refuses unproven ignored contents: %s", async change => {
   const h = await retryReleaseFixture();
   expect(h.start().state).toBe("done");

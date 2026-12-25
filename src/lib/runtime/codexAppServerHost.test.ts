@@ -1,3 +1,4 @@
+import { defineVisualReplayCases } from "@/components/feed/visual/replayCases";
 import { wakeResponseEvidenceFromEvents } from "../monitor/seatWakeResponse";
 import { CODEX_SLEEP_GRACE_MS, CODEX_SLEEP_MAX_MS, TurnSilence, TURN_SILENCE_MS, TURN_SILENCE_REASON, turnSilenceProgress } from "./turnSilence";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
@@ -126,6 +127,8 @@ test.each([
   { version: "0.175.0", format: "structuredContent" },
   { version: "0.177.1", format: "structuredContent" },
   { version: "0.178.0", format: "structuredContent" },
+  { version: "0.179.0", format: "structuredContent" },
+  { version: "0.180.0", format: "structuredContent" },
 ])("a native gate callback uses the offered result format without operator attention (%j)", async ({ version, format }) => {
   const server = new FakeAppServer("gate-wait-thread");
   server.autoResolveServerRequests = false;
@@ -365,7 +368,7 @@ test("negotiates provider and per-model capabilities independently of userAgent"
   } finally { await host.release(); }
 });
 
-test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
+test.each(["0.162.7", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.172.1", "0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0", "0.179.0", "0.180.0"])("compatible CLI %s reaches thread/start and turn/start under its reviewed pin", async version => {
   // Exact pins load their own schema; other CLIs stand on a newer real schema above their pin.
   const unpinned: Record<string, { pin: string; schema: string }> = { "0.162.7": { pin: "0.162.1", schema: "0.163.0" }, "0.172.1": { pin: "0.172.0", schema: "0.172.0" } };
   const pin = unpinned[version]?.pin ?? version;
@@ -417,7 +420,7 @@ test("a self-updated CLI with a breaking schema is refused before spawning", asy
     cwd: "/repo", readProtocolVersion: () => "0.162.8", eventStore: new MemoryEventStore(),
     spawnProcess: (...args) => { spawned = true; return fakeSpawn(server)(...args); },
     generateProtocolSchemas: async () => ({ stable: '{"definitions":{}}', experimental: '{"definitions":{}}' }),
-  })).rejects.toThrow("CLI 0.162.8; Supported: 0.178.0, 0.177.1, 0.175.0; cause: not an additive extension of pin 0.162.1");
+  })).rejects.toThrow("CLI 0.162.8; Supported: 0.180.0, 0.179.0, 0.178.0; cause: not an additive extension of pin 0.162.1");
   expect(spawned).toBe(false);
 });
 
@@ -575,7 +578,11 @@ test("read-only structured hosts receive one writable isolated scratch root", ()
 });
 
 test("fresh and adopted app-server hosts enforce native delegation with Telegram connected or left out", async () => {
-  for (const connected of [false, true]) for (const allowed of [false, true]) for (const resumed of [false, true]) {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-host-"));
+  try { for (const connected of [false, true]) for (const allowed of [false, true]) for (const resumed of [false, true]) for (const configured of [null, "user", "auto_review"])
+    for (const approvalPolicy of ["on-request", "never", undefined]) {
+    fs.writeFileSync(path.join(codexHome, "config.toml"), configured ? `approvals_reviewer="${configured}"\n` : "");
+    const reviewer = !allowed ? "user" : approvalPolicy === "on-request" ? configured ?? "user" : null;
     clearTelegramConnection();
     const session = connected ? saveTelegramSession("placeholder-session-for-policy-grant-test") : null;
     if (session) writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef,
@@ -584,7 +591,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
     server.features = { memory_tool: true, telepathy: true, connectors: true, unlisted_worker: true };
     server.mcpServers.telegram = { url: "http://127.0.0.1:8809/mcp", enabled: true };
     const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
-    const options = { cwd: "/repo", allowSubagents: allowed, mcpServers: ["viewer", "telegram"],
+    const options = { cwd: "/repo", codexHome, cleanMemory: true, sandbox: "workspace-write", approvalPolicy, allowSubagents: allowed, mcpServers: ["viewer", "telegram"],
       env: { NODE_ENV: "test" as const, [TELEGRAM_CONNECTOR_TOKEN_ENV]: "B".repeat(43) },
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server, captured) };
     const host = resumed ? await CodexAppServerHost.adopt("policy-thread", options) : await CodexAppServerHost.start(options);
@@ -592,7 +599,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
       expect(captured.args).toContain(`agents.enabled=${allowed}`);
       expect(captured.args).toContain("features.hooks=true");
       expect(captured.args?.some(arg => arg.startsWith("hooks.PreToolUse=["))).toBe(true);
-      expect(captured.args?.includes('approvals_reviewer="user"')).toBe(!allowed);
+      expect(captured.args?.filter((arg) => arg.startsWith("approvals_reviewer="))).toEqual(reviewer ? [`approvals_reviewer="${reviewer}"`] : []);
       const params = server.requests.find((request) => request.method === (resumed ? "thread/resume" : "thread/start"))?.params as Record<string, unknown> | undefined;
       const config = params?.config;
       const cleanup = config as { features: { hooks: boolean }; hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
@@ -606,9 +613,12 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
         else expect(params?.developerInstructions).toBe(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       }
       if (!allowed) {
-        expect(config).toMatchObject({ approvals_reviewer: "user" });
         expect(config).toMatchObject({ features: { memory_tool: false, telepathy: false, connectors: false, unlisted_worker: false } });
-        expect(params).toMatchObject({ approvalsReviewer: "user" });
+      }
+      expect(params?.approvalPolicy).toBe(approvalPolicy ?? "never");
+      if (reviewer) {
+        expect(config).toMatchObject({ approvals_reviewer: reviewer });
+        expect(params).toMatchObject({ approvalsReviewer: reviewer });
       } else {
         expect(config).not.toHaveProperty("approvals_reviewer");
         expect(params).not.toHaveProperty("approvalsReviewer");
@@ -622,7 +632,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
         if (!allowed) expect(config).toMatchObject({ features: { [feature]: false } });
       }
     } finally { await host.release(); }
-  }
+  } } finally { fs.rmSync(codexHome, { recursive: true, force: true }); }
 });
 
 test("failed app-server feature discovery releases scratch and never starts a host", async () => {
@@ -5479,9 +5489,10 @@ describe("CodexAppServerHost", () => {
     const events = eventStore.load(parentThreadId);
     expect(events.filter((event) => event.kind !== "session-status")).toEqual([
       { kind: "turn-started", turnId: parentTurnId, seq: 2, accountingAt: expect.any(String) },
-      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3, codexSilence: expect.objectContaining({ output: true }) },
-      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4, codexSilence: expect.objectContaining({ output: true }) },
-      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5, codexSilence: expect.objectContaining({ output: true }) },
+      /* Each delta names the agent message it belongs to: one message is one text part. */
+      { kind: "delta", turnId: parentTurnId, text: "The parent answer ", seq: 3, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "stays one ", seq: 4, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
+      { kind: "delta", turnId: parentTurnId, text: "continuous stream.", seq: 5, partKey: "parent-item", codexSilence: expect.objectContaining({ output: true }) },
     ]);
     /* The parent's own record of the delegation is untouched, and the child's
        turn neither idles the parent's session nor steals its active turn. */
@@ -5489,7 +5500,7 @@ describe("CodexAppServerHost", () => {
 
     const live = events.reduce<RuntimeLiveTurn | null>(
       (turn, event) => event.kind === "delta"
-        ? appendRuntimeLiveTurnDelta(turn, event.turnId, event.text)
+        ? appendRuntimeLiveTurnDelta(turn, event.turnId, event.text, null, event.partKey ?? null)
         : turn,
       null,
     );
@@ -8332,3 +8343,32 @@ test.each(["reasoning", "agentMessage", "commandExecution"])("meaningful native 
     expect(await host.health()).toMatchObject({ status: "dead" });
   } finally { setSystemTime(); await host.release(); }
 });
+
+/* docs/investigations/intelligent-ui.md, cases 6, 8 and 9: one turn streamed in
+   Codex's own shape (agent-message deltas with their item ids and the
+   completed items) through this host's parser. */
+{
+  let turns = 0;
+  defineVisualReplayCases("codex", async (parts) => {
+    const turn = ++turns;
+    const threadId = `visual-replay-thread-${turn}`;
+    const turnId = `visual-replay-turn-${turn}`;
+    const eventStore = new MemoryEventStore();
+    const server = new FakeAppServer(threadId);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore, spawnProcess: fakeSpawn(server) });
+    const lines: string[] = [];
+    try {
+      server.notify("turn/started", { threadId, turn: { id: turnId } });
+      parts.forEach((deltas, index) => {
+        const itemId = `visual-replay-item-${turn}-${index}`;
+        for (const delta of deltas) server.notify("item/agentMessage/delta", { threadId, turnId, itemId, delta });
+        server.notify("item/completed", { threadId, turnId, item: { type: "agentMessage", id: itemId, text: deltas.join("") } });
+        lines.push(JSON.stringify({ type: "response_item", timestamp: "2026-11-30T16:40:00.000Z",
+          payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: deltas.join("") }] } }));
+      });
+      server.notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+      await Bun.sleep(0);
+      return { events: eventStore.load(threadId), lines };
+    } finally { await host.release(); }
+  });
+}

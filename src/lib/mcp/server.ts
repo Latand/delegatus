@@ -17,6 +17,7 @@ import { blockingWaitRole } from "@/lib/blockingWaits";
 import { shortIdsInAnswer, shortenHashesInText } from "@/lib/shortIds";
 import { normalizeShortIdArgs } from "./shortIdArgs";
 import { withMcpPageCursors, bindMcpPageCursorResult, mcpPageCursorCaller, MCP_PAGE_CURSOR_TOOLS, mcpPageCursorDescription, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS } from "./pageCursors";
+import { SHOW_VISUAL, VISUAL_CALL_MAX, VISUAL_KINDS } from "@/lib/visual/tool";
 import { ownerHistoryFiltersSchema, relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
 import { relayServiceToolsSchema } from "@/lib/externalRelay/ownerServiceTools";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
@@ -53,6 +54,7 @@ import { DeadlineExceededError, deadlineSignal } from "@/lib/deadline";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { operatorLocale } from "@/lib/operator/settings";
 import { MEMORY_KINDS } from "@/lib/memory/kinds";
+import { ORDER_SCOPES, ORDER_SUBJECTS, ORDER_TERMS } from "@/lib/decisions/orderTypes";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -173,6 +175,7 @@ export const MCP_TOOL_NAMES = [
   "read_secret_request",
   "dismiss_attention",
   "set_form_deadline",
+  "record_operator_decision",
   "bridge_report",
   "bridge_directive",
   "get_orchestrator",
@@ -204,6 +207,7 @@ export const MCP_TOOL_NAMES = [
   "link_check_address",
   "link_propose",
   "link_share_project",
+  "show_visual",
 ] as const;
 
 export type McpToolName = typeof MCP_TOOL_NAMES[number];
@@ -257,6 +261,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "dismiss_attention",
   /* Moves a form's answer deadline; a replay must answer the first write. */
   "set_form_deadline",
+  "record_operator_decision",
   /* Appends to the durable bridge log, so a replayed clientRequestId must return
      the original receipt rather than append the report a second time. */
   "bridge_report",
@@ -309,7 +314,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
-export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters"]);
+export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters", SHOW_VISUAL]);
 
 /** Explicit allowlist: read-like tools with durable effects still need keys. */
 export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
@@ -324,6 +329,7 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "list_pipelines", "list_tasks", "get_task",
   "deployment_status", "resources", "get_orchestrator", "account_limits", "agent_fleet",
   "link_check_address",
+  SHOW_VISUAL,
 ]);
 
 export const isMutatingMcpTool = (tool: McpToolName): boolean => MUTATING_MCP_TOOL_NAMES.has(tool);
@@ -591,6 +597,8 @@ function curatorDisclosureResult(tool: string, args: McpToolArgs, authority: Mcp
 export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) => Promise<McpToolPayload>) & {
   /** Server-derived caller and project, captured before consulting a receipt. */
   receiptIdentity?: () => string;
+  /** A saved answer can outlive the caller's authority over its lane. */
+  currentPublicationChallenge?: (pipelineId: string, sha?: string) => string | undefined;
   /** Pin a project selected by this tool, including an implicit selection. */
   captureReceiptTarget?: (args: McpToolArgs) => McpReceiptAccess;
   captureBoardRead?: (args: McpToolArgs, context: McpToolCallContext) => McpBoardRead;
@@ -816,7 +824,7 @@ export class McpTaskAppendRefusal extends McpToolRefusal {}
  * not belong: the witness cannot see that effect. A tool is added once its
  * binding has been read for that order.
  */
-const STORE_ONLY_MUTATING_TOOLS: ReadonlySet<string> = new Set(["seat_tick_settings"]);
+const STORE_ONLY_MUTATING_TOOLS: ReadonlySet<string> = new Set(["seat_tick_settings", "record_operator_decision"]);
 
 export class McpUnadmittedRefusal extends McpToolRefusal {
   constructor(message: string, details: McpToolPayload = {}) {
@@ -3108,8 +3116,8 @@ function recoveryAnswer(
   return { ...shared, ok: true, toolName, clientRequestId: requestId, replayed };
 }
 
-/** Generic board replies cannot expose task-private review history. */
-function withoutPrototypeTaskFields<T>(value: T): T {
+/** Omit task-private review history and recheck challenges in retained replies. */
+function publicAnswerFields<T>(value: T, currentChallenge?: McpToolBinding["currentPublicationChallenge"], sha?: string): T {
   const seen = new WeakMap<object, unknown>();
   const visit = (item: unknown): unknown => {
     if (!item || typeof item !== "object") return item;
@@ -3125,6 +3133,10 @@ function withoutPrototypeTaskFields<T>(value: T): T {
     const copy: Record<string, unknown> = {}; seen.set(item, copy);
     for (const [key, child] of Object.entries(record)) {
       if (task && ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"].includes(key)) continue;
+      if (key === "publicationRetryChallenge" && currentChallenge) {
+        const id = record.pipelineId ?? record.id;
+        if (typeof id !== "string" || typeof child !== "string" || child !== currentChallenge(id, sha)) continue;
+      }
       Object.defineProperty(copy, key, { value: visit(child), enumerable: true, writable: true, configurable: true });
     }
     return copy;
@@ -3182,7 +3194,8 @@ export function createMcpToolService(
           throw new McpToolRefusal(scopeError, scopeRefusal);
         }
       });
-      let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
+      let result = publicAnswerFields({ ...record.result, replayed: true }, bindings[tool].currentPublicationChallenge,
+        typeof effective.publicationRetrySha === "string" ? effective.publicationRetrySha : undefined);
       if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
@@ -3270,7 +3283,8 @@ export function createMcpToolService(
         const imageGuard = relayImageGuard(result);
         const imageNote = relayImageNote(result);
         if (!result.replayed) result = bindMcpPageCursorResult(typedTool, result, pageCaller);
-        result = withoutPrototypeTaskFields(result);
+        result = publicAnswerFields(result, binding.currentPublicationChallenge,
+          typeof effectiveArgs.publicationRetrySha === "string" ? effectiveArgs.publicationRetrySha : undefined);
         if (!isOriginalKeyLookupResult(result)) {
           context.assertResult?.(result);
         }
@@ -4279,7 +4293,7 @@ export function createMcpToolService(
              server's cause and whether the same call can succeed later. */
           const namedRefusal = error instanceof McpToolRefusal && typeof error.details.code === "string" && typeof error.details.retryable === "boolean"
             && (error instanceof McpUnadmittedRefusal || BOARD_READ_TOOLS.has(typedTool) || typedTool === "issue_report" || typedTool === "github_app_connect" || typedTool === "relay_clones" || typedTool === "link_check_address" || typedTool === "link_propose" || typedTool === "link_share_project" || typedTool === "message_receipt" || typedTool === "request_secret" || typedTool === "leave_lesson" || typedTool === "pipeline_action" || error.details.code === "cross_project_refused" || error.details.code === "workspace_forbidden"
-              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline"].includes(typedTool)
+              || ["create_orchestrator", "rotate_orchestrator", "ask_orchestrator_in_parallel", "deploy_exact_sha", "legatus_decide", "set_form_deadline", "record_operator_decision"].includes(typedTool)
               || error.details.code === "CONVERSATION_NOT_FOUND" && error.details.retryable === false)
             ? { code: error.details.code, retryable: error.details.retryable } : null;
           const retiredRefusal = error instanceof McpToolRefusal
@@ -4605,6 +4619,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "A draft target also needs the top-level project argument; region and point accept intent \"show\" only. A rejected target names the kind it read and the fields that kind expects.",
   ].join(" "),
   set_form_deadline: "For the current Legatus seat only. Set or move the answer deadline of a waiting local form Legatus can settle: questions only, exactly one recommended option per question, no native association and no question that needs the operator's own answer, while the installation's Legatus switch is on. at is an ISO 8601 instant between 5 minutes and 7 days from now; basis says in 1–300 characters why this deadline. At the deadline Legatus takes the recommended answers under its own name, unless the operator answered first. A timer the operator cancelled is refused until the operator restores it. The operator can add 30 minutes, cancel and restore.",
+  record_operator_decision: "Record a decision the operator gave in chat, in the turn they give it. For the current Legatus seat and designated project seats only. Form answers are recorded by themselves. Send the question, the decision and an exact quote; Delegatus finds the operator's message that holds the quote among the recent messages of the conversation, and answers decisionId, its question and message {conversationId, messageRef, at}. Only words the operator typed count. A paraphrase, an agent's message, text Delegatus put into the operator's message (bridge reports, task titles and texts, the frame of a Telegram reply), a quote or code block, and five or more words in a row that an agent wrote earlier in the conversation are refused with what to send instead. Delegatus cannot recognise text pasted without marks from anywhere else: quote it only when the operator adopts it. The same message and question again is a replay (recorded: already-recorded); a different decision or comment for them is added as a revision and the earlier one stays. Under another question nothing is recorded while the message holds decisions: the refusal message_holds_decisions lists them. Leave it when your decision is there as it stands, repeat the listed question word for word to change that decision or its comment, or name the listed ids in separateFrom to record one more. When the operator changes their mind in a later message, record that message with replaces. A decision that holds beyond this turn is an order: send order with its scope and term. The reply lists under related the orders in force and the lines of the standing note on the same subject; call again with ends for those the operator's words end, and they end in one write. What you do not name stays in force. holdsOn marks an order that reaches further or holds longer than the new one, or the operator's own when a member gave the new one: it stays, and where a member's order conflicts with the operator's, the operator's applies. Seats get the whole list at every start, so it holds 6000 characters: a write above that records nothing and answers orders_full with the list; join orders into this one or end some, then call again.",
   publish_prototype_review: "Trimmed question text: 1–300 Unicode code points, recommended target 240; option label: 1–120, recommended target 90. Hard maxima remain 300/120. Preserve complete decision scope and option identity. Other text bounds in Unicode code points: clientRequestId 1–160, title 1–120 trimmed, variant name 1–60 trimmed, variant description 1–300 trimmed, caption 0–200, path 1–4096. Byte bounds: image 4194304, video 67108864, image set 50331648, total set 201326592; retained store 2147483648, at most 200 rounds, and task history at most 30 rounds/1048576 metadata bytes. For issue-report approval pass issueReport from show and issueReportRecommend, omitting title, taskId, questions and variants. questions (3–7 on a task, 1–7 without one): {id, text, options: 2–6 {label, recommended?} with exactly one recommended, multiple?, other?}; a review may carry questions without variants. Publish a prototype review on a TASK. Variants require a lane visual-critic pass, an eligible passed fix after its last fail, or an explicit operator skip recorded on the critic attempt. Operator skips publish with a skipped-critic statement; agents cannot skip this gate and must retry the critic stage or leave the skip to the operator; use prototype → critic → proto-fix (2 rounds) → publish, whose publish stage calls this tool. A refusal names the missing evidence; retry after it is resolved with a new clientRequestId. In a pipeline omit taskId: the server binds your stage to its pipeline's task. Outside a pipeline supply taskId in your own project. A seat may omit taskId: the form (questions required) then lives in its conversation and the «Рішення» column. Short form: title, dir, variants [{number:1..9,name,description}]; immediate files use variant-N or vN, viewport width, en/uk and caption in their filenames. Matching -original and -changed suffixes form before/after pairs. Full form: variants with frames [{path,originalPath?,caption,width?,lang?}] and videos [{path,caption}]. Every variant needs a short name, one or two lines about its character and differences, and media. Delegatus copies PNG/JPEG/WebP and MP4/WebM to local state. The paired owner also receives a rich Telegram carousel with up to 50 image previews; a definite Telegram limit refusal uses a smaller preview and a link to the full review. Failed or unconfirmed posts carry telegramPost state and a reason on the review and in the seat wake. Bounds: 9 variants, 240 files including originals, 4 MiB/image, 64 MiB/video, 48 MiB images and 192 MiB total. Read roots match the image viewer: home/worktrees, stage scratch and evidence roots (the durable evidence folder and legacy /var/tmp); unreadable sources refuse the whole review with a copy instruction. Same clientRequestId replays the original publication. The operator opens the task review, chooses one variant or a combination and comments; read_prototype_review returns the saved decision and history.",
   resend_prototype_review_telegram: "Resend a saved round to the paired owner as a rich Telegram carousel by reviewId. Resends are limited to the caller’s project. The same clientRequestId sends once; a new key intentionally sends another copy. The answer includes durable telegramPost state and a reason code on failure or uncertainty. This does not choose a variant or send the operator’s answer to the seat.",
   /* Quoted: a bare key ending in "secret" before a string reads as a credential line to the privacy gate. */
@@ -4660,7 +4675,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`project` defaults to your own on a list, and is required to add or remove.",
   ].join(" "),
   claude_cloud_task: "Read saved Claude Cloud task readiness per allowed account without contacting the provider. prepare queues automatic discovery, repair and creation on every allowed account, or accountId, and returns immediately. Read again for the result and relay each localized step with its link. Only the operator, root or this project’s designated seat may prepare. Requires a GitHub repository; the project account pool is the off switch.",
-  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
+  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. expectedRevision is the override revision: overrideRevision on every read row (0 before any override exists), not the binding revision, which automatic preparation keeps advancing; a stale one answers conflict with the current overrideRevision. A set override reads discovering, then ready or unavailable with a code and reason by its deadlineAt. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
   role_presets: [
     "workerLimit reads the machine default and each project's own worker limit, with current running counts; detail:true adds overrides and the newest 20 changes. Set workerLimit {value: 1..64 or null, project?: project, reason: required text up to 300 characters} to change the machine default or one project's limit; running seats read it at their next wake. Do not combine workerLimit with overrides; expectedRevision applies only to overrides.",
     "Read — and change — which engine, model and effort each role runs on (builder, reviewer, verifier, architect, orchestrator, cleaner, prod-auditor, deployer, maintainer, and the builder and reviewer variants such as `trivial`, `frontend` or `apply-fixes`), the mapping the Settings agent mapping edits and `PUT /api/roles` writes.",
@@ -4668,7 +4683,9 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`overrides` writes, in the shape of the PUT: `{ [roleId]: { config?, variants? } }`, where a full `{ engine, model, effort }` sets a row and `null` resets it to the shipped default; an absent key is left alone, and `promptScaffold: null` restores the shipped prompt text (a scaffold cannot be set from here). Example: `{ builder: { config: { engine: \"claude\", model: \"claude-sonnet-5-5\", effort: \"high\" } }, reviewer: { config: null } }`.",
     "Only the designated orchestrator seat and the operator's own session write; any other caller reads, and its write is refused with `role_presets_write_refused` before anything else is checked.",
     "The whole write is refused, and nothing is stored, when a row names an engine, model or effort outside the launch catalogue (`role_presets_invalid`, with the offending `violations` and `choices`) or when `expectedRevision` is not the current revision (`role_presets_stale_revision`, carrying the current registry to resend against). `expectedRevision` is optional.",
-    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it; running agents keep the runtime they started on.",
+    "A write answers `{changed, revision, previousRevision, health, rows}`, each row as `{row, before, after}`. The revision check, the write and its audit record are one step under a lock shared by every process that writes the registry: every write, from this tool, from the Settings mapping and from the startup retirement pass, is appended, with who made it, to `role-presets-audit.jsonl` beside role-presets.json, and a write whose record cannot be stored is undone and refused with `role_presets_audit_unavailable`. A change reaches launches that start after it, planned pipeline stages included; running agents keep the runtime they started on.",
+    "`project` with `overrides` writes that project's own rows instead: they stand over the machine's for its launches, `null` clears one so the machine's row holds again, and `until` (ISO date and time) ends the rows this write sets. An operator's order for one project goes here. A read with `project` answers that project's effective roles and names its own rows in `projectRows`; a read without it answers the machine's roles and your project's rows beside them. A project row carries engine, model, effort and a Codex service tier.",
+    "A stage whose creator named its engine, model or effort keeps them. A write answers those that have not started and still differ from the new row in `plannedStages` (`{pipelineId, stageId, project, row, engine, model, effort, named}`, at most 50, with `plannedStagesTotal`): change each with pipeline_action override-stage. Accounts are not changed here; they stay in account_project_binding.",
     "No role or variant moves onto the Antigravity engine (Gemini) on its own say-so: a write that would is refused whole with `role_presets_antigravity_unconfirmed`, naming the rows. Ask the operator; only after they confirm that move for those rows, resend with `confirmAntigravity` listing them. A row already on Antigravity may change its model or effort without it; moves between Claude and Codex need nothing.",
   ].join(" "),
   voice_tools: "Manage proposed voice-only MCP servers: list, status, propose or remove. Every agent, delegated workers included, may propose. Proposals execute nothing. Credentials are entered only in the voice settings. Only the operator browser may dry-run, approve, reject, configure or remove; MCP remove always refuses with voice_tools_operator_required. After proposing, direct the operator to the voice settings to run and review the probe. Commands are bun or uv; environment variables may not choose the launch (PATH, HOME, LD_*, NODE_OPTIONS, BUN_*, UV_*, PYTHON*, XDG_*); a package launch (bun x, uv tool run) sets no cwd and accepts only a registry package name with an optional version (npm @version or @tag, Python ==version); local scripts require an entryFile pin; HTTP URLs are loopback or HTTPS. Pinned changes return an approved server to pending.",
@@ -4681,6 +4698,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`enabled: true|false` writes, and answers the same view afterwards. Only the designated orchestrator seat of the Delegatus project and the operator's own session write; any other caller, a seat of another project and a seat's parallel self included, is refused with `auto_updates_write_refused` (with a `reason`) before anything changes. Turning them on where `availability` is not `available` is refused with `auto_updates_unavailable`.",
     "Every write is recorded with who made it and when, on the setting and in the Update dialog's history. Idempotent by clientRequestId.",
   ].join(" "),
+  show_visual: `Draw one figure in the chat, in its place among your answer; nothing is stored. kind and data are those of the fenced blocks in this server's instructions, plus kind table {"columns":["Lane"],"rows":[["a"]]}; for mermaid, data is the diagram's text. At most ${VISUAL_CALL_MAX} characters in all; a fenced block holds more. Answers that it is shown, or which field is wrong.`,
   account_limits: "Read each account's last observed usage: per account `engine`, `accountId`, `active`, `nextChosen` (the account the reset-aware selector would choose for unpinned work in the caller's project, when available), `fresh` (recent enough for launch selection to act on), `plan`, the `session` and `weekly` windows and every metered model tier as {usedPercent, resetsAt}, and `observedAt`. Narrow with `engine` and `accountId`; the next choice is computed before narrowing. A read of the durable observations the accounts panel shows; it never asks a provider.",
   issue_report: [
     "Prepare a Delegatus bug report through the dedicated issue-reporter. Any identified session can prepare a preview. Publication requires a saved decision on its exact text.",
@@ -4955,6 +4973,28 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     at: z.string().datetime({ offset: true }),
     basis: z.string().min(1).max(1200),
   }).strict(),
+  record_operator_decision: z.object({
+    clientRequestId: clientRequestIdSchema,
+    quote: z.string().trim().min(1).max(2000).describe("The operator's own words, copied exactly from their message; line breaks and spacing may differ."),
+    question: z.string().trim().min(1).max(300).describe("What was decided, as a question. Keep the wording when you call again about the same decision."),
+    decision: z.string().trim().min(1).max(300).describe("What the operator chose, in plain words; one of options when you list them."),
+    options: z.array(z.string().trim().min(1).max(120)).min(1).max(6).optional().describe("The alternatives that were on the table."),
+    recommendation: z.string().trim().min(1).max(300).optional().describe("What you had recommended."),
+    comment: z.string().trim().min(1).max(2000).optional().describe("Conditions the operator attached."),
+    conversationId: entityIdSchema.optional().describe("Where the operator wrote it, when that is not your own conversation."),
+    messageRef: entityIdSchema.optional().describe("One of the candidates a quote_ambiguous refusal listed."),
+    project: z.string().trim().min(1).max(200).optional().describe("Legatus only: the project the decision is about. Omitted, the project of the conversation."),
+    replaces: z.string().trim().min(1).max(300).optional().describe("decisionId of the earlier decision the operator changed in this new message; form:<reviewId>/<questionId> for a form answer."),
+    separateFrom: z.array(z.string().trim().min(1).max(300)).min(1).max(20).optional().describe("The decisionIds this same message already holds, when the operator made one more decision in it."),
+    order: z.object({
+      scope: z.enum(ORDER_SCOPES).describe("How far it reaches: task (one task), project (this project), machine (every project on this machine)."),
+      term: z.enum(ORDER_TERMS).optional().describe("task: ends when the task is done. date: holds until until. changed: holds until the operator says otherwise. Defaults to date with until and to task with taskId."),
+      until: z.string().trim().min(10).max(40).optional().describe("2027-01-15 (through that day) or an ISO 8601 instant."),
+      taskId: z.string().trim().min(1).max(200).optional().describe("The task, for scope task or term task."),
+      about: z.enum(ORDER_SUBJECTS).optional().describe("runtime for engine, model, effort or account: only a pointer, set the value with role_presets."),
+    }).strict().optional().describe("Send it when the decision holds beyond this turn, so that the next seat starts with it. Words about the present work (\"quickly\", \"check everything\") have scope task."),
+    ends: z.array(z.string().regex(/^(?:o_|note:)[a-f0-9]{12}$/)).min(1).max(40).optional().describe("Ids from related that the operator's words end: orders (o_…) and lines of the standing note (note:…). Without order, the words only lift them."),
+  }).strict(),
   publish_prototype_review: prototypePublishSchema,
   resend_prototype_review_telegram: z.object({ clientRequestId: clientRequestIdSchema, reviewId: z.string().regex(/^pr_[a-f0-9]{7,32}$/i) }).strict(),
   read_prototype_review: z.object({ clientRequestId: clientRequestIdSchema.optional(), reviewId: z.string().regex(/^pr_[a-f0-9]{32}$/).optional(), taskId: z.string().min(1).optional() }).strict(),
@@ -5043,6 +5083,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   send_message: z.object({
     clientRequestId: clientRequestIdSchema,
+    urgent: z.boolean().optional().describe("Project seat only. For a stop or urgent instruction, request delivery during the current turn at the next supported boundary. Otherwise the message waits for the next turn."),
     conversationId: z.string().optional(),
     transcriptPath: z.string().optional(),
     text: z.string().min(1),
@@ -5167,6 +5208,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       comparison: z.boolean().optional(),
     }).optional().describe("Delivery target, using the PR head repository remote and full branch. The canonical repository plus branch has one Delegatus publisher. A competing creation becomes an internal comparison lane and names its owner; host Git/gh tools remain unchanged."),
     task: z.string().min(1).describe("Board title for the pipeline, in the operator's language."),
+    mergeHold: z.boolean().optional().describe("Keep the lane PR in draft and hold automatic merge until pipeline_action set-merge-hold releases it. Defaults to false."),
     prTitle: z.string().trim().min(1).max(120).regex(/^[^\r\n]+$/).optional().describe("English public PR title, separate from the board title. When omitted, derives an English title from the task or stage report."),
     taskIds: z.array(z.string()).optional()
       .describe("Board tasks this pipeline's work belongs to (#1720), recorded durably on the pipeline. EVERY stage launch — run, review-loop, retry, fail branch — reads this list at launch time and joins those tasks, so passing it in the create call is what keeps one product outcome on one card; a pipeline created without it is given a placeholder task of its own. Each id must name an existing task in the pipeline's project. pipeline_action \"link-task\" adds one afterwards, for the stages that have not started yet."),
@@ -5187,9 +5229,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     ),
     src: z.string().optional().describe("Optional for an authenticated exact caller generation; otherwise required. Creator transcript path (.jsonl) under the shared Claude transcript store or a Codex sessions root; a native ~/.claude/projects path is normalized to its shared-store mirror when that file exists."),
     autoStart: z.boolean().optional().describe("false creates a draft for the operator to start from the board."),
+    requirePublicationRetryGrant: z.boolean().optional().describe("After publication fails, wait for a fresh owner publish decision for each retry."),
     publication: z.enum(["internal", "remote-branch"]).optional().describe("Omitted: publish when the owner delivery target has a remote, local-only when it has none. internal: never push while the lane runs. remote-branch: requires a remote, pushes every accepted revision and fences reviews on the delivery branch. Without baseRef, the controller fetches origin/<baseBranch> time-bounded, or resolves local <baseBranch> when origin is absent."),
   }).passthrough(),
   pipeline_action: z.object({
+    mergeHold: z.boolean().optional().describe("Required for set-merge-hold. The lane creator, current project seat or operator can hold automatic readiness and merge (true) or resume normal readiness checks and the merge queue (false). Marking a PR ready on GitHub leaves the hold in place."),
     repeatReason: repeatReasonSchema.optional().describe("Why retry-stage or resolve-decision repeats the stage. Omitted stays unknown unless the controller knows the cause."),
     src: z.string().optional().describe("set-src: creator transcript path; required for this action."),
     overwrite: z.boolean().optional().describe("set-src: true authorizes replacing existing creator lineage; defaults to false."),
@@ -5200,7 +5244,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     full: z.unknown().optional().describe("true returns the full record; default answers omit large bodies and name the detail read."),
     pipelineId: entityIdSchema,
     /* #774: was `z.string().min(1)` while the route admitted a fixed set. */
-    action: z.enum(PIPELINE_ACTIONS).describe("resolve-decision: the pipeline creator answers a settled needs_decision question, reserving a fresh attempt of the same stage. For an interrupted Claude Cloud submission that remains unknown, resolve-decision releases remote custody without starting work: the creator, current project seat or operator supplies answer explaining why proceeding is acceptable, plus the same guards. Then use retry-stage. The orphan may still execute, a cloud retry may duplicate it, and its old result is ignored. To continue locally, override-stage runtime=local followed by retry-stage also releases that custody. The same sequence abandons a Codex Cloud task that already has an id: its result is ignored and attempt N+1 starts on the new runtime. Requires answer, expectedStageId, expectedAttempt and expectedRevision from get_pipeline. Reuse clientRequestId only for the identical answer. continue-review: new addRounds grants are refused because the review budget is fixed after work starts. Previously accepted requests can replay their receipts without increasing the budget. accept-head (#2187): the creator or operator takes that unreviewed head as it is, and the lane follows the review stage's pass edge or completes. Available in needs_review and for a parked legacy terminal re-check. Requires expectedRevision from get_pipeline. retry-merge (#2187): a completed lane whose automatic merge stopped (merge.state blocked or cancelled) goes back into its repository's merge queue; refused while the project's merge setting is off. preview-legacy-review: read-only; answers how a legacy review-loop stage would convert into a reviewer run stage plus one fix stage, or every reason it cannot, with a recommended finite reviewLimit. convert-legacy-review: the creator or operator applies that conversion explicitly; requires expectedRevision, and stageId, reviewLimit and implementerStageId when the preview asks for them; reuse clientRequestId only to replay it. revert-legacy-review: restores the original definition while nothing has run under the conversion; requires stageId and expectedRevision."),
+    action: z.enum(PIPELINE_ACTIONS).describe("resolve-decision: the pipeline creator answers a settled needs_decision question, reserving a fresh attempt of the same stage. A stage parked before it gave a verdict takes the answer in its own conversation. For an interrupted Claude Cloud submission that remains unknown, resolve-decision releases remote custody without starting work: the creator, current project seat or operator supplies answer explaining why proceeding is acceptable, plus the same guards. Then use retry-stage. The orphan may still execute, a cloud retry may duplicate it, and its old result is ignored. To continue locally, override-stage runtime=local followed by retry-stage also releases that custody. The same sequence abandons a Codex Cloud task that already has an id: its result is ignored and attempt N+1 starts on the new runtime. Requires answer, expectedStageId, expectedAttempt and expectedRevision from get_pipeline. Reuse clientRequestId only for the identical answer. continue-review: new addRounds grants are refused because the review budget is fixed after work starts. Previously accepted requests can replay their receipts without increasing the budget. accept-head (#2187): the creator or operator takes that unreviewed head as it is, and the lane follows the review stage's pass edge or completes. Available in needs_review and for a parked legacy terminal re-check. Requires expectedRevision from get_pipeline. retry-merge (#2187): a completed lane whose automatic merge stopped (merge.state blocked or cancelled) goes back into its repository's merge queue; refused while the project's merge setting is off. preview-legacy-review: read-only; answers how a legacy review-loop stage would convert into a reviewer run stage plus one fix stage, or every reason it cannot, with a recommended finite reviewLimit. convert-legacy-review: the creator or operator applies that conversion explicitly; requires expectedRevision, and stageId, reviewLimit and implementerStageId when the preview asks for them; reuse clientRequestId only to replay it. revert-legacy-review: restores the original definition while nothing has run under the conversion; requires stageId and expectedRevision."),
     stageId: z.string().min(1).optional().describe("The stage a graph edit, a legacy-review conversion or a retry-stage names. retry-stage: the stage the pipeline waits on, retried whatever ended its attempt; without launchId it is sent as expectedStageId with that stage's current attempt as expectedAttempt, so a stage or attempt that moved on is refused with STAGE_CHANGED."),
     stage: pipelineStageSchema.optional().describe("add-stage: the complete stage definition. Keeps next and onFail as supplied unless after explicitly selects a pass edge to insert into."),
     after: z.string().min(1).optional().describe("add-stage only: splice into this stage's pass edge. That stage points to the new stage, which inherits its former next; every other edge stays unchanged. Independent of index."),
@@ -5235,7 +5279,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     expectedOwner: z.string().optional(),
     expectedEpoch: z.number().int().positive().optional(),
     reason: z.string().optional(),
-    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
+    publicationRetryChallenge: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("publish: copy the current get_pipeline publicationRetryChallenge and supply full acceptedSha to authorize one gated retry."),
+    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A lane parked on a read-write stage attempt that did not pass (for example a Cloud builder that ended partial) also accepts its clean committed worktree HEAD here, from the lane's creator, its project's seat or the operator: it publishes that head so the next Cloud retry can start from it, never counts it as passed or reviewed, and keeps the accepted head and the attempt's verdict; run retry-stage after the publication settles (it is refused before that). It answers 409 while that attempt still holds its Cloud task or a submission with an unknown outcome, and the refusal names the way on. A known task: run retry-stage first, so the original task is collected; after an override-stage to another runtime that retry abandons the task instead, so return the stage to its original runtime before collecting. A Codex Cloud submission without a task id cannot be collected or retried: look for it in Codex Cloud, then leave the stage with skip-stage or close. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof, once the stage's turn has ended. That HEAD may replace commits the stage amended or rebased before they were published; it must keep every commit already on the delivery branch. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
     link: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
       .describe("attach-link and detach-link (#2059): a PR or issue as \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, or a list. A bare number means the pipeline's delivery repository. Attach what discovery cannot see: the pipeline's lane and delivery branches, its delivery.pr and the PR its stages reported are found without it. Allowed in every state; detach removes only links attached by hand. The answer carries workLinks, the resolved links."),
     part: z.boolean().optional().describe("attach-link only. True marks partial issue delivery. False authorizes closure when the lane lands. Omission preserves the stored intent."),
@@ -5243,13 +5288,18 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     taskId: z.string().min(1).optional().describe("link-task and unlink-task: the board task. unlink-task also clears finishes for it."),
     finishes: z.boolean().optional().describe("link-task only (#2187): whether this pipeline finishes the task. An upsert: on a task already linked it only sets or clears the flag; absent leaves it as it is. A marked lane's task moves to Done when the lane completes (merge setting off) or its PR merges (on), once no other started pipeline on the task is open."),
   }).passthrough().superRefine((args, ctx) => {
+    if (args.action === "set-merge-hold" && args.mergeHold === undefined) {
+      ctx.addIssue({ code: "custom", path: ["mergeHold"], message: "set-merge-hold requires mergeHold" });
+    }
     if (args.action !== "resolve-decision") return;
     for (const field of ["answer", "expectedStageId", "expectedRevision"] as const) {
       if (typeof args[field] !== "string" || !args[field].trim()) ctx.addIssue({ code: "custom", path: [field], message: `resolve-decision requires ${field}; read get_pipeline and retry the corrected request` });
     }
     if (!Number.isSafeInteger(args.expectedAttempt) || (args.expectedAttempt ?? 0) < 1) ctx.addIssue({ code: "custom", path: ["expectedAttempt"], message: "resolve-decision requires positive expectedAttempt from get_pipeline" });
     if (args.clientRequestId.length > 200) ctx.addIssue({ code: "custom", path: ["clientRequestId"], message: textLengthError("clientRequestId", args.clientRequestId.length, 200, "UTF-16 code units") });
-  }).meta({ allOf: [{ if: { properties: { action: { const: "resolve-decision" } }, required: ["action"] }, then: { required: ["answer", "expectedStageId", "expectedAttempt", "expectedRevision"], properties: { expectedAttempt: { minimum: 1 }, clientRequestId: { maxLength: 200, "x-length-unit": "UTF-16 code units" } } } }] }),
+  }).meta({ allOf: [
+    { if: { properties: { action: { const: "set-merge-hold" } }, required: ["action"] }, then: { required: ["mergeHold"] } },
+    { if: { properties: { action: { const: "resolve-decision" } }, required: ["action"] }, then: { required: ["answer", "expectedStageId", "expectedAttempt", "expectedRevision"], properties: { expectedAttempt: { minimum: 1 }, clientRequestId: { maxLength: 200, "x-length-unit": "UTF-16 code units" } } } }] }),
   recorded_check: recordedCheckInput.extend({ clientRequestId: clientRequestIdSchema }).strict(),
   stage_report: z.object({
     frames: renderedFrames.optional().describe("On a pass that checked rendered screens: the final screenshots you looked at, for the pull request. Path relative to LLV_EVIDENCE_DIR, SHA-256 of the file, viewport width in pixels, language and theme. Optional: a pass without frames stands."),
@@ -5400,6 +5450,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   get_pipeline: z.object({
     full: z.boolean().optional().describe("true returns the complete pipeline, including prompts, transcripts, delivery and work links."),
+    publicationRetrySha: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("Request publicationRetryChallenge for this exact clean HEAD on the current attempt, including a merged or new continuation. Supply the same full SHA as acceptedSha on publish."),
     clientRequestId: clientRequestIdSchema.optional(),
     pipelineId: entityIdSchema,
     stageId: z.string().min(1).optional()
@@ -5699,7 +5750,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
   codex_cloud_environment: z.object({ action: z.enum(["read", "set"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/).optional(), environmentId: z.string().max(200).nullable().optional(),
-    expectedRevision: z.number().int().nonnegative().optional(), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
+    expectedRevision: z.number().int().nonnegative().optional().describe("For set: the override revision (overrideRevision on a read row, 0 before any override exists), not the binding revision."), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
     clientRequestId: clientRequestIdSchema.optional() }).strict(),
   account_project_binding: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -5769,6 +5820,10 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       promptScaffold: z.null().optional().describe("null restores the shipped prompt text. A scaffold cannot be set from here."),
     }).passthrough()).optional()
       .describe("The mapping change, keyed by role id. Omit to read the registry. Engine and model must be in the launch catalogue and the effort valid for them, or the whole write is refused."),
+    project: z.string().trim().min(1).optional()
+      .describe("With overrides: write this project's own rows, over the machine's. Without: read that project's effective roles. Name it as any project-scoped tool does."),
+    until: z.string().trim().min(1).nullable().optional()
+      .describe("ISO date and time the project rows set by this write end; the machine's rows hold again after it. Omit or null for no end. Only with overrides and project."),
     expectedRevision: z.string().trim().min(1).optional()
       .describe("The registry revision this change was made against; a stale one is refused with the current registry. Only with overrides."),
     confirmAntigravity: z.array(z.string().trim().min(1).max(64)).max(64).optional()
@@ -5790,6 +5845,14 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     enabled: z.boolean().optional()
       .describe("true turns automatic updates on, false turns them off. Omit to read the state."),
+  }).passthrough(),
+  /* Any value reaches the handler: its answer names the wrong field, where the
+     protocol's own refusal would print a schema trace. */
+  show_visual: z.object({
+    clientRequestId: clientRequestIdSchema.optional(),
+    kind: z.unknown().meta({ type: "string", enum: [...VISUAL_KINDS] }),
+    title: z.unknown().optional().meta({ type: "string" }),
+    data: z.unknown().meta({ type: ["object", "string"] }),
   }).passthrough(),
   account_limits: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
@@ -5922,9 +5985,17 @@ function readOperatorLocale(): "en" | "uk" | null {
   }
 }
 
-export function viewerMcpInstructions(locale?: "en" | "uk" | null): string {
-  return `${VIEWER_MCP_BASE_INSTRUCTIONS}${operatorLanguageInstruction(locale === undefined ? readOperatorLocale() : locale)}`;
+/** `figures`: the session's answers are read in Delegatus, where a figure is
+    drawn. An answer that leaves for Telegram, or an outside client's own
+    window, has no drawing surface and is told nothing about one. */
+export function viewerMcpInstructions(locale?: "en" | "uk" | null, figures = true): string {
+  return `${VIEWER_MCP_BASE_INSTRUCTIONS}${figures ? ` ${FIGURE_INSTRUCTIONS}` : ""}${operatorLanguageInstruction(locale === undefined ? readOperatorLocale() : locale)}`;
 }
+
+const FIGURE_INSTRUCTIONS = "Figures: your chat answer can draw. Use one when it reads faster than words: numbers compared, a flow with branches, a schedule. One number, a short list or a yes stays in words. Write a fenced block, or call show_visual {kind, title, data} with the same data. ```chart {\"type\":\"bar|line|area\",\"unit\":\"$\",\"x\":[\"Mon\"],\"series\":[{\"name\":\"Runs\",\"data\":[4]}]}, or type scatter with xLabel, yLabel and [x,y] points. ```metrics {\"items\":[{\"label\",\"value\":3,\"unit\",\"delta\":-1,\"against\":\"last week\",\"better\":\"down\"}]}. ```timeline {\"events\":[{\"at\":\"14:05\",\"label\",\"note\",\"state\":\"done|running|failed|waiting\"}]}. ```compare {\"rows\":[\"Cost\"],\"options\":[{\"name\",\"values\":[\"low\"],\"recommended\":true}]}. ```mermaid flowchart, sequenceDiagram or stateDiagram-v2, up to 50 lines. A pipe table sorts by itself. Text bound for Telegram, files, commits or tasks gets words.";
+
+/** The tools of a session whose answers are read where nothing is drawn. */
+export const TEXT_ONLY_MCP_TOOL_NAMES: readonly McpToolName[] = MCP_TOOL_NAMES.filter(name => name !== SHOW_VISUAL);
 
 const VIEWER_MCP_BASE_INSTRUCTIONS = "This server is Delegatus, registered under the MCP key `viewer`, so its tools are named mcp__viewer__*. List tasks newest-first with status sets, openOnly, ids or query and follow nextCursor. Lists are compact by default; full:true retrieves complete records; get_pipeline is compact by default. Use get_task for complete records. Writes acknowledge changedFields and revision. Use seat_tick_settings verbose:true to read the complete monitor note. Use clientRequestId on mutations; pure reads may omit it for a fresh observation. Static readMore hints require includeHints:true or full:true. Reuse it only when replaying the same logical operation. Launch admission names new tasks before the agent starts, using the supplied title and a concise launcher brief or a short title derived from the prompt. Refinement is optional: for a legacy placeholder, update_task with refine: { text } supplies a short human title (3–10 words) on the first line and at most two concise sentences. Read-only roles skip refinement. A refine that answers TASK_NOT_FOUND means your conversation holds no task; carry on. Keep an existing meaningful title; the reply says already-named when one exists. Reuse the same text on retry. A task's text is for the human who reviews the board, and refine writes only that; agent-facing context (the prompt, the working notes, the ids, the rules, the state) belongs in the separate details field of create_task and update_task, condensed, which the card shows behind one collapsed Details row. Use agent_fleet first for compact counts by engine, model, effort and account; request detail or filters only when needed. Read the board through these tools rather than curl: list_pipelines with state `open` and compact: true for the open lanes, get_pipeline with stageId for one stage's conclusion, deployment_status and agent_activity with compact: true, and account_limits for each account's usage windows.";
 
@@ -5991,6 +6062,12 @@ export function mcpToolResponse(result: McpToolResult, textOnly: boolean) {
       clientRequestId: null, replayed: false, actionSent,
       error: `Images unavailable: ${unavailable}.${actionSent ? " Service actions may already have run; do not repeat them." : ""}`, retryable: false }) }], isError: true,
   };
+  /* A figure's call answers its writer in one line: the figure stands, or the field that is wrong. */
+  if (result.toolName === SHOW_VISUAL) return {
+    content: [{ type: "text" as const, text: result.ok ? String(result.shown) : `Not shown. ${result.error}` }],
+    ...(textOnly ? {} : { structuredContent: Object.fromEntries(Object.entries(result)) }),
+    ...(result.ok ? {} : { isError: true }),
+  };
   const content = [{ type: "text" as const, text: JSON.stringify(result) }, ...images];
   const note = relayImageNote(result);
   if (note) content.push({ type: "text", text: note });
@@ -6006,18 +6083,19 @@ export function mcpToolResponse(result: McpToolResult, textOnly: boolean) {
   };
 }
 
-export function createViewerMcpServer(service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): McpServer {
+/** `figures: false` serves a session with no drawing surface: neither the tool nor a word about it. */
+export function createViewerMcpServer(service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false, figures = true): McpServer {
   // The SDK uses JSON Schema validation for outgoing elicitation, while tool
   // inputs use Zod. Stateless tool calls need no AJV instance or meta-schemas.
   // Keep the SDK's validator and its lifetime local to this server when used.
   let elicitationValidator: AjvJsonSchemaValidator | undefined;
   const server = new McpServer({ name: MCP_SERVER_NAME, version: "1.0.0" }, {
     maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
-    instructions: viewerMcpInstructions(),
+    instructions: viewerMcpInstructions(undefined, figures),
     jsonSchemaValidator: { getValidator(schema) {
       return (elicitationValidator ??= new AjvJsonSchemaValidator()).getValidator(schema);
     } },
-    capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...MCP_TOOL_NAMES] } } },
+    capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...(figures ? MCP_TOOL_NAMES : TEXT_ONLY_MCP_TOOL_NAMES)] } } },
   });
   server.registerResource("memory-profile-format", "delegatus://memory-profile/format", {
     mimeType: "application/json", description: "File layout and bounds for a private Delegatus memory profile.",
@@ -6026,7 +6104,7 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.
   // No registered tool declares outputSchema, so text-only output is valid.
-  registerViewerMcpTools(server, service, tools, textOnly);
+  registerViewerMcpTools(server, service, figures ? tools : tools.filter(name => name !== SHOW_VISUAL), textOnly);
   return server;
 }
 
@@ -6034,7 +6112,8 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
  * Register the Viewer MCP tools on a server: the one registry every surface
  * serves, the agents' stdio and `/api/mcp` servers and the external OAuth
  * endpoint (`src/lib/mcp/observer/http.ts`), so a tool added here appears on
- * each of them.
+ * each of them. `show_visual` is the exception: only a session whose answers
+ * are read in Delegatus has it.
  */
 export function registerViewerMcpTools(server: McpServer, service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): void {
   const response = (result: McpToolResult) => mcpToolResponse(result,

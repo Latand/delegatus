@@ -30,6 +30,13 @@ const accounts = [
 
 const RESET = Math.floor(NOW / 1_000) + 86_400;
 
+test("a reset window cannot trigger seat rotation or establish successor headroom", () => {
+  const sample = observation("incumbent", 100, NOW / 1000);
+  sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET };
+  expect(seatQuotaUsedPercent(sample, NOW)).toBeNull();
+  expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(20);
+});
+
 test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite its stale companion window", freshWindow => {
   const sample = observation("incumbent", 10, RESET);
   sample.limits!.weekly = { usedPercent: 20, resetsAt: RESET + 86_400, observedAt: Math.floor((NOW - 6 * 60_000) / 1_000), source: "live" };
@@ -43,6 +50,25 @@ test.each(["session", "weekly"] as const)("a fresh %s crossing triggers despite 
   }
   expect(seatQuotaUsedPercent(sample, NOW)).toBeNull();
   expect(seatQuotaTriggerUsedPercent(sample, NOW)).toBe(95);
+});
+
+test.each(["claude", "codex"] as const)("%s seat usage reads an account without a session window from its weekly one", engine => {
+  const aged = Math.floor((NOW - 6 * 60_000) / 1_000);
+  const used = (session: object | null, weekly: object | null) => {
+    const sample = { ...observation("spare", 10, RESET), engine };
+    sample.limits = { ...sample.limits!, session: session as never, weekly: weekly as never };
+    return seatQuotaUsedPercent(sample, NOW);
+  };
+  const weekly = { usedPercent: 58, resetsAt: RESET };
+  expect(used(null, weekly)).toBe(58);
+  expect(used({ usedPercent: 70, resetsAt: RESET }, weekly)).toBe(70);
+  for (const broken of [{ usedPercent: 58, resetsAt: RESET, observedAt: aged }, { usedPercent: 101, resetsAt: RESET },
+    { usedPercent: 58, resetsAt: -1 }, { usedPercent: 58, resetsAt: RESET, source: "cache" }]) {
+    expect(used(null, broken)).toBeNull();
+    expect(used(broken, weekly)).toBeNull();
+  }
+  expect(used({ usedPercent: 10, resetsAt: RESET }, null)).toBeNull();
+  expect(used(null, null)).toBeNull();
 });
 
 test.each(["claude", "codex"] as const)("%s spends the soonest binding window before a larger balance", (engine) => {
@@ -72,7 +98,7 @@ test.each([
   const third = { id: "third", authPresent: true };
   const samples = [observation("default", 10, RESET + 86_400), observation("spare", 50, RESET), observation("third", 30, reset)];
   for (const pool of [[...accounts, third], [third, ...accounts], [...accounts].reverse().concat(third)]) {
-    expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: "default" });
+    expect(selectHeadlessAccount(pool, samples, "spare", [], NOW)).toEqual({ kind: "available", accountId: reset === null ? "default" : "spare" });
   }
 });
 
@@ -143,6 +169,16 @@ test("a fresh transcript-reconciled usage limit removes that account from automa
     kind: "available",
     accountId: "spare",
   });
+});
+
+test("a fresh authentication check cannot renew an old transcript window", () => {
+  const sample = observation("default", 100, RESET);
+  sample.provenance.source = "transcript";
+  sample.limits!.session!.observedAt = (NOW - 600_000) / 1000;
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
+  delete sample.limits!.session!.observedAt;
+  sample.limits!.capturedAt = (NOW - 600_000) / 1000;
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("unknown");
 });
 
 function copilotSnapshot(accountId: string, usedPercent: number, resetsAt: number | null, observedAt = NOW - 10 * 60_000): DurableQuotaObservation {
@@ -223,19 +259,25 @@ test("headless selection keeps reset unknown when any exhausted governing window
   });
 });
 
-test("headless selection keeps reset unknown when exhausted evidence names an expired reset", () => {
+test("a passed reset leaves an authenticated account eligible", () => {
   const expiredReset = Math.floor(NOW / 1_000) - 1;
   expect(selectHeadlessAccount([accounts[0]!], [observation("default", 100, expiredReset)], "default", [], NOW)).toEqual({
-    kind: "exhausted",
-    resetsAt: null,
+    kind: "available",
+    accountId: "default",
   });
 });
 
-test("the hold verdict keeps an expired reset that selection reports as unknown, and the reading it rests on (#3158)", () => {
+test.each(["codex", "claude"] as const)("a fresh limit-reached answer from %s holds through a passed reset", engine => {
+  const sample = { ...observation("default", 40, Math.floor(NOW / 1_000)), engine, limitReached: true };
+  expect(accountQuotaVerdict([sample], "default", NOW).capacity).toBe("exhausted");
+  expect(accountQuotaVerdict([{ ...sample, limitReached: false }], "default", NOW).capacity).toBe("unknown");
+});
+
+test("the stage guard treats a passed reset as unknown", () => {
   const expiredReset = Math.floor(NOW / 1_000) - 1;
   const observations = [observation("default", 100, expiredReset)];
   expect(accountQuotaVerdict(observations, "default", NOW)).toEqual({
-    capacity: "exhausted", resetsAt: expiredReset, observedAt: new Date(NOW - 1_000).toISOString() });
+    capacity: "unknown", resetsAt: null, observedAt: new Date(NOW - 1_000).toISOString() });
   expect(accountQuotaVerdict([observation("default", 100)], "default", NOW)).toMatchObject({ capacity: "exhausted", resetsAt: null });
 });
 

@@ -1,6 +1,7 @@
 import type { FocusFrameIndex } from "@/lib/attention/resolve";
 import type { FocusRect } from "@/lib/attention/types";
 import { conversationIdentity } from "@/lib/accounts/identity";
+import { cloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import { stageAttempts } from "@/components/pipelines/pipelineModel";
@@ -52,7 +53,8 @@ export function conversationOwners(cards: readonly KanbanCard[], files: readonly
       for (const stage of pipeline.stages) {
         for (const attempt of stageAttempts(pipeline, stage.id)) {
           const file = (attempt.agentPath ? byPath.get(attempt.agentPath) : undefined)
-            ?? (attempt.conversationId ? byConversation.get(attempt.conversationId) : undefined);
+            ?? (attempt.conversationId ? byConversation.get(attempt.conversationId) : undefined)
+            ?? byPath.get(cloudConversationPath(pipeline.id, stage.id, attempt.n));
           if (!file) continue;
           const key = conversationIdentity(file);
           if (!owners.has(key)) owners.set(key, { cardId: card.id, file, stage: { pipeline, stage } });

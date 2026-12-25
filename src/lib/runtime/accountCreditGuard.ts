@@ -60,7 +60,8 @@ export function assertPipelineTurnAllowed(conversationId: string, registry?: Age
   if (registry && pipelineRequiresReaderUpgrade(conversationId, registry)) {
     throw new StructuredDispatchDeferredError("pipeline requires a newer reader; queued input is retained");
   }
-  if (pipelineOwner(conversationId, registry)?.attempt.suspension) {
+  const owner = pipelineOwner(conversationId, registry);
+  if (owner?.pipeline.state === "paused" || owner?.attempt.suspension) {
     throw new StructuredSendRefusedError("pipeline attempt is suspended; its controller owns recovery");
   }
 }

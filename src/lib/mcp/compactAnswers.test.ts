@@ -52,13 +52,17 @@ const creatorBindings = () => viewerMcpBindings(undefined, undefined, {
   callerAttribution: () => ({ kind: "agent", conversationId: creator.id, role: "builder" }),
 });
 
-const CURRENT_HEAD = execFileSync("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), encoding: "utf8" }).trim();
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+function localRepository() {
   const repo = fs.mkdtempSync(path.join(sandbox, "local-repo-"));
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", ...args], { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main"); git("commit", "-q", "--allow-empty", "-m", "base");
+  return { repo, git };
+}
+
+test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+  const { repo, git } = localRepository();
   const bindings = creatorBindings();
   const args = { task: "Local lane", src: creatorPath, repoDir: repo, baseRef: git("rev-parse", "HEAD"), autoStart: false,
     stages: [{ id: "build", kind: "run", engine: "codex", prompt: "Build", next: null }] };
@@ -158,13 +162,14 @@ test("stage_report acknowledgement is compact, while one stage read retains ever
 
 test("create_pipeline answers an acknowledgement, and get_pipeline still reads the whole record (#1845)", async () => {
   const bindings = creatorBindings();
+  const { repo, git } = localRepository();
   const created = await bindings.create_pipeline({
     clientRequestId: "compact-create",
     task: "Compact create answer\nwith a body the acknowledgement must not echo",
     spec: CORPUS_BODY_MARKERS.spec.repeat(300),
     src: creatorPath,
-    repoDir: process.cwd(),
-    baseRef: CURRENT_HEAD,
+    repoDir: repo,
+    baseRef: git("rev-parse", "HEAD"),
     autoStart: false,
     stages: [
       { id: "build", kind: "run", engine: "codex", model: "gpt-6-astra", effort: "medium", prompt: CORPUS_BODY_MARKERS.stagePrompt.repeat(400), next: "verify" },
@@ -518,6 +523,76 @@ test("stage metadata passes through trusted text and sensitive-key redaction", a
   expect(stage.role!.params.password).toBe("demo-x");
 });
 
+async function retryReads() {
+  const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
+  const { publicationChallenge } = await import("@/lib/pipelines/publicationGrant");
+  setSystemTime(new Date("2026-10-12T12:00:00Z"));
+  const pipeline = reviewedPipeline();
+  setSystemTime();
+  pipeline.srcConversationId = "conversation_creator";
+  pipeline.lastPassedCommit = "a".repeat(40);
+  pipeline.publicationRetryGate = { after: "failed" };
+  pipeline.delivery = {
+    target: { repository: pipeline.project, remote: "origin", branch: pipeline.branch },
+    disposition: "owner", publish: "enabled", ownerId: pipeline.id, epoch: 1, active: true, journal: [],
+    operation: { id: "failed", epoch: 1, sha: pipeline.lastPassedCommit, state: "settled" },
+  };
+  const domain: import("./bindings").ViewerMcpDomainDependencies = {
+    ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "builder" }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "builder" }),
+    readPipelineRecord: id => id === pipeline.id ? pipeline : null,
+    patchPipeline: async () => ({ pipeline }),
+  };
+  const service = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+  const challenge = publicationChallenge(pipeline);
+  expect(challenge).toHaveLength(64);
+  return { pipeline, service, challenge };
+}
+
+test("publication retry challenges from compact and stage reads satisfy the publish schema", async () => {
+  const { TOOL_INPUT_SCHEMAS } = await import("./server");
+  const { pipeline, service, challenge } = await retryReads();
+  const pipelineId = pipeline.id, acceptedSha = pipeline.lastPassedCommit;
+  for (const scope of [{}, { stageId: "build" }, { full: true }]) {
+    const answer = await service.callTool("get_pipeline", { pipelineId, publicationRetrySha: acceptedSha, ...scope });
+    if (!answer.ok) throw new Error(answer.error);
+    expect(answer.publicationRetryChallenge).toBe(challenge);
+    expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ pipelineId, action: "publish", clientRequestId: "retry",
+      acceptedSha, publicationRetryChallenge: answer.publicationRetryChallenge }).success).toBe(true);
+  }
+});
+
+test("publication retry challenges follow current decision authority across reads and receipts", async () => {
+  const { pipeline, service, challenge } = await retryReads();
+  const pipelineId = pipeline.id;
+  const read = (clientRequestId: string) => service.callTool("get_pipeline", { pipelineId, full: true, clientRequestId });
+  const list = (clientRequestId: string) => service.callTool("list_pipelines", { ids: [pipelineId], statusOnly: true, clientRequestId });
+  const action = (clientRequestId: string) => service.callTool("pipeline_action", { pipelineId, action: "pause", clientRequestId });
+  expect(await read("before")).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+  expect(await list("list-before")).toMatchObject({ ok: true, pipelines: [{ id: pipelineId, publicationRetryChallenge: challenge }] });
+  expect(await action("pause-before")).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+  pipeline.srcConversationId = "conversation_successor";
+  for (const scope of [{}, { stageId: "build" }, { full: true }]) {
+    const answer = await service.callTool("get_pipeline", { pipelineId, ...scope, publicationRetrySha: pipeline.lastPassedCommit,
+      actor: { kind: "operator" } });
+    expect(answer).toMatchObject({ ok: true, pipelineId, requirePublicationRetryGrant: true });
+    expect(answer).not.toHaveProperty("publicationRetryChallenge");
+  }
+  for (const answer of [await read("after"), await read("before"), await action("pause-after"), await action("pause-before")]) {
+    expect(answer).toMatchObject({ ok: true, pipelineId, requirePublicationRetryGrant: true });
+    expect(answer).not.toHaveProperty("publicationRetryChallenge");
+  }
+  for (const listed of [await list("list-after"), await list("list-before")]) {
+    expect(listed).toMatchObject({ ok: true, pipelines: [{ id: pipelineId, requirePublicationRetryGrant: true }] });
+    expect(JSON.stringify(listed)).not.toContain("publicationRetryChallenge");
+  }
+  pipeline.srcConversationId = "conversation_creator";
+  expect(await read("before")).toMatchObject({ ok: true, replayed: true, publicationRetryChallenge: challenge });
+  pipeline.publicationRetryGate = { after: "another-failure" };
+  expect(await read("before")).not.toHaveProperty("publicationRetryChallenge");
+});
+
 test("health-probe authorization still refuses every pipeline read before its binding runs", async () => {
   const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
   const bindings = viewerMcpBindings();
@@ -754,6 +829,27 @@ test("agent_activity compact rows drop paths, host detail and the reports (#1845
   expect(compact).not.toHaveProperty("selection");
   expect(JSON.stringify(compact)).not.toContain("transcriptPath");
   for (const conversation of compact.conversations) expect(bytes(conversation)).toBeLessThan(250);
+});
+
+test("account_limits reports a reading as not fresh once a window's reset passed or its own reading aged", async () => {
+  const { accountLimitRows } = await import("./compactAnswers");
+  const now = Date.parse("2026-12-02T07:11:00.000Z");
+  const nowSec = now / 1000;
+  const read = (weekly: { usedPercent: number; resetsAt: number | null; observedAt?: number }) => accountLimitRows({
+    engine: "codex",
+    accounts: { claude: [], codex: [{ accountId: "codex-a" }], copilot: [] },
+    active: { claude: null, codex: "codex-a", copilot: null },
+    observations: { claude: {}, copilot: {}, codex: { "codex-a": {
+      engine: "codex", accountId: "codex-a", authenticated: true, bootId: "boot",
+      authCheckedAt: new Date(now - 60_000).toISOString(), observedAt: new Date(now - 60_000).toISOString(),
+      provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly, plan: null, capturedAt: nowSec - 60 },
+    } } },
+    now,
+  })[0]!;
+  expect(read({ usedPercent: 100, resetsAt: nowSec + 60 })).toMatchObject({ fresh: true, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: nowSec })).toMatchObject({ fresh: false, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: null, observedAt: nowSec - 301 })).toMatchObject({ fresh: false });
 });
 
 test("account_limits answers each account's windows and tiers, narrowed by engine and account (#1845)", async () => {

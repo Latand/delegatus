@@ -1,4 +1,5 @@
 import { runtimeControlFacts } from "@/lib/agentState/control";
+import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
 import { captureSetupScope } from "@/lib/agent/setupTreeProof";
@@ -83,8 +84,8 @@ import { supervisedRuntimeHostUnavailableReason } from "./flags";
 import { StructuredHostAdoptionCleanupError, StructuredSessionMaterializationError, type EngineHost, type HostState, type SessionMaterializationEvidence } from "./engineHost";
 import type { MessageOrigin } from "./messageOrigin";
 import { agentMessageOrigin, delegatusMessageOrigin } from "./agentMessageAuthor";
-import { isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
-import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, type StructuredOrphanStopDependencies } from "./registry";
+import { DELIVERY_REASON_LIMIT, isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
+import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, structuredClaimRefusalDetail, type StructuredOrphanStopDependencies } from "./registry";
 import { AntigravityAcpHost, type AntigravityAcpHostOptions } from "./antigravityAcpHost";
 import { CopilotAcpHost, type CopilotAcpHostOptions } from "./copilotAcpHost";
 import { publishStructuredDeliveryHost, releaseStructuredDeliveryHost, settleHostlessSessionProjections, structuredDeliveryLastError, structuredDeliveryHostForConversation, retainUnpublishedStructuredLaunchHost, StructuredDeliveryControllerUnavailableError } from "./structuredDeliveryController";
@@ -601,7 +602,7 @@ function structuredSpawnFailureReason(error: unknown): string {
     return supervisedRuntimeHostUnavailableReason("structured spawn runtime host");
   }
   const message = error instanceof Error ? error.message : "structured spawn failed";
-  return hardenedRedact(message).replace(/\s+/g, " ").trim().slice(0, 500) || "structured spawn failed";
+  return hardenedRedact(message).replace(/\s+/g, " ").trim().slice(0, DELIVERY_REASON_LIMIT) || "structured spawn failed";
 }
 
 function admissionTransportReason(error: unknown): string {
@@ -3715,8 +3716,10 @@ export async function spawnStructuredConversation(
     const assertResumeSurvivorsRetired = () => {
       if (!resumeKey) return;
       const entry = startupHostSnapshot(input.registry, resumeKey).entries[sessionKeyId(resumeKey)];
-      if ((entry?.structuredTerminationSurvivors?.length ?? 0) > 0) {
-        throw new Error("structured resume host termination still has live survivors");
+      const survivors = entry?.structuredTerminationSurvivors ?? [];
+      if (survivors.length > 0) {
+        throw new Error(`structured resume host termination still has live survivors: termination-survivors; ${
+          describeProcesses(survivors.filter(identity => processIdentityStatus(identity) !== "dead").map(identity => identity.pid))}`);
       }
     };
     /* Refuse before runtime admission, and repeat after its async boundary.
@@ -3767,8 +3770,10 @@ export async function spawnStructuredConversation(
          here, while the recorded process is still running (#3811): stopping
          it first left a parked attempt with neither its host nor a resume. */
       if (!adoptionClaim?.claimOwner) await assertStageGitRehostProvable(input.registry, input.receipt.conversationId, input.spec.cwd);
+      const cleanup: { refusal: string | null } = { refusal: null };
       if (!adoptionClaim?.claimOwner
-        && await stopTerminalStructuredOrphan(input.registry, resumeKey, dependencies.orphanStop, claimDecision)) {
+        && await stopTerminalStructuredOrphan(input.registry, resumeKey,
+          { ...dependencies.orphanStop, onRefused: error => { cleanup.refusal = error; } }, claimDecision)) {
         assertResumeSurvivorsRetired();
         adoptionClaim = await claimResume();
       }
@@ -3785,7 +3790,9 @@ export async function spawnStructuredConversation(
       }
       if (!adoptionClaim?.claimOwner) {
         adoptionClaimContended = true;
-        throw new Error("structured resume host claim is unavailable");
+        const detail = await structuredClaimRefusalDetail(input.registry, resumeKey, claimDecision.refusal, cleanup.refusal, dependencies.orphanStop);
+        console.error(`[structured spawn] resume of ${sessionKeyId(resumeKey)} refused: ${detail}`);
+        throw new Error(`structured resume host claim is unavailable: ${detail}`);
       }
       input.resumeAdmission?.claimed(adoptionClaim);
     }

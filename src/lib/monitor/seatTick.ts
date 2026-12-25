@@ -1212,6 +1212,7 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
     id: entry.kind === "legatus-message" ? entry.id : entry.ref,
     ...(entry.kind === "legatus-message" ? legatusAgendaItem(entry) : {
       label: entry.kind === "capacity-critical" ? `Critical machine pressure: ${entry.text}`
+      : entry.kind === "seat-wakes" ? `Seat of ${entry.source_project}: ${entry.text}`
       : entry.reportDigest ? `Delegatus issue report ${entry.reportDigest} in ${entry.source_project}`
       : entry.kind === "legatus-question" ? `Form in ${entry.source_project}${entry.task_id ? `, task ${entry.task_id}` : ""}${entry.text ? ` — ${entry.text}` : ""}`
         : `Operator launched an agent in ${entry.source_project}`,
@@ -1221,6 +1222,7 @@ function agendaWake(entries: readonly SeatAgendaEntry[], limit: number): Extract
   const reasons = [...new Set(page.map(entry => entry.kind))]
     .map(kind => ({ kind, detail: kind === "legatus-message" ? "Legatus sent a message for the seat"
       : kind === "capacity-critical" ? "Critical machine pressure"
+      : kind === "seat-wakes" ? "A project seat's wakes stopped or resumed"
       : kind === "legatus-question" ? "A form started waiting" : "The operator launched an agent" }));
   return { kind: "wake", items, reasons, deferred: entries.length - items.length, gaps: [],
     skippedChildren: { stale: 0, unreadable: 0, unchanged: 0 } };
@@ -2041,22 +2043,10 @@ export function seatTickReportLines(
   if (!reports?.bridgeReports) return [];
   const language = reports.operatorLocale ? `, in ${LANGUAGE_NAME[reports.operatorLocale]}` : "";
   const lines: string[] = [];
-  const owed: { key: string; label: string }[] = [...(state.reportsOwed ?? [])];
-  const reported = outcomeReported({ ...reports, acknowledgedOutcomeKeys: state.reportsAcknowledged });
-  for (const outcome of seatTickOwedOutcomes(items)) {
-    if (!reported(outcome.key) && !owed.some((entry) => entry.key === outcome.key)) owed.push(outcome);
-  }
-  if (owed.length > 0) {
-    const labels = owed.slice(0, OWED_NAMED_LIMIT).map((entry) => entry.label).join(", ");
-    // Labels describe the ledger; the first durable key and coversOwed bind
-    // the report. Large previews must leave room for pending agenda work.
-    const compact = labels.length > 400;
-    const named = compact ? `${owed.length} outcome(s)` : labels;
-    const more = !compact && owed.length > OWED_NAMED_LIMIT ? `, and ${owed.length - OWED_NAMED_LIMIT} more` : "";
-    const dropped = state.reportsOwedDropped ? ` (${state.reportsOwedDropped} older owed outcome(s) no longer listed)` : "";
-    const request = seatTickReportRequest(input, state, items);
-    lines.push(`Report owed${language}, before this turn ends: ${named}${more}${dropped}. File one report with key ${request?.key ?? owed[0]!.key} and coversOwed: true.`);
-    if (!input.pipelines.some(isOpenLane) && owed.some((entry) => entry.key.startsWith("lane:"))) {
+  const request = seatTickReportRequest(input, state, items);
+  if (request) {
+    lines.push(request.line);
+    if (!input.pipelines.some(isOpenLane) && request.outcomeKeys.some(key => key.startsWith("lane:"))) {
       lines.push("Nothing is running now: the report says so.");
     }
   }
@@ -2064,7 +2054,7 @@ export function seatTickReportLines(
   const quietForInterval = !Number.isFinite(lastReport) || input.now - lastReport >= input.settings.wakeIntervalMs;
   // An outcome report already calls for this turn's status. Avoid a second
   // digest obligation and reserve the bounded tail for outstanding keys.
-  if (owed.length === 0 && items.length > 0 && reasons.some((reason) => reason.kind === "interval") && quietForInterval
+  if (!request && items.length > 0 && reasons.some((reason) => reason.kind === "interval") && quietForInterval
     && seatTickBoardMoved(state.reportFingerprint ?? null, digestFingerprint(input))) {
     const since = reports.lastReportAt ? `no report since ${clock(reports.lastReportAt)}` : "no report yet";
     lines.push(`Digest due${language}: ${since} and the board moved. File one status report (key digest:${new Date(input.now).toISOString().slice(0, 16)}) with the whole state: in progress, next, needs a decision.`);
@@ -2098,7 +2088,7 @@ export function seatTickReportRequest(
   input: SeatTickCheckInput,
   state: SeatTickProjectState,
   items: readonly SeatTickItem[],
-): { key: string; outcomeKeys: string[] } | undefined {
+): { key: string; outcomeKeys: string[]; line: string; named: { key: string; label: string }[] } | undefined {
   const reports = input.reports;
   if (!reports?.bridgeReports) return undefined;
   const owed = [...(state.reportsOwed ?? [])];
@@ -2108,7 +2098,17 @@ export function seatTickReportRequest(
       owed.push({ ...outcome, receivedAt: new Date(input.now).toISOString() });
     }
   }
-  return owed.length ? { key: reportRequestKey(owed, reports, state.seatEpoch), outcomeKeys: owed.map(entry => entry.key) } : undefined;
+  if (!owed.length) return undefined;
+  const key = reportRequestKey(owed, reports, state.seatEpoch);
+  const language = reports.operatorLocale ? `, in ${LANGUAGE_NAME[reports.operatorLocale]}` : "";
+  const preview = owed.slice(0, OWED_NAMED_LIMIT);
+  const labels = preview.map(entry => entry.label).join(", ");
+  const compact = labels.length > 400;
+  const description = compact ? `${owed.length} outcome(s)` : labels;
+  const more = !compact && owed.length > preview.length ? `, and ${owed.length - preview.length} more` : "";
+  const dropped = state.reportsOwedDropped ? ` (${state.reportsOwedDropped} older owed outcome(s) no longer listed)` : "";
+  const line = `Report owed${language}, before this turn ends: ${description}${more}${dropped}. File one report with key ${key} and coversOwed: true.`;
+  return { key, outcomeKeys: owed.map(entry => entry.key), line, named: compact ? [] : preview };
 }
 
 function quiet(state: SeatTickProjectState, at: string): SeatTickProjectState {
@@ -2398,6 +2398,7 @@ export function seatTickWakeCommitPlan(
     terminalChildren?: readonly string[];
     /** The revision of the monitor note the wake carries (#2030). */
     noteShown?: string | null;
+    ordersShown?: string;
     autonomySummaryFor?: string;
     autonomyShown?: string;
     turboShown?: string;
@@ -2407,7 +2408,7 @@ export function seatTickWakeCommitPlan(
     /** Report coverage observed by the decision that composed this wake. */
     reportCoverage?: ReportCoverage;
     /** Exact report key and debt set rendered into this wake. */
-    reportRequest?: { key: string; outcomeKeys: string[] };
+    reportRequest?: ReturnType<typeof seatTickReportRequest>;
     /** Outcomes already owed before this wake's agenda was frozen. */
     priorReportKeys?: readonly string[];
     /** Exact rendered payload, before reserving any outcome acknowledgments. */
@@ -2415,7 +2416,7 @@ export function seatTickWakeCommitPlan(
   },
 ): SeatTickWakeCommit | null {
   const { fingerprint, eventsThrough } = context;
-  const note = { ...(context.autonomyShown ? { autonomyShown: context.autonomyShown } : {}), ...(context.turboShown ? { turboShown: context.turboShown } : {}), ...(context.noteShown === undefined ? {} : { noteShown: context.noteShown }), ...(context.autonomySummaryFor ? { autonomySummaryFor: context.autonomySummaryFor } : {}) };
+  const note = { ...(context.ordersShown ? { ordersShown: context.ordersShown } : {}), ...(context.autonomyShown ? { autonomyShown: context.autonomyShown } : {}), ...(context.turboShown ? { turboShown: context.turboShown } : {}), ...(context.noteShown === undefined ? {} : { noteShown: context.noteShown }), ...(context.autonomySummaryFor ? { autonomySummaryFor: context.autonomySummaryFor } : {}) };
   const response = { responseBoundMs: seatWakeResponseBound(context.checkIntervalMs ?? DEFAULT_SEAT_TICK_POLICY.checkIntervalMs, context.wakeIntervalMs ?? SEAT_TICK_WAKE_INTERVAL_MS) };
   if (verdict.kind !== "wake" && verdict.kind !== "proactive") return null;
   const framed = context.frozenText === undefined ? null : `\n${context.frozenText}\n`;
@@ -2471,12 +2472,24 @@ export function seatTickWakeCommitPlan(
   const reportsOwed = context.bridgeReports ? catchUp?.pending ? [] : catchUp
     ? [{ key: catchUp.key, label: `catch-up ${catchUp.from} through ${catchUp.through}` }]
     : seatTickOwedOutcomes(items).filter(outcome => !reported(outcome.key)) : [];
-  const deliveredReportKeys = new Set(seatTickOwedOutcomes(items).map(outcome => outcome.key));
-  const reportRequest = context.reportRequest ? {
-    key: context.reportRequest.key,
-    outcomeKeys: context.reportRequest.outcomeKeys.filter(key => context.priorReportKeys?.includes(key) || deliveredReportKeys.has(key)),
-  } : undefined;
+  // The reserved report line can survive cropping of the agenda. It proves
+  // delivery of the outcomes it names, independently of the detailed bullets.
+  const request = context.reportRequest;
+  const reportLine = request && redactMonitorText(`- ${request.line}`);
   const owedKeys = new Set(reportsOwed.map(outcome => outcome.key));
+  const reportProofs: { key: string; line: string }[] = [];
+  if (context.bridgeReports && !catchUp && request && reportLine && carriedLines?.has(reportLine)) {
+    for (const { key, label } of request.named) {
+      if (context.priorReportKeys?.includes(key) || reported(key) || owedKeys.has(key)) continue;
+      reportsOwed.push({ key, label });
+      owedKeys.add(key);
+      reportProofs.push({ key: `report:${key}`, line: reportLine });
+    }
+  }
+  const reportRequest = request ? {
+    key: request.key,
+    outcomeKeys: request.outcomeKeys.filter(key => context.priorReportKeys?.includes(key) || owedKeys.has(key)),
+  } : undefined;
   /* The stalls the wake actually names, never the check's whole stall list:
      one the per-wake bound cut was not reported. */
   const reportedStalls = items.flatMap((item) => item.stallToken ? [item.stallToken] : []);
@@ -2499,6 +2512,7 @@ export function seatTickWakeCommitPlan(
     ];
     return keys.map(key => ({ key, line: renderedSeatTickBullet(item) }));
   });
+  acknowledgmentLines.push(...reportProofs);
   if (catchUp && context.bridgeReports) {
     const line = context.frozenText?.split("\n").find(line => line.includes(`key ${catchUp.key} and coversOwed: true`));
     if (line) acknowledgmentLines.push({ key: `report:${catchUp.key}`, line });
@@ -2573,7 +2587,7 @@ export function seatTickWakeCommit(
     preparedAt: !wake.preparationTimeUnknown && wake.preparedAt && Date.parse(wake.preparedAt) <= Date.parse(received) ? wake.preparedAt : undefined,
     ...(wake.responseStart ? { scanFrom: wake.responseStart } : {}),
     boundMs: commit.responseBoundMs ?? seatWakeResponseBound(DEFAULT_SEAT_TICK_POLICY.checkIntervalMs, commit.wakeIntervalMs ?? SEAT_TICK_WAKE_INTERVAL_MS), action: "pending" as const } : undefined);
-  const note = { wakeResponse, catchUpProgress, wakeDecidedSince: null, ...(commit.autonomyShown ? { autonomyShown: commit.autonomyShown } : {}), ...(commit.turboShown ? { turboShown: commit.turboShown } : {}), ...(commit.noteShown === undefined ? {} : { noteShown: commit.noteShown }), ...(commit.autonomySummaryFor ? { autonomySummaryFor: commit.autonomySummaryFor } : {}) };
+  const note = { wakeResponse, catchUpProgress, wakeDecidedSince: null, ...(commit.ordersShown ? { ordersShown: commit.ordersShown } : {}), ...(commit.autonomyShown ? { autonomyShown: commit.autonomyShown } : {}), ...(commit.turboShown ? { turboShown: commit.turboShown } : {}), ...(commit.noteShown === undefined ? {} : { noteShown: commit.noteShown }), ...(commit.autonomySummaryFor ? { autonomySummaryFor: commit.autonomySummaryFor } : {}) };
   if (commit.proposal) {
     return {
       ...state,

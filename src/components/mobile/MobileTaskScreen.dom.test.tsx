@@ -131,7 +131,7 @@ function Receipt() {
   return receipt ? <div data-test-receipt="">{receipt.text}{receipt.inverse ? <button type="button" data-test-undo="" onClick={() => receipts.undo()}>undo</button> : null}</div> : null;
 }
 
-function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
+function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: BoardTask = theTask, extra: { absent?: boolean; files?: FileEntry[]; onOpen?: (file: FileEntry) => void; pipelines?: Pipeline[]; onOpenPipeline?: (pipeline: Pipeline) => void; conversationDrafts?: ConversationDraftsType } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
@@ -139,7 +139,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
   const nav = createMobileNav(fakeHistory("http://localhost/").host);
   nav.push({ kind: "task", id: subject.id });
   const files = [file(1), ...(extra.files ?? [])];
-  flushSync(() => root.render(
+  const render = (subject: BoardTask) => flushSync(() => root.render(
     <MobileNavContext.Provider value={nav}>
       <MobileTaskScreen
         taskId={subject.id}
@@ -152,7 +152,7 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
         flows={[]}
         pipelines={extra.pipelines ?? pipelines}
         tasks={[]}
-        allTasks={[subject]}
+        allTasks={extra.absent ? [] : [subject]}
         drafts={[]}
         now={NOW}
         seatRefs={null}
@@ -166,7 +166,8 @@ function mount(ports: TaskMutationPorts, pipelinePorts: PipelinePorts, subject: 
       <Receipt />
     </MobileNavContext.Provider>,
   ));
-  return { host: host as unknown as HTMLElement, nav };
+  render(subject);
+  return { host: host as unknown as HTMLElement, nav, render };
 }
 
 const q = (host: HTMLElement, selector: string) => host.querySelector(selector) as unknown as HTMLElement | null;
@@ -254,6 +255,21 @@ test("the status is a sheet: a choice moves the task with a guarded write and a 
   expect(q(host, "[data-phone-task-status-pill]")!.getAttribute("data-phone-task-status-pill")).toBe("assigned");
   await sleep(20);
   expect(patches.map((entry) => (entry.body as { status?: string }).status)).toEqual(["blocked", "assigned"]);
+});
+
+test("clearing a hold returns a task a cloud stage works on to In progress, and one nobody works on to the Inbox", async () => {
+  const patches: Array<{ id: string; body: PatchBody }> = [];
+  const held = { ...theTask, status: "blocked", assignments: [], hold: { kind: "operator", note: "Choose the release", since: iso(60), by: "operator" } } as unknown as BoardTask;
+  for (const subject of [{ ...held, cloudStarts: [{ key: "cloud-attempt", from: "inbox" as const }] }, held]) {
+    const { host } = mount(taskPorts(patches), noPipelinePorts, subject);
+    click(q(host, "[data-phone-task-status-pill]"));
+    const sheets = qa(dom.document.body as unknown as HTMLElement, "[data-phone-task-status-sheet]");
+    click(q(sheets.at(-1)!, '[data-phone-task-status="blocked"]'));
+    const form = qa(dom.document.body as unknown as HTMLElement, "[data-hold-editor]").at(-1)!;
+    click(qa(form, "button").find((button) => button.textContent === en("kanban.hold.clear"))!);
+    await sleep(20);
+  }
+  expect(patches.map((entry) => entry.body)).toMatchObject([{ status: "assigned", hold: null }, { status: "inbox", hold: null }]);
 });
 
 test("the title is edited in place and written as the task's text, the description kept", async () => {
@@ -507,6 +523,23 @@ test("a live lane is its numbered stage list: who runs each stage once, the curr
   expect(done.querySelector("ol.pb-stages")).toBeNull();
 });
 
+test("a cloud attempt opens the conversation screen from its lane and from the chronology, as a local one does", () => {
+  const running = lane("running-a", "running", "running", 420);
+  Object.assign(running.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "polling", taskId: "session_fixture", taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn" } } });
+  const done = lane("done-a", "completed", "passed", 3_600);
+  Object.assign(done.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "completed", taskId: "session_done", taskUrl: "https://example.com/cloud/session_done", thread: { threadId: "session_done", turnId: "turn" } } });
+  const opened: FileEntry[] = [];
+  const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { pipelines: [running, done], onOpen: (entry) => opened.push(entry) });
+  click(q(host, '[data-phone-task-lane="running-a"] [data-open-conversation="implement"]'));
+  for (const row of qa(host, "button.chronology-open")) click(row);
+  const paths = [...new Set(opened.map((entry) => entry.path))];
+  expect(paths).toContain("cloud:running-a:implement:1");
+  expect(paths).toContain("cloud:done-a:implement:1");
+  expect(opened.every((entry) => entry.cloudAttempt !== undefined)).toBe(true);
+});
+
 test("the task screen groups what it holds: 24 px between the stages, the task with its agents and its history, 8 px inside each (#2148)", () => {
   const { host } = mount(taskPorts([]), noPipelinePorts);
   const groups = q(host, "[data-phone-task-groups]")!;
@@ -757,4 +790,82 @@ test("an accepted creation joins its task without replacing the existing lanes o
     roots = [];
     resetFilesClientCacheForTests(); setTeamViewForTests(null); globalThis.fetch = realFetch;
   }
+});
+
+test("a restored task waits without a guessed column, retries a failed read and shows gone only for an empty answer", async () => {
+  const realFetch = globalThis.fetch;
+  const answers: Array<(response: Response) => void> = [];
+  globalThis.fetch = ((input: string) => String(input).startsWith("/api/tasks?id=")
+    ? new Promise<Response>(resolve => answers.push(resolve))
+    : Promise.resolve(Response.json({}))) as typeof fetch;
+  try {
+    const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { absent: true, pipelines: [] });
+    expect(q(host, "[data-phone-task-context]")).toBeNull();
+    expect(q(host, "[data-task-read=loading][aria-busy=true]")?.textContent).toBe(en("common.loadingCap"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    answers.shift()!(new Response(null, { status: 500 }));
+    await sleep(20);
+    expect(q(host, "[data-task-read=failed]")?.textContent).toContain(en("kanban.taskReadFailed"));
+    expect(q(host, "[data-phone-task-gone]")).toBeNull();
+    click(q(host, "[data-task-read=failed] button"));
+    expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+    answers.shift()!(Response.json({ tasks: [] }));
+    await sleep(20);
+    expect(q(host, "[data-phone-task-gone]")?.textContent).toBe(en("mobile2.task.gone"));
+    expect(q(host, "[data-task-read]")).toBeNull();
+  } finally { globalThis.fetch = realFetch; }
+});
+
+for (const recorded of [0, 30]) {
+  test(`omitted details with ${recorded} recorded conversations offer one retry per failed read`, async () => {
+    const realFetch = globalThis.fetch;
+    let reads = 0;
+    globalThis.fetch = ((input: string) => {
+      if (String(input).startsWith("/api/tasks?id=")) reads++;
+      return Promise.resolve(new Response(null, { status: 500 }));
+    }) as typeof fetch;
+    try {
+      const { host } = mount(taskPorts([]), noPipelinePorts, {
+        ...theTask, id: `partial-${recorded}`, omitted: { details: true, recorded },
+      }, { pipelines: [] });
+      click(q(host, "[data-phone-task-details-toggle]"));
+      await sleep(20);
+      expect(host.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      click(q(host, "[data-phone-task-details] [data-task-read=failed] button"));
+      expect(q(host, "[data-task-read=loading]")).not.toBeNull();
+      await sleep(20);
+      expect(reads).toBe(2);
+      expect(host.querySelectorAll("[data-task-read=failed] button")).toHaveLength(1);
+    } finally { globalThis.fetch = realFetch; }
+  });
+}
+
+test.each(["", "Local draft"])("a phone details edit preserves %j through partial reads and a conflict", async draft => {
+  const fetcher = globalThis.fetch;
+  globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect: () => {} });
+  try {
+    const patches: Array<{ id: string; body: PatchBody }> = [];
+    const { host, render } = mount(taskPorts(patches), noPipelinePorts, { ...theTask, details: "Original" });
+    click(q(host, "[data-phone-task-details-toggle]"));
+    click(q(host, "[data-phone-task-details-text]"));
+    const field = q(host, '[data-phone-task-editor="details"] textarea') as HTMLTextAreaElement;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(field, draft);
+      field.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+    });
+    const next = { ...theTask, revision: "r2" };
+    render({ ...next, details: undefined, omitted: { details: true } });
+    flushSync(() => field.blur());
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches).toEqual([]);
+    expect(field.value).toBe(draft);
+    render({ ...next, details: "Incoming" });
+    click(q(host, "[data-phone-task-edit-save]"));
+    expect(q(host, "[data-phone-task-edit-note]")?.textContent).toContain("Incoming");
+    expect(patches).toEqual([]);
+    click(q(host, "[data-phone-task-edit-save]"));
+    await sleep(0);
+    expect(patches.map(patch => patch.body)).toEqual([{ details: draft, expectedProject: "fixture", expectedRevision: "r2" }]);
+  } finally { globalThis.fetch = fetcher; }
 });

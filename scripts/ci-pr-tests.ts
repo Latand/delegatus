@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { TEST_RUNNER_CAP_ENV, testRunnerCap } from "./gate-test-slots";
 import { discover, plan } from "./gate-plan";
 import { isolatedEnvironment } from "./local-gate";
 import { comparatorEnding, nestedComparisonFile, touchedTests } from "./local-gate-tests";
@@ -107,6 +108,13 @@ async function summarize(lines: string[]) {
   if (process.env.GITHUB_STEP_SUMMARY) await Bun.write(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
 }
 
+// Engine restart tests run another Bun interpreter under its own supervisor
+// and guardian. Leave room for those children on the hosted four-slot runner.
+export function shardRunnerCap(files: readonly string[], configured: string | undefined): number {
+  const cap = testRunnerCap(configured);
+  return files.some(file => file.startsWith("src/lib/pipelines/engine.")) ? Math.min(cap, 2) : cap;
+}
+
 async function runPullRequestTests(root: string, head: string, base: string, shard: { index: number; count: number }) {
   const { touched, linux } = selectPullRequestTests(root, head, base);
   const size = fileSize(root);
@@ -131,6 +139,7 @@ async function runPullRequestTests(root: string, head: string, base: string, sha
     // The backend check is one per selection, owned by the first shard.
     if (linux.length && shard.index === 0) await owned(root, env, 60_000, "scripts/verify-platform-backend.ts", "--expect", "linux");
     const files = [...shardTouched, ...shardLinux];
+    env[TEST_RUNNER_CAP_ENV] = String(shardRunnerCap(files, env[TEST_RUNNER_CAP_ENV]));
     if (files.length && (await touchedTests(root, base, files, { env, requireComplete: true })).introduced.length) return 1;
     return 0;
   } finally {

@@ -24,7 +24,8 @@ import { personMessageOrigin } from "@/lib/team/authorship";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { TEAMMATE_EDIT_HELD, TELEGRAM_HELD_FOR_OWNER } from "./structuredDeliveryQueue";
 import { admitAgentInput, telegramWithheld } from "./telegramAuthority";
-import type { MessageOrigin } from "./messageOrigin";
+import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
+import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { NextRequest } from "next/server";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
@@ -1220,6 +1221,35 @@ function nativeAgent(f: ReturnType<typeof fixture>, id: string) {
 
 const quiet = { hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 };
 
+test.each(["allowed", "connected", "rotated"] as const)("urgent seat messages keep teammate attribution at dispatch (%s)", async mode =>
+  withTeamAgents(async (f, agents) => {
+    const project = conversationProjectKey(f.conversation.projectOwnership, f.conversation.generations.at(-1)!.launchProfile)!;
+    const seat = (conversationId: string, clientRequestId: string) => {
+      const input = { project, conversationId, clientRequestId, now: "2026-01-01T00:00:00.000Z" };
+      expect(beginOrchestratorSeatIntent({ ...input, mode: "existing", mandate: "Coordinate the project" }).kind).toBe("begun");
+      expect(completeOrchestratorSeatIntent({ ...input, path: null }).kind).toBe("activated");
+    };
+    const origin = admitAgentInput(id => f.registry.conversation(id as `conversation_${string}`),
+      { kind: "agent", role: "orchestrator", conversationId: agents.member, urgent: true } as const, null);
+    expect(origin).toMatchObject({ teammate: true, urgent: true });
+    seat(agents.member, "urgent-seat-start");
+    teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    const send = () => f.journal.executeOperation({ kind: "send", operationId: "urgent-note", idempotencyKey: "urgent-note",
+      conversationId: f.conversation.id, text: "Check progress", policy: "steer-or-queue", origin: parseMessageOrigin(origin)! });
+    send();
+    if (mode === "rotated") seat(agents.owner, "urgent-seat-change");
+    const host = Object.assign(f.host, { telegramConnector: mode === "connected" });
+    const writes = spyOn(host, "send");
+    await bindStructuredDeliveryQueue([{ key: f.key, host }], { registry: f.registry, client: f.client, ...quiet });
+    await settleQueue();
+    send();
+    await settleQueue();
+    expect(writes).toHaveBeenCalledTimes(mode === "allowed" ? 1 : 0);
+    if (mode === "allowed") expect(host.ledger.writes.map(entry => entry.origin)).toEqual([origin]);
+    else expect(f.journal.operationResult("urgent-note")?.receipt).toMatchObject({ status: "failed",
+      reason: mode === "connected" ? TELEGRAM_HELD_FOR_OWNER : "urgent_seat_required" });
+  }));
+
 test.each((["queue", "steer-or-queue"] as const).flatMap(input => (["codex", "queue-start"] as const).flatMap(start =>
   (["live", "stopped"] as const).flatMap(target => (["teammate", "owner"] as const).map(whose => [input, start, target, whose] as const)))))(
 "after a stop and the owner's %s message, a teammate's queued entry runs as theirs (next start by %s; %s connector host asked on the %s's turn)", async (input, start, target, whose) => withTeamAgents(async (f, agents) => {
@@ -1288,7 +1318,7 @@ test("while a teammate's message is held, the owner still steers and replaces th
   expect(agent.turns).toEqual(["owner-turn", "replacement", "mate", "owner-after"]);
 }));
 
-test.each(["restart", "dead host", "refused recovery"] as const)("a held teammate message does not outlive its agent's %s undelivered and unanswered", async end => withTeamAgents(async (f, agents) => {
+test.each(["restart", "dead host", "refused recovery", "failed recovery"] as const)("a held teammate message does not outlive its agent's %s undelivered and unanswered", async end => withTeamAgents(async (f, agents) => {
   const agent = nativeAgent(f, agents.member);
   await bindStructuredDeliveryQueue([{ key: agent.key, host: agent.host }], { registry: f.registry, client: f.client, ...quiet });
   agent.person("owner", "owner-turn"); await settleQueue();
@@ -1297,6 +1327,7 @@ test.each(["restart", "dead host", "refused recovery"] as const)("a held teammat
   let recovered = 0;
   const recover = async () => {
     recovered += 1;
+    if (end === "failed recovery") throw new Error("recovery unavailable");
     if (end !== "refused recovery") await publishStructuredDeliveryHost({ key: agent.key, host: agent.equip(new FakeEngineHost()) });
     return { target: null, path: f.registry.conversation(agents.member as never)!.generations.at(-1)!.path, conversationId: agents.member, spawned: end !== "refused recovery" };
   };
@@ -1309,7 +1340,7 @@ test.each(["restart", "dead host", "refused recovery"] as const)("a held teammat
   resetTeamStoreForTests();
   await bindStructuredDeliveryQueue(end === "dead host" ? [{ key: agent.key, host: dead }] : [], { registry: f.registry, client: f.client, ...quiet, recover: recover as never });
   await settleQueue();
-  if (end === "refused recovery") {
+  if (end === "refused recovery" || end === "failed recovery") {
     /* The sender is told, and no entry stays open in the queue panel. */
     for (const id of ["first", "second"]) expect([agent.receipt(id).status, agent.entry(id).state]).toEqual(["failed", "refused"]);
     expect(agent.turns).toEqual(["owner-turn"]);

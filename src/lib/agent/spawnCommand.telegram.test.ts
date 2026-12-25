@@ -30,6 +30,7 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { executeOrchestratorRotation, executeOrchestratorSeatRequest, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { defaultModelFor } from "@/lib/agent/models";
+import { saveRoleOverrides } from "@/lib/roles/store";
 import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
@@ -265,7 +266,8 @@ function seatLaunchDependencies(engine: "claude" | "codex", probe: ReturnType<ty
       const request = new NextRequest("http://127.0.0.1/api/spawn", { method: "POST",
         headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json", ...headers },
         body: JSON.stringify(body) });
-      const response = await executeSpawnRequest(request, dependencies(engine, { ...probe.overrides, workspacePrincipal: admission?.workspace ?? null }));
+      const response = await executeSpawnRequest(request, dependencies(engine, { ...probe.overrides,
+        workspacePrincipal: admission?.workspace ?? null, seatRulesInFile: admission?.seatRulesInFile }));
       return { status: response.status, body: await response.json() as Record<string, unknown> };
     },
     deliver: async () => ({ ok: true }),
@@ -878,7 +880,7 @@ async function grantedConversationWithoutHost(engine: "claude" | "codex") {
 /** The operator's send, through the production admission and recovery: only
     the engine process behind the launch is synthetic. */
 async function sendToGoneHost(engine: "claude" | "codex", target: { conversationId: string; artifactPath: string },
-  probe: ReturnType<typeof deferredLaunch>, origin: MessageOrigin = { kind: "operator" }) {
+  probe: ReturnType<typeof deferredLaunch>, origin: MessageOrigin = { kind: "operator" }, idleContinuation = false) {
   const refusals: string[] = [];
   /* The runtime host holds no session for this conversation: its host is gone. */
   const client = { ...probe.client, readSession: async () => null } as RuntimeHostClient;
@@ -886,6 +888,7 @@ async function sendToGoneHost(engine: "claude" | "codex", target: { conversation
     path: target.artifactPath, conversationId: target.conversationId,
     clientMessageId: `telegram_send_${crypto.randomUUID()}`, text: "are you there?", origin,
   }, {
+    ...(idleContinuation ? { idleContinuationAllowed: () => true, republish: async () => false } : {}),
     enabled: () => true,
     client: () => client,
     registry: () => registry,
@@ -1319,6 +1322,55 @@ async function withSharedOwnerRoot(engine: "claude" | "codex",
   }
 }
 const storedServers = (id: string) => registry.conversation(id as `conversation_${string}`)!.generations.at(-1)!.launchProfile.mcpServers;
+
+for (const who of ["owner", "teammate"] as const) test(`a file-backed rotation keeps the ${who}'s connector scope through replay`,
+  async () => withSharedOwnerRoot("claude", async (team, root) => {
+    const seed = { project: root.project, conversationId: root.conversationId, clientRequestId: "file-seat-seed" };
+    expect(beginOrchestratorSeatIntent({ ...seed, mode: "existing", mandate: "Inspect the project" }).kind).toBe("begun");
+    expect(completeOrchestratorSeatIntent({ ...seed, path: root.artifactPath }).kind).toBe("activated");
+    saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(11_000) } });
+    const probe = deferredLaunch("claude", team.token);
+    const deps = seatLaunchDependencies("claude", probe, {
+      ...internalServiceHeaders("orchestrator"), "x-llv-spawn-capability": ensureOperatorSpawnCapability(),
+    });
+    const spawn = deps.spawn;
+    let attempts = 0;
+    deps.spawn = async (body, autonomous, admission) => {
+      expect(admission?.seatRulesInFile).toBe(true);
+      expect(admission?.workspace?.memberId).toBe(who === "owner" ? undefined : team.teammate.id);
+      if (++attempts === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+      return spawn(body, autonomous, admission);
+    };
+    const request = { project: root.project, clientRequestId: "file-seat-rotation", engine: "claude", model: defaultModelFor("claude"), cwd };
+    const rotate = () => executeOrchestratorRotation(request, deps, { kind: "operator", conversationId: null }, { workspaceMemberId: team[who].id });
+    expect((await rotate()).body.code).toBe("launch_held_for_update");
+    expect(orchestratorSeatFor(root.project).pending).toMatchObject({ linkedRotation: "file", telegramGrant: who === "owner" });
+    const result = await rotate();
+    expect(result.status, JSON.stringify(result.body)).toBe(202);
+    expect(attempts).toBe(2);
+    const profile = registry.spawnReceiptForClientAttempt(request.clientRequestId)?.launchProfile;
+    expect(profile?.mcpServers).toEqual(who === "owner" ? ["viewer", "telegram"] : ["viewer"]);
+    expect(profile?.workspace?.memberId).toBe(who === "owner" ? undefined : team.teammate.id);
+    await Promise.all(probe.work.map(work => work()));
+    expect(probe.evidence.reachedEngine).toBe(true);
+    expect(probe.evidence.tokenPresent).toBe(who === "owner");
+    expect(Boolean(probe.evidence.telegramDefinition)).toBe(who === "owner");
+  }));
+
+for (const engine of ["claude", "codex"] as const) test(`idle continuation after a cleared ${engine} host claim respects the sending agent's workspace`,
+  async () => withSharedOwnerRoot(engine, async ({ teammate, token }, root) => {
+    const sender = await agentOf(teammate);
+    const generation = registry.conversationForPath(root.artifactPath)!.generations.at(-1)!;
+    const entry = registry.hostEntry({ engine, sessionId: generation.id })!;
+    registry.upsert({ ...entry, status: "dead", structuredHost: null,
+      hostExitProcess: { pid: 2_147_483_647, startIdentity: "exited-start", bootEpoch: "exited-boot" } });
+    const probe = deferredLaunch(engine, token, undefined, undefined, true);
+    await sendToGoneHost(engine, root, probe, { kind: "agent", conversationId: sender.conversationId }, true);
+    expect(probe.evidence.reachedEngine).toBe(true);
+    expect(probe.evidence.tokenPresent).toBe(false);
+    expect(probe.evidence.telegramDefinition).toBeFalsy();
+    expect(storedServers(root.conversationId)).toEqual(["viewer", "telegram"]);
+  }));
 
 for (const engine of ["claude", "codex"] as const) test(`a teammate's message wakes the owner's ${engine} agent without Telegram, and the owner's next one brings it back`,
   async () => withSharedOwnerRoot(engine, async ({ owner, teammate, token }, root) => {

@@ -45,7 +45,7 @@ let installedLookup: PipelineRoleLookup | null = null;
 
 /** Production adapter for the shared issue-35 registry. */
 export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project = "") => {
-  const definition = listRoles().find((candidate) => candidate.id === roleId);
+  const definition = listRoles(project).find((candidate) => candidate.id === roleId);
   if (!definition) return null;
   const parameters = Object.fromEntries(
     definition.parameters.map((parameter) => {
@@ -153,7 +153,7 @@ export function resolvePipelineRole(
     return { error: `role ${rawRoleId} is read-only; a stage cannot give it read-write access` };
   }
   const registry = lookup === undefined ? installedLookup : lookup;
-  const builder = registry?.("builder") ?? null;
+  const builder = registry?.("builder", undefined, project) ?? null;
   if (!builder) return { error: "Builder role is unavailable in the role registry" };
   const roleId = rawRoleId ? rawRoleId as PipelineRoleId : null;
   const registered = roleId ? registry?.(roleId, roleParams, project) ?? null : null;
@@ -221,10 +221,11 @@ export function resolvePipelineRole(
 export function stageRuntimeIsExplicit(
   stage: Pick<PipelineStage, "role" | "effectiveRole">,
   lookup?: PipelineRoleLookup | null,
+  project = "",
 ): boolean {
   const registry = lookup === undefined ? installedLookup : lookup;
   const roleId = stage.effectiveRole.roleId ?? "builder";
-  const row = registry?.(roleId, stage.effectiveRole.roleId ? stage.role?.params : undefined) ?? null;
+  const row = registry?.(roleId, stage.effectiveRole.roleId ? stage.role?.params : undefined, project) ?? null;
   if (!row) return true;
   return row.engine !== stage.effectiveRole.engine || (row.model ?? null) !== (stage.effectiveRole.model ?? null);
 }

@@ -1,6 +1,6 @@
 import { stageDigest } from "./stageDigest";
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { stageExecution, cloudPollDelay, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, isCloudStageAttempt,
+import { CLAUDE_SUBMISSION_FORMAT, stageExecution, cloudPollDelay, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, isCloudStageAttempt,
   validCloudTaskReference, validCloudThreadReference, type CloudStageAttempt, type CloudStageClient } from "./cloudStage";
 import type { PipelineStage } from "./types";
 
@@ -145,7 +145,8 @@ test("claude-cloud admits Claude read-only and builder stages with a bound model
 test("Claude submission journals and recovery decisions round-trip through the durable reader", () => {
   const journal = { nonce: "a".repeat(32), startedAt: Date.UTC(2026, 10, 1), sent: ["b".repeat(64)] };
   for (const claudeSubmission of [journal, { ...journal, sessionId: "cse_fixture", sending: { digest: "c".repeat(64), token: "d".repeat(32), final: true } },
-    { ...journal, sessionId: "cse_fixture", lastToken: "d".repeat(32), complete: true }]) {
+    { ...journal, sessionId: "cse_fixture", lastToken: "d".repeat(32), complete: true },
+    { ...journal, format: CLAUDE_SUBMISSION_FORMAT }, { ...journal, format: CLAUDE_SUBMISSION_FORMAT + 1 }]) {
     for (const state of ["running", "found", "absent", "unknown"]) {
       const cloud = { ...reserved, phase: "submitting", claudeSubmission, submissionUnresolved: true,
         submissionRecovery: { state, deadlineAt: reserved.deadlineAt }, submissionAbandoned: { at: reserved.nextPollAt, reason: "Explicit local retry" } };
@@ -153,7 +154,8 @@ test("Claude submission journals and recovery decisions round-trip through the d
     }
   }
   for (const claudeSubmission of [{ ...journal, nonce: "bad" }, { ...journal, sent: ["bad"] }, { ...journal, sent: Array(101).fill("b".repeat(64)) },
-    { ...journal, startedAt: -1 }, { ...journal, sessionId: "bad" }, { ...journal, complete: true }, { ...journal, sending: { digest: "bad" } }]) {
+    { ...journal, startedAt: -1 }, { ...journal, sessionId: "bad" }, { ...journal, complete: true }, { ...journal, sending: { digest: "bad" } },
+    ...[0, -1, 2.5, "2", null, 2 ** 53].map(format => ({ ...journal, format }))]) {
     expect(isCloudStageAttempt({ ...reserved, claudeSubmission })).toBe(false);
   }
   expect(isCloudStageAttempt({ ...reserved, submissionRecovery: { state: "retry", deadlineAt: reserved.deadlineAt } })).toBe(false);
