@@ -77,7 +77,7 @@ test("two concurrent first starts keep a single selection", async () => {
   const { roleSelectionCollection } = await import("./roleSelection");
   const store = roleSelectionCollection()!;
   try { expect(store.keyPage("", 10)).toHaveLength(1); } finally { store.close(); }
-  expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["frozen", "jev-no-key,bm25-no-match"]);
+  expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["bm25-no-match", "frozen"]);
 });
 
 test("an unresolved frozen version is withdrawn without substituting its current text", async () => {
@@ -135,7 +135,7 @@ console.log(createHash('sha256').update(block).digest('hex'));
     const { roleSelectionCollection } = await import("./roleSelection");
     const store = roleSelectionCollection()!;
     try { expect(store.keyPage("", 10)).toHaveLength(1); } finally { store.close(); }
-    expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["frozen", "jev-no-key,bm25-no-match"]);
+    expect(memoryDeliveries().map(row => row.delivery.reason).sort()).toEqual(["bm25-no-match", "frozen"]);
   } finally {
     clearTimeout(watchdog);
     for (const child of children) { if (child.exitCode === null) child.kill("SIGKILL"); await child.exited; }
@@ -159,11 +159,7 @@ test("the first start freezes the selected delivery and its ids", async () => {
 });
 
 
-test.each(["openrouter", "openai"] as const)("a real %s launch persists rejected scores and costs across restart while delivering selected rules", async provider => {
-  const { buildPipeline, savePipelines } = await import("@/lib/pipelines/store");
-  savePipelines([buildPipeline({ id: input().attempt!.pipelineId, task: "Verify durable receipt ownership", project: profile.learnedRules.project, repoDir: root,
-    stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Check durable receipts before replaying them.", next: null, effectiveRole: { engine: "codex", model: "gpt-6.1-sol", effort: "high", roleId: "builder", access: "read-write", promptScaffold: "Build the task and verify its result." } }],
-    srcPath: null, srcConversationId: null, now: NOW })]);
+test.each(["openrouter", "openai"] as const)("a frozen %s selection retains historical rejected scores and costs across restart", async provider => {
   process.env.OPENROUTER_API_KEY = "fixture";
   const { chooseService } = await import("@/lib/openaiServices/policy");
   if (provider === "openai") {
@@ -182,7 +178,15 @@ test.each(["openrouter", "openai"] as const)("a real %s launch persists rejected
   const nativeFetch = globalThis.fetch;
   const stub = spyOn(globalThis, "fetch").mockImplementation(((url, init) => nativeFetch(new URL(new URL(String(url)).pathname, server.url), init)) as typeof fetch);
   try {
-    const block = await learnedRulesForLaunchProfile(profile, input());
+    const { learnedRulesSnapshot } = await import("./roleStore");
+    const { selectRoleMemory } = await import("./roleSelect");
+    const { prepareRoleSelection, frozenSelection, selectionCandidate, selectedSnapshot } = await import("./roleSelection");
+    await prepareRoleSelection();
+    const snapshot = learnedRulesSnapshot(profile.learnedRules.project, "builder");
+    const selection = await selectRoleMemory(snapshot.candidates, "Verify durable receipt ownership");
+    const projected = selectedSnapshot(snapshot, selection);
+    const { block } = frozenSelection({ ...selectionCandidate(input().attempt!, snapshot), ...selection,
+      block: projected.block, entries: projected.entries, scores: projected.scores, mode: selection.selector }, snapshot);
     expect(block).not.toContain(firstText);
     const { memorySelection } = await import("./roleSelection");
     const row = memorySelection(input().attempt!)!;
@@ -201,24 +205,36 @@ if (JSON.stringify(row) !== ${JSON.stringify(JSON.stringify(row))}) throw Error(
   }
 });
 
-test("a non-pipeline role launch selects rules and records the same delivery through a real endpoint", async () => {
+test("launches with provider keys use local word scores without sending a request", async () => {
   process.env.OPENAI_API_KEY = "fixture";
-  let calls = 0;
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-    calls++;
-    const body = await request.json();
-    deleteRule(id, NOW);
-    return Response.json({ answers: body.questions.map((q: { name: string }) => ({ type: "predicate", name: q.name, probability: .9 })), usage: { input_tokens: 100 } });
-  } });
-  const nativeFetch = globalThis.fetch;
-  const stub = spyOn(globalThis, "fetch").mockImplementation(((url, init) => nativeFetch(new URL(new URL(String(url)).pathname, server.url), init)) as typeof fetch);
+  process.env.OPENROUTER_API_KEY = "fixture";
+  const stub = spyOn(globalThis, "fetch").mockRejectedValue(Error("unexpected network call"));
   try {
-    const start = { ...input(), attempt: undefined };
-    const block = await learnedRulesForLaunchProfile({ ...profile, title: "Repair receipt recovery" }, start);
+    for (const start of [input(), { ...input(), attempt: undefined }]) {
+      const block = await learnedRulesForLaunchProfile({ ...profile, title: "Repair receipt recovery" }, start);
+      expect(block).toContain(firstText);
+    }
+    expect(stub).not.toHaveBeenCalled();
+    const rows = memoryDeliveries();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(row.delivery.evidence).toMatchObject({ provider: "local", scoreSource: "bm25", costUsd: 0, admission: null });
+  } finally { stub.mockRestore(); }
+});
+
+test("a non-pipeline launch checks withdrawals again after scoring", async () => {
+  const selector = await import("./roleSelect");
+  const select = selector.selectRoleMemory;
+  const stub = spyOn(selector, "selectRoleMemory").mockImplementation(async (...args) => {
+    const selection = await select(...args);
+    deleteRule(id, NOW);
+    return selection;
+  });
+  try {
+    const block = await learnedRulesForLaunchProfile({ ...profile, title: "Repair receipt recovery" }, { ...input(), attempt: undefined });
     expect(block).not.toContain(firstText);
-    expect(calls).toBe(1);
-    expect(memoryDeliveries()[0].delivery).toMatchObject({ reason: "jev", rules: [], evidence: { provider: "openai" } });
-  } finally { stub.mockRestore(); await server.stop(true); }
+    expect(stub).toHaveBeenCalledTimes(1);
+    expect(memoryDeliveries()[0].delivery.rules).toEqual([]);
+  } finally { stub.mockRestore(); }
 });
 
 test("an existing shadow row converts to its stored selection without another provider call", async () => {
@@ -242,7 +258,7 @@ test("a persisted legacy switch bypass cannot retain whole delivery", async () =
   try { store.boundedPatch(2, tx => tx.put(selectionCandidate(input().attempt!, learnedRulesSnapshot(profile.learnedRules.project, "builder")))); }
   finally { store.close(); }
   await learnedRulesForLaunchProfile(profile, input());
-  expect(memorySelection(input().attempt!)!).toMatchObject({ mode: "bm25", shadow: false, reason: "jev-no-key,bm25-no-match" });
+  expect(memorySelection(input().attempt!)!).toMatchObject({ mode: "bm25", shadow: false, reason: "bm25-no-match" });
 });
 
 test("whole fallback after both selectors fail still enforces the byte ceiling and retains protected rules", async () => {

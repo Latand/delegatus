@@ -1,5 +1,5 @@
+import { leftOutLine, storedLeftOutLine, LINE_MAX_BYTES } from "./leftOutRules";
 import { LESSON_MATCH_MIN_CHARS, ruleLine } from "./roleConsolidate";
-import { leftOutLine } from "./leftOutRules";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "./roleScopes";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes";
 
@@ -47,55 +47,100 @@ export function renderLearnedRules(scopes: readonly { scope: string; rules: read
   return renderLearnedRulesSelection(scopes, maxBytes, reader).block;
 }
 
-/** Metadata and text share the same byte-ceiling selection. `leftOut` is what
- * the reader's rules lost before this call, or the line a stored block gave. */
-export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, leftOut: readonly RoleMemoryRule[] | string = []) {
+type RenderScopes = readonly { scope: string; rules: readonly RoleMemoryRule[] }[];
+const byteLength = (text: string) => utf8.encode(text).byteLength;
+
+/** Which rules a block over its ceiling gives up first: rules a curator has
+    read (shipped swarm rules with them), then rules the operator kept, then
+    lessons no pass has read, so a new lesson is the last to go. */
+const cutTier = (rule: RoleMemoryRule) => rule.keptByOperatorAt ? 1 : rule.curatedAt || scopeKind(rule.scope) === "swarm" ? 0 : 2;
+
+/** The order a cut takes rules in. Within a tier it is the lowest-ranked rule
+    of the scope whose lines hold the most bytes; unread lessons go oldest first. */
+function* cutOrder(selected: { rules: RoleMemoryRule[] }[], protectedIds?: ReadonlySet<string>) {
+  for (const tier of [0, 1, 2]) {
+    const pools = selected.map(entry => {
+      const lines = entry.rules.filter(rule => !protectedIds?.has(rule.id) && cutTier(rule) === tier).map(rule => ({ entry, rule, bytes: byteLength(ruleLine(rule)) + 1 }));
+      return { lines, bytes: lines.reduce((sum, line) => sum + line.bytes, 0) };
+    });
+    while (true) {
+      const [next] = pools.filter(pool => pool.lines.length).sort((a, b) =>
+        (tier === 2 ? a.lines.at(-1)!.rule.changedAt.localeCompare(b.lines.at(-1)!.rule.changedAt) : 0) || b.bytes - a.bytes);
+      if (!next) break;
+      const line = next.lines.pop()!;
+      next.bytes -= line.bytes;
+      yield line;
+    }
+  }
+}
+
+/** The candidates include rules omitted during packing. A frozen selection
+ * carries its original line instead, even after a delivered rule is withdrawn. */
+export function renderLearnedRulesSelection(scopes: RenderScopes, maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, pool: readonly RoleMemoryRule[] | string = scopes.flatMap(entry => entry.rules)) {
   const selected = scopes.map(entry => ({ scope: entry.scope, rules: [...entry.rules] }));
-  const cut: RoleMemoryRule[] = [];
-  // Naming the subjects reads every left rule, so the line joins once the
-  // rules fit, and may then cost one more of them.
-  let named = false;
   const render = () => {
-    if (!named) return renderBlock(selected, reader);
+    if (typeof pool === "string") return renderBlock(selected, reader, pool);
     const ids = new Set(selected.flatMap(entry => entry.rules.map(rule => rule.id)));
-    return renderBlock(selected, reader, typeof leftOut === "string" ? leftOut : leftOutLine([...leftOut, ...cut].filter(rule => !ids.has(rule.id)), scopes));
+    return renderBlock(selected, reader, leftOutLine(pool.filter(rule => !ids.has(rule.id)), scopes));
   };
   let block = render();
-  while (true) {
-    if (utf8.encode(block).byteLength <= maxBytes) {
-      if (named) break;
-      named = true;
-      block = render();
-      continue;
+  let bytes = byteLength(block);
+  let cut = 0;
+  const order = cutOrder(selected, protectedIds);
+  while (bytes > maxBytes) {
+    // Lines are nearly all of a block: take enough of them, then measure again.
+    for (let excess = bytes - maxBytes; excess > 0;) {
+      const next = order.next();
+      if (next.done) throw new Error("learned-rule headings exceed the engine instruction limit");
+      const { entry, rule, bytes: freed } = next.value;
+      entry.rules.splice(entry.rules.lastIndexOf(rule), 1);
+      excess -= freed;
+      cut += 1;
     }
-    const optional = (rules: readonly RoleMemoryRule[]) => rules.filter(rule => !protectedIds?.has(rule.id));
-    const largest = selected.filter(entry => optional(entry.rules).length).sort((a, b) =>
-      utf8.encode(optional(b.rules).map(ruleLine).join("\n")).byteLength - utf8.encode(optional(a.rules).map(ruleLine).join("\n")).byteLength)[0];
-    // The rules fitted before the line came: with nothing left to give up, it goes.
-    if (!largest && named) { block = renderBlock(selected, reader); break; }
-    if (!largest) throw new Error("learned-rule headings exceed the engine instruction limit");
-    const index = largest.rules.findLastIndex(rule => !protectedIds?.has(rule.id));
-    cut.push(...largest.rules.splice(index, 1));
     block = render();
+    bytes = byteLength(block);
   }
-  if (cut.length) console.warn(`[role-memory] omitted ${cut.length} lowest-ranked rules from this engine start at the byte ceiling`);
+  if (cut) console.warn(`[role-memory] omitted ${cut} lowest-ranked rules from this engine start at the byte ceiling`);
   return { block, rules: selected.flatMap(scope => scope.rules) };
+}
+
+/** Include the newline before the notice. */
+export const omissionNoticeBytes = LINE_MAX_BYTES + 1;
+
+/** What a delivered block says about itself: how many rules it left out, and
+    the principle each nested rule stands under. A frozen block is rendered
+    again from this when the operator withdraws one of its rules. */
+export function blockLayout(block: string): { omitted: number; parents: Map<string, string> } {
+  const parents = new Map<string, string>();
+  let above: string | null = null;
+  for (const [, nested, id] of block.matchAll(/^( {2})?- \[([^\]]+)\] /gm)) {
+    if (!nested) above = id;
+    else if (above) parents.set(id, above);
+  }
+  return { omitted: Number(/^Left out of this block: (\d+)/.exec(storedLeftOutLine(block))?.[1] ?? 0), parents };
 }
 
 /** Incremental size of the same block rendered above. Each id can occur in
  * several scopes after succession; adding it accounts for every occurrence,
- * empty-scope placeholders and the decimal counts in the first line. */
+ * empty-scope placeholders and the decimal counts in the first line. Where
+ * rules name a parent the size is an upper bound: whether one ends up indented
+ * under its principle depends on what is added after it. */
 export async function learnedRulesByteCounter(
   scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[],
   initial: ReadonlySet<string>,
   checkpoint: () => Promise<void> | undefined = () => undefined,
+  reserve = 0,
 ) {
   const selected = new Set(initial);
   const counts = scopes.map(scope => scope.rules.filter(rule => selected.has(rule.id)).length);
   const kinds = scopes.map(scope => scopeKind(scope.scope));
   const totals = new Map<string, number>();
   scopes.forEach((_, i) => totals.set(kinds[i], (totals.get(kinds[i]) ?? 0) + counts[i]));
-  let bytes = Buffer.byteLength(renderBlock(scopes.map(scope => ({ ...scope, rules: scope.rules.filter(rule => selected.has(rule.id)) })), {}));
+  let bytes = reserve + Buffer.byteLength(renderBlock(scopes.map(scope => ({ ...scope, rules: scope.rules.filter(rule => selected.has(rule.id)) })), {}));
+  for (const scope of scopes) {
+    const linked = scope.rules.filter(rule => rule.parent);
+    if (linked.length) bytes += NESTED_ELSEWHERE.length + 1 + linked.filter(rule => selected.has(rule.id)).length * INDENT.length;
+  }
   const additions = new Map<string, Map<number, { count: number; bytes: number }>>();
   for (let index = 0; index < scopes.length; index++) {
     for (const rule of scopes[index].rules) {
@@ -104,7 +149,7 @@ export async function learnedRulesByteCounter(
       let places = additions.get(rule.id);
       if (!places) additions.set(rule.id, places = new Map());
       const held = places.get(index) ?? { count: 0, bytes: 0 };
-      held.count++; held.bytes += Buffer.byteLength(ruleLine(rule)); places.set(index, held);
+      held.count++; held.bytes += Buffer.byteLength(ruleLine(rule)) + (rule.parent ? INDENT.length : 0); places.set(index, held);
     }
   }
   return {
@@ -128,16 +173,42 @@ export async function learnedRulesByteCounter(
   };
 }
 
-function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], options: LearnedRulesReader, leftOut = ""): string {
+const INDENT = "  ";
+const NESTED_ELSEWHERE = "- each stands under the principle it serves, in another section";
+
+/** Each scope's lines, with a rule indented under the principle it serves
+    when that principle is in the block, whichever scope holds it. */
+function scopeLines(scopes: RenderScopes): string[][] {
+  const principles = new Set(scopes.flatMap(entry => entry.rules.filter(rule => rule.layer === "principle" && !rule.parent).map(rule => rule.id)));
+  const nested = (rule: RoleMemoryRule) => !!rule.parent && rule.parent !== rule.id && principles.has(rule.parent);
+  const children = new Map<string, string[]>();
+  if (principles.size) for (const rule of scopes.flatMap(entry => entry.rules)) {
+    if (nested(rule)) children.set(rule.parent!, [...children.get(rule.parent!) ?? [], INDENT + ruleLine(rule)]);
+  }
+  return scopes.map(entry => {
+    if (!entry.rules.length) return ["- none yet"];
+    const own = entry.rules.filter(rule => !nested(rule));
+    if (!own.length) return [NESTED_ELSEWHERE];
+    return own.flatMap(rule => {
+      const under = children.get(rule.id) ?? [];
+      // An id that two aliased scopes both hold carries its children once.
+      children.delete(rule.id);
+      return [ruleLine(rule), ...under];
+    });
+  });
+}
+
+function renderBlock(scopes: RenderScopes, options: LearnedRulesReader, notice = ""): string {
   const role = scopes.map(entry => scopeRole(entry.scope)).find(role => role !== null);
   const reader = role ?? (options.reader === "operator" ? "operator" : undefined);
   const count = (kind: string) => scopes.filter((entry) => scopeKind(entry.scope) === kind).reduce((sum, entry) => sum + entry.rules.length, 0);
   const counts = [...(scopes.some((entry) => scopeKind(entry.scope) === "role") ? [`${count("role")} role`] : []), ...(scopes.some(entry => scopeKind(entry.scope) === "swarm") ? [`${count("swarm")} swarm`] : []), `${count("project")} project`, `${count("machine")} machine`].join(" · ");
+  const lines = scopeLines(scopes);
   return [
     `${LEARNED_RULES_HEADING}: ${counts}`,
     reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
-    ...(leftOut ? [leftOut] : []),
-    ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(ruleLine) : ["- none yet"])]),
+    ...(notice ? [notice] : []),
+    ...scopes.flatMap((entry, index) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...lines[index]]),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,
   ].join("\n");
@@ -187,7 +258,7 @@ export function lessonRequestLines(handed: HandedFindings | null): string[] {
     ...(fixRound ? ["A mistake made in one file is a class when it can be made in another."] : []),
     "Every agent of a level reads all its rules: choose the narrowest true level:",
     "- role: only that role acts on it, in its own kind of work on this project; yours unless you name another. Reviewers and verifiers take no rules, so their own know-how has no memory scope.",
-    "- role on every project: only that role acts on it, in any repository. Leave it under role; the curator alone widens it to role:*:<roleId> after checking other projects.",
+    "- role on every project: only that role acts on it, in any repository. Leave it under role; the curator alone widens it to role:*:<roleId> after checking other projects. Leave changes to such a rule as a new role lesson here.",
     "- project: every role working on this project acts on it alike: this repository's gates, tools and layout.",
     "- machine: every role acts on it alike in any repository on this machine: its tools, operating system and environment.",
     "A rule that some roles need belongs under those roles. The curator widens a rule only when all readers of the wider level act on it.",

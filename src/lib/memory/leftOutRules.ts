@@ -7,7 +7,7 @@ import type { RoleMemoryRule } from "./roleTypes";
 
 const OPENING = "Left out of this block: ";
 const SUBJECTS = 5;
-const LINE_MAX_BYTES = 400;
+export const LINE_MAX_BYTES = 400;
 /** Words nearly every instruction holds, whatever it is about. */
 const GENERIC = new Set(queryUnits((
   "check checks run read use write keep make take give call name find look see ask add set put get list show pass open close start stop end leave send return verify confirm compare record report include require avoid treat follow prefer apply match "
@@ -64,14 +64,15 @@ export function leftOutLine(rules: readonly RoleMemoryRule[], scopes: readonly {
   if (!left.length) return "";
   // Rules shipped with Delegatus are not in the searched store.
   const shipped = left.filter(rule => scopeKind(rule.scope) === "swarm").length;
-  const project = scopes.map(({ scope }) => scopeKind(scope) === "project" ? scopeProject(scope) : null).find(Boolean);
+  const key = scopes.map(({ scope }) => scopeKind(scope) === "project" ? scopeProject(scope) : null).find(Boolean);
+  const project = key && byteLength(key) <= 120 && !/\s/u.test(key) ? key : null;
   const about = subjects(left);
   while (true) {
-    const line = `${OPENING}${left.length} more active rule${left.length === 1 ? "" : "s"}${about.length ? ` (${about.join(", ")})` : ""}${shipped ? `, ${shipped} of them swarm rules that search does not hold` : ""}. Find one with search_memory${project ? `, project ${project}` : ""}.`;
+    const line = `${OPENING}${left.length} more active rule${left.length === 1 ? "" : "s"}${about.length ? ` (${about.join(", ")})` : ""}${shipped ? `, ${shipped} of them swarm rules that search does not hold` : ""}. Find one with search_memory: ${project ? `project ${project}, ` : ""}kind instruction, one or two words or a rule id.`;
     if (byteLength(line) <= LINE_MAX_BYTES || !about.length) return line;
     about.pop();
   }
 }
 
 /** The line a stored block gave, for a later rendering of the same start. */
-export const storedLeftOutLine = (block: string) => block.split("\n", 4).find(line => line.startsWith(OPENING)) ?? "";
+export const storedLeftOutLine = (block: string) => block.split("\n").find(line => line.startsWith(OPENING)) ?? "";
