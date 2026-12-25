@@ -42,8 +42,7 @@ let limits: Record<string, unknown>;
 let copilot: Record<string, unknown>;
 let antigravity: { cli: string; auth: string; plan: string | null } | null;
 let system: Record<string, unknown> | null;
-/** The server takes the next readings' request and does not answer it. */
-let resourcesHeld = false;
+let pendingReading: Promise<Response> | null;
 let telegramPhase = "disconnected";
 const route = (url: string, init?: RequestInit) => {
   if (url.startsWith("/api/limits/history")) return jsonResponse({}, 503);
@@ -55,7 +54,7 @@ const route = (url: string, init?: RequestInit) => {
     return jsonResponse({ cli: antigravity.cli, active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: antigravity.auth, plan: antigravity.plan, checkedAt: null, authPresent: antigravity.auth === "signed_in" }], probe: { inconclusive: false } });
   }
   if (url.startsWith("/api/accounts")) return jsonResponse(accounts);
-  if (url.startsWith("/api/resources")) return resourcesHeld ? new Promise<Response>(() => {}) : system ? jsonResponse({ sessions: [], ...system }) : jsonResponse({}, 503);
+  if (url.startsWith("/api/resources")) return pendingReading ?? (system ? jsonResponse({ sessions: [], ...system }) : jsonResponse({}, 503));
   if (url.startsWith("/api/telegram/bot")) return jsonResponse({}, 503);
   if (url.startsWith("/api/telegram")) return jsonResponse({ telegram: { phase: telegramPhase, login: null, identity: null, error: null, health: null, lastCheckedAt: null } });
   return undefined;
@@ -65,7 +64,7 @@ const route = (url: string, init?: RequestInit) => {
 const realTimeout = globalThis.setTimeout;
 let mounted: { root: Root; host: HTMLDivElement } | null = null;
 beforeEach(() => {
-  globalThis.setTimeout = ((run: () => void, delay?: number) => realTimeout(run, Math.min(delay ?? 0, 10))) as typeof setTimeout;
+  globalThis.setTimeout = ((run: () => void, delay?: number) => realTimeout(run, delay === 1_500 ? 10 : delay)) as typeof setTimeout;
   dom.setRoute(route);
   localStorage.clear();
   accounts = {
@@ -76,7 +75,7 @@ beforeEach(() => {
   copilot = { cli: { present: false, reason: null }, active: "", accounts: [] };
   antigravity = null;
   system = null;
-  resourcesHeld = false;
+  pendingReading = null;
   telegramPhase = "disconnected";
 });
 afterEach(async () => {
@@ -213,6 +212,15 @@ test("Antigravity says how its sign-in stands; its panel checks it, and Escape g
   expect(document.activeElement === open).toBe(true);
 });
 
+test("Antigravity keeps its percentage in the primary text colour when the bar is empty", async () => {
+  limits.antigravity = { session: window5h(100) };
+  limits.antigravityAccountId = "default";
+  const host = await mount();
+  expect(left(host, "antigravity")).toBe("0%");
+  expect(line(host, "antigravity").querySelector<HTMLElement>("[data-account-left]")!.style.color).toBe("var(--color-primary)");
+  expect(barColor(host, "antigravity")).toBe("var(--color-danger)");
+});
+
 test("a machine that never answered about Antigravity or Copilot has no line for them", async () => {
   const host = await mount();
   expect(host.querySelector("[data-engine-limits='antigravity'] [data-system-line], [data-engine-limits='copilot'] [data-system-line]")).toBeNull();
@@ -270,17 +278,18 @@ test("opened again, the block shows its last readings before the server answers,
   await click(toggle);
   expect(meters(host)).toEqual([]);
   dom.calls.length = 0;
-  resourcesHeld = true;
+  const refresh = Promise.withResolvers<Response>();
+  pendingReading = refresh.promise;
   await act(async () => { toggle.click(); });
   expect(meters(host)).toEqual(READ);
   await rest();
   expect(dom.calls.filter((call) => call.url.startsWith("/api/resources"))).toHaveLength(1);
   expect(meters(host)).toEqual(READ);
 
-  await click(toggle);
-  resourcesHeld = false;
-  system = { system: { ...machine, loadAverage: 12 } };
-  await click(toggle);
+  await act(async () => {
+    refresh.resolve(jsonResponse({ sessions: [], system: { ...machine, loadAverage: 12 } }));
+    await settle();
+  });
   expect(meters(host)[1]).toEqual([t("resources.cpu"), "load 12.0 / 24", "50"]);
 });
 

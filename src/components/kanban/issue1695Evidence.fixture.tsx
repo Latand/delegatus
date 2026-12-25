@@ -6124,6 +6124,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(RAIL_STATE === "stale" ? { sessionsStale: true, sessionsCapturedAt: iso(40 * MIN) } : {}),
     });
   }
+  if (RAIL && SIDEBAR_WEEKLY && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_out", plan: null }] });
+  }
   if (RAIL_STATE === "copilot" && url.pathname === "/api/accounts/copilot") {
     return json({ cli: { present: true, reason: null }, active: "copilot-main", accounts: [{ id: "copilot-main", label: "Account H", kind: "managed", active: true, auth: "signed_in", user: null, loginCommand: null, login: null }] });
   }

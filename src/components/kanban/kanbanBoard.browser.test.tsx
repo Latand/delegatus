@@ -37937,7 +37937,18 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const block = document.querySelector("[data-system]")!;
     const side = (selector: string, edge: "left" | "right") => [...block.querySelectorAll(selector)].map((element) => Math.round(element.getBoundingClientRect()[edge] * 2) / 2);
     const lefts = new Set(side("[data-meter-name], [data-meter-label]", "left")), rights = new Set(side("[data-meter-bar]", "right"));
-    return [...(lefts.size > 1 ? [`the lines start at ${[...lefts].join(", ")}`] : []), ...(rights.size > 1 ? [`the bars end at ${[...rights].join(", ")}`] : [])];
+    const errors = [...(lefts.size > 1 ? [`the lines start at ${[...lefts].join(", ")}`] : []), ...(rights.size > 1 ? [`the bars end at ${[...rights].join(", ")}`] : [])];
+    if (!new URLSearchParams(location.search).has("sidebarweekly")) return errors;
+    if (!block.querySelector("[data-antigravity-state='signed-out']") || !block.querySelector("[data-telegram-line]")) errors.push("missing Antigravity or Telegram");
+    const bars = [...block.querySelectorAll("[data-meter-bar]")];
+    const expected = [77, 41, 78, 23, 100 * 23 / 32, 100 * 5.8 / 24, 100 / 8];
+    if (bars.length !== expected.length) errors.push(`expected ${expected.length} bars, found ${bars.length}`);
+    bars.forEach((bar, index) => {
+      const track = bar.getBoundingClientRect();
+      const fill = bar.firstElementChild?.getBoundingClientRect();
+      if (!fill || !track.width || Math.abs(fill.width - track.width * expected[index]! / 100) > 0.1) errors.push(`bar ${index} shows ${fill?.width} of ${track.width}px for ${expected[index]}%`);
+    });
+    return errors;
   });
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 

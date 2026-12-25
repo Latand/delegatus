@@ -18,12 +18,12 @@ export const LINE_HEIGHT = "h-[26px] pointer-coarse:h-11";
 export const WHOLE_LINE = `flex ${LINE_HEIGHT} w-full items-center gap-1.5 rounded-[7px] px-2 text-left hover:bg-canvas ${FOCUS}`;
 
 /** What is left of a window: the window's word, the share in the colour it has earned, and its bar. */
-export function LeftValue({ word, left, engineColor }: { word: string; left: number; engineColor: string }) {
+export function LeftValue({ word, left, engineColor, tintPercent = false }: { word: string; left: number; engineColor: string; tintPercent?: boolean }) {
   const color = barColor(left, engineColor);
   return (
     <>
       <span data-meter-value="" className="shrink-0 text-[11px] tabular-nums text-muted">
-        {word} <span data-account-left={Math.round(left)} className="font-bold" style={{ color: left <= 30 ? color : "var(--color-primary)" }}>{Math.round(left)}%</span>
+        {word} <span data-account-left={Math.round(left)} className="font-bold" style={{ color: tintPercent && left <= 30 ? color : "var(--color-primary)" }}>{Math.round(left)}%</span>
       </span>
       <ReserveBar percent={left} color={color} />
     </>
@@ -65,7 +65,7 @@ export function AccountLine({ account, name, mark, engineColor, active, several,
   const { t } = useLocale();
   const value = left === null
     ? <span data-account-note="" className="min-w-0 truncate text-right text-[10px] text-muted">{reason}</span>
-    : <LeftValue word={t("limits.weekValue")} left={left} engineColor={engineColor} />;
+    : <LeftValue tintPercent word={t("limits.weekValue")} left={left} engineColor={engineColor} />;
   /* The name is never cut to make room for a reason: the reason takes what the name leaves. */
   const room = left === null ? "min-w-0 flex-1 justify-end" : "shrink-0";
   return (
