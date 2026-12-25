@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { CODEX_SINGLE_AGENT_FEATURES, codexAppServerFeatureArgs, codexPersonReviews, codexSubagentArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
+import { CODEX_SINGLE_AGENT_FEATURES, codexAppServerFeatureArgs, codexApprovalReviewer, codexSubagentArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { reviewerCommand, prepareHeadlessPublication } from "./headless";
 import { buildEphemeralCommand } from "./ephemeral";
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -129,45 +129,75 @@ test("an explicit synchronous Guardian reviewer is overridden only for denied la
   }
 }, 30_000);
 
-test("a person reviews approvals unless the account config of a granted launch names a reviewer", () => {
+test("an approval-capable granted launch names the account's reviewer, or a person", () => {
   const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-choice-test-"));
   const file = path.join(codexHome, "config.toml");
   const restore = setCodexFeatureReaderForTest(() => []);
-  const choice = () => [codexPersonReviews(codexHome, true),
-    codexSubagentArgs("fixture", true, process.env, { codexHome }).includes('approvals_reviewer="user"')];
+  const reviewerArg = (allowed: boolean, approvalPolicy?: string | null) =>
+    codexSubagentArgs("fixture", allowed, process.env, { codexHome, approvalPolicy }).filter((arg) => arg.startsWith("approvals_reviewer="));
+  const check = (reviewer: string) => {
+    // An omitted terminal policy leaves the choice to Codex, which may ask.
+    for (const policy of ["on-request", "untrusted", null, undefined]) {
+      expect(codexApprovalReviewer(codexHome, true, policy)).toBe(reviewer);
+      expect(reviewerArg(true, policy)).toEqual([`approvals_reviewer="${reviewer}"`]);
+    }
+    expect(codexApprovalReviewer(codexHome, true, "never")).toBeNull();
+    expect(reviewerArg(true, "never")).toEqual([]);
+    for (const policy of ["on-request", "never", undefined]) {
+      expect(codexApprovalReviewer(codexHome, false, policy)).toBe("user");
+      expect(reviewerArg(false, policy)).toEqual(['approvals_reviewer="user"']);
+    }
+  };
   try {
-    expect(choice()).toEqual([true, true]);
-    for (const [config, person] of [
-      ["", true],
-      ['approval_policy="on-request"\nsandbox_mode="workspace-write"\n', true],
-      ['approvals_reviewer="auto_review"\n', false],
-      ['approvals_reviewer="user"\n', false],
+    check("user");
+    for (const [config, reviewer] of [
+      ["", "user"],
+      ['approval_policy="on-request"\nsandbox_mode="workspace-write"\n', "user"],
+      // A project or a later switch in the terminal can still turn asking on.
+      ['approval_policy="never"\n', "user"],
+      ['approvals_reviewer="auto_review"\n', "auto_review"],
+      ['approvals_reviewer="guardian_subagent"\n', "guardian_subagent"],
+      ['approvals_reviewer="user"\n', "user"],
       // A key of the same name inside a table belongs to that table.
-      ['[notice]\napprovals_reviewer="auto_review"\n', true],
-      ['# approvals_reviewer="auto_review"\n', true],
-      ['approvals_reviewer="auto_review"\n[broken', true],
+      ['[notice]\napprovals_reviewer="auto_review"\n', "user"],
+      ['# approvals_reviewer="auto_review"\n', "user"],
+      ['approvals_reviewer="auto_review"\n[broken', "user"],
     ] as const) {
       fs.writeFileSync(file, config);
-      expect(choice()).toEqual([person, person]);
-      expect(codexPersonReviews(codexHome, false)).toBe(true);
-      expect(codexSubagentArgs("fixture", false, process.env, { codexHome })).toContain('approvals_reviewer="user"');
+      check(reviewer);
     }
   } finally { restore(); fs.rmSync(codexHome, { recursive: true, force: true }); }
 });
 
-test("the installed Codex keeps a person as reviewer for a granted on-request launch, fresh and resumed", async () => {
+test("the installed Codex keeps the account's reviewer over a trusted project's, fresh and resumed", async () => {
   const binary = process.env.LLV_CODEX_BINARY ?? "codex";
-  await Promise.all((["", "user", "auto_review"] as const).map(async (configured) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-thread-test-"));
+  /* `named: false` drops the launch's reviewer and shows that the project
+     setting is really in force in this fixture. */
+  await Promise.all(([
+    { account: "", project: "", named: true, expected: "user" },
+    { account: "user", project: "", named: true, expected: "user" },
+    { account: "auto_review", project: "", named: true, expected: "auto_review" },
+    { account: "", project: "auto_review", named: true, expected: "user" },
+    { account: "user", project: "auto_review", named: true, expected: "user" },
+    { account: "auto_review", project: "user", named: true, expected: "auto_review" },
+    { account: "user", project: "auto_review", named: false, expected: "auto_review" },
+    { account: "auto_review", project: "user", named: false, expected: "user" },
+  ] as const).map(async ({ account, project, named, expected }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-thread-test-")));
     const codexHome = path.join(root, "home", ".codex");
-    fs.mkdirSync(codexHome, { recursive: true });
-    fs.mkdirSync(path.join(root, "tmp"));
-    fs.writeFileSync(path.join(codexHome, "config.toml"), configured ? `approvals_reviewer="${configured}"\n` : "");
+    const cwd = path.join(root, "project");
+    for (const directory of [codexHome, path.join(root, "tmp"), path.join(cwd, ".codex"), path.join(cwd, ".git")]) fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
+    if (project) fs.writeFileSync(path.join(cwd, ".codex", "config.toml"), `approvals_reviewer="${project}"\n`);
+    fs.writeFileSync(path.join(codexHome, "config.toml"),
+      `${account ? `approvals_reviewer="${account}"\n` : ""}[projects.${JSON.stringify(cwd)}]\ntrust_level="trusted"\n`);
     const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: path.join(root, "home"), CODEX_HOME: codexHome,
       XDG_CONFIG_HOME: path.join(root, "config"), TMPDIR: path.join(root, "tmp"),
       LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
-    const args = codexSubagentArgs(binary, true, env, { codexHome }).filter((arg) => arg !== "--no-daemon");
-    const child = spawn(binary, [...args, "app-server"], { env, cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+    const args = named
+      ? codexSubagentArgs(binary, true, env, { codexHome, approvalPolicy: "on-request" }).filter((arg) => arg !== "--no-daemon")
+      : ["-c", "agents.enabled=true"];
+    const child = spawn(binary, [...args, "app-server"], { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     const done = new Promise<void>((resolve) => child.once("close", () => resolve()));
     child.stderr.resume();
     const waiting = new Map<number, (message: { error?: unknown; result?: unknown }) => void>();
@@ -184,14 +214,14 @@ test("the installed Codex keeps a person as reviewer for a granted on-request la
       expect(message.error).toBeUndefined();
       return message.result as { thread: { id: string }; approvalsReviewer: string };
     };
-    const access = { cwd: root, sandbox: "workspace-write", approvalPolicy: "on-request" };
+    const access = { cwd, sandbox: "workspace-write", approvalPolicy: "on-request" };
     try {
       await rpc("initialize", { clientInfo: { name: "policy-fixture", version: "1" }, capabilities: { experimentalApi: true } });
       const started = await rpc("thread/start", access);
-      expect(started.approvalsReviewer).toBe(configured || "user");
       await rpc("thread/inject_items", { threadId: started.thread.id, items: [{ type: "message", role: "user", content: [{ type: "input_text", text: "fixture" }] }] });
       const resumed = await rpc("thread/resume", { threadId: started.thread.id, ...access });
-      expect(resumed.approvalsReviewer).toBe(configured || "user");
+      expect({ account, project, named, started: started.approvalsReviewer, resumed: resumed.approvalsReviewer })
+        .toEqual({ account, project, named, started: expected, resumed: expected });
     } finally {
       lines.close();
       child.stdin.end();

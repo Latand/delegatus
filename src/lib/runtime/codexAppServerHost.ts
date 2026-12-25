@@ -50,7 +50,7 @@ import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/pr
 import { viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
-import { CODEX_PERSON_REVIEWER_ARGS, codexAppServerFeatureArgs, codexPersonReviews, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
+import { codexAppServerFeatureArgs, codexApprovalReviewer, codexReviewerArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "@/lib/agent/processCleanupPolicy";
 import { nativeCodexActivityMethod } from "./codexSubagentDetection";
 import { codexMemoryHookArgs, codexMemoryHookConfig, installCodexMemoryHook } from "@/lib/memory/hook";
@@ -1654,10 +1654,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       && codexVideoAppModel(options.model);
     if (videoApp) { delete subagentFeatures.apps; delete subagentFeatures.connectors; }
     const featureArgs = codexAppServerFeatureArgs(subagentFeatures, features);
-    const personReviews = codexPersonReviews(options.codexHome, options.allowSubagents === true);
+    const approvalPolicy = options.approvalPolicy ?? "never";
+    const approvalReviewer = codexApprovalReviewer(options.codexHome, options.allowSubagents === true, approvalPolicy);
     const args = [
       "-c", `agents.enabled=${options.allowSubagents === true}`,
-      ...(personReviews ? CODEX_PERSON_REVIEWER_ARGS : []),
+      ...codexReviewerArgs(approvalReviewer),
       ...featureArgs.config,
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
@@ -1785,7 +1786,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         options.omitSkillsInstructions === true,
         options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
-      if (personReviews) config.approvals_reviewer = "user";
+      if (approvalReviewer !== null) config.approvals_reviewer = approvalReviewer;
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true
         ? typeof viewer.command === "string" ? "stdio" : typeof viewer.url === "string" ? "http" : null
@@ -1811,8 +1812,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(options.permissionProfile
           ? { permissions: options.permissionProfile }
           : { sandbox: options.sandbox ?? "read-only" }),
-        approvalPolicy: options.approvalPolicy ?? "never",
-        ...(personReviews ? { approvalsReviewer: "user" } : {}),
+        approvalPolicy,
+        ...(approvalReviewer !== null ? { approvalsReviewer: approvalReviewer } : {}),
       };
       /* A new thread reads its developer instructions as it builds its first
          context. A resumed thread keeps the context it already has and sends

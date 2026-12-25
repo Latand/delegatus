@@ -16,7 +16,8 @@ compatibility raises the major version.
 - **You answer Codex's approval requests again on 0.180.0.** For a launch that
   allows sub-agents, works in `workspace-write` and asks on request, Codex
   0.180.0 lets its own automatic reviewer answer. Delegatus now names you as
-  the reviewer, unless the account's Codex config names another one.
+  the reviewer, unless the account's Codex config names another one. A
+  project's own Codex config no longer changes who answers.
 
 ## [2.8.0] — 2026-12-21
 

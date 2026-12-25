@@ -21,9 +21,11 @@ synchronous Guardian router selects its reviewer for on-request/granular
 approvals independently of `guardian_approval` and `guardianv2`. A native
 `config/read` regression confirmed that disabling those features alone retained
 `auto_review`. Denied launches therefore also select `approvals_reviewer="user"`
-at process and thread boundaries. A grant preserves a reviewer that the
-account's own `config.toml` names, and otherwise also selects `user`, because
-Codex 0.180.0 picks its automatic reviewer when none is configured.
+at process and thread boundaries. A grant that may ask for approval sends the
+reviewer that the account's own `config.toml` names, or `user` when it names
+none: Codex 0.180.0 otherwise picks its automatic reviewer, and a trusted
+project's config otherwise replaces the account's choice. A grant launched with
+`never` sends none.
 A follow-up read-only search across 868 available denied parent artifacts found
 zero native `guardian_assessment` events and zero malformed rows. The reviewer
 route is configuration/source evidence; it supplied no observed activity count.
@@ -108,9 +110,9 @@ configuration directory on the shared mount.
 
 | Launch path | Process policy | Thread policy and permission-enabled behavior |
 |---|---|---|
-| Terminal CLI, fresh and resume | `-c agents.enabled=false`, `-c approvals_reviewer="user"`, `--disable` for every reported unapproved feature, and `--no-daemon` where supported; all global options including publication overrides precede `resume` | A grant sets `agents.enabled=true`, keeps configured native features and the reviewer the account config names (`approvals_reviewer="user"` when it names none), and uses its own daemon |
+| Terminal CLI, fresh and resume | `-c agents.enabled=false`, `-c approvals_reviewer="user"`, `--disable` for every reported unapproved feature, and `--no-daemon` where supported; all global options including publication overrides precede `resume` | A grant sets `agents.enabled=true`, keeps configured native features, sends the reviewer the account config names (`user` when it names none) unless the command says `--ask-for-approval never`, and uses its own daemon |
 | Headless `exec` reviewer | Same discovered denial after `exec`, alongside all publication, auth, effort and tier overrides | This reviewer surface always denies native delegation |
-| App-server host, fresh and adopted | `-c agents.enabled=false`, `-c approvals_reviewer="user"`, and `-c features.<name>=false` for every unapproved feature before `app-server` starts | Both `thread/start` and `thread/resume` receive the denied settings, the complete discovered false feature map, and explicit `approvalsReviewer: "user"`; a grant sets `agents.enabled=true` and `multi_agent=true`, preserving configured v2 and the reviewer the account config names, with `user` at both levels when it names none |
+| App-server host, fresh and adopted | `-c agents.enabled=false`, `-c approvals_reviewer="user"`, and `-c features.<name>=false` for every unapproved feature before `app-server` starts | Both `thread/start` and `thread/resume` receive the denied settings, the complete discovered false feature map, and explicit `approvalsReviewer: "user"`; a grant sets `agents.enabled=true` and `multi_agent=true`, preserving configured v2; with a policy that may ask, the reviewer the account config names, or `user`, goes to both levels |
 
 Codex's clap global `-c` and `--disable` options are collected separately at
 subcommand levels: an occurrence after a subcommand replaces occurrences of

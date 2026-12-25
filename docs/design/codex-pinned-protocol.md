@@ -494,7 +494,7 @@ or narrowed.
 
 | Change | Delegatus handling |
 | --- | --- |
-| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | Delegatus names the person itself. See below. |
+| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | Delegatus names the reviewer itself. See below. |
 | New `account/organizationMessages/dismiss`; `GetWorkspaceMessagesResponse.gateway`. | Not sent and not read. |
 | `experimentalFeature/list` gains `names` and `compact`, with compact rows in `states`; `config/read` gains `excludeOrigins`. | Not sent. The launch policy reads `codex features list`, whose format is unchanged. |
 | `agentMessage` items gain `fileEnvironment`; `functionCallOutput` items and `TurnToolOutput` gain a display `kind`, and the items gain `isSteer`. | Not read. |
@@ -522,13 +522,18 @@ policies:
   config names no reviewer. Codex's automatic reviewer answered there instead
   of a person.
 
-A launch that allows sub-agents now also sends `approvals_reviewer="user"`,
-unless the account's own `config.toml` names a reviewer
-(`codexPersonReviews` in `src/lib/agent/codexSpawnPolicy.ts`). The app-server
+A launch that allows sub-agents and may ask for approval now names its reviewer
+too: the one in the account's own `config.toml`, or `user` when that file names
+none or cannot be read (`codexApprovalReviewer` in
+`src/lib/agent/codexSpawnPolicy.ts`). The value is sent even when the account
+names one, because a trusted project's `.codex/config.toml` otherwise replaces
+it on `thread/start` and `thread/resume`, in either direction. The app-server
 host sends it as a process option, in the thread config and as
-`approvalsReviewer` on `thread/start` and `thread/resume`; a terminal launch or
-resume sends the option. A configuration that cannot be read names nobody. A
-reviewer named only by a project's `.codex/config.toml` does not count.
+`approvalsReviewer` on both calls. A terminal launch or resume sends the option.
+An app-server host whose policy is `never`, named or by default, and a terminal
+resume with `never` send no reviewer. A terminal command without an approval
+policy still names one, because Codex then decides from configuration and may
+ask.
 Codex 0.178.0, 0.179.0 and 0.180.0 accept the key and resolve a started and a
 resumed thread to `user`, so it is sent to every version. All three refuse an
 unknown value at startup, which shows that they read the key.
