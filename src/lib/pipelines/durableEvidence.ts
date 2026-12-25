@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
 import { claudeQueuedPromptUser, claudeUserText, isClaudeInterruptSentinelText, isClaudeTurnWindowMeta } from "@/lib/claudeProtocolUser";
+import { antigravityMessageProvenance } from "@/lib/runtime/antigravityMessageProvenance";
 import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { readStructuredUserMetadata } from "@/lib/selection/structuredUserMetadata";
@@ -12,6 +13,7 @@ import { heldBackgroundTasks, readBackgroundTaskLedger, type RunningBackgroundTa
 import { readStableTailRecords } from "@/lib/scanner/activity";
 import { numberValue, recordValue, recordsValue, stringValue } from "@/lib/scanner/json";
 
+import { antigravityLifecycleReader } from "./antigravityLifecycle";
 import { classifyProviderCondition } from "./providerConditions";
 
 type RecordLike = Record<string, unknown>;
@@ -101,8 +103,8 @@ export type StageTurnEvidence = {
   /** Harness-tracked background work the conversation started and has not
       heard the end of (#1441), read from the whole artifact, expired or not:
       the reader filters by its own clock with `liveBackgroundTasks`. While one
-      is live, a terminal turn is not the conversation's last. Empty for Codex;
-      absent when the artifact could not be read for it. */
+      is live, a terminal turn is not the conversation's last. Empty for Codex
+      and Antigravity; absent when the artifact could not be read for it. */
   backgroundTasks?: RunningBackgroundTask[];
   /** Epoch ms of the newest task notification or stop the agent received. A
       stage report filed before it was filed while that work was still out. */
@@ -342,7 +344,8 @@ function nativeTurnStartedAt(records: RecordLike[], codex: boolean): number | nu
 /** Recover a continuation boundary without retaining intervening tool output.
  * Backward reads hold one small native record; oversized records are skipped.
  * The descriptor and pathname must still match the snapshot preceding the tail. */
-async function recoverNativeTurnStart(pathname: string, codex: boolean, after: number, baseline: fs.BigIntStats): Promise<number | null> {
+async function recoverNativeTurnStart(pathname: string, engine: FlowEngine, after: number, baseline: fs.BigIntStats): Promise<number | null> {
+  const codex = engine !== "claude";
   let handle: fs.promises.FileHandle | null = null;
   const same = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
     && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
@@ -366,7 +369,8 @@ async function recoverNativeTurnStart(pathname: string, codex: boolean, after: n
       if (!oversized && pending.length) {
         try {
           const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pending));
-          const record = recordValue(value);
+          const native = recordValue(value);
+          const record = native && lifecycleReader(engine)(native);
           const timestamp = record ? nativeTurnStartedAt([record], codex) : null;
           if (timestamp !== null) { found = timestamp >= after ? timestamp : null; done = true; }
         } catch { /* A non-native or oversized historical line supplies no witness. */ }
@@ -425,7 +429,7 @@ function terminalProviderMessageFromRecords(
             errorClass: codexErrorInfo(payload) ?? (type === "turn_aborted" ? "turn_aborted" : null),
             ts: recordTs(record, fallbackTs),
             ...(isCodexUsageLimit(payload)
-              ? { usageLimit: { resetsAt: codexUsageLimitResetAt(records, index) } }
+              ? { usageLimit: { resetsAt: numberValue(payload.resets_at) ?? codexUsageLimitResetAt(records, index) } }
               : {}),
           }
         : null;
@@ -559,19 +563,33 @@ function codexNativeUserPrompt(record: RecordLike) {
   return { text };
 }
 
+type PromptAuthorship = Record<string, { origin: string }>;
+
+/** The delivery records that name each prompt's author. Codex carries its
+    reference inside the prompt and needs no join. */
+function promptAuthorship(engine: FlowEngine, transcriptPath: string): PromptAuthorship {
+  if (engine === "claude") return claudeMessageProvenance(transcriptPath);
+  return engine === "antigravity" ? antigravityMessageProvenance(transcriptPath) : {};
+}
+
+/** The record shape this reader interprets: Claude's and Codex's own, and
+    Antigravity's host-written events as Codex lifecycle records. */
+function lifecycleReader(engine: FlowEngine): (record: RecordLike) => RecordLike {
+  return engine === "antigravity" ? antigravityLifecycleReader() : record => record;
+}
+
 /** Tool results and metadata never stand in for a delivered prompt. SDK
     envelopes need the broker's authorship join: human and controller sends
     share that envelope in production. Missing provenance stays external. */
-function stagePrompts(records: RecordLike[], codex: boolean, transcriptPath: string, authorship?: ReturnType<typeof claudeMessageProvenance>): Array<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }> {
-  const provenance = authorship ?? (codex ? {} : claudeMessageProvenance(transcriptPath));
+function stagePrompts(records: RecordLike[], codex: boolean, provenance: PromptAuthorship): Array<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }> {
   return records.flatMap<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }>((record, recordIndex) => {
     const ts = recordTs(record, 0);
     // A native row without time still participates in physical prompt order.
     if (codex) {
       const prompt = codexNativeUserPrompt(record);
       if (!prompt) return [];
-      let automatic = false;
-      try {
+      let automatic = provenance[stringValue(recordValue(record.payload)?.delivery_id) ?? ""]?.origin === "agent";
+      if (!automatic) try {
         const ref = decodeCodexStructuredUserText(prompt.text).metadataRef;
         automatic = !!ref && readStructuredUserMetadata(ref).origin?.kind === "agent";
       } catch { /* Unavailable metadata leaves this prompt external. */ }
@@ -628,11 +646,13 @@ export function stageTurnEvidenceCurrent(evidence: StageTurnEvidence | null | un
     a record of any size before it is parsed and dropped. An open chain over
     the bound returns no records; the stable scan still places its first cut
     and the requested position. */
-async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: number, requestedAt: number | undefined,
+async function readRecoveryWindow(pathname: string, engine: FlowEngine, startedAt: number, requestedAt: number | undefined,
   fallbackTs: number, snapshot: string | null,
 ): Promise<{ records: RecordLike[] | null; firstCutAt: number | null; requestedCutOpen?: boolean; lastAgentEventAt: number | null; lastAgentOutputAt: number | null;
   promptCount: number; requestedPromptBoundary?: number; lastExternalPromptIndex: number; newestExternalPromptAt: number | null; hasUndatedExternalPrompt: boolean; externalPromptAfterCut: boolean; automaticPromptAfterCut: boolean } | null> {
   if (!snapshot) return null;
+  const codex = engine !== "claude";
+  const lifecycle = lifecycleReader(engine);
   let handle: fs.promises.FileHandle | undefined;
   try {
     handle = await fs.promises.open(pathname, "r");
@@ -652,7 +672,7 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
     let hasUndatedExternalPrompt = false;
     let externalPromptAfterCut = false;
     let automaticPromptAfterCut = false;
-    const authorship = codex ? undefined : claudeMessageProvenance(pathname);
+    const authorship = promptAuthorship(engine, pathname);
     // A line spanning reads is kept as its parts and joined once at its end.
     let pending: Buffer[] = [];
     const consume = (bytes: Buffer): boolean => {
@@ -660,7 +680,7 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
       if (!text) return true;
       const value = JSON.parse(text);
       if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-      const record = value as RecordLike;
+      const record = lifecycle(value as RecordLike);
       const workedAt = agentEventAt([record], codex);
       if (workedAt !== null) lastAgentEventAt = workedAt;
       const step = chain.feed(record);
@@ -671,7 +691,7 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
         retainedBytes = 0;
         externalPromptAfterCut = automaticPromptAfterCut = false;
       }
-      for (const prompt of stagePrompts([record], codex, pathname, authorship)) {
+      for (const prompt of stagePrompts([record], codex, authorship)) {
         if (prompt.origin === "external") {
           lastExternalPromptIndex = promptCount;
           newestExternalPromptAt = Math.max(newestExternalPromptAt ?? 0, prompt.ts);
@@ -727,9 +747,14 @@ export async function durableStageTurnEvidence(
 ): Promise<StageTurnEvidence | null> {
   const snapshot = transcriptSnapshot(transcriptPath);
   const artifactBefore = await fs.promises.stat(transcriptPath, { bigint: true }).catch(() => null);
-  const read = await readTail(transcriptPath);
+  const readRecords: typeof readTail = async (...args) => {
+    const tail = await readTail(...args);
+    return tail.integrity === "complete" ? { ...tail, records: tail.records.map(lifecycleReader(engine)) } : tail;
+  };
+  const read = await readRecords(transcriptPath);
   if (read.integrity !== "complete") return null;
-  const codex = engine === "codex";
+  // Antigravity records reach every reader below in the Codex shape.
+  const codex = engine !== "claude";
   let fallbackTs = 0;
   try {
     fallbackTs = fs.statSync(transcriptPath).mtimeMs;
@@ -786,7 +811,7 @@ export async function durableStageTurnEvidence(
     // A JSONL line crossing the tail boundary is discarded. Grow the
     // verified window until both the final and pre-report messages are read.
     evidenceBytes = Math.min(evidenceBytes * 2, MAX_REPORT_EVIDENCE_BYTES);
-    const expanded = await readTail(transcriptPath, evidenceBytes);
+    const expanded = await readRecords(transcriptPath, evidenceBytes);
     /* A transcript appended between the reads fails the identity check. The
        last complete read still stands, and it is what the background-task
        hold and the verdict were going to read anyway. */
@@ -797,14 +822,14 @@ export async function durableStageTurnEvidence(
   // Equal temporal fences query the continuation admission itself. Its native
   // start must remain recoverable even when final-output evidence hits its cap.
   if (turnStartedAt === null && evidenceRead.prefixTruncated && Number.isFinite(startedTime)
-    && reportTime === startedTime && artifactBefore) turnStartedAt = await recoverNativeTurnStart(transcriptPath, codex, startedTime, artifactBefore);
+    && reportTime === startedTime && artifactBefore) turnStartedAt = await recoverNativeTurnStart(transcriptPath, engine, startedTime, artifactBefore);
   let windowRequestedCutOpen: boolean | undefined;
   let windowAgentEventAt: number | null | undefined;
   let windowAgentOutputAt: number | null | undefined;
   let windowPrompts: { promptCount: number; requestedPromptBoundary?: number; lastExternalPromptIndex: number; newestExternalPromptAt: number | null; hasUndatedExternalPrompt: boolean; externalPromptAfterCut: boolean; automaticPromptAfterCut: boolean } | undefined;
   let overflow: { firstCutAt: number | null; requestedCutOpen?: boolean } | null = null;
   if (evidenceRead.prefixTruncated && Number.isFinite(promptBoundary) && readTail === readStableTailRecords) {
-    const window = await readRecoveryWindow(transcriptPath, codex, startedTime, afterCutAt, fallbackTs, snapshot);
+    const window = await readRecoveryWindow(transcriptPath, engine, startedTime, afterCutAt, fallbackTs, snapshot);
     if (window) {
       windowAgentEventAt = window.lastAgentEventAt;
       windowAgentOutputAt = window.lastAgentOutputAt;
@@ -843,7 +868,7 @@ export async function durableStageTurnEvidence(
   const requestedCutOpen = recoveryWindowVerified ? windowRequestedCutOpen
     : overflow ? overflow.requestedCutOpen
       : afterCutAt === 0 && !historyComplete && chain.requestedOpen() ? undefined : chain.requestedOpen();
-  const prompts = stagePrompts(evidenceRead.records, codex, transcriptPath);
+  const prompts = stagePrompts(evidenceRead.records, codex, promptAuthorship(engine, transcriptPath));
   // Native prompt rows and their authorship join must describe one snapshot
   // whenever recovery reads them. A raced append cannot turn a confirmed
   // automatic prompt into human input.
@@ -878,7 +903,7 @@ export async function durableStageTurnEvidence(
     lastAgentEventAt: windowAgentEventAt === undefined ? agentEventAt(evidenceRead.records, codex) : windowAgentEventAt,
     ...(codex ? {} : { lastAgentOutputAt: windowAgentOutputAt === undefined ? lastAgentOutputAt : windowAgentOutputAt }),
     turnStartedAt,
-    launchOnly: codex
+    launchOnly: engine === "codex"
       && !evidenceRead.prefixTruncated
       && evidenceRead.records.length === 1
       && evidenceRead.records[0]?.type === "session_meta",

@@ -2171,6 +2171,13 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             {!compact && !canRevealOlder && feed.items.length ? (
               <div className="mb-3 text-center text-[11px] text-muted">{t("feed.startOfConvo")}</div>
             ) : null}
+            {tail.archived ? (
+              /* The original left disk; the rows below are the index's copy. */
+              <div role="note" data-feed-archived="" className="mb-3 rounded-control border border-border bg-sunken px-3 py-2 text-label text-muted">
+                {t("feed.archived")}
+                {tail.archived.truncated ? ` ${t("feed.archivedOlderOmitted")}` : ""}
+              </div>
+            ) : null}
             {compact ? null : <TaskHeader file={file} />}
             {/* ONE list: the transcript's rows and the operator's own submitted
                 rows are siblings in the same parent, reconciled by one set of

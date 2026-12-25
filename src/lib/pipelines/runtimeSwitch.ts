@@ -6,6 +6,7 @@ import { readMessagesPage } from "@/lib/session/messagesPage";
 import { stagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
 import { settleAttemptAccounting } from "./attemptAccounting";
+import { closeStageCheckRows } from "./stageRecordedChecks";
 import { openRuntimeSwitch, switchOperationKey } from "./runtimeSwitchFence";
 import type { PipelinePorts } from "./engine";
 import type { AgentRegistry } from "@/lib/agent/registry";
@@ -63,7 +64,7 @@ export function parkRuntimeSwitch(pipeline: Pipeline, attempt: PipelineStageAtte
 export function requestRuntimeSwitchRetry(pipeline: Pipeline, attempt: PipelineStageAttempt, record: PipelineRuntimeSwitch, reason: string, now: string): void {
   record.retry ??= { requestedAt: now, reason: hardenedRedact(reason).slice(0, 2000) };
   record.phase = "failed"; record.settledAt ??= now;
-  clearOldWaits(attempt);
+  clearOldWaits(attempt, now);
   parkRuntimeSwitch(pipeline, attempt, record, record.retry.reason, now);
   pipeline.stateDetail = `runtime switch retry accepted; cleanup pending: ${record.retry.pendingReason ?? record.retry.reason}`;
 }
@@ -181,7 +182,8 @@ export async function cancelPendingRuntimeSwitch(registry: Pick<AgentRegistry, "
     return registry.releaseSwitchHold(id);
   });
 }
-function clearOldWaits(attempt: PipelineStageAttempt) {
+function clearOldWaits(attempt: PipelineStageAttempt, now: string) {
+  closeStageCheckRows(attempt, now, "superseded");
   delete attempt.providerWait; delete attempt.providerRecoveryBudget; delete attempt.severedTurn;
   delete attempt.verdictRequest; delete attempt.backgroundWait; delete attempt.controllerWait;
   delete attempt.restoreContinuation;
@@ -414,7 +416,7 @@ export async function driveRuntimeSwitch(
           }
           const floor = await continuationFloor(record.from.engine, record.from.agentPath, delivery.at);
           if (!floor) return;
-          record.continuedAt = floor; clearOldWaits(attempt); await settle("rolled-back", outcome.error ?? "runtime switch failed; continued on previous runtime"); return;
+          record.continuedAt = floor; clearOldWaits(attempt, ports.now()); await settle("rolled-back", outcome.error ?? "runtime switch failed; continued on previous runtime"); return;
         }
         if (!await rollbackAccountAllowed()) return;
         await ports.cancelRuntimeSwitch?.(record.from.conversationId, reconfigureKey);
@@ -502,7 +504,7 @@ export async function driveRuntimeSwitch(
       Object.assign(attempt.effectiveRole, role); record.continuedAt = record.cutAt;
       attempt.hostEpoch = await ports.runtimeHostEpoch?.() ?? attempt.hostEpoch;
       attempt.runtimeAccountPin = record.to.accountPinned ? record.to.accountId : null;
-      clearOldWaits(attempt); await settle("committed", `continued on ${record.to.engine}/${record.to.model}`); return;
+      clearOldWaits(attempt, ports.now()); await settle("committed", `continued on ${record.to.engine}/${record.to.model}`); return;
     }
     if (record.phase === "continuing") {
       const key = record.continuationKey ?? continueKey;
@@ -526,7 +528,7 @@ export async function driveRuntimeSwitch(
         if (!record.rollback) { delete attempt.effectiveRole.preferredServiceTier; delete attempt.effectiveRole.serviceTierSource; }
         Object.assign(attempt.effectiveRole, { engine: generation.engine, model: generation.model, effort: generation.effort, serviceTier: generation.serviceTier ?? undefined });
         Object.assign(attempt, { accountId: generation.accountId, agentPath: generation.agentPath, sessionId: generation.sessionId });
-        clearOldWaits(attempt);
+        clearOldWaits(attempt, ports.now());
         attempt.hostEpoch = await ports.runtimeHostEpoch?.() ?? attempt.hostEpoch;
         if (!record.rollback && !record.outcome) attempt.runtimeAccountPin = record.to.accountPinned ? record.to.accountId : null;
         await settle(record.rollback ? "rolled-back" : record.outcome ? "superseded" : "committed", record.outcome ?? `continued on ${generation.engine}/${generation.model}`);

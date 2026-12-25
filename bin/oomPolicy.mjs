@@ -11,8 +11,8 @@ export function viewerServiceUnit(cgroup) {
 export function oomPolicyNotice(unit, policy, lang = "en") {
   if (!unit || !["stop", "kill"].includes(policy.trim())) return null;
   const intro = lang === "uk"
-    ? `Delegatus: ${unit} зупинить усіх агентів після одного OOM kill. Додайте drop-in, потім виконайте daemon-reload і перезапустіть сервіс, коли агенти завершать роботу:`
-    : `Delegatus: ${unit} stops every agent after one OOM kill. Add this drop-in, then daemon-reload and restart the service when agents finish:`;
+    ? `Delegatus: ${unit} зупинить усіх агентів після одного OOM kill. Додайте drop-in, потім виконайте daemon-reload. Перезапуск сервісу теж зупиняє всіх агентів, тож зробіть його, коли вони завершать роботу:`
+    : `Delegatus: ${unit} stops every agent after one OOM kill. Add this drop-in, then daemon-reload. Restarting the service also stops every agent, so do it when they finish:`;
   return `${intro}\n# $HOME/.config/systemd/user/${unit}.d/oom.conf\n[Service]\nOOMPolicy=continue\nOOMScoreAdjust=100\n\nsystemctl --user daemon-reload\nsystemctl --user restart '${unit}'`;
 }
 export function detectOomPolicyNotice(lang, ports = {}) {

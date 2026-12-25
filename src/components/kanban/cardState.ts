@@ -10,7 +10,7 @@ import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { currentHeavyQueue, currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { FileEntry } from "@/lib/types";
@@ -81,6 +81,7 @@ export function laneState(pipeline: Pipeline): LaneState {
   switch (pipeline.state) {
     case "running":
       if (currentProviderWait(pipeline)) return { ...base, owner: "waiting", retryAtMs: currentProviderWait(pipeline)!.retryCancelled ? null : automaticRetryAt(pipeline), sinceMs: moved };
+      if (currentHeavyQueue(pipeline)) return { ...base, owner: "waiting", sinceMs: parseMs(currentHeavyQueue(pipeline)!.since) ?? moved };
       /* An accepted answer whose stage has not launched yet: nothing works on it. */
       if (laneAnswerDelivery(pipeline)?.state === "waiting") return { ...base, owner: "waiting", answer: "delivery", sinceMs: parseMs(pipeline.decisionAnswers?.at(-1)?.at) ?? moved };
       return { ...base, owner: "working", sinceMs: moved };

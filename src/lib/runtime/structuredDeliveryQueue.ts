@@ -4254,8 +4254,10 @@ export class StructuredDeliveryQueue {
         this.retrySoon();
         return;
       }
-      /* An orphan with work in flight is stopped once its grace ends; the
-         operation stays queued and names the wait. */
+      /* An orphan whose turn is open is kept until that turn ends or its
+         engine exits; other in-flight work is stopped once its grace ends.
+         The operation stays queued, names the wait and retries, which also
+         retries a Codex socket reconnect. */
       if (error instanceof StructuredOrphanGraceError) {
         releaseAdmissionWait();
         this.noteWait(effect, "recovering-host", { wake: "retry", detail: error.message });

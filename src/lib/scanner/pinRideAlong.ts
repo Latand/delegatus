@@ -8,6 +8,9 @@ import { describe } from "./describe";
 import { taskParts } from "./discover";
 import { projectResolutionStateKey } from "./projectState";
 import { EXTS, ROOTS, scanRootEntries } from "./roots";
+import { archivedTranscriptReadable } from "../search/archivedTranscript";
+import { readArchivedTranscriptIdentities } from "../search/transcriptSearch";
+import { cleanTitle } from "../title";
 
 type ScanRoot = { rootName: RootKey; root: string; bases: string[] };
 /** A pinned path resolved onto the root — and the path form — discovery walks. */
@@ -112,6 +115,7 @@ export function pinnedIdentityEntries(
   const stateKey = projectResolutionStateKey();
   const entries: FileEntry[] = [];
   const seen = new Set<string>();
+  const archived: Owner[] = [];
   for (const pinned of missing) {
     const owner = rootFor(pinned, roots);
     if (!owner) continue;
@@ -124,6 +128,7 @@ export function pinnedIdentityEntries(
     try {
       st = fs.statSync(pathname);
     } catch {
+      if ((rootName === "claude-projects" || rootName === "codex-sessions") && archivedTranscriptReadable(pathname)) archived.push(owner);
       continue;
     }
     if (!discoverable(owner, st)) continue;
@@ -152,6 +157,47 @@ export function pinnedIdentityEntries(
       size: st.size,
       activity: verdict.state,
       activityReason: verdict.reason,
+      proc: null,
+      pid: null,
+      model: null,
+      pendingQuestion: null,
+      waitingInput: null,
+    });
+  }
+  entries.push(...archivedIdentityEntries(archived));
+  return entries;
+}
+
+/** Rows for pinned conversations whose original left disk but whose messages
+    the search index kept: the card opens and the feed reads the archive. */
+function archivedIdentityEntries(owners: readonly Owner[]): FileEntry[] {
+  if (!owners.length) return [];
+  let identities: ReturnType<typeof readArchivedTranscriptIdentities>;
+  try {
+    identities = readArchivedTranscriptIdentities(owners.map((owner) => owner.path));
+  } catch {
+    return [];
+  }
+  const entries: FileEntry[] = [];
+  for (const { rootName, name, path: pathname } of owners) {
+    const identity = identities.get(pathname);
+    if (!identity || (identity.engine !== "claude" && identity.engine !== "codex")) continue;
+    const engine = identity.engine;
+    const title = identity.firstUserMessage ? cleanTitle(identity.firstUserMessage, 100) : "";
+    entries.push({
+      path: pathname,
+      root: rootName,
+      name,
+      project: identity.project,
+      title: title || (engine === "codex" ? "Codex session" : "Claude session"),
+      engine,
+      kind: "session",
+      fmt: engine,
+      parent: null,
+      mtime: identity.originalMtimeMs / 1000,
+      size: identity.originalSize,
+      activity: "idle",
+      activityReason: "archived_original",
       proc: null,
       pid: null,
       model: null,

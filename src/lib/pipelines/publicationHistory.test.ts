@@ -1,7 +1,7 @@
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, test } from "bun:test";
 import { pipelineCorpus } from "./fixtures/corpus";
-import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
+import { APP_PUSH_RETRY_WINDOW_MS, isPublicationRecovery, mergePublicationRecovery, publicationEnvironmentFailure, publicationFailurePhase, publicationPrivacyCommitContent, publicationPrivacyConfigurationFault, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { formatPrivacyReport } from "../../../scripts/privacy-publication-gate";
 import { isStoredPipeline, loadPipelines, savePipelines } from "./store";
 import { pipelineCompactRow } from "./listProjection";
@@ -11,6 +11,17 @@ import { realExec, type ExecPort } from "../workflows/provision";
 
 const SHA = "a".repeat(40);
 const DELAYS = [60_000, 300_000, 900_000];
+
+test("a privacy rewrite needs a refused content notice for the accepted commit", () => {
+  const prefix = `commit_content: ${SHA.slice(0, 12)} file-sha256:${"f".repeat(64)}`;
+  const report = formatPrivacyReport(new Map([["credential", 1]]), [`${prefix}:4 credential`]);
+  expect(publicationPrivacyCommitContent(report, SHA)).toBe(true);
+  expect(publicationPrivacyCommitContent(report, "b".repeat(40))).toBe(false);
+  expect(publicationPrivacyCommitContent(report.replace("commit_content:", "commit_message:"), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(report.replace("FAIL", "PASS"), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(formatPrivacyReport(new Map([["tool_unavailable", 1]]), [`${prefix} tool_unavailable`]), SHA)).toBe(false);
+  expect(publicationPrivacyCommitContent(`${report}pre-push: verified completed checks for this publication; transport admitted`, SHA)).toBe(false);
+});
 
 test("only a configuration-only scanner report is a gate fault", () => {
   const configuration = formatPrivacyReport(new Map([["configuration_error", 1]]), ["notice: scanner input unavailable"]);
@@ -238,6 +249,47 @@ function fixture() {
   delete attempt.publicationRetry;
   return { pipeline, attempt };
 }
+
+test("a scanner refusal still excludes the commit when the push is interrupted", () => {
+  const { pipeline, attempt } = fixture();
+  const operation = pipeline.delivery!.operation!;
+  operation.result = { ok: false, error: "interrupted", failure: { step: "publishing the pipeline branch",
+    code: null, signal: "SIGTERM", durationMs: 1, outputTail: "pre-push: privacy", privacyCommitContentRefused: true } };
+  recordPublicationFailure(pipeline, attempt, { operationId: operation.id, epoch: operation.epoch,
+    at: "2026-12-15T08:00:00.000Z", cause: "interrupted", detail: "interrupted", recoverable: true }, DELAYS);
+  expect(pipeline.publicationRecovery?.[SHA]?.privacyCommitContentRefused).toBe(true);
+});
+
+test("a parent refusal survives retirement of the failed operation without counting another push", () => {
+  const { pipeline, attempt } = fixture();
+  const parent = "b".repeat(40);
+  const operation = pipeline.delivery!.operation!;
+  operation.result = { ok: false, error: "per-commit refusal", failure: { step: "publishing the pipeline branch",
+    code: 1, signal: null, durationMs: 1, outputTail: "pre-push: privacy", privacyRefusedParent: parent } };
+  const input = { operationId: operation.id, epoch: operation.epoch, at: "2026-12-15T08:00:00.000Z",
+    cause: "check-failure" as const, detail: "privacy", recoverable: false };
+  recordPublicationFailure(pipeline, attempt, input, DELAYS);
+  recordPublicationFailure(pipeline, attempt, input, DELAYS);
+  delete pipeline.delivery!.operation;
+  const reloaded = JSON.parse(JSON.stringify(pipeline));
+  expect(isStoredPipeline(reloaded)).toBe(true);
+  expect(reloaded.publicationRecovery[parent]).toMatchObject({ privacyCommitContentRefused: true, totalAttempts: 0 });
+  expect(reloaded.publicationRecovery[SHA]).toMatchObject({ totalAttempts: 1, history: [{ privacyRefusedSha: parent }] });
+  reloaded.publicationRecovery[SHA].history[0].privacyRefusedSha = parent.slice(0, 12);
+  expect(isStoredPipeline(reloaded)).toBe(false);
+});
+
+test("a decisive privacy content refusal survives JSON storage and delivery ownership merge", () => {
+  const { pipeline } = fixture();
+  pipeline.publicationRecovery = { [SHA]: { sha: SHA, failures: 1, totalAttempts: 1, history: [], privacyCommitContentRefused: true } };
+  const reloaded = JSON.parse(JSON.stringify(pipeline));
+  expect(isStoredPipeline(reloaded)).toBe(true);
+  const olderOwner = structuredClone(reloaded.publicationRecovery);
+  const newerOwner = structuredClone(reloaded.publicationRecovery);
+  delete newerOwner![SHA]!.privacyCommitContentRefused;
+  expect(mergePublicationRecovery(olderOwner, newerOwner)![SHA]!.privacyCommitContentRefused).toBe(true);
+  expect(mergePublicationRecovery(undefined, reloaded.publicationRecovery)![SHA]!.privacyCommitContentRefused).toBe(true);
+});
 
 test("per-head failure history records causes, retry times and the terminal bound exactly once", () => {
   const { pipeline, attempt } = fixture();

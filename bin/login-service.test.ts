@@ -54,6 +54,7 @@ function fixture(platform: "linux" | "darwin" = "linux") {
       if (cmd === "start") manager.active = "active";
       if (cmd === "reset-failed") manager.active = "inactive";
       if (cmd === "disable") { manager.enabled = "disabled"; manager.active = "inactive"; }
+      if (cmd === "stop") manager.active = "inactive";
       if (cmd === "daemon-reload") {
         manager.priority.clear();
         const activeManagerConfig = managerConfigHome(manager.environment, path.join(home, ".config"));
@@ -78,6 +79,34 @@ function fixture(platform: "linux" | "darwin" = "linux") {
   const mutations = () => calls.filter(args => !["show", "show-environment", "print", "print-disabled", "list"].includes(args[platform === "linux" ? 1 : 0]));
   return { base, root, home, host, file, manager, calls, output, run, mutations };
 }
+
+test.each(["linux", "darwin"] as const)("%s service stop asks its manager to stop the owned service and preserves its installation", async platform => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  const before = readFileSync(f.file, "utf8");
+  f.calls.length = 0;
+  expect(await f.run(["stop"])).toBe(0);
+  expect(f.mutations()).toEqual(platform === "linux"
+    ? [["--user", "stop", "delegatus.service"]] : [["bootout", "gui/501/org.delegatus.server"]]);
+  expect(readFileSync(f.file, "utf8")).toBe(before);
+  expect(f.manager.active).toBe("inactive");
+});
+
+for (const platform of ["linux", "darwin"] as const) for (const [lang, warning] of [
+  ["en", "A restart stops every running agent"], ["uk", "Перезапуск зупиняє всіх запущених агентів"],
+] as const) test(`${platform} install over a running service warns in ${lang} what the printed restart stops`, async () => {
+  const f = fixture(platform);
+  expect(await f.run()).toBe(0);
+  Object.assign(f.manager, { active: "active", loaded: true });
+  const reinstall = async () => {
+    f.output.length = 0;
+    expect(await runServiceCommand(["install"], { root: f.root, lang, host: f.host, log: line => f.output.push(line) })).toBe(0);
+    return f.output.find(line => line.includes(platform === "linux" ? "systemctl --user restart delegatus.service" : "launchctl bootout"));
+  };
+  expect(await reinstall()).toBeUndefined();
+  f.host.env.LLV_LANG = "uk";
+  expect(await reinstall()).toContain(warning);
+});
 
 function unitEnvironment(bytes: string) {
   return Object.fromEntries(bytes.split("\n").filter(line => line.startsWith("Environment=")).map(line => {

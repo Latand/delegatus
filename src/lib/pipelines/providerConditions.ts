@@ -20,6 +20,7 @@ export function classifyProviderCondition(engine: RuntimeEngine, errorClass: str
   const scope = limit?.[1]?.toLowerCase().slice(0, 64) ?? null;
   const resetLabel = /resets\s+[^\n]+/i.exec(text)?.[0].slice(0, 160) ?? null;
   if ((engine === "claude" && code === "rate_limit" && limit)
+    || (engine === "antigravity" && code === "usage_limit")
     || (engine === "codex" && ["usage_limit", "usage_limit_exceeded"].includes(code))) {
     return { kind: "usage_limit", scope: scope ?? "usage", resetLabel, label: `${engine} ${scope ?? "usage"} limit` };
   }

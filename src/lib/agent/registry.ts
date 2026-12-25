@@ -105,6 +105,7 @@ import {
   staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
 } from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
+import { readOnlyRoleProfile } from "./readOnlyRole";
 import {
   SpawnAdmissionError,
   isSpawnDeniedRole,
@@ -206,6 +207,10 @@ export interface TmuxHostEvidence {
 }
 
 export interface StructuredHostColumns {
+  /** Stable launcher installation identity, retained around a launcher restart. */
+  installId?: string;
+  /** Detached transport helpers whose lifetime follows the native host. */
+  supportProcesses?: readonly ProcessIdentity[];
   viewerMcp?: ViewerMcpObservation;
   exitProcess?: ProcessIdentity;
   signalDomain?: AgentSignalDomain;
@@ -3421,6 +3426,8 @@ function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   }
   return {
     kind: host.kind,
+    ...(typeof host.installId === "string" && /^[a-f0-9]{16}$/.test(host.installId) ? { installId: host.installId } : {}),
+    ...(host.supportProcesses?.length ? { supportProcesses: normalizeStructuredTerminationSurvivors(host.supportProcesses) } : {}),
     ...(host.viewerMcp !== undefined ? { viewerMcp: normalizeViewerMcpObservation(host.viewerMcp) } : {}),
     ...(host.exitProcess ? { exitProcess: host.exitProcess } : {}),
     ...(signalDomain ? { signalDomain } : {}),
@@ -10017,9 +10024,12 @@ export class AgentRegistry {
         parentConversationId,
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
-      const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
-        : requestedProfile;
+      /* A role's read-only boundary is recorded with every launch and every
+         resume, before a host reads the profile. */
+      const profile = readOnlyRoleProfile(existingConversation?.agentRole ?? role, input.engine,
+        input.purpose === "resume-successor" && currentProfile
+          ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+          : requestedProfile);
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically
          corrupted profile are both overridden here, so restart adoption and
@@ -10359,6 +10369,10 @@ export class AgentRegistry {
         || normalized.spec.engine !== receipt.engine
         || normalized.spec.cwd !== receipt.cwd) {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
+      }
+      // The queued spec becomes the recorded profile once the launch leaves the queue.
+      if (normalized.spec.launchProfile) {
+        normalized.spec.launchProfile = readOnlyRoleProfile(receipt.agentRole, receipt.engine, normalized.spec.launchProfile);
       }
       receipt.queuedPinnedSpawn = normalized;
       if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";

@@ -332,10 +332,10 @@ export function pendingBackgroundTasks(ledger: BackgroundTaskLedger, nowMs: numb
 }
 
 /** One line naming the held tasks, for a state detail or a refusal. */
-export function describeBackgroundTasks(tasks: readonly RunningBackgroundTask[]): string {
+export function describeBackgroundTasks(tasks: readonly BackgroundWait["tasks"][number][] | readonly RunningBackgroundTask[]): string {
   return tasks.map((task) => task.kind === "wakeup"
-    ? `a wakeup scheduled for ${new Date(task.expiresAt ?? 0).toISOString()}`
-    : `${task.kind === "monitor" ? "monitor" : "background task"} ${task.id}`).join(", ");
+    ? `a wakeup scheduled for ${new Date(("expiresAt" in task ? task.expiresAt : null) ?? 0).toISOString()}`
+    : `${task.kind === "recorded" ? "recorded check" : task.kind === "monitor" ? "monitor" : "background task"} ${task.id}`).join(", ");
 }
 
 /** How long a stage or a review flow waits, silent, on background work its
@@ -360,7 +360,9 @@ export type BackgroundWait = {
   since: string;
   until: string;
   silentSince: number | null;
-  tasks: Array<{ id: string; kind: RunningBackgroundTask["kind"] }>;
+  tasks: Array<{ id: string; kind: RunningBackgroundTask["kind"] | "recorded" }>;
+  /** A harness wait already open when a recorded check took precedence. */
+  harnessWait?: BackgroundWait;
 };
 
 /**

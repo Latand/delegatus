@@ -169,6 +169,8 @@ export interface StructuredHostAccessMaterialization {
   };
   host: {
     forwardGitHubConfig?: boolean;
+    /** A read-only role held by its engine, and the only directories it writes. */
+    readOnlyRole?: { writable: string[] };
     releaseCleanup?: () => void;
   };
   scratchDirectory: string | null;
@@ -179,7 +181,7 @@ export type StructuredHostAccessPolicy = boolean | {
   /** Carried with the sandbox so pipeline callers must name both axes. The
       repository policy is enforced by pipeline settlement. */
   readOnly: boolean;
-  sandbox: "full" | "restricted";
+  sandbox: NonNullable<LaunchProfile["sandbox"]>;
   ownerRelayHandoffOnly?: boolean;
 };
 
@@ -201,10 +203,25 @@ function githubConfigDirectory(sourceEnv: NodeJS.ProcessEnv): string {
   return path.join(sourceEnv.XDG_CONFIG_HOME || path.join(home, ".config"), "gh");
 }
 
+/** Claude checks a write against the path as named and as resolved. */
+const withRealPaths = (directories: readonly string[]) => [...new Set(directories.flatMap(directory => [directory, fs.realpathSync(directory)]))];
+
+/** Codex merges account and repository configuration into command-line tables,
+    so the profile takes a fresh name no file can have added roots to. */
+function readOnlyRoleCodexAccess(writable: readonly string[]) {
+  const permissionProfile = `llv-role-${randomUUID()}`;
+  return {
+    permissionProfile,
+    permissionProfileConfig: `permissions.${permissionProfile}={extends=":read-only",filesystem={${writable.map(directory => `${JSON.stringify(directory)}="write"`).join(",")}},network={enabled=true}}`,
+  };
+}
+
 /** Materialize the tool/network boundary. An explicit restricted pipeline
     profile uses workspace-write for either repository policy; settlement owns
-    the read-only declared-output fence. A legacy boolean preserves the old
-    read-only host profile for non-pipeline callers and stored sessions.
+    the read-only declared-output fence. "read-only" is a read-only role outside
+    a pipeline: its engine refuses every write but its scratch and evidence
+    directories, and the network stays open for forge reads. A legacy boolean
+    preserves the old read-only host profile for stored sessions.
 
     Every structured launch (pipeline stages, spawned agents, seats, and the
     same launches re-hosted after a restart) runs with `TMPDIR`, `TMP` and
@@ -228,7 +245,8 @@ export function materializeStructuredHostAccess(
     ...(capability ? { LLV_SPAWN_CAPABILITY: capability } : {}),
   };
   const explicitAxes = typeof policy !== "boolean";
-  const restricted = explicitAxes ? policy.sandbox === "restricted" : policy;
+  const restricted = explicitAxes ? policy.sandbox !== "full" : policy;
+  const readOnlyRole = explicitAxes && policy.sandbox === "read-only";
   const ownerRelayHandoffOnly = explicitAxes && policy.ownerRelayHandoffOnly === true;
   if (ownerRelayHandoffOnly) {
     delete baseEnv.GH_CONFIG_DIR;
@@ -301,6 +319,8 @@ export function materializeStructuredHostAccess(
     const codex = ownerRelayHandoffOnly
       ? { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE,
           permissionProfileConfig: `permissions.${READ_ONLY_STAGE_PERMISSION_PROFILE}={extends=":read-only",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
+      : readOnlyRole
+      ? readOnlyRoleCodexAccess([scratchDirectory, evidenceDirectory])
       : explicitAxes
       ? { sandbox: "workspace-write", permissionProfile: "llv-stage",
           permissionProfileConfig: `permissions.llv-stage={extends=":workspace",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
@@ -313,9 +333,12 @@ export function materializeStructuredHostAccess(
         ...baseEnv,
         TMPDIR: temporaryDirectory, TMP: temporaryDirectory, TEMP: temporaryDirectory,
         ...(!ownerRelayHandoffOnly ? { GH_CONFIG_DIR: githubConfigDirectory(sourceEnv) } : {}),
+        // Claude's background tasks stay where the Viewer finds them.
+        ...(readOnlyRole ? { CLAUDE_CODE_TMPDIR: sourceEnv.CLAUDE_CODE_TMPDIR || sourceEnv.TMPDIR || os.tmpdir() } : {}),
       },
       codex,
       host: {
+        ...(readOnlyRole ? { readOnlyRole: { writable: withRealPaths([scratchDirectory, evidenceDirectory]) } } : {}),
         forwardGitHubConfig: !ownerRelayHandoffOnly,
         releaseCleanup: cleanup,
       },
@@ -404,6 +427,23 @@ export function structuredHostWorkingDirectory(
   return cwd;
 }
 
+const codexProbeEnv = (options: CodexAppServerHostOptions): NodeJS.ProcessEnv =>
+  ({ ...(options.env ?? process.env), ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) });
+
+/** Refuses a read-only role on a host where Codex cannot start its sandbox.
+    There every shell command of the role would fail, reads included, and the
+    run would only show it by finding nothing. */
+export async function assertReadOnlyRoleSandbox(access: StructuredHostAccessMaterialization, options: CodexAppServerHostOptions): Promise<void> {
+  if (!access.host.readOnlyRole) return;
+  try {
+    await assertCleanerSandboxAvailable({ ...options, env: codexProbeEnv(options) }, "read-only role");
+  } catch (error) {
+    // Codex prints its warnings first and the cause last.
+    const cause = (error instanceof Error ? error.message : String(error)).split("\n").at(-1)!;
+    throw new Error(`Codex cannot start its sandbox on this host, so this read-only role was not started. Run the role on Claude, or let Codex start its sandbox. Cause: ${hardenedRedact(cause).slice(0, 200)}`);
+  }
+}
+
 /** Applies the cleaner boundary whenever a new Codex process is made, including
     startup adoption and account-migration successors. */
 export async function prepareDiskCleanerHost(
@@ -420,8 +460,7 @@ export async function prepareDiskCleanerHost(
   if (!expectedReceipt) throw new Error("disk cleaner launch receipt is unavailable for sandbox observation");
   let observation: CleanerSandboxObservation = { mode: "restricted", reason: null };
   try {
-    const probeEnv = { ...(options.env ?? process.env), ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) };
-    await assertCleanerSandboxAvailable({ ...options, env: probeEnv });
+    await assertCleanerSandboxAvailable({ ...options, env: codexProbeEnv(options) });
   } catch (error) {
     observation = { mode: "unsandboxed", reason: hardenedRedact(error instanceof Error ? error.message : String(error)).slice(0, 4096) };
   }
@@ -2845,6 +2884,7 @@ export async function defaultStartHost(
     };
     try {
       await prepareDiskCleanerHost(input, access, options, input.receipt);
+      await assertReadOnlyRoleSandbox(access, options);
       assertMemoryPreparedStartCurrent(input);
     } catch (error) { access.cleanup(); throw error; }
     await input.authorize?.();

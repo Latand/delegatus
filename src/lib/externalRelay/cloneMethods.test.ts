@@ -37,6 +37,17 @@ test("multipart streams exact bytes and preserves quoted Unicode filenames", asy
   expect(decoded.input).toEqual(payload.input); expect(decoded.files.get("document")!.name).toBe(file.name);
   expect(Buffer.from(await decoded.files.get("document")!.arrayBuffer())).toEqual(bytes);
 });
+test("the size, length and thumbnail of a video stay off the relay wire and never refuse the route", () => {
+  const limits = cloneMethodLimits(); limits.methods.push("sendVideo"); limits.max_files = 1;
+  limits.files.video = { mime_types: ["video/mp4"], max_bytes: 100 };
+  const plain = { chat_id: common.chat_id, video: new File(["fixture"], "fixture.mp4", { type: "video/mp4" }), caption: "Fixture" };
+  const described = { ...plain, supports_streaming: true, width: 1080, height: 1920, duration: 7, thumbnail: new Blob(["fixture"], { type: "image/jpeg" }) };
+  const payload = cloneMethodPayload("sendVideo", described, common, limits, cloneMethodRights());
+  expect(payload).not.toBeNull();
+  expect(payload).toEqual(cloneMethodPayload("sendVideo", plain, common, limits, cloneMethodRights()));
+  expect(payload!.files.map(file => file.name)).toEqual(["video"]);
+  expect(cloneMethodPayload("sendVideo", { ...described, has_spoiler: true }, common, limits, cloneMethodRights())).toBeNull();
+});
 test("unsupported parse mode, hidden options, missing parts and extra parts stay on the local route", () => {
   const document = new File(["fixture"], "fixture.pdf", { type: "application/pdf" });
   const params = { chat_id: common.chat_id, document };

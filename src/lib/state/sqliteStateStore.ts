@@ -2782,8 +2782,14 @@ export class SqliteStateCollection<T> {
 
   async recordPipelineTickSelection(work: PipelineTickWork, now: number): Promise<void> {
     // A priority pick was taken outside the walks; their positions stand.
-    if (work.priority) return;
+    if (work.priority === "provisioning") return;
     await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
+      if (work.priority === "running") {
+        // Rotate before the lane's own I/O, which can outlive the pass. The
+        // row stays due, behind every running lane that has waited longer.
+        db.query("UPDATE pipeline_tick_work SET due_at=? WHERE row_key=? AND generation=? AND dirty=0").run(now, work.row_key, work.generation);
+        return;
+      }
       db.query("UPDATE pipeline_tick_cursor SET row_order=?,row_key=? WHERE id=1").run(work.row_order, work.row_key);
       if (work.dirty === 1 || work.due_at <= now) {
         db.query("UPDATE pipeline_tick_priority_cursor SET due_at=?,row_order=?,row_key=? WHERE kind=?")

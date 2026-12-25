@@ -3,6 +3,7 @@ import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import type { TaskSummaryContent } from "@/lib/tasks/types";
 import type { MergeRecovery } from "@/lib/forge/postMerge";
 import type { BackgroundWait } from "./backgroundTasks";
+import type { StageCheckDeliveryAttempt, StageCheckWait } from "./stageRecordedChecks";
 
 export type PipelineAccess = "read-only" | "read-write";
 export type PipelineSandbox = "full" | "restricted";
@@ -528,6 +529,11 @@ export type PipelineStageAttempt = {
   };
   /** Unknown-reset fallback is spent across automatic stage replacements. Manual retry starts anew. */
   providerFallbackRetries?: number;
+  /** The controller's last reading of this attempt's conversation in the
+      machine's heavy check queue: how many runs wait ahead of its nearest
+      queued run, and since when it was seen there. Cleared when the queue no
+      longer holds a run of that conversation or the attempt stops running. */
+  heavyQueue?: { conversationId: string; ahead: number; since: string };
   providerWait?: {
     condition: import("./providerConditions").ProviderCondition;
     text: string;
@@ -677,6 +683,8 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    waitUntil?: string;
+    attempts?: StageCheckDeliveryAttempt[];
     /** Background work whose host is gone, by the names its transcript's fold
         reads back, for the message that says no notification is coming. */
     lostTasks?: string;
@@ -736,6 +744,7 @@ export type PipelineStageAttempt = {
       still held harness-tracked background work, named in `tasks`. Cleared
       once the work has reported. */
   backgroundWait?: BackgroundWait;
+  stageCheckWaits?: StageCheckWait[];
   /** A controller commit interruption keeps the passed attempt retrying itself. */
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
@@ -1122,6 +1131,8 @@ export type PipelineRepairDelivery = {
 
 export type PipelinePublicationRecovery = {
   sha: string;
+  /** This exact commit was refused by the per-commit privacy content scan. */
+  privacyCommitContentRefused?: true;
   /** Recoverable failures across attempts, manual retries and ownership epochs. */
   failures: number;
   /** Failed publication attempts; superseded admissions are excluded. */
@@ -1131,6 +1142,10 @@ export type PipelinePublicationRecovery = {
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
   history: Array<{ operationId: string; epoch: number; at: string;
+    /** The scanner can name the parent of a corrective follow-up. */
+    privacyRefusedSha?: string;
+    /** Decision that retired this refusal and launched its continuation. */
+    decisionAnswerId?: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
@@ -1160,6 +1175,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** The per-commit privacy scan refused content of this operation's SHA. */
+  privacyCommitContentRefused?: true;
+  /** The scanner instead identified the accepted head's single parent. */
+  privacyRefusedParent?: string;
   /** Role memory stayed busy under another state writer through the
       publisher's bounded wait, so the privacy gate's learned-rule values were
       never read and nothing was sent. Retried like any other unfinished push. */

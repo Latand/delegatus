@@ -34,25 +34,50 @@ function tailUnlessRemoved(log: string): string {
   }
 }
 
+function readGateMarker(file: string, limit: number): { text: string; identity: string } | null {
+  let fd: number;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== BigInt(1) || stat.size > limit || process.getuid && stat.uid !== BigInt(process.getuid()))
+      throw new Error("invalid gate marker");
+    const buffer = Buffer.alloc(limit + 1);
+    const size = fs.readSync(fd, buffer);
+    if (size > limit) throw new Error("oversized gate marker");
+    const current = fs.lstatSync(file, { bigint: true });
+    const identity = (value: typeof stat) => `${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
+    if (identity(stat) !== identity(current)) throw new Error("gate marker changed during read");
+    return { text: buffer.subarray(0, size).toString("utf8"), identity: identity(stat) };
+  } finally { fs.closeSync(fd); }
+}
+
+export function readGateExit(log: string): { code: number; identity: string } | null {
+  // Room for a malformed record, so its refusal names the exit and not the file.
+  const result = readGateMarker(path.join(directory(log), "exit"), 64);
+  if (result === null) return null;
+  if (!/^\d+\n$/.test(result.text) || Number(result.text) > 255) throw new Error("invalid gate exit record");
+  return { code: Number(result.text), identity: result.identity };
+}
+
 export function gateSnapshot(log: string): { state: string; code: number; tail: string } {
   const dir = directory(log);
-  const owner = JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"));
+  const owner = identitySchema.parse(readEnvelope(path.join(dir, "owner.json")));
   const ownerAlive = cpuOwnerStatus(owner) === "alive" && !cpuOwnerExited(owner);
   // Read the durable exit before the tail so a published verdict is never
   // hidden behind an output file that disappeared after it was written.
-  if (fs.existsSync(path.join(dir, "exit"))) {
-    const result = fs.readFileSync(path.join(dir, "exit"), "utf8");
-    if (!/^\d+\n$/.test(result) || Number(result) > 255) throw new Error("invalid gate exit record");
-    return { state: `finished exit=${Number(result)}`, code: Number(result), tail: tailUnlessRemoved(log) };
-  }
+  const exit = readGateExit(log);
+  if (exit) return { state: `finished exit=${exit.code}`, code: exit.code, tail: tailUnlessRemoved(log) };
   const tail = tailUnlessRemoved(log);
   if (!ownerAlive) {
     throw new Error("gate recorder ownership unavailable; no exit result recorded");
   }
   if (fs.existsSync(path.join(dir, "running"))) return { state: "running", code: 124, tail };
   const queued = path.join(dir, "queued");
-  const reason = fs.existsSync(queued) ? fs.readFileSync(queued, "utf8")
-    : tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
+  const reason = readGateMarker(queued, TAIL_BYTES)?.text ?? tail.split("\n").findLast(line => line.startsWith("gate-slot: Waiting"));
   // A slot-only wait is eligible at the head of the CPU queue; the admission
   // helper prints an ordinal when pressure or another ticket holds it back.
   const position = reason?.match(/\b(\d+)(?:st|nd|rd|th)\b/)?.[1]

@@ -166,6 +166,23 @@ test("apply now admits a durable switch on the same running attempt", async () =
   expect(attempt.runtimeSwitches).toHaveLength(1);
 });
 
+test("admitting a runtime switch supersedes the stage's recorded check wait", async () => {
+  const h = harness();
+  const pipeline = await runningStage(h);
+  const attempt = pipeline.runs[0]!.attempts[0]!;
+  const openedAt = h.ports.now();
+  const until = new Date(Date.parse(openedAt) + 60_000).toISOString();
+  const runId = "a".repeat(64);
+  attempt.stageCheckWaits = [{ runId, identity: "fixture-receipt", bootId: "fixture-boot", openedAt, until }];
+  attempt.backgroundWait = { openedAt, since: openedAt, until, silentSince: null, tasks: [{ id: runId, kind: "recorded" }] };
+  savePipelines([pipeline]);
+  const result = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "plan", model: "opus", applyNow: true }, h.ports);
+  expect(result.error).toBeUndefined();
+  const current = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(current.stageCheckWaits).toMatchObject([{ runId, openedAt, settledAt: h.ports.now(), outcome: "superseded" }]);
+  expect(current.backgroundWait).toBeUndefined();
+});
+
 function switchAccount(engine: "claude" | "codex", accountId: string): import("@/lib/accounts/contracts").AccountContext {
   const home = path.join(process.env.LLV_STATE_DIR!, "switch-accounts", engine, accountId);
   const transcriptRoot = path.join(home, engine === "codex" ? "sessions" : "projects");

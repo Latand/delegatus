@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { constants } from "node:os";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { structuredClaimIdentity, type AgentRegistry } from "@/lib/agent/registry";
 import { registryHasStructuredProcess, registryKeysMatchingBounded } from "@/lib/agent/sqliteRegistryStore";
@@ -9,6 +9,7 @@ import { observeAgentProcess } from "@/lib/agentState/process";
 import { AgentTranscriptCache, fileSignature } from "@/lib/agentState/transcript";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { launchDigest, linuxPidfds } from "./linuxLaunch";
 import { withRecordedHostFence } from "@/lib/recordedChecks/hostFence";
 import { recordedOwnerHeld } from "@/lib/recordedChecks/store";
 import type { RuntimeHostClient } from "./client";
@@ -67,21 +68,6 @@ function executableSignature(pid: number): string | null {
   } catch { return null; }
 }
 
-function launchDigest(pid: number): string | null {
-  // The native environment authenticates the launch join. Read it only after
-  // the independent native waiter has established installation custody.
-  try {
-    const fd = fs.openSync(`/proc/${pid}/environ`, "r");
-    try {
-      const bytes = Buffer.alloc(128 * 1024);
-      const size = fs.readSync(fd, bytes);
-      const matches = bytes.subarray(0, size).toString("utf8").split("\0").slice(0, -1)
-        .filter(value => /^LLV_SPAWN_CAPABILITY=[\w-]{43}$/.test(value));
-      return matches.length === 1 ? createHash("sha256").update(matches[0]!.slice("LLV_SPAWN_CAPABILITY=".length)).digest("hex") : null;
-    } finally { fs.closeSync(fd); }
-  } catch { return null; }
-}
-
 interface NativeCustody {
   identities: ProcessIdentity[];
   scopeEngine: "claude" | "codex" | null;
@@ -118,19 +104,6 @@ function nativeAncestry(native: ProcessIdentity, waiter: ProcessIdentity): Nativ
     return { identities: [...chain, waiter], scopeEngine: engine };
   } catch { return null; }
 }
-
-function openPidfdLibrary() {
-  try {
-    // Viewer bundles also load under Node. Resolve the optional Bun builtin
-    // at the Linux signal boundary, as the registry does for bun:sqlite.
-    const ffi = process.getBuiltinModule?.("bun:ffi") as typeof import("bun:ffi") | undefined;
-    return ffi?.dlopen("libc.so.6", {
-      pidfd_open: { args: ["i32", "u32"], returns: "i32" },
-      pidfd_send_signal: { args: ["i32", "i32", "ptr", "u32"], returns: "i32" },
-    }) ?? null;
-  } catch { return null; }
-}
-let pidfds: ReturnType<typeof openPidfdLibrary> | undefined;
 
 interface OrphanSweepPorts {
   registry: AgentRegistry;
@@ -259,6 +232,8 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
     // guards an exec in the same PID while reconciliation is awaiting reads.
     const executable = executableSignature(pid);
     if (!executable) continue;
+    // The native environment authenticates the launch join. Read it only after
+    // the independent native waiter has established installation custody.
     const digest = launchDigest(pid);
     if (!digest) continue;
     const launch = readLaunch(ports, native, digest, ancestry);
@@ -317,8 +292,7 @@ export async function reconcileUnregisteredAgentProcesses(ports: OrphanSweepPort
       } catch { return false; }
     };
     const send = async (signal: "SIGTERM" | "SIGKILL") => {
-      if (pidfds === undefined) pidfds = openPidfdLibrary();
-      const libc = pidfds;
+      const libc = linuxPidfds();
       if (!libc || !authorized()) return false;
       if (!retirementClaimed) {
         if (!await verifyRuntime() || !authorized()) return false;

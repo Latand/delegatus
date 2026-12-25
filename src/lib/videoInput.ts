@@ -90,25 +90,57 @@ export function hasVideoExtension(file: string): boolean {
   return VIDEO_INPUT_EXTENSIONS.has(path.extname(file).toLowerCase());
 }
 
+const PROBE_ENTRIES = "format=format_name,duration:stream=codec_type,codec_name,width,height,duration";
+/** `rotation` is the display matrix; ffprobe before 5.0 also writes it as a `rotate` tag. */
+const DISPLAY_ENTRIES = `${PROBE_ENTRIES},sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation`;
+
+interface ProbedStream {
+  codec_type?: string;
+  codec_name?: string;
+  width?: number;
+  height?: number;
+  duration?: string;
+  sample_aspect_ratio?: string;
+  tags?: { rotate?: string };
+  side_data_list?: { rotation?: number }[];
+}
+
 /** ffprobe decides: a name ending in .mp4 whose bytes hold no decodable moving
-    video stream is an ordinary file. */
+    video stream is an ordinary file. Width and height are the stored ones. */
 export async function probeVideo(file: string, dependencies: VideoDependencies = {}): Promise<VideoProbeResult> {
+  return (await readProbe(file, PROBE_ENTRIES, dependencies)).result;
+}
+
+/** {@link probeVideo} with the width and height a player shows: the pixel
+    aspect ratio applied, then the rotation the file asks for. */
+export async function probeDisplayedVideo(file: string, dependencies: VideoDependencies = {}): Promise<VideoProbeResult> {
+  const { result, stream } = await readProbe(file, DISPLAY_ENTRIES, dependencies);
+  if (result.kind !== "video" || !stream) return result;
+  const { probe } = result;
+  const aspect = /^([1-9]\d*):([1-9]\d*)$/.exec(stream.sample_aspect_ratio ?? "");
+  const width = aspect ? Math.max(1, Math.round(probe.width * Number(aspect[1]) / Number(aspect[2]))) : probe.width;
+  const rotation = stream.side_data_list?.find(data => typeof data.rotation === "number")?.rotation ?? Number(stream.tags?.rotate ?? 0);
+  /* Like ffmpeg's own autorotation, within one degree of a quarter turn. */
+  const quarterTurned = Math.abs(Math.abs(rotation) % 180 - 90) < 1;
+  return { kind: "video", probe: { ...probe, width: quarterTurned ? probe.height : width, height: quarterTurned ? width : probe.height } };
+}
+
+async function readProbe(file: string, entries: string, dependencies: VideoDependencies): Promise<{ result: VideoProbeResult; stream?: ProbedStream }> {
   const run = dependencies.run ?? runVideoCommand;
-  const result = await run(dependencies.ffprobe ?? "ffprobe", ["-v", "error", "-show_entries",
-    "format=format_name,duration:stream=codec_type,codec_name,width,height,duration", "-of", "json", file], PROBE_TIMEOUT_MS);
-  if (result.failure === "missing") return { kind: "unavailable", reason: "ffprobe is not installed" };
-  if (result.failure === "timeout") return { kind: "unavailable", reason: "ffprobe timed out" };
-  if (result.status !== 0) return { kind: "not-video" };
-  let parsed: { format?: { format_name?: string; duration?: string }; streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; duration?: string }[] };
-  try { parsed = JSON.parse(result.stdout); } catch { return { kind: "not-video" }; }
+  const result = await run(dependencies.ffprobe ?? "ffprobe", ["-v", "error", "-show_entries", entries, "-of", "json", file], PROBE_TIMEOUT_MS);
+  if (result.failure === "missing") return { result: { kind: "unavailable", reason: "ffprobe is not installed" } };
+  if (result.failure === "timeout") return { result: { kind: "unavailable", reason: "ffprobe timed out" } };
+  if (result.status !== 0) return { result: { kind: "not-video" } };
+  let parsed: { format?: { format_name?: string; duration?: string }; streams?: ProbedStream[] };
+  try { parsed = JSON.parse(result.stdout); } catch { return { result: { kind: "not-video" } }; }
   const streams = parsed.streams ?? [];
   const video = streams.find(stream => stream.codec_type === "video" && !IMAGE_CODECS.has(stream.codec_name ?? ""));
   const container = parsed.format?.format_name ?? "";
   const durationSeconds = Number(parsed.format?.duration ?? video?.duration);
   if (!video || /(^|,)(image2|[a-z0-9]+_pipe)(,|$)/.test(container) || !Number.isFinite(durationSeconds) || durationSeconds <= 0
-    || !Number.isInteger(video.width) || !Number.isInteger(video.height)) return { kind: "not-video" };
-  return { kind: "video", probe: { durationSeconds, width: video.width!, height: video.height!,
-    hasAudio: streams.some(stream => stream.codec_type === "audio"), container, codec: video.codec_name ?? "" } };
+    || !Number.isInteger(video.width) || !Number.isInteger(video.height)) return { result: { kind: "not-video" } };
+  return { stream: video, result: { kind: "video", probe: { durationSeconds, width: video.width!, height: video.height!,
+    hasAudio: streams.some(stream => stream.codec_type === "audio"), container, codec: video.codec_name ?? "" } } };
 }
 
 /**

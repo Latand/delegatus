@@ -963,6 +963,21 @@ test.each(["memory-off", "deployment"] as const)("scheduled custody retains term
   } finally { chooseSource("unchosen"); f.registry.close(); }
 });
 
+test("a curation launch that failed records its reason", async () => {
+  const { scheduledCustodyFixture, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
+  fixture(roleScope(CUSTODY_PROJECT, "builder"));
+  const f = scheduledCustodyFixture(dir);
+  try {
+    const { pass: initial } = await f.start();
+    f.setNow(CUSTODY_NOW + 20 * 60_000 + 1);
+    const controller = productionCurationController(f.sources, { ...f.ports,
+      observe: async () => ({ state: "failed", failure: { kind: "launch-failed", detail: "Codex cannot start its sandbox on this host.\nCause: fixture" } }) });
+    expect(await controller.reconcile(CUSTODY_PROJECT)).toContain("curation: failed, launch-failed: Codex cannot start");
+    expect(readPass(initial.id)).toMatchObject({ state: "failed", failure: "launch-failed: Codex cannot start its sandbox on this host. Cause: fixture" });
+    expect(machinePass()).toBeNull();
+  } finally { f.registry.close(); }
+});
+
 test("scheduled recovery keeps the timeout when launch time is absent", async () => {
   const { scheduledCustodyFixture, CUSTODY_PROJECT, CUSTODY_NOW } = await import("./custody.fixture");
   const { curatorRecoveryGuard } = await import("./admission");

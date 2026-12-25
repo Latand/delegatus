@@ -97,6 +97,7 @@ test("delivery liveness reads only its conversation and agrees with the complete
     const snapshot = store.readOnlySnapshot().file;
     reads = 0;
     expect(outstandingDeliverySince(snapshot, conversation.id)).toBe(NOW - 3 * MINUTE);
+    expect(outstandingDeliverySince(snapshot, conversation.id, "selected-0")).toBe(NOW - 3 * MINUTE);
     expect(reads).toBeLessThanOrEqual(10);
     const oracle = (id: string) => {
       const clocks = Object.values(initial.heldDeliveries).filter(row => row.conversationId === id
