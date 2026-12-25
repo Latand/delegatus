@@ -79,7 +79,7 @@ import { structuredSpawnGap, spawnTransport, type SpawnTransport } from "@/lib/r
 import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "@/lib/pipelines/engine";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
-import { projectForCwd } from "@/lib/scanner/describe";
+import { projectForCwd, projectInfoFromCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -247,6 +247,8 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
   seatRecovery?: boolean;
+  /** Only the seat intent can attest that a file carries the complete role. */
+  seatRulesInFile?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -315,6 +317,9 @@ interface SuggestResponse {
   cwd: string | null;
   /** Whether the recorded source directory currently exists. */
   cwdExists: boolean;
+  /** The project of the home folder, where an agent with no project picked
+      starts (`cwd: "~"`); null for a caller who may not start one there. */
+  home: { project: string; displayName: string } | null;
   spawnTransport: "structured";
   imageInput: {
     claude: ReturnType<typeof runtimeImageCapability>;
@@ -328,6 +333,11 @@ function addDir(dirs: string[], cwd: string | null, project: string): void {
   if (!cwd || dirs.includes(cwd)) return;
   if (project && projectForCwd(cwd) !== project) return;
   dirs.push(cwd);
+}
+
+function homeFolderProject(): SuggestResponse["home"] {
+  const info = projectInfoFromCwd(admittedSpawnCwd("~"));
+  return info ? { project: info.project, displayName: info.displayName } : null;
 }
 
 /** Recent real working directories to prefill the spawn dialog; the current
@@ -364,6 +374,7 @@ export async function spawnSuggestions(req: NextRequest): Promise<NextResponse<S
     dirs,
     cwd: srcCwd,
     cwdExists,
+    home: !scope || scope.owner ? homeFolderProject() : null,
     spawnTransport: transport,
     imageInput: {
       claude: runtimeImageCapability("claude", true),
@@ -553,7 +564,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let launchTier = tierResolution.tier;
 
   const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  let prompt = roleSpawnPrompt(role.value, userPrompt);
+  let prompt = roleSpawnPrompt(role.value, userPrompt, dependencies.seatRulesInFile);
   const { images, error: imageError } = collectImagePayloads(body);
   if (imageError) {
     return NextResponse.json({ error: imageError.error }, { status: imageError.status });

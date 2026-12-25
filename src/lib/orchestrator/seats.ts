@@ -612,6 +612,7 @@ export interface BeginSeatIntentInput {
   mandate: string;
   /** The role table this intent's delivery carries; see `OrchestratorSeat.roleTable`. */
   roleTable?: string | null;
+  linkedRotation?: OrchestratorSeat["linkedRotation"];
   clientRequestId: string;
   mode: "spawn" | "existing";
   conversationId?: string | null;
@@ -710,6 +711,7 @@ export function beginOrchestratorSeatIntent(input: BeginSeatIntentInput): BeginS
       ...(typeof input.telegramGrant === "boolean" ? { telegramGrant: input.telegramGrant } : {}),
       ...(firstRun ? { firstRun: true as const } : {}),
       mandate: input.mandate,
+      ...(input.linkedRotation ? { linkedRotation: input.linkedRotation } : {}),
       ...(typeof input.roleTable === "string" ? { roleTable: input.roleTable } : {}),
       promptVersion: input.promptVersion ?? null,
       predecessorConversationId: null,

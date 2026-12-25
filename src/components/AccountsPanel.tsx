@@ -1,6 +1,6 @@
 "use client";
 
-import { Plus } from "lucide-react";
+import { ChartLine, Plus } from "lucide-react";
 import { createPortal } from "react-dom";
 import { createContext, forwardRef, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -373,7 +373,7 @@ function NoResetsFact({ account, facts }: { account: AccountOption; facts: RowFa
 }
 
 /** When the numbers were read, and the way to read them again. */
-function RefreshLine({ account, state, facts, receipts, engine, chart }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; receipts?: ReceiptStore; engine: "claude" | "codex"; chart?: RowSurface["chart"] }) {
+function RefreshLine({ account, state, facts, receipts, engine, chart, onChart }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; receipts?: ReceiptStore; engine: "claude" | "codex"; chart?: RowSurface["chart"]; onChart?: RowSurface["onChart"] }) {
   const { t } = useLocale();
   const s = useSizes();
   const busy = state.limitsBusy?.accountId === account.id;
@@ -386,6 +386,19 @@ function RefreshLine({ account, state, facts, receipts, engine, chart }: { accou
       ) : (
         <span className="min-w-0 flex-1 break-words">{facts.checked ? `${t("accounts.limitsChecked")} · ${facts.checked}` : t("accounts.noDataYet")}</span>
       )}
+      {onChart ? (
+        <button
+          type="button"
+          data-account-open-chart={account.id}
+          aria-haspopup="dialog"
+          aria-label={t("burndown.openAria", { engine: `${engineDisplay(engine)} · ${account.label}` })}
+          onClick={() => onChart(account.id)}
+          className={quietAction(s)}
+        >
+          <ChartLine className="h-3 w-3 text-muted" aria-hidden />
+          {t("accounts.chart")}
+        </button>
+      ) : null}
       <button
         type="button"
         data-account-refresh-limits={account.id}
@@ -682,8 +695,10 @@ type RowSurface = {
   /** Makes the account the default; true when it did. */
   makeDefault: (account: AccountOption) => Promise<boolean>;
   receipts?: ReceiptStore;
-  /** The phone's way into an account's burndown chart; the desktop dialog has the footer's. */
+  /** The phone's way into an account's burndown chart: a press on the reading. */
   chart?: { openId: string | null; toggle: (accountId: string) => void };
+  /** The desktop dialog's way: a named control in the open row. */
+  onChart?: (accountId: string) => void;
 };
 
 export type AccountSignIn = {
@@ -836,7 +851,7 @@ function AccountRow({ account, engine, quota, surface }: {
             ) : null}
             {creditsOn ? <p data-account-line className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
             {engine === "codex" ? <NoResetsFact account={account} facts={facts} /> : null}
-            {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} /> : null}
+            {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} onChart={surface.onChart} /> : null}
             {removal.armed ? null : <ToolActions account={account} state={state} facts={facts} removal={removal} onProvider={() => setProviderOpen(true)}
               onHide={state.setInactive && account.id !== state.active ? () => void state.setInactive!(account.id, true) : null} />}
           </AccountRowOpening>
@@ -1530,6 +1545,7 @@ export function AccountsPanel({
   focusAccountId = null,
   quotaOverride,
   projectContext,
+  onChart,
 }: {
   state: EngineAccountsState;
   onClose: () => void;
@@ -1539,6 +1555,8 @@ export function AccountsPanel({
   focusAccountId?: string | null;
   quotaOverride?: { accountId: string; quota: ReconciledQuota; now: number };
   projectContext?: ProjectAccountContext;
+  /** Opens an account's burndown chart, where the caller can draw one. */
+  onChart?: (accountId: string) => void;
 }) {
   const { t } = useLocale();
   const { accounts, active, status, notice, mutation, engine } = state;
@@ -1596,7 +1614,8 @@ export function AccountsPanel({
   useEffect(() => dismissRemoval, [dismissRemoval]);
 
   // One row is open at a time; a press on a row opens it and selects nothing.
-  const [openId, setOpenId] = useState<string | null>(null);
+  // The sidebar's line names one account, so its row, with the chart, is open already.
+  const [openId, setOpenId] = useState<string | null>(onChart ? focusAccountId : null);
   const phone = useIsMobile();
   const signIn = useAccountSignIn(state);
   const makeDefault = async (account: AccountOption) => {
@@ -1625,6 +1644,7 @@ export function AccountsPanel({
   const surface: RowSurface = {
     state, now: quotaNow, wide: wideLabels, phone, openId, setOpenId, loginBusy, signIn, makeDefault,
     focusId: focusAccountId,
+    onChart,
   };
 
   return (

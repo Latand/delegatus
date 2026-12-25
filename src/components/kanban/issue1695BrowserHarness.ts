@@ -2882,13 +2882,12 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
             if (entry.dot[0]! < 44 || entry.dot[1]! < 44 || !entry.opens) throw new Error(`rail Telegram dot ${JSON.stringify(entry)}`);
             railDot = entry;
           } else {
-            const footer = page.locator("[data-rail-footer]").first();
-            await footer.waitFor();
-            if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
-            await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
+            await page.locator("[data-rail-menu]").click();
+            await page.locator("[data-rail-menu-settings]").click();
+            await page.locator('[data-settings-section-row="telegram"]').click();
           }
-          /* The panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
-          await page.locator("[data-telegram-bot-open]").click();
+          /* The phone panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
+          if (phone) await page.locator("[data-telegram-bot-open]").click();
           const panel = page.locator("[data-settings-window], [data-mobile2-sheet='settings']");
           await panel.locator("[data-telegram-settings]").waitFor();
           const row = panel.locator("[data-telegram-chat-row]").filter({ hasText: "Team Reports" }).first();

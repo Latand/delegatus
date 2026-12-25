@@ -1,5 +1,7 @@
 # The left sidebar: three numbered variants inside today's interface
 
+**Superseded.** The sidebar this note describes, `ProjectRail` with its sections and footer, was replaced by the one of `docs/design/navigation-rewrite/README.md`. What follows is a dated record.
+
 **Originating requirement** (operator's verdict on two redesign attempts, 2026-10-06, as paraphrased in the lane's specification): the orchestrator conversation looks good and stays; the pipelines interface is well thought out and stays; "the left sidebar does not look good and has odd moments". The redesign is targeted: Delegatus keeps its structure and its visual language, and only the named surfaces are redrawn, each in its own lane, to the quality of the best parts of today's interface. No liquid glass.
 
 **Variant 1 was built and is the product's sidebar** (operator's decision, 2026-10-06: sidebar variant 1, without the question line). Section 8 says what was built, what changed against the drawing and where its evidence is. Sections 1 to 7 are the design as it was written and judged: in them "today" is the sidebar that variant 1 replaced, and the prototype file, the variant switch (`?railv=`, `?railask=`, `?railopen=`) and the driver block they name were removed with the build.

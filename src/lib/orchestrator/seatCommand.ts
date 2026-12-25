@@ -60,9 +60,11 @@ import {
   composeSuccessorMandate,
   fallbackHistory,
   HANDOFF_BOARD_REPORT_POINTER,
-  launchOverheadBytes,
+  linkedRotationText,
   mandatePreflight,
   mandateTooLargeBody,
+  rotationPreflight,
+  rotationSpawnRole,
   splitMandate,
   summarizeHandoffsHeadless,
   type HandoffDigestOutcome,
@@ -73,7 +75,6 @@ import {
   ORCHESTRATOR_FIRST_RUN_DIRECTIVE,
   ORCHESTRATOR_PROMPT_VERSION,
   ORCHESTRATOR_SYSTEM_PROMPT,
-  orchestratorMandateForDelivery,
   orchestratorMandateUpgraded,
   orchestratorMandateWithRoleTable,
   orchestratorRoleTable,
@@ -166,6 +167,7 @@ export interface SeatLaunchAdmission {
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
   seatRecovery?: boolean;
+  seatRulesInFile?: boolean;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
@@ -362,6 +364,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
     autonomousAdmissionHeld: () => autonomous && !!activeDrain(),
     seatRecovery: admission?.seatRecovery,
+    seatRulesInFile: admission?.seatRulesInFile,
     assertAccountAdmission: admission?.assertAccount,
     assertLaunchReservation: admission?.assertReservation,
     seatMandate: admission?.seatMandate,
@@ -1326,6 +1329,14 @@ function agentSeatSizingRefusal(
   return refusal ? { status: 400, body: { error: refusal, code: "sizing_refused", admission: "refused" } } : null;
 }
 
+type RotationDelivery = Pick<OrchestratorSeat, "roleTable" | "linkedRotation">;
+
+function seatDelivery(seat: RotationDelivery & { mandate: string }): string {
+  return seat.linkedRotation
+    ? linkedRotationText(seat.mandate, seat.linkedRotation)
+    : orchestratorMandateWithRoleTable(seat.mandate, seat.roleTable ?? null);
+}
+
 export function executeOrchestratorSeatRequest(
   rawBody: Record<string, unknown>,
   dependencies: SeatCommandDependencies = productionSeatCommandDependencies,
@@ -1334,6 +1345,8 @@ export function executeOrchestratorSeatRequest(
      attribution that a caller can write is not attribution. */
   triggeredBy: OrchestratorSeatTrigger | null = null,
   admission?: SeatLaunchAdmission,
+  // Internal composition only. Caller JSON cannot suppress delivery rules.
+  rotation?: RotationDelivery,
 ): Promise<SeatCommandResult> {
   const body = { ...rawBody };
   let identity: { project: string; displayName: string } | null = null;
@@ -1350,7 +1363,7 @@ export function executeOrchestratorSeatRequest(
       }
     }
     body.project = identity.project;
-    const result = await runOrchestratorSeatRequest(body, dependencies, triggeredBy, admission, retryingSqliteRequestId);
+    const result = await runOrchestratorSeatRequest(body, dependencies, triggeredBy, admission, retryingSqliteRequestId, rotation);
     return result.status < 400 ? { ...result, body: { ...result.body, ...identity, project: canonicalOrchestratorProject(identity.project) } } : result;
   }, {
     replay: true,
@@ -1392,6 +1405,7 @@ async function runOrchestratorSeatRequest(
   triggeredBy: OrchestratorSeatTrigger | null,
   admission?: SeatLaunchAdmission,
   retryingSqliteRequestId?: string,
+  rotation?: RotationDelivery,
 ): Promise<SeatCommandResult> {
   const namedProject = typeof rawBody.project === "string" ? validExplicitProject(rawBody.project) : null;
   if (!namedProject) return { status: 400, body: { error: "project must be a valid project key", admission: "refused" } };
@@ -1407,7 +1421,7 @@ async function runOrchestratorSeatRequest(
      records the text it delivers; a replay delivers what its intent recorded. */
   const rawMandate = typeof rawBody.mandate === "string" ? rawBody.mandate : "";
   if (!rawMandate.trim()) return { status: 400, body: { error: "mandate is required", admission: "refused" } };
-  const mandate = legatus ? rawMandate : orchestratorMandateUpgraded(rawMandate);
+  const mandate = legatus || rotation?.linkedRotation ? rawMandate : orchestratorMandateUpgraded(rawMandate);
   const clientRequestId = text(rawBody.clientRequestId);
   if (!CLIENT_REQUEST_ID.test(clientRequestId)) {
     return { status: 400, body: { error: "clientRequestId must be 8-128 URL-safe characters", admission: "refused" } };
@@ -1426,7 +1440,10 @@ async function runOrchestratorSeatRequest(
      could never be delivered and never stopped being pending. Measured here,
      before either begin, so no durable intent can exist for a mandate that
      cannot be delivered. */
-  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
+  const preflight = rotation
+    ? rotationPreflight(seatDelivery({ mandate, ...rotation }),
+      rotationSpawnRole(role, rawBody.roleParams, project), rotation.linkedRotation)
+    : mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
   /* A retry of this key's own intent replays the bytes its first attempt
      admitted, which a later release's upgrade can push past the bound; it is
      reconciled and finished, never stranded. Begin enforces the refusal under
@@ -1609,7 +1626,8 @@ async function runOrchestratorSeatRequest(
     project,
     mandate,
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
-    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
+    roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
+    linkedRotation: rotation?.linkedRotation,
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
@@ -1650,7 +1668,7 @@ async function runOrchestratorSeatRequest(
      spawn receipt is matched by clientAttemptId AND request digest, so a
      recomposed retry, or one rendered from a registry edited since, would
      otherwise conflict with its own first attempt. */
-  const spawnMandate = orchestratorMandateWithRoleTable(begun.seat.mandate, begun.seat.roleTable ?? null);
+  const spawnMandate = seatDelivery(begun.seat);
   /* The first-run instruction rides on this spawn's text only: the stored
      mandate, and everything rebuilt from it, never carries it. */
   const spawnText = begun.seat.firstRun ? `${spawnMandate}\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}` : spawnMandate;
@@ -1713,6 +1731,7 @@ async function runOrchestratorSeatRequest(
   const seatMandate = { project, seatEpoch: begun.seat.seatEpoch,
     deadlineAt: remaining === undefined ? null : Date.parse(dependencies.now()) + Math.floor(remaining) };
   const spawnAdmission: SeatLaunchAdmission = { ...admission, seatMandate,
+    seatRulesInFile: begun.seat.linkedRotation === "file",
     assertReservation: () => {
       if (seatMandate.deadlineAt !== null) assertSeatTickWork();
       const current = orchestratorSeatFor(project);
@@ -2178,13 +2197,12 @@ async function runOrchestratorRotation(
     core,
     handoff,
     predecessor: predecessor ? { path: predecessor.path, engine: predecessor.engine } : null,
-    roleParams: rawBody.roleParams,
     autonomousAdmissionHeld: admission?.autonomous || triggeredBy?.kind === "agent" ? () => !!activeDrain() : undefined,
   }, dependencies);
   const composed = composition instanceof Promise ? await composition : composition;
-  if (composed.kind === "composed" && composed.handoff?.notesTruncatedTo != null) {
-    // Publish before the seat intent, then recheck the epoch after this await.
-    await saveSeatText(project, notes);
+  if (composed.kind === "composed" && composed.files.length) {
+    // Publish every link before the intent, then recheck the incumbent epoch.
+    await Promise.all(composed.files.map(body => saveSeatText(project, body)));
   }
   const rotatedFrom = {
     conversationId: incumbent.conversationId,
@@ -2259,7 +2277,7 @@ async function runOrchestratorRotation(
           ? { cwd: readable.cwd }
           : {}),
     ...(rawBody.accountId !== undefined ? { accountId: rawBody.accountId } : {}),
-  }, dependencies, triggeredBy, admission);
+  }, dependencies, triggeredBy, admission, composed.delivery);
   return {
     status: outcome.status,
     body: {
@@ -2299,7 +2317,7 @@ function attributedTrigger(
 }
 
 type RotationMandate =
-  | { kind: "composed"; mandate: string; handoff: Record<string, unknown> | null }
+  | { kind: "composed"; mandate: string; delivery: RotationDelivery; files: string[]; handoff: Record<string, unknown> | null }
   | { kind: "too_large"; body: Record<string, unknown> };
 
 /**
@@ -2322,7 +2340,6 @@ interface RotationComposition {
   core: string;
   handoff: HandoffParts;
   predecessor: { path: string; engine: "claude" | "codex" } | null;
-  roleParams: unknown;
 }
 
 function composeRotationMandate(
@@ -2334,7 +2351,8 @@ function composeRotationMandate(
      only spend another summarizer run on text nobody reads. */
   const pending = orchestratorSeatFor(input.project).pending;
   if (pending && pending.intent.clientRequestId === input.clientRequestId && pending.intent.error === null) {
-    return { kind: "composed", mandate: pending.mandate, handoff: null };
+    return { kind: "composed", mandate: pending.mandate, handoff: null, files: [],
+      delivery: { roleTable: pending.roleTable, linkedRotation: pending.linkedRotation } };
   }
   const split = splitMandate(input.base);
   /* First rotation: no prior handoffs to compact, so no summarizer run — the
@@ -2373,15 +2391,18 @@ function renderRotationMandate(
   source: "digest" | "fallback" | "none",
   reason: string | null,
 ): RotationMandate {
-  const overhead = launchOverheadBytes("spawn", input.roleParams);
-  const roles = loadRoleDefinitionsOrDefaults(input.project);
+  const legatus = isLegatusProject(input.project);
+  const role = legatus ? "legatus" : "orchestrator";
   const composed = composeSuccessorMandate({
     project: input.project,
     core,
     history,
     handoff: input.handoff,
-    budgetBytes: MAX_STRUCTURED_TEXT_BYTES - overhead,
-    deliver: (mandate) => orchestratorMandateForDelivery(mandate, roles),
+    budgetBytes: MAX_STRUCTURED_TEXT_BYTES,
+    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(input.project)),
+    // Rotation launches with the seat defaults, just like its preflight.
+    spawnRole: rotationSpawnRole(role, undefined, input.project),
+    deliver: (mandate, table) => orchestratorMandateWithRoleTable(legatus ? mandate : orchestratorMandateUpgraded(mandate), table),
   });
   if (composed.kind === "too_large") {
     return {
@@ -2389,15 +2410,17 @@ function renderRotationMandate(
       body: mandateTooLargeBody({
         ok: false,
         bytes: composed.bytes,
-        overhead,
+        overhead: MAX_STRUCTURED_TEXT_BYTES - composed.budgetBytes,
         bound: MAX_STRUCTURED_TEXT_BYTES,
         excess: composed.bytes - composed.budgetBytes,
-      }),
+      }, "core mandate"),
     };
   }
   return {
     kind: "composed",
     mandate: composed.mandate,
+    delivery: { roleTable: composed.roleTable, linkedRotation: composed.linkedRotation },
+    files: composed.files,
     handoff: {
       history: source,
       reason,
