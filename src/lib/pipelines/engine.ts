@@ -7919,11 +7919,12 @@ async function settlePublicationRepairWithCustody(
     const head = await currentPipelineBranchHead(pipeline, ports.exec, true);
     if (head.ok && head.sha === repair.sha) {
       const latest = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
-      if (!latest?.durable || liveBackgroundTasks(latest.durable.backgroundTasks ?? [], unixMs(ports.now())).length) {
+      if (!latest?.durable?.backgroundTasks || liveBackgroundTasks(latest.durable.backgroundTasks, unixMs(ports.now())).length) {
         const remaining = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS - unixMs(ports.now());
         if (remaining > 0) ports.scheduleTick?.(Math.min(remaining, 5000));
         else {
-          const reason = latest?.durable ? "Producer background work is still live." : "Producer transcript is unavailable.";
+          const reason = !latest?.durable ? "Producer transcript is unavailable."
+            : !latest.durable.backgroundTasks ? "Producer background ledger is unavailable." : "Producer background work is still live.";
           await park(pipeline, publicationRepairParkDetail(repair, reason));
           await persist();
         }

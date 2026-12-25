@@ -1051,7 +1051,7 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
     } finally { f.close(); }
   });
 
-test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read"] as const)(
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read", "partial", "expired partial"] as const)(
   "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
     const f = await fixture();
     try {
@@ -1073,11 +1073,15 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
       if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
       let reads = 0;
       ports.conversationTurnInterrupted = async () => "idle";
-      const unreadable = mode === "unreadable" || mode === "expired read";
-      if (mode === "expired read") f.h.advanceWallClock(21 * 60_000);
+      const partial = mode === "partial" || mode === "expired partial";
+      const unreadable = partial || mode === "unreadable" || mode === "expired read";
+      if (mode.startsWith("expired")) f.h.advanceWallClock(21 * 60_000);
       let transcriptReads = 0;
       ports.durableTurnEvidence = async () => {
-        if (unreadable && ++transcriptReads === 2) throw new Error("transcript busy");
+        if (unreadable && ++transcriptReads === 2) {
+          if (partial) return { turn: "terminal", message: null };
+          throw new Error("transcript busy");
+        }
         return { turn: "terminal", message: null, backgroundTasks: transcriptReads === 1
           ? [{ id: "repair-command", kind: "command", startedAt: Date.parse(ports.now()), expiresAt: null }] : [] };
       };
@@ -1097,9 +1101,9 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
       const updated = current();
       if (unreadable) {
         expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
-        if (mode === "expired read") {
+        if (mode.startsWith("expired")) {
           expect(updated.state).toBe("needs_decision");
-          expect(updated.stateDetail).toContain("Producer transcript is unavailable");
+          expect(updated.stateDetail).toContain(partial ? "background ledger is unavailable" : "Producer transcript is unavailable");
           return;
         }
         expect(updated.cursor?.stageId).toBe("build");
