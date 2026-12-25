@@ -130,7 +130,8 @@ the cause, and the receipt is kept, so the approval resumes where it stopped.
 The last two resume on the first visit after fifteen minutes: a stage's, or the
 background validation a day later. A resumed approval has one try, and a failure
 publishes the same version again within that visit. A version that could not be
-read back is published on the next visit.
+read back is published on the next visit. One that stays unreadable keeps the
+ordinary three tries and the cooldown.
 
 A failed read of the repository's files, or a provider that cannot be reached at
 all, says nothing about the approval and never uses up its last try. It is retried

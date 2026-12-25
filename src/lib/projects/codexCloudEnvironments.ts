@@ -412,7 +412,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
   /** Whether the receipt's script is not the one to approve now. Set, like
    * `keepReady`, once the declarations and the provider can both be read. */
   let superseded: (() => boolean) | undefined;
-  let operationRead = false;
+  let configurationRead = false, operationRead = false;
   const expired = () => saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3);
   const lapsed = () => new CloudEnvironmentError(saved.setup.approvalRequired ? "setup_unverified" : "setup_deadline_exceeded");
   try {
@@ -545,7 +545,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       guard(); return blocks;
     };
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
-      guard();
+      guard(); configurationRead = true;
       // During an approval the script under approval speaks for an unread
       // declaration; after it, the script the provider runs now does.
       const underApproval = saved.setup.leftOut?.postponed ? saved.setup.leftOut.script : saved.template?.installScript;
@@ -805,8 +805,12 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: setupText(`Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}`) } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" || safe.code === "setup_unverified" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
     // What an approval was to add never takes away a version that is still ready.
-    // One that could not be read back is looked for again before any cooldown.
-    const kept = approving() ? await keepReady?.().catch(async () => { await checkpoint({ retryAt: Math.min(saved.retryAt, now() + 2000) }); return null; }) : null;
+    // One that could not be read back is looked for again before any cooldown,
+    // once: a visit that could not read it at all keeps the ordinary budget.
+    const kept = approving() ? await keepReady?.().catch(async () => {
+      if (configurationRead) await checkpoint({ retryAt: Math.min(saved.retryAt, now() + 2000) });
+      return null;
+    }) : null;
     guard();
     return kept ?? { state: "unavailable", reason: setupReasonOf(saved) ?? `${safe.message}${unreadableDetail(saved)}` };
   } finally { backend?.close(); }

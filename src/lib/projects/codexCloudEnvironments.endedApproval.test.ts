@@ -55,6 +55,19 @@ test("a failure whose ready version cannot be read back is remembered until it c
   await keptReady(ready, 1);
 });
 
+test("a ready version that stays unreadable after a failure keeps the three tries and the cooldown", async () => {
+  const ready = await readyOnRoot(), { f } = ready; Object.assign(ready.files, web); ready.options.failedApprovals = 99;
+  const fetch = f.backend.dependencies.fetch, waits: number[] = [];
+  f.backend.dependencies.fetch = async (url, init) => approvals(f) && url.endsWith(`/v1/environment-configs/${environmentId}`) ? Response.json({}, { status: 500 }) : fetch(url, init);
+  for (let visit = 0; visit < 6; visit++) {
+    expect(await f.prepare()).toMatchObject({ state: "unavailable" });
+    waits.push(binding(f).retryAt - f.input.now()); f.advance(waits.at(-1)!);
+  }
+  expect(waits).toEqual([2000, 4000, 15 * minute, 2000, 4000, 15 * minute]);
+  f.backend.dependencies.fetch = fetch;
+  await keptReady(ready, 1);
+});
+
 test("a missing account connection keeps its own reason and the approval resumes once it is back", async () => {
   const { f, files, options } = await readyOnRoot(); Object.assign(files, web); options.missingConnector = true;
   expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("github_connector_not_configured") });
