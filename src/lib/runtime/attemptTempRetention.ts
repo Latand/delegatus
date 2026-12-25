@@ -1790,7 +1790,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         }
         dispatchAuthority = typeof authorityObservation === "string" ? undefined : authorityObservation;
         dispatchState = authority;
-        dispatchEvidence = { current: evidenceCurrent, permissionsReady: protection.permissionsReady,
+        // Keep the independent final reads inside the common mutation fence.
+        dispatchEvidence = { current: () => protection.current() && evidence.current(), permissionsReady: protection.permissionsReady,
           mutationDirectories: protection.mutationDirectories, permissionChange: protection.permissionChange };
         reason = "retirement dispatch refused";
         reasonCode = "dispatch_refused";
@@ -1998,7 +1999,9 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const current = store.owner(owner.directory);
         if (current) {
           const actionable = ["tick_budget", "protection_checkpoint", "ledger_busy", "admission_busy"].includes(last.reasonCode)
-            || last.reasonCode === "root_budget" && AttemptProtectionInventory.exists(owner.directory);
+            // A completed tree followed by a slow external proof keeps its
+            // retry delay. Only unfinished walks need another immediate slice.
+            || last.reasonCode === "root_budget" && !saveProtection && AttemptProtectionInventory.exists(owner.directory);
           const quarantined = !fs.existsSync(owner.directory) && fs.existsSync(attemptTempJournalPath(owner.directory));
           const fullProofWithoutProgress = ["checkout_budget", "namespace_budget", "root_budget", "mutation_fence_budget"].includes(last.reasonCode);
           const retryMs = !options.cleaner && ["checkout_changed", "checkout_link_reference", "permission_budget"].includes(last.reasonCode) ? 0

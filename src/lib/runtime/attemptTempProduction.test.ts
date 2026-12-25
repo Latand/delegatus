@@ -2210,6 +2210,10 @@ test.each([0, 1, 2, 3, 4])("a restored checkout holds scratch across consumer aw
 
 test.each(["first launch", "rehost"])("production schedules scratch on attempt completion, cancels on reopen and retires after the next completion (%s)", async generation => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-production-")); roots.push(root);
+  // The launcher and the minute worker must agree on the owned config parent.
+  const home = process.env.HOME;
+  process.env.HOME = root;
+  stateRestores.push(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
   isolateState(root);
   const { AttemptTempStore } = await import("./attemptTempRetention");
   const { runAttemptTempSweep } = await import("./attemptTempProduction");
@@ -2239,7 +2243,7 @@ test.each(["first launch", "rehost"])("production schedules scratch on attempt c
   const newHost = generation === "rehost" ? "replacement-host-id" : attempt.launchId!;
   const stageReceipt = stageGitReceiptDirectory(attempt.launchId!);
   expect(tempOwnerForConversation(registry, conversationId, newHost, stageGitReceiptDirectory("another-attempt")).launchId).toBe(newHost);
-  const access = await materializeOwnedStructuredHostAccess({ readOnly: false, sandbox: "full" }, { ...process.env, HOME: root }, null,
+  const access = await materializeOwnedStructuredHostAccess({ readOnly: false, sandbox: "full" }, { ...process.env }, null,
     () => tempOwnerForConversation(registry, conversationId, newHost, stageReceipt));
   const sandbox = access.env.LLV_AGENT_SANDBOX_ROOT;
   fs.writeFileSync(path.join(access.env.TMPDIR!, "review-export"), "settled scratch");
