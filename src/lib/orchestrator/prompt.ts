@@ -724,13 +724,19 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 - Coordinate the operator's manual agents without taking them over.
 - Derive board state from bounded snapshots each turn; retain none.`;
 
-/** Identifies the generated role table inside a delivered mandate. The table
-    runs from this heading to the first blank line, and delivery replaces it
-    whole, so it always shows the registry as it is at delivery. */
+/** Identifies the generated role table inside a delivered mandate. */
 export const ORCHESTRATOR_ROLE_TABLE_HEADING = "## Role table — what a stage runs when you name no runtime";
 
+const ROLE_TABLE_INTRO = "Omitting engine, model and effort runs the role's row, read when the stage starts.";
 const ROLE_TABLE_COLUMNS = "| role | engine | model | effort | access | for |";
 const ROLE_TABLE_DIVIDER = "| --- | --- | --- | --- | --- | --- |";
+
+const ROLE_TABLE_ORDER = "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.";
+const ROLE_TABLE_FOOTER = [
+  "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
+  "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
+  "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+];
 
 function runtimeLabel(config: RoleConfig): string {
   return `${config.engine}/${config.model}/${config.effort}`;
@@ -786,30 +792,53 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   const overriddenNote = overriddenScaffoldNote(roles);
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
-    "Omitting engine, model and effort runs the role's row, read when the stage starts.",
+    ROLE_TABLE_INTRO,
     ROLE_TABLE_COLUMNS,
     ROLE_TABLE_DIVIDER,
     ...roles.map(roleTableRow),
     ...projectRowsNote(registry?.projectRows),
-    "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.",
+    ROLE_TABLE_ORDER,
     `- ${registryStatus}`,
-    "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
-    "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
-    "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+    ...ROLE_TABLE_FOOTER,
     ...(overriddenNote ? [overriddenNote] : []),
   ].join("\n");
 }
 
-/** Only a generated paragraph owns the heading. A quotation can occur
-    anywhere in the operator's orders, even before a real stale table. */
-function withoutRoleTable(text: string): string {
+/** First line after the generated table or link, including older tables
+    from before project rows. Leave unrecognized text with the operator. */
+function roleTableEnd(lines: string[], start: number): number {
+  const intro = lines[start + 1];
+  if (intro?.startsWith("full text: ") && lines[start + 2] === "Sandbox read via get_orchestrator(project, seatTextPath).") {
+    return start + 3;
+  }
+  if ((intro !== ROLE_TABLE_INTRO && intro !== "Omitting engine, model and effort runs the role's row.")
+    || lines[start + 2] !== ROLE_TABLE_COLUMNS || lines[start + 3] !== ROLE_TABLE_DIVIDER) return start;
+
+  let end = start + 4;
+  while (lines[end]?.startsWith("| ") && lines[end]?.endsWith(" |")) end++;
+  if (lines[end]?.startsWith("- This project's own rows: ")) end++;
+  if (lines[end] === ROLE_TABLE_ORDER) end++;
+  if (lines[end]?.startsWith("- Registry revision: ") || lines[end] === "- Registry health: unknown (no snapshot).") end++;
+  for (const rule of ROLE_TABLE_FOOTER) {
+    if (lines[end] === rule) end++;
+  }
+  if (lines[end]?.startsWith("- Prompt text overridden by this install: ") && lines[end]?.endsWith("in the agent mapping.")) end++;
+  return end;
+}
+
+/** A quotation can precede a stale table, and an operator order can follow
+    its last line without a blank line. Preserve both on delivery and replay. */
+export function withoutRoleTable(text: string): string {
   if (!text.includes(ORCHESTRATOR_ROLE_TABLE_HEADING)) return text;
-  return text.split("\n\n").filter(section => {
-    if (!section.startsWith(ORCHESTRATOR_ROLE_TABLE_HEADING + "\n")) return true;
-    const [, intro, columns, divider] = section.split("\n", 4);
-    const table = columns === ROLE_TABLE_COLUMNS && divider === ROLE_TABLE_DIVIDER;
-    const link = intro?.startsWith("full text: ") && columns === "Sandbox read via get_orchestrator(project, seatTextPath).";
-    return !table && !link;
+  return text.split("\n\n").flatMap(section => {
+    const lines = section.split("\n");
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length;) {
+      const end = lines[i] === ORCHESTRATOR_ROLE_TABLE_HEADING ? roleTableEnd(lines, i) : i;
+      if (end > i) i = end;
+      else kept.push(lines[i++]!);
+    }
+    return kept.length ? [kept.join("\n")] : [];
   }).join("\n\n");
 }
 

@@ -2422,11 +2422,29 @@ function readHandoffFiles(project: string, prompt: string): Promise<string[]> {
   return Promise.all([...prompt.matchAll(/^full text: (.+)$/gm)].map(match => readLinkedText(project, match[1]!)));
 }
 
-test("rotation budgets fallback rules with a multibyte scaffold and replays the frozen file", async () => {
+test("rotation budgets only the core when reporting excess bytes with a large scaffold", async () => {
   const project = "proj-a";
   await seatIncumbent("seed", "req_scaffold_seed");
-  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(10_000) } });
-  const request = { project, clientRequestId: "req_scaffold_rotate", mandate: "own the board" };
+  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(11_000) } });
+  const { deps, recorded } = dependencies();
+  const refused = await executeOrchestratorRotation({ project, clientRequestId: "req_scaffold_refuse",
+    mandate: "界".repeat(10_667) }, deps);
+  expect(refused.status).toBe(413);
+  expect(refused.body).toMatchObject({ code: "mandate_too_large", bytes: 32_001, overhead: 0, excess: 1 });
+  expect(refused.body.error).toContain("core mandate");
+  expect(recorded.spawns).toHaveLength(0);
+  expect(orchestratorSeatFor(project).pending).toBeNull();
+});
+
+test.each([
+  { count: 10_000, automatic: true },
+  { count: 11_000, automatic: false },
+  { count: 10_000, automatic: false },
+])("rotation budgets a $count-character scaffold and replays the frozen file (automatic $automatic)", async ({ count, automatic }) => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_scaffold_seed");
+  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(count) } });
+  const request = { project, clientRequestId: "req_scaffold_rotate", ...(automatic ? {} : { mandate: "own the board" }) };
   const roles = loadRoleDefinitionsOrDefaults(project);
   const role = resolveSpawnRole({ role: "orchestrator", roleParams: { mode: "standard" }, project });
   if (!role.ok || !role.value) throw new Error("missing spawn role");
@@ -2442,11 +2460,6 @@ test("rotation budgets fallback rules with a multibyte scaffold and replays the 
       return { status: 200, body: { ok: true, conversationId: successorId(83) } };
     },
   });
-  const refused = await executeOrchestratorRotation({ ...request, clientRequestId: "req_scaffold_refuse",
-    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined, project) + 1) }, deps);
-  expect(refused.body).toMatchObject({ code: "mandate_too_large", excess: 1 });
-  expect(refused.body.error).toContain("core mandate");
-  expect(launches).toHaveLength(0);
   expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
   expect(orchestratorSeatFor(project).pending?.linkedRotation).toBe("file");
   expect(Buffer.byteLength(launches[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
@@ -2454,7 +2467,7 @@ test("rotation budgets fallback rules with a multibyte scaffold and replays the 
   const file = /^full text: (.+)$/m.exec(launches[0]!)![1]!;
   const full = await readLinkedText(project, file);
   expect(full).toContain(rules);
-  expect(full).toContain(orchestratorMandateForDelivery(request.mandate, roles));
+  expect(full).toContain(orchestratorMandateForDelivery(request.mandate ?? ORCHESTRATOR_SYSTEM_PROMPT, roles));
   saveRoleOverrides({ orchestrator: { promptScaffold: "replacement" } });
   expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
   expect(launches).toEqual([launches[0]!, launches[0]!]);
@@ -2488,6 +2501,38 @@ test("rotation with long notes and a full digest retains the complete readable p
   expect([prompts[1], ...files].some(text => text?.includes(header))).toBe(true);
 });
 
+test.each([
+  { padding: 0, mode: undefined },
+  { padding: 20_000, mode: "with-core" },
+  { padding: 26_000, mode: "link-only" },
+])("rotation keeps the order immediately after a stale role table with $padding bytes of padding", async ({ padding, mode }) => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_adjacent_seed");
+  const order = "- Hold the release until the checks finish.";
+  const stale = orchestratorRoleTable([]);
+  const current = orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project));
+  const mandate = "c".repeat(padding) + "Own the board.\n\n" + stale + "\n" + order;
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(88) } };
+    },
+  });
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_adjacent", mandate }, deps);
+  expect(result.status).toBe(200);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe(mode);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  const files = await readHandoffFiles(project, prompt);
+  expect(files).toHaveLength(mode ? 1 : 0);
+  if (mode !== "link-only") expect(prompt).toContain(order);
+  const complete = files[0] ?? prompt;
+  expect(complete).toContain(order);
+  expect(complete).toContain(current);
+  const delivery = [prompt, ...files].join("\n");
+  expect(delivery).not.toContain(stale);
+  expect(delivery.split(ORCHESTRATOR_ROLE_TABLE_HEADING)).toHaveLength(2);
+});
+
 test("link-only rotation preserves an inline role-table quotation through paged reads", async () => {
   const project = "proj-a";
   await seatIncumbent("seed", "req_quotation_seed");
@@ -2513,7 +2558,7 @@ for (const room of [0, fallbackBytes + 1_000]) {
   test(`linked rotation keeps the full core with ${room} bytes left for delivery`, async () => {
     const project = "proj-a";
     await seatIncumbent("own the board", "req_core_seed");
-    const core = "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined) - room);
+    const core = "c".repeat(MAX_STRUCTURED_TEXT_BYTES - room);
     const notes = "🧭".repeat(4_000) + " end";
     const request = { project, clientRequestId: "req_core_rotation", mandate: core, handoffNotes: notes };
     const prompts: string[] = [];
@@ -2586,7 +2631,7 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
   const refused = await executeOrchestratorRotation({
     project: "proj-a",
     clientRequestId: "req_00001037",
-    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined) + 1),
+    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES + 1),
   }, deps);
 
   expect(refused.status).toBe(413);

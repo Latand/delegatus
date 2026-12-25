@@ -669,6 +669,20 @@ test("delivery preserves quoted and standalone headings while replacing generate
   expect(fresh).toBe(orchestratorMandateForDelivery(order + "\n\nContinue."));
 });
 
+test("delivery preserves orders adjacent to table rows, override notes and table links", () => {
+  const overridden = ROLE_DEFAULTS.map(role => ({ ...role, promptScaffold: "custom" }));
+  const stale = orchestratorRoleTable(overridden);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const before = "Check the queue.";
+  const after = "- Hold the release.";
+  const expected = orchestratorMandateForDelivery(before + "\n" + after);
+  for (const section of [stale, linked, stale + "\n" + linked]) {
+    const fresh = orchestratorMandateForDelivery([before, section, after].join("\n"));
+    expect(fresh).toBe(expected);
+    expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+  }
+});
+
 test("the role table keeps the delivered default inside the structured envelope", () => {
   const delivered = orchestratorMandateForDelivery(ORCHESTRATOR_SYSTEM_PROMPT);
   const section = delivered.slice(delivered.indexOf(ORCHESTRATOR_ROLE_TABLE_HEADING));

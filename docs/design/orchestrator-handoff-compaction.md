@@ -66,9 +66,9 @@ the note preview down to zero characters, then tries file links for the
 task list, predecessor instructions and role table, in that order. After
 the first overflow, the full predecessor instructions stay inline until
 their turn. A compact replacement links the complete instructions.
-Delivery replaces generated table sections and preserves quotations of
-the heading in operator orders. The seat intent records the exact table
-or link so a registry edit cannot change a pending delivery.
+Delivery replaces only the generated table or link lines. It preserves
+quoted headings and orders on the very next line. The seat intent records
+the exact table or link so a registry edit cannot change a pending delivery.
 
 If even those links and the mandatory delivery directives take too much
 space, one file holds the complete mandate, rules and handoff. The seat
@@ -78,7 +78,8 @@ to read the file before acting. If the role scaffold and fallback rules
 would overflow even with the link alone, the file also holds both of
 them. The trusted seat intent selects this format on launch and replay.
 Safety fences stay in the launch message. A `mandate_too_large` refusal
-names the core and measures its excess with launch overhead alone.
+reports only the bytes by which the core itself exceeds the full envelope.
+Movable rules and the launch reserve do not reduce that limit.
 
 Legatus messages use the same file delivery above 1,200 UTF-16 code units or
 1,400 units after JSON quoting. This applies to both the ordinary agenda and

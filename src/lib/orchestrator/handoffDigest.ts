@@ -11,7 +11,7 @@ import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { hardenedRedact } from "@/lib/view/compactText";
 
 import { handoffTextPath, seatTextLink } from "./seatText";
-import { orchestratorMandateForDelivery, ORCHESTRATOR_ROLE_TABLE_HEADING } from "./prompt";
+import { orchestratorMandateForDelivery, ORCHESTRATOR_ROLE_TABLE_HEADING, withoutRoleTable } from "./prompt";
 
 /* Bounded rotation handoffs (issue #1067).
  *
@@ -241,8 +241,6 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const fullHeader = header.join("\n\n");
   const history = input.history && normalizeMarkers(input.history);
   const spawnRole = input.spawnRole ?? null;
-  const overhead = spawnRole ? scaffoldBytes(spawnRole) : 0;
-  const coreBudget = input.budgetBytes - overhead;
   const budget = input.budgetBytes - ROTATION_RESERVE_BYTES;
   const files: string[] = [];
   function link(body: string): string {
@@ -336,12 +334,15 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
 
   // Even the links or the directives added to bespoke mandates may overflow.
   // One file carries the complete delivery and the caller's verbatim notes.
-  const bytes = byteLength(core);
-  if (bytes > coreBudget) return { kind: "too_large", bytes, budgetBytes: coreBudget };
+  // The refreshed table and even the spawn scaffold can travel in the file.
+  // Only the operator's core needs to fit the full envelope on its own.
+  const linkedCore = withoutRoleTable(core);
+  const bytes = byteLength(linkedCore);
+  if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
   const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
     fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
   function linked(body: string, mode: LinkedRotation): ComposedMandate | null {
-    const mandate = [core, HANDOFF_HEADING,
+    const mandate = [linkedCore, HANDOFF_HEADING,
       "Read the complete mandate, rules and handoff before acting." + link(body)].join("\n\n");
     const text = linkedRotationText(mandate, mode);
     const size = rotationPreflight(text, spawnRole, mode);
