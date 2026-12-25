@@ -17,8 +17,9 @@ const Dashboard = onDemand(loadDashboard,
 // Start the phone's saved read independently of dashboard evaluation. The
 // cache still checks the reader before accepting anything from storage.
 if (typeof window !== "undefined" && window.matchMedia?.(MOBILE_LAYOUT_QUERY).matches) {
-  void import("@/hooks/useFiles").catch(() => {});
-  void loadDashboard().catch(() => {});
+  void (window as Window & { __llvEarlyRecord?: Promise<unknown> }).__llvEarlyRecord?.then(record => {
+    if (record) void import("@/hooks/useFiles").catch(() => {});
+  });
 }
 
 /** A plain phone board can show links from the prepared catalog before

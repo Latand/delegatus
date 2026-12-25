@@ -56,7 +56,7 @@ export interface PhoneColumnFill {
   scrolled: (status: TaskStatus, offset: number) => void;
 }
 
-export function usePhoneColumnFill(project: string, active: TaskStatus, pages: RefObject<Map<TaskStatus, HTMLElement>>, small: boolean): PhoneColumnFill {
+export function usePhoneColumnFill(project: string, active: TaskStatus, pages: RefObject<Map<TaskStatus, HTMLElement>>, small: boolean, onFirstScreen?: () => void): PhoneColumnFill {
   const waiting = useRef(new Map<TaskStatus, () => void>());
   const open = useRef(active);
   useLayoutEffect(() => { open.current = active; }, [active]);
@@ -74,9 +74,9 @@ export function usePhoneColumnFill(project: string, active: TaskStatus, pages: R
   }, [project]);
   /* The first step follows the first frame; each column's own effect asks for the one after it. */
   useEffect(() => {
-    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(advance); });
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(onFirstScreen ?? advance); });
     return () => cancelAnimationFrame(frame);
-  }, [advance]);
+  }, [advance, onFirstScreen]);
   return { project, active, pages, small, join, advance, scrolled };
 }
 

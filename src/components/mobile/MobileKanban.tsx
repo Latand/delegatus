@@ -125,6 +125,7 @@ const SWALLOW_CLICK_MS = 600;
 const DEDUPE_MS = 300;
 
 export interface MobileKanbanProps extends PhoneBoardInput {
+  onFirstScreen?: () => void;
   displayedProjects?: readonly string[];
   /** The attention queue's order (`attentionKey`): the pin walks it as ⚠ does. */
   attention: readonly string[];
@@ -1066,7 +1067,8 @@ export function MobileKanban(props: MobileKanbanProps) {
   }])));
   const [firstCards] = useState(() => firstScreenCards(typeof window === "undefined" ? 0 : window.innerHeight));
   const boardCards = Object.values(phone.columns).reduce((sum, column) => sum + column.pinned.length + column.cards.length + column.unlinked.length, 0);
-  const columnFill = usePhoneColumnFill(project, active, pages, boardCards <= firstCards);
+  const { onFirstScreen } = props;
+  const columnFill = usePhoneColumnFill(project, active, pages, !onFirstScreen && boardCards <= firstCards, onFirstScreen);
   /* A tab tap steers the pager; the columns it passes on the way are not
      choices, so the tabs wait for it to arrive. */
   const steering = useRef<{ to: TaskStatus; until: number } | null>(null);

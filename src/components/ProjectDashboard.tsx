@@ -141,6 +141,7 @@ const NO_READING_PATHS: readonly string[] = [];
 const EMPTY_LAUNCHED: ReadonlyMap<string, FileEntry> = new Map();
 
 interface Props {
+  onFirstScreen?: () => void;
   files: FileEntry[];
   flows: Flow[];
   pipelines: Pipeline[];
@@ -366,6 +367,7 @@ function EmptyProjectLeaf({
 }
 
 function ProjectDashboardView({
+  onFirstScreen,
   files,
   flows: rawFlows,
   pipelines: rawPipelines,
@@ -2519,6 +2521,7 @@ function ProjectDashboardView({
                    column at a time. The orchestrator card stays above the
                    tabs and the dock below until the dock takes both (§3.6). */
                 <MobileKanban
+                  onFirstScreen={onFirstScreen}
                   layout={pipelineLayout}
                   project={project}
                   groups={layoutGroups}
