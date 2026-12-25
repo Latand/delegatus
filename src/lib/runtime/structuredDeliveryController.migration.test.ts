@@ -1234,9 +1234,10 @@ test.each(["allowed", "connected", "rotated"] as const)("urgent seat messages ke
     expect(origin).toMatchObject({ teammate: true, urgent: true });
     seat(agents.member, "urgent-seat-start");
     teamStore().admitConversationMember(f.conversation.id, "m_owner");
+    projectHostedRestart(f.journal, "codex", f.conversation.id, f.key.sessionId, f.root, f.conversation.generations.at(-1)!.path);
     const send = () => f.journal.executeOperation({ kind: "send", operationId: "urgent-note", idempotencyKey: "urgent-note",
       conversationId: f.conversation.id, text: "Check progress", policy: "steer-or-queue", origin: parseMessageOrigin(origin)! });
-    send();
+    expect(send().receipt.status).toBe("queued");
     if (mode === "rotated") seat(agents.owner, "urgent-seat-change");
     const host = Object.assign(f.host, { telegramConnector: mode === "connected" });
     const writes = spyOn(host, "send");

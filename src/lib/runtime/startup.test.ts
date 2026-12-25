@@ -16,6 +16,7 @@ setDefaultTimeout(60_000);
 afterEach(() => setSystemTime());
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry, normalizeRegistry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
@@ -6744,6 +6745,7 @@ for (const engine of ["claude", "codex"] as const) for (const change of ["the gr
       resolveClaudeOwner: () => ({ home, kind: "managed", transcriptRoot, env: { NODE_ENV: "test", HOME: directory } }),
       adopt: async (received, optionsFor) => engine !== "codex" ? [] : raise(async () => CodexAppServerHost.adopt(sessionId, {
         ...await optionsFor(received.readOnlySnapshot().entries[`codex:${sessionId}`]!),
+        readProtocolVersion: () => SUPPORTED_CODEX_VERSIONS[0]!,
         spawnProcess: spawnProcess as never,
       })),
       adoptClaude: async (received, optionsFor) => engine !== "claude" ? [] : raise(async () => ClaudeStreamBrokerHost.adopt(sessionId, {
