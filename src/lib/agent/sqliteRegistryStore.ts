@@ -1140,7 +1140,7 @@ export function registryHasPathIndex(file: Pick<RegistryFile, "conversations">):
 export function registryConversationsForPath(file: Pick<RegistryFile, "conversations">, path: string): RegistryFile["conversations"][string][] {
   const keys = pathReaders.get(file)?.(path);
   return keys ? keys.map(key => file.conversations[key]!).filter(Boolean) : Object.values(file.conversations).filter(row =>
-    row.generations.some(generation => generation.path === path) || row.continuityPaths.includes(path));
+    row.generations.some(generation => generation.path === path) || row.continuityPaths?.includes(path));
 }
 
 /** The conversations that hold a generation of one entry row
@@ -2813,15 +2813,30 @@ export class SqliteAgentRegistryStore {
     return row ? this.parseRow(collection, key, row.value_json, true) : null;
   }
 
+  private callerRootId(configured: string | null) {
+    if (configured && this.db.query("SELECT 1 FROM registry_rows WHERE collection='conversations' AND row_key=?").get(configured)) return configured;
+    return this.db.query<{ conversation_id: string }, []>(
+      "SELECT conversation_id FROM registry_caller_roots ORDER BY updated_at DESC,row_order DESC LIMIT 1").get()?.conversation_id ?? null;
+  }
+
+  /** Keep selection, the latest generation and any caller lookup in one read. */
+  readRootSource<T>(configuredRootId: string | null, project: (source: import("@/lib/root/adopt").RootSessionSource, file: RegistryFile) => T): T {
+    return this.read(file => {
+      if (this.meta("caller_indexes_version") !== "2") {
+        return project({ configuredRootId, conversations: Object.values(file.conversations) }, file);
+      }
+      const id = this.callerRootId(configuredRootId);
+      const root = id ? file.conversations[id] : undefined;
+      return project({ configuredRootId, conversations: root ? [root] : [] }, file);
+    }, { skipColdKeyInitialization: true });
+  }
+
   private readMcpCallerSnapshot(configuredRootId: string | null, select: () => McpCallerRegistryRows | null): {
     snapshot: McpCallerRegistryRows | null; rootConversationId: string | null;
   } {
     return this.withCallerRead(() => {
       const snapshot = select();
-      const configured = snapshot && configuredRootId
-        && this.db.query("SELECT 1 FROM registry_rows WHERE collection='conversations' AND row_key=?").get(configuredRootId);
-      const rootConversationId = !snapshot ? null : configured ? configuredRootId : this.db.query<{ conversation_id: string }, []>(
-        "SELECT conversation_id FROM registry_caller_roots ORDER BY updated_at DESC,row_order DESC LIMIT 1").get()?.conversation_id ?? null;
+      const rootConversationId = snapshot ? this.callerRootId(configuredRootId) : null;
       return { snapshot, rootConversationId };
     });
   }

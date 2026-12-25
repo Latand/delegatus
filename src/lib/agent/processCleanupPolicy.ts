@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { statePath } from "@/lib/configDir";
+
 export const PROCESS_CLEANUP_HOOK_PREFIX = "LLV_MANAGED_PROCESS_CLEANUP_DENY=1 ";
 export const PROCESS_CLEANUP_DENY_MESSAGE = "PID-only process cleanup: stop only processes you started, using the PID recorded at start. Never stop by name, pattern or port. Bind probe servers to port 0 and read back their assigned port.";
 
@@ -205,18 +207,49 @@ export function forbiddenProcessCleanup(command: string, expansionsOnly = false,
   return inspect(words);
 }
 
+/** One retired seat's native session, stored under its session id. */
+export interface RetiredSeatRecord {
+  conversationIds: string[];
+  /** What a refused command answers; names the current seat. */
+  message: string;
+}
+
+/** Written when a seat is replaced (`@/lib/orchestrator/seatRetirement`). */
+export function retiredSeatDirectory(): string {
+  return statePath("retired-seats");
+}
+
+/** The refusal of a replaced seat, or null for every other caller. Only a
+ * record that reads whole refuses: a missing, damaged or unreadable one lets
+ * the tool run. Kept self-contained; it is serialized into the hook. */
+function retiredSeatMessage(directory: string, session: unknown): string | null {
+  try {
+    if (typeof session !== "string" || !/^[0-9a-f-]{36}$/i.test(session)) return null;
+    const record = JSON.parse(process.getBuiltinModule("fs").readFileSync(`${directory}/${session.toLowerCase()}`, "utf8"));
+    return typeof record.message === "string" && record.message ? record.message : null;
+  } catch { return null; }
+}
+
+/* The file keeps one name per engine home and the command line stays the same,
+ * so an agent already running reads a newer script as soon as any launch in
+ * that home has written it. */
 export function installProcessCleanupHook(home: string): string {
   const file = path.join(home, ".llv", "hooks", "deny-process-cleanup.mjs");
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const script = `const forbidden = ${forbiddenProcessCleanup.toString()};
 const message = ${JSON.stringify(PROCESS_CLEANUP_DENY_MESSAGE)};
+const retired = ${retiredSeatMessage.toString()};
 try {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
-  const input = JSON.parse(raw).tool_input;
+  const event = JSON.parse(raw);
+  const input = event.tool_input;
   const command = input?.cmd ?? input?.command;
   const text = Array.isArray(command) ? command.map(value => "'" + String(value).replaceAll("'", "'\\\\''") + "'").join(" ") : command;
-  if (typeof text !== "string" || forbidden(text)) { console.error(message); process.exitCode = 2; }
+  const replaced = retired(${JSON.stringify(retiredSeatDirectory())}, event.session_id);
+  if (replaced) { console.error(replaced); process.exitCode = 2; }
+  else if (!["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].includes(event.tool_name)
+    && (typeof text !== "string" || forbidden(text))) { console.error(message); process.exitCode = 2; }
 } catch { console.error(message); process.exitCode = 2; }
 `;
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
@@ -233,7 +266,7 @@ try {
 export function codexProcessCleanupConfig(home: string = path.join(os.homedir(), ".codex")) {
   const command = installProcessCleanupHook(home);
   const handler = { async: false, command, timeout: 10, type: "command" };
-  const group = { hooks: [handler], matcher: "Bash|shell|shell_command|exec_command" };
+  const group = { hooks: [handler], matcher: "Bash|shell|shell_command|exec_command|apply_patch" };
   const hash = "sha256:" + crypto.createHash("sha256").update(JSON.stringify({ event_name: "pre_tool_use", ...group })).digest("hex");
   const key = "/<session-flags>/config.toml:pre_tool_use:0:0";
   return { features: { hooks: true, codex_hooks: true }, hooks: {

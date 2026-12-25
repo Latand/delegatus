@@ -400,6 +400,45 @@ for (const action of ["publish", "retry-stage"] as const) for (const suffix of [
   } finally { h.cleanup(); fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true }); }
 });
 
+test.each(["unchanged", "dirty", "foreign", "uncertain", "writable", "unpublished"] as const)(
+  "a missing push candidate can settle only an unchanged published read-only pass (%s)", async scenario => {
+    const h = fixture();
+    const launchId = `unchanged-review-${scenario}`;
+    try {
+      const { lane, head } = h;
+      const attempt = lane.runs[0]!.attempts[0]!;
+      const now = "2026-10-20T10:00:00.000Z";
+      lane.state = "running";
+      lane.stateDetail = null;
+      lane.lastPassedCommit = head;
+      attempt.launchId = launchId;
+      attempt.state = "committing";
+      attempt.completedAt = null;
+      attempt.startedAt = now;
+      if (scenario !== "writable") attempt.effectiveRole.access = "read-only";
+      if (scenario !== "unpublished") {
+        h.git("push", "-q", "origin", lane.branch);
+        lane.publishedCommit = head;
+        lane.delivery!.target.pr = 17;
+        lane.delivery!.operation = { id: "published-before-review", state: "settled", epoch: 1, sha: head,
+          result: { ok: true, remote: "published", sha: head, ...(scenario === "uncertain" ? { uncertain: true } : {}) } };
+      }
+      await prepareStageGitGuard(launchId, h.repo, realExec, now, async () => {});
+      const candidate = scenario === "foreign" ? h.passed : "unknown";
+      fs.writeFileSync(path.join(stageGitReceiptDirectory(launchId), "refused"),
+        `stage push refused: commit ${candidate} was not created in the attempt worktree during this attempt; commit in the lane worktree and let Delegatus publish\n`);
+      if (scenario === "dirty") fs.appendFileSync(path.join(h.repo, "stage.txt"), "pending changes\n");
+      savePipelines([lane]);
+      await h.tick();
+      expect(h.current().state).toBe(scenario === "unchanged" ? "completed" : "needs_decision");
+      expect(h.pushes()).toBe(0);
+      expect(h.git("rev-parse", "HEAD")).toBe(head);
+    } finally {
+      h.cleanup();
+      fs.rmSync(stageGitReceiptDirectory(launchId), { recursive: true, force: true });
+    }
+  });
+
 // A refused foreign push parks a lane whose own HEAD never moved past the
 // passed commit. Accepting that unchanged head is the same in-place recovery.
 test("publish acceptedSha accepts a custody-parked head equal to the passed commit", async () => {

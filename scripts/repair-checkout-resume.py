@@ -2,6 +2,7 @@
 """Use the checkout installation boundary to close one approved resume setup."""
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import pathlib
 import re
 import runpy
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -116,6 +118,19 @@ def apply(args, deploy, artifact):
         adapter.close()
 
 
+def maintenance_failure(error):
+    if isinstance(error, OSError):
+        code = errno.errorcode.get(error.errno)
+        if code in ("ENOENT", "EACCES", "EPERM", "EBUSY", "EAGAIN", "ENOSPC", "EROFS", "EIO"):
+            return code
+    if isinstance(error, sqlite3.Error):
+        code = getattr(error, "sqlite_errorname", None)
+        if code in ("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_READONLY", "SQLITE_CANTOPEN",
+                    "SQLITE_CORRUPT", "SQLITE_IOERR", "SQLITE_FULL"):
+            return code
+    return None
+
+
 def main():
     parser = RepairArguments(description=__doc__)
     parser.add_argument("--config", required=True, help="private checkout plan")
@@ -138,9 +153,10 @@ def main():
     except RepairRefused as error:
         print("Checkout resume maintenance refused: " + str(error), file=sys.stderr)
         return 2
-    except Exception:
-        # Dependency and system exceptions can contain paths or values.
-        print("Checkout resume maintenance refused", file=sys.stderr)
+    except Exception as error:
+        code = maintenance_failure(error)
+        suffix = ": " + code if code else ""
+        print("Checkout resume maintenance refused" + suffix, file=sys.stderr)
         return 2
 
 

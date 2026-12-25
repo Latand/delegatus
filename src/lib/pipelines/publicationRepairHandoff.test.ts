@@ -1050,3 +1050,90 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
       }
     } finally { f.close(); }
   });
+
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read", "partial", "expired partial",
+  "idle then gone", "gone partial", "expired gone partial", "gone running"] as const)(
+  "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
+    const f = await fixture();
+    try {
+      const ports = f.h.ports;
+      ports.resumeSeveredTurn = async () => true;
+      const sha = await f.commit("work accepted for review");
+      f.refuse();
+      await f.finish();
+      const repairing = current();
+      const producer = repairing.runs[0]!.attempts[0]!;
+      expect(producer.publicationRepair?.requestedAt).toBeDefined();
+      fs.unlinkSync(path.join(f.hooks, "pre-push"));
+      await f.git(f.repo, "push", "origin", sha + ":" + repairing.delivery!.target.branch);
+      const { publishPipelineBranch } = await import("./git");
+      const requested = await rawPatchPipeline(repairing.id, { action: "publish" }, ports);
+      expect(requested.error).toBeUndefined();
+      const receipt = await publishPipelineBranch(current(), ports.exec, { now: ports.now, acceptedSha: sha });
+      expect(receipt).toMatchObject({ remote: "published", sha });
+      if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
+      let reads = 0;
+      let gone = mode.includes("gone") && mode !== "idle then gone";
+      ports.conversationTurnInterrupted = async () => gone ? "dead" : "idle";
+      const partial = mode.endsWith("partial") || mode === "idle then gone";
+      const unreadable = partial || mode === "unreadable" || mode === "expired read";
+      if (mode.startsWith("expired")) f.h.advanceWallClock(21 * 60_000);
+      let transcriptReads = 0;
+      let cleared = false;
+      ports.durableTurnEvidence = async () => {
+        if (!cleared && unreadable && (++transcriptReads === 2 || gone)) {
+          if (partial) return { turn: "terminal", message: null };
+          throw new Error("transcript busy");
+        }
+        return { turn: "terminal", message: null, backgroundTasks: !cleared && (transcriptReads === 1 || mode === "gone running")
+          ? [{ id: "repair-command", kind: "command", startedAt: Date.parse(ports.now()), expiresAt: null }] : [] };
+      };
+      if (unreadable || mode === "gone running") {
+        ports.conversationHostProcess = async () => gone ? { state: "gone", pid: null } : { state: "alive", pid: process.pid };
+        ports.conversationBackgroundCommands = () => new Map([["repair-command", process.pid]]);
+        ports.stageRepairDelivery = async () => ({ state: "delivered", safeToReplace: false, operationId: "repair" });
+      }
+      if (mode === "in-flight") ports.stageRepairDelivery = async () =>
+        ({ state: "in-flight", safeToReplace: false, operationId: "pending" });
+      ports.publicationRepairProducerState = async () => {
+        if (mode === "revived") return reads++ ? "active" : "idle";
+        if (mode === "active" || mode === "blocked" || mode === "unknown") return mode;
+        return gone ? "gone" : "idle";
+      };
+      ports.conversationDeliveryOutstanding = () => mode === "queued";
+      await tickPipelines([], ports);
+      const updated = current();
+      if (unreadable || mode === "gone running") {
+        expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
+        if (mode.startsWith("expired")) {
+          expect(updated.state).toBe("needs_decision");
+          expect(updated.stateDetail).toContain(partial ? "background ledger is unavailable" : "Producer transcript is unavailable");
+          return;
+        }
+        expect(updated.cursor?.stageId).toBe("build");
+        if (mode === "idle then gone") {
+          gone = true;
+          f.h.advanceWallClock(19 * 60_000);
+          await tickPipelines([], ports);
+          expect(current().cursor?.stageId).toBe("build");
+          expect(current().runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
+          f.h.advanceWallClock(60_000);
+          await tickPipelines([], ports);
+          expect(current().state).toBe("needs_decision");
+          expect(current().stateDetail).toContain("background ledger is unavailable");
+          return;
+        }
+        cleared = true;
+        await tickPipelines([], ports);
+        expect(current().cursor?.stageId).toBe("review");
+        return;
+      }
+      const advance = mode === "gone" || mode === "idle";
+      expect(updated.cursor?.stageId).toBe(advance ? "review" : "build");
+      expect(updated.lastPassedCommit).toBe(sha);
+      if (advance) {
+        expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeDefined();
+        expect(updated.publishedCommit).toBe(sha);
+      }
+    } finally { f.close(); }
+  });

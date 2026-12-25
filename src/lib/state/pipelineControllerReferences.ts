@@ -17,6 +17,11 @@ export function pipelineControllerReferencesReady(db: Database, objects?: Readon
     && Boolean(db.query("SELECT 1 FROM pipeline_ref_archive_complete WHERE revision=1").get());
 }
 
+// Virtual attempts follow real run positions. Append fields to preserve
+// existing cursors across projection upgrades.
+export const FIRST_HOST_REFERENCE = 281474976710656;
+const hostLists = ["unconfirmedHosts","closeReport.unconfirmed","closeReport.pending","closeReport.stillRunning"];
+
 const populate = (source: string, key: string, collection: string) => {
   const value = "controller_source.payload";
   const attemptValue = "a.payload";
@@ -74,8 +79,8 @@ const populate = (source: string, key: string, collection: string) => {
       ${attempts} WHERE json_type(${runValue},'$.stageId')='text' AND json_type(${attemptValue},'$.n') IN ('integer','real'))
       SELECT ${key},position,stageId,n,run,attempt,historical,terminal,
         CASE WHEN ROW_NUMBER() OVER (PARTITION BY hostIdentity ORDER BY terminal DESC,position)=1 AND hostIdentity!='||' THEN 1 ELSE 0 END FROM refs WHERE ${collection}='pipelines'
-    ${["unconfirmedHosts","closeReport.unconfirmed","closeReport.pending"].map((field,index) => `UNION ALL
-      SELECT ${key},281474976710656+${index}*4294967296+CAST(h.key AS INTEGER),json_extract(${hostValue},'$.stageId'),json_extract(${hostValue},'$.attempt'),-1,-1,1,0,0
+    ${hostLists.map((field,index) => `UNION ALL
+      SELECT ${key},${FIRST_HOST_REFERENCE}+${index}*4294967296+CAST(h.key AS INTEGER),json_extract(${hostValue},'$.stageId'),json_extract(${hostValue},'$.attempt'),-1,-1,1,0,0
       FROM controller_source, json_each(CASE WHEN json_type(${value},'$.${field}')='array' THEN json_extract(${value},'$.${field}') ELSE '[]' END) h WHERE ${collection}='pipelines' AND json_type(${hostValue},'$.stageId')='text' AND json_type(${hostValue},'$.attempt') IN ('integer','real')`).join("\n")};
     INSERT INTO pipeline_owner_refs ${cte}
       SELECT ${collection},${key},CASE WHEN ${collection}='pipelines' THEN ids.key ELSE 'archive:'||ids.key END,ids.value,CASE WHEN (${publishing}) THEN 2
@@ -105,7 +110,7 @@ const compact = (source: string) => {
   const at = (field: string) => `json_extract(payload,'$.${field}')`;
   const headers = ["state","srcConversationId","srcPath","unconfirmedHosts"].map(field => `'${field}',${at(field)}`);
   for (const [root,fields] of [["delivery",["operation"]],["publicationAdmission",["state"]],["remoteAction",["state"]],
-    ["cursor",["state"]],["terminalReap",["settledAt","settledAttempts"]],["closeReport",["unconfirmed","pending"]]] as const) {
+    ["cursor",["state"]],["terminalReap",["settledAt","settledAttempts"]],["closeReport",["unconfirmed","pending","stillRunning"]]] as const) {
     headers.push(`'${root}',json_object(${fields.map(field => `'${field}',${at(`${root}.${field}`)}`).join(",")})`);
   }
   return `WITH raw AS MATERIALIZED (SELECT ${source} AS value),
@@ -136,7 +141,7 @@ const writeInput = (source: string, key: string, collection: string, guard = "1"
   SELECT ${collection},${key},* FROM (${compact(source)}) WHERE ${guard}
   ON CONFLICT(collection,row_key) DO UPDATE SET value_json=excluded.value_json WHERE value_json IS NOT excluded.value_json;`;
 const paths = ["runs","state","srcConversationId","srcPath","delivery.operation","publicationAdmission.state","remoteAction.state",
-  "cursor.state","terminalReap.settledAttempts","terminalReap.settledAt","unconfirmedHosts","closeReport.unconfirmed","closeReport.pending"]
+  "cursor.state","terminalReap.settledAttempts","terminalReap.settledAt",...hostLists]
   .map(field => `'$.${field}'`).join(",");
 // Clearing ambiguity can preserve every extracted first value. Recompute an
 // unknown compact input on replacement so its obsolete witness is withdrawn.

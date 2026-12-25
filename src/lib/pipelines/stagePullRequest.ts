@@ -224,6 +224,21 @@ async function inspectRepositoryText(part: "title" | "body", file: string, gate:
     elapsedMs, budgetMs: INSPECTION_BUDGET_MS, inputs, stderrTail: await diagnosticTail(checked.stderr) })}` };
 }
 
+async function laneCommitSummary(pipeline: Pipeline, head: string, exec: ExecPort): Promise<string> {
+  const sha = /^[a-f0-9]{40}$/;
+  if (!sha.test(head) || !sha.test(pipeline.baseRef) || pipeline.baseRef === head) return "";
+  try {
+    const log = await exec("git", ["log", "--first-parent", "--no-merges", "-1", "--format=%B",
+      `${pipeline.baseRef}..${head}`, "--"], pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
+    if (log.code !== 0) return "";
+    const parts = log.stdout.trim().split(/\r?\n[ \t]*\r?\n/);
+    if (parts.length > 1 && parts.at(-1)!.split(/\r?\n/).every(line => /^[\w-]+:\s+/.test(line))) parts.pop();
+    const text = parts.join("\n\n");
+    if (publicationLanguageHints("body", text).length) return "";
+    return (await inspectPullRequestText("body", text)).ok ? text : "";
+  } catch { return ""; }
+}
+
 const HEAD_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 14_000];
 const HEAD_RETRY_BUDGET_MS = 30_000;
 type HeadRetryTiming = { now(): number; sleep(ms: number): Promise<void> };
@@ -472,7 +487,8 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
     const writeRefresh = resultRefresh || reviewBody !== undefined;
     if (number === null || writeRefresh) {
       const producer = stagePullRequestProducer(pipeline, attempt);
-      const rawSummary = producer.report?.summary?.trim() || producer.output?.trim() || "";
+      const rawSummary = producer.report?.summary?.trim()
+        || (writeRefresh || producer.activatedBy?.edge === "fail" ? "" : await laneCommitSummary(pipeline, acceptedHead, exec));
       const rawResult = publicResult(producer);
       const summary = reviewBody !== undefined ? REVIEW_PASSED : resultRefresh || producer.activatedBy?.edge === "fail" ? rawResult : rawSummary;
       const result = publicationSummary(rawResult);

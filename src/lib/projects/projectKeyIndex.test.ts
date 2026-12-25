@@ -80,3 +80,36 @@ test("a pipeline save re-reads pipeline rows and leaves the other collections al
     expect(projectKeyIndexSnapshot().has("flow-project")).toBe(true);
   } finally { db.close(); }
 });
+
+test("one peer membership edit visits one row and removes only the last member", async () => {
+  previousState = process.env.LLV_STATE_DIR;
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "project-delta-"));
+  process.env.LLV_STATE_DIR = root;
+  delete cacheOwner[cacheKey];
+  saveTasks([]);
+  const filename = path.join(root, "state.sqlite");
+  const { initializeStateCollections, readStateProjectKeys } = await import("@/lib/state/sqliteStateStore");
+  initializeStateCollections(filename, [{ collection: "tasks", schemaVersion: 1, migrationId: "peer-tasks",
+    key: () => "unused", loadRecords: () => [] }]);
+  const db = new Database(filename);
+  try {
+    const add = db.query("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES ('tasks',?,?,?,1,0)");
+    for (let i = 0; i < 500; i++) add.run(String(i), JSON.stringify({ project: i === 0 ? "" : "registered" }), i);
+    const check = () => expect([...projectKeyIndexSnapshot()].sort()).toEqual(readStateProjectKeys(filename).sort());
+    check();
+    const cache = cacheOwner[cacheKey] as { collections: Map<string, { rows: Map<string, string> }> };
+    const rows = cache.collections.get("tasks")!.rows;
+    let visits = 0;
+    rows.get = key => { visits++; return Map.prototype.get.call(rows, key); };
+    for (const [i, project] of ["registered", "moved", "", "last", null].entries()) {
+      if (project === null) db.run("DELETE FROM state_rows WHERE collection='tasks' AND row_key='1'");
+      else db.run("UPDATE state_rows SET value_json=? WHERE collection='tasks' AND row_key='1'", [JSON.stringify({ project, i })]);
+      db.run("UPDATE state_collections SET revision=revision+1 WHERE collection='tasks'");
+      db.run("INSERT INTO state_changes SELECT collection,revision,'1',? FROM state_collections WHERE collection='tasks'",
+        [project === null ? "delete" : "upsert"]);
+      check();
+      expect(visits).toBe(i + 1);
+      expect(cache.collections.get("tasks")!.rows).toBe(rows);
+    }
+  } finally { db.close(); }
+});

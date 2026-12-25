@@ -276,8 +276,9 @@ test("an owner publishes a review-fix commit before the passing review starts", 
 });
 
 
-test("an owner keeps a terminal read-only declared output local after publishing its builder head", async () => {
-  const fixture = await realWorktreeLane("owner-review-output", [
+test.each(["ordinary", "takeover"])("terminal read-only outputs follow a persisted takeover (%s)", async mode => {
+  const takeover = mode === "takeover";
+  const fixture = await realWorktreeLane("owner-review-output-" + mode, [
     { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: "review" },
     { id: "review", kind: "run", role: { roleId: "reviewer" }, access: "read-only", outputs: ["review.md"], prompt: "Review", next: null },
   ], undefined, false, true);
@@ -288,14 +289,23 @@ test("an owner keeps a terminal read-only declared output local after publishing
     fs.writeFileSync(path.join(worktree, "work.txt"), "build\n");
     await tickPipelines([h.finish("/codex/stage-1.jsonl", "pass")], h.ports);
     const built = (await git(origin, "rev-parse", `refs/heads/${branch}`));
+    if (takeover) {
+      const lanes = loadPipelines();
+      const lane = lanes.find(item => item.id === id)!;
+      delete lane.publication;
+      const { deliveryJournal } = await import("./store");
+      deliveryJournal(lane, "takeover", "Continue publication", null);
+      savePipelines(lanes);
+    }
     for (let n = 0; n < 4 && h.spawnInputs.length < 2; n += 1) await tickPipelines([], h.ports);
     fs.writeFileSync(path.join(worktree, "review.md"), "approved\n");
     await tickPipelines([h.finish("/codex/stage-2.jsonl", "pass")], h.ports);
     const completed = loadPipelines().find((item) => item.id === id)!;
     expect(completed.state).toBe("completed");
     expect(completed.lastPassedCommit).not.toBe(built);
-    expect(completed.publishedCommit).toBe(built);
-    expect((await git(origin, "rev-parse", `refs/heads/${branch}`))).toBe(built);
+    const expected = takeover ? completed.lastPassedCommit : built;
+    expect(completed.publishedCommit).toBe(expected);
+    expect((await git(origin, "rev-parse", `refs/heads/${branch}`))).toBe(expected);
     expect(completed.runs[1]!.attempts[0]!.outputBaseHead).toBe(built);
   } finally {
     savePipelines([]);
@@ -705,7 +715,7 @@ test("delivery creation clamps the second target lane and replays its original k
   expect(h.calls.some((call) => call.startsWith("git push"))).toBe(false);
   const takeover = await patchPipeline(second.pipeline!.id, { action: "takeover", expectedOwner: first.pipeline!.id, expectedEpoch: 1, reason: "comparison selected" }, h.ports,
     { kind: "agent", role: "builder", conversationId: "conversation_requester" });
-  expect(takeover.pipeline!.publication).toBeUndefined();
+  expect(takeover.pipeline!.publication).toBe("remote-branch");
   expect(takeover.pipeline).toMatchObject({ delivery: { disposition: "owner", active: true, epoch: 2 } });
   expect(takeover.pipeline?.delivery?.journal.at(-1)?.conversationId).toBe("conversation_requester");
   expect((await patchPipeline(first.pipeline!.id, { action: "publish", acceptedSha: ORIGIN_MAIN_SHA }, h.ports)).error).toContain(second.pipeline!.id);

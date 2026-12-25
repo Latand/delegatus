@@ -222,7 +222,7 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, tookOverRemoteDelivery, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -6934,6 +6934,28 @@ async function handlePullRequestRefusal(pipeline: Pipeline, attempt: PipelineSta
   await settleSummaryRewrite(pipeline, attempt, ports, persist);
 }
 
+// A successor can inspect main before writing any work for a different PR
+// branch. Its first read cannot establish a publication for that branch.
+function untouchedPrBase(pipeline: Pipeline, sha: string) {
+  const d = pipeline.delivery;
+  return d?.disposition === "owner" && !!d.target.remote && d.target.branch !== "refs/heads/" + pipeline.branch
+    && !pipeline.publishedCommit && sha === pipeline.baseRef && sha === pipeline.lastPassedCommit;
+}
+
+function localOpeningRead(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt) {
+  if (stage.kind !== "run" || attempt.effectiveRole.access !== "read-only" || attemptStage(stage, attempt).outputs?.length
+    || !untouchedPrBase(pipeline, pipeline.lastPassedCommit)) return false;
+  const delivery = pipeline.delivery!;
+  if (deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }))) return false;
+  const operation = delivery.operation;
+  if (operation?.state === "running") return false;
+  if (operation?.state === "pending") {
+    if (operation.sha !== pipeline.baseRef || operation.epoch !== delivery.epoch) return false;
+    delete delivery.operation;
+  }
+  return true;
+}
+
 async function retryTerminalStagePublication(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -7018,7 +7040,7 @@ async function retryTerminalStagePublication(
     await park(pipeline, detail);
     return;
   }
-  if (!publishesRemoteBranch(pipeline)) {
+  if (!publishesRemoteBranch(pipeline) || localOpeningRead(pipeline, stage, attempt)) {
     attempt.error = null;
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
@@ -7384,7 +7406,7 @@ async function readRepairDelivery(pipeline: Pipeline, stage: PipelineStage, atte
   } catch { return failed ?? { operationId: repair.delivery?.operationId ?? null, state: "unavailable" as const, safeToReplace: false }; }
 }
 
-type RepairProducerEvidence = { conversationId: string | null; active: boolean | null; idle?: boolean;
+type RepairProducerEvidence = { confirmedIdle?: boolean; conversationId: string | null; active: boolean | null; idle?: boolean;
   repairIdentity: string; dead?: boolean; hostGone?: boolean | null; durable: Awaited<ReturnType<typeof stageRepairEvidence>>; delivery?: import("./types").PipelineRepairDelivery };
 
 function repairProducerIdentity(worker: PipelineStageAttempt): string {
@@ -7426,6 +7448,7 @@ async function readRepairProducerEvidence(pipeline: Pipeline, stage: PipelineSta
       : active !== true && (hostGone === true || (hostGone !== false && interrupted === "dead")), hostGone };
   const observeState = confirmHostGone ? ports.publicationRepairProducerState : undefined;
   const state = observeState ? await observeState.call(ports, conversationId).catch(() => "unknown" as const) : undefined;
+  evidence.confirmedIdle = observeState ? state === "idle" : evidence.idle && observedActive === false;
   // A final native observation supersedes earlier cached absence or activity.
   // Conflict and attention are affirmative holds, rather than missing evidence
   // that the ordinary twenty-minute recovery bound can release.
@@ -7911,6 +7934,44 @@ async function settlePublicationRepairWithCustody(
   const deadProducer = producerGone(evidence);
   const declined = publicationRepairDeclined(repair, evidence?.durable ?? null);
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
+  // A separate publication can satisfy this repair while the producer is
+  // winding down. Never infer that from the cached published SHA alone.
+  // A command can outlive its producer. Check the ledger after verifying
+  // the checkout even when the host has exited since the previous tick.
+  if (!repair.outcome && !repair.committedSha && evidence?.active === false && (evidence.confirmedIdle || evidence.dead)
+    && repair.sha === pipeline.lastPassedCommit
+    && !repair.rollback && !repair.commitStartedHead && !repair.retainedHead && !declined
+    && runningPassWithPublishedHead(pipeline)) {
+    const version = controllerPipelineVersionNow(pipeline.id);
+    const head = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (head.ok && head.sha === repair.sha) {
+      const latest = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      if (!latest?.durable?.backgroundTasks || liveBackgroundTasks(latest.durable.backgroundTasks, unixMs(ports.now())).length) {
+        const remaining = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS - unixMs(ports.now());
+        if (remaining > 0) ports.scheduleTick?.(Math.min(remaining, 5000));
+        else {
+          const reason = !latest?.durable ? "Producer transcript is unavailable."
+            : !latest.durable.backgroundTasks ? "Producer background ledger is unavailable." : "Producer background work is still live.";
+          await park(pipeline, publicationRepairParkDetail(repair, reason));
+          await persist();
+        }
+        return false;
+      }
+      const ended = latest.active === false && (latest.confirmedIdle || producerGone(latest));
+      if (ended && latest.conversationId && latest.conversationId === worker?.attempt.conversationId
+        && latest.repairIdentity === publicationRepairIdentity(pipeline, attempt)
+        && latest.delivery?.state !== "in-flight" && latest.delivery?.state !== "unavailable"
+        && !ports.conversationDeliveryOutstanding?.(latest.conversationId)
+        && !publicationRepairDeclined(repair, latest.durable)
+        && version === controllerPipelineVersionNow(pipeline.id) && runningPassWithPublishedHead(pipeline)) {
+        repair.settledAt ??= ports.now();
+        if (pipeline.stateDetail === PUBLICATION_REPAIR_DETAIL) pipeline.stateDetail = null;
+        return true;
+      }
+      // Never use the earlier absence proof after a failed recheck.
+      if (deadProducer) return false;
+    }
+  }
   // Uncommitted output of a dead producer has to be read by a review stage.
   const unreviewed = deadProducer && attempt.effectiveRole.roleId !== "reviewer"
     && !pipeline.stages.some(next => next.id === stage.next && next.kind === "run" && next.effectiveRole.roleId === "reviewer");
@@ -8458,7 +8519,6 @@ async function commitPassedStage(
   const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
     /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
-  if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const retry = attempt.artifactUnstageRetry;
   if (retry) {
@@ -8471,6 +8531,25 @@ async function commitPassedStage(
     }
   }
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
+  if (pushRefusal !== null) {
+    // The guard can fail before resolving a commit. Only a no-op review
+    // can finish in that case. No new output or publication is authorized.
+    const delivery = pipeline.delivery;
+    const proof = protectedHead && settledPublicationForHead(pipeline, protectedHead);
+    if (pushRefusal !== "stage push refused: commit unknown was not created in the attempt worktree during this attempt; commit in the lane worktree and let Delegatus publish"
+      || !protectedHead || pipeline.publishedCommit !== protectedHead || !proof || !proof.ok || proof.uncertain
+      || !delivery?.active || delivery.disposition !== "owner" || delivery.publish !== "enabled"
+      || !delivery.target.remote || !publishesRemoteBranch(pipeline) || delivery.operation?.executor && delivery.operation.executor.finished !== true
+      || pipeline.publicationAdmission?.state === "pending" || pipeline.remoteAction?.state === "pending") {
+      await parkStage(pushRefusal);
+      return;
+    }
+    const local = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (!local.ok || local.sha !== protectedHead || await stageAttemptPushRefusal(attempt.launchId) !== pushRefusal) {
+      await parkStage(pushRefusal);
+      return;
+    }
+  }
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
     recoveryHead: repair.recommit?.head,
@@ -8484,7 +8563,8 @@ async function commitPassedStage(
       attempt.branchAdoption = intent;
       await persist();
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
-    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, retry ? [] : attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
+    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, retry || pushRefusal !== null ? [] : attemptStage(stage, attempt).outputs,
+      protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
     if (retry) { await parkStage(result.error); return; }
     if (result.commitTimeout || result.commitCancelled) {
@@ -8559,7 +8639,7 @@ async function commitPassedStage(
     && result.sha !== pipeline.lastPassedCommit) {
     attempt.outputBaseHead = pipeline.lastPassedCommit;
   }
-  const terminalLocalOutput = pipeline.publication === undefined && stage.kind === "run" && !allowCommit
+  const terminalLocalOutput = pipeline.publication === undefined && !tookOverRemoteDelivery(pipeline) && stage.kind === "run" && !allowCommit
     && stage.next === null && !!attemptStage(stage, attempt).outputs?.length;
   if (terminalLocalOutput && publishesRemoteBranch(pipeline)) {
     const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () =>
@@ -8587,7 +8667,7 @@ async function commitPassedStage(
   await retireAttemptGitBinding(pipeline, attempt.launchId);
   delete attempt.artifactUnstageRetry;
   pipeline.lastPassedCommit = result.sha;
-  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput) {
+  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput || localOpeningRead(pipeline, stage, attempt)) {
     attempt.state = "passed";
     attempt.completedAt = ports.now();
     await advancePipeline(pipeline, stage, ports, attempt);
@@ -9602,6 +9682,7 @@ async function stopQuietSurvivor(pipeline: Pipeline, stage: PipelineStage, attem
     const stop = await ports.stopOrphanedStageHost?.(attempt.conversationId!);
     if (!stop || stop.state === "not-orphaned") return;
     if (!("until" in stop)) { ports.scheduleTick?.(1_000); return; }
+    ports.scheduleTick?.(Math.max(1_000, stop.until - unixMs(ports.now())));
     detail = `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
   } catch (error) { detail = `the agent of stage ${stage.id} outlived the restart and could not be stopped: ${redactBounded(String(error), 300)}`; }
   if (pipeline.stateDetail === detail) return;
@@ -9860,7 +9941,7 @@ async function continueRestoredClaudeStage(
   const active = await ports.conversationAgentActive(conversationId);
   if (!current()) return true;
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
-  const background = durable?.turn === "terminal" ? (await stageBackgroundWork(attempt, durable.backgroundTasks, ports)).awaited : [];
+  const background = (await stageBackgroundWork(attempt, durable?.backgroundTasks, ports)).awaited;
   if (!current()) return true;
   if (survived()) {
     // Its own background work can still wake it; the ordinary bounded wait holds the stage.
@@ -9875,6 +9956,24 @@ async function continueRestoredClaudeStage(
     pipeline.stateDetail = null;
     await persist();
     return "terminal";
+  }
+  if (background.length || attempt.backgroundWait) {
+    const host = await ports.conversationHostProcess?.(conversationId);
+    if (!current() || durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
+    if (background.length && (host?.state === "alive" || attempt.backgroundWait && host?.state !== "gone")) {
+      if (await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist, background) !== "none") return true;
+    }
+    if (attempt.backgroundWait) {
+      if (!durable?.backgroundTasks && host?.state !== "gone") {
+        if (unixMs(ports.now()) < unixMs(attempt.backgroundWait.until)) return true;
+        return parkRestore("background work could not be verified before its deadline");
+      }
+      delete attempt.backgroundWait;
+      pipeline.stateDetail = null;
+      recovery.deadline = new Date(unixMs(ports.now()) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
+      await persist();
+      if (!current()) return true;
+    }
   }
   // A real running turn keeps working. Idle/dead runtime evidence also covers
   // the busy transcript Claude leaves after its synthetic no-response record.
@@ -9909,6 +10008,9 @@ async function continueRestoredClaudeStage(
     try { return await ports.conversationOperatorStopped(conversationId, since, ignored); }
     catch { return true; }
   };
+  // The queue repeats admission inside its delivery lock. Persist a newly
+  // observed wait only once control returns to this tick.
+  let lateWork: { evidence: StageTurnEvidence; tasks: RunningBackgroundTask[] } | undefined;
   const continuationAllowed = async () => {
     if (!current() || await operatorStopped()) return false;
     const latest = await read();
@@ -9922,6 +10024,11 @@ async function continueRestoredClaudeStage(
     if (latestFinal && "verdict" in latestFinal) return false;
     const latestProvider = latest.turn === "terminal" && latest.terminalProviderMessage;
     if (latestProvider && classifyProviderCondition("claude", latestProvider.errorClass, latestProvider.text).kind !== "turn_cut") return false;
+    const { awaited } = await stageBackgroundWork(attempt, latest.backgroundTasks, ports);
+    if (awaited.length) {
+      if (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true) lateWork = { evidence: latest, tasks: awaited };
+      return false;
+    }
     const latestInterrupted = await ports.conversationTurnInterrupted?.(conversationId);
     if (!current()) return false;
     const latestActive = await ports.conversationAgentActive(conversationId);
@@ -9940,20 +10047,25 @@ async function continueRestoredClaudeStage(
       && !stageAccountBlocked(pipeline, attempt, ports);
   };
   let refusal = "continuation was refused";
+  let accepted = false;
   try {
-    if (!await continuationAllowed()) return true;
-    const accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
-      clientMessageId: recovery.clientMessageId, text: restoreContinuationText(pipeline, attempt, recovery), policy: "queue", continuationAllowed,
-      onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
-      ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
-    if (!current()) return true;
-    if (accepted) recovery.acceptedAt = ports.now();
-    pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
-      : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
+    if (await continuationAllowed()) {
+      accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
+        clientMessageId: recovery.clientMessageId, text: restoreContinuationText(pipeline, attempt, recovery), policy: "queue", continuationAllowed,
+        onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
+        ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
+    } else if (!lateWork) return true;
   } catch (error) {
-    if (!current()) return true;
-    pipeline.stateDetail = `Claude restart continuation is pending: ${redactBounded(String(error), 300)}`;
+    refusal = String(error);
   }
+  if (!current()) return true;
+  if (lateWork) {
+    await holdForBackgroundTasks(pipeline, attempt, lateWork.evidence, ports, persist, lateWork.tasks);
+    return true;
+  }
+  if (accepted) recovery.acceptedAt = ports.now();
+  pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
+    : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
   await persist();
   return true;
 }
@@ -10226,6 +10338,7 @@ async function holdForBackgroundTasks(
   durable: StageTurnEvidence | null,
   ports: PipelinePorts,
   persist: () => void | Promise<void>,
+  observed?: readonly RunningBackgroundTask[],
 ): Promise<"none" | "waiting" | "parked"> {
   const now = ports.now();
   /* A read that could not see the work cannot say it ended: a wait already
@@ -10233,7 +10346,7 @@ async function holdForBackgroundTasks(
   if (!durable?.backgroundTasks) {
     return attempt.backgroundWait && unixMs(now) < unixMs(attempt.backgroundWait.until) ? "waiting" : "none";
   }
-  const { live } = await stageBackgroundWork(attempt, durable.backgroundTasks, ports);
+  const live = observed ?? (await stageBackgroundWork(attempt, durable.backgroundTasks, ports)).live;
   if (live.length === 0) {
     if (durable.backgroundReportedAt && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt) {
       const detail = "waiting: background work has ended; waiting for the agent's next turn and stage_report";
@@ -11623,6 +11736,18 @@ function heldForCpuPressure(pipeline: Pipeline): boolean {
   return CPU_PRESSURE_DETAIL_PREFIXES.some((prefix) => pipeline.stateDetail?.startsWith(prefix));
 }
 
+function switchAccountAvailability(pipeline: Pipeline, attempt: PipelineStageAttempt, engine: FlowEngine,
+  model: string, serviceTier: string | null, ports: PipelinePorts) {
+  const tierAccounts = engine === "codex" && serviceTier ? listCodexAccounts() : [];
+  const offers = engine === "codex" && serviceTier ? tierOffers(tierAccounts, model, serviceTier) : null;
+  // A pool offering the tier does not prove the preferred account offers it.
+  const unavailableIds = [
+    ...usageLimitsOn(attempt, engine).filter(item => !providerAccountRecovered(pipeline, { ...attempt, effectiveRole: { ...attempt.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
+    ...(offers?.lacking ?? []),
+  ];
+  return { tierAccounts, offers, unavailableIds };
+}
+
 /** Runtime controls and handoff setup run without the shared collection lease.
  * A kernel lock owns one switch executor; each dispatch and checkpoint checks
  * the live attempt and control fence, so pause/close can withdraw its permit. */
@@ -11785,7 +11910,22 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
         }
         continue;
       }
-      const dispatchCheckpoint = async (account = record.rollback ? record.from : record.to) => {
+      const refreshHandoff = () => {
+        if (record.mode !== "handoff" || record.rollback || record.launch?.launchId) return;
+        const { engine, model, serviceTier } = record.to;
+        const requestedId = stage.account ?? null;
+        if (!model) throw new Error("runtime switch requires a target model");
+        const { offers, unavailableIds } = switchAccountAvailability(pipeline, attempt, engine, model, serviceTier, ports);
+        const selection = ports.resolveProjectSpawn?.(engine, { project: pipeline.project, model, requestedId, unavailableIds });
+        const id = selection ? selection.kind === "available" ? selection.account.accountId : null : requestedId ?? record.to.accountId;
+        if (!id || requestedId && id !== requestedId || unavailableIds.includes(id) || offers && !offers.offering.includes(id))
+          throw new Error("no allowed target account is available");
+        record.to.accountId = id;
+        record.to.accountPinned = !!requestedId;
+        if (isFallbackAccount(ports, pipeline.project, engine, id)) record.to.accountFallback = true;
+        else delete record.to.accountFallback;
+      };
+      const dispatchCheckpoint = async (account = record.rollback ? record.from : record.to, dispatch = false) => {
         assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline);
         const ignored = record.mode === "handoff" ? [switchOperationKey(record, "stop"), switchOperationKey(record, "stop-launch")] : [];
         for (const conversationId of new Set([record.from.conversationId, attempt.conversationId].filter((id): id is string => !!id))) {
@@ -11802,6 +11942,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           parkRuntimeSwitch(pipeline, attempt, record, reason, ports.now());
           await checkpoint(); throw new RuntimeSwitchSuperseded();
         }
+        if (account === record.to && (dispatch || pool && !pool.includes(account.accountId!))) refreshHandoff();
         if (pool && (!account.accountId || !pool.includes(account.accountId))) {
           const subject = record.rollback || account === record.from ? "source account" : "target account";
           let reason = `runtime switch ${subject} is no longer allowed; stage continuation is fenced`;
@@ -11821,9 +11962,13 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
       };
       const outside: PipelinePorts = { ...ports,
         exec: async (...args) => { await dispatchCheckpoint(); return await ports.exec(...args); },
-        stopStageAgent: async (...args) => { await dispatchCheckpoint(); return await ports.stopStageAgent(...args); },
+        stopStageAgent: async (...args) => { await dispatchCheckpoint(undefined, true); return await ports.stopStageAgent(...args); },
         spawnAgent: async (input, onReserved, preparePrompt, admissionPhase) => {
-          await dispatchCheckpoint();
+          await dispatchCheckpoint(undefined, true);
+          if (!record.launch?.launchId) {
+            input.requestedAccountId = record.to.accountId;
+            input.accountChosenAutomatically = !record.to.accountPinned;
+          }
           return await ports.spawnAgent(input, async reservation => { await onReserved?.(reservation); await dispatchCheckpoint(); }, preparePrompt, admissionPhase);
         },
         ...(ports.recoverStagedLaunch ? { recoverStagedLaunch: async (launchId: string, eligible: () => boolean) => {
@@ -11906,6 +12051,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           record.phase = "superseded"; record.settledAt = ports.now(); record.outcome = "stage reported before the cut";
           await checkpoint(); continue;
         }
+        refreshHandoff();
       }
       await withPrivacyWorkerOwner(pipeline.id, stage.id, attempt.n, () => driveRuntimeSwitch(pipeline, stage, attempt, outside, checkpoint, async role => {
         const bound = attemptStage(stage, attempt);
@@ -14229,13 +14375,19 @@ async function tickRunStage(
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   if (restored === "terminal" && durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return;
-  const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
-  if (durable && durableTerminal) {
-    const fenced = parsePipelineStageVerdict(durable.message!.text);
-    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse, durable)
+  const lastSwitch = attempt.runtimeSwitches?.at(-1);
+  const boundaryEnd = durable?.turn === "terminal" && !durable.terminalProviderMessage
+    && lastSwitch?.inPlace && lastSwitch.phase === "committed" && lastSwitch.tierCut === "turn-ended"
+    && durable.completedAt !== undefined && durable.completedAt >= unixMs(lastSwitch.requestedAt)
+    ? durable.completedAt : undefined;
+  const verdictTime = durable?.message?.ts ?? boundaryEnd;
+  if (durable?.turn === "terminal" && verdictTime !== undefined && verdictTime > unixMs(attemptEvidenceFloor(attempt))) {
+    const prose = durable.message?.text ?? "";
+    const fenced = parsePipelineStageVerdict(prose);
+    const parsed = reportedStageVerdict(attempt, fenced, prose, durable.backgroundReportedAt, durable.reportProse, durable)
       ?? fenced;
     if (parsed && (!hostUnavailablePastGrace || "verdict" in parsed)) {
-      markVerdictRecoverySucceeded(attempt, ports.now(), durable.message!.ts);
+      markVerdictRecoverySucceeded(attempt, ports.now(), verdictTime);
       (await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist));
       return;
     }
@@ -14244,14 +14396,14 @@ async function tickRunStage(
       /* The turn ended and its verdict cannot be read. Before the recovery
          checks start spending, ask the agent that is still holding the context
          for the one thing only it can produce (#1756). */
-      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, durable.message!.ts, structuredActive, persist) === "asked") return;
+      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, verdictTime, structuredActive, persist) === "asked") return;
       if (!canSpendRecoveryCheck()) return;
       await recordVerdictRecoveryMiss(
         pipeline,
         attempt,
         ports,
-        stageVerdictMissReason(attempt, durable.message!.text),
-        durable.message!.ts,
+        stageVerdictMissReason(attempt, prose),
+        verdictTime,
       );
       return;
     }
@@ -16725,16 +16877,20 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
 }
 
 /** Only the admitted stage, checkout and delivery epoch may consume a result. */
-function remoteActionFence(pipeline: Pipeline, acceptedSha?: string): string {
+function remoteActionFence(pipeline: Pipeline, acceptedSha?: string, takeover = false): string {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  // Publication ownership may settle while the same worker files its report.
+  // An answer to a different decision, a new attempt or a changed verdict
+  // must still supersede the action.
+  const reporting = takeover && attempt?.state === "running" && (pipeline.state === "running" || parkedOnTakeover(pipeline));
   return crypto.createHash("sha256").update(JSON.stringify({
     state: pipeline.state, cursor: pipeline.cursor, stages: pipeline.stages,
     control: pipeline.controlGeneration,
     // A late needs_decision report can settle without changing attempt.state.
     // Recovery admitted for a transport park must not consume that verdict.
     attempt: attempt ? { n: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId, state: attempt.state, flowId: attempt.flowId,
-      activatedBy: attempt.activatedBy, verdict: attempt.verdict, report: attempt.report, completedAt: attempt.completedAt,
+      activatedBy: attempt.activatedBy, verdict: attempt.verdict, report: reporting ? undefined : attempt.report, completedAt: attempt.completedAt,
       reviewHeadSha: attempt.reviewHeadSha, expectedReviewHeadSha: attempt.expectedReviewHeadSha } : null,
     reviewPending: pipeline.reviewPending,
     head: pipeline.lastPassedCommit, branch: pipeline.branch, worktree: pipeline.worktreeDir,
@@ -16760,7 +16916,7 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
   attempt.output = attempt.acceptedSkipSha ? `Skipped by ${attribution}; accepted commit ${sha}.` : sha !== previousHead
     ? `Skipped by ${attribution}; current head ${shortId(sha)} was accepted as its result.`
     : `Skipped by ${attribution}.`;
-  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha) {
+  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha && !localOpeningRead(pipeline, stage, attempt)) {
     pipeline.state = "running";
     pipeline.pausedState = null;
     setCursorState(pipeline, stage.id, "committing");
@@ -16789,14 +16945,9 @@ function parkFailedTakeover(pipeline: Pipeline, superseded: boolean): void {
   if (action?.action !== "takeover" || !action.error) return;
   // A newer pause, close or decision remains authoritative. Its refusal is
   // still visible in the remote receipt, delivery journal and lifecycle event.
-  if (pipeline.state !== "provisioning" && pipeline.state !== "running" && pipeline.state !== "completed"
-    && !(pipeline.state === "needs_decision" && !superseded)) return;
-  const stage = completedComparisonPass(pipeline);
-  if (stage) {
-    pipeline.cursor = { stageId: stage, state: "committing", input: null, activatedBy: null };
-    pipeline.closedAt = null;
-  }
-  if (pipeline.state === "completed" && !stage) return;
+  // Keep completion intact so retries still require a closed owner.
+  if (pipeline.state !== "provisioning" && pipeline.state !== "running"
+    && !(parkedOnTakeover(pipeline) && !superseded)) return;
   parkPipelineState(pipeline, `publishing the passed stage: delivery takeover failed: ${action.error}`);
 }
 
@@ -16816,9 +16967,9 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
       await withPipelineMutation(async (pipelines, persist) => {
         const current = pipelines.find((pipeline) => pipeline.id === preview.id);
         if (!current || current.remoteAction?.id !== action.id || current.remoteAction.state !== "pending") return;
-        const superseded = remoteActionFence(current, action.acceptedSha) !== action.fence;
+        const superseded = remoteActionFence(current, action.acceptedSha, action.action === "takeover") !== action.fence;
         current.remoteAction = { ...action, state: "settled", settledAt: ports.now(), error: detail };
-        if (!superseded) current.stateDetail = detail;
+        if (!superseded && (action.action !== "takeover" || current.stateDetail === null)) current.stateDetail = detail;
         parkFailedTakeover(current, superseded);
         if (current.delivery) deliveryJournal(current, "recovery", `${action.action} remote verification refused: ${detail}`, action.actor?.kind === "agent" ? action.actor.conversationId : null);
         await persist();
@@ -16830,7 +16981,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
     const settlementFence = action.fence;
     const matches = (pipeline: Pipeline | null) => pipeline?.remoteAction?.id === action.id
       && pipeline.remoteAction.state === "pending" && pipeline.remoteAction.acceptedSha === action.acceptedSha
-      && remoteActionFence(pipeline, action.acceptedSha) === settlementFence;
+      && remoteActionFence(pipeline, action.acceptedSha, action.action === "takeover") === settlementFence;
     const budgetRefusal = (pipeline: Pipeline | null) => {
       if (!pipeline || (action.action !== "retry-stage" && action.action !== "skip-stage")) return null;
       const proactive = proactivePipelineExecutionError(pipeline, "prepare");
@@ -20710,6 +20861,7 @@ async function applyPipelinePatch(
       const pipeline = pipelines.find((item) => item.id === id);
       if (!pipeline) return { error: "pipeline not found", status: 404 };
       if (legacyAction(pipeline)) return STAGE_RETIREMENT;
+      if (provisioningOwnsDelivery(pipeline)) return { error: "Wait for checkout provisioning before taking over delivery", status: 409 };
       if (pipeline.remoteAction?.state === "pending") {
         const pending = pipeline.remoteAction;
         const sameActor = JSON.stringify(pending.actor) === JSON.stringify(actor);
@@ -20721,9 +20873,9 @@ async function applyPipelinePatch(
         return { pipeline };
       }
       pipeline.remoteAction = { id: crypto.randomUUID(), action: "takeover", state: "pending",
-        fence: remoteActionFence(pipeline), at: ports.now(), actor,
+        fence: remoteActionFence(pipeline, undefined, true), at: ports.now(), actor,
         takeover: { expectedOwner: req.expectedOwner!, expectedEpoch: req.expectedEpoch!, reason: req.reason! } };
-      if (pipeline.stateDetail === null) pipeline.stateDetail = "delivery takeover accepted; remote reconciliation pending";
+      if (pipeline.state !== "needs_decision" && pipeline.stateDetail === null) pipeline.stateDetail = "delivery takeover accepted; remote reconciliation pending";
       if (pipeline.delivery) deliveryJournal(pipeline, "recovery", "takeover accepted; remote reconciliation pending", actor?.kind === "agent" ? actor.conversationId : null);
       await persist();
       requestPipelineTick();
@@ -20802,6 +20954,17 @@ async function applyPipelinePatch(
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+    if (pipeline.state === "completed" && pipeline.delivery && req.acceptedSha === undefined && !legacyAction(pipeline)
+      && !pipeline.publicationRetryGate?.after && !req.publicationRetryChallenge) {
+      const expected = remoteActionFence(pipeline);
+      const result = await takeoverPipelineDelivery(id, id, pipeline.delivery.epoch, "Recover an unpublished terminal pass",
+        actor?.kind === "agent" ? actor.conversationId : null, candidate => {
+          assertAuthority?.();
+          return candidate.state === "completed" && candidate.remoteAction?.state !== "pending" && remoteActionFence(candidate) === expected;
+        });
+      if (result.pipeline) requestPipelineTick();
+      return result;
+    }
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
     if (pipeline.publicationRetryGate?.after) {
@@ -20945,6 +21108,9 @@ async function applyPipelinePatch(
       if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
       if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
       if (current.state === "closed" || current.closedAt || current.hiddenAt) return { error: "a closed lane cannot publish", status: 409 };
+      if (untouchedPrBase(current, req.acceptedSha === undefined ? current.lastPassedCommit : accepted)) {
+        return { error: "The lane still holds its integration base. Publish after the first writer commits.", status: 409 };
+      }
       if ((moved || req.acceptedSha !== undefined) && (remoteActionFence(current) !== publicationFence || passedPublicationEvidence(current) !== publicationEvidence)) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
       }
@@ -21757,14 +21923,17 @@ async function applyPipelinePatch(
       }
       const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
       if (elsewhere) return elsewhere;
-      if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision" && pipeline.provisioningJob?.status === "parked") {
+      if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision"
+        && (pipeline.provisioningJob?.status === "parked" || parkedOnTakeover(pipeline) && provisioningOwnsDelivery(pipeline))) {
         const job = pipeline.provisioningJob;
         pipeline.state = "provisioning";
         pipeline.pausedState = null;
         pipeline.stateDetail = PIPELINE_BASE_UNRESOLVED_DETAIL;
-        pipeline.provisioningJob = { ...job, status: "waiting", retryAt: undefined, cacheWaitSince: undefined, cacheMetadataRemainingMs: undefined, legacyWaitSince: undefined };
-        if (job.admittedAdd) delete pipeline.provisioningJob.admittedAdd?.previousWait;
-        else delete pipeline.provisioningWait;
+        if (job?.status === "parked") {
+          pipeline.provisioningJob = { ...job, status: "waiting", retryAt: undefined, cacheWaitSince: undefined, cacheMetadataRemainingMs: undefined, legacyWaitSince: undefined };
+          if (job.admittedAdd) delete pipeline.provisioningJob.admittedAdd?.previousWait;
+          else delete pipeline.provisioningWait;
+        }
         await persist();
         requestPipelineTick();
         return { pipeline };
@@ -22784,13 +22953,7 @@ async function applyPipelinePatch(
         if (!model || !effort) return { error: "apply now requires a resolved model and effort; select them explicitly", status: 400 };
         const preferredId = generation?.accountId ?? null;
         const serviceTier = turboTierOnly && req.serviceTier === null ? null : target.effectiveRole.serviceTier ?? null;
-        const tierAccounts = engine === "codex" && serviceTier ? listCodexAccounts() : [];
-        const offers = engine === "codex" && serviceTier ? tierOffers(tierAccounts, model, serviceTier) : null;
-        // A pool offering the tier does not prove the preferred account offers it.
-        const unavailableIds = [
-          ...usageLimitsOn(live, engine).filter(item => !providerAccountRecovered(pipeline, { ...live, effectiveRole: { ...live.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
-          ...(offers?.lacking ?? []),
-        ];
+        const { tierAccounts, offers, unavailableIds } = switchAccountAvailability(pipeline, live, engine, model, serviceTier, ports);
         let migrationTarget: AccountContext | undefined;
         let accountId = turboTierOnly && req.applyNowCut === "none"
           ? preferredId

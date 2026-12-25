@@ -250,3 +250,33 @@ test("forge indexes page tied orders, include hidden custody and drop withdrawn 
     }
   } finally { db.close(); }
 });
+
+test("settled closes keep each surviving host scheduled until its last reference clears", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "survivor-index-"));
+  const file = path.join(dir, "state.sqlite");
+  const target = { stageId: "build", attempt: 2, conversationId: "held-host" };
+  const closed = { id: "closed-lane", state: "closed", runs: [], closeTeardown: { phase: "settled" },
+    closeReport: { unconfirmed: [], pending: [], stillRunning: [target] } };
+  const options = { collection: "pipelines", schemaVersion: 1, busyMessage: "busy", key: (row: typeof closed) => row.id,
+    decode: (raw: unknown) => raw as typeof closed, clone: (row: typeof closed) => structuredClone(row) };
+  try {
+    initializeStateCollections(file, [{ ...options, migrationId: "survivor", loadRecords: () => [] }]);
+    const store = new SqliteStateCollection(file, options);
+    const db = new Database(file);
+    try {
+      const queued = () => db.query<PipelineTickWork, []>("SELECT * FROM pipeline_tick_work").all();
+      const refs = () => db.query("SELECT stageId,n FROM pipeline_attempt_refs").all();
+      store.boundedPatch(1, tx => tx.put(closed));
+      // Legacy writers marked the close inactive despite the outstanding host.
+      db.exec("UPDATE state_rows SET controller_active=0 WHERE collection='pipelines'");
+      expect(queued()).toHaveLength(1);
+      expect(refs()).toEqual([{ stageId: "build", n: 2 }]);
+      await store.acknowledgePipelineTick(queued()[0]!, 0, 100);
+      expect(queued()).toHaveLength(1);
+      db.exec("UPDATE state_rows SET value_json=json_set(value_json,'$.closeReport.stillRunning',json('[]')) WHERE collection='pipelines'");
+      expect(refs()).toEqual([]);
+      for (const work of queued()) await store.acknowledgePipelineTick(work, 0, 200);
+      expect(queued()).toEqual([]);
+    } finally { db.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

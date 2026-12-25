@@ -70,7 +70,7 @@ function fixture() {
     updatedAt: at, setBy: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null });
   adapter.ports.observe = async () => ({
     policy: { ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] },
-    repoDir: process.cwd(), src: "seat", recoveryForPipeline: parent.id,
+    repoDir: process.cwd(), src: "seat", captureSeal: "llv-readme-test:" + "a".repeat(64), recoveryForPipeline: parent.id,
     recovery: child.merge?.state === "merged" && child.merge.mergeCommit && child.merge.prNumber
       ? { commit: child.merge.mergeCommit, pr: child.merge.prNumber, cut: brief.cut } : null,
   });
@@ -243,7 +243,7 @@ test("production observer and controller recover the closed preparation at its r
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
     observedRecovery.push(observed?.recovery ?? null);
-    return observed && { ...observed, policy: { ...observed.policy, enabled: true, tickEnabled: true, mergeEnabled: true,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, enabled: true, tickEnabled: true, mergeEnabled: true,
       checks: "green", tools: [],
       deployments: [{ revision: oldCut, at: Date.parse(at) - 8 * 3_600_000 }, { revision: newerCut, at: Date.parse(at) - 7 * 3_600_000 }],
       isAncestor: async (ancestor: string, descendant: string) => ancestor === descendant || ancestor === oldCut && descendant === newerCut } };
@@ -435,7 +435,7 @@ test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", 
       if (scenario === "proof-withdrawn") fs.writeFileSync(result.pullRequestsFile, "[]");
       if (scenario === "engine-receipt-forge-unavailable") fs.unlinkSync(result.pullRequestsFile);
     }
-    return observed && { ...observed,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64),
       policy: { ...observed.policy, ...(scenario.startsWith("engine-receipt") ? { minChanges: 0, minGapHours: 0,
         lastTag: { ...observed.policy.lastTag, at: Date.parse(at) - 24 * 3_600_000 } } : {}),
       tickEnabled: true, mergeEnabled: true,
@@ -505,7 +505,7 @@ if [ "$offset" = 1 ]; then set -- --no-replace-objects "$@"; fi
 PATH='${gitPath}' exec git "$@"
 `, { mode: 0o700 });
     }
-    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
       minGapHours: 0, lastTag: { ...observed.policy.lastTag, at: 0 }, deployments: [{ revision: h.cut, at: 0 }] } };
   };
   const admitted: { request: CreatePipelineRequest; key: string }[] = [];
@@ -570,7 +570,7 @@ test.each(["suffixed-title", "engine-receipt"])("reverting the main version duri
       await h.git("revert", "--no-edit", h.integrated);
       reverted = true;
     }
-    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
   };
   result.ports.create = async () => { throw new Error("unexpected publisher"); };
   expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-version-reverted");
@@ -636,7 +636,7 @@ test("a tag arriving during the engine handoff keeps the saved claim pending unt
       await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
       manifest = null;
     }
-    return observed;
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64) };
   };
   result.ports.create = async () => { throw new Error("unexpected publisher"); };
   expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-in-flight");
@@ -677,7 +677,7 @@ test("a superseded preparation stays terminal after history rolls over and the w
     let ports;
     const spy = spyOn(run, "productionReleaseController").mockImplementation(value => { ports = value; return {}; });
     releaseControllerForSources({ now: () => Date.parse(${JSON.stringify(at)}), pipelines: () => [preparation], archivedPipelines: () => [],
-      settings: () => ({}), seatFor: () => ({ active: { conversationId: "seat" } }),
+      settings: () => (${JSON.stringify(defaultSeatTickSettings(project))}), seatFor: () => ({ active: { conversationId: "seat" } }),
       registry: () => ({ conversation: () => ({ generations: [{ path: "fixture-seat" }] }) }) });
     spy.mockRestore();
     console.log(JSON.stringify((await ports.observe(${JSON.stringify(project)})).policy.live));
@@ -739,7 +739,7 @@ test("a lost successor handoff receipt recovers one real publish lane across pro
     spy.mockRestore();
     ports.supersedingTag = async () => null;
     ports.observe = async()=>({policy:{...${JSON.stringify({ ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] })},isAncestor:()=>true},
-      repoDir:process.cwd(),src:"seat",recoveryForPipeline:rows[0].id,
+      repoDir:process.cwd(),src:"seat",captureSeal: "llv-readme-test:" + "a".repeat(64), recoveryForPipeline:rows[0].id,
       recovery:{commit:${JSON.stringify(head)},pr:7,cut:${JSON.stringify(brief.cut)}}});
     const enginePorts = {roleLookup:pipelineRoleLookup,projectForCwd:()=>project,sourcePathAllowed:()=>true,conversationIdForPath:()=>"creator",now:()=>at,
       preflightRepo:async()=>({ok:true,repoDir:process.cwd(),gitCommonDir:process.cwd()+"/.git",worktreeParent:process.cwd()}),

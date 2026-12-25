@@ -3388,3 +3388,67 @@ test("in-place applies only to a tier-only change; a model change still forks", 
   const other = await inPlaceHarness();
   expect((await other.request({ model: "gpt-6-astra", applyNowCut: "none" })).status).toBe(400);
 });
+
+test.each(["current", "older", "open"] as const)("empty Codex turn at a tier boundary (%s)", async mode => {
+  const h = await inPlaceHarness();
+  const file = path.join(process.env.LLV_STATE_DIR!, "empty-" + mode + ".jsonl");
+  const { durableStageTurnEvidence } = await import("./durableEvidence");
+  const start = h.wallClock();
+  const event = (ms: number, type: string, extra = {}) => ({
+    type: "event_msg", timestamp: new Date(start + ms).toISOString(), payload: { type, ...extra },
+  });
+  const events = [
+    event(100, "task_started"),
+    event(200, "agent_message", { message: 'Previous work\n```json\n{"status":"pass"}\n```' }),
+    event(300, "task_complete"),
+    event(400, "task_started"),
+  ];
+  h.advance(1000);
+  h.answer("armed");
+  await h.request({ applyNowCut: "boundary" });
+  await tickPipelines([], h.ports);
+  h.advance(3000);
+  const completed = mode === "older" ? 500 : 2000;
+  if (mode !== "open") events.push(event(completed, "task_complete"));
+  events.push(event(3000, "token_count"));
+  fs.writeFileSync(file, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+  const evidence = await durableStageTurnEvidence("codex", file, new Date(start).toISOString());
+  expect(evidence?.message).toBeNull();
+  h.setTurn(evidence!);
+  h.ports.conversationAgentActive = async () => null;
+  h.cutState("turn-ended");
+  for (let i = 0; i < 3; i++) await tickPipelines([], h.ports);
+  const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  expect(attempt.state).toBe("running");
+  expect(attempt.verdictRequest?.messageTs).toBe(mode === "current" ? start + completed : undefined);
+  expect(h.continuations).toHaveLength(mode === "current" ? 1 : 0);
+});
+
+test.each(["before cut", "during stop", "pin"])("pending handoff refreshes the account (%s)", async edit => {
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  let primary = "exhausted";
+  h.ports.allowedAccountIds = (_, engine) => engine === "codex" ? [primary, "fallback"] : ["default"];
+  h.ports.fallbackAccountIds = () => ["fallback"];
+  h.ports.resolveProjectSpawn = (_, request) => ({ kind: "available",
+    account: switchAccount("codex", request.requestedId ?? (primary === "exhausted" ? "fallback" : primary)) });
+  const result = await patchPipeline(lane.id, { action: "override-stage", stageId: "plan", engine: "codex",
+    model: "gpt-6.1-sol", effort: "high", account: null, applyNow: true }, h.ports, { kind: "operator" });
+  expect(result.runtimeSwitch?.to).toMatchObject({ accountId: "fallback", accountFallback: true });
+  if (edit === "during stop") {
+    h.ports.stopStageAgent = async () => {
+      primary = "replacement";
+      return { outcome: "not-running" };
+    };
+  } else {
+    primary = "replacement";
+    if (edit === "pin") expect((await patchPipeline(lane.id, { action: "override-stage", stageId: "plan",
+      account: primary }, h.ports, { kind: "operator" })).error).toBeUndefined();
+  }
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(h.spawnInputs[1]?.requestedAccountId).toBe(primary);
+  const record = loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]!;
+  expect(record).toMatchObject({ phase: "committed", to: { accountId: primary, accountPinned: edit === "pin" } });
+  expect(record.to.accountFallback).toBeUndefined();
+});

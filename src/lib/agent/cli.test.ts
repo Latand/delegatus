@@ -922,7 +922,8 @@ test("allowSubagents retains process cleanup on managed Claude fresh and resumed
   for (const profile of [settings, resumedSettings]) {
     expect(profile.hooks.PreToolUse).toEqual([{ matcher: "Bash", hooks: [{
       type: "command", command: expect.stringContaining("LLV_MANAGED_PROCESS_CLEANUP_DENY=1 "),
-    }] }]);
+    }] }, { matcher: "Edit|Write|MultiEdit|NotebookEdit", hooks: [{ type: "command",
+      command: expect.stringContaining("LLV_MANAGED_PROCESS_CLEANUP_DENY=1 ") }] }]);
   }
 });
 

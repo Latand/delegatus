@@ -3,7 +3,7 @@ import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
 import type { ConfirmedSendEvidence } from "./confirmedSend";
 import { SEND_SETTLEMENT_WINDOW_MS } from "./sendSettlement";
-import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR, DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, INJECTION_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import { withHostStopOrigin } from "./hostExit";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { composeBatch, type InboxMember } from "./inboxBatch";
@@ -736,8 +736,7 @@ function successfulKillBoundary(effect: StructuredDeliveryEffect): SuccessfulKil
  * it is the difference between telling a caller a resend is safe and telling
  * them to verify the recipient first.
  */
-export const DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR =
-  "delivery was started by an earlier executor; whether it reached the recipient is unverified";
+export { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR };
 /**
  * The four reasons a native injection ends with (#1560), kept as constants
  * because the composer, the receipt projection and the MCP surface all have to

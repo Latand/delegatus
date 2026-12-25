@@ -633,13 +633,25 @@ function publishFixture() {
   const ports: ReleasePorts = { now: () => policy.now, settings: () => setting, taskDone: () => true, supersedingTag: async () => null,
     observe: async (_project, cut) => {
       const lane = lanes.release;
-      return { policy, repoDir: "repo", src: "seat", recoveryForPipeline: "release",
+      return { policy, repoDir: "repo", src: "seat", captureSeal: "llv-readme-test:" + "a".repeat(64), recoveryForPipeline: "release",
         recovery: cut && lane?.merged && lane.mergeCommit && lane.pr ? { commit: lane.mergeCommit, pr: lane.pr, cut } : null };
     },
     task: () => { throw new Error("must reuse task"); }, pipeline: id => lanes[id],
     create: async (request, key) => { requests.push({ request, key }); return "publish"; } };
   return { project, policy, commit, requests, ports, lanes, setting };
 }
+
+test("a missing capture retries observation before freezing the publisher request", async () => {
+  const h = publishFixture();
+  const observe = h.ports.observe;
+  h.ports.observe = async (...args) => ({ ...(await observe(...args))!, captureSeal: undefined });
+  expect(await productionReleaseController(h.ports).reconcile(h.project)).toContain("awaiting verified");
+  expect(h.requests).toHaveLength(0);
+  h.ports.observe = observe;
+  await productionReleaseController(h.ports).reconcile(h.project);
+  expect(h.requests).toHaveLength(1);
+  expect(readReleaseProject(h.project).live?.verifiedCapture?.commit).toBe(h.commit);
+});
 
 test("a merged release hands off once, keeps its task and settles only after publication", async () => {
   const h = publishFixture();
@@ -729,7 +741,7 @@ test("a merged matching release PR recovers an untagged main version through pub
   const setting = { enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12,
     updatedAt: "2026-10-12T00:00:00Z", setBy: { kind: "gateway" as const, project, conversationId: null, seatEpoch: null }, why: null };
   const ports: ReleasePorts = { now: () => policy.now, settings: () => setting, taskDone: () => false, supersedingTag: async () => null,
-    observe: async () => ({ policy, repoDir: "repo", src: "seat", recovery: { commit, pr, cut: "one" } }),
+    observe: async () => ({ policy, repoDir: "repo", src: "seat", captureSeal: "llv-readme-test:" + "a".repeat(64), recovery: { commit, pr, cut: "one" } }),
     task: (_project, run) => { expect(run.trigger).toBe("recovery"); return "recovery-task"; }, pipeline: () => null,
     create: async request => { creates++; expect(request.baseRef).toBe(commit); expect(request.finishesTask).toBe(true);
       expect(request.stages.map(stage => stage.id)).toEqual(["review", "publish"]);
@@ -781,7 +793,7 @@ test("a recovery claim retires when merged PR evidence changes during admission"
   const ports: ReleasePorts = { now: () => policy.now,
     settings: () => ({ enabled: true, askBeforePublish: true, minChanges: 30, minGapHours: 12, updatedAt: "2026-10-12T00:00:00Z",
       setBy: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null }),
-    observe: async () => ({ policy, repoDir: "repo", src: "seat", recovery: ++observations === 1 ? { commit, pr, cut: "one" } : null }),
+    observe: async () => ({ policy, repoDir: "repo", src: "seat", captureSeal: "llv-readme-test:" + "a".repeat(64), recovery: ++observations === 1 ? { commit, pr, cut: "one" } : null }),
     taskDone: () => false, supersedingTag: async () => null, task: () => "recovery-task", pipeline: () => null,
     create: async () => { creates++; return "unexpected"; } };
   const input = { project, seat: { conversationId: "seat", seatEpoch: 1 },
@@ -962,17 +974,37 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     "docs/media/readme/provenance.json", "existing.ts", "feature.ts", "package.json",
     "scripts/capture-readme-media.ts", "scripts/readme-demo-state.ts",
   ]);
-  const { readmeProvenance } = await import("../../../scripts/release-verify");
+  const { verifyCapturedTree } = await import("../../../scripts/release-verify");
+  const { approvedReadmeCapture } = await import("./production");
+  const capture = lane.runs.find(run => run.stageId === "capture")!;
+  const recapture = lane.runs.find(run => run.stageId === "shots-fix")!;
+  expect(await approvedReadmeCapture(root, lane, merged!, directory)).toBeUndefined();
+  const proof = { head: reviewed, uncommitted: [] as string[] };
+  const passed = { state: "passed", report: { provenance: proof } };
+  capture.attempts.push(passed as never);
+  expect(await approvedReadmeCapture(root, lane, cut, directory)).toBeUndefined();
+  expect(await approvedReadmeCapture(root, lane, merged!, path.join(directory, "absent"))).toBeUndefined();
+  const seal = await approvedReadmeCapture(root, lane, merged!, directory);
+  expect(seal).toMatch(/^llv-readme-sample:[a-f0-9]{64}$/);
+  recapture.attempts.push({ state: "failed" } as never);
+  expect(await approvedReadmeCapture(root, lane, merged!, directory)).toBeUndefined();
+  recapture.attempts.push(passed as never);
+  proof.uncommitted.push("docs/media/readme/frame-0.svg");
+  expect(await approvedReadmeCapture(root, lane, merged!, directory)).toBeUndefined();
+  proof.uncommitted.length = 0;
+  expect(await approvedReadmeCapture(root, lane, merged!, directory)).toBe(seal);
   const ports = { now: () => 0, wait: async () => {}, registry: async () => null,
     readFileAt: async (revision: string, file: string) => execFileSync("git", ["show", `${revision}:${file}`], { cwd: root, env }),
-    provenance: (inputs?: { generatorSha256: string; seedSha256: string }) => readmeProvenance(root, inputs, directory),
+    provenance: (inputs: { generatorSha256: string; seedSha256: string }, revision: string, approved?: string) =>
+      verifyCapturedTree(root, revision, inputs, approved, directory),
     command: async (file: string, args: string[]) => {
       if (file === "git") return git(...args);
       expect(args.slice(0, 3)).toEqual(["pr", "view", "7"]);
       return JSON.stringify({ state: "MERGED", baseRefName: "main", headRefOid: reviewed, mergeCommit: { oid: merged } });
     } };
   expect(await verifyRelease("v1.1.0", cut, ports)).toEqual({ errors: ["release preflight requires --pr with the merged release PR number"] });
-  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber));
+  expect((await verifyRelease("v1.1.0", cut, ports, "7")).errors.length).toBeGreaterThan(0);
+  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber), seal);
   expect(result.errors).toEqual([]);
   expect(result.nextStep).toBe("create-and-push");
   expect(git("tag", "--list", "v1.1.0")).toBe("");
@@ -985,4 +1017,33 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     .toContain("main advances after cut (#81)");
   expect((await changesSinceRelease(root, "v1.0.0", merged!, undefined, tag.boundary)).map(change => change.subject))
     .toContain("main advances after review (#82)");
+});
+
+test.each([false, true])("legacy publisher restores capture proof across restart (bound %s)", async bound => {
+  const h = publishFixture();
+  await productionReleaseController(h.ports).reconcile(h.project);
+  const original = h.requests.pop()!;
+  for (const stage of original.request.stages) stage.prompt = stage.prompt?.replace(/ --capture-seal \S+/g, "");
+  mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, request: original.request, verifiedCapture: undefined,
+    pipelineId: bound ? "publish" : null } }));
+  const observe = h.ports.observe;
+  const reconcile = () => productionReleaseController(h.ports).reconcile(h.project);
+  h.ports.observe = async (...args) => ({ ...(await observe(...args))!, captureSeal: undefined });
+  await reconcile();
+  expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+  expect(h.requests).toHaveLength(0);
+  h.ports.observe = async (...args) => ({ ...(await observe(...args))!, recoveryForPipeline: "other" });
+  if (bound) {
+    await reconcile();
+    expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+    h.ports.observe = async (...args) => ({ ...(await observe(...args))!,
+      recovery: { commit: "c".repeat(40), pr: 7, cut: "one" } });
+    await reconcile();
+    expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+  }
+  h.ports.observe = observe;
+  await reconcile();
+  await reconcile();
+  expect(readReleaseProject(h.project).live?.verifiedCapture).toEqual({ commit: h.commit, seal: "llv-readme-test:" + "a".repeat(64) });
+  expect(h.requests).toEqual(bound ? [] : [original]);
 });

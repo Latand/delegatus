@@ -1,5 +1,5 @@
-import { liveRootSession, type RootSessionSource } from "@/lib/root/adopt";
-import { agentRegistry } from "@/lib/agent/registry";
+import { liveRootSession } from "@/lib/root/adopt";
+import { agentRegistry, readRegistryRoot } from "@/lib/agent/registry";
 import { structuredDeliveryHostForConversation } from "@/lib/runtime/structuredDeliveryController";
 
 /**
@@ -88,12 +88,7 @@ const projectionHost = globalThis as typeof globalThis & {
 function productionSources(): BridgeGatewaySources {
   return {
     rootConversationId: () => {
-      const snapshot = agentRegistry().readOnlySnapshot();
-      const source: RootSessionSource = {
-        conversations: Object.values(snapshot.conversations),
-        configuredRootId: process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null,
-      };
-      return liveRootSession(source)?.conversationId ?? null;
+      return readRegistryRoot(agentRegistry(), process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null, liveRootSession)?.conversationId ?? null;
     },
     liveRealtimeSessionId: (conversationId) => {
       const host = structuredDeliveryHostForConversation(conversationId) as

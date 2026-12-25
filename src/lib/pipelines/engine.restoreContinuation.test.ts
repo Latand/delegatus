@@ -85,7 +85,7 @@ function restoreStageTranscript(h: ReturnType<typeof harness>, f: Awaited<Return
   };
 }
 
-async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt, surviving = false) {
+async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStage>>, cutAt = r.cutAt, surviving = false, queued?: boolean) {
   const probe = path.join(path.dirname(r.f.transcriptPath), "restore-probe.ts");
   const moduleUrl = (file: string) => new URL(file, import.meta.url).href;
   fs.writeFileSync(probe, `
@@ -111,7 +111,9 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
       conversationAgentActive: async () => surviving ? false : null, conversationTurnInterrupted: async () => surviving ? "dead" : "idle",
       conversationRestartCutHeld: () => false, conversationInterruption: () => null,
       conversationRestartCut: () => ({recordedAt: ${JSON.stringify(cutAt)}}),
-      conversationOperatorStopped: async () => false, conversationDeliveryOutstanding: () => false,
+      conversationOperatorStopped: async () => false, conversationDeliveryOutstanding: () => ${!!queued},
+      ...(${queued !== undefined} ? { conversationHostProcess: async () => ({ state: "alive", pid: ${r.f.hostPid} }),
+        conversationHostLaunchedAt: () => undefined } : {}),
       conversationDeliveryCompleted: () => true,
       durableTurnEvidence: durableStageTurnEvidence,
       resumeSeveredTurn: async input => {
@@ -122,7 +124,7 @@ async function tickFromFreshController(r: Awaited<ReturnType<typeof restoredStag
     };
     await tickPipelines([], ports);
     const current = loadPipelines()[0];
-    console.log(JSON.stringify({keys, state: current.state, recovery: current.runs[0].attempts[0].restoreContinuation}));
+    console.log(JSON.stringify({keys, state: current.state, backgroundWait: current.runs[0].attempts[0].backgroundWait, recovery: current.runs[0].attempts[0].restoreContinuation}));
     await (await import(${JSON.stringify(moduleUrl("../links/taskPageWorker.ts"))})).shutdownTaskPageWorker();
   `);
   const child = spawn(process.execPath, [probe, r.ports.now()], { env: { ...process.env, LLV_STRUCTURED_HOSTS: "0" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -1362,3 +1364,100 @@ test.each(["its own reservation", "another delivery"] as const)
     }
   } finally { journal.close(); await r.f.end(); }
 });
+
+test.each(["grace", "refused"] as const)("a quiet restart survivor schedules the next stop check after %s", async state => {
+  const r = await restoredStage();
+  try {
+    r.advance(65 * 60_000);
+    r.ports.conversationRestartSurvivor = () => true;
+    const delays: number[] = [];
+    r.ports.scheduleTick = ms => { if (ms !== undefined) delays.push(ms); };
+    r.ports.stopOrphanedStageHost = async () => ({ state, until: Date.parse(r.ports.now()) + 17_000, detail: "still in flight" });
+    for (let pass = 0; pass < 2; pass++) {
+      delays.length = 0;
+      await tickPipelines([], r.ports);
+      expect(delays.filter(delay => delay === 17_000)).toEqual([17_000]);
+      expect(loadPipelines()[0]!.state).toBe("running");
+      expect(r.sends).toHaveLength(0);
+    }
+  } finally { await r.f.end(); }
+});
+
+test.each([[true, false, true], [false, false, true], [true, true, true], [false, true, true],
+  [false, false, false], [false, true, false]])(
+  "ordinary background work across restart (queued %s, finishes %s, end turn %s)", async (queued, finishes, ended) =>
+    checkBackgroundWait(queued ? "queued" : "initial", finishes, ended));
+
+for (const ended of [false, true]) {
+  for (const finishes of [false, true]) {
+    test(`late background command at queue admission (end turn ${ended}, finishes ${finishes})`, async () =>
+      checkBackgroundWait("admission", finishes, ended));
+  }
+}
+
+test("late background command at continuation preflight", async () => checkBackgroundWait("preflight", true, false));
+
+async function checkBackgroundWait(timing: "initial" | "queued" | "preflight" | "admission", finishes: boolean, ended: boolean) {
+  const queued = timing === "queued";
+  const r = await restoredStage();
+  try {
+    if (queued) {
+      await tickPipelines([], r.ports);
+      r.setOutstanding(true);
+    }
+    r.ports.conversationHostProcess = async () => ({ state: "alive", pid: r.f.hostPid });
+    const timestamp = new Date(Date.parse(r.cutAt) - 1000).toISOString();
+    r.records.splice(2);
+    const startCommand = () => {
+      r.records.push({ type: "user", timestamp, toolUseResult: { backgroundTaskId: "background-command" },
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "background-command", content: "Command running in background" }] } });
+      if (ended) r.records.push({ type: "assistant", timestamp, message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+        content: [{ type: "text", text: "Waiting for results." }] } });
+      r.write();
+    };
+    let admissions = 0;
+    if (timing === "preflight") {
+      r.write();
+      let reads = 0;
+      r.ports.durableTurnEvidence = async (...args) => {
+        if (++reads === 2) startCommand();
+        return durableStageTurnEvidence(...args);
+      };
+      const deliver = r.ports.resumeSeveredTurn!;
+      r.ports.resumeSeveredTurn = async input => { admissions++; return deliver(input); };
+    } else if (timing === "admission") {
+      r.write();
+      const deliver = r.ports.resumeSeveredTurn!;
+      r.ports.resumeSeveredTurn = async input => {
+        r.ports.resumeSeveredTurn = deliver;
+        startCommand();
+        return deliver(input);
+      };
+    } else startCommand();
+    await tickPipelines([], r.ports);
+    const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
+    const key = attempt.restoreContinuation!.clientMessageId;
+    const until = new Date(Date.parse(r.cutAt) + 3600000).toISOString();
+    expect(r.sends).toHaveLength(queued ? 1 : 0);
+    if (timing === "preflight") expect(admissions).toBe(0);
+    expect(attempt.backgroundWait?.until).toBe(until);
+    r.advance(3 * WAIT);
+    expect((await tickFromFreshController(r, r.cutAt, false, queued)).result).toMatchObject({
+      state: "running", keys: [], recovery: { count: 1, clientMessageId: key }, backgroundWait: { until } });
+    if (finishes) {
+      r.records.push({ type: "user", timestamp: r.ports.now(), origin: "task-notification",
+        message: { role: "user", content: "<task-notification><task-id>background-command</task-id><status>completed</status></task-notification>" } });
+      r.write();
+      await tickPipelines([], r.ports);
+      expect(r.sends.map(send => send.clientMessageId)).toEqual([key]);
+      r.setOutstanding(false);
+      const result = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Check passed" },
+        { kind: "agent", role: "builder", conversationId: r.f.attempt.conversationId! }, r.ports);
+      expect(result).toHaveProperty("report.verdict.status", "pass");
+      return;
+    }
+    r.advance(3600000 - 3 * WAIT);
+    expect((await tickFromFreshController(r, r.cutAt, false, queued)).result.state).toBe("needs_decision");
+    expect(r.sends).toHaveLength(queued ? 1 : 0);
+  } finally { await r.f.end(); }
+}

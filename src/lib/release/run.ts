@@ -7,11 +7,12 @@ import { releasePublishStages, releaseStages } from "./stages";
 import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, RELEASE_VERSION_REVERTED, type ReleaseRun, type ReleaseProject } from "./store";
 import type { ReleaseSetting } from "./settings";
 
+const capturePattern = /^llv-readme-[a-zA-Z0-9_-]+:[a-f0-9]{64}$/;
 export interface ReleasePorts {
   now: () => number;
   settings: (project: string) => ReleaseSetting | null | undefined;
   observe: (project: string, frozenCut?: string) => Promise<{ policy: ReleaseInput; repoDir: string; src: string;
-    recovery?: { commit: string; pr: number; cut: string | null } | null; recoveryForPipeline?: string } | null>;
+    recovery?: { commit: string; pr: number; cut: string | null } | null; recoveryForPipeline?: string; captureSeal?: string } | null>;
   taskDone: (project: string, taskId: string) => boolean;
   supersedingTag: (project: string, run: ReleaseRun) => Promise<string | null>;
   task: (project: string, run: ReleaseRun, adopted?: string) => string;
@@ -45,6 +46,32 @@ function serialized(project: string, work: () => Promise<string | null>): Promis
   }).finally(() => { if (locks.get(project) === next) locks.delete(project); });
   locks.set(project, next); return next;
 }
+type Observation = NonNullable<Awaited<ReturnType<ReleasePorts["observe"]>>>;
+
+function matchesPublisher(run: ReleaseRun, observed: Observation) {
+  const candidate = observed.recovery;
+  return !!candidate && candidate.commit === run.request?.baseRef
+    && candidate.cut === run.cut
+    // Older standalone recovery requests did not save a preparation ID.
+    && (!run.releasePipelineId || observed.recoveryForPipeline === run.releasePipelineId)
+    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(` for release PR ${candidate.pr}.`));
+}
+
+// Backfill only controller metadata. The frozen request may already have reached create.
+function restorePublisherCapture(project: string, claim: ReleaseRun, observed: Observation) {
+  const seal = observed.captureSeal;
+  if (!seal || !capturePattern.test(seal) || !observed.recovery || observed.policy.lastTag.name !== claim.lastTag
+    || !matchesPublisher(claim, observed)) return null;
+  const verifiedCapture = { commit: observed.recovery.commit, seal };
+  return mutateReleaseProject(project, row => {
+    const live = row.live;
+    if (!live || live.phase !== "publish" || live.key !== claim.key || live.pipelineId !== claim.pipelineId
+      || live.taskId !== claim.taskId || live.cut !== claim.cut || live.lastTag !== claim.lastTag
+      || live.verifiedCapture || !matchesPublisher(live, observed)) return row;
+    return { ...row, live: { ...live, verifiedCapture } };
+  }).live?.verifiedCapture;
+}
+
 /** Records the exact create payload before dispatch. The engine owns its durable replay key. */
 async function admit(project: string, ports: ReleasePorts): Promise<string | null> {
   let row = readReleaseProject(project); let run = row.live;
@@ -65,11 +92,7 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
   run = row.live;
   if (!run || run.key !== claim.key || run.cut !== claim.cut || run.pipelineId || !run.request) return null;
   const candidate = observed.recovery;
-  const releasePrMerged = !!candidate && candidate.commit === run.request.baseRef
-    && candidate.cut === run.cut
-    // Older standalone recovery requests did not save a preparation ID.
-    && (!run.releasePipelineId || observed.recoveryForPipeline === run.releasePipelineId)
-    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(` for release PR ${candidate.pr}.`));
+  const releasePrMerged = matchesPublisher(run, observed);
   if (run.phase === "publish") {
     // A tag may arrive between handoff and admission or while recovering a
     // saved publisher request. Reconciliation owns settlement once npm agrees.
@@ -81,6 +104,9 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
       if (ports.lookup?.(run.key)) return "release: release-in-flight";
       return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
     }
+    const capture = run.verifiedCapture ?? restorePublisherCapture(project, run, observed);
+    if (releasePrMerged && (!capture || capture.commit !== candidate?.commit
+      || capture.seal !== observed.captureSeal)) return "release: awaiting verified README capture";
     if (!releasePrMerged) {
       return settle(project, ports, run, "failed", "release-recovery-evidence-changed") ? "release: recovery-candidate-changed" : null;
     }
@@ -204,13 +230,18 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
           if (observed.policy.lastTag.name !== run.lastTag || !ports.settings(project)?.enabled) return null;
           return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
         }
-        return handoff(project, ports, run, proof, current);
+        return handoff(project, ports, run, proof, current, observed.captureSeal);
       }
     }
   }
   const outcome = lane?.state === "completed" && run.phase === "publish" ? "published"
     : lane?.state === "closed" ? lane.declined ? "declined" : "failed" : null;
   if (outcome) return settle(project, ports, run, outcome) ? `release: ${outcome}` : null;
+  if (run.pipelineId && lane && run.phase === "publish" && !run.verifiedCapture && ports.settings(project)?.enabled) {
+    const observed = await ports.observe(project, run.cut);
+    if (!observed || !ports.settings(project)?.enabled || !restorePublisherCapture(project, run, observed))
+      return "release: awaiting verified README capture";
+  }
   // A bound run still needs its pipeline lifecycle. Task completion cannot prove it.
   if (run.pipelineId) return lane ? null : "release: pipeline unreadable";
   if (run.phase !== "publish" && run.taskId && ports.taskDone(project, run.taskId)) {
@@ -229,20 +260,21 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   return admit(project, ports);
 }
 async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, proof: { commit: string; pr: number },
-  lane: NonNullable<ReturnType<ReleasePorts["pipeline"]>>): Promise<string | null> {
+  lane: NonNullable<ReturnType<ReleasePorts["pipeline"]>>, captureSeal?: string): Promise<string | null> {
   const { commit, pr } = proof;
   if (!/^[a-f0-9]{40}$/.test(commit) || !Number.isSafeInteger(pr) || pr < 1 || !claim.request || !claim.pipelineId) return null;
+  if (!captureSeal || !capturePattern.test(captureSeal)) return "release: awaiting verified README capture";
   const setting = ports.settings(project);
   if (!setting?.enabled) return null;
   const request: CreatePipelineRequest = { ...claim.request, task: `${claim.request.task}: публікація`, baseRef: commit, finishesTask: true,
-    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr, preparationId: claim.pipelineId,
+    stages: releasePublishStages({ cut: claim.cut, lastTag: claim.lastTag, changes: [], commit, pr, preparationId: claim.pipelineId, captureSeal,
       askBeforePublish: setting.askBeforePublish,
       approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
   const fromEngine = lane.merged && lane.mergeBy === "auto-merge" && lane.mergeCommit === commit && lane.pr === pr;
   const key = `${claim.key}:publish`;
   const transitioned = mutateReleaseProject(project, current => current.live?.key === claim.key && current.live.cut === claim.cut
     && current.live.taskId === claim.taskId && current.live.pipelineId === claim.pipelineId && current.live.phase !== "publish"
-    ? { ...current, live: { ...current.live, key, phase: "publish", releasePipelineId: claim.pipelineId!, pipelineId: null, request,
+    ? { ...current, live: { ...current.live, key, phase: "publish", verifiedCapture: { commit, seal: captureSeal }, releasePipelineId: claim.pipelineId!, pipelineId: null, request,
         trigger: fromEngine ? claim.trigger : "recovery" } } : current);
   if (transitioned.live?.key !== key) return null;
   return admit(project, ports);
@@ -280,17 +312,19 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
       if (recovery) {
         if (decision.state !== "due" || !decision.cut) return `release: ${decision.reason}`;
         if (!/^[a-f0-9]{40}$/.test(recovery.commit) || !Number.isSafeInteger(recovery.pr) || recovery.pr < 1) return "release: recovery-candidate-invalid";
+        const seal = observed.captureSeal;
+        if (!seal || !capturePattern.test(seal)) return "release: awaiting verified README capture";
         const runCut = recovery.cut!;
         const key = `release-recovery:${observed.policy.mainVersion}:${recovery.commit}`;
         const request: CreatePipelineRequest = { task: `Release ${observed.policy.mainVersion}: publication recovery`, repoDir: observed.repoDir,
           src: observed.src, baseBranch: "main", baseRef: recovery.commit, autoStart: true, publication: "remote-branch", finishesTask: true,
           spec: `Recover the merged Release ${observed.policy.mainVersion} PR #${recovery.pr} at ${recovery.commit}. Production cut ${runCut}.`,
-          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr, preparationId: observed.recoveryForPipeline,
+          stages: releasePublishStages({ cut: runCut, lastTag: observed.policy.lastTag.name, changes: [], commit: recovery.commit, pr: recovery.pr, preparationId: observed.recoveryForPipeline, captureSeal: observed.captureSeal,
             askBeforePublish: setting.askBeforePublish,
             approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
         mutateReleaseProject(project, current => current.live ? current : { ...current, live: { key, cut: runCut,
           lastTag: observed.policy.lastTag.name, trigger: "recovery", phase: "publish", startedAt: now,
-          releasePipelineId: observed.recoveryForPipeline,
+          releasePipelineId: observed.recoveryForPipeline, verifiedCapture: { commit: recovery.commit, seal },
           requestedAt: row.request?.at ?? null, taskId: null, pipelineId: null, request } });
         return admit(project, ports);
       }

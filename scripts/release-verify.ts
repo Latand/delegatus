@@ -16,7 +16,7 @@ export function releasePreflight(input: ReleasePreflight): string[] {
     || input.remoteTag === "matching" && input.localTag !== "matching") errors.push("release tag conflicts with the reviewed local or remote object");
   if (input.npmVersion && input.remoteTag !== "matching") errors.push("npm version already exists");
   if (!input.clean) errors.push("release head is dirty");
-  if (!input.provenance) errors.push("README provenance does not match the retained capture record or release files; check LLV_README_EVIDENCE_DIR");
+  if (!input.provenance) errors.push("README provenance does not match the retained capture record or release files; check the approved capture seal and LLV_README_EVIDENCE_DIR");
   if (input.files.some(f => !/^(CHANGELOG\.md|package\.json|bun\.lock|README\.md)$/.test(f) && !/^(patches|scripts|docs\/media\/readme)\//.test(f))) errors.push("diff includes product paths");
   return errors;
 }
@@ -48,36 +48,95 @@ export function releaseCutFromTag(content: string): string | null {
   const match = /^Delegatus \d+\.\d+\.\d+\n\nRelease-Cut: ([a-f0-9]{40})$/.exec(message);
   return match?.[1] ?? null;
 }
-export function readmeProvenance(root: string, captureInputs?: { generatorSha256: string; seedSha256: string },
-  evidenceDir = process.env.LLV_README_EVIDENCE_DIR): boolean {
+type CaptureInputs = { generatorSha256: string; seedSha256: string };
+const mediaPath = "docs/media/readme";
+const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+function captureIdentity(record: Buffer): string {
+  const { runId } = JSON.parse(record.toString("utf8"));
+  if (typeof runId !== "string" || !/^llv-readme-[a-zA-Z0-9_-]+$/.test(runId)) throw new Error("invalid README run");
+  return runId + ":" + digest(record);
+}
+
+async function gitObject(root: string, ...args: string[]) {
+  const { stdout } = await promisify(execFile)("git", ["--no-replace-objects", ...args], {
+    cwd: root, encoding: "buffer", timeout: 15_000, maxBuffer: 8 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+/** Record the successful capture before its worktree is reused for review. */
+export async function captureSealAt(root: string, revision: string): Promise<string> {
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("missing README capture revision");
+  return captureIdentity(await gitObject(root, "cat-file", "blob", revision + ":" + mediaPath + "/capture-run.json"));
+}
+
+export async function verifiedCaptureSeal(root: string, source: string, integrated: string, directory: string) {
+  const seal = await captureSealAt(root, source);
+  const inputs = {
+    generatorSha256: digest(await gitObject(root, "cat-file", "blob", source + ":scripts/capture-readme-media.ts")),
+    seedSha256: digest(await gitObject(root, "cat-file", "blob", source + ":scripts/readme-demo-state.ts")),
+  };
+  return await verifyCapturedTree(root, integrated, inputs, seal, directory) ? seal : undefined;
+}
+
+function validCapture(root: string, inputs: CaptureInputs, evidenceDir: string | undefined, files: Map<string, Buffer>): boolean {
+  const record = files.get("capture-run.json")!;
+  if (!record.equals(files.get("provenance.json")!)) return false;
+  captureIdentity(record);
+  const p = JSON.parse(record.toString("utf8"));
+  if (p.schemaVersion !== 2 || typeof p.capturedAt !== "string" || new Date(p.capturedAt).toISOString() !== p.capturedAt
+    || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
+    || p.generatorSha256 !== inputs.generatorSha256 || p.seedSha256 !== inputs.seedSha256) return false;
+  if (!evidenceDir || !path.isAbsolute(evidenceDir)) return false;
+  const retained = path.join(fs.realpathSync(evidenceDir), p.runId + ".json");
+  const stat = fs.lstatSync(retained);
+  if (retained.startsWith(fs.realpathSync(root) + path.sep) || !stat.isFile() || stat.nlink !== 1
+    || !record.equals(fs.readFileSync(retained))) return false;
+  const remaining = new Set([...files.keys()].filter(file => file.endsWith(".svg")));
+  return remaining.size === 8 && Array.isArray(p.assets) && p.assets.length === 8
+    && p.assets.every((asset: { path: string; sha256: string }) =>
+      remaining.delete(asset.path) && digest(files.get(asset.path)!) === asset.sha256);
+}
+
+function captureFile(name: string) {
+  return name === "capture-run.json" || name === "provenance.json" || name.endsWith(".svg");
+}
+
+/** Local diagnostic for the capture writer. Tag preflight reads Git below. */
+export function readmeProvenance(root: string, inputs?: CaptureInputs, evidenceDir = process.env.LLV_README_EVIDENCE_DIR): boolean {
   try {
-    const base = path.join(root, "docs/media/readme");
-    const record = fs.readFileSync(path.join(base, "capture-run.json"));
-    if (!record.equals(fs.readFileSync(path.join(base, "provenance.json")))) return false;
-    const p = JSON.parse(record.toString("utf8"));
-    const hash = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-    if (p.schemaVersion !== 2 || typeof p.runId !== "string" || !/^llv-readme-[a-zA-Z0-9_-]+$/.test(p.runId)
-      || typeof p.capturedAt !== "string" || new Date(p.capturedAt).toISOString() !== p.capturedAt
-      || p.classification !== "synthetic" || p.generator !== "scripts/capture-readme-media.ts" || p.seed !== "scripts/readme-demo-state.ts"
-      || (captureInputs
-        ? p.generatorSha256 !== captureInputs.generatorSha256 || p.seedSha256 !== captureInputs.seedSha256
-        : hash(path.join(root, p.generator)) !== p.generatorSha256 || hash(path.join(root, p.seed)) !== p.seedSha256)) return false;
-    if (!evidenceDir || !path.isAbsolute(evidenceDir)) return false;
-    const retained = path.join(fs.realpathSync(evidenceDir), `${p.runId}.json`);
-    const checkout = fs.realpathSync(root);
-    const stat = fs.lstatSync(retained);
-    if (retained.startsWith(checkout + path.sep) || !stat.isFile() || stat.nlink !== 1
-      || !record.equals(fs.readFileSync(retained))) return false;
-    const files = fs.readdirSync(base).filter(f => f.endsWith(".svg")).sort();
-    if (!Array.isArray(p.assets) || files.length !== 8 || p.assets.length !== 8 || new Set(p.assets.map((a: { path: string }) => a.path)).size !== 8) return false;
-    return p.assets.every((a: { path: string; sha256: string }) => files.includes(a.path) && hash(path.join(base, a.path)) === a.sha256);
+    const base = path.join(root, mediaPath);
+    const files = new Map(fs.readdirSync(base).filter(captureFile).map(name => [name, fs.readFileSync(path.join(base, name))]));
+    return validCapture(root, inputs ?? {
+      generatorSha256: digest(fs.readFileSync(path.join(root, "scripts/capture-readme-media.ts"))),
+      seedSha256: digest(fs.readFileSync(path.join(root, "scripts/readme-demo-state.ts"))),
+    }, evidenceDir, files);
+  } catch { return false; }
+}
+
+export async function verifyCapturedTree(root: string, revision: string, inputs: CaptureInputs,
+  seal?: string, evidenceDir = process.env.LLV_README_EVIDENCE_DIR): Promise<boolean> {
+  if (!seal || !/^[a-f0-9]{40}$/.test(revision)) return false;
+  try {
+    const tree = await gitObject(root, "ls-tree", "-z", revision + ":" + mediaPath);
+    const files = new Map<string, Buffer>();
+    for (const entry of tree.toString("utf8").split("\0")) {
+      const tab = entry.indexOf("\t");
+      const name = entry.slice(tab + 1);
+      if (!captureFile(name)) continue;
+      const blob = /^100644 blob ([a-f0-9]{40})$/.exec(entry.slice(0, tab));
+      if (!blob || files.size >= 10) return false;
+      files.set(name, await gitObject(root, "cat-file", "blob", blob[1]!));
+    }
+    return captureIdentity(files.get("capture-run.json")!) === seal && validCapture(root, inputs, evidenceDir, files);
   } catch { return false; }
 }
 export interface VerifyPorts {
   command: (file: string, args: string[]) => Promise<string>;
   readFileAt?: (revision: string, file: string) => Promise<Uint8Array>;
   registry: (url: string) => Promise<Record<string, unknown> | null>;
-  provenance: (captureInputs?: { generatorSha256: string; seedSha256: string }) => boolean;
+  provenance: (inputs: CaptureInputs, revision: string, seal?: string) => boolean | Promise<boolean>;
   now: () => number; wait: () => Promise<void>;
 }
 export interface VerifyResult { errors: string[]; nextStep?: PreflightAction; tagCommit?: string }
@@ -93,7 +152,7 @@ const productionPorts: VerifyPorts = {
   command: async (file, args) => (await promisify(execFile)(file, args, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 })).stdout.trim(),
   readFileAt: async (revision, file) => (await promisify(execFile)("git", ["--no-replace-objects", "show", `${revision}:${file}`],
     { encoding: "buffer", timeout: 60_000, maxBuffer: 8 * 1024 * 1024 })).stdout as Buffer,
-  registry: readRegistry, provenance: captureInputs => readmeProvenance(process.cwd(), captureInputs), now: Date.now, wait: () => new Promise(resolve => setTimeout(resolve, 30_000)),
+  registry: readRegistry, provenance: (inputs, revision, seal) => verifyCapturedTree(process.cwd(), revision, inputs, seal), now: Date.now, wait: () => new Promise(resolve => setTimeout(resolve, 30_000)),
 };
 /** Read only exact-version manifests and the dedicated dist-tags endpoint. */
 async function registryView(spec: string, field: string, timeout: number): Promise<unknown> {
@@ -140,7 +199,7 @@ function imageResult(raw: string) {
   return { digest: createHash("sha256").update(raw).digest("hex"), platforms: (parsed.manifests ?? []).map((m: { platform: { os: string; architecture: string } }) => `${m.platform.os}/${m.platform.architecture}`) };
 }
 interface WorkflowRun { databaseId: number; headSha: string; displayTitle: string; status: string; conclusion: string | null }
-export async function verifyRelease(tag: string, cut: string | null, ports: VerifyPorts = productionPorts, pullRequest?: string): Promise<VerifyResult> {
+export async function verifyRelease(tag: string, cut: string | null, ports: VerifyPorts = productionPorts, pullRequest?: string, seal?: string): Promise<VerifyResult> {
   if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error("expected a v-prefixed release version");
   const git = (...args: string[]) => ports.command("git", args);
   const version = tag.slice(1);
@@ -195,7 +254,7 @@ export async function verifyRelease(tag: string, cut: string | null, ports: Veri
       npmVersion: !!await ports.registry(`${registryURL}/${version}`),
       // Compare the release PR's own files with its integrated first parent.
       files: (await git("--no-replace-objects", "diff", "--no-renames", "--name-only", `${tagCommit}^1`, tagCommit)).split("\n").filter(Boolean),
-      clean: !(await git("status", "--porcelain")), provenance: ports.provenance(captureInputs) });
+      clean: !(await git("status", "--porcelain")), provenance: await ports.provenance(captureInputs, tagCommit, seal) });
     if (await git("rev-parse", "HEAD") !== head) return { errors: ["release checkout head moved during preflight; review the new head before tagging"] };
     const nextStep: PreflightAction | undefined = errors.length ? undefined : remoteTag === "matching" ? "verify-remote"
       : localTag === "matching" ? "push-existing" : "create-and-push";
@@ -260,7 +319,8 @@ if (import.meta.main) {
       console.log(JSON.stringify(value ?? null));
       process.exit(0);
     }
-    const result = await verifyRelease(tag, cut, productionPorts, args.includes("--pr") ? args[args.indexOf("--pr") + 1] : undefined);
+    const result = await verifyRelease(tag, cut, productionPorts, args.includes("--pr") ? args[args.indexOf("--pr") + 1] : undefined,
+      args.includes("--capture-seal") ? args[args.indexOf("--capture-seal") + 1] : undefined);
     if (result.errors.length) { console.error(result.errors.join("\n")); process.exitCode = 1; }
     else if (result.nextStep === "create-and-push") console.log(`release preflight passed; create the approved annotated tag on verified main commit ${result.tagCommit} with message "Delegatus ${tag.slice(1)}" and "Release-Cut: ${cut}", then push it`);
     else if (result.nextStep === "push-existing") console.log(`release preflight passed for ${result.tagCommit}; push the existing matching annotated tag object without retagging`);

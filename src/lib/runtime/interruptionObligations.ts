@@ -1,11 +1,12 @@
+import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withWaitCorrelation } from "@/lib/blockingWaits";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import type { DeliveryOperationOwner, RegistryFile } from "@/lib/agent/registry";
+import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import type { RegistryFile } from "@/lib/agent/registry";
 import { backgroundWorkDescriptions, killedBackgroundWorkNotice } from "@/lib/pipelines/backgroundTasks";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
@@ -646,13 +647,10 @@ export interface SubmittedContinuationOutcome {
  */
 export function submittedContinuationOutcome(
   obligation: Pick<InterruptionObligation, "id" | "conversationId" | "operationId">,
-  snapshot: {
-    heldDeliveries: Record<string, Pick<HeldDelivery, "clientMessageId" | "conversationId" | "state" | "deliveredAt" | "error">>;
-    deliveryOperationOwners: Record<string, Pick<DeliveryOperationOwner, "terminalState" | "terminalReason" | "settledAt">>;
-  },
+  snapshot: Pick<RegistryFile, "heldDeliveries" | "deliveryOperationOwners">,
   canonical: (conversationId: ViewerConversationId) => string,
 ): SubmittedContinuationOutcome | null {
-  const reservation = Object.values(snapshot.heldDeliveries).find((delivery) =>
+  const reservation = registryRowsMatching(snapshot, "heldDeliveries", "clientMessageId", obligation.id).find((delivery) =>
     delivery.clientMessageId === obligation.id
       && canonical(delivery.conversationId) === canonical(obligation.conversationId));
   const owner = obligation.operationId ? snapshot.deliveryOperationOwners[obligation.operationId] : undefined;

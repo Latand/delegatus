@@ -470,7 +470,11 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
               const source = loadPipelines().find(row => row.id === ${JSON.stringify(deferred.id)});
               const successor = buildPipeline({ id: "d3e1beef", task: "Continue delivery", project: source.project,
                 repoDir: source.repoDir, stages: source.stages, srcPath: null, srcConversationId: null,
-                now: new Date().toISOString() });
+                now: "2026-11-14T10:31:00.000Z" });
+              // The competing checkout is ready when the forge read yields.
+              successor.state = "running";
+              successor.baseBranch = source.baseBranch;
+              successor.baseRef = successor.lastPassedCommit = source.publishedCommit;
               const comparison = await createPipelineWithDelivery(successor, source.delivery.target, true);
               const result = await takeoverPipelineDelivery(comparison.id, ${JSON.stringify(deferred.id)}, ${deferred.delivery!.epoch}, "test recovery", null);
               if (result.error) throw new Error(result.error);
@@ -508,7 +512,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     expect(refused.code, refused.stderr).toBe(0);
     expect(JSON.parse(refused.stdout.trim())).toMatchObject({ state: "completed", owner: deferred.id,
       publish: "disabled", epoch: deferred.delivery!.epoch, pending: null,
-      successor: { state: "provisioning", owner: "d3e1beef", publish: "enabled", active: true,
+      successor: { state: "running", owner: "d3e1beef", publish: "enabled", active: true,
         epoch: deferred.delivery!.epoch + 1 } });
     expect(JSON.parse(fs.readFileSync(prFile, "utf8")).patches).toBe(0);
 

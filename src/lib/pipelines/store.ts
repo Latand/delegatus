@@ -1165,8 +1165,11 @@ function releaseTerminalDelivery(pipeline: Pipeline): void {
 
 /** Resume delivery at the passed attempt that completed a comparison. */
 export function completedComparisonPass(pipeline: Pipeline): string | null {
-  if (pipeline.state !== "completed" || pipeline.delivery?.disposition !== "comparison"
-    || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
+  return pipeline.delivery?.disposition === "comparison" ? finalDeliveryStage(pipeline) : null;
+}
+
+function finalDeliveryStage(pipeline: Pipeline): string | null {
+  if (pipeline.state !== "completed" || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
   const terminal = new Set<string>();
   for (const stage of pipeline.stages) {
     if (stage.next !== null) continue;
@@ -1362,11 +1365,37 @@ export function deliveryOwnerError(pipeline: Pipeline, owner: Pipeline | null): 
   return `Viewer publication denied: target owner is ${owner?.id ?? delivery?.ownerId ?? "unclaimed"} at epoch ${owner?.delivery?.epoch ?? delivery?.epoch ?? 0}; this lane must request explicit takeover`;
 }
 
+export function provisioningOwnsDelivery(pipeline: Pipeline): boolean {
+  return pipeline.state === "provisioning" || pipeline.state === "needs_decision"
+    && (!!pipeline.provisioningJob || !!pipeline.provisioningWait || !pipeline.lastPassedCommit);
+}
+
+export function parkedOnTakeover(pipeline: Pipeline): boolean {
+  return pipeline.state === "needs_decision" && /^(publishing the passed stage: )?delivery takeover failed: /.test(pipeline.stateDetail ?? "");
+}
+
+export function tookOverRemoteDelivery(pipeline: Pipeline): boolean {
+  const d = pipeline.delivery;
+  return !!d?.target.remote && d.ownerId === pipeline.id && d.disposition === "owner"
+    && d.journal.some(entry => entry.kind === "takeover" && entry.ownerId === pipeline.id && entry.epoch === d.epoch);
+}
+
+function unpublishedOwnerStage(pipeline: Pipeline): string | null {
+  const d = pipeline.delivery;
+  if (!d?.target.remote || d.ownerId !== pipeline.id || d.disposition !== "owner"
+    || pipeline.publication === "internal" || pipeline.publicationRetryGate?.after
+    || pipeline.baseRef === pipeline.lastPassedCommit || pipeline.lastPassedCommit === pipeline.publishedCommit
+    || d.operation?.state === "pending" || d.operation?.state === "running") return null;
+  if (pipeline.publication !== "remote-branch" && !tookOverRemoteDelivery(pipeline)) return null;
+  return finalDeliveryStage(pipeline);
+}
+
 export async function takeoverPipelineDelivery(id: string, expectedOwner: string, expectedEpoch: number, reason: string, conversationId: string | null, admitted?: (pipeline: Pipeline) => boolean): Promise<{ pipeline?: Pipeline; error?: string; status?: number }> {
   return withDeliveryMutationAsync((tx) => {
     const pipeline = tx.get(id);
     if (!pipeline?.delivery) return { error: "pipeline has no delivery target", status: 409 };
     if (admitted && !admitted(pipeline)) return { error: "takeover admission superseded", status: 409 };
+    if (provisioningOwnsDelivery(pipeline)) return { error: "Wait for checkout provisioning before taking over delivery", status: 409 };
     const target = pipeline.delivery.target;
     const owner = tx.pipelineLookup({ ...target, active: true });
     const previous = owner ?? tx.pipelineLookup(target);
@@ -1379,7 +1408,8 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     // exact owner record and its epoch fence after that move.
     const old = activeOld ?? tx.pipelineGet(expectedOwner);
     if (old?.delivery?.operation?.state === "running") return { error: `publisher ${expectedOwner} at epoch ${expectedEpoch} is in flight or its outcome is uncertain; reconcile it before takeover`, status: 409 };
-    const completedStage = old?.state === "closed" ? completedComparisonPass(pipeline) : null;
+    const completedStage = expectedOwner === id ? unpublishedOwnerStage(pipeline)
+      : old?.state === "closed" ? completedComparisonPass(pipeline) : null;
     if (pipeline.state === "closed" || (pipeline.state === "completed" && !completedStage)) return { error: "a terminal lane cannot take ownership without a passed comparison and a closed owner", status: 409 };
     const refused = old?.delivery?.operation;
     if (old && refused?.state === "settled" && refused.result?.ok === false) {
@@ -1403,8 +1433,14 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     }
     pipeline.delivery = { target, disposition: "owner", publish: "enabled", active: true,
       ownerId: pipeline.id, epoch: expectedEpoch + 1, journal: pipeline.delivery.journal };
-    delete pipeline.publication;
+    if (target.remote) pipeline.publication = "remote-branch";
+    else delete pipeline.publication;
     pipeline.publishedCommit = null;
+    if (parkedOnTakeover(pipeline) && pipeline.cursor) {
+      pipeline.state = "running";
+      pipeline.stateDetail = null;
+      pipeline.pausedState = null;
+    }
     if (completedStage) {
       pipeline.state = "running";
       pipeline.closedAt = null;

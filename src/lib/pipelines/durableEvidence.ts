@@ -66,6 +66,7 @@ export type StageTurnEvidence = {
   cutProse?: string | null;
   /** Native human prompt or task start witness, excluding tool results and shutdown markers. */
   turnStartedAt?: number | null;
+  completedAt?: number;
   /** The verified read covers the complete artifact and contains only Codex's
       launch metadata record. */
   launchOnly?: boolean;
@@ -751,7 +752,10 @@ export async function durableStageTurnEvidence(
   let turn;
   while (true) {
     turnRecords = providerTurnRecords(evidenceRead.records, codex);
-    message = lastAssistantMessageFromRecords(turnRecords, codex ? "codex-sessions" : "claude-projects", fallbackTs);
+    // A terminal record without text must never inherit an older verdict.
+    const boundary = codex ? turnRecords.findLastIndex(row =>
+      CODEX_TURN_START_TYPES.has(String(recordValue(row.payload)?.type))) : -1;
+    message = lastAssistantMessageFromRecords(boundary >= 0 ? turnRecords.slice(boundary) : turnRecords, codex ? "codex-sessions" : "claude-projects", fallbackTs);
     turn = turnStateFromRecords(turnRecords, codex ? "codex" : "claude");
     const cutNotice = terminalProviderMessageFromRecords(turnRecords, codex, fallbackTs);
     // Before a wait has been saved, the attempt's history owns cancellation.
@@ -853,6 +857,8 @@ export async function durableStageTurnEvidence(
   return {
     ...(snapshot !== null && transcriptSnapshot(transcriptPath) === snapshot ? { snapshot: { path: transcriptPath, signature: snapshot } } : {}),
     turn: terminal ? "terminal" : turn.state === "busy" ? "busy" : "unknown",
+    ...(codex && !nativeCut && turn.state === "terminal" && turn.terminalAt && Number.isFinite(Date.parse(turn.terminalAt))
+      ? { completedAt: Date.parse(turn.terminalAt) } : {}),
     message: nativeCut ? null : message,
     // Shutdown normalization may remove a human prompt whose turn was interrupted.
     // Cancellation evidence must retain that prompt even when terminal evidence does not.

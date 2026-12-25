@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { prepareStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageA
 import { releasePublishStages, releaseStages } from "@/lib/release/stages";
 import { assignPipelineDelivery, buildPipeline, savePipelines } from "./store";
 import { pipelineRoleLookup } from "./roles";
+import { mutateReleaseProject } from "@/lib/release/store";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
 import type { PipelineRoleId, PipelineStageAttempt } from "./types";
 import { accountManager } from "@/lib/accounts/manager";
@@ -18,6 +19,8 @@ import { FORGE_APP_REPOSITORIES_FILE } from "@/lib/git/agentForgeCredentials";
 import { FORGE_PUSH_BASE } from "../../../bin/forge-app-token.mjs";
 
 const NOW = "2026-10-20T10:00:00.000Z";
+
+afterAll(async () => { await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker(); });
 
 async function nativeGitBinary(searchPath = process.env.PATH ?? "") {
   for (const directory of searchPath.split(path.delimiter).filter(Boolean)) {
@@ -121,6 +124,12 @@ async function fixture(standalone = false) {
   const stages = normalized.stages!;
   const pipeline = buildPipeline({ id, task: "Release", project: "fixture", repoDir: path.join(root, "repo"),
     stages, srcPath: null, srcConversationId: null, now: NOW });
+  const verify = (commit?: string) => mutateReleaseProject(pipeline.project, row => ({ ...row, live: {
+    key: id, phase: "publish", cut: ancestor, lastTag: "v1.2.2", trigger: "requested", startedAt: 0,
+    pipelineId: id, taskId: null, request: null,
+    verifiedCapture: commit ? { commit, seal: "llv-readme-test:" + "a".repeat(64) } : undefined,
+  } }));
+  verify(head);
   pipeline.lastPassedCommit = head;
   pipeline.publishedCommit = head;
   const review = pipeline.stages.find(item => item.id === "review")!;
@@ -164,8 +173,25 @@ async function fixture(standalone = false) {
   const tag = (target = head, name = "v1.2.3") => git("tag", "-a", name, target, "-m", `Release ${name}`);
   const push = (...args: string[]) => run(lane, ["push", ...args]);
   const close = async () => { for (const receipt of receipts) await fs.rm(receipt, { recursive: true, force: true }); await fs.rm(root, { recursive: true, force: true }); };
-  return { root, lane, remote, source, nativeGit, pipeline, stage, reviewedAttempt, acceptFix, ancestor, head, bind, git, run, tag, push, close, environment: () => env };
+  return { verify, root, lane, remote, source, nativeGit, pipeline, stage, reviewedAttempt, acceptFix, ancestor, head, bind, git, run, tag, push, close, environment: () => env };
 }
+
+test("pipeline prompts bundle for the browser without the server release store", async () => {
+  const bundle = await Bun.build({ entrypoints: [path.join(import.meta.dir, "prompts.ts")], target: "browser" });
+  expect(bundle.success).toBe(true);
+});
+
+test("tag admission requires controller capture verification of the same head", async () => {
+  const f = await fixture(true);
+  try {
+    for (const commit of [undefined, f.ancestor]) {
+      f.verify(commit);
+      expect(buildReleaseTagPolicy(f.pipeline, f.stage)).toHaveProperty("refused");
+    }
+    f.verify(f.head);
+    expect(buildReleaseTagPolicy(f.pipeline, f.stage)).toHaveProperty("head", f.head);
+  } finally { await f.close(); }
+});
 
 async function dropReleaseProof(f: Awaited<ReturnType<typeof fixture>>, change: string, receipt: string) {
   if (change === "owner proof removed") {
@@ -244,11 +270,11 @@ test.each(["approved stage", "approved stage with expired outer deadline", "merg
     let mainTip = scenario === "merged tree" || scenario === "bootstrapped merged tree" ? target : f.head;
     if (scenario === "bootstrapped merged tree") {
       // Model an old cut retaining incompatible tools, with compatible tools
-      // available on current main. Bootstrap must replace both actual copies.
+      // available on current main. Bootstrap must replace all three tools.
       const env = { ...f.source, GIT_INDEX_FILE: path.join(f.root, "tool-index") };
       const objectGit = async (...args: string[]) => { const result = await f.run(f.lane, args, env); expect(result.code, result.stderr).toBe(0); return result.stdout.trim(); };
       await objectGit("read-tree", target);
-      const tools = ["scripts/release-verify.ts", "scripts/local-gate.ts"];
+      const tools = ["scripts/capture-readme-media.ts", "scripts/release-verify.ts", "scripts/local-gate.ts"];
       for (const file of tools) {
         const blob = await objectGit("hash-object", "-w", path.join(f.lane, file));
         await objectGit("update-index", "--add", "--cacheinfo", "100644", blob, file);
@@ -360,6 +386,7 @@ test.each(["unreviewed", "stale review", "stale acceptance", "reviewed final hea
       const fixedHead = await f.git("rev-parse", "HEAD");
       expect(fixedHead).not.toBe(f.head);
       await f.git("push", "origin", "HEAD:refs/heads/main");
+      f.verify(fixedHead);
       f.pipeline.lastPassedCommit = fixedHead;
       f.pipeline.publishedCommit = fixedHead;
       if (scenario === "reviewed final head" || scenario === "stale review") {
@@ -509,7 +536,18 @@ test.each(["deployer", "builder", "read-only"])("the production spawn adapter bi
     return { path: null } as never;
   });
   setAgentRegistryForTests(registry);
+  const codex = process.env.LLV_CODEX_BINARY;
   try {
+    // The isolated account has no configured MCP servers. Keep an explicitly
+    // supplied CLI for native checks and model only discovery on bare runners.
+    if (codex === undefined) {
+      const binary = path.join(f.root, "codex");
+      await fs.writeFile(binary, `#!${process.execPath}
+if (process.argv.slice(-3).join(" ") !== "mcp list --json") process.exit(64);
+console.log("[]");
+`, { mode: 0o700 });
+      process.env.LLV_CODEX_BINARY = binary;
+    }
     await f.tag();
     savePipelines([f.pipeline]);
     await defaultPipelinePorts().spawnAgent({
@@ -522,6 +560,7 @@ test.each(["deployer", "builder", "read-only"])("the production spawn adapter bi
     if (kind === "deployer") expect((await f.run(f.remote, ["rev-parse", "refs/tags/v1.2.3^{}"])).stdout.trim()).toBe(f.head);
     else expect((await f.run(f.remote, ["show-ref", "--tags"])).stdout).toBe("");
   } finally {
+    if (codex === undefined) delete process.env.LLV_CODEX_BINARY;
     resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); setAgentRegistryForTests(null); registry.close();
     savePipelines([]);
     if (receipt) await fs.rm(receipt, { recursive: true, force: true });
@@ -815,6 +854,7 @@ test.each(["missing", "malformed", "prerelease", "numeric"])("refuses an unappro
     }));
     await f.git("add", "package.json"); await f.git("commit", "-m", "invalid release version");
     f.pipeline.lastPassedCommit = await f.git("rev-parse", "HEAD");
+    f.verify(f.pipeline.lastPassedCommit);
     f.pipeline.publishedCommit = f.pipeline.lastPassedCommit;
     f.reviewedAttempt.outputBaseHead = f.pipeline.lastPassedCommit;
     expect((await f.push("origin", "HEAD:refs/heads/main")).code).toBe(0);
