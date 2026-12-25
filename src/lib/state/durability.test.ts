@@ -5,13 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, expect, test, spyOn } from "bun:test";
+import { afterEach, expect, setSystemTime, test, spyOn } from "bun:test";
 
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { readReaperReport } from "@/lib/reaperRuntime";
 
 import { SqliteHandoffQueueStore } from "@/lib/runtime/handoffQueueStore";
-import { loadTasks } from "@/lib/tasks/store";
+import { loadTasks, mutateTasks } from "@/lib/tasks/store";
 import { checkStateDatabasesBeforeStores } from "@/lib/viewerInstrumentation";
 
 import {
@@ -663,6 +663,66 @@ test("a failing backup records an incident, once a day", async () => {
   expect(recorded[0]?.message).toContain("There is no backup yet");
   await runBackupPass(directory, new Map(), { now: new Date("2026-09-20T10:00:01Z") });
   expect(readStorageIncidents(directory, { now: new Date("2026-09-20T10:01:00Z") }).filter((incident) => incident.kind === "backup-failed")).toHaveLength(2);
+});
+
+test("task preparation takes its own checked backup during a paced snapshot", async () => {
+  const directory = sandbox();
+  const tasks = path.join(directory, "tasks.json");
+  seedTasks(directory, ["before"]);
+  const { filename, name } = stateDatabase(directory);
+  const writer = new Database(filename);
+  try {
+    writer.exec("CREATE TABLE filler(body); INSERT INTO filler VALUES(zeroblob(19000000))");
+    setSystemTime(new Date("2026-09-19T10:00:01Z"));
+    const sync = fs.fsyncSync;
+    let during: string[] = [];
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      sync(fd);
+      const size = fs.fstatSync(fd).size;
+      if (size < 1024 ** 2 || size >= 19000000) return;
+      flush.mockRestore();
+      mutateTasks(rows => {
+        rows[0]!.text = "written during copy";
+        return { tasks: rows, result: undefined };
+      }, tasks);
+      during = fs.readdirSync(backupDirectory(directory)).filter(file => file.endsWith(".sqlite"));
+    });
+    const pass = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z"), budgetBytes: 1 })
+      .finally(() => flush.mockRestore());
+    const paced = pass.get(name);
+    if (paced?.state !== "taken") throw new Error(JSON.stringify(paced));
+    expect(during).toHaveLength(1);
+    expect(loadTasks(tasks)[0]?.text).toBe("written during copy");
+    const files = [during[0]!, path.basename(paced.file)].sort();
+    expect(fs.readdirSync(backupDirectory(directory)).sort()).toEqual(files);
+    for (const file of files) {
+      const copy = new Database(path.join(backupDirectory(directory), file), { readonly: true });
+      try {
+        expect(copy.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+        expect(copy.query("SELECT json_extract(value_json, '$.text') AS text FROM state_rows WHERE row_key='t:before'").get())
+          .toEqual({ text: "task before" });
+      } finally { copy.close(); }
+    }
+  } finally { setSystemTime(); writer.close(); }
+});
+
+test("a paced sweep leaves an active synchronous partial in place", async () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  seedTasks(directory, ["before"]);
+  const sync = fs.fsyncSync;
+  let pass: ReturnType<typeof runBackupPass> | undefined;
+  const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    sync(fd);
+    if (!fs.fstatSync(fd).isFile()) return;
+    flush.mockRestore();
+    pass = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T11:00:00Z") });
+  });
+  const snapshot = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:00:00Z") });
+  flush.mockRestore();
+  const paced = (await pass)?.get(database.name);
+  expect(snapshot.state).toBe("taken");
+  expect(paced?.state).toBe("taken");
 });
 
 test("overlapping passes cannot replace a checked snapshot or overwrite its final name", async () => {

@@ -1,5 +1,5 @@
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
-import { stateLockAttempt } from "./lockWait";
+import { stateDatabaseBusy, stateLockAttempt } from "./lockWait";
 import type { Database as BunDatabase } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
@@ -892,12 +892,12 @@ interface BackupOptions {
     SQLite transaction on a separate empty file beside the backup directory,
     never on the source. A crashed worker releases it even across PID namespaces.
     Keep the lock file in place so every contender locks the same inode. */
-function lockBackups(directory: string): BunDatabase {
+function lockBackups(directory: string, scope: "pass" | "sync" | "publish", wait = false): BunDatabase {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const filename = `${fs.realpathSync(directory)}.lock`;
+  const filename = fs.realpathSync(directory) + (scope === "pass" ? ".lock" : `.${scope}.lock`);
   const lock = observeSqlite(new (sqliteDatabase())(filename, { create: true }), "state-durability");
   try {
-    lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+    lock.exec(wait ? "PRAGMA busy_timeout = 5000; BEGIN EXCLUSIVE" : "PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
     return lock;
   } catch (error) {
     lock.close();
@@ -952,7 +952,7 @@ export function backupDatabase(database: StateDatabase, options: BackupOptions):
   try {
     const plan = prepareBackup(database, options);
     if (plan.state !== "ready") return plan;
-    lock = lockBackups(options.backupDirectory);
+    lock = lockBackups(options.backupDirectory, "sync", true);
     const fd = fs.openSync(plan.partial, "wx", 0o600);
     try {
       fs.closeSync(fd);
@@ -1030,8 +1030,16 @@ function publishBackup({ partial, target, revision }: PreparedBackup): BackupOut
   fs.chmodSync(partial, 0o600);
   fsyncPath(partial);
   const bytes = fs.statSync(partial).size;
-  // All publishers and worker retention hold the same lock through this
-  // directory sync. Even a forced migration must preserve an existing name.
+  // Only the final name check, rename and directory sync contend with
+  // retention and other publishers. Each writer still owns its partial.
+  const lock = lockBackups(path.dirname(target), "publish", true);
+  try {
+    installBackup(partial, target);
+  } finally { lock.close(); }
+  return { state: "taken", file: target, revision, bytes };
+}
+
+function installBackup(partial: string, target: string): void {
   if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("backup already exists");
   fs.renameSync(partial, target);
   try {
@@ -1043,7 +1051,6 @@ function publishBackup({ partial, target, revision }: PreparedBackup): BackupOut
     try { fsyncPath(path.dirname(target)); } catch { /* already reporting the sync failure */ }
     throw error;
   }
-  return { state: "taken", file: target, revision, bytes };
 }
 
 /** Apply each database's retention, then the shared size budget: the oldest
@@ -1206,7 +1213,7 @@ export async function runBackupPass(
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
   let lock: BunDatabase;
   try {
-    lock = lockBackups(backupDirectory);
+    lock = lockBackups(backupDirectory, "pass");
   } catch (error) {
     return new Map<string, BackupOutcome>(databases.map(database => [database.name, !database.backup ? { state: "disabled" }
       : !exists(database.filename) ? { state: "absent" } : { state: "failed", detail: errorText(error) }]));
@@ -1220,7 +1227,15 @@ async function takeBackups(
   stateDirectory: string, backupDirectory: string, databases: readonly StateDatabase[],
   lastRevisions: Map<string, string>, options: BackupPassOptions,
 ): Promise<Map<string, BackupOutcome>> {
-  sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime());
+  // Only sweep while both kinds of writer are excluded. If a migration
+  // already owns a partial, leave cleanup to a later pass.
+  let sweep: BunDatabase | undefined;
+  try { sweep = lockBackups(backupDirectory, "sync"); }
+  catch (error) { if (!stateDatabaseBusy(error)) throw error; }
+  if (sweep) {
+    try { sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime()); }
+    finally { sweep.close(); }
+  }
   const outcomes = new Map<string, BackupOutcome>();
   for (const database of databases) {
     let outcome: BackupOutcome;
@@ -1265,10 +1280,13 @@ async function takeBackups(
     outcomes.set(database.name, outcome);
   }
   try {
-    pruneBackups(backupDirectory, databases, {
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
-    });
+    const lock = lockBackups(backupDirectory, "publish", true);
+    try {
+      pruneBackups(backupDirectory, databases, {
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
+      });
+    } finally { lock.close(); }
   } catch (error) {
     console.error(`[state durability] backup retention failed: ${errorText(error)}`);
   }
