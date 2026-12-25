@@ -23,7 +23,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import path from "node:path";
-import { pipelineHasPullRequest } from "@/lib/forge/resolve";
+import { indexMergeHolds, pipelineHasPullRequest } from "@/lib/forge/resolve";
 import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
@@ -32,7 +32,7 @@ import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdm
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
 import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
-import { pipelineActivitySettled, withMergeHoldDetail } from "./types";
+import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
 import { PIPELINES_SCHEMA_VERSION, PIPELINE_ROLE_IDS, isPipeline, needsIntegrationReader, slugify } from "./storedRecord";
 export { PIPELINES_SCHEMA_VERSION, isEffectiveRole, pipelineGraphError, isStoredPipeline, isPipelineConversationSource } from "./storedRecord";
@@ -967,7 +967,6 @@ export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void
 /** Reuse the lane card's existing publication/detail slot. Never persist this
     presentation overlay or feed it into a controller mutation. */
 export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
-  pipeline = withMergeHoldDetail(pipeline);
   const delivery = pipeline.delivery;
   if (!delivery) return pipeline;
   const publication = `Viewer publication: ${delivery.disposition}; owner ${delivery.ownerId}, epoch ${delivery.epoch}${delivery.publish === "disabled" ? "; disabled" : ""}`;
@@ -1506,8 +1505,6 @@ function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
   if (issueDeliveryHoldsArchive(pipeline, nowMs, taskLinks)) return false;
   // The receipt sweep reads the hot collection, even after closure or hiding.
   if (pipeline.merge?.effectUncertain) return false;
-  // A completed lane must remain writable until its creator releases it.
-  if (pipeline.state === "completed" && pipeline.mergeHeldBy) return false;
   if (!pipelineActivitySettled(pipeline)) return false;
   if (pipeline.unconfirmedHosts?.length) return false;
   if (["completed", "closed"].includes(pipeline.state) && !pipeline.closeTeardown && !pipeline.terminalReap?.settledAt
@@ -1536,9 +1533,12 @@ export async function archiveSettledPipelines(
   nowMs = Date.now(),
   options: { beforeCommit?: () => void } = {},
 ): Promise<number> {
+  // Retain both the lane that can release the hold and the owner that must resume.
+  const heldBy = indexMergeHolds(await selectForgePipelines("holds"));
   return withViewerOperation("pipelines.controller-read", () => pipelineStore().moveMatchingTo(
     archiveStore(),
-    (pipeline) => pipelineSettledForArchive(pipeline, nowMs),
+    pipeline => pipelineSettledForArchive(pipeline, nowMs)
+      && !((pipeline.state === "completed" || pipeline.delivery?.target.pr || pipeline.merge?.prNumber) && heldBy(pipeline)),
     options,
   ));
 }

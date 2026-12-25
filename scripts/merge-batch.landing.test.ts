@@ -681,6 +681,35 @@ test("selected publication requires the exact gate and recovers one ordered land
   expect(f.calls.filter(args => args[1] === "close").map(args => args[2])).toEqual(["12", "13"]);
 });
 
+test("landing rechecks a hold after the gate and after the last member read", async () => {
+  const f = landingFixture();
+  f.addPr(12, "first.txt", "first");
+  const pull = f.evidence().pulls[12]!;
+  await f.batch.select();
+  await f.batch.build("--selected");
+  await f.batch.gate();
+  pull.mergeHeldBy = "creator";
+  f.saveLanes();
+  await expect(restartBatch(f).land()).rejects.toThrow("Eligibility changed");
+  expect(f.calls.some(args => args[1] === "create")).toBeFalse();
+  pull.mergeHeldBy = null;
+  f.saveLanes();
+  const late = restartBatch(f, async args => {
+    const result = await f.batch.gh(args);
+    if (args[1] === "graphql" && args.some(arg => arg.includes("Landing"))) {
+      pull.owner!.mergeHeldBy = "operator";
+      f.saveLanes();
+    }
+    return result;
+  });
+  await expect(late.land()).rejects.toThrow("Eligibility changed");
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+  delete pull.owner!.mergeHeldBy;
+  f.saveLanes();
+  await restartBatch(f).land();
+  expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+});
+
 test("approval withdrawn after selection blocks publication even with a green local receipt", async () => {
   const f = landingFixture();
   const head = f.addPr(12, "first.txt", "first");

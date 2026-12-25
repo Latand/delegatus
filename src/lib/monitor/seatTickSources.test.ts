@@ -1555,6 +1555,23 @@ test("a finished lane whose last fix was never re-reviewed says so on its open p
 
 /* #2187 §4.6: a pull request the merge runner is working on is the runner's;
    one whose merge stopped comes back to the seat with the reason. */
+test("a held PR leaves the seat agenda even when the hold follows the forge read or belongs to the previous owner", async () => {
+  const { refreshSeatTickEvidence } = await import("./seatTickSources");
+  const owner = (id: string, epoch: number) => finishedLane({ id, delivery: { disposition: "owner", ownerId: id, epoch,
+    target: { repository: PROJECT, branch: "refs/heads/topic-merge-queue", remote: "origin", pr: 1289 } } });
+  const current = owner("current", 2);
+  const options = { pipelines: [current], openPullRequests: [openPullRequest()] };
+  const state = withCursor(0, OVERDUE);
+  const observed = await gather(options, state);
+  expect(observed.pullRequests.map(pr => pr.number)).toEqual([1289]);
+  for (const held of [[{ ...current, mergeHeldBy: "creator" }], [current, { ...owner("previous", 1), mergeHeldBy: "operator" }]]) {
+    const changed = { ...options, pipelines: held };
+    expect((await gather(changed, state)).pullRequests).toEqual([]);
+    expect((await refreshSeatTickEvidence(observed, sources(changed))).pullRequests).toEqual([]);
+  }
+  expect((await gather(options, state)).pullRequests).toEqual(observed.pullRequests);
+});
+
 test("a pull request the merge runner holds is left out, and a stopped merge names its reason", async () => {
   const merge = (state: string, reason: string | null) => ({
     state, by: null, repository: "acme/widgets", prNumber: 1289, policyChangedAt: "2026-08-27T09:00:00.000Z", reviewedHead: "a".repeat(40),

@@ -224,7 +224,7 @@ import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
 import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
-import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
+import { cachedKindOf, canonicalRepository, indexMergeHolds, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
@@ -20216,11 +20216,17 @@ async function applyPipelinePatch(
         pipeline.mergeHeldBy = actor.kind === "operator" ? "operator"
           : actor.conversationId === pipeline.srcConversationId ? "creator" : "project seat";
       } else {
+        const heldByThisLane = indexMergeHolds([pipeline]);
         delete pipeline.mergeHeldBy;
-        if (pipeline.state === "completed") pipeline.mergeReleasedAt = ports.now();
-        if (merge) {
-          merge.nextReadAt = null;
-          merge.headSeenAt = null;
+        const releasedAt = ports.now();
+        for (const owner of pipelines) {
+          if (owner !== pipeline && (owner.state !== "completed" || owner.mergeHeldBy
+            || owner.delivery?.disposition === "comparison" || !heldByThisLane(owner))) continue;
+          if (owner.state === "completed") owner.mergeReleasedAt = releasedAt;
+          if (owner.merge && owner.merge.state !== "merging" && !owner.merge.effectUncertain) {
+            owner.merge.nextReadAt = null;
+            owner.merge.headSeenAt = null;
+          }
         }
       }
       // Invalidate outstanding queue reads even if both changes occur in one tick.
@@ -21960,7 +21966,8 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
  * runner would cancel it again at once.
  */
 function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[], visited = new Set<string>()): PipelinePatchResult | null {
-  if (pipeline.mergeHeldBy) return { error: `merge held by ${pipeline.mergeHeldBy}`, status: 409 };
+  const holder = indexMergeHolds(pipelines)(pipeline);
+  if (holder) return { error: `merge held by ${holder}`, status: 409 };
   if (visited.has(pipeline.id)) return { error: "refresh lineage contains a cycle", status: 409 };
   visited.add(pipeline.id);
   if (!pipeline.merge) {

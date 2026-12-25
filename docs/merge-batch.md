@@ -25,7 +25,13 @@ is a projection of these trusted reads, never input from a PR.
 * Set `repository` to the forge's nameWithOwner and `pulls` to an object
   keyed by decimal PR number. Include every in-scope open PR
   except batch branches, including drafts. Missing lookups stop the run.
-* Each value has `held` and `owner`. Set held for live merge work (queued,
+* Each value has `held`, `mergeHeldBy` and `owner`. Check all delivery owners
+  of that repository and PR, including earlier claims and takeovers. Copy an
+  active `mergeHeldBy` role from any of them, or set it to null only after
+  checking all of them. Copy the current owner's role on `owner` too when
+  present. Refresh the snapshot on any hold change during the run. A held
+  PR stays out of selection, build and landing even after manual readiness.
+* Set held for live merge work (queued,
   checking, waiting-checks, updating, refreshing, merging) or a live refresh
   on this branch. Reuse an existing refresh. Stop on ambiguous ownership.
 * Use null for no owner. Otherwise match the delivery remote, PR, branch

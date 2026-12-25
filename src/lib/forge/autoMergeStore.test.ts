@@ -2611,6 +2611,77 @@ test.each(["queued", "checking", "waiting-checks", "updating", "refreshing", "bl
   });
 
 
+for (const takeover of [false, true]) {
+  test.each([false, true])(`a PR hold survives ${takeover ? "takeover" : "a new claim"} (draft %s) until the original lane releases it`, async draft => {
+    resetAutoMergeForTests();
+    savePipelines([]);
+    const target = { ...missingPrLane("held-original").delivery!.target, pr: 7 };
+    const original = claimedLane("held-original", target);
+    original.publishedCommit = HEAD;
+    savePipelines([original]);
+    let clock = T0;
+    const toggle = (mergeHold: boolean) => patchPipeline(original.id, { action: "set-merge-hold", mergeHold },
+      { ...defaultPipelinePorts(), now: () => iso(clock) }, { kind: "operator" });
+    expect((await toggle(true)).error).toBeUndefined();
+    const successor = claimedLane("current-owner", target);
+    if (takeover) {
+      const comparison = buildPipeline({ id: successor.id, task: original.task, project: PROJECT, repoDir: original.repoDir,
+        stages: original.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(comparison, target, true);
+      savePipelines([...loadPipelines(), comparison]);
+      const taken = await takeoverPipelineDelivery(comparison.id, original.id, original.delivery!.epoch, "continue delivery", null);
+      expect(taken.error).toBeUndefined();
+      successor.delivery = taken.pipeline!.delivery;
+    }
+    successor.baseBranch = "main";
+    successor.publishedCommit = HEAD;
+    successor.runs[1]!.attempts[0]!.reviewHeadSha = HEAD;
+    savePipelines([loadPipelines().find(row => row.id === original.id)!, successor]);
+    expect(successor.delivery!.epoch).toBe(original.delivery!.epoch + 1);
+    const writes: string[] = [];
+    let isDraft = draft;
+    const ports = productionAutoMergePorts({
+      now: () => clock, loadPipelines: loadPipelinesForList, cachedState: () => null, log: () => {},
+      setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+      run: async args => {
+        const check = { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" };
+        const view = { state: writes.includes("merge") ? "MERGED" : "OPEN", isDraft, headRefOid: HEAD, baseRefName: "main",
+          mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [check] };
+        if (args[1] === "graphql") return JSON.stringify({ data: { repository: { pullRequest: {
+          ...view, baseRef: { target: { oid: original.baseRef } }, commits: { nodes: [{ commit: { oid: HEAD,
+            statusCheckRollup: { contexts: { nodes: [check], totalCount: 1, pageInfo: { hasNextPage: false } } } } }] },
+        } } } });
+        if (args[0] === "pr" && args[1] === "view") return JSON.stringify(view);
+        if (args[1]?.includes("/reviews")) return "";
+        if (args[1]?.includes("/rules/branches/")) return "[]";
+        if (args[1]?.includes("/branches/")) return JSON.stringify([{ context: "ci", app_id: null }]);
+        if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
+        throw new Error("unexpected forge read");
+      },
+      write: async (args, _repo, guard) => {
+        guard?.();
+        writes.push(args[1]!);
+        if (args[1] === "ready") isDraft = false;
+        return "";
+      },
+    });
+    const pass = async () => { await sweepAutoMerge(ports); clock += MERGE_SETTLE_MS + MERGE_POLL_MS; };
+    await pass();
+    await pass();
+    expect(writes).toEqual([]);
+    expect(loadPipelines().find(row => row.id === successor.id)?.merge).toBeUndefined();
+    expect((await patchPipeline(successor.id, { action: "retry-merge" })).status).toBe(409);
+    clock += 4 * 24 * 60 * 60_000;
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect((await toggle(false)).error).toBeUndefined();
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    await pass();
+    await pass();
+    expect(writes).toEqual(draft ? ["ready", "merge"] : ["merge"]);
+    expect(loadPipelines().find(row => row.id === successor.id)?.merge?.state).toBe("merged");
+  });
+}
+
 test("delivery takeover withdraws the old queue entry in the ownership transaction", async () => {
   savePipelines([]);
   const target = { repository: PROJECT, remote: `https://github.com/${REPO}.git`, branch: "refs/heads/takeover", pr: 7 };

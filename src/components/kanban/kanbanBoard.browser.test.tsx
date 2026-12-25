@@ -19402,6 +19402,33 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     return out;
   });
 
+  browserTest("a held merge names the project seat in the existing lane status", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "merge-hold");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/merge-hold-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&hold`,
+          { width: 1440, height: 900 }, scheme, lang);
+        try {
+          const element = page.locator(card("t-merge-wait"));
+          await element.locator('[data-merge-state="held"]').waitFor({ state: "visible", timeout: 30_000 });
+          await element.scrollIntoViewIfNeeded();
+          await element.screenshot({ path: path.join(out, `held-${lang}-${scheme}.png`) });
+          expect(await element.evaluate(card => {
+            const arrow = card.querySelector(".pb-open > svg")!.getBoundingClientRect();
+            return arrow.right <= card.getBoundingClientRect().right - 4;
+          })).toBe(true);
+          const [reading] = await page.evaluate(READ, ["t-merge-wait"]);
+          expect(reading).toMatchObject({ wordText: translate(lang, "pipelineBlock.merge.heldSeat"),
+            note: null, answers: [], clipped: [], overlaps: [], escapes: [] });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
+
   browserTest("optional check failures remain a readable merge note after landing", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });

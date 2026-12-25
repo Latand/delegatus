@@ -39,7 +39,9 @@ lane out of automatic readiness and the merge queue. Marking the PR ready on
 GitHub leaves the hold in place. The lane creator, current project seat or
 operator can use `pipeline_action` with `action: "set-merge-hold"` and
 `mergeHold: true` to hold an existing lane, or `false` to resume both checks.
-The lane status names whoever set the hold.
+The lane status names whoever set the hold. A later owner of the same PR
+inherits the restriction, including after takeover. Release each hold on the
+lane that set it. Only the current owner can resume automatic delivery.
 
 For an unheld lane, each pass marks a draft ready once its exact
 published head has every required check green. It never turns a ready PR back

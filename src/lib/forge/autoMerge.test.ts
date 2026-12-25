@@ -2132,6 +2132,42 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       manual ? [["merge", "11"]] : [["ready", "11"], ["merge", "11"]]);
   });
 
+  test("a hold on the same number in another upstream leaves the current owner eligible", async () => {
+    const [foreign, owner] = draftLanes([11, 11]) as [Pipeline, Pipeline];
+    foreign.id = foreign.delivery!.ownerId = "foreign";
+    foreign.delivery!.target.prRepository = "other/upstream";
+    foreign.mergeHeldBy = "creator";
+    const pr = openPr(11, { isDraft: true });
+    const h = harness({ required: ["ci"], lanes: [foreign, owner], prs: [pr, pr] });
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.writes.map(write => [write.args[1], write.repository])).toEqual([["ready", REPO], ["merge", REPO]]);
+  });
+
+  test.each([true, false])("a predecessor hold appearing at dispatch fences only that PR (draft %s)", async isDraft => {
+    const [old, owner, peer] = draftLanes([11, 11, 12]) as [Pipeline, Pipeline, Pipeline];
+    old.id = old.delivery!.ownerId = "predecessor";
+    owner.delivery!.epoch++;
+    const pr = openPr(11, { isDraft });
+    const h = harness({ required: ["ci"], lanes: [old, owner, peer], prs: [pr, pr, openPr(12)] });
+    const write = h.ports.write;
+    h.ports.write = (args, repository, guard) => {
+      if (args[2] === "11") h.pipeline(old.id).mergeHeldBy = "operator";
+      return write(args, repository, guard);
+    };
+    // The first lane can reserve the writer only after its settle interval.
+    // Once fenced, the peer gets its own full interval at the queue head.
+    await h.run(2 * MERGE_SETTLE_MS + 2 * MERGE_POLL_MS, () => h.merge(peer.id)?.state === "merged");
+    expect(h.pipeline(old.id).mergeHeldBy).toBe("operator");
+    if (!isDraft) expect(h.merge(owner.id)?.state).toBe("queued");
+    expect(h.writes.map(write => write.args.slice(1, 3))).toEqual([["merge", "12"]]);
+    expect(pr.isDraft).toBe(isDraft);
+    h.ports.write = write;
+    delete h.pipeline(old.id).mergeHeldBy;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 3);
+    expect(h.writes.slice(1).map(write => write.args.slice(1, 3))).toEqual(
+      isDraft ? [["ready", "11"], ["merge", "11"]] : [["merge", "11"]]);
+  });
+
   test("a hold taken during credential acquisition stops the ready write", async () => {
     const h = harness({ required: ["ci"], lanes: draftLanes([11]), prs: [openPr(11, { isDraft: true })] });
     await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {

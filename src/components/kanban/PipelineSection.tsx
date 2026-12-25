@@ -15,7 +15,7 @@ import { attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLab
 export { stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
 import { StageLessonLine } from "@/components/roleMemory/LearnedRules";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
-import { pipelineReason } from "@/components/pipelines/pipelineBlockModel";
+import { mergeHoldText, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { fmtAge } from "@/components/utils";
 
 import type { KanbanPipeline, KanbanRecordedConversation } from "./kanbanModel";
@@ -147,6 +147,12 @@ export function GraphEditLine({ edit }: { edit: PipelineGraphEdit }) {
 }
 
 export function pipelineProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
+  const stage = stageProgress(t, summary, nameOf);
+  const hold = mergeHoldText(t, summary.pipeline.mergeHeldBy);
+  return hold ? `${stage} · ${hold}` : stage;
+}
+
+function stageProgress(t: TFunction, summary: KanbanPipeline, nameOf: (stage: PipelineStage) => string): string {
   const { pipeline, chips } = summary;
   if (currentProviderWait(pipeline)) return pipelineReason(t, pipeline, nameOf) ?? t("pipelinePresentation.waiting");
   const cpuWait = parseCpuQueueDetail(pipeline.stateDetail);

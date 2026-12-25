@@ -7,6 +7,8 @@ import { CpuAdmissionQueue, CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS } from "
 import { DEFAULT_CPU_PRESSURE_POLICY } from "../runtime/cpuPressure";
 import { createPipelineFromRequest, tickPipelines, type PipelinePorts } from "./engine";
 import { loadPipelines, savePipelines, withDeliveryPublicationDetail } from "./store";
+import { publicProvisioningPipeline } from "./provisioningRecord";
+import { laneState } from "@/components/kanban/cardState";
 import { parseCpuQueueDetail } from "../runtime/cpuQueueText";
 import { registerPipelineTick } from "./controllerSignal";
 import { captureProcessIdentity } from "../processIdentity";
@@ -82,6 +84,13 @@ test.each([false, true])("stage activation uses task priority (%s) independently
     } });
     expect(projected.stateDetail).toContain(" · Viewer publication:");
     expect(parseCpuQueueDetail(projected.stateDetail)).toEqual(parsed[0]);
+    for (const row of held) {
+      const queued = publicProvisioningPipeline(withDeliveryPublicationDetail({ ...row, delivery: projected.delivery, mergeHeldBy: "creator" }));
+      expect(parseCpuQueueDetail(queued.stateDetail)).toEqual(parseCpuQueueDetail(row.stateDetail));
+      const disk = publicProvisioningPipeline(withDeliveryPublicationDetail({ ...queued, state: "provisioning", stateDetail: "waiting for disk space: low" }));
+      expect(disk.stateDetail).toStartWith("waiting for disk space:");
+      expect(laneState(disk).owner).toBe("waiting");
+    }
     expect(loadPipelines()[0]!.stateDetail).not.toContain("Viewer publication:");
     expect(launches).toHaveLength(0);
     draining = true;

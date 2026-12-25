@@ -644,7 +644,9 @@ function reviewVotes(decision: unknown, raw: string, head?: string) {
 // Private projection of the seat's project-scoped reads. An explicit empty
 // owner differs from a missing lookup. Never infer a review from queue state.
 type LaneAttempt = { state: string; verdict: string | null; provenance?: string | null };
+type MergeHolder = NonNullable<import("../src/lib/pipelines/types").Pipeline["mergeHeldBy"]>;
 type Lane = {
+  mergeHeldBy?: MergeHolder;
   id: string; ownerId: string; repository: string; number: number; branch: string;
   state?: string; lastPassedCommit?: string;
   // Only an explicit null certifies that the graph defines no review stage.
@@ -666,7 +668,17 @@ function laneCoversHead(lane: Lane, head: string): boolean {
     && !!review.stageId && activation.stageId === review.stageId && Number.isSafeInteger(review.n) && activation.attempt === review.n;
 }
 
-export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; owner: Lane | null }> };
+export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; mergeHeldBy: MergeHolder | null; owner: Lane | null }> };
+
+function batchHold(snapshot: LaneSnapshot, number: number): string | null {
+  const evidence = snapshot.pulls[number];
+  if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
+  if (evidence.held) return "live merge or refresh";
+  if (evidence.owner?.mergeHeldBy || evidence.mergeHeldBy) return "merge held";
+  // A snapshot predating explicit holds cannot attest to a predecessor's release.
+  if (evidence.mergeHeldBy !== null) throw new Error("Missing merge hold lookup for #" + number);
+  return null;
+}
 type Picked = { number: number; head: string; branch: string; source: "lane" | "approval"; lane?: string };
 type Handoff = { diagnostic?: string; number: number; head: string; lane?: string; action: "integration" | "fix"; reason: string };
 export type Selection = {
@@ -878,10 +890,9 @@ export class MergeBatch {
 
   private async eligibility(snapshot: LaneSnapshot, view: PrView, required: RequiredCheck[]): Promise<Picked | string> {
     const { number, headRefOid: head, headRefName: branch } = view;
-    const evidence = snapshot.pulls[number];
-    if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
-    if (evidence.held) return "live merge or refresh";
-    const lane = evidence.owner;
+    const hold = batchHold(snapshot, number);
+    if (hold) return hold;
+    const lane = snapshot.pulls[number]!.owner;
     if (lane !== null && (!lane.id || lane.id !== lane.ownerId || lane.repository !== snapshot.repository
       || lane.number !== number || lane.branch !== "refs/heads/" + branch)) throw new Error("Unverified delivery owner for #" + number);
     const votes = await this.votes(snapshot.repository, number, view.reviewDecision, head);
@@ -978,6 +989,10 @@ export class MergeBatch {
         await this.gh(["pr", "ready", String(candidate.number), "--repo", repository]);
         await verify(false);
       }
+      const latest = this.lanes(repository);
+      for (const pr of candidates) {
+        if (batchHold(latest, pr.number)) throw new Error("Eligibility changed, reselect #" + pr.number);
+      }
       writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
     }
     return result;
@@ -1011,6 +1026,16 @@ export class MergeBatch {
         .map(entry => entry.diagnostic!))];
       const diagnostic = diagnostics.length ? diagnostics.join("\n") : undefined;
       routes.push({ number: row.number, head: row.head, lane, action, reason: row.detail, diagnostic });
+    }
+  }
+
+  private assertReleased(state: RunState, repository: string) {
+    // Automatic batches always use selection. A manual run can also carry
+    // trusted evidence and must respect it when present.
+    if (!state.selected && !existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))) return;
+    const snapshot = this.lanes(repository);
+    for (const row of state.rows) {
+      if (row.status === "clean" && batchHold(snapshot, row.number)) throw new Error("Eligibility changed, reselect #" + row.number);
     }
   }
 
@@ -1087,6 +1112,7 @@ export class MergeBatch {
     }
     if (selected && state.rows.some(row => row.status !== "clean")) throw new Error("Reviewed head changed, reselect");
     if (selected) await this.checkSelected(state, selected.repository);
+    else if (existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))) this.assertReleased(state, await this.repository());
     await this.rebuild(state);
     return state;
   }
@@ -1139,6 +1165,7 @@ export class MergeBatch {
       row.status = "clean"; row.detail = "";
     }
     state.tip = git(state.work, ["rev-parse", "HEAD"]);
+    if (state.selected) this.assertReleased(state, state.selected.repository);
     this.routeExclusions(state);
     delete state.building;
     if (previousMembers && !sameMembership(previousMembers, membershipOf(state))) this.revalidate(state);
@@ -1787,6 +1814,7 @@ export class MergeBatch {
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
     await this.checkSelected(state, repository);
+    this.assertReleased(state, repository);
     this.requireGate(state);
     this.assertTip(state);
     const recovering = !!state.published && !state.batch;
@@ -1807,6 +1835,7 @@ export class MergeBatch {
     this.assertCandidate(state);
     // A previous create may have succeeded before its response was saved.
     if (recovering) state.batch = await this.existingBatch(state, repository);
+    this.assertReleased(state, repository);
     if (state.batch) {
       await this.gh(["pr", "edit", String(state.batch.number), "--title", title, "--body-file", bodyFile]);
     } else {
@@ -2079,6 +2108,7 @@ export class MergeBatch {
         // The patch chain was verified before the read and is immutable at
         // this SHA. Only the local checkout can have changed during the await.
         this.assertTip(state);
+        this.assertReleased(state, repository);
         state.mergeIntent = state.tip; this.save(state);
         try {
           await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",

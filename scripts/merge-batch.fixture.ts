@@ -118,7 +118,7 @@ export function landingFixture(mode: "green" | "attributed" | "unknown" | "priva
   const evidence = () => {
     for (const [number, view] of f.views) {
       view.statusCheckRollup ??= [{ name: "privacy", status: "COMPLETED", conclusion: "SUCCESS" }];
-      lanes.pulls[number] = { held: false, owner: { id: "lane-" + number, ownerId: "lane-" + number,
+      lanes.pulls[number] = { held: false, mergeHeldBy: null, owner: { id: "lane-" + number, ownerId: "lane-" + number,
         repository: lanes.repository, number, branch: "refs/heads/" + view.headRefName,
         review: { state: "passed", verdict: "pass", provenance: String(view.headRefOid) } } };
     }

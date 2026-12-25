@@ -96,6 +96,30 @@ export function lanePullRequest(pipeline: Pipeline): { repository: string; numbe
   return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
 }
 
+/** Holds belong to the lane that can release them, across changes of PR owner.
+ * Comparison lanes have no authority over another lane's publication. */
+export function indexMergeHolds(lanes: readonly Pipeline[], pullRequestOf = lanePullRequest) {
+  const held = new Map<string, Pipeline["mergeHeldBy"]>();
+  const key = (repository: string, number: number) => `${repository.toLowerCase()}#${number}`;
+  function identity(lane: Pipeline) {
+    if (lane.merge?.prNumber) return key(lane.merge.repository, lane.merge.prNumber);
+    const pr = pullRequestOf(lane);
+    if (pr) return key(pr.repository, pr.number);
+    const target = lane.delivery?.target;
+    return target?.pr ? key(target.repository, target.pr) : null;
+  }
+  for (const lane of lanes) {
+    if (!lane.mergeHeldBy || lane.delivery?.disposition === "comparison") continue;
+    const pr = identity(lane);
+    if (pr) held.set(pr, lane.mergeHeldBy);
+  }
+  return (lane: Pipeline) => {
+    if (lane.mergeHeldBy || !held.size) return lane.mergeHeldBy;
+    const pr = identity(lane);
+    return pr ? held.get(pr) : undefined;
+  };
+}
+
 /** A lane's own PR evidence for decisions that must survive a cold forge cache. */
 export function recordedLanePullRequest(pipeline: Pipeline): { repository: string; number: number } | null {
   if (pipeline.delivery?.disposition === "comparison") return null;
