@@ -1,7 +1,7 @@
 import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, pipelineRevision, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
-import { selectPipelineControllerWork } from "./store";
+import { pipelineArtifactsDir, selectPipelineControllerWork } from "./store";
 import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
@@ -51,6 +51,23 @@ async function cloudBuilder(name: string, stages: unknown[]) {
     cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); } };
 }
 
+/** A clean retry leaves the failed export in private storage. For an explicit
+    continuation the seat reviews and stages that exact patch before committing. */
+async function stagePartialDiff(git: Awaited<ReturnType<typeof realProvisioningRepo>>["git"]) {
+  const { id, worktreeDir } = lane();
+  const cloud = attempt().cloud!;
+  const patch = cloud.patch!;
+  expect(patch.applied).toBeUndefined();
+  expect(await git(worktreeDir, "status", "--porcelain")).toBe("");
+  expect(await git(worktreeDir, "rev-parse", "HEAD")).toBe(cloud.headSha);
+  const root = path.join(pipelineArtifactsDir(id), "cloud");
+  const files = fs.readdirSync(root).map(key => path.join(root, key, patch.digest + ".patch"));
+  const file = files.find(candidate => fs.existsSync(candidate));
+  expect(file).toBeDefined();
+  await git(worktreeDir, "apply", "--index", "--", file!);
+  expect(await git(worktreeDir, "write-tree")).toBe(patch.tree);
+}
+
 /** The same builder after its first attempt returned a partial diff and a fail
     verdict, with that diff committed by the seat. */
 async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) {
@@ -60,6 +77,7 @@ async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) 
   const base = lane().lastPassedCommit;
   expect(attempt().verdict?.status).toBe("fail");
   if (attempt().effectiveRole.access === "read-write") {
+    await stagePartialDiff(f.git);
     expect(await f.git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
     await f.git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
   }
@@ -560,6 +578,7 @@ test("a builder that fails again after a continuation publishes its next head an
     await f.settle(h);
     expect(attempt()).toMatchObject({ n: 2, state: "failed" });
     expect(lane().lastPassedCommit).toBe(f.base);
+    await stagePartialDiff(git);
     await git(f.worktree(), "commit", "-m", "Land the second partial diff");
     const second = await f.head();
     expect((await f.publish(second)).error).toBeUndefined();
@@ -594,6 +613,7 @@ test.each(["refused", "refused twice", "interrupted", "later attempt"] as const)
       expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
       await f.settle(h);
       expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+      await stagePartialDiff(git);
       await git(f.worktree(), "commit", "-m", "Land the second partial diff");
     }
     const holder = attempt().n;
@@ -841,6 +861,7 @@ test("a Claude Cloud builder that ended partial continues from its published hea
     await run();
     expect({ state: lane().state, detail: lane().stateDetail }).toEqual({ state: "needs_decision", detail: failReason });
     const base = lane().lastPassedCommit;
+    await stagePartialDiff(git);
     await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
     const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
     expect((await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports)).error).toBeUndefined();
@@ -902,6 +923,7 @@ test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps 
       return;
     }
     // The collected task ended with a fail verdict and holds nothing any more.
+    await stagePartialDiff(git);
     await git(f.worktree(), "commit", "-m", "Land the partial cloud diff");
     const collected = await f.head();
     expect((await f.publish(collected)).error).toBeUndefined();

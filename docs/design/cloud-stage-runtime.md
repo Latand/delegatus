@@ -199,12 +199,16 @@ accepted base through the existing publication journal before remote checkout.
 
 ### Continuing a stage that ended partial
 
-A Cloud builder that ends with a fail verdict lands its exported diff as staged
-changes in the local lane worktree and publishes nothing, so the remote lane
-branch stays on the accepted head and a Cloud retry cannot start from the
-committed work. The supported route is explicit:
+A Cloud builder that returns a fail verdict stores its validated diff in the
+attempt's private artifacts. The checkout stays clean and the remote branch
+stays on its previous head. A direct retry can start from that clean checkout.
+To continue from partial work instead, the seat can publish a commit explicitly.
 
-1. Commit the staged work in the lane worktree and leave it clean.
+1. Review the saved patch under the lane's `cloud` artifact directory. Match its
+   SHA-256 digest to `cloud.patch.digest` and check that the clean worktree is at
+   `cloud.headSha`. Apply it with `git apply --index -- <patch>`, verify that
+   `git write-tree` matches `cloud.patch.tree`, then commit the staged work and
+   leave the checkout clean.
 2. Call `pipeline_action` `publish` with `acceptedSha` set to that worktree HEAD.
    The lane's creator, its project's seat or the operator may ask. The lane must
    be parked on a read-write stage attempt that did not pass; the HEAD must equal
