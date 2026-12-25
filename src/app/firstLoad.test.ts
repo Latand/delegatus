@@ -27,6 +27,21 @@ const LATE: Record<string, readonly string[]> = {
     "src/components/laneReview/LaneReviewPhoneSheet.tsx",
     "src/components/pipelines/PipelineTemplatePicker.tsx",
   ],
+  telegram: [
+    "src/components/TelegramPanel.tsx",
+    "src/components/TelegramReports.tsx",
+    "src/components/settings/TelegramSection.tsx",
+  ],
+  "file preview": [
+    "src/components/preview/PreviewSheet.tsx",
+    "src/components/preview/DocumentPanes.tsx",
+    "src/components/preview/TextPane.tsx",
+    "src/components/preview/ImagePane.tsx",
+  ],
+  album: [
+    "src/components/taskAlbum/TaskAlbum.tsx",
+    "src/components/taskAlbum/TaskFiles.tsx",
+  ],
   conversation: [
     "src/components/LogFeed.tsx",
     "src/components/feed/parse.ts",

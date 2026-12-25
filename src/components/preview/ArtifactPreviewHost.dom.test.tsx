@@ -10,7 +10,8 @@ import { setLocale } from "@/lib/i18n";
 import { hostedSheetEdge, setHostedColumnLeft, setLeftShellInset } from "../shellLayout";
 import { useModalLayer } from "../modalLayer";
 import { useMenuDismiss } from "../kanban/kanbanMenus";
-import { ArtifactPreviewHost, hostedRoom, hostedSheetWidth, roomForSheet } from "./ArtifactPreviewHost";
+import { ArtifactPreviewHost } from "./ArtifactPreviewHost";
+import { hostedRoom, hostedSheetWidth, roomForSheet } from "./PreviewFrame";
 import { artifactMetaUrl } from "./artifactResource";
 import { openArtifactPreview } from "./previewBus";
 

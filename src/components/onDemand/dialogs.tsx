@@ -6,6 +6,7 @@ import { X } from "@/components/icons";
 import { Z } from "@/components/layers";
 import { MobileSheet } from "@/components/mobile/MobileSheet";
 import type { MobileSheetName } from "@/components/mobile/mobileNav";
+import { TelegramPanelShell } from "@/components/TelegramPanelShell";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { handleOverlayEscape } from "@/lib/overlay";
@@ -88,6 +89,21 @@ export const LaneReviewPhoneSheet = onDemand(
 export const PipelineTemplatePicker = onDemand(
   () => import("@/components/pipelines/PipelineTemplatePicker").then((file) => file.PipelineTemplatePicker),
   frame({ title: (t) => t("pipelineTemplates.title"), box: "sm:h-[560px] sm:max-h-[calc(100dvh-2rem)] sm:max-w-[460px]", close: onClose }),
+);
+
+/** A task's images and files. The board card that opens it is its React parent. */
+export const TaskAlbum = onDemand(
+  () => import("@/components/taskAlbum/TaskAlbum").then((file) => file.TaskAlbum),
+  function LateAlbum({ props, failure }) {
+    const { t } = useLocale();
+    return <LateDialog inCard title={t(props.filesAvailable && props.initialView === "files" ? "files.title" : "album.title")} box="sm:h-[min(88vh,960px)] sm:max-w-[1120px]" failure={failure} onClose={props.onClose} />;
+  },
+);
+
+/** The Telegram panel hangs on its footer row, or stands at the foot of the phone. */
+export const TelegramPanel = onDemand(
+  () => import("@/components/TelegramPanel").then((file) => file.TelegramPanel),
+  ({ props, failure }) => <TelegramPanelShell busy={!failure} onClose={props.onClose}><div className="px-3 py-2.5"><LateBody failure={failure} /></div></TelegramPanelShell>,
 );
 
 /** The Accounts panel hangs on its trigger, so its frame does too: the panel's own place, header and ×. */

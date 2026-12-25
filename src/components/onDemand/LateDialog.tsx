@@ -1,7 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 
 import { Z } from "@/components/layers";
@@ -22,13 +22,15 @@ export function LateBody({ failure }: { failure: PartFailure | null }) {
  * phone, the dialog's own box (`box`) above it. It holds the keyboard as the
  * dialog will: focus moves in, Tab stays in, Escape and × close it.
  */
-export function LateDialog({ title, onClose, failure, box, overlay = false }: {
+export function LateDialog({ title, onClose, failure, box, overlay = false, inCard = false }: {
   title: string;
   onClose: () => void;
   failure: PartFailure | null;
   /** The size of the dialog that is coming, as `sm:` classes. */
   box: string;
   overlay?: boolean;
+  /** Drawn by a board card: presses and keys stay out of the card's drag, open and moves. Escape and Tab are read on the window, so they pass. */
+  inCard?: boolean;
 }) {
   const { t } = useLocale();
   const ref = useRef<HTMLDivElement>(null);
@@ -47,8 +49,13 @@ export function LateDialog({ title, onClose, failure, box, overlay = false }: {
     const frame = ref.current;
     if (frame && !frame.contains(document.activeElement)) frame.focus({ preventScroll: true });
   }, [failed]);
+  const keep = inCard ? {
+    onPointerDown: (event: PointerEvent) => event.stopPropagation(),
+    onClick: (event: MouseEvent) => event.stopPropagation(),
+    onKeyDown: (event: KeyboardEvent) => { if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation(); },
+  } : null;
   return createPortal(
-    <div className={`fixed inset-0 ${overlay ? Z.overlay : Z.modal} flex items-center justify-center bg-black/40 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div {...keep} className={`fixed inset-0 ${overlay ? Z.overlay : Z.modal} flex items-center justify-center bg-black/40 sm:p-8`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={ref} role="dialog" aria-modal="true" aria-label={title} aria-busy={!failed} tabIndex={-1} data-late-dialog=""
         className={`flex h-full w-full flex-col overflow-hidden bg-canvas text-primary shadow-2 outline-none max-sm:pt-[env(safe-area-inset-top)] sm:rounded-[12px] sm:border sm:border-border ${box}`}>
         <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-border bg-raised pl-4 pr-1">

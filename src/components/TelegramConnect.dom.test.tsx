@@ -7,7 +7,7 @@ import type { TelegramConnectionState } from "@/hooks/useTelegramConnection";
 import type { TelegramStatusPayload } from "@/lib/telegram/contracts";
 import { installActEnv } from "@/test-helpers/actEnv";
 
-import { QrImage, TelegramPanel } from "./TelegramConnect";
+import { QrImage, TelegramPanel } from "./TelegramPanel";
 
 const dom = new Window();
 installActEnv();
