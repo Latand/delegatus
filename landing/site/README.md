@@ -94,7 +94,7 @@ position comes back. PNGs go to `/tmp/landing-fullscreen-renders/`.
 
 | file | what it holds |
 | --- | --- |
-| `index.html` | the header, the hero with the film and its chapters, «What you can leave to Delegatus», the Board, the seven sections of live frames (run, full autonomy, learned rules, open, limits, reach, FAQ), the install section, the footer and the install-box template |
+| `index.html` | the header, the hero with the film and its chapters, «What you can leave to Delegatus», the Board, the seven sections of live frames (run, full autonomy, learned rules, open, limits, reach, FAQ), the install section, the footer with the version and what its release brought, and the install-box template |
 | `styles.css` | the page: type, the light and dark tokens, the film and its poster, the frames around the demo |
 | `copy.js` | every visible string of the page in English and Ukrainian, and the two install prompts. The strings of the approved page are copied verbatim from the round-3 prototype |
 | `film.js` | the hero's film: the poster until a click, then the browser's own player with captions; the chapter list; the language switch |
@@ -131,6 +131,11 @@ kept for up to 30 days, and asks again after a minute; without an earlier answer
 the visitor gets the releases page. Browsers never store the redirect.
 A renamed installer in `publish.yml` needs the same change in `download.ts`.
 The footer's version comes from npm and stays hidden until npm answers.
+
+The three points under it, «New in 2.9.0», are written by hand: `news.title` and
+`news.c1`–`news.c3` in `copy.js`, with the English text repeated in `index.html`.
+They name their release, so they stay true when a later one ships. Change them
+with a release worth telling about, and publish the page after that release is out.
 
 ```
 CHROME_BIN=/usr/bin/google-chrome-stable bun landing/site/capture.ts --check-downloads
@@ -331,9 +336,9 @@ Where these frames depart from a real install, on purpose:
 - The tick panel's release, auto-rotation and Turbo sections are not answered,
   so they do not draw: the panel stays short enough for the frame, and Turbo
   is not shipped yet.
-- The phone has no limit history (the burndown lives in the desktop rail's
-  footer only), so the `history` tab hides at phone widths and a phone frame
-  showing it falls back to `spend`.
+- On a phone the product opens an account's limit chart as a sheet from the
+  accounts screen. The demo does not drive it, so the `history` tab hides at
+  phone widths and a phone frame showing it falls back to `spend`.
 
 ## Decisions where the brief was open
 
