@@ -79,6 +79,23 @@ test("fresh build marks exclude totals and overlap only the late portion of a mo
     expect(beforeTick()).toBe(600);
     monitor.tick();
     expect(beforeTick()).toBe(600);
+
+    // Independent handlers can share the poll. Every admitted line gets
+    // the same verdict, even when the monitor stops before its next tick.
+    for (const stop of [false, true]) {
+      at += 20;
+      const reads = [capture(), capture(), capture()];
+      for (const { sink, lines } of reads) {
+        await timedFiles(async () => {
+          at += 10;
+          return new Response(null, { status: 304 });
+        }, sink, now, monitor)(request());
+        expect(lines).toHaveLength(0);
+      }
+      if (stop) monitor.stop();
+      else { at += 600; monitor.tick(); }
+      for (const { row } of reads) expect(row()).toMatchObject({ elapsedMs: 10, pauseOverlapMs: stop ? 0 : 10 });
+    }
   } finally { monitor.stop(); }
 });
 

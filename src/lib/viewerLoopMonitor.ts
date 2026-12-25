@@ -159,7 +159,8 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   // Request readers share the first poll, so a pause already in progress
   // at dispatch is clipped at dispatch. No history or active request list.
   let paused = 0, poll: { paused: boolean } | undefined;
-  // Only admitted lines that end inside an undecided poll need its verdict.
+  // Admission happens before registration. A poll stays undecided for at
+  // most 500 ms, so each route can retain at most its two burst tokens.
   const pendingLines: Array<(late: boolean) => void> = [];
   const gapLimit = () => process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500;
   let gapCount = 0, gapTotalMs = 0, maxGapMs = 0, omittedLabels = 0, droppedOperations = 0;
@@ -348,7 +349,7 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   return {
     resolvePause(end: number, emit: (late: boolean) => void) {
       const pending = end - last - intervalMs;
-      if (timer && pending > 0 && pending <= gapLimit() && pendingLines.length < 2) pendingLines.push(emit);
+      if (timer && pending > 0 && pending <= gapLimit()) pendingLines.push(emit);
       else emit(pending > gapLimit());
     },
     pauseReader() {
@@ -447,8 +448,9 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       requestWorkload.forgetOpening(opening);
       profiler?.stop(); profiler = undefined;
       if (timer) clearTimeout(timer);
+      const late = now() - last - intervalMs > gapLimit();
+      for (const emit of pendingLines.splice(0)) emit(late);
       timer = undefined;
-      for (const emit of pendingLines.splice(0)) emit(false);
       poll = undefined;
       heapSignals.stop(); completed = []; spans.observeSite();
       void watchdog?.stop().catch(() => {}); watchdog = undefined;
