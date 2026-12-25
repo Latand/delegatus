@@ -1,6 +1,6 @@
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, readRegistryRoot } from "@/lib/agent/registry";
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { maintainerCallerOf } from "@/lib/boardMaintenance/guard";
@@ -16,10 +16,10 @@ const handler = needsYouHandler({
     const id = callerConversationId(request);
     if (!request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) return { authority: { kind: "root", conversationId: null }, seats: [], maintainer: null };
     if (!id) return { authority: { kind: "unidentified" }, seats: [], maintainer: null };
-    const snapshot = agentRegistry().readOnlySnapshot();
-    const root = liveRootSession({ conversations: Object.values(snapshot.conversations), configuredRootId: process.env.LLV_ROOT_CONVERSATION_ID ?? null });
+    const { root, maintainer } = readRegistryRoot(agentRegistry(), process.env.LLV_ROOT_CONVERSATION_ID ?? null,
+      (source, snapshot) => ({ root: liveRootSession(source), maintainer: maintainerCallerOf(id, snapshot) }));
     return { authority: root?.conversationId === id ? { kind: "root", conversationId: id } : { kind: "worker", conversationId: id, role: null },
-      seats: authorizedManagerSeats(productionManagerAuthoritySources()), maintainer: maintainerCallerOf(id, snapshot) };
+      seats: authorizedManagerSeats(productionManagerAuthoritySources()), maintainer };
   }, read: readNeedsYou,
 });
 function workspacePOST(request: NextRequest) { return handler(request); }

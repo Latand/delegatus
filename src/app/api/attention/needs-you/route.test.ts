@@ -99,7 +99,12 @@ test("POST validates durable seat ownership, revocation, supersession and migrat
     const digest = createHash("sha256").update(capability).digest("hex");
     let seats = [], revocations = [], conversation, reads = 0;
     const registry = {
-      conversation: ref => ref === id || ref === oldId ? conversation : null,
+      canonicalConversationId: ref => ref === oldId ? id : ref,
+      withConversationAliases: read => read(registry.canonicalConversationId),
+      conversationAuthorityFacts: ref => registry.canonicalConversationId(ref) === id ? {
+        id, hasGeneration: conversation.generations.length > 0, directories: [],
+        superseded: !!conversation.supersededBy, project: conversation.projectOwnership.project,
+      } : null,
       conversationIdForSpawnCapabilityDigest: value => value === digest ? id : null,
       readOnlySnapshot: () => ({ conversations: { [id]: conversation }, conversationAliases: {}, entries: {} }),
     };

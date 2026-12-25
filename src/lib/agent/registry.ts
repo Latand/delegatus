@@ -14,7 +14,7 @@ import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } fr
 import { assertMemberLaunchAllowed, memberLaunchRevocationId } from "@/lib/team/memberLaunchAuthority";
 import { worktreeProtection, type WorktreeProtection } from "./worktreeProtection";
 import { agentSignalDomainAlive, normalizeAgentSignalDomain, normalizeSignalBoundaryOff, type AgentSignalDomain, type SignalBoundaryOff } from "@/lib/runtime/agentSignalSandbox";
-import { liveRootSession } from "@/lib/root/adopt";
+import { liveRootSession, type RootSessionSource } from "@/lib/root/adopt";
 import { hostExitWriterPending, readHostExit, reclaimHostExit, type HostExitRecord } from "@/lib/runtime/hostExit";
 import { StateLockDeferredError, stateLockAttempt, stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -8691,6 +8691,14 @@ export class AgentRegistry {
     });
   }
 
+  readRootSource<T>(configuredRootId: string | null, project: (source: RootSessionSource, file: RegistryFile) => T): T {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return measureRegistryRead("registry.keyed", () => this.sqliteStore!.readRootSource(configuredRootId, project));
+    }
+    const file = this.readOnlySnapshot();
+    return project({ configuredRootId, conversations: Object.values(file.conversations) }, file);
+  }
+
   /** Caller identity reads only the capability and ancestry candidates. */
   mcpCallerSnapshot(conversationId: string | null, ancestry: readonly number[], configuredRootId: string | null) {
     if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
@@ -15385,7 +15393,7 @@ export class AgentRegistry {
           if (!sameHandOff(taken)) throw new DeliveryReservationConflictError();
           return clone(taken);
         }
-        if (Object.values(file.heldDeliveries).some((delivery) => delivery.command.operationId === operationId)) {
+        if (registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId).length) {
           throw new DeliveryReservationConflictError();
         }
         const owner: DeliveryOperationOwner = { ...ownerFor(identity, operationId), directAdmission: "native-queue-add" };
@@ -15397,7 +15405,7 @@ export class AgentRegistry {
       const previous = file.deliveryOperationOwners[previousOperationId];
       const delivery = previous
         ? file.heldDeliveries[previous.deliveryId]
-        : Object.values(file.heldDeliveries).find((candidate) => candidate.command.operationId === previousOperationId);
+        : registryRowsMatching(file, "heldDeliveries", "command.operationId", previousOperationId)[0];
       if (recorded) {
         /* The id a retry mints can already name another request's row: a
            Queue-for-Codex hand-off that supplied it, or another send's attempt.
@@ -15832,7 +15840,7 @@ export class AgentRegistry {
       const owner = file.deliveryOperationOwners[operationId];
       const delivery = owner
         ? file.heldDeliveries[owner.deliveryId]
-        : Object.values(file.heldDeliveries).find((candidate) => candidate.command.operationId === operationId);
+        : registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId)[0];
       if (!delivery || delivery.command.operationId !== operationId) return null;
       /* Network replay after the first mutation converges on the same parked or
          assigned reservation. A terminal unverified settlement is the same
@@ -15863,7 +15871,7 @@ export class AgentRegistry {
       const owner = file.deliveryOperationOwners[operationId];
       const delivery = owner
         ? file.heldDeliveries[owner.deliveryId]
-        : Object.values(file.heldDeliveries).find((candidate) =>
+        : registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId).find((candidate) =>
           candidate.command.operationId === operationId
           && resolveConversationAlias(file, candidate.conversationId) === canonicalId);
       // A legacy failure with no disposition retains duplicate risk, exactly
@@ -16139,4 +16147,12 @@ export function setAgentRegistryForTests(value: AgentRegistry | null): void {
 export function closeAgentRegistryForTests(): void {
   registryProcessState.__llvAgentRegistry?.close();
   registryProcessState.__llvAgentRegistry = null;
+}
+
+/** Plain registries without SQLite still resolve the role from their own view. */
+export function readRegistryRoot<T>(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "readRootSource">>,
+  configuredRootId: string | null, project: (source: RootSessionSource, file: RegistryFile) => T): T {
+  if (registry.readRootSource) return registry.readRootSource(configuredRootId, project);
+  const file = registry.readOnlySnapshot();
+  return project({ configuredRootId, conversations: Object.values(file.conversations) }, file);
 }

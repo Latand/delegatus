@@ -41,8 +41,8 @@ import { DocumentRefusal as RelayDocumentRefusal } from "@/lib/telegram/bot/docu
 import { relayServiceToolsOp } from "@/lib/externalRelay/ownerServiceTools";
 import { RELAY_CLONE_MCP_CALLER_HEADER, relayCloneCapabilityIdentity, relayCloneConversationAllowed } from "@/lib/externalRelay/routeGuard";
 import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/historyProjection";
-import { registryReceiptsForConversation } from "@/lib/agent/registry";
-import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
+import { readRegistryRoot, registryReceiptsForConversation } from "@/lib/agent/registry";
+import { registryRowsMatching, registryConversationsForPath } from "@/lib/agent/sqliteRegistryStore";
 import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { PrototypeError } from "@/lib/prototypeReview/input";
 import { legatusFormReceiptScope, legatusFormTarget } from "@/lib/prototypeReview/legatusRead";
@@ -1433,11 +1433,7 @@ function mcpSenderOrigin(
  * step with what the registry actually stamps.
  */
 function rootSessionSource(): RootSessionSource {
-  const snapshot = agentRegistry().readOnlySnapshot();
-  return {
-    conversations: Object.values(snapshot.conversations),
-    configuredRootId: process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null,
-  };
+  return readRegistryRoot(agentRegistry(), process.env.LLV_ROOT_CONVERSATION_ID?.trim() || null, source => source);
 }
 
 /**
@@ -7166,11 +7162,6 @@ async function boardSnapshot(
   const liveOnly = args.liveOnly === true;
   const limit = Math.max(1, Math.min(200, integer(args.limit, 100)));
   const snapshot = dependencies.registrySnapshot();
-  const conversationsByPath = new Map<string, RegistrySnapshot["conversations"][string]>();
-  for (const conversation of Object.values(snapshot.conversations)) {
-    for (const generation of conversation.generations) conversationsByPath.set(generation.path, conversation);
-    for (const pathname of conversation.continuityPaths ?? []) conversationsByPath.set(pathname, conversation);
-  }
   const scan = await dependencies.completedFileScan();
   const files = scan.snapshot.files;
   const conversations = files
@@ -7182,7 +7173,7 @@ async function boardSnapshot(
     .map((entry) => {
       const conversation = entry.conversationId
         ? snapshot.conversations[entry.conversationId]
-        : conversationsByPath.get(entry.path);
+        : registryConversationsForPath(snapshot, entry.path).at(-1);
       const conversationId = conversation?.id ?? entry.conversationId ?? null;
       const edge = conversationId ? snapshot.lineageEdges[conversationId] : undefined;
       return {
