@@ -1,6 +1,7 @@
 import { artifactContentUrl } from "@/components/preview/artifactResource";
 import { openArtifactPreview } from "@/components/preview/previewBus";
-import { useFileGrant } from "../fileGrant";
+import { useContext } from "react";
+import { LocalFilesContext, useFileGrant } from "../fileGrant";
 import { resolveLink } from "@/lib/artifact/linkTarget";
 
 export function FileRef({ file, line }: { file: string; line?: number }) {
@@ -10,7 +11,7 @@ export function FileRef({ file, line }: { file: string; line?: number }) {
   /* The feed's one link resolver decides: a transcript deep-links to its
      conversation, any other absolute path opens the file preview at the line.
      Repo-relative paths in a finding have no base here and stay code chips. */
-  const target = resolveLink(label);
+  const target = useContext(LocalFilesContext) ? resolveLink(label) : null;
   if (target?.kind === "viewer") {
     return (
       <a href={target.hash} className={`${cls} text-accent underline decoration-dotted`} title={label}>

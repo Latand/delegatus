@@ -1831,13 +1831,14 @@ function expectPipelineLeaseFree() {
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
   const lane = await create(h.ports, stages);
+  // Provisioning can reserve and dispatch in the first tick. Hold delivery
+  // as soon as the real reservation is persisted, including on that tick.
   const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
-  // Let admission persist its intent, then hold dispatch at that exact boundary.
   h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
-  await tickPipelines([], h.ports);
-  if (!reservation()) await tickPipelines([], h.ports);
-  expect(reservation()?.phase).toBe("reserved");
+  for (let tick = 0; tick < 2 && !reservation(); tick++) await tickPipelines([], h.ports);
   h.ports.structuredDeliveryPublication = () => "ready";
+  expect(reservation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
   return h;
 }
 

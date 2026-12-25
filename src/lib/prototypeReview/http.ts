@@ -207,8 +207,13 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       critic = gate.pass;
     }
     const round = await publishPrototype(input,taskId,stage?.source ?? { conversationId: caller.conversationId },seat,critic);
-    await postPrototypeReviewToTelegram(round);
+    const post = await postPrototypeReviewToTelegram(round);
+    // A replay can return a stored post. Keep delivery metadata and diagnostics out of the seat's receipt.
+    const telegramPost = taskId === null && post && ["pending", "sent", "failed", "uncertain"].includes(post.state)
+      ? { state: post.state, reason: typeof post.reason === "string" ? safeTelegramPost(post)?.reason : undefined }
+      : undefined;
     return NextResponse.json({ reviewId: round.id, taskId, project: round.project, title: round.title, variants: round.variants.length,
+      telegramPost,
       ...(round.critic ? { critic: { stageId: round.critic.stageId, attempt: round.critic.attempt, outcome: round.critic.outcome } } : {}),
       ...(round.questions ? { questions: round.questions.length } : {}),
       frames: round.variants.reduce((n,v) => n + v.frames.length,0), videos: round.variants.reduce((n,v) => n + v.videos.length,0) });

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { deriveRepositorySetup } from "./cloudEnvironmentSetup";
 import { cloudEnvironmentTestContext } from "./codexCloudEnvironments.fixture";
 import { cloudEnvironmentSelection, readCloudEnvironmentBindings, setCloudEnvironmentOverride } from "./codexCloudEnvironments";
 
@@ -20,6 +21,20 @@ test("a preparation under an override validates the override row without moving 
     validatedAt: f.input.now(), environmentId: "asenvcfg_account-a" });
   // The write token the operator holds is still current after the validation.
   expect(await write(f, 1, null)).toMatchObject({ ok: true });
+});
+
+test("the override row names the additional setup its ready environment goes without", async () => {
+  const setupFiles: Record<string, string> = { ".bun-version": "1.4.0", "bun.lock": "" };
+  const f = fixture({ setupFiles, installScript: deriveRepositorySetup(setupFiles).installScript });
+  setupFiles["web/bun.lock"] = "";
+  expect(await write(f, 0)).toMatchObject({ ok: true });
+  expect(await f.prepare()).toMatchObject({ state: "ready" });
+  expect(overrideRow(f)).toMatchObject({ state: "ready", code: null,
+    reason: "Recommended setup missing from the selected environment: bun install --frozen-lockfile (web)" });
+  // Withdrawn, there is nothing left to report on it.
+  delete setupFiles["web/bun.lock"];
+  expect(await f.prepare()).toMatchObject({ state: "ready" });
+  expect(overrideRow(f)).toMatchObject({ state: "ready", reason: null });
 });
 
 test("a preparation that fails under an override reports its code, reason and retries on the override row", async () => {

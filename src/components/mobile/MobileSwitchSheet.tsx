@@ -97,7 +97,7 @@ export function switchList(candidates: readonly SwitchCandidate[], { seatKey = n
     label: candidate.label ?? (candidate.file ? cleanTitle(candidate.file.title, 90) : candidate.key),
     meta: candidate.meta ?? null,
     section: candidate.section
-      ?? (candidate.key === seatKey ? "orchestrator" : candidate.file ? SECTION_OF[chatState(candidate.file, { nowMs })] : "drafts"),
+      ?? (candidate.key === seatKey ? "orchestrator" : candidate.file ? candidate.file.cloudAttempt?.unresolved ? "recent" : SECTION_OF[chatState(candidate.file, { nowMs })] : "drafts"),
   }));
   return SWITCH_SECTIONS.flatMap((section) => entries.filter((entry) => entry.section === section));
 }

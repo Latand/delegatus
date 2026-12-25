@@ -27,11 +27,12 @@ import { laneAnswerItems, menuAnswers } from "../kanban/laneAnswerMenu";
 import { browserPipelinePorts, type PipelinePorts } from "../kanban/pipelinePorts";
 import { currentStageId, pipelineActionOptions, shownAttempt, type PipelineActionKind } from "../kanban/stagesModel";
 import { usePipelineActions, type PipelineActionIntent } from "../kanban/usePipelineActions";
+import { stageConversationFile } from "../pipelines/cloudConversation";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import {
-  attemptNavTarget,
+  attemptConversation,
   patchPipeline,
   pipelineLinkedTasks,
-  resolveStageNavFile,
   stageAsksOperator,
   stageAttempts,
   stageConfigurable,
@@ -518,10 +519,10 @@ export function MobilePipelineScreen({
   const [picks, setPicks] = useState<ReadonlyMap<string, number>>(() => new Map());
   const panes = useMemo<SheetPane[]>(() => pipeline.stages.map((stage) => {
     const shown = shownAttempt(pipeline, stage.id, picks.get(stage.id) ?? null);
-    const target = shown ? attemptNavTarget(shown) : null;
-    const file = target ? resolveStageNavFile(target, files) : null;
+    const target = attemptConversation(pipeline, stage.id, shown);
+    const file = stageConversationFile(t, [pipeline], files, target);
     return { stage, attempts: operationalAttempts(pipeline, stage.id), shown, file, readerKey: file && stage.id === selected ? conversationIdentity(file) : null };
-  }), [pipeline, picks, files, selected]);
+  }), [t, pipeline, picks, files, selected]);
   const [placement] = useState(() => new ReaderPlacement());
   const parkRef = useCallback((park: HTMLDivElement | null) => placement.setPark(park), [placement]);
   const chosenPane = panes.find((pane) => pane.readerKey && pane.file);
@@ -560,9 +561,9 @@ export function MobilePipelineScreen({
   };
   const dismissed = pipelineHiddenFromBoard(pipeline);
   const openAttempt = (target: StageNavTarget): void => {
-    const file = resolveStageNavFile(target, files);
+    const file = stageConversationFile(t, [pipeline], files, target);
     if (file) onOpenConversation(file);
-    else window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
+    else if (!isCloudConversationPath(target.agentPath)) window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
   };
   /* The board summary leaves out tasks finished long ago, but the lane still
      names them: its menu reads those by id (the same scoped read a card open
@@ -898,7 +899,7 @@ function usePastRows(pipeline: Pipeline, flows: readonly Flow[], flowsById: Read
           state: pastAttemptState(t, row),
           tone: pastAttemptTone(row),
           atMs: row.atMs,
-          file: resolveStageNavFile({ conversationId: row.conversation.conversationId, agentPath: row.conversation.path }, files),
+          file: stageConversationFile(t, [pipeline], files, { conversationId: row.conversation.conversationId, agentPath: row.conversation.path }),
         };
       }),
       ...pipeline.stages.flatMap((stage) => reviewTranscripts(pipeline, stage, flows, files)

@@ -1188,7 +1188,20 @@ test.each([
         return;
       }
       expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      // The target's session reset passes after its last reading, so its room
+      // is unknown and nothing is dispatched. The reservation, the unanswered
+      // request and the queued input all wait for the next reading.
       setSystemTime(NOW + MINUTE);
+      await tick();
+      expect(strandedCalls).toHaveLength(2);
+      expectWaiting("No allowed account has verified capacity below 95%", true);
+      expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "starting", error: null });
+      expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      expect(readSeatQuotaObligation(project)?.state).toBe("owed");
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      const reread = sample(alternate!, 40, 0, NOW + MINUTE);
+      reread.limits!.session!.resetsAt = (NOW + 61 * MINUTE) / 1000;
+      registry.recordQuotaObservations([reread]);
       await tick();
       // Inside the bound the tick replays its own key, which re-admits the
       // target and is refused again; nothing retires the reservation.

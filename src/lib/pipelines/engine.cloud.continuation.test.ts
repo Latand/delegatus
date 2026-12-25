@@ -1,11 +1,12 @@
 import { expect, test, harness, create as createLane, loadPipelines, savePipelines, patchPipeline, pipelineRevision, rawPatchPipeline, tickPipelines, fs, path, realProvisioningRepo } from "./engine.fixture";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { tickPipelinesController } from "./controllerPass";
-import { selectPipelineControllerWork } from "./store";
+import { pipelineArtifactsDir, selectPipelineControllerWork } from "./store";
 import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/settings";
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
 import { PUBLICATION_PENDING_DETAIL } from "./headContinuation";
+import { publicationChallenge } from "./publicationGrant";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError } from "./cloudHostedErrors";
 import { create, stage, lane, attempt, fixture, step, submitted, taskId } from "./engine.cloud.fixture";
@@ -51,6 +52,23 @@ async function cloudBuilder(name: string, stages: unknown[]) {
     cleanup: async () => { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); } };
 }
 
+/** A clean retry leaves the failed export in private storage. For an explicit
+    continuation the seat reviews and stages that exact patch before committing. */
+async function stagePartialDiff(git: Awaited<ReturnType<typeof realProvisioningRepo>>["git"]) {
+  const { id, worktreeDir } = lane();
+  const cloud = attempt().cloud!;
+  const patch = cloud.patch!;
+  expect(patch.applied).toBeUndefined();
+  expect(await git(worktreeDir, "status", "--porcelain")).toBe("");
+  expect(await git(worktreeDir, "rev-parse", "HEAD")).toBe(cloud.headSha);
+  const root = path.join(pipelineArtifactsDir(id), "cloud");
+  const files = fs.readdirSync(root).map(key => path.join(root, key, patch.digest + ".patch"));
+  const file = files.find(candidate => fs.existsSync(candidate));
+  expect(file).toBeDefined();
+  await git(worktreeDir, "apply", "--index", "--", file!);
+  expect(await git(worktreeDir, "write-tree")).toBe(patch.tree);
+}
+
 /** The same builder after its first attempt returned a partial diff and a fail
     verdict, with that diff committed by the seat. */
 async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) {
@@ -60,6 +78,7 @@ async function partialCloudBuilder(name: string, stages: unknown[] = [builder]) 
   const base = lane().lastPassedCommit;
   expect(attempt().verdict?.status).toBe("fail");
   if (attempt().effectiveRole.access === "read-write") {
+    await stagePartialDiff(f.git);
     expect(await f.git(lane().worktreeDir, "diff", "--cached", "--name-only")).toBe("existing.txt");
     await f.git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
   }
@@ -132,6 +151,35 @@ test.each(["operator", "creator"] as const)("a failed Cloud stage's committed he
   } finally { await f.cleanup(); }
 }, 90_000);
 
+test.each(["stale", "changed"] as const)("a %s SHA directs a failed Cloud builder to publish before retrying", async shape => {
+  const f = await partialCloudBuilder(`continuation-hint-${shape}`);
+  try {
+    const { ports } = f.h, exec = ports.exec, first = await f.head();
+    let head = first;
+    ports.exec = async (command, args, ...rest) => {
+      const result = await exec(command, args, ...rest);
+      if (shape === "changed" && head === first && args[0] === "rev-parse" && args[1] === "HEAD") {
+        head = await seatCommit(f);
+      }
+      return result;
+    };
+    const refused = await f.publish(shape === "changed" ? first : "f".repeat(40));
+    ports.exec = exec;
+    if (shape === "changed") expect(head).not.toBe(first);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("pipeline_action publish");
+    expect(refused.error).not.toContain("use retry-stage");
+    expect((await f.publish(head)).error).toBeUndefined();
+    expect(await f.remoteHead()).toBe(head);
+    expect((await f.publish("f".repeat(40))).error).toContain("use retry-stage");
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+    await step(f.h);
+    await submitted(f.h);
+    expect(attempt().n).toBe(2);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 test("publishing a failed stage's head refuses every unsafe request and changes nothing", async () => {
   const f = await partialCloudBuilder("continuation-guards");
   try {
@@ -180,18 +228,44 @@ test("a creator replaced while the head is verified no longer publishes it", asy
   } finally { await f.cleanup(); }
 }, 90_000);
 
-test("a head that does not descend from the accepted head is not published", async () => {
-  const f = await partialCloudBuilder("continuation-unrelated");
+test.each(["accepted", "published"] as const)("an unrelated head must be rebuilt on the %s history before Cloud retry", async history => {
+  const f = await partialCloudBuilder(`continuation-unrelated-${history}`);
   try {
     const { h, git } = f;
+    const first = await f.head();
+    if (history === "published") expect((await f.publish(first)).error).toBeUndefined();
+    const parent = history === "published" ? first : f.base;
+    const parked = lane();
     // An orphan commit stands for a rewritten history that dropped the accepted head.
     const orphan = await git(f.worktree(), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "Rewritten history");
     await git(f.worktree(), "reset", "--hard", orphan);
     const refused = await patchPipeline(lane().id, { action: "publish", acceptedSha: orphan }, h.ports);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("not an ancestor");
-    expect(await f.remoteHead()).toBe(f.base);
-    expect(lane().runs[0]!.attempts.every(item => item.headContinuation === undefined)).toBe(true);
+    expect(refused.error).toContain(f.base);
+    expect(refused.error).toContain("published lane history");
+    expect(refused.error).not.toContain("use retry-stage to continue from the current head");
+    fs.writeFileSync(path.join(f.worktree(), "keep.txt"), "preserve this work\n");
+    await git(f.worktree(), "add", "keep.txt");
+    await git(f.worktree(), "commit", "-m", "Work on the unrelated branch");
+    const work = await f.head();
+    expect((await f.publish(work)).status).toBe(409);
+    expect(await f.remoteHead()).toBe(parent);
+    expect(lane()).toEqual(parked);
+    await git(f.worktree(), "branch", "saved-work", work);
+    await git(f.worktree(), "reset", "--hard", parent);
+    await git(f.worktree(), "cherry-pick", "saved-work");
+    const rebuilt = await f.head();
+    expect(await git(f.worktree(), "rev-parse", "HEAD^")).toBe(parent);
+    expect(await git(f.worktree(), "show", "HEAD:keep.txt")).toBe("preserve this work");
+    expect((await f.publish(rebuilt)).error).toBeUndefined();
+    expect(await f.remoteHead()).toBe(rebuilt);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await step(h);
+    await submitted(h);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, rebuilt]);
+    expect(lane().lastPassedCommit).toBe(f.base);
+    expect(lane().runs[0]!.attempts[0]!.verdict?.status).toBe("fail");
   } finally { await f.cleanup(); }
 }, 60_000);
 
@@ -351,6 +425,323 @@ test("an answered decision waits for the publication of the stage's head instead
 }, 90_000);
 
 const operator = { kind: "operator" } as never;
+
+test.each(["success", "admission", "reservation", "transport"] as const)(
+  "a fresh owner grant retries only the refused continuation (%s)", async boundary => {
+    const f = await partialCloudBuilder(`continuation-grant-${boundary}`);
+    try {
+      const { ports } = f.h, exec = ports.exec, head = await f.head(), id = lane().id;
+      const verdict = attempt().verdict;
+      savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+      let pushes = 0, changeOnRead = "";
+      const changeParent = () => {
+        const row = lane();
+        row.runs[0]!.attempts.at(-1)!.headContinuation!.parentSha = "a".repeat(40);
+        savePipelines([row]);
+      };
+      ports.exec = async (command, args, ...rest) => {
+        if (command === "git" && args[0] === "push") pushes++;
+        const result = await exec(command, args, ...rest);
+        if (changeOnRead && args[0] === changeOnRead) {
+          changeOnRead = "";
+          changeParent();
+        }
+        return result;
+      };
+      const allow = refusePushes(f.origin);
+      expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+      allow();
+      const refused = lane();
+      const request = { action: "publish" as const, acceptedSha: head, publicationRetryChallenge: publicationChallenge(refused) };
+      expect(request.publicationRetryChallenge).toBeTruthy();
+      const retry = () => rawPatchPipeline(id, request, ports, operator);
+      expect((await rawPatchPipeline(id, request, ports, agentWithoutRole)).status).toBe(403);
+      for (const acceptedSha of [f.base, head.slice(0, 10), "f".repeat(40)]) {
+        expect((await rawPatchPipeline(id, { ...request, acceptedSha }, ports, operator)).status).toBe(409);
+      }
+      const other = structuredClone(refused);
+      other.delivery!.operation!.sha = other.runs[0]!.attempts.at(-1)!.headContinuation!.sha = "b".repeat(40);
+      expect((await rawPatchPipeline(id, { ...request, publicationRetryChallenge: publicationChallenge(other) }, ports, operator)).status).toBe(409);
+      expect(lane()).toEqual(refused);
+      expect(pushes).toBe(1);
+      if (boundary === "success") {
+        const early = await rawPatchPipeline(id, { action: "retry-stage" }, ports, operator);
+        expect(early.status).toBe(409);
+        expect(early.error).toContain("get_pipeline");
+        expect(early.error).toContain("publicationRetryChallenge");
+        expect(early.error).toContain(`acceptedSha=${head}`);
+        expect(lane()).toEqual(refused);
+        expect(f.submits).toHaveLength(1);
+      }
+      if (boundary === "admission") {
+        changeOnRead = "merge-base";
+        expect((await retry()).status).toBe(409);
+        expect(changeOnRead).toBe("");
+        expect(lane().delivery!.operation).toEqual(refused.delivery!.operation);
+        expect(pushes).toBe(1);
+        return;
+      }
+      expect((await retry()).error).toBeUndefined();
+      expect((await retry()).status).toBe(409);
+      if (boundary === "reservation") changeParent();
+      if (boundary === "transport") changeOnRead = "ls-remote";
+      const { publishPipelineBranch } = await import("./git");
+      const result = await publishPipelineBranch(lane(), ports.exec, { acceptedSha: head });
+      expect(changeOnRead).toBe("");
+      expect(result.ok).toBe(boundary === "success");
+      expect(lane().delivery!.operation!.state).toBe("settled");
+      expect((await retry()).status).toBe(409);
+      expect(pushes).toBe(boundary === "success" ? 2 : 1);
+      expect(await f.remoteHead()).toBe(boundary === "success" ? head : f.base);
+      expect(lane()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.base });
+      expect(attempt().verdict).toEqual(verdict);
+      expect(attempt().acceptedForReview).not.toBe(true);
+      if (boundary === "success") {
+        expect(publicationChallenge(lane())).toBeUndefined();
+        expect((await patchPipeline(id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+        await step(f.h);
+        await submitted(f.h);
+        expect(attempt().n).toBe(2);
+        expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
+        expect(lane().lastPassedCommit).toBe(f.base);
+        expect(attempt().cloud?.continuedFrom).toEqual({ sha: head, parentSha: f.base, attempt: 1 });
+        expect(pushes).toBe(2);
+      }
+    } finally { await f.cleanup(); }
+  }, 90_000);
+
+test.each(["pause", "override"] as const)("a fresh grant replaces a continuation reservation superseded by %s", async change => {
+  const f = await partialCloudBuilder(`continuation-superseded-${change}`);
+  try {
+    const { ports } = f.h, exec = ports.exec, id = lane().id, head = await f.head(), verdict = attempt().verdict;
+    savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+    const allow = refusePushes(f.origin);
+    expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+    allow();
+    let pushes = 0;
+    ports.exec = async (command, args, ...rest) => {
+      if (command === "git" && args[0] === "push") pushes++;
+      return exec(command, args, ...rest);
+    };
+    const publish = (publicationRetryChallenge: string | undefined) =>
+      rawPatchPipeline(id, { action: "publish", acceptedSha: head, publicationRetryChallenge }, ports, operator);
+    const stale = publicationChallenge(lane());
+    expect((await publish(stale)).error).toBeUndefined();
+    const reservation = lane().delivery!.operation!;
+    expect(reservation.state).toBe("pending");
+    if (change === "pause") {
+      expect((await rawPatchPipeline(id, { action: "pause", reason: "hold" }, ports, operator)).error).toBeUndefined();
+      expect((await rawPatchPipeline(id, { action: "resume" }, ports, operator)).error).toBeUndefined();
+    } else {
+      expect((await rawPatchPipeline(id, { action: "override-stage", stageId: "build", runtime: "local" }, ports, operator)).error).toBeUndefined();
+    }
+    await f.settle(f.h);
+    expect(lane().delivery!.operation).toMatchObject({ id: reservation.id, state: "settled", result: { outcome: "superseded" } });
+    expect(pushes).toBe(0);
+    expect(await f.remoteHead()).toBe(f.base);
+    const fresh = publicationChallenge(lane());
+    expect(fresh).toBeTruthy();
+    expect(fresh).not.toBe(stale);
+    expect((await publish(stale)).status).toBe(409);
+    expect((await publish(fresh)).error).toBeUndefined();
+    expect((await publish(fresh)).status).toBe(409);
+    await f.settle(f.h);
+    expect((await publish(fresh)).status).toBe(409);
+    expect(lane().publicationRecovery?.[head]?.history.filter(entry => entry.operationId === reservation.id))
+      .toEqual([expect.objectContaining({ cause: "superseded", retryAt: null })]);
+    expect(pushes).toBe(1);
+    expect(await f.remoteHead()).toBe(head);
+    expect(lane()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.base });
+    expect(attempt().verdict).toEqual(verdict);
+    expect(attempt().acceptedForReview).not.toBe(true);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test.each(["answer", "reset", "local"] as const)("a gated continuation preserves the owner's recovery route (%s)", async route => {
+  const f = await partialCloudBuilder(`continuation-retry-${route}`);
+  try {
+    const { ports } = f.h, id = lane().id, first = await f.head();
+    const row = lane();
+    row.publicationRetryGate = {};
+    if (route === "answer") {
+      const parked = row.runs[0]!.attempts.at(-1)!;
+      parked.state = "needs_decision";
+      parked.verdict = { status: "needs_decision", findings: [failReason] };
+    }
+    savePipelines([row]);
+    if (route === "reset") {
+      expect((await f.publish(first)).error).toBeUndefined();
+      await seatCommit(f);
+    }
+    const head = await f.head(), allow = refusePushes(f.origin);
+    expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+    allow();
+    const retry = () => patchPipeline(id, { action: "retry-stage" }, ports, operator);
+    if (route === "answer") {
+      const answer = (clientRequestId: string) => rawPatchPipeline(id, { action: "resolve-decision", clientRequestId, answer: "Continue.",
+        expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, ports, operator);
+      expect(await answer("early-answer")).toMatchObject({ status: 409, error: expect.stringContaining(`acceptedSha=${head}`) });
+      expect(attempt().n).toBe(1);
+      expect((await patchPipeline(id, { action: "publish", acceptedSha: head, publicationRetryChallenge: publicationChallenge(lane()) }, ports)).error).toBeUndefined();
+      expect((await answer("after-push")).error).toBeUndefined();
+    } else if (route === "reset") {
+      expect(await f.remoteHead()).toBe(first);
+      await f.git(f.worktree(), "reset", "--hard", first);
+      const exec = ports.exec;
+      ports.exec = async (command, args, ...rest) => {
+        const result = await exec(command, args, ...rest);
+        if (args[0] === "rev-parse" && args[1] === "HEAD") savePipelines([{ ...lane(), controlGeneration: "changed" }]);
+        return result;
+      };
+      expect((await retry()).status).toBe(409);
+      ports.exec = exec;
+      expect((await retry()).error).toBeUndefined();
+    } else {
+      expect((await rawPatchPipeline(id, { action: "override-stage", stageId: "build", runtime: "local" }, ports, operator)).error).toBeUndefined();
+      expect((await retry()).error).toBeUndefined();
+      expect(await f.remoteHead()).toBe(f.base);
+      return;
+    }
+    await step(f.h);
+    await submitted(f.h);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, first]);
+    expect(lane().lastPassedCommit).toBe(f.base);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test.each(["merge", "reset"] as const)("a fresh grant publishes the replacement continuation after %s", async route => {
+  const f = await partialCloudBuilder(`continuation-replacement-${route}`);
+  try {
+    const { h, git, submits } = f, id = lane().id, first = await f.head();
+    savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+    const retry = () => patchPipeline(id, { action: "retry-stage" }, h.ports);
+    const { viewerMcpBindings, productionDomainDependencies, viewerMcpToolPolicy } = await import("@/lib/mcp/bindings");
+    const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+    const domain: import("@/lib/mcp/bindings").ViewerMcpDomainDependencies = {
+      ...productionDomainDependencies,
+      callerAttribution: () => ({ kind: "agent", conversationId: "conversation_creator", role: "builder" }),
+      attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_creator", role: "builder" }),
+      patchPipeline: (id, req, _ports, actor, assert) => rawPatchPipeline(id, req, h.ports, actor, assert),
+    };
+    const service = createMcpToolService(viewerMcpBindings(undefined, undefined, domain), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+    const read = async (publicationRetrySha?: string, scope: { full?: boolean; stageId?: string } = {}) => {
+      const answer = await service.callTool("get_pipeline", { pipelineId: id, publicationRetrySha, ...scope });
+      if (!answer.ok) throw new Error(answer.error);
+      expect(answer.publicationRetryChallenge).toHaveLength(64);
+      if (typeof answer.publicationRetryChallenge !== "string") throw new Error("Missing retry challenge");
+      return answer.publicationRetryChallenge;
+    };
+    let remote = first, refused = first;
+    if (route === "merge") {
+      const tree = await git(f.worktree(), "rev-parse", `${f.base}^{tree}`);
+      remote = await git(f.worktree(), "commit-tree", tree, "-p", f.base, "-m", "Other published work");
+      await git(f.worktree(), "push", "origin", `${remote}:refs/heads/${lane().branch}`);
+      expect((await f.publish(first)).error).toContain("fetch and merge");
+    } else {
+      expect((await f.publish(first)).error).toBeUndefined();
+      refused = await seatCommit(f);
+      const allow = refusePushes(f.origin);
+      expect((await f.publish(refused)).error).toContain("REFUSED-BY-POLICY");
+      allow();
+    }
+    const old = await read(), original = lane(), after = original.publicationRetryGate!.after;
+    expect(old).toBeTruthy();
+    expect(after).toBeTruthy();
+    if (route === "merge") {
+      await git(f.worktree(), "fetch", "origin", lane().branch);
+      await git(f.worktree(), "merge", "--no-edit", "FETCH_HEAD");
+    } else {
+      await git(f.worktree(), "reset", "--hard", first);
+      f.diff(diffOf("two", "partial"));
+      expect((await retry()).error).toBeUndefined();
+      await f.settle(h);
+      expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+      await stagePartialDiff(git);
+      await git(f.worktree(), "commit", "-m", "Continue from the previous published head");
+    }
+    const clean = await f.head(), before = lane(), failed = before.runs[0]!.attempts;
+    expect(before.publicationRetryGate?.after).toBe(after);
+    expect(await git(f.worktree(), "status", "--porcelain")).toBe("");
+    const publish = (publicationRetryChallenge: string, acceptedSha = clean) =>
+      rawPatchPipeline(id, { action: "publish", acceptedSha, publicationRetryChallenge }, h.ports, operator);
+    expect((await publish(old)).status).toBe(409);
+    const challenge = await read(clean);
+    expect(challenge).toBeTruthy();
+    for (const scope of [{ full: true }, { stageId: "build" }]) {
+      expect(await read(clean, scope)).toBe(challenge);
+    }
+    const { GET } = await import("@/app/api/pipelines/[id]/route");
+    const { NextRequest } = await import("next/server");
+    const { soloBrowserSession } = await import("@/lib/agent/operatorSession");
+    const response = await GET(new NextRequest(`http://127.0.0.1/api/pipelines/${id}?publicationRetrySha=${clean}`,
+      { headers: { cookie: `llv_operator=${soloBrowserSession()}` } }),
+      { params: Promise.resolve({ id }) });
+    expect(await response.json()).toMatchObject({ ok: true, publicationRetryChallenge: challenge });
+    if (route === "reset") {
+      // Even a challenge for the right SHA must have the current attempt.
+      expect((await publish(publicationChallenge(original, clean)!)).status).toBe(409);
+    }
+    const early = await retry();
+    expect(early.status).toBe(409);
+    expect(early.error).toContain(`publicationRetrySha=${clean}`);
+    expect((await publish(challenge, refused)).status).toBe(409);
+    expect((await publish(challenge, clean.slice(0, 10))).status).toBe(409);
+    const request = { action: "publish" as const, acceptedSha: clean, publicationRetryChallenge: challenge };
+    expect((await rawPatchPipeline(id, request, h.ports, agentWithoutRole)).status).toBe(403);
+    expect((await rawPatchPipeline(id, request, h.ports, operator, undefined, undefined, false)).status).toBe(403);
+    fs.writeFileSync(path.join(f.worktree(), "unsaved.txt"), "keep\n");
+    expect((await publish(challenge)).status).toBe(409);
+    fs.rmSync(path.join(f.worktree(), "unsaved.txt"));
+    // Keep just one side of the merge, or drop the published start of attempt 2.
+    const tree = await git(f.worktree(), "rev-parse", `${clean}^{tree}`);
+    for (const parent of route === "merge" ? [remote, first] : [f.base]) {
+      const dropped = await git(f.worktree(), "commit-tree", tree, "-p", parent, "-m", "Missing history");
+      await git(f.worktree(), "reset", "--hard", dropped);
+      const rejected = await publish(await read(dropped), dropped);
+      expect(rejected.status).toBe(409);
+      expect(rejected.error).toContain(parent === remote ? first : remote);
+    }
+    await git(f.worktree(), "reset", "--hard", clean);
+    expect(await f.remoteHead()).toBe(remote);
+    expect(lane()).toEqual(before);
+    let pushes = 0;
+    const exec = h.ports.exec;
+    h.ports.exec = async (command, args, ...rest) => {
+      if (command === "git" && args[0] === "push") pushes++;
+      return exec(command, args, ...rest);
+    };
+    const admitted = await service.callTool("pipeline_action", { pipelineId: id, clientRequestId: "publish-replacement", ...request });
+    expect(admitted.ok, admitted.ok ? "" : admitted.error).toBe(true);
+    expect(challenge).not.toBe(old);
+    expect((await publish(challenge)).status).toBe(409);
+    await f.settle(h);
+    expect((await publish(old)).status).toBe(409);
+    expect((await publish(challenge)).status).toBe(409);
+    expect(pushes).toBe(1);
+    expect(await f.remoteHead()).toBe(clean);
+    await git(f.worktree(), "merge-base", "--is-ancestor", remote, clean);
+    await git(f.worktree(), "merge-base", "--is-ancestor", first, clean);
+    expect(attempt().headContinuation).toMatchObject({ sha: clean, parentSha: f.base });
+    expect((await retry()).error).toBeUndefined();
+    await step(h);
+    await submitted(h);
+    expect(submits.map(input => input.headSha)).toEqual(route === "merge" ? [f.base, clean] : [f.base, first, clean]);
+    expect(attempt().cloud?.continuedFrom).toEqual({ sha: clean, parentSha: f.base, attempt: failed.length });
+    const continued = lane();
+    expect(continued.lastPassedCommit).toBe(f.base);
+    expect(continued.reviewPending).toEqual(before.reviewPending);
+    expect(continued.reviewGrants).toEqual(before.reviewGrants);
+    expect(continued.reviewAcceptances).toEqual(before.reviewAcceptances);
+    for (const [i, prior] of failed.entries()) {
+      const retained = continued.runs[0]!.attempts[i]!;
+      expect(retained.verdict).toEqual(prior.verdict);
+      expect(retained.verdict?.status).toBe("fail");
+      expect(retained.acceptedForReview).not.toBe(true);
+      expect(retained.expectedReviewHeadSha).toEqual(prior.expectedReviewHeadSha);
+      expect(retained.reviewHeadSha).toEqual(prior.reviewHeadSha);
+    }
+  } finally { await f.cleanup(); }
+}, 90_000);
 
 /** Another lane for the same branch, as creation records it. */
 async function competingLane(name: string, owner = lane()) {
@@ -560,6 +951,7 @@ test("a builder that fails again after a continuation publishes its next head an
     await f.settle(h);
     expect(attempt()).toMatchObject({ n: 2, state: "failed" });
     expect(lane().lastPassedCommit).toBe(f.base);
+    await stagePartialDiff(git);
     await git(f.worktree(), "commit", "-m", "Land the second partial diff");
     const second = await f.head();
     expect((await f.publish(second)).error).toBeUndefined();
@@ -594,6 +986,7 @@ test.each(["refused", "refused twice", "interrupted", "later attempt"] as const)
       expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
       await f.settle(h);
       expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+      await stagePartialDiff(git);
       await git(f.worktree(), "commit", "-m", "Land the second partial diff");
     }
     const holder = attempt().n;
@@ -841,6 +1234,7 @@ test("a Claude Cloud builder that ended partial continues from its published hea
     await run();
     expect({ state: lane().state, detail: lane().stateDetail }).toEqual({ state: "needs_decision", detail: failReason });
     const base = lane().lastPassedCommit;
+    await stagePartialDiff(git);
     await git(lane().worktreeDir, "commit", "-m", "Land the partial cloud diff");
     const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
     expect((await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports)).error).toBeUndefined();
@@ -902,6 +1296,7 @@ test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps 
       return;
     }
     // The collected task ended with a fail verdict and holds nothing any more.
+    await stagePartialDiff(git);
     await git(f.worktree(), "commit", "-m", "Land the partial cloud diff");
     const collected = await f.head();
     expect((await f.publish(collected)).error).toBeUndefined();
@@ -991,7 +1386,7 @@ test("a held task that retry-stage cannot collect names the way to give it up", 
   } finally { await f.cleanup(); }
 }, 90_000);
 
-test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknown keeps its custody: publish is refused (%s record)", async shape => {
+test.each(["recorded", "legacy", "stale"] as const)("a submission whose outcome is unknown keeps its custody: publish is refused (%s record)", async shape => {
   const f = await cloudBuilder(`continuation-unknown-${shape}`, [builder]);
   try {
     const { h, submits } = f;
@@ -1010,20 +1405,23 @@ test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknow
     }
     const base = lane().lastPassedCommit;
     const head = await seatCommit(f);
-    const refused = await f.publish(head);
+    const refused = await f.publish(shape === "stale" ? "f".repeat(40) : head);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("a Codex Cloud submission whose outcome is unknown");
+    expect(refused.error).not.toContain("use retry-stage");
     expect(refused.error).not.toContain("Run retry-stage first");
     expect(refused.error).toContain("retry-stage refuses it on every runtime");
     await f.settle(h);
     expect(await f.remoteHead()).toBe(base);
     expect(attempt().headContinuation).toBeUndefined();
-    // Both actions read the same custody, also after the stage moved to another runtime.
-    const retry = () => patchPipeline(lane().id, { action: "retry-stage" }, h.ports);
-    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
-    expect((await f.publish(head)).error).toBe(refused.error);
+    if (shape !== "stale") {
+      // Both actions read the same custody, also after the stage moved to another runtime.
+      const retry = () => patchPipeline(lane().id, { action: "retry-stage" }, h.ports);
+      expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+      expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
+      expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+      expect((await f.publish(head)).error).toBe(refused.error);
+    }
     expect(submits).toHaveLength(1);
     // The way out it names: the seat accepts the committed head and leaves the stage.
     expect(refused.error).toContain("skip-stage");

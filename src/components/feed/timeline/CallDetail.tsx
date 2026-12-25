@@ -78,7 +78,7 @@ function Facts({ item, exitCode, cwd }: { item: CallItem; exitCode: number | nul
 
 export function CallDetailView({ item, outputOnly = false }: { item: CallItem; outputOnly?: boolean }) {
   const { t } = useLocale();
-  const { phone } = useTimeline();
+  const { phone, stale } = useTimeline();
   const lineAt = useRawLine();
   const detail = useMemo(() => callDetail(item, item.line === null ? undefined : lineAt(item.line) ?? undefined), [item, lineAt]);
   const input = outputOnly ? null : detail.input;
@@ -88,7 +88,7 @@ export function CallDetailView({ item, outputOnly = false }: { item: CallItem; o
   const errors = output?.stderr.trim() ? output.stderr : "";
   const fields = input?.kind === "fields" ? input.fields : [];
   const nothing = !(input && (input.kind !== "fields" || fields.length)) && !text && !errors && !item.pictures.length;
-  const running = item.state === "running";
+  const running = item.state === "running" && !stale;
   return (
     <div data-call-detail={item.id}>
       <EntityLinks links={item.links} />

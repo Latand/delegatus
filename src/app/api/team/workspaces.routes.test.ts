@@ -23,6 +23,7 @@ import { POST as createProject } from "../projects/create/route";
 import { POST as claim } from "./claim/route";
 import { POST as createInvite } from "./invites/route";
 import { POST as join } from "./join/[code]/route";
+import { GET as readTeam } from "./route";
 import { PUT as place } from "./workspace-projects/route";
 import { DELETE as deleteWorkspace, PATCH as patchWorkspace } from "./workspaces/[id]/route";
 import { GET as listWorkspaces, POST as createWorkspace } from "./workspaces/route";
@@ -105,6 +106,19 @@ describe("solo", () => {
     expect((await create(undefined, { id: W1, name: "A" })).status).toBe(401);
     expect((await put(undefined, { project: "repo-a", workspaceId: null })).status).toBe(401);
     expect(fs.existsSync(path.join(stateDir, "team", "team.sqlite"))).toBe(false);
+  });
+});
+
+describe("who the answer was made for", () => {
+  test("each member's own answer names that member and their role, next to the access it states", async () => {
+    const { owner, member } = await team();
+    const readers = await Promise.all([owner, member].map(async (cookie) => {
+      const { reader, canManage } = await view(cookie);
+      const { me } = await (await readTeam(call("/api/team", { cookie }))).json() as { me: { id: string; role: string } };
+      expect(reader).toEqual({ id: me.id, role: me.role } as NonNullable<typeof reader>);
+      return [reader?.role, canManage];
+    }));
+    expect(readers).toEqual([["owner", true], ["member", false]]);
   });
 });
 

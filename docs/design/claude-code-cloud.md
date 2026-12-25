@@ -1084,6 +1084,9 @@ and S3 timings.
   contract as PR #3302's cloud stages. For Claude it starts with the receipt
   line and counts only when bound to the last part (4.4, Poll and read). It settles through `tickCloudStage` and
   the existing fail edges.
+- **Tokens:** a settling poll also returns `modelUsage` from the session's
+  newest `result` that reports any, and Activity counts it
+  (`docs/design/activity-token-usage.md` §4 rule 11).
 - **Diff (S4):** for build and fix stages, the runtime lines tell the session
   to run, as its last step: `git add -A`, `git diff --cached --binary <headSha>`
   to a file, then print its byte count and SHA-256, then print it in numbered

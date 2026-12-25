@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import { translate } from "@/lib/i18n";
+import { cloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -82,7 +83,10 @@ const { receipts } = await import("./mobile/MobileReceipt");
 const { getMobileNav, resetMobileNavForTests } = await import("./mobile/mobileNav");
 const { resetPhoneKanbanPlaces } = await import("./mobile/phoneKanbanPlace");
 const { resetOrchestratorSeatCacheForTests } = await import("./orchestrator/useOrchestratorSeat");
+const { memoryFilesSnapshotStore } = await import("@/lib/client/filesSnapshotStore");
+const { PHONE_OPEN_PATH, watchPhoneOpen } = await import("@/lib/client/phoneOpen");
 const { transcriptFocusHash } = await import("./search/GlobalSearch");
+const { timelineStorageKey } = await import("./kanban/boardTimelineStore");
 
 const NOW = Math.floor(Date.now() / 1000);
 const iso = (secondsAgo: number) => new Date((NOW - secondsAgo) * 1_000).toISOString();
@@ -156,6 +160,30 @@ const PIPELINES: Pipeline[] = [{
   state: "needs_decision", pausedState: null, stateDetail: null, srcPath: null, srcConversationId: null, createdAt: iso(7_200), closedAt: null,
 } as unknown as Pipeline];
 
+/* A lane whose stage runs in Claude Code cloud, on a task of the atlas project:
+   its conversation is no file, and its name is no address. */
+const CLOUD_LANE = "lane-atlas-cloud";
+const CLOUD_PATH = cloudConversationPath(CLOUD_LANE, "implement", 1);
+const CLOUD_TASK = "Index the atlas tiles";
+const CLOUD_PIPELINE = {
+  id: CLOUD_LANE, task: CLOUD_TASK, taskIds: ["t-cloud"], project: ATLAS, repoDir: "/repo", worktreeDir: "/repo-atlas", branch: "lane/atlas",
+  baseBranch: "main", baseRef: "main", lastPassedCommit: "",
+  stages: [{ id: "implement", kind: "run", runtime: "claude-cloud", effectiveRole: role("builder"), next: null }],
+  runs: [{ stageId: "implement", attempts: [{
+    n: 1, state: "running", startedAt: iso(600), completedAt: null, effectiveRole: role("builder"), activatedBy: null, conversationId: null, agentPath: null,
+    definition: { runtime: "claude-cloud" },
+    cloud: { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } },
+  }] }],
+  cursor: { stageId: "implement", state: "running", input: null, activatedBy: null },
+  state: "running", pausedState: null, stateDetail: null, srcPath: null, srcConversationId: null, createdAt: iso(7_200), closedAt: null,
+} as unknown as Pipeline;
+/** The file list each poll serves, and every request the page makes. */
+let served = { pipelines: PIPELINES, tasks: TASKS };
+const requested: string[] = [];
+function serveCloudLane(): void {
+  served = { pipelines: [...PIPELINES, CLOUD_PIPELINE], tasks: [...TASKS, task("t-cloud", ATLAS, "assigned", CLOUD_TASK, null)] };
+}
+
 const emptyBoard = (): BoardProjectStateV1 => ({
   schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {},
   prefs: { manual: [], hidden: [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [], viewMode: null, taskPanelOpen: false },
@@ -168,6 +196,10 @@ function stubFetch(lookup?: (id: string) => Promise<Response>): void {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
+    requested.push(url);
+    if (url.includes("/transcript?")) {
+      return Response.json({ steps: [{ id: "1", kind: "step", lines: [JSON.stringify({ timestamp: iso(60), type: "assistant", uuid: "e1", message: { role: "assistant", content: [{ type: "text", text: "Reading the tiles." }] } })] }], before: null, live: true });
+    }
     if (lookup && method === "GET" && url.startsWith("/api/tasks?")) {
       const id = new URL(url, "http://localhost").searchParams.get("id");
       if (id) return lookup(id);
@@ -178,7 +210,7 @@ function stubFetch(lookup?: (id: string) => Promise<Response>): void {
         files: FILES,
         projectCatalog: [LEDGER, ATLAS, MESH, NAMELESS].map((project) => ({ project, conversations: 2, smt: NOW - 30 })),
         projectDisplayNames: NAMES,
-        flows: [], pipelines: PIPELINES, workflows: [], tasks: TASKS, systemHealth: {},
+        flows: [], pipelines: served.pipelines, workflows: [], tasks: served.tasks, systemHealth: {},
       });
     }
     if (url.startsWith("/api/board")) {
@@ -222,6 +254,8 @@ beforeEach(() => {
   dom.document.body.replaceChildren();
   taskPatches.length = 0;
   boards.clear();
+  served = { pipelines: PIPELINES, tasks: TASKS };
+  requested.length = 0;
   receipts.dismiss();
   resetMobileNavForTests();
   stubFetch();
@@ -238,13 +272,13 @@ afterEach(() => {
   dom.document.body.replaceChildren();
 });
 
-async function mountOverview(): Promise<HTMLElement> {
+async function mountOverview(ready = "[data-phone-kanban] [data-phone-card]"): Promise<HTMLElement> {
   const host = dom.document.createElement("div");
   dom.document.body.append(host);
   const root = createRoot(host as unknown as HTMLElement);
   mounted = root;
   await act(async () => { root.render(<Viewer />); });
-  await until(() => Boolean(host.querySelector("[data-phone-kanban] [data-phone-card]")));
+  await until(() => Boolean(host.querySelector(ready)));
   return host as unknown as HTMLElement;
 }
 
@@ -290,6 +324,43 @@ const FEED = "[data-feed-state], [data-feed-key]";
 const inlineConversation = (host: HTMLElement) =>
   host.querySelector("[data-kanban-reader], [data-reader-slot], [data-kanban-board]")
   ?? [...host.querySelectorAll("[data-phone-card]")].find((card) => card.querySelector(`${FEED}, [data-mobile2-conversation]`));
+
+test("a phone open is reported as saved while the browser's own board stands, and as the server's once the list replaced it", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const box = dom.HTMLElement.prototype.getBoundingClientRect;
+  const answer = globalThis.fetch;
+  const reports: Array<{ saved: boolean }> = [];
+  let release = () => {};
+  const list = new Promise<void>((resolve) => { release = resolve; });
+  const saved = await (await answer("/api/files")).text();
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (input === PHONE_OPEN_PATH) { reports.push(JSON.parse(String(init?.body)) as { saved: boolean }); return Response.json({ recorded: true }); }
+    if (String(input).startsWith("/api/files")) await list;
+    return answer(input, init);
+  }) as unknown as typeof fetch;
+  dom.HTMLElement.prototype.getBoundingClientRect = (() => ({ left: 0, top: 0, width: 300, height: 100, right: 300, bottom: 100, x: 0, y: 0 })) as unknown as typeof box;
+  try {
+    setTeamViewForTests({ mode: "solo", me: null, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+    setWorkspacesForTests({ mode: "solo" });
+    resetFilesClientCacheForTests(memoryFilesSnapshotStore({ authority: { owner: "solo", signature: "solo" }, version: 1, savedAt: Date.now() - 60_000, etag: '"saved"', text: saved }));
+    watchPhoneOpen();
+    const host = await mountOverview();
+    await until(() => reports.length === 1);
+    expect(reports.map((report) => report.saved)).toEqual([true]);
+    expect(cardTitled(host, "Reconcile the ledger export")).toBeTruthy();
+
+    // The same page as an open of its own, now on the server's list.
+    watchPhoneOpen();
+    release();
+    await until(() => reports.length === 2);
+    expect(reports.map((report) => report.saved)).toEqual([true, false]);
+  } finally {
+    release();
+    dom.HTMLElement.prototype.getBoundingClientRect = box;
+    await act(async () => { setTeamViewForTests(null); setWorkspacesForTests(null); });
+  }
+});
 
 test("on the phone the Overview is the phone kanban over every project, each card naming its project", async () => {
   const host = await mountOverview();
@@ -555,7 +626,7 @@ test("a conversation's link to an older task reads its record and opens the task
     await act(async () => {
       setTeamViewForTests({ mode: "team", me: { id: "member-a", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
         members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-      setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
+      setWorkspacesForTests({ mode: "team", reader: { id: "member-a", role: "member" }, canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
     });
     expect(readBoardAuthority()).not.toBe(reader);
     await until(() => !notice());
@@ -832,4 +903,95 @@ test("a link opened in a fresh tab: ‹ closes the conversation and F5 shows the
   const reloaded = await reloadPhone();
   await until(() => Boolean(reloaded.querySelector("[data-phone-kanban]")));
   expect(conversationScreen(reloaded, MESH_LOOSE)).toBeNull();
+});
+
+/* A cloud agent opened from the card's stage pill stands over the Overview like
+   a local one. No file is behind it, so nothing names it in the address and no
+   request of the file list carries its name; its lane places it again after a
+   reload and after Back and Forward. */
+const openCloudFromOverview = async (host: HTMLElement) => {
+  await tap(host.querySelector('[data-phone-kanban-tab="assigned"]'));
+  await tap(cardTitled(host, CLOUD_TASK)!.querySelector('[data-stage-open="implement"]'));
+  await until(() => Boolean(conversationScreen(host, CLOUD_PATH)?.querySelector("[data-cloud-label]")));
+};
+/** The page is as it should be with the cloud agent open: no notice, no name of
+    it in the address or in a file request. */
+const expectCloudScreenAlone = async (host: HTMLElement) => {
+  await act(async () => { await Bun.sleep(150); });
+  expect(conversationScreen(host, CLOUD_PATH)).not.toBeNull();
+  expect(getMobileNav().getState().stack).toEqual([{ kind: "board" }, { kind: "chat", id: CLOUD_PATH }]);
+  expect(host.textContent).not.toContain(en("viewer.staleFocusEntry"));
+  expect(decodeURIComponent(dom.location.href)).not.toContain("cloud:");
+  expect(requested.map((url) => decodeURIComponent(url)).filter((url) => url.startsWith("/api/files") && url.includes("cloud:"))).toEqual([]);
+};
+
+test("a cloud agent opened from the Overview stays through a reload, and through Back and Forward", async () => {
+  serveCloudLane();
+  const host = await mountOverview();
+  await openCloudFromOverview(host);
+  await expectCloudScreenAlone(host);
+
+  const reloaded = await reloadPhone();
+  await until(() => Boolean(conversationScreen(reloaded, CLOUD_PATH)));
+  await expectCloudScreenAlone(reloaded);
+
+  /* The platform's own Back and Forward, not the bar's ‹, which closes what it leaves. */
+  const traverse = async (step: () => void) => {
+    await act(async () => {
+      step();
+      await Bun.sleep(15);
+      window.dispatchEvent(new dom.PopStateEvent("popstate", { state: dom.history.state }) as unknown as Event);
+      await Bun.sleep(15);
+    });
+  };
+  await traverse(() => dom.history.back());
+  await until(() => Boolean(reloaded.querySelector("[data-phone-kanban]")));
+  await traverse(() => dom.history.forward());
+  await until(() => Boolean(conversationScreen(reloaded, CLOUD_PATH)));
+  await expectCloudScreenAlone(reloaded);
+});
+
+/* The phone's list keeps a cloud agent that was opened, as it keeps a local
+   one: a swipe away and back returns to it and the switcher lists it. */
+test("a swipe away from a cloud agent comes back to it, and the switcher still lists it", async () => {
+  serveCloudLane();
+  const host = await mountOverview();
+  await openCloudFromOverview(host);
+  const screen = () => host.querySelector('[data-mobile2-screen="chat"]')?.getAttribute("data-mobile2-conversation") ?? null;
+  const onTop = () => { const stack = getMobileNav().getState().stack; const top = stack[stack.length - 1]; return top?.kind === "chat" ? top.id : null; };
+  const swipe = async (dx: number) => {
+    const bar = host.querySelector("[data-mobile2-bar]") as HTMLElement;
+    const touches = (name: string, over: object) => Object.assign(new dom.Event(name, { bubbles: true }), over) as unknown as Event;
+    await act(async () => { bar.dispatchEvent(touches("touchstart", { touches: [{ clientX: 200, clientY: 20 }] })); });
+    await act(async () => { bar.dispatchEvent(touches("touchend", { touches: [], changedTouches: [{ clientX: 200 + dx, clientY: 20 }] })); });
+    await act(async () => { await Bun.sleep(60); });
+  };
+  expect(screen()).not.toBeNull();
+
+  /* One of the two directions has a sibling: the atlas reviewer. */
+  await swipe(-150);
+  const forward = onTop() !== CLOUD_PATH;
+  if (!forward) await swipe(150);
+  expect(onTop()).toBe(ATLAS_REVIEWER);
+
+  await tap(host.querySelector('[data-mobile2-open="switch"]'));
+  const rows = [...dom.document.querySelectorAll('[data-mobile2-sheet="switch"] [data-mobile2-conversation]')].map((row) => row.getAttribute("data-mobile2-conversation"));
+  expect(rows).toContain(CLOUD_PATH);
+  await act(async () => { getMobileNav().closeSheet(); await Bun.sleep(15); window.dispatchEvent(new dom.PopStateEvent("popstate", { state: dom.history.state }) as unknown as Event); await Bun.sleep(15); });
+
+  await swipe(forward ? 150 : -150);
+  expect(onTop()).toBe(CLOUD_PATH);
+  expect(host.querySelector("[data-cloud-label]")).not.toBeNull();
+});
+
+test("a stage row of a project's chronology opens the cloud conversation on the phone", async () => {
+  serveCloudLane();
+  dom.localStorage.setItem("llvProject", ATLAS);
+  dom.localStorage.setItem(timelineStorageKey(ATLAS), JSON.stringify({ view: "timeline", hours: 24, expanded: { "t-cloud": true, "group:still": true } }));
+  dom.history.replaceState(null, "", `/#p=${ATLAS}`);
+  /* The one stage row with a conversation behind it is the cloud lane's. */
+  const host = await mountOverview(".bt-stage[data-openable]");
+  await tap(host.querySelector(".bt-stage[data-openable]"));
+  await until(() => Boolean(conversationScreen(host, CLOUD_PATH)?.querySelector("[data-cloud-label]")));
+  expect(requested.map((url) => decodeURIComponent(url)).filter((url) => url.startsWith("/api/files") && url.includes("cloud:"))).toEqual([]);
 });

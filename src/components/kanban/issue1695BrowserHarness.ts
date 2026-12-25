@@ -5,7 +5,7 @@ import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
-import { chromium, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
+import { chromium, webkit, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
 import postcss from "postcss";
 import sharp from "sharp";
 
@@ -308,6 +308,11 @@ export const caseChromium = {
   launch: (...args: Parameters<typeof chromium.launch>) => owned(async () => recordFrames(await chromium.launch(...args)), (browser) => browser.close()),
   launchServer: (...args: Parameters<typeof chromium.launchServer>) => owned(() => chromium.launchServer(...args), (server) => server.kill()),
   connect: (wsEndpoint: string, options?: ConnectOptions) => owned(async () => recordFrames(await chromium.connect(wsEndpoint, options)), (browser) => browser.close()),
+};
+
+/** WebKit for the cases that also draw there, as `caseChromium` is Chromium. */
+export const caseWebkit = {
+  launch: (...args: Parameters<typeof webkit.launch>) => owned(async () => recordFrames(await webkit.launch(...args)), (browser) => browser.close()),
 };
 
 export function browserCaseDeadline(declared: number): number {
