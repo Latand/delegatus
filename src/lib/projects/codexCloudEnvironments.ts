@@ -120,17 +120,26 @@ export function cloudEnvironmentChoiceFingerprint(project: string, accountId: st
 function setupFailureReason(binding: CloudEnvironmentBinding): string | undefined {
   return binding.code === "setup_pin_missing" || binding.code === "setup_script_missing" ? binding.setupReason : undefined;
 }
-function projection(binding: CloudEnvironmentBinding): CloudEnvironmentProjection {
+/** Which part of the provider's reply was unreadable, in a fixed vocabulary. */
+const unreadableDetail = (binding: CloudEnvironmentBinding) => binding.code === "setup_script_unavailable" && binding.setupReason ? ` (${binding.setupReason})` : "";
+/** A manual override that no preparation has settled by its deadline is
+ * reported as past it, so the row never reads as discovering forever. */
+const overdueOverride = (binding: CloudEnvironmentBinding, now: number) =>
+  binding.kind === "override" && binding.environmentId !== null && binding.state === "discovering" && binding.deadlineAt <= now;
+function projection(binding: CloudEnvironmentBinding, now: number = Date.now()): CloudEnvironmentProjection {
   const choice = cloudEnvironmentSelection(binding.project, binding.accountId);
   const stale = binding.kind === "automatic" && binding.selection !== JSON.stringify(choice);
+  const overdue = overdueOverride(binding, now);
+  const code = overdue ? "setup_deadline_exceeded" : binding.code;
   return { project: canonicalProject(binding.project), accountId: binding.accountId, kind: binding.kind, repository: binding.repository, ref: binding.ref,
     environmentId: stale ? choice.environmentId || null : binding.environmentId, revision: binding.revision, accountVersion: binding.accountVersion,
-    state: stale ? "discovering" : binding.state, code: stale ? null : binding.code, validatedAt: stale ? null : binding.validatedAt,
+    state: stale ? "discovering" : overdue ? "unavailable" : binding.state, code: stale ? null : code, validatedAt: stale ? null : binding.validatedAt,
     retryAt: binding.retryAt, deadlineAt: binding.deadlineAt, retries: binding.retries,
-    source: choice.source, overrideRevision: choice.revision, reason: stale ? null : setupFailureReason(binding) ?? (binding.code ? ENVIRONMENT_REASONS[binding.code] : null) };
+    source: choice.source, overrideRevision: choice.revision,
+    reason: stale ? null : overdue ? ENVIRONMENT_REASONS.setup_deadline_exceeded : setupFailureReason(binding) ?? (code ? `${ENVIRONMENT_REASONS[code]}${unreadableDetail(binding)}` : null) };
 }
 /** Indexed project page. Reads neither initialize storage nor contact Cloud. */
-export function readCloudEnvironmentBindings(project: string, options: { accountId?: string; after?: string; limit?: number } = {}) {
+export function readCloudEnvironmentBindings(project: string, options: { accountId?: string; after?: string; limit?: number; now?: number } = {}) {
   const p = prefix(project); const account = options.accountId;
   if (account !== undefined && !id.safeParse(account).success) throw new Error("invalid Cloud account");
   const start = account ? `${p}${account}!` : p;
@@ -139,7 +148,7 @@ export function readCloudEnvironmentBindings(project: string, options: { account
   const store = readStore();
   try {
     const rows = projectRows(store, project, account, options.after, limit + 1);
-    return { bindings: rows.slice(0, limit).map(({ binding }) => projection(binding)), nextCursor: rows.length > limit ? rows[limit - 1]!.cursor : null };
+    return { bindings: rows.slice(0, limit).map(({ binding }) => projection(binding, options.now)), nextCursor: rows.length > limit ? rows[limit - 1]!.cursor : null };
   } finally { store?.close(); }
 }
 /** Merge bounded indexed pages by logical key, preferring a canonical row
@@ -167,18 +176,27 @@ function initial(project: string, accountId: string, repository: string, ref: st
     environmentId: null, revision: 0, principal: null, accountVersion: null, state: "discovering", code: null, validatedAt: null, retryAt: 0,
     deadlineAt: now + 10 * 60_000, retries: 0, setup: { intent }, actor: null, selection: JSON.stringify(cloudEnvironmentSelection(project, accountId)) };
 }
+/** `expectedRevision` of a manual write is the revision of the account's
+ * override row, which is `overrideRevision` on every row of a read and 0 until
+ * an override has been set. It is not the `revision` of an automatic binding,
+ * which every preparation advances. A refused write names the current one. */
+const OVERRIDE_REVISION_NOTE = "expectedRevision must equal overrideRevision, the revision of this account's manual override (0 before one is set), not the revision of an automatic binding";
+const overrideConflict = (override: CloudEnvironmentBinding | null | undefined) =>
+  ({ ok: false as const, conflict: true as const, binding: override ? projection(override) : null, overrideRevision: override?.revision ?? 0, reason: OVERRIDE_REVISION_NOTE });
 /** The route derives actor and authority. A manual write never edits an automatic row. */
 export async function setCloudEnvironmentOverride(input: { project: string; accountId: string; environmentId: string | null; expectedRevision: number; actor: string; assertCurrent: () => void }) {
   if (!id.safeParse(input.accountId).success || input.environmentId !== null && !configurationId(input.environmentId)
     || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw new Error("invalid Cloud environment override");
   const old = read(key(input.project, input.accountId, "", "", "override"));
-  if ((old?.revision ?? 0) !== input.expectedRevision) return { ok: false as const, conflict: true, binding: old ? projection(old) : null };
+  if ((old?.revision ?? 0) !== input.expectedRevision) return overrideConflict(old);
   const value = { ...(old ?? initial(input.project, input.accountId, "", "", "override", Date.now())),
     environmentId: input.environmentId, state: "discovering" as const, validatedAt: null, code: null, retryAt: 0,
     deadlineAt: Date.now() + 10 * 60_000, retries: 0, actor: input.actor };
-  try { return { ok: true as const, binding: projection(await update(value, input.expectedRevision, input.assertCurrent)) }; }
-  catch (error) {
-    if (error instanceof CloudEnvironmentError && error.code === "preparation_superseded") return { ok: false as const, conflict: true, binding: readCloudEnvironmentBindings(input.project, { accountId: input.accountId }).bindings.find(r => r.kind === "override") ?? null };
+  try {
+    const binding = projection(await update(value, input.expectedRevision, input.assertCurrent));
+    return { ok: true as const, binding, overrideRevision: binding.revision };
+  } catch (error) {
+    if (error instanceof CloudEnvironmentError && error.code === "preparation_superseded") return overrideConflict(read(key(input.project, input.accountId, "", "", "override")));
     throw error;
   }
 }
@@ -256,9 +274,47 @@ export async function recordCloudEnvironmentConnectFailure(input: PrepareCloudEn
 export type CloudEnvironmentPreparation = { state: "ready"; environmentId: string; selection: string; revision: number; principal: string }
   | { state: "pending"; retryAt: number; reason: string } | { state: "unavailable"; reason: string };
 
+/** Copy what a preparation under a manual override learned onto the override
+ * row, so the operator reads a validation or a concrete failure there and not
+ * a discovering row nothing advances. The write keeps the row's revision: that
+ * is the operator's compare-and-set token and part of the choice fingerprint
+ * in-flight work is checked against. It acts only while the override still
+ * names the environment and revision the preparation ran under. */
+async function settleOverride(input: PrepareCloudEnvironmentInput, result: CloudEnvironmentPreparation): Promise<void> {
+  if (result.state === "pending") return;
+  const project = canonicalProject(input.project), accountId = input.account.accountId;
+  const choice = cloudEnvironmentSelection(project, accountId);
+  const repository = githubRepositoryOfRemote(`https://github.com/${input.repository}`);
+  if (choice.source !== "account-override" || !repository) return;
+  const outcome = read(key(project, accountId, repository, input.ref.replace(/^refs\/heads\//, ""), "automatic"));
+  // Only the preparation that ran under this very choice speaks for it.
+  if (!outcome || outcome.selection !== JSON.stringify(choice) || outcome.state !== result.state) return;
+  const overrideKey = key(project, accountId, "", "", "override"), store = readStore();
+  if (!store) return;
+  try {
+    await store.mutate(async (rows, persist) => {
+      const current = rows.find(row => row.key === overrideKey);
+      if (!current || current.environmentId !== choice.environmentId || current.revision !== choice.revision) return;
+      const settled = outcome.state === "ready"
+        ? { state: "ready" as const, code: null, validatedAt: outcome.validatedAt, retries: 0, retryAt: outcome.retryAt, setupReason: undefined }
+        : { state: "unavailable" as const, code: outcome.code, validatedAt: null, retries: outcome.retries, retryAt: outcome.retryAt, setupReason: outcome.setupReason };
+      await persist([bindingSchema.parse({ ...current, ...settled })]);
+    }, undefined, false, 1000, undefined, [overrideKey]);
+  } finally { store.close(); }
+}
+
+/** One preparation slice, then the override row it settles, if any. A slice
+ * that throws (aborted, superseded) settles nothing. */
+export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInput, dependencies?: CloudEnvironmentDependencies): Promise<CloudEnvironmentPreparation> {
+  const result = await prepareCloudEnvironmentSlice(input, dependencies);
+  // The automatic row is the record; a busy store only delays this mirror to the next slice.
+  await settleOverride(input, result).catch(() => undefined);
+  return result;
+}
+
 /** A slice advances persisted setup checkpoints; pending work is scheduled by
  * the controller. No network request owns a shared storage lease. */
-export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInput, dependencies?: CloudEnvironmentDependencies): Promise<CloudEnvironmentPreparation> {
+async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput, dependencies?: CloudEnvironmentDependencies): Promise<CloudEnvironmentPreparation> {
   const now = input.now ?? Date.now;
   const project = canonicalProject(input.project), repository = githubRepositoryOfRemote(`https://github.com/${input.repository}`);
   if (!repository || !input.ref || input.ref.length > 256) return { state: "unavailable", reason: "Codex Cloud requires a GitHub repository and base ref" };
@@ -296,7 +352,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
     await checkpoint({ environmentId: null, setup: { intent: digest(JSON.stringify([saved.setup.intent, saved.revision, code])) }, state: "discovering",
       template: undefined, code: null, validatedAt: null, retryAt: 0, deadlineAt: now() + 10 * 60_000, retries: 0 });
   };
-  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupFailureReason(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})` };
+  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupFailureReason(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})${unreadableDetail(saved)}` };
   if (saved.retryAt > now() && saved.state !== "ready") return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   let backend: Awaited<ReturnType<typeof openCloudEnvironmentBackend>> | undefined;
   let setupSteps: string[] = [];
@@ -371,12 +427,21 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       }
     }
     const catalog = await backend.catalog(); guard();
+    // One entry whose script cannot be read must not hide a later entry that is
+    // Delegatus's own. It still stops creation: a second environment beside an
+    // environment whose setup cannot be seen could repeat on every attempt.
+    let unreadable: CloudEnvironmentError | undefined;
     for (const entry of catalog) {
       const repos = Array.isArray(entry.repositories) ? entry.repositories : [];
       if (repos.length !== 1) continue;
       const repo = repos[0] as Record<string, unknown>;
       if (typeof repo.ref !== "string" || repo.ref.replace(/^refs\/heads\//, "") !== ref) continue;
-      const config = await backend.detail(String(entry.id));
+      let config: EnvironmentConfiguration;
+      try { config = await backend.detail(String(entry.id)); }
+      catch (error) {
+        if (!(error instanceof CloudEnvironmentError) || error.code !== "setup_script_unavailable") throw error;
+        unreadable ??= error; continue;
+      }
       if (!await matches(config)) continue;
       const result = await consider(config); if (result) return result;
       if (!saved.setup.configId && saved.setup.createDispatched && entry.name === `delegatus-${saved.setup.intent}`) {
@@ -388,6 +453,7 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       }
     }
     if (!saved.setup.configId) {
+      if (unreadable) throw unreadable;
       if (saved.setup.createDispatched) throw new CloudEnvironmentError("setup_uncertain");
       const target = await backend.findRepository(repository); guard();
       // Copy only verified project setup fields. Secret and connection fields
@@ -486,9 +552,10 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
       ? { ...saved.setup, operationId: undefined, failedOperationId: safe.terminalOperationId, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 }
       : saved.setup;
     await checkpoint({ setup, state: "unavailable", code: safe.code, retries,
-      ...(safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
+      ...(safe.code === "setup_script_unavailable" ? { setupReason: safe.detail }
+        : safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
       ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: `Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}` } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
-    return { state: "unavailable", reason: setupFailureReason(saved) ?? safe.message };
+    return { state: "unavailable", reason: setupFailureReason(saved) ?? `${safe.message}${unreadableDetail(saved)}` };
   } finally { backend?.close(); }
 }
