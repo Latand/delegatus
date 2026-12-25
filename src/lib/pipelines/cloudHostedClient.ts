@@ -3,18 +3,21 @@ import { effortScale } from "@/lib/agent/efforts";
 import { setTimeout as delay } from "node:timers/promises";
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
-import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
+import { HostedCloudError, HostedSignedOut, HostedSubmitterUnknown, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
+import { confirmedSignIns, signInMemory, type SignInMemory } from "./cloudSignIns";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudSignIn, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -28,6 +31,11 @@ export function hostedCloudPrincipal(auth: Auth): string {
   try { subject = row(JSON.parse(Buffer.from(auth.token.split(".")[1], "base64url").toString())).sub ?? ""; } catch { /* Routing still binds opaque test/native tokens. */ }
   return createHash("sha256").update(JSON.stringify([auth.account ?? "", subject])).digest("hex");
 }
+const CHATGPT_REQUIRED = "requires an existing ChatGPT sign-in";
+/** Native auth answered, and named nobody. The words are the ones any missing ChatGPT sign-in has. */
+export class CodexSignedOutError extends Error { constructor() { super(`Codex Cloud ${CHATGPT_REQUIRED}`); } }
+/** The selected model provider needs no OpenAI sign-in, so native auth named nobody although somebody may be signed in. */
+export class CodexSignInUnnamedError extends Error { constructor() { super(`Codex Cloud ${CHATGPT_REQUIRED}`); } }
 type Input = Parameters<CloudStageClient["submit"]>[0];
 export type HostedCloudGuard = Pick<Input, "signal" | "assertCurrent">;
 /** A submission failed before sending any model-turn request. */
@@ -46,7 +54,21 @@ export type HostedCloudDependencies = {
   waitForEnvironment?: (signal: AbortSignal) => Promise<void>;
   /** The export's per-step deadline; provider fakes shorten it. */
   exportStepMs?: number;
+  /** Whom each account's sign-in file named when it was last confirmed; without one, known for the client's life only. */
+  signIns?: SignInMemory;
 };
+/** Items one connection may answer with when a whole session is read back, 100 to a page. */
+const ITEMS_PER_PAGE = 100, PAGES_PER_READ = 10;
+/** The sign-in's file as its metadata says it is; null when there is none. Its text is read by native auth only. */
+function signInVersion(home: string): string | null {
+  try { const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(path.join(home, "auth.json"), { bigint: true }); return [dev, ino, size, mtimeNs, ctimeNs].join(":"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+/** Whether the account's configuration keeps the sign-in, or may keep it, outside that file. Then the file says nothing of who is signed in. */
+function signInElsewhere(home: string): boolean {
+  try { return /^\s*["']?cli_auth_credentials_store["']?\s*=\s*["'](?!file["'])/m.test(fs.readFileSync(path.join(home, "config.toml"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
 const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 
 /** Only known cause names cross the transport boundary. Nested error payloads
@@ -161,7 +183,8 @@ async function authenticate(account: AccountContext, signal: AbortSignal): Promi
     await rpc("initialize", { clientInfo: { name: "delegatus_cloud", version: "1.0.0" }, capabilities: { experimentalApi: true } });
     child.stdin.write('{"method":"initialized","params":{}}\n');
     const auth = await rpc("getAuthStatus", { includeToken: true, refreshToken: false });
-    requireCloud(["chatgpt", "chatgptAuthTokens"].includes(String(auth.authMethod)), "requires an existing ChatGPT sign-in");
+    if (auth.authMethod == null) throw auth.requiresOpenaiAuth === true ? new CodexSignedOutError() : new CodexSignInUnnamedError();
+    requireCloud(["chatgpt", "chatgptAuthTokens"].includes(String(auth.authMethod)), CHATGPT_REQUIRED);
     const token = text(auth.authToken, "ChatGPT token unavailable");
     let claims: Row;
     try { claims = row(JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString())); }
@@ -287,6 +310,7 @@ export const hostedCloudDependencies: HostedCloudDependencies = {
   }),
   fetch,
   uuid: randomUUID,
+  signIns: confirmedSignIns,
 };
 
 
@@ -350,12 +374,22 @@ function transcriptPosition(before: string): [string, string | null] {
   return [value[0], value[1]];
 }
 
+const SIGN_IN_DEADLINE_MS = 20_000;
 /** Each controller job owns one bounded socket. There is no credential/session cache. */
 export function createHostedCloudStageClient(dependencies: HostedCloudDependencies = hostedCloudDependencies): CloudStageClient {
+  const signIns = dependencies.signIns ?? signInMemory();
+  const version = (home: string) => signInElsewhere(home) ? null : signInVersion(home);
+  /** Native auth's answer, remembered for the file it was read from. One that changed meanwhile belongs to neither version. */
+  const authenticateNow: HostedCloudDependencies["authenticate"] = async (account, signal) => {
+    const read = () => { try { return version(account.home); } catch { return null; } };
+    const before = read(), auth = await dependencies.authenticate(account, signal);
+    if (before !== null && read() === before) signIns.set(account.home, { version: before, who: hostedCloudPrincipal(auth) });
+    return auth;
+  };
   async function using<T>(input: HostedCloudGuard & { account: AccountContext }, run: (client: HostedConnection, auth: Auth, scope: HostedCloudGuard, progress: () => void) => Promise<T>, receipt = false, timeoutMs = 30_000): Promise<T> {
     let session: Awaited<ReturnType<typeof openHostedCloudSession>> | undefined;
     try {
-      session = await openHostedCloudSession(input, timeoutMs, dependencies);
+      session = await openHostedCloudSession(input, timeoutMs, { ...dependencies, authenticate: authenticateNow });
       const result = await run(session.client, session.auth, session.scope, session.progress);
       if (!receipt) guard(session.scope);
       return result;
@@ -589,30 +623,53 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       }
       throw new Error("Codex Cloud item pagination limit");
     }),
-    // Reads only: the thread, its turn list and one item page. A running turn
+    // Reads only: the thread, its turn list and its items, one page of them for a
+    // window and several on the same connection for a whole session. A running turn
     // is never resumed, steered or given a command for a person who watches it.
-    readTranscript: input => using<CloudTranscriptPage>(input, async (client, auth) => {
-      if (input.environmentPrincipal && input.environmentPrincipal !== hostedCloudPrincipal(auth)) throw new HostedLoginChanged("Codex Cloud");
+    readTranscript: input => !input.environmentPrincipal ? Promise.reject(new HostedSubmitterUnknown("Codex Cloud")) : using<CloudTranscriptPage>(input, async (client, auth) => {
+      const who = hostedCloudPrincipal(auth);
+      if (input.environmentPrincipal !== who) throw new HostedLoginChanged("Codex Cloud");
       const { threadId, turn } = await status(client, input);
-      const [turnId, cursor] = input.before ? transcriptPosition(input.before) : [text(turn.id, "turn id missing"), null];
-      const items = await client.rpc("thread/items/list", { threadId, turnId, limit: Math.min(100, input.limit), sortDirection: "desc", ...(cursor ? { cursor } : {}) });
-      requireCloud(Array.isArray(items.data), "item list changed");
-      requireCloud(!items.nextCursor || typeof items.nextCursor === "string" && items.nextCursor !== cursor, "item cursor repeated");
+      let [turnId, cursor] = input.before ? transcriptPosition(input.before) : [text(turn.id, "turn id missing"), null];
       const time = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 8.64e15 ? new Date(value).toISOString() : null;
-      const entries = items.data.map(row).map(entry => {
+      const entryOf = (entry: Row): CloudTranscriptEntry => {
         requireCloud(entry.turnId === turnId, "item belongs to another turn");
         const item = row(entry.item), started = time(entry.startedAtMs), completed = time(entry.completedAtMs);
         // Item ids are only known to be unique within a turn, and an item without one is told apart by its content.
         const id = typeof item.id === "string" && item.id ? item.id : createHash("sha256").update(JSON.stringify(item)).digest("hex").slice(0, 32);
         return { id: `${turnId}:${id}`, at: started ?? completed, endedAt: completed, payload: item };
-      });
-      const older = items.nextCursor ? null : await earlierTurn(client, threadId, turnId);
-      return { entries, before: items.nextCursor ? JSON.stringify([turnId, items.nextCursor]) : older ? JSON.stringify([older, null]) : null,
+      };
+      const entries: CloudTranscriptEntry[] = [];
+      let older: string | null = turnId, size = 0;
+      for (let pages = 0; older !== null && (pages === 0 || input.limit > ITEMS_PER_PAGE && pages < PAGES_PER_READ && entries.length < input.limit && size < MAX_FRAME / 2); pages++) {
+        const items: Row = await client.rpc("thread/items/list", { threadId, turnId, limit: Math.min(ITEMS_PER_PAGE, input.limit - entries.length), sortDirection: "desc", ...(cursor ? { cursor } : {}) });
+        requireCloud(Array.isArray(items.data), "item list changed");
+        requireCloud(!items.nextCursor || typeof items.nextCursor === "string" && items.nextCursor !== cursor, "item cursor repeated");
+        entries.push(...items.data.map(row).map(entryOf));
+        size += JSON.stringify(items.data).length;
+        cursor = items.nextCursor ? String(items.nextCursor) : null;
+        older = cursor ? turnId : await earlierTurn(client, threadId, turnId);
+        if (older) turnId = older;
+      }
+      return { entries, before: older === null ? null : JSON.stringify([turnId, cursor]), who,
         scrub: value => withoutSecrets(value, [auth.token, auth.account]) };
     }).catch(error => {
       // The engine reads such a refusal by its kind; a window has to rest the account.
-      throw error instanceof HostedRpcRefusal && error.throttle ? new HostedRateLimit(error.message, error.category, error.throttle.retryAfterMs) : error;
+      throw error instanceof HostedRpcRefusal && error.throttle ? new HostedRateLimit(error.message, error.category, error.throttle.retryAfterMs)
+        : error instanceof Error && error.message === `Codex Cloud ${CHATGPT_REQUIRED}` ? new HostedSignedOut("Codex Cloud") : error;
     }),
+    signedIn: async ({ account, signal }): Promise<CloudSignIn> => {
+      try {
+        const elsewhere = signInElsewhere(account.home), file = elsewhere ? null : signInVersion(account.home);
+        if (file === null && !elsewhere) return { state: "nobody" };
+        const known = file === null ? undefined : signIns.get(account.home, file);
+        if (known) return { state: "somebody", who: known.who };
+        return { state: "somebody", who: hostedCloudPrincipal(await authenticateNow(account, AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_DEADLINE_MS)]))) };
+      } catch (error) {
+        return error instanceof CodexSignedOutError ? { state: "nobody" } : error instanceof CodexSignInUnnamedError ? { state: "unknown" }
+          : error instanceof Error && error.message === `Codex Cloud ${CHATGPT_REQUIRED}` ? { state: "somebody", who: null } : { state: "unknown" };
+      }
+    },
     // Export all changed paths, including new files. The lane owns the commit.
     // A failed or interrupted turn is over too, and its edits exist only here.
     // The patch is compressed in the container: each read costs a round trip.

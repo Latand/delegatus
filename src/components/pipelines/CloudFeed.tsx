@@ -12,7 +12,7 @@ import type { FileEntry } from "@/lib/types";
 /*
  * A cloud attempt's conversation, inside the same pane a local one has: the
  * feed every conversation uses, fed by the provider's steps while it is on
- * screen. It answers nothing and keeps nothing.
+ * screen, and by the ones this machine keeps until the provider answers.
  */
 
 const noop = () => {};
@@ -38,9 +38,12 @@ const clock = (at: number, locale: Locale) => new Intl.DateTimeFormat(locale ===
 function cloudNotice(t: TFunction, locale: Locale, runtime: CloudRuntime, tail: CloudTailState): FeedNotice | null {
   /* The name the stage's card gives the place. */
   const provider = t(cloudEngine(runtime) === "claude" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud");
+  if (tail.refused === "session_gone") return { kind: tail.refused, at: "end", words: tail.readAt !== null && tail.size
+    ? t("cloudConversation.gone", { provider, time: clock(tail.readAt, locale) }) : t("cloudConversation.goneEmpty", { provider }) };
   if (tail.refused) return { kind: tail.refused, at: "end", words: t(tail.refused === "login_changed" ? "cloudConversation.loginChanged" : tail.refused === "submitter_unknown" ? "cloudConversation.submitterUnknown" : "cloudConversation.unreadableHere") };
   if (tail.late) {
     const next = clock(tail.late.retryAt, locale);
+    if (tail.late.reason === "account") return { kind: "account", at: "end", words: tail.readAt === null ? t("cloudConversation.accountFirst", { next }) : t("cloudConversation.account", { time: clock(tail.readAt, locale), next }) };
     const slow = tail.late.reason === "rate_limited", kind = slow ? "rate_limited" : "late";
     if (tail.readAt === null) return { kind, at: "end", words: t(slow ? "cloudConversation.slowDownFirst" : "cloudConversation.lateFirst", { provider, next }) };
     return { kind, at: "end", words: t(slow ? "cloudConversation.slowDown" : "cloudConversation.late", { provider, time: clock(tail.readAt, locale), next }) };
@@ -48,7 +51,12 @@ function cloudNotice(t: TFunction, locale: Locale, runtime: CloudRuntime, tail: 
   if (tail.olderLate) {
     const next = clock(tail.olderLate.retryAt, locale);
     /* Said where the earlier steps were asked for. */
-    return { kind: `older-${tail.olderLate.reason}`, at: "start", words: t(tail.olderLate.reason === "rate_limited" ? "cloudConversation.olderSlowDown" : "cloudConversation.olderLate", { provider, next }) };
+    return { kind: `older-${tail.olderLate.reason}`, at: "start", words: t(tail.olderLate.reason === "account" ? "cloudConversation.olderAccount" : tail.olderLate.reason === "rate_limited" ? "cloudConversation.olderSlowDown" : "cloudConversation.olderLate", { provider, next }) };
+  }
+  if (tail.stored) {
+    const time = clock(tail.stored.at, locale);
+    if (tail.stored.whole) return { kind: "stored", at: "end", words: t(tail.stored.cut ? "cloudConversation.storedCut" : "cloudConversation.stored", { provider, time }) };
+    if (tail.asking) return { kind: "asking", at: "end", words: t("cloudConversation.asking", { provider, time }) };
   }
   if (runtime === "codex-cloud" && tail.live && !tail.hasSteps) return { kind: "codex-silent", at: "end", words: t("cloudConversation.codexSilent", { provider }) };
   return null;
@@ -78,8 +86,9 @@ export function CloudFeed({ file, pane, stepsMount }: {
     return () => observer.disconnect();
   }, [pane, look]);
   /* Nothing newer than the steps held is known while reads are late, once they are
-     refused, or after the newest were let go for a reader far back. */
-  const stale = tail.late !== null || tail.refused !== null || tail.detached;
+     refused, after the newest were let go for a reader far back, or while kept
+     steps that are not whole wait for the provider's first answer. */
+  const stale = tail.late !== null || tail.refused !== null || tail.detached || tail.stored !== null && !tail.stored.whole;
   /* The header keeps the newest step's time when the window no longer holds it. */
   const newestStepAt = useRef<number | null>(null);
   useEffect(() => {
@@ -89,7 +98,7 @@ export function CloudFeed({ file, pane, stepsMount }: {
   useEffect(() => () => publishCloudRead(file.path, null), [file.path]);
   const notice = useMemo(() => cloudNotice(t, locale, source.runtime, tail),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the fields the line reads
-    [t, locale, source.runtime, tail.refused, tail.late, tail.olderLate, tail.readAt, tail.live, tail.hasSteps]);
+    [t, locale, source.runtime, tail.refused, tail.late, tail.olderLate, tail.readAt, tail.stored, tail.asking, tail.size, tail.live, tail.hasSteps]);
   return (
     <LogFeed file={file} tail={tail} notice={notice} showSvc={false} lineFilter="" onStatus={noop} paused={false}
       follow={follow} setFollow={setFollow} compact readOnly stale={stale} stepsMount={stepsMount} />

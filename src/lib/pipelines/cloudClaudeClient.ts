@@ -10,10 +10,10 @@ import { prepareClaudeCloudTask, ClaudeTaskError, CLAUDE_TASK_REASONS, claudeTas
 import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "@/lib/projects/codexCloudEnvironments";
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedSubmitterUnknown, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedSessionGone, HostedSignedOut, HostedSubmitterUnknown, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
 import { boundedJson } from "./cloudReply";
 import { fencedBlocks } from "./verdict";
-import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSubmissionReceipt, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
+import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSignIn, type CloudSubmissionReceipt, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
  * is read into memory per operation, the way the installed CLI's own /schedule
@@ -43,11 +43,21 @@ const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"
 const NOTHING_QUEUED = /invalid session ID|need a claude\.ai sign-in|is not a cloud session ID/;
 
 type Row = Record<string, unknown>;
-export type ClaudeLogin = { accessToken: string; organization: string; expiresAt: number; accountUuid?: string };
+export type ClaudeLogin = { accessToken: string; organization: string; expiresAt: number; accountUuid?: string;
+  /** The plan the sign-in's own credential names. */
+  plan?: string };
+/** Whom the login's own files name, token or not. */
+export type ClaudeIdentity = "nobody" | "unknown" | { organization?: string; accountUuid?: string };
+/** Plans of one person. Their organization has no second user who could have submitted a task. */
+const INDIVIDUAL_PLANS = new Set(["pro", "max", "ultra"]);
+/** The events that open a session: the assignment's parts are among them. */
+const PROOF_EVENTS = 100;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export type ClaudeSendOutcome = { state: "queued" } | { state: "refused"; detail: string } | { state: "unknown" };
 export type ClaudeCloudDependencies = {
   fetch: typeof fetch;
   readLogin: (account: AccountContext) => Promise<ClaudeLogin | null>;
+  readIdentity: (account: AccountContext) => Promise<ClaudeIdentity>;
   send: (input: { account: AccountContext; sessionId: string; text: string; signal: AbortSignal }) => Promise<ClaudeSendOutcome>;
   random: () => string;
   now: () => number;
@@ -67,15 +77,28 @@ const never = (message: string, category: HostedCloudError["category"]) => new C
 
 export const CLAUDE_CLOUD_SEND_ARGS = (sessionId: string) => ["-p", "--cloud", sessionId, "--output-format", "json"];
 
+const claudeConfigFile = (account: AccountContext) => path.basename(account.home) === ".claude" ? path.join(path.dirname(account.home), ".claude.json") : path.join(account.home, ".claude.json");
 /** The account's own login files. Anything else, an API key included, is no login here. */
 async function readAccountLogin(account: AccountContext): Promise<ClaudeLogin | null> {
   try {
-    const { accessToken, expiresAt } = record(record(JSON.parse(await fs.readFile(path.join(account.home, ".credentials.json"), "utf8"))).claudeAiOauth);
-    const configFile = path.basename(account.home) === ".claude" ? path.join(path.dirname(account.home), ".claude.json") : path.join(account.home, ".claude.json");
-    const { organizationUuid: organization, accountUuid } = record(record(JSON.parse(await fs.readFile(configFile, "utf8"))).oauthAccount);
+    const { accessToken, expiresAt, subscriptionType } = record(record(JSON.parse(await fs.readFile(path.join(account.home, ".credentials.json"), "utf8"))).claudeAiOauth);
+    const { organizationUuid: organization, accountUuid } = record(record(JSON.parse(await fs.readFile(claudeConfigFile(account), "utf8"))).oauthAccount);
     if (typeof accessToken !== "string" || !accessToken || typeof organization !== "string" || !organization) return null;
-    return { accessToken, organization, expiresAt: Number(expiresAt) || 0, ...(typeof accountUuid === "string" && accountUuid ? { accountUuid } : {}) };
+    return { accessToken, organization, expiresAt: Number(expiresAt) || 0, ...(typeof accountUuid === "string" && accountUuid ? { accountUuid } : {}), ...(typeof subscriptionType === "string" ? { plan: subscriptionType } : {}) };
   } catch { return null; }
+}
+
+/** The configuration file keeps the name while the token is expired or gone, so kept steps need no usable login. */
+async function readAccountIdentity(account: AccountContext): Promise<ClaudeIdentity> {
+  const file = async (name: string) => {
+    try { return record(JSON.parse(await fs.readFile(name, "utf8"))); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; }
+  };
+  try {
+    const { organizationUuid, accountUuid } = record((await file(claudeConfigFile(account))).oauthAccount);
+    if (typeof organizationUuid === "string" && organizationUuid) return { organization: organizationUuid, ...(typeof accountUuid === "string" && accountUuid ? { accountUuid } : {}) };
+    return record((await file(path.join(account.home, ".credentials.json"))).claudeAiOauth).accessToken ? {} : "nobody";
+  } catch { return "unknown"; }
 }
 
 /** Text goes on stdin so stage input never reaches an argument list. D1 documents
@@ -114,7 +137,7 @@ export function claudeCliSender(binary: string): ClaudeCloudDependencies["send"]
 }
 
 const defaultDependencies = (): ClaudeCloudDependencies => ({
-  fetch, readLogin: readAccountLogin, send: input => claudeCliSender(resolveBinary("claude"))(input), random: () => randomBytes(16).toString("hex"), now: () => Date.now(),
+  fetch, readLogin: readAccountLogin, readIdentity: readAccountIdentity, send: input => claudeCliSender(resolveBinary("claude"))(input), random: () => randomBytes(16).toString("hex"), now: () => Date.now(),
   sleep: (milliseconds, signal) => new Promise(resolve => {
     const timer = setTimeout(resolve, milliseconds);
     signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -156,6 +179,12 @@ function ownResult(events: Event[], start: number): number {
 
 /** Binds a follow-up: the receipt token appears only in the header this client generated. */
 const carriesPart = (event: Event, token: string) => event.type === "user" && (userText(event)?.slice(0, 400).includes(`token ${token},`) ?? false);
+
+/** A part of this attempt's input as the provider lists it: by its token, or by any token of the attempt's nonce. */
+function ownPart(row: Row, nonce: string | null, token: string): boolean {
+  const payload = record(row.payload), header = payload.type === "user" ? userText({ sequence: 0, type: "user", payload })?.slice(0, 400) : undefined;
+  return header !== undefined && (header.includes(`token ${token},`) || nonce !== null && header.includes(`nonce ${nonce},`));
+}
 
 const partHeader = (lead: string, nonce: string, token: string, text: string) => `${lead}, nonce ${nonce}, token ${token}, sha256 ${sha256(text)}`;
 
@@ -205,7 +234,7 @@ async function claudeUnauthorizedReason(response: Response): Promise<string> {
 
 const claudePrincipal = (account: AccountContext, auth: ClaudeLogin) => sha256(JSON.stringify([account.home, auth.organization]));
 /** Who signed in, not only for which organization. Absent while the login names no user. */
-const claudeLoginDigest = (account: AccountContext, auth: ClaudeLogin): string | undefined =>
+const claudeLoginDigest = (account: AccountContext, auth: Pick<ClaudeLogin, "organization" | "accountUuid">): string | undefined =>
   auth.accountUuid ? sha256(JSON.stringify([account.home, auth.organization, auth.accountUuid])) : undefined;
 
 /** One request on a login already read, so what was checked is what is sent. */
@@ -254,6 +283,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       throw new HostedCloudError(reason, reason.includes("GitHub") ? "cloud-limit" : "account-limit");
     }
     if (!response.ok && maxBytes !== undefined) await response.body?.cancel().catch(() => undefined);
+    if (maxBytes !== undefined && (response.status === 404 || response.status === 410)) throw new HostedSessionGone(`Claude Cloud ${what} answered ${response.status}`, "invalid");
     if (response.status === 429) throw new HostedRateLimit(`Claude Cloud ${what} answered 429`, "unavailable", retryAfterMs(response.headers.get("retry-after"), dependencies.now()));
     if (response.status >= 500) throw new HostedCloudError(`Claude Cloud ${what} answered ${response.status}`, "unavailable");
     if (!response.ok) throw new HostedCloudError(`Claude Cloud ${what} answered ${response.status}`, "invalid");
@@ -376,6 +406,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     throw new HostedCloudError("Claude Cloud input outcome is unknown; the part is not sent again", "invalid");
   }
 
+  /** One page of a session's events for the conversation window, on a login already checked. */
+  async function windowEvents(auth: ClaudeLogin, signal: AbortSignal, sessionId: string, query: Record<string, string>): Promise<{ rows: Row[]; next: string | null }> {
+    const body = await answered(() => claudeRequest(dependencies, auth, signal, "GET", `/v1/code/sessions/${encodeURIComponent(sessionId)}/events?${new URLSearchParams(query)}`), "read", TRANSCRIPT_LIMIT_BYTES);
+    if (!Array.isArray(body.data)) throw new HostedCloudError("Claude Cloud events returned an unknown shape", "invalid");
+    return { rows: body.data.map(record), next: typeof body.next_cursor === "string" && body.next_cursor ? body.next_cursor : null };
+  }
+
   return {
     supportsModel: (model, effort) => /^[A-Za-z0-9._-]{1,128}$/.test(model) && (effort === null || /^[a-z]{1,32}$/.test(effort)),
     sameModel: sameClaudeModel,
@@ -433,19 +470,33 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     },
     readTranscript: async (input): Promise<CloudTranscriptPage> => {
       const { sessionId, token } = sessionOf(input);
-      // An organization has many users: with no record of which one submitted, nobody's session is asked for.
       const submission = input.claudeSubmission;
-      if (!submission?.login) throw new HostedSubmitterUnknown("Claude Cloud");
+      if (!submission) throw new HostedSubmitterUnknown("Claude Cloud");
       // Read once: the login checked here is the one that asks, and the one removed from the answer.
-      const auth = await login(input.account);
-      if (input.environmentPrincipal && input.environmentPrincipal !== claudePrincipal(input.account, auth)
-        || submission.login !== claudeLoginDigest(input.account, auth)) throw new HostedLoginChanged("Claude Cloud");
+      const auth = await login(input.account).catch((error: unknown) => { throw error instanceof ClaudeTaskError ? new HostedSignedOut("Claude Cloud") : error; });
+      const who = claudeLoginDigest(input.account, auth), organization = input.environmentPrincipal && input.environmentPrincipal === claudePrincipal(input.account, auth);
+      if (input.environmentPrincipal && !organization || submission.login && submission.login !== who) throw new HostedLoginChanged("Claude Cloud");
       input.assertCurrent();
-      const query = new URLSearchParams({ limit: String(input.limit), sort_order: "desc", ...(input.before ? { cursor: input.before } : {}) });
-      const body = await answered(() => claudeRequest(dependencies, auth, input.signal, "GET", `/v1/code/sessions/${encodeURIComponent(sessionId)}/events?${query}`), "read", TRANSCRIPT_LIMIT_BYTES);
+      /** Whom the provider names as the sender of this attempt's own input. Somebody else is a refusal, whatever else speaks for the login. */
+      const proven = (rows: Row[]): boolean => {
+        const parts = rows.filter(row => ownPart(row, submission.nonce, token)), senders = parts.map(row => row.sent_by_account_id);
+        const other = senders.find((id): id is string => typeof id === "string" && UUID.test(id) && id.toLowerCase() !== auth.accountUuid!.toLowerCase());
+        if (other) throw new HostedLoginChanged("Claude Cloud", claudeLoginDigest(input.account, { ...auth, accountUuid: other.toLowerCase() }));
+        return parts.some(row => ownPart(row, null, token)) && senders.every(id => id === auth.accountUuid);
+      };
+      // An organization has many users: with no record of which one submitted, the present one has to be shown to be them.
+      if (!submission.login) {
+        if (!who) throw new HostedSubmitterUnknown("Claude Cloud");
+        if (input.provenBy && input.provenBy !== who) throw new HostedLoginChanged("Claude Cloud");
+        if (!input.provenBy && !(organization && INDIVIDUAL_PLANS.has(auth.plan ?? ""))) {
+          const first = await windowEvents(auth, input.signal, sessionId, { limit: String(PROOF_EVENTS), sort_order: "asc" });
+          input.assertCurrent();
+          if (!proven(first.rows)) throw new HostedSubmitterUnknown("Claude Cloud");
+        }
+      }
+      const { rows, next } = await windowEvents(auth, input.signal, sessionId, { limit: String(input.limit), sort_order: "desc", ...(input.before ? { cursor: input.before } : {}) });
       input.assertCurrent();
-      if (!Array.isArray(body.data)) throw new HostedCloudError("Claude Cloud events returned an unknown shape", "invalid");
-      const rows = body.data.map(record);
+      if (!submission.login) proven(rows);
       const senders = [...new Set(rows.map(row => row.sent_by_account_id).filter((id): id is string => typeof id === "string" && id.length >= 8))];
       const unframed = withoutFraming(token, submission.nonce);
       return {
@@ -454,9 +505,15 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
           return Number.isFinite(sequence) && typeof payload.type === "string"
             ? [{ id: String(sequence), at: typeof row.created_at === "string" ? row.created_at : null, payload }] : [];
         }).sort((left, right) => Number(right.id) - Number(left.id)),
-        before: typeof body.next_cursor === "string" && body.next_cursor ? body.next_cursor : null,
+        before: next, who,
         scrub: text => withoutSecrets(unframed(text), [auth.accessToken, auth.organization, auth.accountUuid, ...senders]),
       };
+    },
+    signedIn: async ({ account }): Promise<CloudSignIn> => {
+      if (account.claudeProvider) return { state: "somebody", who: null };
+      const found = await dependencies.readIdentity(account);
+      return typeof found === "string" ? { state: found }
+        : { state: "somebody", who: found.organization && claudeLoginDigest(account, { organization: found.organization, accountUuid: found.accountUuid }) || null };
     },
   };
 

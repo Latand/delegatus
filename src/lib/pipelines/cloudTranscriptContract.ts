@@ -23,11 +23,17 @@ export type CloudTranscriptStep = { id: string; kind: "input" | "step"; lines: s
 export type CloudTranscriptReply = {
   /** Oldest first. */
   steps: CloudTranscriptStep[];
-  /** Continues further back; null at the session's start. Sealed: it means nothing outside the process that wrote it. */
+  /** Continues further back; null at the session's start. Sealed: it means nothing outside the installation that wrote it. */
   before: string | null;
   /** False once the stage's cloud turn had ended before this page was read, so the page is its last word. */
   live: boolean;
+  /** These steps come from this machine. `at` is when the provider last answered for the newest of them. */
+  stored?: CloudTranscriptStored;
+  /** Steps between this page and the one it was asked from were never read, and the provider did not give them now. */
+  gap?: true;
 };
+/** `whole`: the ended session was read to its start, so the provider is not asked again. `cut`: its earliest steps passed the limit. */
+export type CloudTranscriptStored = { at: number; whole?: true; cut?: true };
 
 export const TRANSCRIPT_REFUSALS = {
   not_found: { status: 404, error: "This stage has no cloud session to read" },
@@ -35,10 +41,11 @@ export const TRANSCRIPT_REFUSALS = {
   position_lost: { status: 410, error: "This page of the session can no longer be reached from here" },
   login_changed: { status: 409, error: "The account that ran this stage is signed in as somebody else now" },
   submitter_unknown: { status: 409, error: "No record shows which sign-in started this stage" },
+  session_gone: { status: 410, error: "The provider no longer has this session" },
   account_unavailable: { status: 503, error: "The account that ran this stage cannot be used now" },
   rate_limited: { status: 429, error: "The provider asked this account to slow down" },
   unavailable: { status: 503, error: "The provider did not answer the read" },
 } as const;
 export type CloudTranscriptRefusalCode = keyof typeof TRANSCRIPT_REFUSALS;
 /** A refusal no later read can change while the window stays open. */
-export const TRANSCRIPT_FINAL_REFUSALS: readonly CloudTranscriptRefusalCode[] = ["not_found", "invalid_request", "login_changed", "submitter_unknown"];
+export const TRANSCRIPT_FINAL_REFUSALS: readonly CloudTranscriptRefusalCode[] = ["not_found", "invalid_request", "login_changed", "submitter_unknown", "session_gone"];

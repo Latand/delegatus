@@ -385,6 +385,13 @@ export function claudeAccountListed(id: string): boolean {
   if (id === DEFAULT_ID) return !legacyHidden;
   return accounts.some((item) => item.id === id) && !removals.some((item) => item.id === id);
 }
+/** Where an account that is no longer listed still has its home: Main's is never
+    touched, and a managed one may have been retired in place. Null once it is gone. */
+export function claudeHomeLeftBy(id: string): Pick<ClaudeAccount, "kind" | "home"> & { transcriptRoot: string } | null {
+  const main = id === DEFAULT_ID, home = main ? legacyClaudeHome() : managedHome(id);
+  if (main ? !fs.existsSync(home) : !managedClaudeHomeIsSafe(id, true)) return null;
+  return { kind: main ? "legacy" : "managed", home, transcriptRoot: projectsDirFor(home) };
+}
 /** The account routing falls back to when `leaving` is no longer usable:
     Main while it is listed, else the first other managed account. */
 function fallbackAccountId(registry: Registry, leaving: string): string | null {

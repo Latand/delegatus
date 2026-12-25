@@ -12,6 +12,7 @@ process.env.LLV_STATE_DIR = root;
 
 const { fixture, attempt, lane, submitted, step } = await import("@/lib/pipelines/engine.cloud.fixture");
 const { createCloudTranscriptReader } = await import("@/lib/pipelines/cloudTranscript");
+const { createCloudTranscriptStore } = await import("@/lib/pipelines/cloudTranscriptStore");
 const { HostedRateLimit } = await import("@/lib/pipelines/cloudHostedErrors");
 const { loadPipelines, savePipelines } = await import("@/lib/pipelines/store");
 type CloudStageClient = import("@/lib/pipelines/cloudStage").CloudStageClient;
@@ -22,8 +23,13 @@ const state = process.env.LLV_STATE_DIR!;
 let transport: NonNullable<CloudStageClient["readTranscript"]>;
 let asked: string[] = [];
 const original = await import("@/lib/pipelines/cloudTranscript");
+/** Who the attempt's steps are read under; the account may be signed in as somebody else since. */
+const WHO = "a".repeat(64);
+let present = WHO;
 const reader = () => createCloudTranscriptReader({
-  client: () => ({ readTranscript: (input: Parameters<typeof transport>[0]) => { asked.push(input.before ?? "newest"); return transport(input); } }) as unknown as CloudStageClient,
+  // Its own memory every time, as another Viewer process has.
+  store: createCloudTranscriptStore({ owns: () => true }),
+  client: () => ({ signedIn: async () => ({ state: "somebody", who: present }), readTranscript: (input: Parameters<typeof transport>[0]) => { asked.push(input.before ?? "newest"); return transport(input); } }) as unknown as CloudStageClient,
   account: () => ({ engine: "codex", accountId: "cloud-account", kind: "managed", home: path.join(root, "account"), transcriptRoot: root, env: { NODE_ENV: "test" } }),
 });
 let readCloudTranscript = reader();
@@ -31,7 +37,7 @@ mock.module("@/lib/pipelines/cloudTranscript", () => ({ ...original, readCloudTr
 const route = await import("./route");
 
 const get = (query: string, id = lane().id) => route.GET(new NextRequest(`http://localhost/api/pipelines/${id}/transcript?${query}`), { params: Promise.resolve({ id }) });
-beforeEach(() => { savePipelines([]); readCloudTranscript = reader(); asked = []; transport = async () => ({ entries: [{ id: "i1", at: null, payload: { type: "agentMessage", id: "i1", text: "Reading the diff." } }], before: "older", scrub: value => value }); });
+beforeEach(() => { savePipelines([]); present = WHO; readCloudTranscript = reader(); asked = []; transport = async () => ({ entries: [{ id: "i1", at: null, payload: { type: "agentMessage", id: "i1", text: "Reading the diff." } }], before: "older", scrub: value => value }); });
 afterEach(() => { savePipelines([]); });
 process.on("exit", () => { fs.rmSync(root, { recursive: true, force: true }); if (savedState === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = savedState; });
 
@@ -120,9 +126,13 @@ async function counted(id: string, output: number) {
   } finally { store.close(); }
 }
 
-test("first open, refresh and paging leave transcript storage, search and Activity unchanged", async () => {
+/** The kept steps have a folder of their own; whatever else changed is named. */
+const FOLDER = "cloud-conversations/";
+const elsewhere = (all: Record<string, string>) => Object.fromEntries(Object.entries(all).filter(([name]) => !name.startsWith(FOLDER)));
+
+test("first open, refresh and paging write the attempt's own file, and leave the record, search and Activity unchanged", async () => {
   await running();
-  const steps = { entries: [{ id: "i1", at: "2026-10-22T12:00:00Z", payload: { type: "agentMessage", id: "i1", text: `The ${WORD} step.` } }], before: "older", scrub: (value: string) => value };
+  const steps = { entries: [{ id: "i1", at: "2026-10-22T12:00:00Z", payload: { type: "agentMessage", id: "i1", text: `The ${WORD} step.` } }], before: "older", scrub: (value: string) => value, who: WHO };
   await indexed("local.jsonl", "An unrelated local answer."); await counted("local", 40);
   transport = async () => steps;
   const before = stored(), shown = await visible();
@@ -132,7 +142,14 @@ test("first open, refresh and paging leave transcript storage, search and Activi
   const body = await first.json();
   expect(JSON.stringify(body.steps)).toContain(WORD);
   for (const query of ["&limit=20", `&before=${encodeURIComponent(body.before)}`]) expect((await get(`stageId=review&attempt=1${query}`)).status).toBe(200);
-  expect(stored()).toEqual(before);
+  expect(elsewhere(stored())).toEqual(before);
+  expect(Object.keys(stored()).filter(name => name.startsWith(FOLDER))).toHaveLength(1);
+  expect(await visible()).toEqual(shown);
+  // Kept steps are read back from there and nowhere else, and that changes nothing either.
+  const kept = stored();
+  readCloudTranscript = reader();
+  expect((await (await get("stageId=review&attempt=1&first=1")).json()).stored).toBeDefined();
+  expect(stored()).toEqual(kept);
   expect(await visible()).toEqual(shown);
 
   // The same comparison sees each kind of write a first read could make.
@@ -142,12 +159,12 @@ test("first open, refresh and paging leave transcript storage, search and Activi
     ["a search row", async () => { await indexed("cloud.jsonl", `The ${WORD} step.`); }],
     ["Activity tokens", async () => { await counted("cloud", 7); }],
   ] as const) {
-    const kept = stored(), was = await visible();
+    const kept = elsewhere(stored()), was = await visible();
     readCloudTranscript = reader();
     let written = false;
     transport = async () => { if (!written) { written = true; await write(); } return steps; };
     expect((await get("stageId=review&attempt=1")).status).toBe(200);
-    expect(JSON.stringify(stored()) === JSON.stringify(kept), name).toBe(false);
+    expect(JSON.stringify(elsewhere(stored())) === JSON.stringify(kept), name).toBe(false);
     const now = await visible();
     if (name === "a search row") expect(now.hits).toBe(was.hits + 1);
     if (name === "Activity tokens") expect(now.tokens.output).toBe(was.tokens.output + 7);
@@ -159,6 +176,22 @@ test("reading a stage changes no lane", async () => {
   const lanes = JSON.stringify(loadPipelines());
   for (const query of ["", "&limit=20"]) expect((await get(`stageId=review&attempt=1${query}`)).status).toBe(200);
   expect(JSON.stringify(loadPipelines())).toBe(lanes);
+});
+
+test("kept steps open without the provider, and never to somebody else's sign-in or an unknown attempt", async () => {
+  await running();
+  const page = { entries: [{ id: "i1", at: null, payload: { type: "agentMessage", id: "i1", text: "A kept step." } }], before: null, scrub: (value: string) => value, who: WHO };
+  transport = async () => page;
+  await get("stageId=review&attempt=1");
+  transport = async () => { throw new Error("no connection"); };
+  readCloudTranscript = reader(); asked = [];
+  const opened = await (await get("stageId=review&attempt=1&first=1")).json();
+  expect([opened.steps.length, opened.live, typeof opened.stored.at]).toEqual([1, true, "number"]);
+  present = "b".repeat(64);
+  const refused = await get("stageId=review&attempt=1&first=1");
+  expect([refused.status, await refused.json()]).toEqual([409, { error: "The account that ran this stage is signed in as somebody else now", code: "login_changed" }]);
+  expect((await get("stageId=review&attempt=2&first=1")).status).toBe(404);
+  expect(asked).toEqual([]);
 });
 
 test("the transcript follows local member access before contacting the provider", async () => {
@@ -189,11 +222,16 @@ test("the transcript follows local member access before contacting the provider"
     const local = workspaceRoute("/api/session", (() => Response.json("local transcript")) as (request: Request) => Response);
     for (const [project, permitted] of [["repo-alpha", true], ["repo-beta", false], ["legatus:fixture", false]] as const) {
       savePipelines([{ ...record, project }]);
+      // Steps of it are kept already: the owner has read it.
+      transport = async () => ({ entries: [{ id: "i1", at: null, payload: { type: "agentMessage", id: "i1", text: "A kept step." } }], before: null, scrub: value => value, who: WHO });
       const read = (who: string | null) => route.GET(new NextRequest(`http://localhost/api/pipelines/${record.id}/transcript?stageId=review&attempt=1`, as(who)), { params: Promise.resolve({ id: record.id }) });
       asked = []; readCloudTranscript = reader();
       const answer = await read("member");
       expect([project, answer.status, asked.length]).toEqual([project, permitted ? 200 : 403, permitted ? 1 : 0]);
       if (!permitted) expect(await answer.json()).toMatchObject({ code: "workspace_forbidden" });
+      const keptSteps = await route.GET(new NextRequest(`http://localhost/api/pipelines/${record.id}/transcript?stageId=review&attempt=1&first=1`, as("member")), { params: Promise.resolve({ id: record.id }) });
+      expect([keptSteps.status, "steps" in await keptSteps.json()]).toEqual([permitted ? 200 : 403, permitted]);
+      expect(asked).toHaveLength(permitted ? 1 : 0);
       // The decision is the one a local transcript of the same project gets.
       const { agentRegistry, AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
       const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");

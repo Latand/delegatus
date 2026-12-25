@@ -325,12 +325,17 @@ test("a helper deferred at the RSS guard is recycled before the next continuatio
 test("production maintenance keeps Docker dry and all ledger writes inside its fixture", async () => {
   const { root, env, command } = productionFixture(), calls = path.join(root, "docker-calls");
   fs.writeFileSync(path.join(root, "docker"), `#!/usr/bin/python3 -IB\nwith open(${JSON.stringify(calls)},'a') as f: f.write('unexpected call\\n')\nraise RuntimeError('unexpected Docker runner')\n`, { mode: 0o700 });
+  // Two kept cloud conversations: one nobody wrote for a month, one of today.
+  const conversations = path.join(env.LLV_STATE_DIR, "cloud-conversations"), month = new Date(Date.now() - 31 * 86_400_000);
+  fs.mkdirSync(conversations, { recursive: true });
+  for (const name of ["old", "new"]) fs.writeFileSync(path.join(conversations, `${name}.v1.jsonl`), "{}\n");
+  fs.utimesSync(path.join(conversations, "old.v1.jsonl"), month, month);
   const child = Bun.spawn(command, {
     env: { ...env, PATH: root }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   const stdout = new Response(child.stdout).text(), stderr = new Response(child.stderr).text();
   try {
-    child.stdin.write(JSON.stringify({ kind: "maintenance", deadlineAt: Date.now() + 20000 }) + "\n"); child.stdin.end();
+    child.stdin.write(JSON.stringify({ kind: "maintenance", deadlineAt: Date.now() + 60000 }) + "\n"); child.stdin.end();
     expect(await child.exited, await stderr).toBe(0);
     const frames = (await stdout).trim().split("\n").map(line => JSON.parse(line));
     expect(frames).toHaveLength(1);
@@ -338,6 +343,7 @@ test("production maintenance keeps Docker dry and all ledger writes inside its f
     expect(fs.existsSync(path.join(env.LLV_STATE_DIR, "temporary-data.sqlite"))).toBeTrue();
     expect(fs.existsSync(path.join(env.LLV_STATE_DIR, "docker-cache-retention.json"))).toBeFalse();
     expect(fs.existsSync(calls)).toBeFalse();
+    expect(fs.readdirSync(conversations)).toEqual(["new.v1.jsonl"]);
   } finally { if (child.exitCode === null) { child.kill(); await child.exited; } }
 }, 30_000);
 

@@ -3969,7 +3969,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
             if (facts.starts) beginTurn(facts.timestampMs);
             else if (facts.assistantRecord && !facts.fails && frontier.turnFailed) recoverFailedTurn();
           }
-          if (cfg.fmt === "claude") renderClaude(record);
+          // Written by the cloud conversation's reader where steps are absent: its words stand open, not folded as a system row's.
+          if (record.type === "cloud_gap") addNote(textPart(record.text));
+          else if (cfg.fmt === "claude") renderClaude(record);
           else if (cfg.fmt === "openclaw") renderOpenclaw(record);
           else if (cfg.fmt === "copilot") renderCopilot(record);
           else if (cfg.fmt === "antigravity") renderAntigravity(record);

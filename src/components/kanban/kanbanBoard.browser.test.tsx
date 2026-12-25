@@ -16,6 +16,7 @@ import type { Browser, LaunchOptions, Locator, Page } from "playwright-core";
 
 import { stubVoiceDevices } from "@/test-helpers/voiceDevicesStub";
 import { translate } from "@/lib/i18n";
+import type { CloudTranscriptStep } from "@/lib/pipelines/cloudTranscriptContract";
 import { PROGRAM_IDS } from "@/components/onboarding/ProgramRowParts";
 import { MAPPING_GROUPS, rowId as mappingRowId } from "@/components/onboarding/AgentMappingTable";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
@@ -3838,14 +3839,19 @@ describe("a cloud agent beside a local one", () => {
     { type: "agentMessage", id: "i4", text: "The filter keeps finished lanes only." },
   ];
 
-  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+  type Surface = "window" | "stages" | "phone" | "phone-pipeline";
+  type PairRead = { mode: "ok" | "late" | "refused" | "silent"; asked: number; rows: Row[]; runtime: "claude-cloud" | "codex-cloud";
+    /** Answers every read itself: the states of steps kept on this machine. */
+    kept?: (query: URLSearchParams, page: CloudTranscriptStep[]) => Response | Promise<Response> };
+  /** The served fixture, a browser and what a case needs of them. */
+  const openPair = async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-pair");
     fs.mkdirSync(out, { recursive: true });
     const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
     const stepsOf = async (runtime: "claude-cloud" | "codex-cloud", list: readonly Row[]) => transcriptSteps(runtime, {
       entries: list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse(), before: null, scrub: (value) => value,
     });
-    const read = { mode: "ok" as "ok" | "late" | "refused" | "silent", asked: 0, rows: claudeRows(false) as Row[], runtime: "claude-cloud" as "claude-cloud" | "codex-cloud" };
+    const read: PairRead = { mode: "ok", asked: 0, rows: claudeRows(false), runtime: "claude-cloud" };
     const steps = async () => stepsOf(read.runtime, read.mode === "silent" ? read.rows.slice(0, 1) : read.rows);
     const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
       "/api/logs": async (request: Request) => {
@@ -3855,8 +3861,9 @@ describe("a cloud agent beside a local one", () => {
         return Response.json({ chunks: Object.fromEntries(reqs.map((req) => [req.id, req.path === "/repo/pair-build.jsonl"
           ? { data: req.offset >= size ? "" : data, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
       },
-      "/api/pipelines/lane-cloud-pair/transcript": async () => {
+      "/api/pipelines/lane-cloud-pair/transcript": async (request: Request) => {
         read.asked += 1;
+        if (read.kept) return read.kept(new URL(request.url).searchParams, await steps());
         if (read.mode === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
         if (read.mode === "late" && read.asked > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
         const page = await steps();
@@ -3868,7 +3875,6 @@ describe("a cloud agent beside a local one", () => {
     });
     const failures: string[] = [];
     const readings: Record<string, unknown> = {};
-    type Surface = "window" | "stages" | "phone" | "phone-pipeline";
     const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
       const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
       const phone = surface === "phone" || surface === "phone-pipeline";
@@ -3971,6 +3977,15 @@ describe("a cloud agent beside a local one", () => {
       await sharp({ create: { width: a.width! + b.width! + 24, height: Math.max(a.height!, b.height!), channels: 3, background: "#ff00ff" } })
         .composite([{ input: left, left: 0, top: 0 }, { input: right, left: a.width! + 24, top: 0 }]).png().toFile(path.join(out, `${name}.png`));
     };
+    const finish = async (record: string) => {
+      fs.writeFileSync(path.join(out, `${record}.json`), JSON.stringify({ failures, readings }, null, 2));
+      await browser.close(); server.stop();
+    };
+    return { out, read, open, measure, compose, readings, failures, finish };
+  };
+
+  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+    const { out, read, open, measure, compose, readings, failures, finish } = await openPair();
     try {
       for (const runtime of ["claude-cloud", "codex-cloud"] as const) for (const state of runtime === "claude-cloud" ? ["running", "finished", "failed"] as const : ["running"] as const) {
         read.runtime = runtime;
@@ -4076,10 +4091,111 @@ describe("a cloud agent beside a local one", () => {
               if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
           }
-    } finally {
-      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2));
-      await browser.close(); server.stop();
-    }
+    } finally { await finish("readings"); }
+    expect(failures).toEqual([]);
+  }, 1_800_000);
+
+  /* Steps kept on this machine: one line in every state, no live mark on what is only as of an earlier read, and a
+     marker, whole inside its place, where steps are missing. One case per language and theme, each on every surface.
+     Frames are `kept-<state>-<surface>-<width>-<lang>-<theme>.png`. */
+  for (const [lang, theme] of [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const) browserTest(`steps kept on this machine say how old they are, on the board and on the phone (${lang}, ${theme})`, async () => {
+    const { out, read, open, measure, readings, failures, finish } = await openPair();
+    const AT = OPENED.getTime() - 26 * 3_600_000, refused = (code: string, status = 503) => Response.json({ code }, { status });
+    type Answer = (page: CloudTranscriptStep[]) => Response | Promise<Response>;
+    const kept = (over: Record<string, unknown> = {}, reply: Record<string, unknown> = {}): Answer => (page) => Response.json({ steps: page, before: null, live: true, stored: { at: AT, ...over }, ...reply });
+    /* Records the feed draws small and the window counts whole: two pages further back push the newest step out. */
+    const heavy = (page: CloudTranscriptStep[]) => page.map((step, index) => index ? step : { ...step, lines: step.lines.map((line) => JSON.stringify({ ...JSON.parse(line) as object, pad: "x".repeat(3 * 1024 * 1024) })) });
+    const letGo = { state: "finished", marker: "cloudConversation.gap.newer", back: 2,
+      first: ((page) => kept({}, { steps: heavy(page.slice(4)), before: "b2" })(page)) as Answer,
+      older: ((page, before) => kept({}, { steps: heavy(before === "b2" ? page.slice(2, 4) : page.slice(0, 2)), before: before === "b2" ? "b1" : null })(page)) as (page: CloudTranscriptStep[], before: string) => Response | Promise<Response> };
+    const gapBack = (over: Record<string, unknown>) => (page: CloudTranscriptStep[]) => Response.json({ steps: page.slice(0, 2), before: null, live: false, gap: true, stored: { at: AT, ...over } });
+    /** `words`: the one line, null when there is none. `marker`: the words where steps are absent, reached by `back` pages (one unless said). */
+    const states: { name: string; state: string; runtime?: "codex-cloud"; words: string | null; marker?: string; back?: number; first: Answer; then?: () => Response | Promise<Response>;
+      older?: (page: CloudTranscriptStep[], before: string) => Response | Promise<Response> }[] = [
+      { name: "whole", state: "finished", words: "cloudConversation.stored", first: kept({ whole: true }) },
+      { name: "cut", state: "finished", words: "cloudConversation.storedCut", first: kept({ whole: true, cut: true }) },
+      { name: "asking", state: "running", words: "cloudConversation.asking", first: kept(), then: () => new Promise<Response>(() => {}) },
+      { name: "offline", state: "running", words: "cloudConversation.late", first: kept(), then: () => refused("unavailable") },
+      { name: "signed-out", state: "running", words: "cloudConversation.account", first: kept(), then: () => refused("account_unavailable") },
+      { name: "signed-out-empty", state: "running", words: "cloudConversation.accountFirst", first: () => refused("account_unavailable") },
+      { name: "gone", state: "finished", words: "cloudConversation.gone", first: kept(), then: () => refused("session_gone", 410) },
+      { name: "gone-empty", state: "finished", words: "cloudConversation.goneEmpty", first: () => refused("session_gone", 410) },
+      { name: "no-proof", state: "running", words: "cloudConversation.submitterUnknown", first: () => refused("submitter_unknown", 409) },
+      { name: "login-changed", state: "running", words: "cloudConversation.loginChanged", first: kept(), then: () => refused("login_changed", 409) },
+      { name: "gap", state: "finished", words: "cloudConversation.stored", marker: "cloudConversation.gap.stored", first: (page) => kept({ whole: true }, { steps: page.slice(4), before: "gap" })(page), older: gapBack({ whole: true }) },
+      { name: "gone-gap", state: "finished", words: "cloudConversation.gone", marker: "cloudConversation.gapGone.stored", first: (page) => kept({}, { steps: page.slice(4), before: "gap" })(page), then: () => refused("session_gone", 410), older: gapBack({}) },
+      /* The provider gave the newest page of a finished Codex turn, and only kept steps further back. */
+      { name: "partial", state: "finished", runtime: "codex-cloud", words: null, marker: "cloudConversation.gap.partial", first: (page) => Response.json({ steps: page.slice(2), before: "older", live: false }),
+        older: (page) => Response.json({ steps: page.slice(0, 2), before: null, live: false, stored: { at: AT } }) },
+      { name: "let-go-offline", ...letGo, state: "running", words: "cloudConversation.late", then: () => refused("unavailable") },
+      { name: "let-go-gone", ...letGo, words: "cloudConversation.gone", then: () => refused("session_gone", 410) },
+    ];
+    const partsOf = (words: string, runtime: "claude-cloud" | "codex-cloud") => translate(lang, words as Parameters<typeof translate>[1], { provider: translate(lang, runtime === "claude-cloud" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud"), time: "\u0000", next: "\u0000" }).split("\u0000").map((part) => part.trim()).filter(Boolean);
+    try {
+      for (const { name, state, runtime = "claude-cloud", words, marker, back = 1, first, then, older } of states)
+        for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
+          const key = `kept-${name}-${surface}-${width}-${lang}-${theme}`;
+          read.runtime = runtime;
+          read.rows = runtime === "codex-cloud" ? codexRows() : claudeRows(state === "finished");
+          let went = 0;
+          read.kept = (query, page) => {
+            const before = query.get("before");
+            if (before) { went += 1; return older!(page, before); }
+            return query.get("first") === "1" || !then ? first(page) : then();
+          };
+          const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
+          try {
+            const feed = page.locator(`${root} [data-log-feed-scroller]`), notice = page.locator(`${root} [data-feed-notice]`);
+            if (words) await notice.filter({ hasText: partsOf(words, runtime)[0]! }).waitFor({ timeout: 20_000 });
+            let text: unknown = null;
+            if (marker) {
+              await feed.dispatchEvent("wheel", { deltaY: -100 });
+              const button = feed.locator("button", { hasText: translate(lang, "feed.showEarlier") });
+              /* A feed shorter than its place may ask by itself. */
+              for (let page_ = 0; page_ < back; page_ += 1) if (went <= page_) {
+                await button.click({ timeout: 10_000 });
+                for (const end = Date.now() + 10_000; went <= page_ && Date.now() < end;) await page.waitForTimeout(50);
+                await page.waitForTimeout(300);
+              }
+              const note = page.locator(`${root} [data-notice="note"]`, { hasText: translate(lang, marker as Parameters<typeof translate>[1]) });
+              await note.waitFor({ timeout: 20_000 });
+              await note.scrollIntoViewIfNeeded();
+              const seen = await note.evaluate((element, words) => {
+                let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+                for (let node: Element | null = element; node; node = node.parentElement) {
+                  const style = getComputedStyle(node);
+                  if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+                  const own = node.getBoundingClientRect();
+                  clip = { left: Math.max(clip.left, own.left), top: Math.max(clip.top, own.top), right: Math.min(clip.right, own.right), bottom: Math.min(clip.bottom, own.bottom) };
+                }
+                /* Every line of the marker's own text, as it is laid out. */
+                const lines: DOMRect[] = [];
+                const walk = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                for (let node = walk.nextNode(); node; node = walk.nextNode()) { const range = document.createRange(); range.selectNodeContents(node); lines.push(...range.getClientRects()); }
+                return { count: 0, lines: lines.length, says: (element as HTMLElement).innerText.replace(/\s+/g, " ").trim() === words,
+                  whole: lines.length > 0 && lines.every((line) => line.width > 0 && line.left >= clip.left - 0.5 && line.right <= clip.right + 0.5 && line.top >= clip.top - 0.5 && line.bottom <= clip.bottom + 0.5) };
+              }, translate(lang, marker as Parameters<typeof translate>[1]));
+              seen.count = await page.locator(`${root} [data-notice="note"]`).count();
+              text = seen;
+              if (!seen.says || !seen.whole || seen.count !== 1) failures.push(`${key} marker ${JSON.stringify(seen)}`);
+            }
+            await page.waitForTimeout(200);
+            const seen = await measure(page, surface);
+            const lines = await notice.count(), live = await page.locator(`${root} [data-turn-status], ${root} [data-live-point], ${root} [data-log-feed-scroller] [data-tone="live"], ${root} [data-log-feed-scroller] [data-tone="running"]`).count();
+            const overflow = lines ? await notice.first().evaluate((element) => element.scrollWidth - element.clientWidth) : 0;
+            readings[key] = { ...seen, notices: lines, live, marker: text, overflow };
+            await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+            const line = (seen.notice ?? "").replace(/\s+/g, " ");
+            if (words) for (const part of partsOf(words, runtime)) if (!line.includes(part)) failures.push(`${key} says «${line}»`);
+            if (lines !== (words ? 1 : 0)) failures.push(`${key} has ${lines} lines`);
+            if (live) failures.push(`${key} kept steps are drawn as live`);
+            if (overflow > 1) failures.push(`${key} the line is ${overflow}px wider than its place`);
+            if (name === "login-changed" && await page.locator(`${root} [data-feed-key]`).count()) failures.push(`${key} still shows what somebody else read`);
+            if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } catch (error) { failures.push(`${key} ${String(error).slice(0, 300)}`); } finally { await context.close(); }
+        }
+    } finally { await finish(`kept-readings-${lang}-${theme}`); }
     expect(failures).toEqual([]);
   }, 1_800_000);
 });

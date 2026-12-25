@@ -1,5 +1,5 @@
 import type { TFunction } from "@/lib/i18n";
-import { cloudConversationPath, cloudEngine, cloudTurnRunning, isCloudConversationPath, type CloudAttemptRef } from "@/lib/pipelines/cloudStage";
+import { cloudConversationPath, cloudEngine, cloudTurnEnd, cloudTurnRunning, isCloudConversationPath, type CloudAttemptRef } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -17,15 +17,6 @@ const instant = (value: string | null | undefined) => {
   return Number.isFinite(at) ? at : null;
 };
 
-/** What the record knows of how the remote turn ended. The stage's own state is
- * no answer: the engine also fails an attempt after its turn completed (a moved
- * head, a refused diff), and stops watching a task that may still be running. */
-function turnEnd(attempt: PipelineStageAttempt): "completed" | "failed" | "unknown" {
-  const cloud = attempt.cloud!;
-  if (cloud.observed?.state === "completed" || cloud.phase === "completed" || cloud.result || cloud.patch || cloud.save?.completed) return "completed";
-  return cloud.failureConfirmed || cloud.observed?.state === "failed" ? "failed" : "unknown";
-}
-
 function conversationFile(t: TFunction, pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ref: CloudAttemptRef): FileEntry {
   const engine = cloudEngine(ref.runtime);
   const path = cloudConversationPath(ref.pipelineId, ref.stageId, ref.attempt);
@@ -33,7 +24,7 @@ function conversationFile(t: TFunction, pipeline: Pipeline, stage: PipelineStage
   /* The provider saying the turn failed is what a local agent shows as stopped.
      A stage given up with the turn's end unknown is neither stopped nor done. */
   const unsettled = !running && attempt.state === "failed" && !attempt.verdict && !attempt.report;
-  const end = turnEnd(attempt);
+  const end = cloudTurnEnd(attempt.cloud!);
   const died = unsettled && end === "failed";
   const unresolved = unsettled && end === "unknown";
   const started = instant(attempt.startedAt), completed = instant(attempt.completedAt);
