@@ -211,6 +211,7 @@ interface ControllerState {
      shares this object and has no such hook. */
   settleHostlessSessions?: ((conversationId?: string, idleLaunchId?: string) => Promise<number>) | null;
   updateStartupDeferral?: ((conversationId: string, deferred: boolean) => void) | null;
+  reconcileOlderFailures?: ((assertActive: () => void) => Promise<void>) | null;
   allowStartupRecovery?: (() => void) | null;
   completeActive: ((adopted: readonly StructuredDeliveryHost[], progress?: (phase: StructuredHostStartupPhase) => void, assertActive?: () => void, deferredConversationIds?: ReadonlySet<string>, prepared?: PreparedStartupPublication) => Promise<void>) | null;
   stopActive: () => void;
@@ -578,14 +579,27 @@ async function reconcileTerminalDeliveries(
   client: RuntimeHostClient,
   isCurrent: () => boolean,
   assertActive: () => void,
-): Promise<void> {
+  cutoff: number,
+  history?: { retryOnly?: ReadonlySet<string> },
+): Promise<Set<string>> {
   assertActive();
+  const retry = new Set<string>();
+  const include = (delivery: HeldDelivery, file: RegistryFile) => {
+    if (delivery.state !== "failed") return !history;
+    if (history?.retryOnly && !history.retryOnly.has(delivery.command.operationId)) return false;
+    // The owner records failure settlement. A reservation can predate it by days.
+    const owner = file.deliveryOperationOwners[delivery.command.operationId];
+    const old = owner?.deliveryId === delivery.id && owner.terminalState === "failed"
+      && Date.parse(owner.settledAt ?? "") < cutoff;
+    return old === Boolean(history);
+  };
   const fallback = typeof registry.terminalDeliveryCandidates === "function" ? undefined
     : await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000));
-  const unsettledDeliveries = fallback ? registryRowsMatching(fallback, "heldDeliveries", "state", ["delivery-uncertain", "failed"])
-    : registry.terminalDeliveryCandidates();
+  const unsettledDeliveries = fallback
+    ? registryRowsMatching(fallback, "heldDeliveries", "state", ["delivery-uncertain", "failed"]).filter(row => include(row, fallback))
+    : registry.terminalDeliveryCandidates(include);
   assertActive();
-  if (!isCurrent()) return;
+  if (!isCurrent()) return retry;
   const pendingOutcomes: Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number][] = [];
   const pendingAcknowledgements: string[] = [];
   const flushOutcomes = async () => {
@@ -596,13 +610,22 @@ async function reconcileTerminalDeliveries(
        acknowledged to the journal, whose retention keeps them, and the drain
        and the sweep project them. */
     const written = await registry.deliveryWrite({ label: "delivery.startup-settle", operationId: outcomes[0]?.operationId ?? null },
-      () => registry.recordDeliveryOutcomesForOperations(outcomes));
-    if (!written.acquired) return;
+      () => {
+        assertActive();
+        if (isCurrent()) return registry.recordDeliveryOutcomesForOperations(outcomes);
+      });
+    if (!written.acquired) {
+      for (const outcome of outcomes) retry.add(outcome.operationId);
+      return;
+    }
+    if (!isCurrent()) return;
+    assertActive();
     /* Only after the settlement is durable: the journal's retention is what
        stands in for it until then (#1612). */
     await acknowledgeTerminalProjection(client, acknowledgements);
   };
   for (let offset = 0; offset < unsettledDeliveries.length && isCurrent(); offset += TERMINAL_RECONCILIATION_PAGE_SIZE) {
+    assertActive();
     const page = unsettledDeliveries.slice(offset, offset + TERMINAL_RECONCILIATION_PAGE_SIZE);
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       try {
@@ -610,7 +633,9 @@ async function reconcileTerminalDeliveries(
           ? registry.deliverySnapshotForOperation(delivery.command.operationId, { recipientEvidence: true }) : fallback!;
         const evidence = delivery.error !== "delivery-discarded"
           ? await readConfirmedSendEvidence(snapshot, delivery.command.operationId, true) : null;
+        if (!isCurrent()) return null;
         if (evidence) {
+          assertActive();
           const confirmed = await confirmJournalDelivery(client, delivery.command.operationId, evidence);
           if (!confirmed) return null;
           return {
@@ -634,9 +659,10 @@ async function reconcileTerminalDeliveries(
         if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
         return outcome;
       } catch (error) {
+        retry.add(delivery.command.operationId);
         /* Scoped to this one delivery on purpose (#1131): a status that could
            not be read contributes no outcome, so the row keeps the state it
-           has and the next startup asks again. Nothing is terminalized on it,
+           has and a later pass asks again. Nothing is terminalized on it,
            and the other rows in the page are still reconciled. */
         controllerDiagnosticError("[structured delivery] terminal receipt reconciliation failed", {
           operationId: delivery.command.operationId,
@@ -646,13 +672,14 @@ async function reconcileTerminalDeliveries(
         return null;
       }
     }))).filter((outcome): outcome is NonNullable<typeof outcome> => outcome !== null);
-    if (!isCurrent()) return;
+    if (!isCurrent()) return retry;
     pendingOutcomes.push(...outcomes.map(({ receiptOperationId, ...outcome }) => outcome));
     pendingAcknowledgements.push(...outcomes.map((outcome) => outcome.receiptOperationId));
-    if (pendingOutcomes.length >= TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE) await flushOutcomes();
+    if (history || pendingOutcomes.length >= TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE) await flushOutcomes();
     await yieldControllerTurn();
   }
   if (isCurrent()) await flushOutcomes();
+  return retry;
 }
 
 type RegistrySessionProjection = Pick<RuntimeSession,
@@ -2727,8 +2754,10 @@ export async function bindStructuredDeliveryQueue(
     if (!startupPending && !stopped) await enforceGuardWithDiagnostic(true);
     if (!stopped && state.activeQueue === queue) scheduleDrain();
   });
+  let historyRetry: ReturnType<typeof setTimeout> | undefined;
   state.stopActive = () => {
     stopped = true;
+    clearTimeout(historyRetry);
     startupRecipientGuards.clear();
     queue.retire();
     drainWake.cancel();
@@ -2763,11 +2792,37 @@ export async function bindStructuredDeliveryQueue(
       state.completeActive = null;
       state.updateStartupDeferral = null;
       state.allowStartupRecovery = null;
+      state.reconcileOlderFailures = null;
       setStructuredDeliveryKick(null);
     }
   };
   const publishedFallbacks = new Map<string, string>();
   let fallbackJournal: string | null = null;
+  const isCurrent = () => !stopped && state.activeQueue === queue;
+  const failureCutoff = () => nativeNow() - 24 * 60 * 60_000;
+  let historyRun: Promise<void> | undefined;
+  // A single unreadable receipt must not replay all of history on every retry.
+  let retryOnly: ReadonlySet<string> | undefined;
+  state.reconcileOlderFailures = (assertActive) => historyRun ??= withoutOperationLease(async () => {
+    clearTimeout(historyRetry);
+    await yieldControllerTurn();
+    if (!isCurrent()) return;
+    try {
+      const retry = await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, failureCutoff(), { retryOnly });
+      retryOnly = retry.size ? retry : undefined;
+      if (!retryOnly) return;
+    } catch (error) {
+      if (isCurrent()) controllerDiagnosticError("[structured delivery] historical reconciliation failed", { error });
+    } finally {
+      historyRun = undefined;
+    }
+    if (!isCurrent()) return;
+    try { assertActive(); } catch { return; }
+    historyRetry = setTimeout(() => {
+      if (isCurrent()) void state.reconcileOlderFailures?.(assertActive);
+    }, 60_000);
+    historyRetry.unref?.();
+  });
   let completion = Promise.resolve();
   const complete = (items: readonly StructuredDeliveryHost[], progress?: (phase: StructuredHostStartupPhase) => void, assertActive: () => void = () => {}, deferredConversationIds: ReadonlySet<string> = new Set(), prepared?: PreparedStartupPublication) => {
     /* Each startup phase begins on a turn of its own, so phases that settle
@@ -2894,7 +2949,7 @@ export async function bindStructuredDeliveryQueue(
       }
       publishedFallbacks.clear();
       await phase("reconciling terminal delivery receipts");
-      await reconcileTerminalDeliveries(registry, client, () => !stopped && state.activeQueue === queue, assertActive);
+      await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, failureCutoff());
       await phase("draining startup delivery queue");
       assertActive();
       startupPending = false;
@@ -3199,6 +3254,11 @@ export function updateStructuredStartupDeferral(registry: AgentRegistry, convers
 export function allowStructuredStartupRecovery(registry: AgentRegistry): void {
   if (state.activeRegistry !== registry || !state.allowStartupRecovery) return;
   state.allowStartupRecovery();
+}
+
+/** Called only after the Viewer has published startup readiness. */
+export async function reconcileOlderFailedDeliveries(assertActive: () => void): Promise<void> {
+  await state.reconcileOlderFailures?.(assertActive);
 }
 
 export async function completeStructuredDeliveryQueueStartup(

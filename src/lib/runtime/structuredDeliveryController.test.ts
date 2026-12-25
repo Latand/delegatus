@@ -9,7 +9,7 @@ import path from "node:path";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
+import { AgentRegistry, normalizeRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { AgentStateService } from "@/lib/agentState/service";
@@ -24,6 +24,7 @@ import {
   structuredDeliveryMcpObservation,
   bindStructuredDeliveryQueue,
   completeStructuredDeliveryQueueStartup,
+  reconcileOlderFailedDeliveries,
   structuredDeliveryHeapCounts,
   releaseIdleStructuredHostEventWindows,
   publishStructuredHostProjection,
@@ -859,6 +860,89 @@ test("startup checks an archived recipient when its first message arrives", asyn
     recover.mockRestore();
     await f.cleanup();
   }
+});
+
+for (const backlog of [2, 2000]) test(`startup reconciles recent failures and uncertainty before ready (historical failures: ${backlog})`, async () => {
+  const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
+  const { structuredStartupStatus } = await import("./startupStatus");
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 2 * 86_400_000);
+  const f = migrationDeliveryFixture();
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    const reserve = (operationId: string) => {
+      const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: operationId, policy: "queue" });
+      f.journal.transitionOperation(operationId, "delivering");
+      f.journal.transitionOperation(operationId, "delivered");
+      return row.id;
+    };
+    const old = reserve("old");
+    f.registry.recordDeliveryOutcome(old, "failed", "fixture failure");
+    const uncertain = reserve("uncertain");
+    const recent = reserve("recent");
+    const undated = reserve("undated");
+    setSystemTime(now - 86_400_000);
+    for (const id of [recent, undated]) f.registry.recordDeliveryOutcome(id, "failed", "fixture failure");
+    setSystemTime(now);
+    const peer = new SqliteAgentRegistryStore(path.join(f.root, "registry.sqlite"), {
+      initialSnapshot: f.registry.readOnlySnapshot(), normalize: normalizeRegistry,
+    });
+    try {
+      peer.mutate(file => {
+        file.deliveryOperationOwners.undated!.settledAt = "invalid";
+        const row = file.heldDeliveries[old]!;
+        for (let i = 1; i < backlog; i++) {
+          const id = `old-${i}`;
+          const command = { ...row.command, operationId: id };
+          // Stay below the registry's per-conversation compaction threshold.
+          const conversationId = `conversation_history_${Math.floor(i / 40)}` as const;
+          const target = { conversationId, runtimeConversationId: conversationId, clientMessageId: id, command };
+          file.heldDeliveries[id] = { ...row, ...target, id };
+          file.deliveryOperationOwners[id] = { ...file.deliveryOperationOwners.old!, ...target, deliveryId: id };
+        }
+      }, false);
+    } finally { peer.close(); }
+    expect(f.registry.terminalDeliveryCandidates()).toHaveLength(backlog + 3);
+    const reads: string[] = [];
+    let fail = true;
+    const client = { ...f.client, operationStatus: async (id: string) => {
+      reads.push(id);
+      if (id === "old" && fail) { fail = false; throw new Error("fixture unavailable"); }
+      return f.journal.operationResult(id);
+    } };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    const status = (id: string) => f.registry.heldDeliveryById(id)?.state;
+    await runStructuredHostStartup(async () => {
+      await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    }, console.error, { schedule: () => ({ unref() {} }) });
+    expect([status(recent), status(uncertain), status(undated)]).toEqual(["delivered", "delivered", "delivered"]);
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    expect(reads.sort()).toEqual(["recent", "uncertain", "undated"]);
+    expect(status(old)).toBe("failed");
+    reads.length = 0;
+    const active = () => { if (backlog > 16 && reads.length >= 16) throw new Error("fixture retired"); };
+    await Promise.all([reconcileOlderFailedDeliveries(active), reconcileOlderFailedDeliveries(active)]);
+    expect(reads).toHaveLength(Math.min(16, backlog));
+    expect(status(old)).toBe("failed");
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    if (backlog === 2) {
+      reads.length = 0;
+      await reconcileOlderFailedDeliveries(active);
+      expect(reads).toEqual(["old"]);
+      expect(status(old)).toBe("delivered");
+    }
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { setSystemTime(); await f.cleanup(); }
 });
 
 test.each(["reserved", "compacted", "taken meanwhile"] as const)(

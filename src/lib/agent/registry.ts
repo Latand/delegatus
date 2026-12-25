@@ -14984,8 +14984,9 @@ export class AgentRegistry {
 
   /** Startup selects only unsettled outcomes; each operation is re-read
       before its existing settlement guard runs. */
-  terminalDeliveryCandidates(): HeldDelivery[] {
-    return this.readKeyed(file => clone(registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"])),
+  terminalDeliveryCandidates(include?: (delivery: HeldDelivery, file: RegistryFile) => boolean): HeldDelivery[] {
+    return this.readKeyed(file => clone(registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"])
+      .filter(delivery => !include || include(delivery, file))),
       { skipColdKeyInitialization: true });
   }
 
