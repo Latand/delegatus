@@ -32,6 +32,28 @@ export class AttemptRetentionReporting {
         CREATE TABLE IF NOT EXISTS copy_registered_sources(destination TEXT PRIMARY KEY);
         INSERT OR IGNORE INTO retention_backfill VALUES('copy-source','',0);`);
       indexes.install(db, directory);
+      // Count expired scratch separately from the reclaimable forecast. It
+      // includes held and zero-byte roots and excludes every evidence copy.
+      // Install once at startup. Existing source rows seed the same seven
+      // levels as future writes, under this transaction's writer lock.
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE name='scratch_buckets'").get()) {
+        assertStateStartupMutation(directory, "attempt scratch backlog");
+        const slots = (row: string, level: number) => `CAST(min(9007199254740991,max(0,CAST(${row}.expiresAt AS INTEGER)
+          +(${row}.expiresAt>CAST(${row}.expiresAt AS INTEGER))))/${256 ** level} AS INTEGER)`;
+        const include = (row: string) => `${row}.source='root' AND ${row}.expiresAt IS NOT NULL`;
+        const levels = Array.from({ length: 7 }, (_, level) => level);
+        const change = (row: string, sign: number) => levels.map(level => `
+          INSERT INTO scratch_buckets SELECT ${level},${slots(row, level)},${sign},${sign}*${row}.bytes WHERE ${include(row)}
+          ON CONFLICT(level,slot) DO UPDATE SET roots=roots+excluded.roots,bytes=bytes+excluded.bytes;
+          DELETE FROM scratch_buckets WHERE level=${level} AND slot=${slots(row, level)} AND roots=0;`).join("");
+        db.exec(`CREATE TABLE scratch_buckets(level INTEGER,slot INTEGER,roots INTEGER,bytes REAL,PRIMARY KEY(level,slot));
+          CREATE TRIGGER scratch_insert AFTER INSERT ON retention_sources BEGIN ${change("NEW", 1)} END;
+          CREATE TRIGGER scratch_delete AFTER DELETE ON retention_sources BEGIN ${change("OLD", -1)} END;
+          CREATE TRIGGER scratch_update AFTER UPDATE OF expiresAt,bytes ON retention_sources
+            BEGIN ${change("OLD", -1)} ${change("NEW", 1)} END;`);
+        for (const level of levels) db.exec(`INSERT INTO scratch_buckets
+          SELECT ${level},${slots("s", level)},COUNT(*),SUM(s.bytes) FROM retention_sources s WHERE ${include("s")} GROUP BY 2`);
+      }
       const contribution = (row: string, sign: number) => {
         // Ceil to integer milliseconds without optional SQLite math extensions.
         const timestamp = `min(9007199254740991,max(0,CAST(${row}.expiresAt AS INTEGER)+(${row}.expiresAt>CAST(${row}.expiresAt AS INTEGER))))`;
@@ -104,20 +126,28 @@ export class AttemptRetentionReporting {
     }
   }
 
-  private prefix(until: number) {
+  private prefix(until: number, scratch = false) {
     const end = Math.min(Number.MAX_SAFE_INTEGER, Math.floor(until)) + 1;
-    if (end <= 0) return 0;
-    let start = 0, bytes = 0;
+    if (end <= 0) return { bytes: 0, roots: 0 };
+    let start = 0, bytes = 0, roots = 0;
     for (let level = 6; level >= 0; level--) {
       const size = 256 ** level, low = Math.floor(start / size), high = Math.floor(end / size);
-      if (high > low) bytes += this.db.query<{ bytes: number }, [number, number, number]>(`SELECT coalesce(sum(bytes),0) AS bytes FROM (
-        SELECT bytes FROM retention_buckets WHERE level=? AND slot>=? AND slot<? LIMIT 256)`).get(level, low, high)!.bytes;
+      if (high > low) {
+        const row = this.db.query<{ bytes: number; roots: number }, [number, number, number]>(`SELECT
+          coalesce(sum(bytes),0) AS bytes,${scratch ? "coalesce(sum(roots),0)" : "0"} AS roots
+          FROM ${scratch ? "scratch_buckets" : "retention_buckets"} WHERE level=? AND slot>=? AND slot<?`).get(level, low, high)!;
+        bytes += row.bytes;
+        roots += row.roots;
+      }
       start = high * size;
     }
-    return bytes;
+    return { bytes, roots };
+  }
+  expiredScratch(now: number) {
+    return this.prefix(now, true);
   }
   retention(now: number, retentionMs: number) {
-    const dueBytes = this.prefix(now), upcomingBytes = this.prefix(now + retentionMs) - dueBytes;
+    const dueBytes = this.prefix(now).bytes, upcomingBytes = this.prefix(now + retentionMs).bytes - dueBytes;
     const until = this.db.query<{ expiresAt: number }, [number]>(`SELECT expiresAt FROM retention_sources
       WHERE eligible=1 AND unattributed=0 AND expiresAt IS NOT NULL AND expiresAt<=? ORDER BY expiresAt DESC LIMIT 1`).get(now + retentionMs)?.expiresAt ?? null;
     const pending = !!this.db.query("SELECT 1 FROM retention_backfill WHERE source IN ('root','copy') AND done=0 LIMIT 1").get();

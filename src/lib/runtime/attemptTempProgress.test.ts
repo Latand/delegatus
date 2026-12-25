@@ -195,6 +195,9 @@ test("unverified allocation and process reads keep both roots and publish curren
     expect(report().outcomes.map((row: { reasonCode: string }) => row.reasonCode)).toEqual(["allocation_incomplete", "process_scan_unverified"]);
     expect(passState("attempt-temp")).toMatchObject({ notBefore: null, last: { errors: 2, removed: 0 } });
     expect(references).toBe(0);
+    const status = attemptTempSweepStatus();
+    expect(status?.expired).toEqual({ roots: 2, bytes: store.bytes() });
+    expect(seatTickMachineLine(null, undefined, status)).toContain("2 expired roots");
     expect([opaque, uncertain].every(directory => fs.existsSync(directory))).toBeTrue();
     now += 31 * 60_000;
     expect(scheduledRootWindow(store.due(now, 1, true)[0]!)).toBe(30_000);
@@ -672,3 +675,61 @@ test("a large ledger finishes over bounded ticks when every helper reaches its m
     expect(store.owner(eligible[0]!)).toBeNull();
   } finally { clock.mockRestore(); store.close(); }
 }, 240_000);
+
+test("pressure visits large expired roots once per round and a new arrival waits behind the tail", () => {
+  const store = new AttemptTempStore();
+  try {
+    const [small, large] = register(store, ["1", "2"]) as [string, string];
+    store.measure(large, 2e9, now);
+    store.rootEligible(large, false);
+    expect(store.expiredScratch(now)).toEqual({ roots: 2, bytes: 2e9 + 4096 });
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(large);
+    store.defer(large, now + 60_000);
+    now += 61_000;
+    const [arrival] = register(store, ["3"]) as [string];
+    store.measure(arrival, 4e9, now);
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(small);
+    store.forget(small);
+    expect(store.largestExpired(now, 1)[0]?.directory).toBe(arrival);
+    store.retainRoot(large, now + 0.5);
+    expect(store.expiredScratch(now)).toEqual({ roots: 1, bytes: 4e9 });
+    expect(store.expiredScratch(now + 1)).toEqual({ roots: 2, bytes: 6e9 });
+  } finally { store.close(); }
+});
+
+test("an unreadable process inventory records one reason across ledger reopens and allows recovery", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["4"]) as [string];
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const unknown = () => runAttemptTempSweep({ ...ports, scan: () => ({ ...ports.scan(), unverified: true }) }, env);
+    expect((await unknown())?.outcomes[0]?.reasonCode).toBe("process_scan_unverified");
+    now += 60_000;
+    expect((await unknown())?.checked).toBe(0);
+    now += 31 * 60_000;
+    expect((await unknown())?.removed).toBe(0);
+    expect(log.mock.calls.filter(call => call[1] === "process_scan_unverified")).toHaveLength(1);
+    expect(fs.existsSync(directory)).toBeTrue();
+    now += 31 * 60_000;
+    expect((await runAttemptTempSweep(ports, env))?.removed).toBe(1);
+    expect(store.expiredScratch(now)).toEqual({ roots: 0, bytes: 0 });
+  } finally { log.mockRestore(); store.close(); }
+});
+
+test("a ledger entry outside both creation namespaces cannot extend the sweep", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  try {
+    const directory = path.join(root, "llv-stage-999999");
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, "payload"), "private");
+    store.register({ directory, launchId: "foreign", pipelineId: "retention-lane", retainUntilClose: true, createdAt: NOW - 5 * DAY });
+    store.retainRoot(directory, NOW - DAY);
+    const [safe] = register(store, ["1"]) as [string];
+    const report = await runAttemptTempSweep(ports, env);
+    expect(report?.outcomes).toContainEqual(expect.objectContaining({ directory, reasonCode: "root_ancestry_changed" }));
+    expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("private");
+    expect(fs.existsSync(safe)).toBeFalse();
+  } finally { store.close(); }
+});
