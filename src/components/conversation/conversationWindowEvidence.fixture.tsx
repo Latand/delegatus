@@ -1286,6 +1286,9 @@ function inventedGrid(width: number, height: number, hue: number, label: string)
 
 const PANE_META = { name: "capture.png", kind: "image", mime: "image/png", size: 1, mtimeMs: 1, etag: '"capture"' } as const;
 
+/** The pane stands without the sheet that would step, close or read its size. */
+const paneAlone = () => {};
+
 function ImageViewersFixture() {
   const pane = params.get("viewer") === "pane";
   const phone = useIsMobile();
@@ -1298,7 +1301,7 @@ function ImageViewersFixture() {
   return (
     <div data-evidence-case="image-viewers" data-viewer-closed={closed ? "" : undefined} data-pane-failure={failure ?? undefined} className="bg-canvas text-primary">
       <div className="flex h-dvh flex-col">
-        {pane ? <ImagePane path="/w/capture.png" meta={PANE_META} mobile={phone} onFailure={setFailure} /> : null}
+        {pane ? <ImagePane path="/w/capture.png" meta={PANE_META} mobile={phone} onFailure={setFailure} onStep={paneAlone} onClose={paneAlone} onZoom={paneAlone} onFacts={paneAlone} /> : null}
       </div>
       <div className="h-[60dvh]" />
       {pane || closed ? null : (
