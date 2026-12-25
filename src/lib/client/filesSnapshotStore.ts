@@ -21,9 +21,11 @@
  * take over the cookie while the page still shows the previous member.
  */
 
+import { FILES_SAVED_KEY, FILES_SAVED_MAX_AGE_MS } from "@/lib/client/earlyFiles";
+
 export const FILES_SNAPSHOT_VERSION = 1;
 export const FILES_SNAPSHOT_MAX_BYTES = 24 * 1024 * 1024;
-export const FILES_SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const FILES_SNAPSHOT_MAX_AGE_MS = FILES_SAVED_MAX_AGE_MS;
 
 const DB_NAME = "delegatus-boot";
 const STORE = "snapshot";
@@ -104,6 +106,15 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
+/** Tells the next document whether, and since when, a board is saved here
+    (earlyFiles.ts). A wrong mark costs one full or one later read, never a row. */
+function markSaved(savedAt: number | null): void {
+  try {
+    if (savedAt !== null) localStorage.setItem(FILES_SAVED_KEY, String(savedAt));
+    else localStorage.removeItem(FILES_SAVED_KEY);
+  } catch { /* no storage, so no mark: the document asks early */ }
+}
+
 /** The browser's store, or null where IndexedDB is missing (private modes,
     old engines, the server). Every failure reads as "no snapshot". */
 export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
@@ -141,7 +152,9 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
     async read() {
       try {
         const record = await run("readonly", (store) => store.get(KEY) as IDBRequest<unknown>);
-        if (usableSnapshot(record, Date.now())) return record;
+        const usable = usableSnapshot(record, Date.now());
+        markSaved(usable ? record.savedAt : null);
+        if (usable) return record;
         const creations = (record as FilesSnapshotRecord | null)?.creations;
         return usableCreationLocators(creations) ? { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), text: "", etag: "", creations } : null;
       } catch {
@@ -162,7 +175,7 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
             if (!read.result || record.savedAt >= read.result.savedAt) store.put({ ...record, creations: read.result?.creations }, KEY);
           } catch { tx.abort(); }
         };
-        tx.oncomplete = () => resolve();
+        tx.oncomplete = () => { markSaved(record.savedAt); resolve(); };
         tx.onerror = tx.onabort = () => reject(tx.error ?? new Error("snapshot write failed"));
       });
     },

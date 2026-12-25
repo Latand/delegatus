@@ -5,6 +5,7 @@ import { PRODUCT_NAME } from "@/lib/brand";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { TeamSessionGuard } from "@/components/team/TeamSessionGuard";
 import { ROLE_FRAME_BOOT_SCRIPT } from "@/lib/roleFrames";
+import { EARLY_FILES_BOOT_SCRIPT } from "@/lib/client/earlyFiles";
 
 const ROLE_AVATAR_DARK_CSS = roleAvatarDarkCss();
 
@@ -33,6 +34,8 @@ export default function RootLayout({
     <html lang="en" className="h-full antialiased" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: ROLE_FRAME_BOOT_SCRIPT }} />
+        {/* The board's first catalog read starts here, before the scripts arrive (src/lib/client/earlyFiles.ts). */}
+        <script dangerouslySetInnerHTML={{ __html: EARLY_FILES_BOOT_SCRIPT }} />
         {/* The dark theme's role avatars: the costumes without the light drawing's keyline. */}
         <style dangerouslySetInnerHTML={{ __html: ROLE_AVATAR_DARK_CSS }} />
         {/* This document is the app itself, served by a Viewer that has the stream route: over plain HTTP

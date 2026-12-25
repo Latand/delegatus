@@ -1276,6 +1276,45 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     }
   }, 60_000);
 
+  test("the document's early catalog request gets exactly what the application's request gets, for every reader", async () => {
+    const { EARLY_FILES_BOOT_SCRIPT } = await import("@/lib/client/earlyFiles");
+    const { FILES_AUTHORITY_HEADER } = await import("@/lib/filesAuthority");
+    release?.();
+    await held;
+    const sent: Array<{ url: string; init: RequestInit }> = [];
+    new Function("window", "location", "document", "localStorage", "fetch", "setTimeout", EARLY_FILES_BOOT_SCRIPT)(
+      {}, { pathname: "/", hash: "" }, { visibilityState: "visible" }, { getItem: () => null },
+      (url: string, init: RequestInit) => { sent.push({ url, init }); return Promise.resolve(new Response("{}")); }, () => {});
+    expect(sent).toHaveLength(1);
+    const { url, init } = sent[0]!;
+    // Nothing in the request names a reader: only the browser's cookie does.
+    expect(init.method).toBeUndefined();
+    expect(init.credentials).toBeUndefined();
+    const ask = async (target: string, headers: HeadersInit | undefined, cookie: string | null) => {
+      const asked = new NextRequest(`http://localhost${target}`, { headers: { ...Object.fromEntries(new Headers(headers)), host: "localhost", ...(cookie ? { cookie } : {}) } });
+      const response = teamGate(asked, { bearerAuthenticated: false }) ?? await filesGET(asked);
+      return { status: response.status, stamp: response.headers.get(FILES_AUTHORITY_HEADER), text: await response.text() };
+    };
+    const session = (actor: Member) => `${MEMBER_COOKIE}=${cookies.get(actor.id)}`;
+    const readers: Array<[string, string | null, number]> = [
+      ["nobody", null, 401], ["a session that does not exist", `${MEMBER_COOKIE}=forged`, 401], ["a member of no workspace", session(outsider), 403],
+      ["owner", session(owner), 200], ["manager", session(manager), 200], ["member", session(member), 200],
+    ];
+    const stamps = new Set<string>();
+    for (const [name, cookie, status] of readers) {
+      const usual = await ask("/api/files?view=summary", { "x-llv-board-protocol": "2" }, cookie);
+      const first = await ask(url, init.headers, cookie);
+      expect([name, first.status]).toEqual([name, status]);
+      expect(first).toEqual(usual);
+      if (status === 200) stamps.add(first.stamp!);
+      else {
+        expect(first.stamp).toBeNull();
+        expect(JSON.parse(first.text).files).toBeUndefined();
+      }
+    }
+    expect(stamps.size).toBe(3);
+  }, 60_000);
+
   test("a foreign conversation is refused before the queue is touched", async () => {
     const before = queue.diagnostics();
     const response = await filesGET(pinned(foreignId, member));

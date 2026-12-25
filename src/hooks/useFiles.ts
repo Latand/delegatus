@@ -14,6 +14,7 @@ import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesB
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
 import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, type FilesDelta } from "@/lib/filesDelta";
 import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
+import { dropEarlyFiles, earlyFilesAnswer, outdateEarlyFiles } from "@/lib/client/earlyFiles";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
 import { FILES_CHANGED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
@@ -2072,7 +2073,20 @@ export function createFilesClientCache(
     read: () => withStateWrites(withCatalogFailures(withSpawnedOverlays(snapshot))), readScope: exactScopeSnapshot, revalidate, revalidateWriteHealth, subscribe, watch, omittedMarks, applyPipeline, revertPipeline, applyTask, acceptTaskEcho, revertTask, applySpawnedConversation, hydrate, certifiedGlobal, pauseCompletionRetries, resumeCompletionRetries, readBoardWindow, readTaskRecord, readPipelineRecord, dispose };
 }
 
-const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
+const defaultFilesFetcher: FilesFetcher = (input, init) => {
+  const early = earlyFilesAnswer(input, init, () => {
+    const authority = browserCreationAuthority();
+    return authority && filesAuthorityStamp(authority.owner, authority.signature);
+  }, () => setTimeout(requestFilesRefresh, 0));
+  return early ? early.then((answer) => answer ?? fetch(input, init)) : fetch(input, init);
+};
+/* A change made on this page before its first catalog arrives: the document's
+   answer may have been built before the change, so the next read asks. */
+if (typeof window !== "undefined") {
+  for (const event of [FLOWS_CHANGED_EVENT, PIPELINES_CHANGED_EVENT, TASKS_CHANGED_EVENT, SESSION_TITLES_CHANGED_EVENT, FILES_CHANGED_EVENT]) {
+    window.addEventListener(event, dropEarlyFiles);
+  }
+}
 
 /* The cached-first board (#2071, D4). The browser's snapshot store is read the
    moment this module loads, before React mounts; the first request waits for
@@ -2278,21 +2292,36 @@ export function persistFilesSnapshotForTests(): void {
  * {@link revertPipelineSnapshot}.
  */
 export function applyPipelineSnapshot(pipeline: Pipeline, confirmed: boolean): void {
+  dropEarlyFiles();
   flushSync(() => filesClientCache.applyPipeline(pipeline, confirmed));
   if (typeof window !== "undefined") window.dispatchEvent(new Event(PIPELINES_PATCHED_EVENT));
 }
 
 /**
- * Apply a task row the client learned of outside the scan — the record the
- * server pushed with an attention request (#1836) — so the board draws its
- * card in the same frame. The next complete scan is authoritative and retires
+ * Apply a task row the client learned of outside the scan so the board draws
+ * its card in the same frame ({@link applyPushedRows} for the rows the server
+ * pushes with an attention request, #1836). The next complete scan is authoritative and retires
  * the overlay; a row the server no longer carries goes away with it.
  * `confirmed: false` draws an optimistic local write (a dismissed launch, a
  * link, a card being created) that outlives every scan until it is confirmed
  * with the server's row or rolled back with {@link revertTaskSnapshot}.
  */
 export function applyTaskSnapshot(task: BoardTask, confirmed = true): void {
+  dropEarlyFiles();
   flushSync(() => filesClientCache.applyTask(task, confirmed));
+  if (typeof window !== "undefined") window.dispatchEvent(new Event(PIPELINES_PATCHED_EVENT));
+}
+
+/** Apply the rows the server pushed with one attention read, in one frame: a
+    board that already stands is drawn once, however many rows there are. They
+    are no change made here, so the document's early answer stays usable. */
+export function applyPushedRows(pipelines: readonly Pipeline[], tasks: readonly BoardTask[]): void {
+  if (!pipelines.length && !tasks.length) return;
+  outdateEarlyFiles();
+  flushSync(() => {
+    for (const pipeline of pipelines) filesClientCache.applyPipeline(pipeline, true);
+    for (const task of tasks) filesClientCache.applyTask(task, true);
+  });
   if (typeof window !== "undefined") window.dispatchEvent(new Event(PIPELINES_PATCHED_EVENT));
 }
 

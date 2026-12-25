@@ -7,7 +7,7 @@ import type { AttentionEvent } from "@/lib/attention/machine";
 import type { DeviceAttentionView } from "@/lib/attention/service";
 import type { AttentionNotice, AttentionRequestV1, AttentionState, FocusResolutionKind, ReturnPoint } from "@/lib/attention/types";
 import { MAX_ECHOED_IDS } from "@/lib/attention/targetRecords";
-import { applyPipelineSnapshot, applyTaskSnapshot, revertPipelineSnapshot } from "@/hooks/useFiles";
+import { applyPushedRows, revertPipelineSnapshot } from "@/hooks/useFiles";
 import { ringAgentNotice } from "@/components/attention/agentNotice";
 import { publishNotices } from "@/components/attention/phoneNotices";
 import { cleanTitle } from "@/lib/title";
@@ -150,6 +150,8 @@ function applyPushedRecords(records: DeviceAttentionView["records"], held: Echoe
   /* One stamp per row version, and a handful of rows per handoff: a tab open
      for a day would otherwise hold every version it ever saw. */
   if (held.stamps.size > 64) held.stamps.clear();
+  const pipelines: typeof records.pipelines = [];
+  const tasks: typeof records.tasks = [];
   for (const pipeline of records.pipelines) {
     const attempts = pipeline.runs.reduce((count, run) => count + run.attempts.length, 0);
     const stamp = `pipeline:${pipeline.id}:${pipeline.state}:${pipeline.cursor?.stageId ?? ""}:${pipeline.cursor?.state ?? ""}:${attempts}`;
@@ -160,14 +162,15 @@ function applyPushedRecords(records: DeviceAttentionView["records"], held: Echoe
     held.titles.set(pipeline.id, laneTitle(pipeline.task) || pipeline.id);
     if (held.stamps.has(stamp)) continue;
     held.stamps.add(stamp);
-    applyPipelineSnapshot(pipeline, true);
+    pipelines.push(pipeline);
   }
   for (const task of records.tasks) {
     const stamp = `task:${task.id}:${task.updatedAt}:${task.status}`;
     if (held.stamps.has(stamp)) continue;
     held.stamps.add(stamp);
-    applyTaskSnapshot(task);
+    tasks.push(task);
   }
+  applyPushedRows(pipelines, tasks);
   /* The server looked and does not hold it: the lane was refused, or never
      materialized. Nothing else can decide this — an echo retires in the
      ordinary way when a complete scan carries the row, and a row no scan will

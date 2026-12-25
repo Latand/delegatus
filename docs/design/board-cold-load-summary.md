@@ -265,6 +265,16 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 - Remaining finished tasks page in: on scroll in the two surfaces that list them.
 - Under 1 MB: not met by this stage (about 1.56 MB gzip, 8.1 MB decoded predicted). The compact-row slice and its numbers are below.
 
+## The first read starts with the document
+
+A browser with no saved board used to ask for the summary only after its scripts had arrived, and it asked twice: the confirmation of the reader cancels the first read. The page head now sends that request itself (`src/lib/client/earlyFiles.ts`), so the server prepares the answer while the scripts download. It is the application's own first request, byte for byte, with the same cookie, so the server's access check is the same.
+
+- **Who gets it.** The document does not know who reads. The answer waits for the confirmed reader and is used only when the server's stamp (`x-llv-files-authority`) names that reader. Nothing is drawn from it before that. Any other stamp, a refusal or a failure ends in the usual read.
+- **When it is silent.** The page asks the usual way once the early request has been silent for 8 s: from the document's request to the headers, or between two pieces of the body. The slowest first byte measured was 4.4 s, so a healthy answer has almost twice that. The time counts from the document, so a request that never answers delays the usual read by less than 8 s, once: about 5 s where the scripts take 3 s. A page whose reader is not confirmed waits at most the same 8 s after its first read.
+- **What is newer.** A change made on the page, or a read that names a revision, a generation or a body already held, gives the early answer up. The answer may have been built before the change. A row the server pushed with an attention request keeps the answer, and the board asks once more right behind it.
+- **Who reads the body.** The document does. A browser stops taking a body nobody reads, so leaving it to the application would start most of the transfer only after the scripts.
+- **When nothing is asked early.** A browser with a saved board younger than seven days paints that board and asks conditionally, as before. Links to one conversation (`#c=`, `#f=`), hidden pages and every page but the board send nothing.
+
 ## Deferred — not currently justified
 
 - **Compact card rows for tasks and lanes** (predicted 3.52 MB decoded, 0.55 MB gzip). This needs the board model, chronology, timeline, needs-you and seat agenda to accept compact rows and to hydrate. It starts if the phone measurement misses 5 s with this stage.
