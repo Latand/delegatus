@@ -324,6 +324,19 @@ describe("projects sheet system line", () => {
       const rows = [...body.querySelectorAll<HTMLElement>("[data-mobile2-project-row]")].map((row) => row.getBoundingClientRect());
       const whole = rows.filter((row) => row.top >= edges.top - 0.5 && row.bottom <= Math.min(edges.bottom, box.top, innerHeight) + 0.5).length;
       const cut: string[] = [];
+      const edge = Math.min(edges.bottom, box.top, innerHeight);
+      const projectText = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      for (let node = projectText.nextNode(); node; node = projectText.nextNode()) {
+        if (!node.textContent?.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.top < edge - 0.5 && rect.bottom > edge + 0.5) cut.push(`${node.textContent} at ${rect.top}–${rect.bottom}, edge ${edge}`);
+        }
+      }
+      for (const row of rows) {
+        if (row.top < edge - 0.5 && row.bottom > edge + 0.5) cut.push(`project row at ${row.top}–${row.bottom}, edge ${edge}`);
+      }
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (!(node.textContent ?? "").trim() || node.parentElement!.closest("[data-resources-readings], [data-resources-panel]")) continue;
@@ -407,7 +420,7 @@ describe("projects sheet system line", () => {
             if (folded.whole < 5) fail(`${folded.whole} of ${folded.rows} project rows are whole, not 5`);
             if (Object.values(folded.inset).some((off) => Math.abs(off) > 1)) fail(`the line is off the rows' edges: ${JSON.stringify(folded.inset)}`);
             if (!(Math.abs(dotOff) <= 1)) fail(`the dot stands ${dotOff} px off the middle of the text`);
-            if (folded.cut.length) fail(`cut in the block: ${folded.cut.join(" | ")}`);
+            if (folded.cut.length) fail(`cut while folded: ${folded.cut.join(" | ")}`);
             for (const word of [translate(lang, "nav.system"), "RAM", "63%", "CPU", "40%"]) if (!folded.text.includes(word)) fail(`the line does not say ${word}: ${folded.text}`);
             if (folded.text.includes("/tmp")) fail("the folded block shows the full readings");
             const line = sheet.locator("[data-resources-fold]");
@@ -430,6 +443,12 @@ describe("projects sheet system line", () => {
             await open.waitFor();
             if (await line.getAttribute("aria-expanded") !== "true") fail("the line does not say it is open");
             await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
+            const expanded = await read(page);
+            if (expanded.cut.length) fail(`cut while open: ${expanded.cut.join(" | ")}`);
+            const body = sheet.locator("[data-mobile2-sheet-body]");
+            await body.evaluate((list) => { list.scrollTop = list.scrollHeight; });
+            if (!await body.evaluate((list) => list.scrollTop > 0 && list.lastElementChild!.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 0.5)) fail("the open sheet cannot reach the end of the list");
+            await body.evaluate((list) => { list.scrollTop = 0; });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
             for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
             /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
@@ -462,7 +481,7 @@ describe("projects sheet system line", () => {
                 warningEnd: [...sheet.querySelectorAll("[data-resources-readings] [data-memory-pressure]")].every((block) => block.getBoundingClientRect().bottom <= readings.bottom + 0.5),
               };
             });
-            measured.push({ tag, state: "open", ...reach });
+            measured.push({ tag, state: "open", ...reach, whole: expanded.whole, cut: expanded.cut });
             if (reach.edges === null || reach.edges > 1) fail(`the open readings stand ${reach.edges} px off the rows' edges`);
             if (!reach.close || !reach.line || !reach.first) fail(`out of reach with the readings open: ${JSON.stringify(reach)}`);
             if (reach.list < 88) fail(`the open readings leave the list ${reach.list} px`);
@@ -491,12 +510,17 @@ describe("projects sheet system line", () => {
             await page.locator('[data-mobile2-open="projects"]').first().click();
             await sheet.locator("[data-resources-fold]").waitFor();
             if (await open.count() !== 0) fail("the sheet reopened with the readings open");
+            const closedAgain = await read(page);
+            if (closedAgain.cut.length) fail(`cut on reopening the sheet: ${closedAgain.cut.join(" | ")}`);
             const again = (await line.textContent() ?? "").replace(/\s+/g, " ");
             for (const word of ["63%", "40%"]) if (!again.includes(word)) fail(`the reopened line does not say ${word}: ${again}`);
             await line.tap();
             const names = await open.locator("[data-meter-line]").allTextContents();
             for (const word of ["RAM", "CPU", "Swap"]) if (!names.some((name) => name.includes(word))) fail(`the readings opened again lack ${word}`);
             await page.screenshot({ path: path.join(out, `${tag}-reopened.png`) });
+            const reopened = await read(page);
+            if (reopened.cut.length) fail(`cut on reopening System: ${reopened.cut.join(" | ")}`);
+            if (reopened.whole !== expanded.whole) fail(`reopening changed the row count from ${expanded.whole} to ${reopened.whole}`);
             await line.tap();
             await open.waitFor({ state: "detached" });
             /* The folder picker still comes whole into the taller list. Where it rests on

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 
@@ -6,7 +6,7 @@ import { resetEngineAccountsStoresForTests } from "@/hooks/useEngineAccounts";
 import { requestAccountPanel } from "@/lib/accounts/openPanel";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import { installActEnv } from "@/test-helpers/actEnv";
-import { installOnboardingDom, jsonResponse, settle } from "@/test-helpers/onboardingDom";
+import { installOnboardingDom, jsonResponse } from "@/test-helpers/onboardingDom";
 
 /*
  * The sidebar's system block: a line for every account with what is left of
@@ -27,7 +27,7 @@ const { resetResourcesForTests } = await import("../ResourcesFooter");
 const { resetLimitsSnapshotForTests } = await import("../limitsSnapshot");
 const { SYSTEM_FOLDED_STORAGE_KEY } = await import("./storedChoice");
 
-const NOW = Math.round(Date.now() / 1000);
+const NOW = new Date(2026, 11, 25, 9, 24).getTime() / 1000;
 const GIB = 1024 ** 3;
 const window5h = (used: number) => ({ usedPercent: used, resetsAt: NOW + 7_200, windowMinutes: 300 });
 const week = (used: number, minutes = 10_080) => ({ usedPercent: used, resetsAt: NOW + 6 * 86_400, windowMinutes: minutes });
@@ -60,11 +60,9 @@ const route = (url: string, init?: RequestInit) => {
   return undefined;
 };
 
-/* The memory reading's first probe waits; the test keeps the order and drops the wait. */
-const realTimeout = globalThis.setTimeout;
 let mounted: { root: Root; host: HTMLDivElement } | null = null;
 beforeEach(() => {
-  globalThis.setTimeout = ((run: () => void, delay?: number) => realTimeout(run, delay === 1_500 ? 10 : delay)) as typeof setTimeout;
+  jest.useFakeTimers({ now: NOW * 1000 });
   dom.setRoute(route);
   localStorage.clear();
   accounts = {
@@ -84,27 +82,28 @@ afterEach(async () => {
     mounted.host.remove();
     mounted = null;
   }
-  globalThis.setTimeout = realTimeout;
+  jest.useRealTimers();
   resetEngineAccountsStoresForTests();
   resetResourcesForTests();
   resetLimitsSnapshotForTests();
   setLocale("en");
 });
 
-const rest = async () => { await act(async () => { await settle(); await new Promise((resolve) => realTimeout(resolve, 40)); await settle(); }); };
+const advance = async (ms = 0) => { await act(async () => { jest.advanceTimersByTime(ms); }); };
 async function mount(): Promise<HTMLDivElement> {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   mounted = { root, host };
   await act(async () => root.render(<SystemBlock />));
-  await rest();
+  /* Past the cold start, well before the second poll. */
+  await advance(5_000);
   return host;
 }
 const click = async (element: Element | null | undefined) => {
   expect(element).toBeTruthy();
   await act(async () => { (element as HTMLElement).focus(); (element as HTMLElement).click(); });
-  await rest();
+  await advance();
 };
 const line = (host: Element, id: string) => host.querySelector(`[data-account-line-of="${id}"]`)!;
 const left = (host: Element, id: string) => line(host, id)?.querySelector("[data-account-left]")?.textContent ?? null;
@@ -145,7 +144,7 @@ test("an old reading is faint and says when it was taken", async () => {
 
 const escape = async () => {
   await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-  await rest();
+  await advance();
 };
 
 test("the value of a line opens that account's chart; Escape gives the focus back to it", async () => {
@@ -178,12 +177,16 @@ test("a line's name opens the engine's accounts on its account; the chart opens 
 test("an account's badge elsewhere opens the panel on that account", async () => {
   const host = await mount();
   await act(async () => { requestAccountPanel("claude", "work"); });
-  await rest();
+  await advance();
   expect(line(host, "work").querySelector("[data-account-open]")!.getAttribute("aria-expanded")).toBe("true");
 });
 
-test("Copilot shows the month it reports, under its own name for the window", async () => {
+function connectCopilot() {
   copilot = { cli: { present: true, reason: null }, active: "gh", accounts: [{ id: "gh", label: "Octo", kind: "managed", active: true, auth: "signed_in", loginCommand: null }] };
+}
+
+test("Copilot shows its month and the local reset in the panel and title", async () => {
+  connectCopilot();
   limits = { ...limits, copilotAccountId: "gh", copilot: { session: null, weekly: { ...week(40, 30 * 1_440), observedAt: NOW }, tiers: [], plan: null, capturedAt: NOW }, provenance: { claude: none, codex: none, copilot: { source: "transcript", reason: null, staleSince: null } } };
   const host = await mount();
   const row = host.querySelector("[data-engine-limits='copilot']")!;
@@ -193,6 +196,57 @@ test("Copilot shows the month it reports, under its own name for the window", as
   expect(row.querySelector("[data-account-open]")!.getAttribute("title")).toContain("Month left 60%");
   await click(row.querySelector("[data-account-open]"));
   expect(panel("copilot")!.textContent).toContain("Octo");
+  for (const text of [panel("copilot")!.textContent, line(host, "gh").getAttribute("title")]) {
+    expect(text).toContain("Month left 60% · reset");
+    expect(text).toContain("Dec 31 09:24");
+  }
+});
+
+test("unknown resets keep the reported shares without inventing a clock", async () => {
+  connectCopilot();
+  limits.copilotAccountId = "gh";
+  limits.copilot = { weekly: { usedPercent: 40, windowMinutes: null, resetsAt: null, observedAt: NOW } };
+  limits.antigravityAccountId = "default";
+  limits.antigravity = { session: { ...window5h(100), resetsAt: null, observedAt: NOW } };
+  const host = await mount();
+  for (const [id, engine, expected] of [["gh", "copilot", "Month left 60%"], ["antigravity", "antigravity", "5h left 0%"]] as const) {
+    await click(line(host, id));
+    for (const text of [line(host, id).getAttribute("title"), panel(engine)!.textContent]) {
+      expect(text).toContain(expected);
+      expect(text).not.toContain("reset");
+    }
+    await escape();
+  }
+});
+
+for (const reading of ["missing", "expired"] as const) {
+  test(`${reading} windows leave Copilot accounts reachable and connected Antigravity static`, async () => {
+    connectCopilot();
+    antigravity = { cli: "found", auth: "signed_in", plan: "Pro" };
+    limits.antigravityAccountId = "default";
+    limits.copilotAccountId = "gh";
+    if (reading === "expired") {
+      limits.antigravity = { session: { ...window5h(100), resetsAt: NOW } };
+      limits.copilot = { weekly: { ...week(40), resetsAt: NOW - 1 } };
+    }
+    const host = await mount();
+    expect(left(host, "gh")).toBeNull();
+    await click(line(host, "gh"));
+    expect(panel("copilot")!.textContent).toContain("Octo");
+    expect(panel("copilot")!.textContent).not.toMatch(/60%|reset/);
+    const status = line(host, "antigravity");
+    expect(status.textContent).toContain("Connected · Pro");
+    expect(status.matches("button, [role=button], [data-account-open]")).toBe(false);
+    await click(status);
+    expect(panel("antigravity")).toBeNull();
+  });
+}
+
+test("Antigravity opens installation instructions when the CLI is missing", async () => {
+  antigravity = { cli: "missing", auth: "unknown", plan: null };
+  const host = await mount();
+  await click(line(host, "antigravity"));
+  expect(panel("antigravity")!.querySelector("[data-engine-state='missing'] [data-onboarding-install='antigravity']")).not.toBeNull();
 });
 
 test("Antigravity says how its sign-in stands; its panel checks it, and Escape gives the focus back", async () => {
@@ -206,19 +260,27 @@ test("Antigravity says how its sign-in stands; its panel checks it, and Escape g
   await click(panel("antigravity")!.querySelector("[data-antigravity-check]"));
   expect(dom.calls.filter((call) => call.method === "POST")).toHaveLength(1);
   expect(note()).toBe("Connected · Google AI Pro");
+  expect(panel("antigravity")!.textContent).toContain("Connected · Google AI Pro");
   await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-  await rest();
+  await advance();
   expect(panel("antigravity")).toBeNull();
-  expect(document.activeElement === open).toBe(true);
+  expect(row.querySelector("button")).toBeNull();
+  expect(document.activeElement === line(host, "antigravity")).toBe(true);
 });
 
 test("Antigravity keeps its percentage in the primary text colour when the bar is empty", async () => {
+  antigravity = { cli: "found", auth: "signed_in", plan: "Pro" };
   limits.antigravity = { session: window5h(100) };
   limits.antigravityAccountId = "default";
   const host = await mount();
   expect(left(host, "antigravity")).toBe("0%");
   expect(line(host, "antigravity").querySelector<HTMLElement>("[data-account-left]")!.style.color).toBe("var(--color-primary)");
   expect(barColor(host, "antigravity")).toBe("var(--color-danger)");
+  await click(line(host, "antigravity"));
+  for (const text of [panel("antigravity")!.textContent, line(host, "antigravity").getAttribute("title")]) {
+    expect(text).toContain("5h left 0% · reset");
+    expect(text).toContain("11:24");
+  }
 });
 
 test("a machine that never answered about Antigravity or Copilot has no line for them", async () => {
@@ -257,7 +319,7 @@ test("memory, the processor and swap stand under the accounts, a line and a bar 
   expect(opened.querySelector("[data-open-worktrees]")).not.toBeNull();
   expect(opened.textContent).not.toMatch(/1000|\/tmp/);
   await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
-  await rest();
+  await advance();
   expect(document.querySelector("[data-resources-panel]")).toBeNull();
 });
 
@@ -270,38 +332,40 @@ test("a full disk adds its own line, and the window says the shortage in words",
   expect(document.querySelector("[data-system-warnings]")!.textContent).toContain(t("resources.diskConsumers"));
 });
 
-test("opened again, the block shows its last readings before the server answers, and then the fresh ones", async () => {
-  system = { system: machine };
-  const host = await mount();
-  expect(meters(host)).toEqual(READ);
-  const toggle = host.querySelector<HTMLElement>("[data-system-toggle]")!;
-  await click(toggle);
-  expect(meters(host)).toEqual([]);
-  dom.calls.length = 0;
-  const refresh = Promise.withResolvers<Response>();
-  pendingReading = refresh.promise;
-  await act(async () => { toggle.click(); });
-  expect(meters(host)).toEqual(READ);
-  await rest();
-  expect(dom.calls.filter((call) => call.url.startsWith("/api/resources"))).toHaveLength(1);
-  expect(meters(host)).toEqual(READ);
+for (const success of [true, false]) {
+  test(`opened again, the block paints its last readings before polling, then ${success ? "replaces them" : "marks them stale"}`, async () => {
+    const initial = Promise.withResolvers<Response>();
+    pendingReading = initial.promise;
+    const host = await mount();
+    const polls = () => dom.calls.filter((call) => call.url.startsWith("/api/resources"));
+    expect(polls()).toHaveLength(1);
+    await act(async () => initial.resolve(jsonResponse({ sessions: [], system: machine })));
+    expect(meters(host)).toEqual(READ);
+    const toggle = host.querySelector<HTMLElement>("[data-system-toggle]")!;
+    await click(toggle);
+    expect(meters(host)).toEqual([]);
+    dom.calls.length = 0;
+    const refresh = Promise.withResolvers<Response>();
+    pendingReading = refresh.promise;
+    await act(async () => { toggle.click(); });
+    expect(meters(host)).toEqual(READ);
+    expect(polls()).toHaveLength(0);
+    await advance();
+    expect(polls()).toHaveLength(1);
+    expect(meters(host)).toEqual(READ);
+    expect(host.querySelector("[data-testid='resources-stale-dot']")).toBeNull();
 
-  await act(async () => {
-    refresh.resolve(jsonResponse({ sessions: [], system: { ...machine, loadAverage: 12 } }));
-    await settle();
+    await act(async () => refresh.resolve(success
+      ? jsonResponse({ sessions: [], system: { ...machine, loadAverage: 12 } })
+      : jsonResponse({}, 503)));
+    expect(polls()).toHaveLength(1);
+    if (success) expect(meters(host)[1]).toEqual([t("resources.cpu"), "load 12.0 / 24", "50"]);
+    else {
+      expect(meters(host)).toEqual(READ);
+      expect(host.querySelector("[data-testid='resources-stale-dot']")).not.toBeNull();
+    }
   });
-  expect(meters(host)[1]).toEqual([t("resources.cpu"), "load 12.0 / 24", "50"]);
-});
-
-test("a failed read after the block opens again keeps the last readings and marks them old", async () => {
-  system = { system: machine };
-  const host = await mount();
-  await click(host.querySelector("[data-system-toggle]"));
-  system = null;
-  await click(host.querySelector("[data-system-toggle]"));
-  expect(meters(host)).toEqual(READ);
-  expect(host.querySelector("[data-testid='resources-stale-dot']")).not.toBeNull();
-});
+}
 
 test("folded, the block is one row with no name and no number, asks for nothing, and stays folded", async () => {
   system = { system: null };

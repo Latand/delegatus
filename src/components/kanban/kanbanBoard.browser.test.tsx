@@ -38052,7 +38052,24 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]", check: blockEdges },
     { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
     { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-chart-open]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
-    { name: "copilot", query: "rail=few&railstate=copilot", shows: "[data-engine-panel='copilot']", window: "[data-engine-panel='copilot']", act: async (page) => { await page.locator("[data-engine-limits='copilot'] [data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='copilot']"); } },
+    ...(["copilot", "antigravity"] as const).map((engine): State => {
+      const panel = `[data-engine-panel='${engine}']`;
+      const row = `[data-engine-limits='${engine}'] [data-account-open]`;
+      return {
+        name: engine, query: `rail=few&railstate=${engine}`, shows: panel, window: panel,
+        act: async (page) => { await page.locator(row).click(); await page.waitForSelector(panel); },
+        check: async (page, say) => {
+          const label = say(engine === "copilot" ? "limits.month" : "limits.5h");
+          const detail = (await page.locator(panel).innerText()).split("\n").find((line) => line.includes(label));
+          const title = await page.locator(row).getAttribute("title");
+          return detail && /\d{2}:\d{2}/.test(detail) && title?.includes(detail) ? [] : [`${engine} is missing the local reset for ${label}`];
+        },
+      };
+    }),
+    {
+      name: "antigravity-connected", query: "rail=few&railstate=connected", shows: "[data-antigravity-state='connected']",
+      check: async (page) => await page.locator("[data-engine-limits='antigravity'] button").count() ? ["connected account has an empty action"] : [],
+    },
     { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=warning", shows: "[data-system-warnings]", window: "[data-system-warnings]", act: async (page) => { await page.click("[data-system-readings]"); await page.waitForSelector("[data-system-warnings]"); }, check: memoryWindow },
     {
       name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",

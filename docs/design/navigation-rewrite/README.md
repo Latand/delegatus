@@ -63,10 +63,11 @@ Legatus; the project list with its filter; the system block.
 - **The filter** at the head of the list names the workspace on show. Its menu
   holds All, each workspace, Unassigned and, last and under a rule,
   Archive. An installation with one choice shows the word Projects instead.
-- **System** has a line per account with the engine's mark, the word "week", what
-  is left of it and a bar, then RAM, processor and swap, each with a bar. The
-  line's tooltip has the 5-hour amount too. The accounts window, which the name
-  opens, adds every reset time, and the value opens the chart. The block folds to
+- **System** lists accounts above RAM, processor and swap, each reading with a bar.
+  For Claude and Codex the line shows the week, the tooltip adds the 5-hour
+  amount, the name opens accounts and the value opens the chart. Copilot
+  shows the monthly allowance. Antigravity shows connection status or an
+  exhausted window. The panels give local reset times. The block folds to
   one row without numbers and opens on the last readings. In a low window it shows
   fewer accounts and says how many are below, so it is never taller than the
   project list.

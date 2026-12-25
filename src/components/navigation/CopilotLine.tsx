@@ -4,20 +4,35 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { createPortal } from "react-dom";
 
 import { consumePendingAccountPanel, onAccountPanelRequest } from "@/lib/accounts/openPanel";
-import { useLocale } from "@/lib/i18n";
+import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
+import type { LimitWindow } from "@/lib/types";
 
 import { CopilotAccountList, useCopilotAccounts } from "../CopilotAccounts";
 import { EngineMark } from "../EngineMark";
 import { X } from "../icons";
 import { Z } from "../layers";
 import type { LimitsSnapshot } from "../limitsSnapshot";
-import { formatQuotaAsOf, windowLabel } from "../rateLimit";
+import { formatQuotaAsOf, formatResetClock, formatResetEta, windowLabel } from "../rateLimit";
 import { engineTintOf } from "../utils";
 import { LeftValue, WHOLE_LINE } from "./AccountLine";
 import { useOutsidePress } from "./useFlyout";
 
 /** A reading older than this names its hour. */
-export const OLD_SECONDS = 300;
+const OLD_SECONDS = 300;
+
+/** Keep the compact line's title and the detail in its panel in sync. */
+export function quotaDetail(t: TFunction, locale: Locale, engine: "copilot" | "antigravity", value: LimitWindow | null, now: number) {
+  if (!value || (value.resetsAt != null && value.resetsAt <= now)) return null;
+  const left = Math.max(0, Math.min(100, 100 - value.usedPercent));
+  const label = engine === "copilot" && value.windowMinutes == null
+    ? t("limits.month")
+    : windowLabel(t, engine === "copilot" ? "weekly" : "session", value.windowMinutes);
+  const reset = value.resetsAt == null ? null : t("limits.reset", {
+    eta: formatResetEta(value.resetsAt, now), at: formatResetClock(value.resetsAt, now),
+  });
+  const old = value.observedAt != null && now - value.observedAt > OLD_SECONDS ? formatQuotaAsOf(value.observedAt, locale, now * 1000) : null;
+  return { left, text: [`${label} ${t("limits.left")} ${Math.round(left)}%`, reset, old].filter(Boolean).join(" · ") };
+}
 
 /** A panel beside the sidebar for an engine whose accounts have no dialog of their own, bounded by the room above its foot. */
 export function LinePanel({ title, marker, onClose, children }: { title: string; marker: string; onClose: () => void; children: ReactNode }) {
@@ -90,9 +105,8 @@ export function CopilotLine({ limits: snapshot, host }: { limits: LimitsSnapshot
   if (!body || (!body.cli.present && body.accounts.length === 0)) return null;
   const active = body.accounts.find((account) => account.active) ?? null;
   const monthly = active && active.id === snapshot.data?.copilotAccountId ? snapshot.data.copilot?.weekly ?? null : null;
-  const left = monthly ? Math.max(0, Math.min(100, 100 - monthly.usedPercent)) : null;
-  const old = monthly?.observedAt != null && now - monthly.observedAt > OLD_SECONDS ? formatQuotaAsOf(monthly.observedAt, locale, now * 1000) : null;
-  const summary = ["Copilot", active ? active.label : t("copilot.accounts.none"), left === null ? null : `${windowLabel(t, "weekly", monthly?.windowMinutes)} ${t("limits.left")} ${Math.round(left)}%`, old].filter(Boolean).join(" · ");
+  const quota = quotaDetail(t, locale, "copilot", monthly, now);
+  const summary = ["Copilot", active ? active.label : t("copilot.accounts.none"), quota?.text].filter(Boolean).join(" · ");
   return (
     <div data-engine-limits="copilot">
       <button ref={trigger} type="button" data-system-line="" data-snap="" data-counted="" data-account-line-of={active?.id ?? ""} data-account-open={active?.id ?? ""} aria-haspopup="dialog" aria-expanded={open} aria-label={t("copilot.accounts.rowAria")} title={summary} onClick={() => setOpen((value) => !value)} className={WHOLE_LINE}>
@@ -101,13 +115,16 @@ export function CopilotLine({ limits: snapshot, host }: { limits: LimitsSnapshot
           <EngineMark engine="copilot" size={12} label="Copilot" />
         </span>
         {active ? null : <span data-account-note="" className="shrink-0 text-[10px] text-muted">{t("copilot.accounts.none")}</span>}
-        {left === null ? null : <LeftValue word={t("limits.left")} left={left} engineColor={engineTintOf("copilot").color} />}
+        {!quota ? null : <LeftValue word={t("limits.left")} left={quota.left} engineColor={engineTintOf("copilot").color} />}
       </button>
       {open && host ? createPortal(
         <LinePanel title={t("copilot.accounts.title")} marker="copilot" onClose={() => {
           setOpen(false);
           requestAnimationFrame(() => trigger.current?.focus());
-        }}><CopilotAccountList accounts={accounts} /></LinePanel>,
+        }}>
+          {quota && <p className="break-words text-secondary tabular-nums">{active?.label} · {quota.text}</p>}
+          <CopilotAccountList accounts={accounts} />
+        </LinePanel>,
         host,
       ) : null}
     </div>

@@ -6124,6 +6124,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(RAIL_STATE === "stale" ? { sessionsStale: true, sessionsCapturedAt: iso(40 * MIN) } : {}),
     });
   }
+  if ((RAIL_STATE === "antigravity" || RAIL_STATE === "connected") && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_in", plan: "Pro" }] });
+  }
   if (RAIL && SIDEBAR_WEEKLY && url.pathname === "/api/accounts/antigravity") {
     return json({ cli: "found", accounts: [{ auth: "signed_out", plan: null }] });
   }
@@ -6159,6 +6162,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       codex: { session: { usedPercent: 40, resetsAt: now + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 10, resetsAt: now + 172_800, windowMinutes: 10_080 }, plan: "pro", capturedAt: now },
       claudeAccountId: TIER_LIMITS ? "default" : null,
       codexAccountId: null,
+      ...(RAIL_STATE === "antigravity" ? { antigravity: { session: { usedPercent: 100, resetsAt: now + 7_200, windowMinutes: 300 }, plan: "Pro", capturedAt: now }, antigravityAccountId: "default" } : {}),
       ...(RAIL_STATE === "copilot" ? { copilot: { session: null, weekly: { usedPercent: 35, resetsAt: now + 12 * 86_400, windowMinutes: 43_200 }, plan: "pro", capturedAt: now }, copilotAccountId: "copilot-main" } : {}),
       provenance: { claude: { source: TIER_LIMITS ? "live" : "unavailable", reason: null, staleSince: null }, codex: { source: "live", reason: null, staleSince: null }, ...(RAIL_STATE === "copilot" ? { copilot: { source: "live", reason: null, staleSince: null } } : {}) },
       staleSince: null,

@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { Window } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -572,38 +573,69 @@ for (const lines of [false, true]) {
   });
 }
 
-test("the phone's block opens on its last readings while the server is still reading", async () => {
-  const realTimeout = globalThis.setTimeout;
-  const realFetch = globalThis.fetch;
-  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
-  const GiB = 1024 ** 3;
-  globalThis.fetch = (async () => Response.json({ sessions: [], system: { ramTotal: 16 * GiB, ramAvailable: 12 * GiB, swapTotal: 0, swapUsed: 0, capturedAt: hoursAgo(0) } })) as unknown as typeof fetch;
-  const open = () => {
+/* Scope act and the clock to the poll tests. The other cases use flushSync. */
+function pollClock() {
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = env.IS_REACT_ACT_ENVIRONMENT;
+  env.IS_REACT_ACT_ENVIRONMENT = true;
+  jest.useFakeTimers({ now: NOW * 1000 });
+  return () => {
+    jest.useRealTimers();
+    env.IS_REACT_ACT_ENVIRONMENT = previous;
+  };
+}
+
+const nextPoll = async () => { await act(async () => { jest.advanceTimersToNextTimer(); }); };
+
+for (const success of [true, false]) {
+  test(`the phone paints its last sample before a refresh that ${success ? "succeeds" : "fails"}`, async () => {
+    const realFetch = globalThis.fetch;
+    const restore = pollClock();
+    const first = Promise.withResolvers<Response>();
+    const refresh = Promise.withResolvers<Response>();
+    let polls = 0;
+    globalThis.fetch = (() => ++polls === 1 ? first.promise : refresh.promise) as unknown as typeof fetch;
+    const GiB = 1024 ** 3;
+    const sample = (available: number) => Response.json({ sessions: [], system: {
+      ramTotal: 16 * GiB, ramAvailable: available * GiB, swapTotal: 0, swapUsed: 0, capturedAt: hoursAgo(0),
+    } });
     const element = document.createElement("div");
     document.body.append(element);
-    const root: Root = createRoot(element);
-    flushSync(() => { root.render(<ResourcesFooter />); });
-    return { element, close: () => { flushSync(() => { root.unmount(); }); element.remove(); } };
-  };
-  try {
-    const first = open();
-    for (let waited = 0; waited < 100 && !first.element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
-    first.close();
-    globalThis.fetch = (() => new Promise(() => {})) as unknown as typeof fetch;
-    const again = open();
-    expect(again.element.querySelector("[data-resources-fold]")?.textContent).toBe("SystemRAM 25%");
-    again.close();
-  } finally {
-    globalThis.setTimeout = realTimeout;
-    globalThis.fetch = realFetch;
-  }
-});
+    const root = createRoot(element);
+    const line = () => element.querySelector("[data-resources-fold]")?.textContent;
+    try {
+      await act(async () => root.render(<ResourcesFooter />));
+      await nextPoll();
+      expect(polls).toBe(1);
+      await act(async () => first.resolve(sample(12)));
+      expect(line()).toBe("SystemRAM 25%");
+      await act(async () => root.render(null));
+      expect(line()).toBeUndefined();
+      await act(async () => root.render(<ResourcesFooter />));
+      expect(line()).toBe("SystemRAM 25%");
+      expect(polls).toBe(1);
+      await act(async () => { jest.advanceTimersByTime(0); });
+      expect(polls).toBe(2);
+      expect(line()).toBe("SystemRAM 25%");
+      await act(async () => refresh.resolve(success ? sample(8) : new Response(null, { status: 503 })));
+      expect(polls).toBe(2);
+      expect(line()).toBe(success ? "SystemRAM 50%" : "SystemRAM 25%");
+      if (!success) {
+        act(() => element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click());
+        expect(element.querySelector("[data-testid='resources-stale-dot']")).not.toBeNull();
+      }
+    } finally {
+      act(() => root.unmount());
+      element.remove();
+      restore();
+      globalThis.fetch = realFetch;
+    }
+  });
+}
 
 test("the phone's block names why its memory reading is stale", async () => {
-  const realTimeout = globalThis.setTimeout;
+  const restore = pollClock();
   const realFetch = globalThis.fetch;
-  /* The footer's first probe waits 1.5 s and the next 30 s; the test keeps the order and drops the wait. */
-  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
   let polls = 0;
   globalThis.fetch = (async () => {
     polls += 1;
@@ -617,10 +649,10 @@ test("the phone's block names why its memory reading is stale", async () => {
   document.body.append(element);
   const root: Root = createRoot(element);
   try {
-    flushSync(() => { root.render(<ResourcesFooter />); });
-    for (let waited = 0; waited < 100 && !element.querySelector("[data-resources-fold]"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
-    flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
-    for (let waited = 0; waited < 100 && !element.querySelector('[data-testid="resources-stale-dot"]'); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+    act(() => { root.render(<ResourcesFooter />); });
+    await nextPoll();
+    act(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+    await nextPoll();
 
     const dot = element.querySelector<HTMLElement>('[data-testid="resources-stale-dot"]')!;
     expect(dot.title).toContain("resource data is stale");
@@ -633,9 +665,9 @@ test("the phone's block names why its memory reading is stale", async () => {
     expect(element.textContent).not.toContain("9.0 GiB");
     expect(element.querySelector("[data-meter-note]")!.textContent).toContain("captured");
   } finally {
-    flushSync(() => { root.unmount(); });
+    act(() => { root.unmount(); });
     element.remove();
-    globalThis.setTimeout = realTimeout;
+    restore();
     globalThis.fetch = realFetch;
   }
 });
@@ -644,9 +676,8 @@ test("the phone's block names why its memory reading is stale", async () => {
 {
   for (const locale of ["en", "uk"] as const) {
     test(`the open readings show CPU load beside RAM in ${locale}`, async () => {
-      const realTimeout = globalThis.setTimeout;
+      const restore = pollClock();
       const realFetch = globalThis.fetch;
-      globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
       setLocale(locale);
       const load = { loadAverage: 5.8, cpuCores: 24 };
       globalThis.fetch = (async () => Response.json({
@@ -656,22 +687,19 @@ test("the phone's block names why its memory reading is stale", async () => {
       const element = document.createElement("div");
       document.body.append(element);
       const root: Root = createRoot(element);
-      const wait = async () => {
-        for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
-      };
       try {
-        flushSync(() => { root.render(<ResourcesFooter />); });
-        await wait();
-        flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+        act(() => { root.render(<ResourcesFooter />); });
+        await nextPoll();
+        act(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
         const text = element.querySelector("[data-resources-readings]")!.textContent ?? "";
         const word = locale === "en" ? "load 5.8 / 24" : "навантаження 5.8 / 24";
         expect(text).toContain(word);
         expect(text.indexOf("RAM")).toBeLessThan(text.indexOf("CPU"));
         expect(text.indexOf("CPU")).toBeLessThan(text.indexOf("Swap"));
       } finally {
-        flushSync(() => { root.unmount(); });
+        act(() => { root.unmount(); });
         element.remove();
-        globalThis.setTimeout = realTimeout;
+        restore();
         globalThis.fetch = realFetch;
         setLocale("en");
       }
@@ -680,9 +708,8 @@ test("the phone's block names why its memory reading is stale", async () => {
 }
 
 test("the CPU bar turns amber at 70% of the cores and red at the core count", async () => {
-  const realTimeout = globalThis.setTimeout;
+  const restore = pollClock();
   const realFetch = globalThis.fetch;
-  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
   setLocale("en");
   const colourFor = async (loadAverage: number | null) => {
     globalThis.fetch = (async () => Response.json({
@@ -694,14 +721,14 @@ test("the CPU bar turns amber at 70% of the cores and red at the core count", as
     const root: Root = createRoot(element);
     resetResourcesForTests();
     try {
-      flushSync(() => { root.render(<ResourcesFooter />); });
-      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
-      flushSync(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
+      act(() => { root.render(<ResourcesFooter />); });
+      await nextPoll();
+      act(() => { element.querySelector<HTMLButtonElement>("[data-resources-fold]")!.click(); });
       const lines = [...element.querySelectorAll("[data-meter-line]")];
       const cpu = lines.find((line) => line.textContent?.includes("CPU"));
       return cpu ? (cpu.querySelector("[data-meter-bar] span") as HTMLElement).style.backgroundColor : "absent";
     } finally {
-      flushSync(() => { root.unmount(); });
+      act(() => { root.unmount(); });
       element.remove();
     }
   };
@@ -713,15 +740,14 @@ test("the CPU bar turns amber at 70% of the cores and red at the core count", as
     /* A host with no load average draws no CPU line at all. */
     expect(await colourFor(null)).toBe("absent");
   } finally {
-    globalThis.setTimeout = realTimeout;
+    restore();
     globalThis.fetch = realFetch;
   }
 });
 
 test("the folded block is one line with its dot amber or red by the worst reading, and a tap opens and folds the readings", async () => {
-  const realTimeout = globalThis.setTimeout;
+  const restore = pollClock();
   const realFetch = globalThis.fetch;
-  globalThis.setTimeout = ((handler: () => void, delay?: number) => realTimeout(handler, Math.min(delay ?? 0, 10))) as typeof setTimeout;
   setLocale("en");
   const GiB = 1024 ** 3;
   const calm = { ramTotal: 16 * GiB, ramAvailable: 12 * GiB, swapTotal: 8 * GiB, swapUsed: GiB, loadAverage: 2, cpuCores: 8, capturedAt: new Date().toISOString() };
@@ -732,21 +758,21 @@ test("the folded block is one line with its dot amber or red by the worst readin
     const root: Root = createRoot(element);
     resetResourcesForTests();
     try {
-      flushSync(() => { root.render(<ResourcesFooter />); });
-      for (let waited = 0; waited < 100 && !element.querySelector("button"); waited += 1) await new Promise((resolve) => realTimeout(resolve, 20));
+      act(() => { root.render(<ResourcesFooter />); });
+      await nextPoll();
       const line = element.querySelector<HTMLButtonElement>("[data-resources-fold]")!;
       const dot = line.querySelector<HTMLElement>("[data-resources-attention]");
       const read = { level: dot?.dataset.resourcesAttention ?? "none", spoken: dot?.getAttribute("aria-label") ?? null, text: line.textContent };
       expect(line.getAttribute("aria-expanded")).toBe("false");
       expect(element.querySelector("[data-resources-readings]")).toBeNull();
-      flushSync(() => { line.click(); });
+      act(() => { line.click(); });
       expect(line.getAttribute("aria-expanded")).toBe("true");
       expect([...element.querySelectorAll("[data-resources-readings] [data-meter-label]")].map((label) => label.textContent).slice(0, 3)).toEqual(["RAM", "CPU", "Swap"]);
-      flushSync(() => { line.click(); });
+      act(() => { line.click(); });
       expect(element.querySelector("[data-resources-readings]")).toBeNull();
       return read;
     } finally {
-      flushSync(() => { root.unmount(); });
+      act(() => { root.unmount(); });
       element.remove();
     }
   };
@@ -764,7 +790,7 @@ test("the folded block is one line with its dot amber or red by the worst readin
     expect(await fold(disk("warning"))).toMatchObject({ level: "warning", spoken: translate("en", "resources.diskLow") });
     expect((await fold(disk("critical"))).level).toBe("danger");
   } finally {
-    globalThis.setTimeout = realTimeout;
+    restore();
     globalThis.fetch = realFetch;
   }
 });

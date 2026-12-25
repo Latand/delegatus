@@ -15,7 +15,8 @@ const PART = `flex h-[22px] items-center gap-1.5 rounded-[7px] px-1.5 text-left 
 export const LINE_HEIGHT = "h-[26px] pointer-coarse:h-11";
 
 /** The words of a line that is one button from edge to edge, as Copilot's, Antigravity's and Telegram's are. */
-export const WHOLE_LINE = `flex ${LINE_HEIGHT} w-full items-center gap-1.5 rounded-[7px] px-2 text-left hover:bg-canvas ${FOCUS}`;
+export const LINE_ROW = `flex ${LINE_HEIGHT} w-full items-center gap-1.5 rounded-[7px] px-2 text-left`;
+export const WHOLE_LINE = `${LINE_ROW} hover:bg-canvas ${FOCUS}`;
 
 /** What is left of a window: the window's word, the share in the colour it has earned, and its bar. */
 export function LeftValue({ word, left, engineColor, tintPercent = false }: { word: string; left: number; engineColor: string; tintPercent?: boolean }) {
