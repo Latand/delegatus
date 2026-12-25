@@ -1474,6 +1474,29 @@ test("link_task_to_pipeline records an assignment and leaves the pipeline's own 
   expect(pipeline.taskIds).toEqual([]);
 });
 
+test("link_task_to_pipeline refuses a lane that can still write while the task waits for the operator", async () => {
+  const lane = (state: string, access: "read-only" | "read-write") => ({ id: `lane-${state}-${access}`, state, project: "project-a", srcPath: null, srcConversationId: null,
+    stages: [{ id: "build", kind: "run", effectiveRole: { access } }],
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", agentPath: "/pipeline/build.jsonl", conversationId: "conversation_build" }] }] }) as unknown as Pipeline;
+  const pipelines = [lane("running", "read-write"), lane("running", "read-only"), lane("completed", "read-write")];
+  let tasks: BoardTask[] = [waitingTask()];
+  const bindings = viewerMcpBindings({
+    getPipelines: () => ({ pipelines }),
+    mutateTasks: (mutator) => {
+      const mutation = mutator(tasks);
+      if (mutation.tasks) tasks = mutation.tasks;
+      return mutation.result;
+    },
+    isoNow: () => "2026-12-20T10:31:00.000Z",
+  });
+  const link = (index: number) => bindings.link_task_to_pipeline({ taskId: "task-waiting", pipelineId: pipelines[index]!.id, clientRequestId: `link-waiting-${index}` });
+  await expect(link(0)).rejects.toMatchObject({ details: { code: "OPERATOR_DECISION_PENDING", status: 409 } });
+  expect(tasks[0]!.assignments).toEqual([]);
+  await link(1);
+  await link(2);
+  expect(tasks[0]!.assignments).toHaveLength(1);
+});
+
 test("link_task_to_pipeline follows the cursor retry after a fail-edge loop-back", async () => {
   const retryPath = "/pipeline/build-retry.jsonl";
   const retryConversationId = "conversation_build_retry";
@@ -3943,6 +3966,7 @@ import { productionDomainDependencies, productionViewerControlDependencies, send
 import { SEND_UNVERIFIED_REASON } from "@/lib/runtime/sendSettlement";
 import { seedStoredDeliveredMessage } from "@/test-helpers/storedDelivery";
 import { projectForCwd } from "@/lib/scanner/describe";
+import { waitingTask } from "@/lib/tasks/pendingDecision.fixture";
 
 const originalControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
 const originalDeployTarget = process.env.LLV_VIEWER_DEPLOY_TARGET;

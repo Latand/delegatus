@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 
+import { waitingTask } from "./pendingDecision.fixture";
 import { ensureTaskMembership, type MembershipInput, type MembershipResult } from "./membership";
 import { admitRecoveredLaunch, admitReservedLaunch, LaunchMembershipError, launchMembershipInput, productionLaunchMembershipPorts, type LaunchMembershipPorts } from "./launchMembership";
 
@@ -401,4 +402,30 @@ test.each(["released", "deadline"] as const)("launch admission: a real task writ
     clearInterval(timer); if (locked) peer.exec("ROLLBACK"); peer.close(); registry.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("a new launch that can write is refused on a task that waits for the operator; reading, the seat and admitted work are not", () => {
+  const run = (launch: Partial<Parameters<typeof admitReservedLaunch>[0]>, fresh = true) => {
+    const failures: string[] = [];
+    let snapshot = [waitingTask()];
+    try {
+      const result = admitReservedLaunch({ engine: "codex", cwd: "/repo", taskIds: ["task-waiting"], ...launch }, receipt, reason => failures.push(reason), ports(input => {
+        const outcome = ensureTaskMembership(snapshot, input);
+        if (outcome.ok) snapshot = outcome.tasks;
+        return outcome;
+      }), fresh);
+      return { ok: result.ok, failures, assignments: snapshot[0]!.assignments.length };
+    } catch (error) { return { code: (error as LaunchMembershipError).code, status: (error as LaunchMembershipError).status, failures, assignments: snapshot[0]!.assignments.length }; }
+  };
+  for (const role of ["builder", null]) {
+    const refused = run({ role });
+    expect(refused).toMatchObject({ code: "OPERATOR_DECISION_PENDING", status: 409, assignments: 0 });
+    expect(refused.failures).toHaveLength(1);
+  }
+  const admitted = { ok: true, failures: [], assignments: 1 };
+  expect(run({ role: "reviewer" })).toEqual(admitted);
+  expect(run({ role: "builder", launchProfile: { readOnly: true } })).toEqual(admitted);
+  expect(run({ role: "orchestrator" })).toEqual(admitted);
+  expect(run({ role: "builder", purpose: "resume-successor" })).toEqual(admitted);
+  expect(run({ role: "builder" }, false)).toEqual(admitted);
 });

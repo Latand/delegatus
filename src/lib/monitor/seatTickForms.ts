@@ -15,7 +15,10 @@ export function seatTickFormPage(input: SeatTickCheckInput): SeatTickFormPage | 
     const facts = row.evidence.filter(fact => typeof fact !== "string");
     const hints = facts.filter(f => f.code === "earlier-seat" || f.code === "elsewhere").map(f => f.code);
     const status = facts.some(f => f.code === "undelivered") ? "answered; delivery pending" : "current";
-    const currency = row.stale ? `STALE: ${facts.filter(f => f.stale).map(f => `${f.code} — ${f.detail}`).join("; ")}` : [status, ...hints].join("; ");
+    // Only a person ends this wait, so no fact about it asks the seat to withdraw it.
+    const operatorOnly = facts.some(f => f.code === "operator-only") ? "operator only; leave it waiting" : null;
+    const currency = operatorOnly ? operatorOnly
+      : row.stale ? `STALE: ${facts.filter(f => f.stale).map(f => `${f.code} — ${f.detail}`).join("; ")}` : [status, ...hints].join("; ");
     const age = row.since ? `${Math.max(0, Math.floor((input.now - Date.parse(row.since)) / 3_600_000))}h` : "unknown";
     const id = row.subject.reviewId ?? row.subject.pipelineId ?? row.id;
     const line = `- ${row.kind} ${id} | ${row.taskId ? `task ${row.taskId}` : row.kind === "prototype" ? "seat form" : "lane"} | asked ${age} ago | ${text(currency, 140)} | ${text(row.title, 80)}`;

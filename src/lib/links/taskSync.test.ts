@@ -13,6 +13,7 @@ import { persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projec
 import { deleteTask, patchTask, createTask } from "@/lib/tasks/commands";
 import { loadTasks, loadTasksFile, mutateTasksFile, mutateTasks, mutateLinkedTasks, taskFeedSource, mutateTaskPrototypeRound } from "@/lib/tasks/store";
 import { BOARD_TASKS_PER_PROJECT_LIMIT } from "@/lib/tasks/commands";
+import { operatorRound } from "@/lib/tasks/pendingDecision.fixture";
 import { countBoardTasks, DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
 import { type BoardTask } from "@/lib/tasks/types";
 import { initializeStateCollections, readStateCollectionRevision, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
@@ -149,6 +150,24 @@ test("peer reopening keeps a keyed Done task closed while its open successor hol
   expect(applyTaskRows([fresh], peerLink, { filePath: file }).changed).toBe(1);
   expect(find(file, initial.id)).toMatchObject({ status: "inbox", findingKey: body.findingKey });
   expect(observe()).toMatchObject({ matched: true, task: { id: initial.id, finding: { count: 2 } } });
+});
+
+test("a peer's Done waits for the person this installation asked", () => {
+  const { file } = linkedInstall();
+  const made = create(file, "Calmer export screen");
+  mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === made.id ? { ...task, prototypeReviews: [operatorRound("a", { taskId: made.id, project: key })] } : task), result: null }), file);
+  const waiting = find(file, made.id)!;
+  const at = Date.now() + 1000;
+  const closing = peerRow({ ...wire(waiting), status: "done", text: "Renamed there" }, at);
+  closing.s = { ...wire(waiting).s, status: nextStamp(waiting.sync!.s.status!, at, peerLink.prefix), text: nextStamp(waiting.sync!.s.text!, at, peerLink.prefix) };
+  expect(applyTaskRows([closing], peerLink, { filePath: file }).changed).toBe(1);
+  const held = find(file, made.id)!;
+  expect(held).toMatchObject({ status: "inbox", text: "Renamed there" });
+  expect(held.sync!.s.status! > closing.s.status).toBe(true);
+  mutateTasks(tasks => ({ tasks: tasks.map(task => task.id === made.id ? { ...task, prototypeReviews: [operatorRound("a", { release: { at: made.createdAt, cause: "operator-urgency" } })] } : task), result: null }), file);
+  const again = { ...closing, s: { ...closing.s, status: nextStamp(held.sync!.s.status!, at + 1, peerLink.prefix) } };
+  applyTaskRows([again], peerLink, { filePath: file });
+  expect(find(file, made.id)!.status).toBe("done");
 });
 
 test("a peer can still reopen a keyless Done task", () => {

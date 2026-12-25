@@ -10,6 +10,7 @@ import { sharedLinkState } from "./runtimeState";
  */
 import { BOARD_TASKS_PER_PROJECT_LIMIT, deleteTask } from "@/lib/tasks/commands";
 import { mutateLinkedTasks, TASKS_FILE } from "@/lib/tasks/store";
+import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { taskFingerprint } from "@/lib/tasks/revision";
 import { TASK_SYNC_GROUPS, UNTITLED_TASK_TEXT, type BoardTask, type TaskSyncGroup } from "@/lib/tasks/types";
 
@@ -95,6 +96,13 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
     // carries Done back to the peer, so acknowledging this page converges.
     if (group === "status" && row.status !== "done" && local.findingKey !== undefined
       && tasks.some(task => task.id !== local.id && task.project === local.project && task.status !== "done" && task.findingKey === local.findingKey)) {
+      stamps.status = nextStamp(row.s.status, write.now(), self.prefix);
+      won = true;
+      continue;
+    }
+    // A wait only a person ends lives on this installation, and the peer cannot
+    // see it. Its Done is kept out the same way until the person has answered.
+    if (group === "status" && row.status === "done" && local.status !== "done" && operatorDecisionPending(local)) {
       stamps.status = nextStamp(row.s.status, write.now(), self.prefix);
       won = true;
       continue;

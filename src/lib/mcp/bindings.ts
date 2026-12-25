@@ -57,6 +57,8 @@ import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
 import { autonomyActive, proactiveActive, autonomyMandate, autonomyReportKey, pendingAutonomyReports } from "@/lib/monitor/autonomy";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
+import { OPERATOR_DECISION_PENDING, OPERATOR_ONLY_FORM } from "@/lib/tasks/pendingDecision";
+import { pendingDecisionTasksError } from "@/lib/tasks/pendingDecisionExecution";
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
@@ -243,7 +245,7 @@ import { operatorMemoryEnabled, storedOperatorRoot } from "@/lib/memory/operator
 import { readMemoryProblem } from "@/lib/memory/roleProblems";
 import { RoleMemoryRefusal, storedLessonRevision } from "@/lib/memory/roleStore";
 import { RoleMemoryChanged, renderReportAsync, scrubIssueReportAsync } from "@/lib/memory/privacy";
-import { continueReviewActorRefusal, createPipelineFromRequest, legacyReviewActorRefusal, decisionAnswerActorRefusal, getPipeline as getPipelineRecord, getPipelines, patchPipeline, reportStageCompletion, stageGuardShapeError, type PipelineMutationResult, type StageCompletionRequest } from "@/lib/pipelines/engine";
+import { continueReviewActorRefusal, createPipelineFromRequest, legacyReviewActorRefusal, decisionAnswerActorRefusal, getPipeline as getPipelineRecord, getPipelines, patchPipeline, pipelineStartsWriteWork, reportStageCompletion, stageGuardShapeError, type PipelineMutationResult, type StageCompletionRequest } from "@/lib/pipelines/engine";
 import { latestOperationalPipelineAttempt, latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { queuedPipelineCreationMessage, queuedPipelineCreationStatus } from "@/lib/pipelines/creationQueue";
@@ -727,6 +729,7 @@ async function postViewerControl(
       field: text(result.field) || "reviewId",
       ...(Array.isArray(result.candidates) ? { candidates: result.candidates.filter(value => typeof value === "string").slice(0, 8) } : {}),
     });
+    if (result.code === OPERATOR_DECISION_PENDING) throw new McpToolRefusal(message, { code: OPERATOR_DECISION_PENDING, retryable: false, status: response.status });
     if (result.code === "workspace_forbidden") throw new McpToolRefusal(message, {
       code: "workspace_forbidden", retryable: false, status: response.status, check: text(result.check) || "route-target",
     });
@@ -3023,6 +3026,7 @@ async function createPipeline(args: McpToolArgs, context?: McpToolCallContext, d
     if (context?.dispatch) context.dispatch.attempted = false;
     const message = result.error ?? "could not create pipeline";
     if (result.code === STAGE_RETIREMENT.code) throw new McpToolRefusal(message, { ...STAGE_RETIREMENT, retryable: false });
+    if (result.code === OPERATOR_DECISION_PENDING) throw new McpToolRefusal(message, { code: result.code, status: result.status, retryable: false });
     /* #1026: a rejected create carries every violated constraint with its field
        and expected shape, so an agent composing its first pipeline reads the
        whole contract from one answer — the same list an HTTP caller receives. */
@@ -3176,6 +3180,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
     if (result.code === STAGE_RETIREMENT.code) throw new McpToolRefusal(message, { ...STAGE_RETIREMENT, retryable: false });
+    if (result.code === OPERATOR_DECISION_PENDING) throw new McpToolRefusal(message, { code: result.code, status: result.status, retryable: false });
     if (result.code === "PIPELINE_ARCHIVED") throw new McpToolRefusal(message, { code: result.code, status: result.status, retryable: false });
     // Invalid arguments require a corrected call; an unchanged automatic retry
     // cannot fix them. Preserve diagnostics without asserting that no effect ran.
@@ -3427,7 +3432,10 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
     assertWorkspaceMcpCall(readMutationTask(tasks, taskId)?.project);
     assertWorkspaceMcpCall(pipeline.project);
     admitted();
-    const before = fieldValues(readMutationTask(tasks, taskId));
+    const target = readMutationTask(tasks, taskId);
+    const waiting = target ? pendingDecisionTasksError([target]) : null;
+    if (waiting && pipelineStartsWriteWork(pipeline)) throw new McpToolRefusal(waiting, { code: OPERATOR_DECISION_PENDING, status: 409, retryable: false });
+    const before = fieldValues(target);
     const outcome = applyAssignmentPatches(tasks, taskId, [{
       path: transcriptPath,
       conversationId,
@@ -5926,6 +5934,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
       const round = mcpPrototypeRound(change.autonomyDecision?.taskId ?? null, review.reviewId);
       if (round) review.reviewId = round.id;
       if (!round || round.nativeAssociation || canonicalOrchestratorProject(round.project || project) !== project) throw new Error("autonomy cannot decide this form");
+      if (round.operatorOnly) throw new McpToolRefusal("OPERATOR_ONLY_FORM: only a person answers this form, so autonomy leaves it waiting. Nothing in this call was applied.", { code: OPERATOR_ONLY_FORM, status: 403, retryable: false });
     }
     // Instruction authorship is separate from the existing control authority.
     // A temporarily unavailable manager grant cannot make a recorded seat's

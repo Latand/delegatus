@@ -1,4 +1,5 @@
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
+import { operatorDecisionPendingMessage, OperatorDecisionPendingError, pendingOperatorRound } from "./pendingDecision";
 import { admissionKeys, admissionSnapshot } from "./groupHide";
 import type { BoardTask } from "./types";
 
@@ -16,6 +17,10 @@ export function withTaskCompletion(task: BoardTask, previous?: BoardTask): Board
   }
   const baseline = previous ?? task;
   if (baseline.status !== "done" && hasUndeliveredDecision(task)) throw new TaskDecisionUndeliveredError();
+  /* Every writer of Done passes here, so no writer can close a task that waits
+     for a person. A person's own close releases the round in the same patch. */
+  const waiting = baseline.status !== "done" ? pendingOperatorRound(task) : undefined;
+  if (waiting) throw new OperatorDecisionPendingError(operatorDecisionPendingMessage(task.id, waiting.id, "close the task"));
   const entering = baseline.status !== "done";
   const admissions = task.doneAdmissions ?? baseline.doneAdmissions ?? admissionSnapshot(baseline.assignments);
   const known = new Set(admissions);

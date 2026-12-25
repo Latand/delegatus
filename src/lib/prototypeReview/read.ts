@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { readExistingPrototypeDismissals, type AttentionDismissalV1 } from "@/lib/attention/dismissals";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import type { BoardTask } from "@/lib/tasks/types";
+import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { prototypeRoot, storedMediaPath } from "./store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
@@ -23,7 +24,7 @@ export function resolvedPrototypeSummary(task: BoardTask, index: ReadonlyMap<str
   const { waitingDismissal: _held, ...current } = summary;
   /* Only this installation drives a decision's delivery, so only its own rounds say how it goes. */
   const held = prototypeReviews?.at(-1)?.decision;
-  return { ...current, ...(runsElsewhere(task) ? { elsewhere: true as const } : {}), ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
+  return { ...current, ...(runsElsewhere(task) ? { elsewhere: true as const } : {}), ...(operatorDecisionPending(task) ? { operatorOnly: true as const } : {}), ...(current.decision && held ? { decision: { ...current.decision, phase: prototypeDeliveryPhase(held.delivery, now) } } : {}),
     ...(prototypeReviews ? { undelivered: prototypeReviews.filter(round => round.decision && !index.has(`prototype:${round.id}`) && prototypeDeliveryPhase(round.decision.delivery, now) === "attention").map(round => ({ reviewId: round.id, title: round.title, at: round.decision!.at })) } : {}),
     ...(record?.kind === "prototype" && record.taskId === task.id ? { waitingDismissal: { at: record.at, by: record.by } } : {}) };
 }

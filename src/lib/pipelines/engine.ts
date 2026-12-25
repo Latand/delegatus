@@ -13,6 +13,8 @@ import { beginSpawnAdmission, chargeSpawnWait, finishSpawnAdmission, recordSpawn
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { hostExitText, hostExitWriterPending, readHostExit } from "@/lib/runtime/hostExit";
 import { assertProactiveTaskExecution, proactiveTaskExecutionError, proactiveConversationTaskIds, proactiveConversationContext, assertProactivePipelineExecution, proactivePipelineExecutionError, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
+import { assertNoPendingDecision, pendingDecisionExecutionError, stageWriteCapable } from "@/lib/tasks/pendingDecisionExecution";
+import { OPERATOR_DECISION_PENDING } from "@/lib/tasks/pendingDecision";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
 import { prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
@@ -10449,6 +10451,10 @@ async function spawnCorrelatedRunStage(
           throw new Error(`stage launch requires the accepted revision ${acceptedSkipHead}. Read the lane's accepted revision before retrying`);
         }
         assertProactivePipelineExecution(current);
+        const assertDecided = () => {
+          if (!recoveringReservation) assertNoPendingDecision((findPipelineRecord(pipeline.id) ?? pipeline).taskIds, stageWriteCapable(bound));
+        };
+        assertDecided();
         const scopeEvidence = proactiveScopeReviewEvidence(current, stage.id);
         const scopePrompt = (prompt: string) => scopeEvidence ? `${prompt}\n\nFrozen scope-review evidence:\n${scopeEvidence}` : prompt;
         spawned = await ports.spawnAgent({
@@ -10460,6 +10466,7 @@ async function spawnCorrelatedRunStage(
           ...(memory.cleanMemory ? { cleanMemory: true } : {}),
         }, async (reservation) => {
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
+          assertDecided();
           if (attempt.activation) attempt.activation.phase = "dispatching";
           attempt.launchId = reservation.launchId;
           attempt.conversationId = reservation.conversationId;
@@ -10470,6 +10477,7 @@ async function spawnCorrelatedRunStage(
           adoptPipelineFallbackTask(pipeline, tasksForBinding());
           await persist();
           assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline, "dispatch", { id: reservation.accountId ?? null, engine: attempt.effectiveRole.engine, model: attempt.effectiveRole.model });
+          assertDecided();
         }, async () => scopePrompt(await preparePrompt()), async kind => {
           const remaining = switchSpawnAdmissionPhase(attempt, ports.now(), kind);
           const deadline = performance.now() + remaining;
@@ -11953,6 +11961,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) throw new Error(`${label} operation superseded`);
         if (!cloud.taskId && !recovering) {
           assertProactivePipelineExecution(reader.read() ?? pipeline);
+          assertNoPendingDecision((reader.read() ?? pipeline).taskIds, stageWriteCapable(bound));
           const setupError = cloudProjectSetupError(pipeline, bound);
           if (setupError) throw new Error(setupError);
         }
@@ -13503,6 +13512,18 @@ async function tickReviewStage(pipeline: Pipeline): Promise<void> {
     cleared by the controller pass that provisions the lane. */
 export const PIPELINE_BASE_UNRESOLVED_DETAIL = "resolving the pipeline base and provisioning the worktree";
 
+/** A stage about to start on a task that waits for a person. A stage that is
+    already launched finishes; the next one meets this. */
+function pendingDecisionDispatchError(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt | null): string | null {
+  if (attempt && (attempt.state !== "pending" || attempt.launchId || attempt.cloud?.taskId)) return null;
+  return pendingDecisionExecutionError(pipeline.taskIds, stageWriteCapable(attempt ? attemptStage(stage, attempt) : stage));
+}
+
+/** Whether a lane outside a draft can still start a stage that writes. */
+export function pipelineStartsWriteWork(pipeline: Pick<Pipeline, "state" | "stages">): boolean {
+  return !["draft", "completed", "closed"].includes(pipeline.state) && pipeline.stages.some(stageWriteCapable);
+}
+
 async function tickPipeline(
   pipeline: Pipeline,
   entries: FileEntry[],
@@ -13522,7 +13543,9 @@ async function tickPipeline(
   }
   if (pipeline.state === "running") {
     const stage = currentStage(pipeline);
+    const waiting = stage && pendingDecisionDispatchError(pipeline, stage, attempt || null);
     if (!stage) await park(pipeline, "pipeline cursor points to an unknown stage");
+    else if (waiting) await park(pipeline, waiting);
     else if (stage.kind === "run") {
       await tickRunStage(pipeline, stage, entries, ports, persist, recoveryAccountingDeadline);
     }
@@ -17900,7 +17923,7 @@ export type PipelineMutationResult = {
   pipeline?: Pipeline;
   error?: string;
   status?: number;
-  code?: "workspace_forbidden" | PipelineRepoPreflightErrorCode | typeof ENGINE_NOT_CONNECTED | typeof TASK_RUNS_ELSEWHERE | typeof STAGE_RETIREMENT.code;
+  code?: "workspace_forbidden" | PipelineRepoPreflightErrorCode | typeof ENGINE_NOT_CONNECTED | typeof TASK_RUNS_ELSEWHERE | typeof STAGE_RETIREMENT.code | typeof OPERATOR_DECISION_PENDING;
   /** Set with ENGINE_NOT_CONNECTED: the stage, role and engine, and the two
       surfaces that resolve it (#1876). */
   details?: EngineNotConnectedDetails;
@@ -18190,6 +18213,11 @@ async function admitPipelineFromRequest(
   let followsBaseBranch = req.autoStart === false && !!requestedBaseBranch && !explicitBaseRef;
   if (violations.length || !normalized.stages || !creator.lineage) {
     return { error: pipelineValidationError(violations), violations, status: 400 };
+  }
+  /* A draft starts nothing, so it is admitted; its start asks again. */
+  if (req.autoStart !== false) {
+    const waiting = pendingDecisionExecutionError([...taskIds, ...(options.ensureTask ? [options.ensureTask.id] : [])], normalized.stages.some(stageWriteCapable));
+    if (waiting) return { error: waiting, code: OPERATOR_DECISION_PENDING, status: 409 };
   }
   const finishes = finishesTaskSelection(req.finishesTask, taskIds);
   const legacyAnswer = {
@@ -20211,7 +20239,11 @@ async function applyPipelinePatch(
       const elsewhere = pipelineTasksRunElsewhere([taskId], tasks);
       if (elsewhere) return elsewhere;
       if (req.finishes !== undefined && typeof req.finishes !== "boolean") return { error: "finishes must be a boolean", status: 400 };
-      if (!pipeline.taskIds.includes(taskId)) pipeline.taskIds.push(taskId);
+      if (!pipeline.taskIds.includes(taskId)) {
+        const waiting = pendingDecisionExecutionError([taskId], pipelineStartsWriteWork(pipeline));
+        if (waiting) return { error: waiting, code: OPERATOR_DECISION_PENDING, status: 409 };
+        pipeline.taskIds.push(taskId);
+      }
       /* An upsert (#2187 §5.1): on a task already linked it only sets or
          clears the flag. */
       if (req.finishes !== undefined) setFinishesTask(pipeline, taskId, req.finishes);
@@ -20239,6 +20271,8 @@ async function applyPipelinePatch(
          that runs on another linked machine refuses it. */
       const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
       if (elsewhere) return elsewhere;
+      const waiting = pendingDecisionExecutionError(pipeline.taskIds, pipeline.stages.some(stageWriteCapable));
+      if (waiting) return { error: waiting, code: OPERATOR_DECISION_PENDING, status: 409 };
       const admission = (await ports.preflightRepo(pipeline.repoDir));
       if (!admission.ok) return preflightFailure(admission);
       if (admission.repoDir !== pipeline.repoDir) {

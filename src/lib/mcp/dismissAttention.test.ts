@@ -77,6 +77,7 @@ function ports(state: World): DismissalPorts {
     now: () => new Date("2026-09-24T10:00:00.000Z"),
     resolveConversation: (ref) => (ref.conversationId === "conversation_asker" || ref.path === ASKER.path ? { conversationId: "conversation_asker", path: ASKER.path } : null),
     task: (taskId) => (taskId === TASK.id ? TASK : null),
+    releaseRound: () => { throw new Error("an agent releases no form"); },
     pipelines: () => [...state.lanes.values()],
     pipeline: (pipelineId) => state.lanes.get(pipelineId) ?? null,
     setPipelineDismissal: async (pipelineId, dismiss, by) => {

@@ -825,3 +825,20 @@ test("an undo queued behind an edit that did not save is dropped before it leave
   expect(server.patches).toHaveLength(1);
   expect(mutations.statuses().has("a")).toBe(false);
 });
+
+test("High on a card that already reads High is saved while the operator's form holds it, and once only", async () => {
+  const server = scripted();
+  const mutations = new TaskStatusMutations(server.ports);
+  const plain = withFields(task("a", "blocked", 1), { priority: "high" });
+  expect((await mutations.edit(plain, { field: "priority", value: "high" })).kind).toBe("noop");
+  const held = withFields(task("a", "blocked", 1), { priority: "high", prototypeReview: { operatorOnly: true } as never });
+  const done = mutations.edit(held, { field: "priority", value: "high" });
+  await flush();
+  expect(server.patches.map((entry) => entry.body)).toEqual([{ priority: "high", expectedProject: "fixture", expectedRevision: REV(1) }]);
+  const released = withFields(task("a", "inbox", 2), { priority: "high" });
+  server.patches[0]!.answer.resolve({ ok: true, task: released });
+  expect((await done).kind).toBe("saved");
+  mutations.reconcile([released]);
+  expect((await mutations.edit(released, { field: "priority", value: "high" })).kind).toBe("noop");
+  expect(server.patches).toHaveLength(1);
+});

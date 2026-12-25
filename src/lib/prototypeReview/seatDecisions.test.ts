@@ -99,22 +99,18 @@ test("only the project's designated seat may ask without a task, and only with q
   expect(loadSeatRounds()).toHaveLength(0);
 });
 
-test("task forms need 3–7 questions, including a pipeline's inherited task", async () => {
+test("a form asks one to seven questions, on a task, on a pipeline's inherited task and in the seat", async () => {
   const pipeline: PrototypeWorld = { ...seat, stage: () => ({ pipelineId: "pipeline-form", stageId: "build", project: "project-a", taskIds: ["task-prototype"], source: { conversationId: "conversation_seat" } }) };
-  for (const [world, taskId] of [[operator, "task-prototype"], [pipeline, undefined]] as const) {
-    for (const count of [1, 2]) {
-      const response = await publishAs(world, { clientRequestId: `short-${taskId ?? "pipeline"}-${count}`, ...(taskId ? { taskId } : {}), title: "Before work", questions: questions.slice(0, count) });
-      expect(response.status).toBe(400);
-      expect((await response.json()).error).toContain("a task form needs 3–7 questions");
-      expect(loadTasks()[0]!.prototypeReviews).toBeUndefined();
-      expect(loadSeatRounds()).toHaveLength(0);
+  for (const count of [1, 2, 7]) {
+    const input = { title: "Before work", questions: Array.from({ length: count }, (_, i) => ({ ...one[0]!, id: `question-${i}` })) };
+    for (const [name, world, target] of [["task", operator, { taskId: "task-prototype" }], ["pipeline", pipeline, {}], ["seat", seat, {}]] as const) {
+      const response = await publishAs(world, { clientRequestId: `bounded-${name}-${count}`, ...target, ...input });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ questions: count, taskId: name === "seat" ? null : "task-prototype" });
     }
   }
-  for (const count of [3, 7]) {
-    const input = { clientRequestId: `bounded-${count}`, title: "Before work", questions: Array.from({ length: count }, (_, i) => ({ ...one[0]!, id: `question-${i}` })) };
-    expect((await publishAs(operator, { ...input, taskId: "task-prototype" })).status).toBe(200);
-    expect((await publishAs(seat, { ...input, clientRequestId: `seat-${count}` })).status).toBe(200);
-  }
+  const eight = Array.from({ length: 8 }, (_, i) => ({ ...one[0]!, id: `question-${i}` }));
+  expect((await publishAs(operator, { clientRequestId: "too-many", taskId: "task-prototype", title: "Before work", questions: eight })).status).toBe(400);
 });
 
 test("the column lists the seat's questions and the tasks' waiting rounds; an answer reaches the seat as an operator decision", async () => {

@@ -1,4 +1,6 @@
 import { proactiveConversationTaskIds, proactiveExecutionError, proactiveConversationContext, type ProactiveExecutionContext } from "./proactiveExecution";
+import { launchWriteCapable, pendingDecisionTasksError } from "./pendingDecisionExecution";
+import { OPERATOR_DECISION_PENDING } from "./pendingDecision";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { appendLifecycleEvents } from "@/lib/lifecycle/journal";
@@ -47,7 +49,7 @@ export interface ReservedLaunch {
   cwd: string | undefined;
   clientAttemptId?: string | null;
   explicitProject?: string | null;
-  launchProfile?: { title?: string | null } | null;
+  launchProfile?: { title?: string | null; readOnly?: boolean | null } | null;
   launchDisplay?: { prompt: string } | null;
   origin?: { kind: string; container?: string; containerId?: string } | null;
   purpose?: string | null;
@@ -198,6 +200,9 @@ export function admitReservedLaunch(
   receipt: ReservedReceipt,
   fail: (reason: string) => void,
   ports: LaunchMembershipPorts = productionLaunchMembershipPorts,
+  /** This call reserved the launch. A replay, a recovery and a resume continue
+      work that was admitted before. */
+  fresh = false,
 ): MembershipResult {
   let result: MembershipResult;
   try {
@@ -213,7 +218,12 @@ export function admitReservedLaunch(
       });
       return error ? { error, status: 403, code: "PROACTIVE_EXECUTION_FENCED" } : null;
     };
+    /* The seat is the one that asked, so its own launch is never the work. */
+    const starts = fresh && (launch.purpose ?? "launch") === "launch" && launch.role !== "orchestrator"
+      && launchWriteCapable({ role: launch.role, readOnly: launch.launchProfile?.readOnly });
     const admit: MembershipAdmission = tasks => proactive(tasks) ?? (() => {
+      const waiting = starts ? pendingDecisionTasksError(tasks) : null;
+      if (waiting) return { error: waiting, status: 409, code: OPERATOR_DECISION_PENDING };
       const refusal = firstRunsElsewhere(tasks);
       return refusal ? { error: refusal.error, status: refusal.status, code: refusal.code } : null;
     })();

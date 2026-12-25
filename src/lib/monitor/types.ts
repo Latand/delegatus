@@ -706,6 +706,9 @@ export interface SeatTickTaskInput {
   /** Set when another linked machine runs the task (docs/design/linked-installs.md
       M.4): its own orchestrator starts it there, so it is no wake reason here. */
   runsOn?: string;
+  /** The task waits for a person's answer on purpose, so its due date is not
+      counted until that wait ends (`pendingDecision.ts`). */
+  decisionPending?: true;
 }
 
 export interface SeatTickEventInput {

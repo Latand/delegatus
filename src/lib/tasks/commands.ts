@@ -16,6 +16,7 @@ import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
 import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
 import { withTaskCompletion } from "./completion";
+import { OPERATOR_DECISION_PENDING, operatorDecisionPending, operatorDecisionPendingMessage, pendingOperatorRound, releasedRounds } from "./pendingDecision";
 import { countBoardTasks, taskShowsOnBoard } from "./boardVisibility";
 import { admissionSnapshot } from "./groupHide";
 import { readTaskColorInput } from "./colorRule";
@@ -210,6 +211,11 @@ export interface PatchTaskOptions {
   /** Trusted transport attribution of a status change, never read from the
       request body. Without it a changed status records no writer. */
   statusActor?: PauseResumeActor;
+  /** The verified person behind this write: the solo operator or team owner, or
+      another member. Only they may close a task that waits for a person, and
+      only the operator's High ends that wait. Transports set it from the
+      caller's session; an agent's write carries none. */
+  decisionAuthority?: "operator" | "member";
 }
 
 /** Injected so the pure command can ask the store whether an attachment ref's
@@ -698,6 +704,15 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     const error = new TaskDecisionUndeliveredError();
     return { ok: false, status: error.status, code: error.code, field: "status", error: error.message };
   }
+  /* The wait only a person ends. Closing the task is a person's withdrawal of
+     the question; the operator's High says the work goes at once. */
+  const waiting = pendingOperatorRound(task);
+  const waitRefusal = (refused: string, field: string): TaskCommandResult =>
+    ({ ok: false, status: 409, code: OPERATOR_DECISION_PENDING, field, error: operatorDecisionPendingMessage(task.id, waiting!.id, refused) });
+  if (waiting && input.status === "done" && !options.decisionAuthority) return waitRefusal("close the task", "status");
+  const released = !waiting ? undefined
+    : input.status === "done" ? releasedRounds(task, "operator-withdrawal", now)
+      : input.priority === "high" && options.decisionAuthority === "operator" ? releasedRounds(task, "operator-urgency", now) : undefined;
   /* A group hide is fenced on both surfaces: it is decided against the group
      the caller saw, and a group that changed since is the caller's to re-read. */
   const guardRequired = (options.requirePlacementGuards && (Object.hasOwn(input, "pos") || Object.hasOwn(input, "placement")))
@@ -717,6 +732,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   }
   const notes: string[] = [];
   const patch: Partial<BoardTask> = {};
+  if (released) patch.prototypeReviews = released;
   if (Object.hasOwn(input, "accounting")) return { ok: false, status: 400, field: "accounting", error: "task accounting declaration is immutable" };
   if (Object.hasOwn(input, "accept")) {
     const acceptance = acceptTaskSchema.safeParse(input.accept);
@@ -843,6 +859,11 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
       patch.status = ownerColumn();
     }
   }
+  /* The hold that named the released form has nothing left to wait for. */
+  if (released && !writingHold && !restoringHold && !patch.status && task.hold?.kind === "operator" && task.hold.ref === waiting!.id) {
+    patch.hold = undefined;
+    if (task.status === "blocked") patch.status = ownerColumn();
+  }
   if ((patch.status ?? task.status) === "done" ||
     (patch.status && patch.status !== "blocked" && !Object.hasOwn(patch, "hold"))) patch.hold = undefined;
   if (Object.hasOwn(input, "pos")) {
@@ -938,7 +959,9 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
      it" window) are unchanged by them. The revision still moves, because it
      hashes every field, so the fence and board freshness keep working, and a
      hide records its own instant in `groupHidden.at`. */
-  const presentationOnly = Object.keys(input).every((key) => PRESENTATION_KEYS.has(key) || key === "expectedProject" || key === "expectedRevision")
+  if (waiting && !released && !options.decisionAuthority && task.hold?.kind === "operator" && task.hold.ref === waiting.id && Object.hasOwn(patch, "hold")
+    && !(patch.hold?.kind === "operator" && patch.hold.ref === waiting.id)) return waitRefusal("remove the hold that names it", writingHold ? "hold" : "status");
+  const presentationOnly = !released && Object.keys(input).every((key) => PRESENTATION_KEYS.has(key) || key === "expectedProject" || key === "expectedRevision")
     && Object.keys(input).some((key) => PRESENTATION_KEYS.has(key));
   if (task.accounting && !task.accounting.readyAt && (patch.status === "inbox" || patch.status === "assigned"))
     patch.accounting = { ...task.accounting, ...patch.accounting, readyAt: now };
@@ -1108,7 +1131,7 @@ export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: A
   });
   if (!matched) return { ok: true, tasks: existing, task };
   const placeholder = task.origin?.refinement === "pending" && (task.origin.kind === "launch" || task.origin.kind === "conversation");
-  const settled = placeholder && !hasUndeliveredDecision(task) && !options.linkedPipeline && task.status !== "done" && assignments.every((assignment) => assignment.state === "failed");
+  const settled = placeholder && !hasUndeliveredDecision(task) && !operatorDecisionPending(task) && !options.linkedPipeline && task.status !== "done" && assignments.every((assignment) => assignment.state === "failed");
   const updated: BoardTask = withTaskCompletion({ ...task, assignments, ...(settled ? { status: "done" as const } : {}), updatedAt: now }, task);
   const tasks = existing.slice();
   tasks[index] = updated;

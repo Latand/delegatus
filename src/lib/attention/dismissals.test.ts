@@ -7,6 +7,7 @@ import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { resetLegacyDocumentStoresForTests } from "@/lib/state/legacyDocumentStore";
 import { deepFreeze } from "@/lib/deepFreeze";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { releaseRound } from "@/lib/tasks/pendingDecision";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
@@ -164,6 +165,10 @@ function harness(options: { tasks?: BoardTask[]; lanes?: Pipeline[] } = {}): Har
       return ref.path ? { conversationId: null, path: ref.path } : null;
     },
     task: (taskId) => deepFreeze(structuredClone((options.tasks ?? []).find((entry) => entry.id === taskId) ?? null)),
+    releaseRound: (taskId, reviewId, at) => {
+      const round = (options.tasks ?? []).find((entry) => entry.id === taskId)?.prototypeReviews?.find((entry) => entry.id === reviewId);
+      if (round) releaseRound(round, "operator-withdrawal", at);
+    },
     pipelines: () => deepFreeze(structuredClone([...lanes.values()])),
     pipeline: (pipelineId) => deepFreeze(structuredClone(lanes.get(pipelineId) ?? null)),
     setPipelineDismissal: async (pipelineId, dismiss, by) => {

@@ -43,6 +43,9 @@ export interface PublishPrototypeInput {
   dir?: string;
   variants?: PrototypeVariantInput[];
   questions?: PrototypeQuestion[];
+  /** Only a person answers this round, and only a person ends its wait
+      (docs/design/urgent-and-nonurgent-tasks.md §2.2). Task rounds only. */
+  operatorOnly?: boolean;
 }
 export interface PrototypeMedia {
   id: string;
@@ -116,6 +119,12 @@ export interface PrototypeDecision {
     predecessors?: Array<{ conversationId: string; operationId: string }>;
   };
 }
+/** What ended the wait of an `operatorOnly` round. Written in the same task
+    write as its cause and never removed, so a released wait cannot re-arm. */
+export interface PrototypeRelease {
+  at: string;
+  cause: "decision" | "operator-withdrawal" | "operator-urgency";
+}
 export interface PrototypeReviewRound {
   id: string;
   title: string;
@@ -135,6 +144,10 @@ export interface PrototypeReviewRound {
   questions?: PrototypeQuestion[];
   decision?: PrototypeDecision;
   priorDelegatedReport?: { at: string; revision: number };
+  /** Local: only a person answers, withdraws or outranks this round. */
+  operatorOnly?: true;
+  /** Local: the person's act that ended the wait. */
+  release?: PrototypeRelease;
   mediaRemovedAt?: string;
   /** Local Telegram receipt. Reasons are codes, never provider descriptions. */
   telegramPost?: PrototypeTelegramPost;
@@ -219,6 +232,8 @@ export interface PrototypeReviewSummary {
   /** Local attention obligations, including older decided rounds. */
   undelivered?: Array<{ reviewId: string; title: string; at: string }>;
   asks?: "questions";
+  /** Local reads only: the waiting round still holds the task for a person. */
+  operatorOnly?: true;
   waitingDismissal?: { at: string; by: import("@/lib/attention/dismissalTypes").DismissedBy };
   latestReviewId: string;
   waitingReviewId: string | null;

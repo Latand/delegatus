@@ -40,10 +40,11 @@ export const prototypePublishSchema = z.object({
     videos: z.array(z.object({ path: localPath, caption: codePointText(200) })).max(240).optional(),
   })).max(9).optional(),
   questions: prototypeQuestionsSchema.optional(),
+  operatorOnly: z.boolean().optional().describe("true for the design questions before new operator work that is not urgent. Scope the ask briefly first, then ask one or two questions, recommended option first, and hold the task {kind: operator, ref: reviewId, note}. Needs a task. Only a person answers it, with no deadline: autonomy, Legatus and connectors are refused, and until it is answered no agent can withdraw it, replace it with another kind of form, close its task or start write-capable work on it by any route (OPERATOR_DECISION_PENDING). Read-only research stays allowed. The operator's High on the card also ends the wait. Urgent work gets no form."),
 }).strict();
 
 export class PrototypeError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
+  constructor(message: string, readonly status = 400, readonly code?: string) { super(message); }
 }
 export function parsePrototypeInput(raw: unknown): PublishPrototypeInput {
   const parsed = prototypePublishSchema.safeParse(raw);
@@ -53,6 +54,7 @@ export function parsePrototypeInput(raw: unknown): PublishPrototypeInput {
   if (new Set((parsed.data.variants ?? []).map(v => v.number)).size !== (parsed.data.variants ?? []).length) throw new PrototypeError("variant numbers must be unique");
   if (parsed.data.dir && (parsed.data.variants ?? []).some(v => v.frames?.length || v.videos?.length)) throw new PrototypeError("use dir or explicit frames and videos in variants");
   if (!parsed.data.variants?.length && !parsed.data.questions?.length) throw new PrototypeError("publish variants or questions");
+  if (parsed.data.operatorOnly && !parsed.data.questions?.length) throw new PrototypeError("operatorOnly is for questions a person answers: give the form 1–7 questions");
   if (parsed.data.dir && !parsed.data.variants?.length) throw new PrototypeError("dir requires variants");
   return { ...parsed.data, title: parsed.data.title };
 }

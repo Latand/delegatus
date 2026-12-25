@@ -6,6 +6,7 @@ import path from "node:path";
 import { statePath } from "@/lib/configDir";
 import { loadTasksForList, mutateTasks, loadPrototypeTask, mutateTaskPrototypeRound } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
+import { OPERATOR_DECISION_PENDING, operatorDecisionPendingMessage, pendingOperatorRound } from "@/lib/tasks/pendingDecision";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -123,8 +124,8 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
     return existing ? structuredClone(existing) : undefined;
   };
   const held = await withPrototypeState(replay); if (held) return held;
-  // The resolved task also covers a pipeline publication with no explicit taskId.
-  if (taskId !== null && input.questions && input.questions.length < 3) throw new PrototypeError("a task form needs 3–7 questions");
+  // The wait is kept on the task's row, so a form without a task cannot hold one.
+  if (taskId === null && input.operatorOnly) throw new PrototypeError("operatorOnly needs a task: the wait is kept on the task's own row");
   await fs.mkdir(prototypeRoot(), { recursive: true, mode: 0o700 });
   return withFileTransaction(path.join(prototypeRoot(),"publication.lock"),"prototype publication is busy",async () => {
     const held = await withPrototypeState(replay); if (held) return held;
@@ -144,7 +145,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         ? `Visual critic skipped by operator: ${input.title}`.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "")
         : input.title;
       const round: PrototypeReviewRound = { id, taskId, project: seatProject ?? "", title, publicationKey, inputDigest, source, ...(critic ? { critic } : {}),
-        createdAt: new Date().toISOString(), variants: [], ...(input.questions ? { questions: input.questions } : {}) };
+        createdAt: new Date().toISOString(), variants: [], ...(input.questions ? { questions: input.questions } : {}), ...(input.operatorOnly ? { operatorOnly: true as const } : {}) };
       round.telegramPost = { key: id, state: "pending", at: round.createdAt };
       let bytes = 0, imageBytes = 0;
       const copy = async (raw: string) => {
@@ -178,6 +179,10 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
         beforeWrite?.();
         const task = tasks.find(t => t.id === taskId);
         if (!task) throw new PrototypeError("task not found",404);
+        /* A newer round retires the one before it, so only another round that
+           waits for a person may take over a wait that only a person ends. */
+        const pending = pendingOperatorRound(task);
+        if (pending && !round.operatorOnly) throw new PrototypeError(operatorDecisionPendingMessage(task.id, pending.id, "publish another form in its place"),409,OPERATOR_DECISION_PENDING);
         round.project = task.project;
         /* The task's history budget. The new round supersedes every undecided
            one before it, so those leave first, oldest first, bytes and all. A

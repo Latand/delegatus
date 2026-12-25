@@ -8,6 +8,7 @@ import { initializeStateCollections, readStateCollectionRevision, SqliteStateCol
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { createTask, type CreateTaskInput } from "./commands";
 import { TASKS_FILE, patchTaskCompanion } from "./store";
+import { releasedRounds } from "./pendingDecision";
 import { proactiveScopeHash } from "./proactiveScope";
 import { proactiveTaskHasReservedLane } from "./proactiveLane";
 import type { BoardTask } from "./types";
@@ -278,6 +279,9 @@ export async function decideProactiveTask(taskId: string, decision: "reject" | "
         const from = task.status;
         task.status = "done";
         task.doneAt = now();
+        /* The operator's rejection also withdraws a question still open on it. */
+        const released = releasedRounds(task, "operator-withdrawal", task.doneAt);
+        if (released) task.prototypeReviews = released;
         task.statusBy = { actor: { kind: "operator" }, from, at: task.doneAt };
         task.note ??= { text: "Improvement rejected by the operator; retained for inspection or adoption.", author: { kind: "operator" }, updatedAt: task.doneAt };
         task.updatedAt = task.doneAt;
