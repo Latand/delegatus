@@ -365,6 +365,60 @@ test.each([100, 1000])("settled extra-server claims use narrow authority evidenc
   } finally { reader.close(); db.close(); }
 });
 
+for (const storage of ["settled", "archived"]) {
+  test.each(["completed", "failed", "conflicted"])(`${storage} %s receipt snapshots respect workspace Telegram limits after reopen`, state => {
+    const workspace = { memberId: "m_teammate", workspaceId: `w_${"e".repeat(32)}` };
+    const selected = ["viewer", "telegram"];
+    const writer = open();
+    const db = new Database(path.join(root, "agent-registry.sqlite"));
+    const launch = (member: boolean) => {
+      const sessionId = `00000000-0000-4000-8000-${String(member ? 1 : 2).padStart(12, "0")}`;
+      const receipt = writer.beginSpawn("claude", "/repo", {
+        title: member ? "Member launch" : "Owner launch", mcpServers: selected, ...(member ? { workspace } : {}),
+      });
+      expect(receipt.launchProfile.mcpServers).toEqual(member ? ["viewer"] : selected);
+      if (state === "failed") {
+        expect(writer.failSpawn(receipt.launchId, "Launch failed")).toBe(true);
+      } else {
+        const outcome = writer.settleSpawn(receipt.launchId, {
+          key: { engine: "claude", sessionId }, artifactPath: `/sessions/${sessionId}.jsonl`,
+          cwd: state === "conflicted" ? "/other" : "/repo", accountId: null, status: "dead",
+          host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,
+        });
+        expect(outcome.kind).toBe(state === "conflicted" ? "conflict" : "settled");
+      }
+      return receipt.launchId;
+    };
+    let teammate: string, owner: string;
+    try {
+      teammate = launch(true);
+      owner = launch(false);
+      // Older versions stored the installation's connector list even on a member's receipt.
+      expect(db.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.launchProfile.mcpServers',
+        json_array('viewer','telegram')) WHERE collection='receipts' AND row_key=?`, [teammate]).changes).toBe(1);
+      if (storage === "archived") writer.archiveInactiveRows();
+      for (const id of [teammate, owner]) {
+        const archived = db.query("SELECT 1 FROM registry_cold WHERE collection='receipts' AND row_key=?").get(id);
+        expect(Boolean(archived)).toBe(storage === "archived");
+      }
+    } finally { db.close(); writer.close(); }
+
+    const reader = open();
+    try {
+      const readOnly = reader.readOnlySnapshot();
+      const snapshot = reader.snapshot();
+      for (const id of [teammate, owner]) {
+        const keyed = reader.spawnReceipt(id)!;
+        expect(keyed.state).toBe(state);
+        expect(keyed.launchProfile.workspace).toEqual(id === teammate ? workspace : undefined);
+        expect(keyed.launchProfile.mcpServers).toEqual(id === teammate ? ["viewer"] : selected);
+        expect(readOnly.receipts[id]!.launchProfile).toEqual(keyed.launchProfile);
+        expect(snapshot.receipts[id]!.launchProfile).toEqual(keyed.launchProfile);
+      }
+    } finally { reader.close(); }
+  });
+}
+
 test.each(["hostless", "admission"])("%s reads no settled receipt payloads on first use, repeat or refresh", async mode => {
   const { filename } = history(1000);
   let reads = 0;

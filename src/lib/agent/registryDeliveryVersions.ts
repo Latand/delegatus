@@ -62,7 +62,10 @@ export const receiptAdmissionSql = `json_object(${receiptFields([
 export const receiptGrantSql = `json_object(${receiptFields([
   "launchId", "conversationId", "agentRole", "delegationDepth", "parentConversationId", "telegramSeatGrant",
   "key", "artifactPath", "cwd",
-])},'launchProfile',json_object('mcpServers',value_json->'$.launchProfile.mcpServers'))`;
+])},'launchProfile',json_object(
+  'mcpServers',value_json->'$.launchProfile.mcpServers',
+  'workspace',value_json->'$.launchProfile.workspace'
+))`;
 
 // A matching reservation takes precedence even if it reopened. Older owners
 // sometimes carried only the settled reservation inside their own record.
