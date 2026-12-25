@@ -67,15 +67,19 @@ after encoding) and is cleared on disposal. When a native turn replays an album,
 tool images reserve space in the ten previews. The first inbound images fill the
 remaining places. All eligible originals remain available as seeds.
 
-Read tools can supply ten distinct ready refs across all rounds. Reusing an
-inbound or previously returned ref costs no additional place. A fresh ref for
-the same image takes another place. A failed download keeps its place and
-reserved bytes. Declared and returned originals share the 200 MiB byte budget.
+Read tools can supply ten distinct ready image refs across all rounds.
+Each well-formed ready image ref takes a place even if it expires in the queue
+or exceeds the local file limit. Reusing an inbound or previously returned ref
+costs no additional place. A fresh ref for the same image takes another place.
+Negotiated video originals leave the image allowance intact. Declared and
+returned originals share the 200 MiB byte budget. A failed download keeps
+its place and reserved bytes.
 Each result processes up to ten candidates and reports excess candidates by count.
 The service signals a count refusal with `availability: "missing"` and
 `reason: "request_image_limit"`. A size refusal uses `availability: "too_large"`.
 Neither descriptor has a ref or uses a place. A missing image without a reason
-on an older service stays unavailable.
+on an older service stays unavailable. When a cached preview expires, MCP
+omits that image and updates only its note, preserving other refusal reasons.
 
 Downloads end after the earliest of 30 seconds, lease deadline and ref
 expiry. Invalid, unavailable and unsupported media retain bounded cause text.

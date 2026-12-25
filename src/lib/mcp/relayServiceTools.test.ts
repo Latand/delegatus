@@ -21,7 +21,7 @@ import path from "node:path";
 const mediaRef = (i = 1) => `media_${i.toString(16).padStart(32, "0")}`;
 const clock = Date.parse("2026-10-19T12:00:00Z");
 
-async function mediaSession(clientName = "codex-mcp-client", change: Record<string, unknown> = {}, count = 1, downloadFailure: boolean | string = false, options: { deadlineMs?: number; waitDownload?: Promise<void>; downloadStarted?: () => void; paddedImage?: boolean; firstUnavailable?: boolean; nativeContext?: boolean; nativeAttribution?: boolean; seedCase?: keyof typeof avatarSeeds.examples; expireBeforeSerialization?: boolean; unbindBeforeSerialization?: boolean; forwarded?: boolean } = {}) {
+async function mediaSession(clientName = "codex-mcp-client", change: Record<string, unknown> = {}, count = 1, downloadFailure: boolean | string = false, options: { deadlineMs?: number; waitDownload?: Promise<void>; downloadStarted?: () => void; paddedImage?: boolean; firstUnavailable?: boolean; mapMedia?: (items: Record<string, unknown>[]) => unknown[]; nativeContext?: boolean; nativeAttribution?: boolean; seedCase?: keyof typeof avatarSeeds.examples; expireBeforeSerialization?: boolean; unbindBeforeSerialization?: boolean; forwarded?: boolean } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "owner-mcp-media-"));
   let png = await (await import("sharp")).default({ create: { width: 2, height: 3, channels: 3, background: "red" } }).png().toBuffer();
   if (options.paddedImage) png = Buffer.concat([png, Buffer.alloc(1024 * 1024 - png.length)]);
@@ -38,10 +38,11 @@ async function mediaSession(clientName = "codex-mcp-client", change: Record<stri
     }
     const call = body as Record<string, unknown>; posts.push(call);
     if (sample && call.tool !== readTool) return { body: { ...sample.result, call_id: call.call_id, tool: call.tool } };
+    const items = Array.from({ length: count }, (_, i) => ({ ref: mediaRef(i + 1), kind: "photo",
+        availability: "ready", mime_type: "image/png", byte_size: png.length, expires_at: "2026-10-19T12:10:00Z", ...change, ...(options.firstUnavailable && i === 0 ? { availability: "missing" } : {}) })).map(item => change.frame ? { file: item } : item);
     return { body: { call_id: call.call_id, tool: call.tool, status: "ok", effect: call.tool === readTool ? "read" : "action",
       truncated: false, replayed: false, delivered: false, calls_remaining: 16 - posts.length,
-      output: (call.arguments as Record<string, unknown>)?.longOutput ? "\\".repeat(15_900) : call.tool === readTool ? JSON.stringify({ ...(sample?.avatar_result ?? {}), [change.frame ? "selected_frames" : "media"]: Array.from({ length: count }, (_, i) => ({ ref: mediaRef(i + 1), kind: "photo",
-        availability: "ready", mime_type: "image/png", byte_size: png.length, expires_at: "2026-10-19T12:10:00Z", ...change, ...(options.firstUnavailable && i === 0 ? { availability: "missing" } : {}) })).map(item => change.frame ? { file: item } : item) }) : "Generated" } };
+      output: (call.arguments as Record<string, unknown>)?.longOutput ? "\\".repeat(15_900) : call.tool === readTool ? JSON.stringify({ ...(sample?.avatar_result ?? {}), [change.frame ? "selected_frames" : "media"]: options.mapMedia?.(items) ?? items }) : "Generated" } };
   });
   const request = ownerRequest("mcp_media");
   const { richRequest } = await import("../externalRelay/rich.fixture");
@@ -171,6 +172,34 @@ test("cached image answers respect current expiry", async () => {
   const f = await mediaSession();
   try { await f.call(); f.advance(); expect((await f.call()).content).toHaveLength(1); }
   finally { await f.close(); }
+});
+
+test("cached MCP replies retain sibling refusals and overflow when one preview expires during the lease", async () => {
+  const f = await mediaSession("sdk-client", {}, 2, false, {
+    mapMedia: ([first, second]) => [
+      { kind: "photo", availability: "missing", reason: "request_image_limit" },
+      { ...first, expires_at: new Date(clock + 100).toISOString() },
+      { kind: "photo", availability: "too_large" }, second,
+      ...Array(7).fill({ kind: "photo", availability: "missing" }),
+    ],
+  });
+  try {
+    const initial = await f.call();
+    expect(initial.content).toHaveLength(3);
+    const before = JSON.parse((initial.content as { text: string }[])[0]!.text).results[0];
+    expect(before.media_notes).toEqual([
+      expect.stringContaining("request_image_limit"), "Image attached.", "Image unavailable: too_large.", "Image attached.",
+      ...Array(6).fill("Image unavailable: missing."), expect.stringContaining("image count"),
+    ]);
+    f.advance(200);
+    const cached = await f.call();
+    expect(cached.content).toHaveLength(2);
+    const after = JSON.parse((cached.content as { text: string }[])[0]!.text).results[0];
+    expect(after.media_images).toEqual([{ ref: mediaRef(2), image_index: 0 }]);
+    expect(after.media_notes).toEqual(before.media_notes.with(1, "Image unavailable: media_unavailable."));
+    expect(f.posts).toHaveLength(1);
+    expect(f.downloads()).toBe(2);
+  } finally { await f.close(); }
 });
 
 test("video frames are visible but explicitly refused as image seeds", async () => {

@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { ExternalRelayError } from "./client";
 import { prepareInboundMedia, previewImageContent, type InboundFile } from "./mediaInput";
-import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, validateMediaInput, type MediaRequest } from "./mediaInputValidation";
+import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INPUT_MEDIA_REFS, maxInputMediaTotalBytes, normalizeInputMediaDescriptor, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
 const MAX_TOOL_MEDIA_REFS = 10;
+type PreviewRef = { ref: string; noteIndex: number };
 const imageLimitNote = `Image unavailable: request_image_limit (maximum ${MAX_TOOL_MEDIA_REFS} tool images per request).`;
 const descriptor = z.object({
   ref: z.string().max(64).optional(), kind: z.string().max(32),
@@ -30,6 +31,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
     return canonical(parsed.success ? parsed.data : media);
   };
   const seen = new Map(initial.map(media => [media.ref, identityOf(media)]));
+  let toolImages = 0, toolVideos = 0;
   const outcomes = new Map(initial.map(media => [media.ref, "Image supplied as inbound media."]));
   let bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
   const files: InboundFile[] = [];
@@ -45,7 +47,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   seedRefs.has = ref => !disposed && !options.signal.aborted && hasSeed(ref) && now() < options.deadlineAt && (expiry.get(ref) ?? 0) > now();
   const availableFiles = new Map(initialFiles.map(file => [file.ref, file]));
   const inboundRefs = new Set(initialFiles.map(file => file.ref));
-  const resultRefs = new WeakMap<ToolProjection, string[]>();
+  const resultRefs = new WeakMap<ToolProjection, PreviewRef[]>();
   const previews = new Map<string, ReturnType<typeof previewImageContent>>();
   let disposed = false;
   let disposing: Promise<void> | undefined;
@@ -95,7 +97,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           continue;
         }
         const notes: string[] = [];
-        const refs: string[] = []; resultRefs.set(result, refs);
+        const refs: PreviewRef[] = []; resultRefs.set(result, refs);
         // Bound both work and notes even for an untrusted, oversized descriptor list.
         for (const candidate of candidates.slice(0, MAX_TOOL_MEDIA_REFS)) {
           check();
@@ -122,30 +124,36 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           }
           if (!media.ref) { notes.push(`${label} unavailable: missing media ref.`); continue; }
           if (!hasInboundMedia(request)) { notes.push("Image unavailable: relay_media_in was not negotiated."); continue; }
-          if (video ? !isInboundVideo(media.mime_type) : !isInboundImage(media.mime_type)) { notes.push(`${label} unavailable: unsupported_media_type.`); continue; }
           try {
-            // Use the same metadata validator and streaming downloader. The synthetic
-            // message only scopes descriptors; request, lease and credential are unchanged.
-            const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
-              input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [{ ...media, kind: video ? "video" : "photo", ref: media.ref }] }], documents: [] } };
-            validateMediaInput(projection);
+            // Normalization rejects malformed metadata but lets us defer local
+            // size and type refusals until the issued photo ref has been counted.
+            const item: InputMedia = { ...media, kind: video ? "video" : "photo", ref: media.ref };
+            const checked = normalizeInputMediaDescriptor(item, request.features);
             const identity = identityOf(media);
+            const previous = seen.get(media.ref);
+            if (previous !== undefined && previous !== identity) throw new ExternalRelayError("malformed", 400);
+            if (!video && previous === undefined) {
+              if (toolImages >= MAX_TOOL_MEDIA_REFS) { notes.push(imageLimitNote); continue; }
+              seen.set(media.ref, identity);
+              toolImages++;
+            }
+            if (checked.availability === "too_large") throw new ExternalRelayError("too_large", 413);
+            if (checked.availability === "unsupported_type") throw new ExternalRelayError("unsupported_media_type", 415);
             if (Date.parse(media.expires_at!) <= now()) throw new ExternalRelayError("media_unavailable", 422);
-            if (seen.has(media.ref)) {
-              if (seen.get(media.ref) !== identity) throw new ExternalRelayError("malformed", 400);
-              if (availableFiles.has(media.ref) && !videoRefs.has(media.ref)) refs.push(media.ref);
+            if (previous !== undefined) {
+              if (availableFiles.has(media.ref) && !videoRefs.has(media.ref)) refs.push({ ref: media.ref, noteIndex: notes.length });
               notes.push(outcomes.get(media.ref)!);
               continue;
             }
-            // Both initial and seen contain distinct refs. Charge each new tool
-            // ref before download so a failed attempt keeps its place.
-            if (seen.size - initial.length >= MAX_TOOL_MEDIA_REFS) {
-              notes.push(imageLimitNote);
-              continue;
+            if (video) {
+              if (toolVideos >= MAX_TOOL_MEDIA_REFS) { notes.push(`Video unavailable: maximum ${MAX_TOOL_MEDIA_REFS} tool videos per request.`); continue; }
+              seen.set(media.ref, identity);
+              toolVideos++;
             }
-            seen.set(media.ref, identity);
             if (bytes + media.byte_size! > maxInputMediaTotalBytes(request.features)) throw new ExternalRelayError("too_large", 413);
             expiry.set(media.ref, Date.parse(media.expires_at!)); bytes += media.byte_size!;
+            const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
+              input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [item] }], documents: [] } };
             const prepared = await prepareInboundMedia(relay, projection, runDir, options);
             if (disposed) { await prepared.dispose(); check(); }
             owned.push(prepared);
@@ -159,7 +167,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
                 outcomes.set(file.ref, note); notes.push(note);
                 continue;
               }
-              if (!frameRefs.has(file.ref)) seedRefs.add(file.ref); refs.push(file.ref);
+              if (!frameRefs.has(file.ref)) seedRefs.add(file.ref);
+              refs.push({ ref: file.ref, noteIndex: notes.length });
               const note = "Image attached.";
               outcomes.set(file.ref, note); notes.push(note);
             }
@@ -179,11 +188,11 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
     async images(results: readonly ToolProjection[]) {
       const images: Awaited<ReturnType<typeof previewImageContent>>[] = [];
       const included = new Map<string, number>();
-      const projections: ToolProjection[] = results.map(result => ({ ...result, media_images: [] }));
-      for (const [position, original] of results.entries()) for (const ref of resultRefs.get(original) ?? []) {
+      const projections: ToolProjection[] = results.map(result => ({ ...result, media_notes: result.media_notes?.slice(), media_images: [] }));
+      for (const [position, original] of results.entries()) for (const { ref, noteIndex } of resultRefs.get(original) ?? []) {
         const result = projections[position]!;
         check();
-        if ((expiry.get(ref) ?? 0) <= now()) { result.media_notes = ["Image unavailable: media_unavailable."]; continue; }
+        if ((expiry.get(ref) ?? 0) <= now()) { result.media_notes![noteIndex] = "Image unavailable: media_unavailable."; continue; }
         const prior = included.get(ref);
         if (prior !== undefined) { result.media_images!.push({ ref, image_index: prior }); continue; }
         if (images.length >= MAX_INPUT_MEDIA_REFS) continue;
@@ -201,9 +210,9 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
             const index = images.length; images.push(image); included.set(ref, index);
             result.media_images!.push({ ref, image_index: index });
           }
-          else result.media_notes = ["Image unavailable: media_unavailable."];
+          else result.media_notes![noteIndex] = "Image unavailable: media_unavailable.";
         }
-        catch { check(); result.media_notes = [...(result.media_notes ?? []).slice(0, 10), "Image unavailable: preview_failed."]; }
+        catch { check(); result.media_notes![noteIndex] = "Image unavailable: preview_failed."; }
         check();
       }
       return { content: images, projections };

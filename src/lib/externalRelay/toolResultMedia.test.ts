@@ -38,9 +38,11 @@ async function harness(input = request(), response?: Parameters<typeof startTest
     return response ? response(req, body) : { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
   });
   const abort = new AbortController();
+  let time = now;
   const media = createToolResultMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, input, directory,
-    { signal: abort.signal, deadlineAt: now + 600_000, now: () => now, authorize });
+    { signal: abort.signal, deadlineAt: now + 600_000, now: () => time, authorize });
   return { media, downloads, png, abort, directory,
+    advance: (ms: number) => { time += ms; },
     close: async () => { await media.dispose(); await server.close(); await fs.rm(directory, { recursive: true, force: true }); } };
 }
 
@@ -165,6 +167,103 @@ test("refusals without refs and repeated refs leave room for ten distinct tool i
     expect(next.media_notes![0]).toContain("10");
     expect(next.media_notes![0]).not.toContain("too_large");
     expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("ready refs that expire in the queue keep their place across repeats and later results", async () => {
+  const f: Awaited<ReturnType<typeof harness>> = await harness(request(), () => {
+    if (f.downloads.length === 1) f.advance(200);
+    return { raw: f.png, headers: { "content-type": "image/png", "content-length": String(f.png.length) } };
+  });
+  try {
+    const items = Array.from({ length: 10 }, (_, i) => photo(`queued_${i}`, f.png.length));
+    const expiring = { ...items[1]!, expires_at: new Date(now + 100).toISOString() };
+    const first = projection([items[0], expiring]);
+    const rest = projection([expiring, ...items.slice(2)]);
+    await f.media.collect([first, rest]);
+    expect(first.media_notes).toEqual(["Image attached.", "Image unavailable: media_unavailable."]);
+    expect(rest.media_notes).toEqual(["Image unavailable: media_unavailable.", ...Array(8).fill("Image attached.")]);
+    const next = projection([expiring, photo("eleventh", f.png.length)]);
+    await f.media.collect([next]);
+    expect(next.media_notes).toEqual(["Image unavailable: media_unavailable.", expect.stringContaining("request_image_limit")]);
+    expect(f.downloads.map(url => path.basename(url))).toEqual(items.filter(item => item.ref !== expiring.ref).map(item => item.ref));
+    expect(f.media.seedRefs.has(expiring.ref)).toBe(false);
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("count takes precedence over local size for a new ready ref, while ref-less size refusals keep their cause", async () => {
+  const f = await harness();
+  try {
+    const large = photo("large", MAX_INPUT_MEDIA_FILE_BYTES + 1);
+    const invalid = { ...large, ref: "invalid", expires_at: "invalid" };
+    const first = projection([invalid, large, large]);
+    await f.media.collect([first]);
+    expect(first.media_notes).toEqual(["Image unavailable: malformed.", "Image unavailable: too_large.", "Image unavailable: too_large."]);
+    const photos = Array.from({ length: 9 }, (_, i) => photo(`small_${i}`, f.png.length));
+    const next = projection([{ ...large, ref: "eleventh" }, { kind: "photo", availability: "too_large" }, large]);
+    await f.media.collect([projection(photos), next]);
+    expect(next.media_notes).toEqual([expect.stringContaining("request_image_limit"), "Image unavailable: too_large.", "Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(9);
+    expect(f.media.seedRefs.has(large.ref)).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("a negotiated video original leaves all ten tool image places available", async () => {
+  const input = request();
+  input.features!.push("relay_media_video");
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(40)]);
+  const f: Awaited<ReturnType<typeof harness>> = await harness(input, req => {
+    const video = req.url!.endsWith("/clip");
+    const raw = video ? clip : f.png;
+    return { raw, headers: { "content-type": video ? "video/mp4" : "image/png", "content-length": String(raw.length) } };
+  });
+  try {
+    const video = { ...projection([{ ...photo("clip", clip.length), kind: "video", mime_type: "video/mp4", filename: "clip.mp4" }]), tool: "get_media" };
+    await f.media.collect([video]);
+    expect(video.media_notes).toEqual([expect.stringContaining("Video downloaded")]);
+    expect(f.media.seedRefs.has("clip")).toBe(false);
+    const photos = Array.from({ length: 10 }, (_, i) => photo(`image_${i}`, f.png.length));
+    const next = projection([photo("eleventh", f.png.length)]);
+    await f.media.collect([projection(photos), next]);
+    expect(f.downloads.map(url => path.basename(url))).toEqual(["clip", ...photos.map(item => item.ref)]);
+    expect(admittedSeedMedia(input, { seed_media_refs: photos.map(item => item.ref) }, f.media.seedRefs)).toBe(true);
+    expect(next.media_notes).toEqual([expect.stringContaining("request_image_limit")]);
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("failed video attempts retain the video cap and reserve bytes shared with photos", async () => {
+  const input = request();
+  input.features!.push("relay_media_video");
+  const f = await harness(input, () => ({ status: 404, body: { error: { code: "not_found" } } }));
+  try {
+    const video = (i: number) => ({ ...photo(`clip_${i}`, MAX_INPUT_MEDIA_FILE_BYTES), kind: "video", mime_type: "video/mp4", filename: "clip.mp4" });
+    const first = projection(Array.from({ length: 10 }, (_, i) => video(i)));
+    const next = projection([video(0), video(10), photo("over_budget", 1)]);
+    await f.media.collect([first, next]);
+    expect(first.media_notes).toEqual(Array(10).fill("Video unavailable: not_found."));
+    expect(next.media_notes).toEqual(["Video unavailable: not_found.", expect.stringContaining("maximum 10 tool videos"), "Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(10);
+  } finally { await f.close(); }
+});
+
+test("expiry during preview and a failed preview update only their own notes", async () => {
+  const f = await harness();
+  try {
+    const expiring = { ...photo("short", f.png.length), expires_at: new Date(now + 100).toISOString() };
+    const result = projection([expiring, { kind: "photo", availability: "too_large" }, photo("removed", f.png.length), expiring]);
+    await f.media.collect([result]);
+    await fs.unlink(f.media.attachment("removed").path);
+    const pending = f.media.images([result]);
+    f.advance(200);
+    const reply = await pending;
+    expect(reply.content).toEqual([]);
+    expect(reply.projections[0]!.media_notes).toEqual([
+      "Image unavailable: media_unavailable.", "Image unavailable: too_large.",
+      "Image unavailable: preview_failed.", "Image unavailable: media_unavailable.",
+    ]);
+    expect(result.media_notes).toEqual(["Image attached.", "Image unavailable: too_large.", "Image attached.", "Image attached."]);
   } finally { await f.close(); }
 });
 
