@@ -42,10 +42,10 @@ The next rotation reads that many lines as data, including any reserved
 headings the caller quoted. Older mandates still split on their headings.
 
 **One bound decides, and it is the delivery bound.** `MANDATE_MAX_BYTES` is
-gone. The preflight measures exactly the text delivery ships — the mandate
-after `orchestratorMandateForDelivery`, plus the role scaffold spawn mode
-prepends — against `MAX_STRUCTURED_TEXT_BYTES`, so a mandate that passes cannot
-fail the envelope assertion afterwards, and no safety margin is needed.
+gone. Preflight counts the delivered text, including the frozen role table,
+the launch scaffold and any fallback rules. A fitting rotation keeps its
+original bytes. After overflow the composer targets 128 bytes below
+`MAX_STRUCTURED_TEXT_BYTES`.
 
 ## Budgets
 
@@ -59,12 +59,20 @@ fail the envelope assertion afterwards, and no safety margin is needed.
 
 ## Full seat messages
 
-Rotation tries the whole note up to 2,000 UTF-16 code units, dropping history
-first to make room. When the note exceeds that limit or the available bytes,
-the successor gets its opening and a separate `full text: <path>` line.
-The renderer measures both together, using shorter predecessor instructions
-to leave room for the link. The existing `mandate_too_large` error
-still applies when the mandate cannot carry even the minimum handoff.
+Rotation tries the whole note up to 2,000 UTF-16 code units. Longer notes
+start with the usual preview and a separate `full text: <path>` line.
+When the message overflows, the composer moves history to a file, halves
+the note preview down to zero characters, then tries file links for the
+task list, predecessor instructions and role table, in that order. The
+seat intent records the exact table or link so a registry edit cannot
+change a pending delivery.
+
+If even those links and the mandatory delivery directives take too much
+space, one file holds the complete mandate, rules and handoff. The seat
+keeps the core and the link. Its `linkedRotation` field records whether
+the message included the core alongside the link or only the instruction
+to read the file before acting. A `mandate_too_large` refusal names the
+core and measures its excess with launch overhead alone.
 
 Legatus messages use the same file delivery above 1,200 UTF-16 code units or
 1,400 units after JSON quoting. This applies to both the ordinary agenda and

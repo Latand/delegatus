@@ -5,13 +5,13 @@ import type { HeadlessSpawnAvailability } from "@/lib/accounts/contracts";
 import { CODEX_LUNA_MODEL } from "@/lib/agent/models";
 import { statePath } from "@/lib/configDir";
 import type { HeadlessCodexRunRequest, HeadlessRunResult } from "@/lib/agent/headless";
-import { resolveSpawnRole } from "@/lib/roles/registry";
+import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { hardenedRedact } from "@/lib/view/compactText";
 
 import { handoffTextPath, seatTextLink } from "./seatText";
-import { orchestratorMandateForDelivery } from "./prompt";
+import { orchestratorMandateForDelivery, ORCHESTRATOR_ROLE_TABLE_HEADING } from "./prompt";
 
 /* Bounded rotation handoffs (issue #1067).
  *
@@ -28,7 +28,7 @@ import { orchestratorMandateForDelivery } from "./prompt";
  * summarizer answers in time and a deterministic verbatim tail when it does
  * not — rotation never blocks on it. Whatever the history costs, the compose
  * step measures the delivered text against the envelope minus the launch
- * overhead and reserves a file link for any shortened notes before the seat
+ * overhead and reserves file links for shortened sections before the seat
  * command creates any durable intent.
  */
 
@@ -194,69 +194,148 @@ export interface ComposeInput {
   handoff: HandoffParts;
   /** Structured envelope minus the launch overhead of the delivering mode. */
   budgetBytes: number;
-  /** The exact transform delivery applies, so measurement counts what ships. */
-  deliver: (mandate: string) => string;
+  roleTable?: string | null;
+  /** A linked delivery can trigger additional launch rules. */
+  linkedBytes?: (text: string) => number;
+  /** Measure the same table the intent will freeze, including a file link. */
+  deliver: (mandate: string, roleTable: string | null) => string;
+}
+
+type LinkedRotation = NonNullable<import("./seatRecords").OrchestratorSeat["linkedRotation"]>;
+
+interface ComposedMandate {
+  kind: "fits";
+  mandate: string;
+  roleTable: string | null;
+  linkedRotation?: LinkedRotation;
+  files: string[];
+  bytes: number;
+  historyDropped: boolean;
+  notesTruncatedTo: number | null;
 }
 
 export type ComposeOutcome =
-  | { kind: "fits"; mandate: string; bytes: number; historyDropped: boolean; notesTruncatedTo: number | null }
+  | ComposedMandate
   | { kind: "too_large"; bytes: number; budgetBytes: number };
 
-function renderMandate(core: string, history: string | null, handoff: HandoffParts, notes: string | null): string {
-  const block = [
-    HANDOFF_HEADING,
-    ...handoff.header,
-    ...(handoff.tasks ? [handoff.tasks] : []),
-    ...(notes ? [notesBlock(notes)] : []),
-  ].join("\n\n");
-  return [
-    core,
-    ...(history ? [`${HISTORY_HEADING}\n${history}`] : []),
-    block,
-  ].join("\n\n");
+const ROTATION_RESERVE_BYTES = 128;
+
+/** Keep the complete core in the seat even when only the link can travel. */
+export function linkedRotationText(mandate: string, mode: LinkedRotation): string {
+  return mode === "with-core" ? mandate : mandate.slice(mandate.lastIndexOf(HANDOFF_HEADING));
 }
 
-/** Measure what the successor receives. Drop history before shortening fresh
- * notes. A preview is deliverable only together with its complete file link. */
+/** The spawn renderer can add fallback rules to a link-only message. */
+export function rotationPromptBytes(text: string, role: "orchestrator" | "legatus"): number {
+  return byteLength(roleSpawnPrompt({ role, scaffold: "" }, text));
+}
+
+/** First try the unchanged rendering. Only overflow spends the reserve and
+ * moves sections to files. A successful candidate owns exactly its links. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const core = normalizeLineEndings(input.core);
-  const history = input.history === null ? null : normalizeMarkers(input.history);
-  const handoff = {
-    header: input.handoff.header.map(normalizeMarkers),
-    tasks: input.handoff.tasks === null ? null : normalizeMarkers(input.handoff.tasks),
-    notes: input.handoff.notes,
-  };
-  const measure = (historyBody: string | null, notes: string | null, kept: number | null): ComposeOutcome => {
-    const mandate = renderMandate(core, historyBody, handoff, notes);
-    const delivered = input.deliver(mandate);
+  const { header, compactHeader, tasks, notes } = input.handoff;
+  const fullHeader = header.join("\n\n");
+  const history = input.history && normalizeMarkers(input.history);
+  const budget = input.budgetBytes - ROTATION_RESERVE_BYTES;
+  const files: string[] = [];
+  function link(body: string): string {
+    return seatTextLink(handoffTextPath(input.project, body));
+  }
+
+  let historyBody = history && `${HISTORY_HEADING}\n${history}`;
+  let historyLink = "";
+  let instructions = header.map(normalizeMarkers).join("\n\n");
+  let board = tasks && normalizeMarkers(tasks);
+  let roleTable = input.roleTable ?? null;
+  let kept: number | null = null;
+  let note = notes;
+  let noteRewritten = false;
+  function measure(limit = budget): ComposedMandate | null {
+    const block = [HANDOFF_HEADING, instructions, board, note && notesBlock(note), historyLink]
+      .filter(Boolean).join("\n\n");
+    const mandate = [core, ...(historyBody ? [historyBody] : []), block].join("\n\n");
+    const delivered = input.deliver(mandate, roleTable);
     const bytes = byteLength(delivered);
-    if (bytes > input.budgetBytes || (notes && !delivered.includes(notesBlock(notes)))) {
-      return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
+    noteRewritten = !!note && !delivered.includes(notesBlock(note));
+    if (bytes > limit || noteRewritten) return null;
+    return { kind: "fits", mandate, roleTable, files, bytes,
+      historyDropped: !!history && !historyBody, notesTruncatedTo: kept };
+  }
+
+  const longNote = !!notes && notes.length > INLINE_NOTE_LIMIT;
+  const preview = notes ? Array.from(notes.slice(0, 512)).slice(0, 256) : [];
+  const noteLink = notes ? link(notes) : "";
+  if (longNote) {
+    files.push(notes);
+    kept = preview.length;
+    note = preview.join("") + "…" + noteLink;
+    if (compactHeader) instructions = compactHeader.map(normalizeMarkers).join("\n\n");
+  }
+  const full = measure(input.budgetBytes);
+  if (full) return full;
+
+  if (history && input.history) {
+    historyBody = null;
+    historyLink = "Earlier history" + link(input.history);
+    files.push(input.history);
+    const fresh = measure();
+    if (fresh) return fresh;
+  }
+  // Keep short orders verbatim when a pointer would only cost more.
+  if (notes && (noteRewritten || longNote || byteLength(notes) > byteLength("…" + noteLink))) {
+    if (!longNote) files.push(notes);
+    for (let count = preview.length; ; count = Math.floor(count / 2)) {
+      kept = count;
+      note = preview.slice(0, count).join("") + "…" + noteLink;
+      const shorter = measure();
+      if (shorter) return shorter;
+      if (count === 0) break;
     }
-    return { kind: "fits", mandate, bytes, historyDropped: history !== null && historyBody === null, notesTruncatedTo: kept };
-  };
-  const notes = handoff.notes;
-  if (!notes || notes.length <= INLINE_NOTE_LIMIT) {
-    const full = measure(history, notes, null);
-    if (full.kind === "fits") return full;
-    const fresh = history === null ? full : measure(null, notes, null);
-    if (!notes || fresh.kind === "fits") return fresh;
   }
-  const link = seatTextLink(handoffTextPath(input.project, notes));
-  if (input.handoff.compactHeader) handoff.header = input.handoff.compactHeader.map(normalizeMarkers);
-  const points = Array.from(notes.slice(0, 512)).slice(0, 256);
-  if (history && notes.length > INLINE_NOTE_LIMIT) {
-    const withHistory = measure(history, points.join("") + "…" + link, points.length);
-    if (withHistory.kind === "fits") return withHistory;
+  if (tasks && board) {
+    const pointer = "Tasks" + link(tasks);
+    if (byteLength(pointer) < byteLength(board)) {
+      board = pointer;
+      files.push(tasks);
+      const shorter = measure();
+      if (shorter) return shorter;
+    }
   }
-  let preview: ComposeOutcome;
-  do {
-    preview = measure(null, points.join("") + "…" + link, points.length);
-    if (preview.kind === "fits") return preview;
-    // Leave room for the pointer even with a large role table or state path.
-    points.length = Math.floor(points.length / 2);
-  } while (points.length);
-  return preview;
+  if (fullHeader) {
+    const pointer = "Predecessor instructions" + link(fullHeader);
+    if (byteLength(pointer) < byteLength(instructions)) {
+      files.push(fullHeader);
+      if (compactHeader && !longNote) {
+        instructions = [...compactHeader.map(normalizeMarkers), pointer].join("\n\n");
+        const shorter = measure();
+        if (shorter) return shorter;
+      }
+      instructions = pointer;
+      const shorter = measure();
+      if (shorter) return shorter;
+    }
+  }
+  if (roleTable) {
+    files.push(roleTable);
+    roleTable = ORCHESTRATOR_ROLE_TABLE_HEADING + link(roleTable);
+    const shorter = measure();
+    if (shorter) return shorter;
+  }
+
+  // Even the links or the directives added to bespoke mandates may overflow.
+  // One file carries the complete delivery and the caller's verbatim notes.
+  const bytes = byteLength(core);
+  if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
+  const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
+    fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
+  const mandate = [core, HANDOFF_HEADING,
+    "Read the complete mandate, rules and handoff before acting." + link(complete)].join("\n\n");
+  const linkedBytes = input.linkedBytes ?? byteLength;
+  const linkedRotation = linkedBytes(mandate) <= budget ? "with-core" : "link-only";
+  return { kind: "fits", mandate, linkedRotation, roleTable: null, files: [complete],
+    bytes: linkedBytes(linkedRotationText(mandate, linkedRotation)),
+    historyDropped: !!history, notesTruncatedTo: notes ? 0 : null };
 }
 
 /** Normalize and bound a digest body, so the history section costs the same
@@ -302,9 +381,9 @@ export function fallbackHistory(priorHistory: string | null, priorHandoffs: stri
  * scaffold and a blank line before asserting the envelope; existing-mode
  * delivery asserts the delivered text alone.
  */
-export function launchOverheadBytes(mode: "spawn" | "existing", roleParams: unknown): number {
+export function launchOverheadBytes(mode: "spawn" | "existing", roleParams: unknown, project = "", name: "orchestrator" | "legatus" = "orchestrator"): number {
   if (mode === "existing") return 0;
-  const role = resolveSpawnRole({ role: "orchestrator", roleParams: roleParams ?? { mode: "standard" } });
+  const role = resolveSpawnRole({ role: name, project, roleParams: roleParams ?? (name === "legatus" ? {} : { mode: "standard" }) });
   if (!role.ok || !role.value) return 0;
   return byteLength(role.value.scaffold) + 2;
 }
@@ -320,8 +399,12 @@ export type MandatePreflight =
  * one that fails never becomes a pending intent.
  */
 export function mandatePreflight(mandate: string, mode: "spawn" | "existing", roleParams: unknown, project = ""): MandatePreflight {
-  const overhead = launchOverheadBytes(mode, roleParams);
+  const overhead = launchOverheadBytes(mode, roleParams, project);
   const bytes = byteLength(orchestratorMandateForDelivery(mandate, loadRoleDefinitionsOrDefaults(project)));
+  return deliveryPreflight(bytes, overhead);
+}
+
+export function deliveryPreflight(bytes: number, overhead: number): MandatePreflight {
   const excess = bytes + overhead - MAX_STRUCTURED_TEXT_BYTES;
   return excess > 0
     ? { ok: false, bytes, overhead, bound: MAX_STRUCTURED_TEXT_BYTES, excess }
@@ -329,9 +412,9 @@ export function mandatePreflight(mandate: string, mode: "spawn" | "existing", ro
 }
 
 /** The actionable 413 body: what it measured, against what, and by how much. */
-export function mandateTooLargeBody(refusal: Extract<MandatePreflight, { ok: false }>): Record<string, unknown> {
+export function mandateTooLargeBody(refusal: Extract<MandatePreflight, { ok: false }>, part = "mandate"): Record<string, unknown> {
   return {
-    error: `mandate is too large to deliver: ${refusal.bytes} bytes of mandate plus ${refusal.overhead} bytes of launch overhead exceeds the ${refusal.bound}-byte structured envelope by ${refusal.excess} bytes; shorten the mandate by at least ${refusal.excess} bytes`,
+    error: `${part} is too large to deliver: ${refusal.bytes} bytes of mandate plus ${refusal.overhead} bytes of launch overhead exceeds the ${refusal.bound}-byte structured envelope by ${refusal.excess} bytes; shorten the ${part} by at least ${refusal.excess} bytes`,
     code: "mandate_too_large",
     bytes: refusal.bytes,
     overhead: refusal.overhead,

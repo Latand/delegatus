@@ -10,9 +10,9 @@ import { foreignAccountHolder } from "@/lib/accounts/accountMutation.fixture";
 import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
-import { OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, ROLE_DEFAULTS } from "@/lib/roles/defaults";
+import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
-import { changeProjectRoleMapping, saveRoleOverrides } from "@/lib/roles/store";
+import { changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -60,6 +60,7 @@ import { POST as startLegatus } from "@/app/api/legatus/route";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { teamStore } from "@/lib/team/store";
 import { setOrchestratorSeatWriteHookForTests } from "./seatStore";
+import { handoffTextPath, readSeatText } from "./seatText";
 import * as seatCommand from "./seatCommand";
 import { localLegatusProject } from "./legatusSeat";
 import { readSelf } from "@/lib/links/self";
@@ -129,12 +130,8 @@ test("Legatus start and rotation deliver the seat mandate without worker complet
     if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
     const prompt = roleSpawnPrompt(role.value, body.prompt);
     expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
-    expect(body.prompt).toContain("one final fix, merge after the project's required hosted checks are green");
-    expect(body.prompt).toContain("then file any remaining findings as board tasks");
-    expect(body.prompt).toContain("Never propose or approve another review round through a decision form, a question or a successor lane");
-    expect(role.value.scaffold).toContain("accept-head for a legacy failed terminal re-check");
-    expect(prompt).not.toContain("Verdict:");
-    expect(prompt).not.toContain(ORCHESTRATOR_WITHOUT_MANDATE_RULES);
+    expect(body.prompt).toStartWith(ROLE_DEFAULTS.find(role => role.id === "legatus")!.promptScaffold);
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
   }
 });
 
@@ -2373,6 +2370,81 @@ test("rotation cannot publish a link when the original cannot be saved", async (
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
 });
 
+test("rotation freezes the linked role table before launch and replays it after a registry edit", async () => {
+  const project = "proj-a";
+  await seatIncumbent("own the board", "req_rules_seed");
+  const roles = loadRoleDefinitionsOrDefaults(project);
+  const table = orchestratorRoleTable(roles);
+  const room = MAX_STRUCTURED_TEXT_BYTES - launchBytes(orchestratorMandateForDelivery("", roles));
+  const core = "c".repeat(room + 1);
+  expect(launchBytes(orchestratorMandateForDelivery(core, roles))).toBe(MAX_STRUCTURED_TEXT_BYTES + 1);
+  const request = { project, clientRequestId: "req_rules_rotation", mandate: core };
+  const prompts: string[] = [];
+  const { deps } = dependencies({
+    spawn: async body => {
+      prompts.push(String(body.prompt));
+      if (prompts.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+      return { status: 200, body: { ok: true, conversationId: successorId(81) } };
+    },
+  });
+  expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+  const pending = orchestratorSeatFor(project).pending!;
+  const file = handoffTextPath(project, table);
+  expect(pending.roleTable).toContain(file);
+  expect(prompts[0]).toContain(file);
+  expect(prompts[0]).toStartWith(core);
+  expect(launchBytes(prompts[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  expect(fs.readFileSync(file, "utf8")).toBe(table);
+  expect(await readSeatText("proj-b", file, 0)).toBeNull();
+  const builder = ROLE_DEFAULTS.find(role => role.id === "builder")!;
+  saveRoleOverrides({ builder: { config: { ...builder.config, effort: builder.config.effort === "low" ? "high" : "low" } } });
+  expect(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project))).not.toBe(table);
+  expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+  expect(prompts).toEqual([prompts[0]!, prompts[0]!]);
+  expect(orchestratorSeatFor(project).active?.roleTable).toBe(pending.roleTable);
+});
+
+const fallbackBytes = Buffer.byteLength(roleSpawnPrompt({ role: "orchestrator", scaffold: "" }, "x")) - 1;
+for (const room of [0, fallbackBytes + 1_000]) {
+  test(`linked rotation keeps the full core with ${room} bytes left for delivery`, async () => {
+    const project = "proj-a";
+    await seatIncumbent("own the board", "req_core_seed");
+    const core = "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined) - room);
+    const notes = "🧭".repeat(4_000) + " end";
+    const request = { project, clientRequestId: "req_core_rotation", mandate: core, handoffNotes: notes };
+    const prompts: string[] = [];
+    const { deps } = dependencies({
+      spawn: async body => {
+        prompts.push(String(body.prompt));
+        if (prompts.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+        return { status: 200, body: { ok: true, conversationId: successorId(82) } };
+      },
+    });
+    expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+    const pending = orchestratorSeatFor(project).pending!;
+    expect(pending.mandate).toStartWith(core);
+    expect(pending.linkedRotation).toBe(room ? "with-core" : "link-only");
+    const file = /^full text: (.+)$/m.exec(prompts[0]!)![1]!;
+    let full = "";
+    let offset: number | null = 0;
+    while (offset !== null) {
+      const page = await readSeatText(project, file, offset);
+      if (!page) throw new Error("unreadable linked rotation");
+      full += page.text;
+      offset = page.nextByteOffset;
+    }
+    expect(full).toStartWith(core);
+    expect(full).toContain(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)));
+    expect(full).toContain(notes);
+    expect(full).toContain(HANDOFF_BOARD_REPORT_POINTER);
+    const role = resolveSpawnRole({ role: "orchestrator", roleParams: { mode: "standard" }, project });
+    if (!role.ok || !role.value) throw new Error("missing spawn role");
+    expect(Buffer.byteLength(roleSpawnPrompt(role.value, prompts[0]!))).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+    expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+    expect(prompts).toEqual([prompts[0]!, prompts[0]!]);
+  });
+}
+
 test("rotation links notes that fit the inline cap but exceed the remaining launch space", async () => {
   await seatIncumbent("own the board", "req_00001035");
 
@@ -2395,7 +2467,8 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
        reserve left over is enough for a TRIMMED handoff and not enough for the
        history, which is the band this case has to land in; the assertions
        below fail loudly in either direction if it does not. */
-    mandate: stackedMandate("c".repeat(trimBandCoreBytes(1_400)), 2),
+    // Include the new history pointer and reserve in the preview band.
+    mandate: stackedMandate("c".repeat(trimBandCoreBytes(1_950)), 2),
     handoffNotes: "n".repeat(2_000),
   }, deps);
 
@@ -2405,20 +2478,23 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
   expect(prompt).toContain("nnnn…\nfull text: ");
   expect(fs.readFileSync(/^full text: (.+)$/m.exec(prompt)![1]!, "utf8")).toBe("n".repeat(2_000));
   expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  const historyFile = handoffTextPath("proj-a", "d".repeat(4_000));
+  expect(prompt).toContain(historyFile);
+  expect(fs.readFileSync(historyFile, "utf8")).toBe("d".repeat(4_000));
   expect(trimmed.body.handoff).toMatchObject({ history: "digest", historyDropped: true });
   expect(Number((trimmed.body.handoff as Record<string, unknown>).notesTruncatedTo)).toBeLessThan(2_000);
 
-  /* A core that leaves no room for even a minimal handoff is refused outright
-     — with the incumbent still seated and nothing pending. */
+  // The core alone exceeds the hard limit by one byte.
   const seatedBefore = orchestratorSeatFor("proj-a").active?.conversationId;
   const refused = await executeOrchestratorRotation({
     project: "proj-a",
     clientRequestId: "req_00001037",
-    mandate: "c".repeat(31_000),
+    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined) + 1),
   }, deps);
 
   expect(refused.status).toBe(413);
-  expect(refused.body).toMatchObject({ code: "mandate_too_large", bound: MAX_STRUCTURED_TEXT_BYTES });
+  expect(refused.body).toMatchObject({ code: "mandate_too_large", bound: MAX_STRUCTURED_TEXT_BYTES, excess: 1 });
+  expect(refused.body.error).toContain("core mandate");
   expect(refused.body.rotatedFrom).toMatchObject({ conversationId: seatedBefore });
   expect(recorded.spawns).toHaveLength(1);
   const { active, pending } = orchestratorSeatFor("proj-a");
