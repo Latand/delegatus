@@ -50,6 +50,9 @@ export type MessageItem = Base & {
   waiting?: true;
   /** `at` is this browser's clock: no record of the message is here yet. */
   browserTime?: true;
+  /** What the clock on the row says, when `at` does not know it: `at` also
+      orders the row among the calls, and this never does. */
+  sentAt?: number | null;
 };
 
 export type AnswerItem = Base & {

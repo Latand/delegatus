@@ -45,7 +45,7 @@ function Elapsed({ since, label }: { since: number; label: string }) {
 }
 
 export type LiveFile = Parameters<typeof turnIsRunning>[0] & Parameters<typeof workingSince>[0]
-  & Partial<Pick<FileEntry, "mtime" | "pendingQuestion" | "waitingInput" | "rateLimit" | "proc" | "agentActivity" | "lastTurn" | "engine" | "path" | "spawn">>;
+  & Partial<Pick<FileEntry, "mtime" | "pendingQuestion" | "waitingInput" | "rateLimit" | "proc" | "agentActivity" | "lastTurn" | "engine" | "path" | "spawn" | "cloudAttempt">>;
 
 function waitingSince(file: LiveFile): number | null {
   if (file.pendingQuestion) {
@@ -76,7 +76,10 @@ export function LivePoint({ file, running, step, ended }: { file: LiveFile; runn
     : state === "silent" ? t("conversation.live.silent", { n: Math.floor((activity?.idleForMs ?? 0) / 60_000) })
     : t(`conversation.live.${state}`);
   const took = file.lastTurn?.endedAt ? file.lastTurn.endedAt - file.lastTurn.startedAt : null;
-  const account = file.path ? file.spawn?.accountId ?? accountIdFromPath(file.path) : null;
+  /* A cloud attempt's path names no account and it runs on no computer of
+     ours: its record says which account it was sent from, or nothing does. */
+  const cloud = file.cloudAttempt;
+  const account = cloud ? cloud.accountId : file.path ? file.spawn?.accountId ?? accountIdFromPath(file.path) : null;
   const pressable = running ? turnSince !== null : took !== null && took >= 1000;
   const words = (
     <>
@@ -94,7 +97,7 @@ export function LivePoint({ file, running, step, ended }: { file: LiveFile; runn
         <div className="tl-status-more" data-status-more="">
           {running ? <span><TurnLength since={turnSince!} /></span>
             : <span>{t("conversation.live.tookTurn", { d: spellDuration(took!, locale, t) })}</span>}
-          {account ? <Where engine={file.engine === "codex" ? "codex" : "claude"} account={account} /> : null}
+          {account ? <Where engine={file.engine === "codex" ? "codex" : "claude"} account={account} cloud={Boolean(cloud)} /> : null}
         </div>
       ) : null}
     </Point>
@@ -108,7 +111,7 @@ function TurnLength({ since }: { since: number }) {
 }
 
 /** The account the agent works on, by the name every other surface gives it. */
-function Where({ engine, account }: { engine: "claude" | "codex"; account: string }) {
+function Where({ engine, account, cloud }: { engine: "claude" | "codex"; account: string; cloud: boolean }) {
   const { t } = useLocale();
-  return <span data-status-where="">{t("conversation.live.where", { account: useAccountName(engine)(account) })}</span>;
+  return <span data-status-where="">{t(cloud ? "conversation.live.whereCloud" : "conversation.live.where", { account: useAccountName(engine)(account) })}</span>;
 }

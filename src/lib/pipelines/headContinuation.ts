@@ -1,4 +1,5 @@
-import type { Pipeline, PipelinePublicationResult, PipelineStageAttempt } from "./types";
+import { latestOperationalStageAttempt } from "./attemptSelection";
+import type { Pipeline, PipelinePublicationResult, PipelineStage, PipelineStageAttempt } from "./types";
 
 /* A failed stage's clean head can be published as the start of a Cloud retry
    (docs/design/cloud-stage-runtime.md, "Continuing a stage that ended
@@ -44,10 +45,51 @@ export function unacceptedPublishedHeads(pipeline: Pipeline): string[] {
     .flatMap((item) => item.parentSha === pipeline.lastPassedCommit ? [item.sha] : []);
 }
 
+export function terminalCloudResultRejected(attempt: PipelineStageAttempt): boolean {
+  const cloud = attempt.cloud;
+  return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;
+}
+
+/** The attempt still owns Cloud execution custody: a known task that has not
+ * been collected, given up or confirmed failed, or a submission that may have
+ * started one. Shared by retry-stage, which resumes that execution instead of
+ * paying for another, and by the publication of a failed stage's head. */
+export function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
+  const cloud = attempt.cloud;
+  if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;
+  if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return false;
+  return !!cloud.taskId || cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
+    || cloud.submissionUnresolved === undefined && !!(cloud.accountId || attempt.accountId));
+}
+
+export function continuesFailedHead(stage: PipelineStage): boolean {
+  return stage.kind === "run" && stage.effectiveRole.access === "read-write";
+}
+
+/** The parked stage attempt whose committed head can be published as the
+    start of a cloud retry. Only a read-write stage that did not pass
+    qualifies: a pass (or a head already accepted for review) takes the
+    passed-stage routes, a read-only stage can only settle on the accepted
+    head, and nothing here changes `lastPassedCommit` or the verdict. An
+    attempt that still owns its Cloud execution does not qualify: that task is
+    bound to the head it started from, so a moved remote branch would leave its
+    result impossible to collect. */
+export function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
+  const stage = pipeline.stages.find(item => item.id === pipeline.cursor?.stageId);
+  const attempt = stage ? latestOperationalStageAttempt(pipeline, stage.id) : null;
+  if (!stage || !attempt || pipeline.state !== "needs_decision" || !pipeline.delivery) return null;
+  if (pipeline.cursor?.state === "committing") return null;
+  if (!continuesFailedHead(stage) || attempt.effectiveRole.access !== "read-write") return null;
+  if (attempt.state !== "failed" && attempt.state !== "needs_decision") return null;
+  if (attempt.verdict?.status === "pass" || attempt.acceptedForReview === true) return null;
+  if (ownsCloudExecution(attempt)) return null;
+  return attempt;
+}
+
 /** The attempt the lane is parked on, when `sha` is the head published for it. */
-function continuationAttempt(pipeline: Pipeline, sha: string): PipelineStageAttempt | null {
+export function continuationAttempt(pipeline: Pipeline, sha: string): PipelineStageAttempt | null {
   if (pipeline.state !== "needs_decision") return null;
-  const attempt = pipeline.runs.find((run) => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
+  const attempt = pipeline.cursor && latestOperationalStageAttempt(pipeline, pipeline.cursor.stageId);
   return attempt?.headContinuation?.sha === sha && attempt.headContinuation.parentSha === pipeline.lastPassedCommit ? attempt : null;
 }
 

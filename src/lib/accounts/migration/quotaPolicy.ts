@@ -86,6 +86,16 @@ export function quotaWindowTime(window: LimitWindow, observedAt: number): number
   return window.observedAt == null ? observedAt : Math.round(window.observedAt * 1_000);
 }
 
+/** Whether a window's reading no longer describes it: the reading is older than
+    five minutes, or its named reset passed since it was taken. A reading taken
+    after that reset is current, whatever reset it still names. */
+export function quotaWindowExpired(window: LimitWindow | null | undefined, now: number, observedAt: number): boolean {
+  if (!window) return false;
+  const readAt = quotaWindowTime(window, observedAt);
+  return now - readAt > AUTO_BALANCE_FRESH_MS
+    || (window.resetsAt != null && window.resetsAt * 1_000 <= now && readAt <= window.resetsAt * 1_000);
+}
+
 /** A retained Codex window keeps its age and source even after another window updates. */
 export function codexWindowsAreLive(limits: EngineLimits | null, observedAt: number, now: number): boolean {
   return [limits?.session, limits?.weekly].every(window => {
@@ -109,6 +119,8 @@ export function effectiveRemaining(observation: QuotaObservation, now = Date.now
     .filter((entry): entry is { window: QuotaWindowKey; value: LimitWindow } => entry.value !== null && entry.value !== undefined);
   if (reportedWindows.some(({ value }) => !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100 ||
     (value.resetsAt !== null && (!Number.isSafeInteger(value.resetsAt) || value.resetsAt < 0)))) return reached ? { window: "session", percent: 0 } : null;
+  if ((observation.engine === "codex" || observation.engine === "claude")
+    && reportedWindows.some(({ value }) => quotaWindowExpired(value, now, observation.observedAt))) return reached ? { window: "session", percent: 0 } : null;
   const windows = reportedWindows;
   if (!windows.length) return reached ? { window: "session", percent: 0 } : null;
   return windows.map(({ window, value }) => ({ window, percent: reached ? 0 : 100 - value.usedPercent }))

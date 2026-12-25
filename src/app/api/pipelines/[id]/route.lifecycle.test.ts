@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,13 @@ import { NextRequest } from "next/server";
 const previousStateDir = process.env.LLV_STATE_DIR;
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-lifecycle-http-"));
 process.env.LLV_STATE_DIR = path.join(sandbox, "state");
+// The lane's worktree goes beside its repository, so the parent must be writable
+// wherever this checkout itself lies.
+const repoDir = path.join(sandbox, "repo");
+fs.mkdirSync(repoDir);
+const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...args], { cwd: repoDir, stdio: "ignore" });
+git("init", "-b", "main");
+git("commit", "--allow-empty", "-m", "base");
 
 // Exercise the real engine and validator: a mocked patch cannot expose #1789.
 const { createPipelineFromRequest } = await import("@/lib/pipelines/engine");
@@ -21,7 +29,7 @@ afterAll(() => {
 
 test.each(["close", "delete", "DELETE"] as const)("HTTP %s discards a stageless draft and retains a valid record", async (action) => {
   const created = await createPipelineFromRequest({
-    task: `Discard stageless draft via ${action}`, repoDir: process.cwd(), autoStart: false, stages: [],
+    task: `Discard stageless draft via ${action}`, repoDir, autoStart: false, stages: [],
   }, undefined, { allowOperatorDraftWithoutLineage: true });
   expect(created.error).toBeUndefined();
   const draft = created.pipeline!;

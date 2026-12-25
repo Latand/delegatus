@@ -1903,8 +1903,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     ...(verdict.kind === "wake" && verdict.reasons.some(reason => reason.kind === "autonomy-ended") ? { autonomySummaryFor: pendingAutonomyReports(input.settings, input.now)[0]?.startedAt } : {}),
     bridgeReports: input.reports?.bridgeReports === true,
     reportCoverage: input.reports ? { ...input.reports, acknowledgedOutcomeKeys: input.state.reportsAcknowledged } : undefined,
-    reportRequest: !urgent && renderedVerdict.kind === "wake" && !renderedVerdict.catchUp
-      ? seatTickReportRequest(input, input.state, renderedVerdict.items) : undefined,
+    reportRequest: !urgent && verdict.kind === "wake" && !verdict.catchUp
+      ? seatTickReportRequest(input, input.state, verdict.items) : undefined,
     priorReportKeys: input.state.reportsOwed?.map(entry => entry.key),
     frozenText: text,
   });

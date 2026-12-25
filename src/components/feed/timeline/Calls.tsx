@@ -33,20 +33,22 @@ const attributes = (call: CallItem) => ({
     stand under their block's own line, right of the rail. */
 function CallRow({ call, open, nested = false, within }: { call: CallItem; open: boolean; nested?: boolean; within?: readonly CallItem[] }) {
   const { t, locale } = useLocale();
-  const { toggle } = useTimeline();
+  const { toggle, stale } = useTimeline();
   if (call.state === "failed") return <FailedRow call={call} open={open} nested={nested} within={within} />;
   const title = callTitle(call, t);
   const wakes = wakeAt(call);
+  const unsettled = Boolean(stale) && call.state === "running";
   const state = wakes !== null ? t("conversation.call.wakeAt", { time: fmtWakeClock(wakes, locale) })
+    : unsettled ? t("feed.wasRunning")
     : call.state === "running" || call.state === "done" ? "" : t(`conversation.state.${call.state}`);
   return (
-    <Point tone={nested ? "small" : TONES[call.state]} data-nested={nested ? "" : undefined} {...attributes(call)}>
+    <Point tone={nested ? "small" : unsettled ? "done" : TONES[call.state]} data-nested={nested ? "" : undefined} {...attributes(call)}>
       <button type="button" className="tl-line" aria-expanded={open} title={state ? `${title} · ${state}` : title}
         onClick={() => toggle([detailKey(call), ...(open ? [] : (within ?? []).map(blockKey))], !open)}>
         <span className={open ? "tl-whole" : "tl-cut"} data-call-title="">{title}</span>
         {/* Whole at every width: the title gives way first. */}
         {state ? <span className="tl-elapsed tl-after" data-call-outcome="">· {state}</span> : null}
-        {call.state === "running" ? <span className="sr-only">{t("conversation.state.running")}</span> : null}
+        {call.state === "running" && !unsettled ? <span className="sr-only">{t("conversation.state.running")}</span> : null}
         <Figures durationMs={call.durationMs} context={call.context} />
       </button>
       {open ? <CallDetailView item={call} /> : null}
@@ -131,13 +133,14 @@ function agentHref(agent: AgentLink | undefined, { ids, native, loaded }: Conver
 /** An agent this conversation started, or wrote to: one visible link to it. */
 function AgentRow({ call, open }: { call: CallItem; open: boolean }) {
   const { t } = useLocale();
-  const { toggle } = useTimeline();
+  const { toggle, stale } = useTimeline();
   const available = useAvailability();
   const agent = call.agents[0];
   const href = agentHref(agent, available);
   const title = callTitle(call, t);
   const failed = call.state === "failed";
-  const starting = !href && !failed && agent?.creates === true && call.state !== "unknown" && call.state !== "cancelled";
+  const unsettled = Boolean(stale) && call.state === "running";
+  const starting = !href && !failed && !unsettled && agent?.creates === true && call.state !== "unknown" && call.state !== "cancelled";
   const flip = () => toggle([detailKey(call)], !open);
   const at = title.indexOf(": ");
   const words = failed && call.cause ? `${title}: ${call.cause}` : title;
@@ -154,6 +157,7 @@ function AgentRow({ call, open }: { call: CallItem; open: boolean }) {
           <button type="button" className={`tl-line${failed ? " tl-failed" : ""}`} aria-expanded={open} title={words} onClick={flip} data-agent-pending={starting ? "" : undefined}>
             <span className={open ? "tl-whole" : "tl-cut"} data-call-title="">{words}</span>
             {starting ? <span className="tl-elapsed">{t("conversation.agent.starting")}</span> : null}
+            {unsettled ? <span className="tl-elapsed" data-call-outcome="">{t("feed.wasRunning")}</span> : null}
           </button>
         )}
         <button type="button" className="tl-icon" aria-expanded={open} aria-label={t("conversation.agent.details")} title={t("conversation.agent.details")} onClick={flip}><ChevronRight className="tl-chevron" aria-hidden /></button>
