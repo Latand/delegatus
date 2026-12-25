@@ -10,7 +10,8 @@ import { attachmentMegabytes, MAX_INBOX_FILE_BYTES, STREAM_INBOX_FILE_BYTES } fr
 import { setLocale, translate } from "@/lib/i18n";
 import { failingUploads } from "@/test-helpers/composerUploads";
 
-import { ImagePreviewStrip, useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
+import { WaitingPictures } from "./composer/WaitingPictures";
+import { useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
 
 const dom = new Window({ url: "http://localhost/" });
 const G = globalThis as Record<string, unknown>;
@@ -87,7 +88,7 @@ function Harness({ acceptFiles = false }: { acceptFiles?: boolean }) {
   const attachments = useImageAttachments({ acceptFiles, onError: (message) => captured.errors.push(message) });
   /* eslint-disable-next-line react-hooks/immutability -- test harness exposing the hook return for assertions */
   captured.api = attachments;
-  return <ImagePreviewStrip attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
+  return <WaitingPictures phone attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
 }
 
 function file(name: string): File {
@@ -148,8 +149,7 @@ test("a large recording shows progress, retains failure for retry, and submits o
     await waitFor(() => api().hasError);
     expect(statusesOf()).toEqual(["error"]);
     expect(api().files).toEqual([]);
-    expect(dom.document.querySelector('[role="status"]')?.getAttribute("aria-label")).toContain("retry");
-    /* In words beside the tile as well, where a phone can read them. */
+    /* In words, where a phone can read them. */
     expect(dom.document.querySelector('[data-testid="attachment-errors"]')?.textContent)
       .toBe("recording.ogg: Upload failed. Check the connection and retry.");
     flushSync(() => api().retry(api().attachments[0]!.id));
@@ -286,7 +286,7 @@ test("one failed read errors alone and blocks send until removed or retried; sib
   expect(api().images.map((image) => image.base64)).toEqual(["Z29vZA=="]);
   /* Retry re-reads only the failed slot; the good sibling is untouched. */
   flushSync(() => {
-    const retry = dom.document.querySelector('[data-status="error"] button[aria-label="Retry image 2"]') as unknown as HTMLButtonElement;
+    const retry = dom.document.querySelector('button[aria-label="Retry image 2"]') as unknown as HTMLButtonElement;
     retry.click();
   });
   expect(statusesOf()).toEqual(["ready", "reading"]);
@@ -312,31 +312,39 @@ test("removing a slot while it is still reading never resurrects it when the rea
   expect(api().images.map((image) => image.base64)).toEqual(["a2VlcA=="]);
 });
 
-test("clear-all appears at two or more slots and drops the whole tray", () => {
+test("clear-all stands beside the count and drops the whole tray", () => {
   mount();
-  flushSync(() => api().addFiles([file("one.png")]));
-  expect(dom.document.querySelector('button[aria-label="Remove all images"]')).toBeNull();
-  flushSync(() => api().addFiles([file("two.png")]));
+  flushSync(() => api().addFiles([file("one.png"), file("two.png")]));
   const clear = dom.document.querySelector('button[aria-label="Remove all images"]') as HTMLButtonElement | null;
   expect(clear).not.toBeNull();
   flushSync(() => clear!.click());
   expect(tiles()).toHaveLength(0);
 });
 
-test("the mobile tray is a bounded horizontal scroller that never widens the document", () => {
+test("a waiting picture carries its number and no control; it is removed in the viewer it opens", async () => {
   mount();
-  flushSync(() => api().addFiles([file("a.png"), file("b.png")]));
-  const tray = dom.document.querySelector('[data-testid="attachment-tray"]') as unknown as HTMLElement;
-  const className = tray.getAttribute("class") ?? "";
-  expect(className).toContain("overflow-x-auto");
-  expect(className).toContain("overscroll-x-contain");
-  expect(className).toContain("min-w-0");
-  expect(className).toContain("max-w-full");
-  /* Each remove control is a 20 px badge on its tile's corner with a
-     persistent (non-hover) hit area of 18 + 20 + 6 = 44 px each way, its
-     insets counted from inside the 1 px border; the browser driver probes its
-     four corners. */
-  const remove = dom.document.querySelector('button[aria-label="Remove image 1"]') as unknown as HTMLElement;
-  const removeClass = remove.getAttribute("class") ?? "";
-  for (const token of ["h-5", "w-5", "-right-1.5", "-top-1.5", "before:-top-[7px]", "before:-right-[7px]", "before:-bottom-[19px]", "before:-left-[19px]"]) expect(removeClass.split(" ")).toContain(token);
+  flushSync(() => api().addFiles([file("a.png"), file("b.png"), file("c.png")]));
+  for (const name of ["a.png", "b.png", "c.png"]) DeferredReader.take(name).resolve(`data:image/png;base64,${btoa(name)}`);
+  await waitFor(() => statusesOf().join() === "ready,ready,ready");
+  expect(tiles().map((tile) => tile.textContent)).toEqual(["1", "2", "3"]);
+  expect(tiles().some((tile) => tile.querySelector("button"))).toBe(false);
+
+  flushSync(() => (tiles()[1] as unknown as HTMLButtonElement).click());
+  const viewer = () => dom.document.querySelector(".viewer");
+  expect(viewer()!.querySelector(".viewer-at")!.textContent).toBe("2 / 3");
+  flushSync(() => (viewer()!.querySelector("[data-viewer-remove]") as unknown as HTMLButtonElement).click());
+  expect(api().attachments.map((attachment) => attachment.name)).toEqual(["a.png", "c.png"]);
+  expect(viewer()!.querySelector(".viewer-at")!.textContent).toBe("2 / 2");
+});
+
+test("a picture that could not be read opens nothing and is not among the viewer's", async () => {
+  mount();
+  flushSync(() => api().addFiles([file("bad.png"), file("good.png")]));
+  DeferredReader.take("bad.png").reject("broken image");
+  DeferredReader.take("good.png").resolve("data:image/png;base64,Z29vZA==");
+  await waitFor(() => statusesOf().join() === "error,ready");
+  expect((tiles()[0] as unknown as HTMLButtonElement).disabled).toBe(true);
+  flushSync(() => (tiles()[1] as unknown as HTMLButtonElement).click());
+  expect(dom.document.querySelectorAll(".viewer img")).toHaveLength(1);
+  expect(dom.document.querySelector('[data-testid="attachment-errors"]')!.textContent).toContain("1. ");
 });

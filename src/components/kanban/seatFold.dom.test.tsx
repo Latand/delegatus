@@ -949,12 +949,12 @@ test("the retired seat's banner and the feed's seat speaker follow whose seat it
   const { SeatSpeakerLine } = await import("@/components/conversation/DeputyBlock");
   const { ConversationRoleScope } = await import("@/components/brand/RoleAvatar");
   const retirement = { successorConversationId: "conversation_next", pending: false };
-  const legatus = mountNode(<><RetiredOrchestratorBanner project={LEGATUS} retirement={retirement} /><ConversationRoleScope value="legatus"><SeatSpeakerLine /></ConversationRoleScope></>);
+  const legatus = mountNode(<><RetiredOrchestratorBanner project={LEGATUS} retirement={retirement} /><ConversationRoleScope value="legatus"><SeatSpeakerLine ask={null} /></ConversationRoleScope></>);
   expect(legatus.textContent).toContain("Previous Legatus");
   expect(legatus.textContent).toContain("Open current Legatus");
   expect(legatus.querySelector("[data-seat-speaker-name]")!.textContent).toBe("Legatus");
   expect(spoken()).not.toMatch(ORCHESTRATOR_WORD);
-  const project = mountNode(<><RetiredOrchestratorBanner project={PROJECT} retirement={retirement} /><ConversationRoleScope value="orchestrator"><SeatSpeakerLine /></ConversationRoleScope></>);
+  const project = mountNode(<><RetiredOrchestratorBanner project={PROJECT} retirement={retirement} /><ConversationRoleScope value="orchestrator"><SeatSpeakerLine ask={null} /></ConversationRoleScope></>);
   expect(project.textContent).toContain(translate("en", "retiredOrchestrator.title"));
   expect(project.querySelector("[data-seat-speaker-name]")!.textContent).toBe(translate("en", "roleCopy.orchestrator.name"));
 });

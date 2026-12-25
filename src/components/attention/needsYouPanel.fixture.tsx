@@ -100,7 +100,7 @@ import { ruleReports } from "@/lib/monitor/ruleReports";
 import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { BoardTask } from "@/lib/tasks/types";
 import { Viewer } from "@/components/Viewer";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { applyBoardMutations, type BoardMutationV1 } from "@/lib/board/mutations";
 import type { DismissalSubjectRequest } from "@/lib/attention/dismissalTypes";
@@ -1188,12 +1188,12 @@ try {
 if (!OVERVIEW && !location.hash) location.hash = `#p=${D}`;
 
 /* A message another conversation received, as its feed draws it. */
-const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), dir: "in" as const, peer, summary: "", text, internal: true });
+const received = (peer: string, text: string) => ({ kind: "tmsg" as const, ts: iso(3 * MIN), peer, summary: "", text, internal: true });
 function LegatusSurface({ surface }: { surface: string }) {
   if (surface === "feed") return (
     <main className="mx-auto flex max-w-3xl flex-col p-3" data-legatus-surface="feed">
-      <div data-from="legatus"><FeedItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
-      <div data-from="orchestrator"><FeedItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
+      <div data-from="legatus"><TimelineItem item={received("legatus", say("Перенеси нічний деплой на ранок: пам’ять вище цілі.", "Move the night deploy to the morning: memory is above the target."))} /></div>
+      <div data-from="orchestrator"><TimelineItem item={received("orchestrator", say("Лейн ліміту задач чекає на ваше ревʼю.", "The task limit lane waits on your review."))} /></div>
     </main>
   );
   const project = surface === "dock-project" ? D : LEGATUS_KEY;

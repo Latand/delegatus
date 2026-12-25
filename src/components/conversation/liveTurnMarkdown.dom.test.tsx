@@ -8,7 +8,9 @@ import { setLocale } from "@/lib/i18n";
 import type { RuntimeLiveTurnItem, RuntimeLiveTurnItemPhase } from "@/lib/runtime/liveTurn";
 import { advanceMdStream, createMdStream, mdBlocks, type MdStreamState } from "@/components/feed/markdown";
 
-import { LiveTurnRows } from "./LiveTurnRows";
+import { Timeline } from "@/components/feed/timeline/Timeline";
+
+const LiveTurnRows = ({ items }: { items: readonly RuntimeLiveTurnItem[] }) => <Timeline entries={[]} live={items} running />;
 
 /**
  * Issue #676: a live turn row must render markdown through the same grammar as
@@ -61,7 +63,7 @@ function paint(root: Root, node: ReactNode): void {
 }
 
 function liveRow(host: HTMLElement): HTMLElement {
-  const row = host.querySelector("[data-live-turn]");
+  const row = host.querySelector("[data-answer] [data-tts-body]");
   if (!row) throw new Error("no live turn row rendered");
   return row as HTMLElement;
 }
@@ -120,16 +122,15 @@ test("a table's first row waits for the separator that decides the header", () =
   expect(row.textContent).toContain("| ---");
 });
 
-test("a half-written table row stays readable text below the rows that closed", () => {
+test("a half-written table row stands in its table with the cells it has", () => {
   const { host, root } = mount();
   const partial = "Here it is:\n\n| col | val |\n| --- | --- |\n| a | 1";
   stream(root, partial, 9);
   const row = liveRow(host);
   const streamingTable = row.querySelector("table");
   expect(streamingTable!.querySelector("th")?.textContent).toBe("col");
-  expect(streamingTable!.querySelectorAll("tbody tr")).toHaveLength(0);
-  expect(row.textContent).toContain("| a | 1");
-  expect(row.textContent).not.toContain("| col | val |");
+  expect([...streamingTable!.querySelectorAll("tbody td")].map((cell) => cell.textContent)).toEqual(["a", "1"]);
+  expect(row.textContent).not.toContain("|");
 
   paint(root, <LiveTurnRows items={[item(`${partial} |\n\ndone`, "streaming")]} />);
   const table = liveRow(host).querySelector("table");
@@ -160,7 +161,7 @@ test("a message that ends on its closing fence renders the block right away", ()
   expect(liveRow(host).querySelector("pre")?.textContent).toBe("const x = 1;");
   expect(liveRow(host).textContent).not.toContain("```");
 
-  /* Settling it changes nothing but the caret. */
+  /* Settling it changes nothing. */
   paint(root, <LiveTurnRows items={[item(ends, "awaiting-echo")]} />);
   expect(liveRow(host).innerHTML).toBe(settledHtml(ends));
 
@@ -194,27 +195,26 @@ test("an unterminated bold run stays literal until its closer arrives", () => {
   expect(liveRow(host).querySelector("b")?.textContent).toBe("bold");
 });
 
-test("the streaming caret and the omission notices survive the markdown pass", () => {
+test("the omission notices survive the markdown pass", () => {
   const { host, root } = mount();
   paint(
     root,
     <LiveTurnRows
       items={[
-        item("| col |\n| --- |\n| a |\n\nEarlier **items** folded.", "streaming", { omittedItems: 3, omittedChars: 40 }),
+        item("", "awaiting-echo", { itemId: "earlier", omittedItems: 3 }),
+        item("| col |\n| --- |\n| a |\n\nEarlier **items** folded.", "streaming", { omittedChars: 40 }),
       ]}
     />,
   );
   const row = liveRow(host);
-  /* The items the projection folded away are the overlay's collapsed count,
-     one quiet line above the tail — never a notice inside a row (#1959). */
-  expect(row.querySelector("[data-live-turn-omitted-items]")).toBeNull();
-  expect(host.querySelector("[data-live-turn-earlier]")?.getAttribute("data-live-turn-earlier")).toBe("3");
-  expect(row.querySelector(".animate-pulse")).not.toBeNull();
+  /* The items the projection folded away are one quiet line of their own,
+     never a notice inside the answer (#1959). */
+  expect([...host.querySelectorAll("[data-notice='earlier']")].map((line) => line.textContent)).toEqual([expect.stringContaining("3")]);
   expect(row.querySelector("table")).not.toBeNull();
   expect(row.querySelector("b")?.textContent).toBe("items");
 
   paint(root, <LiveTurnRows items={[item("Only chars dropped.", "streaming", { omittedChars: 12 })]} />);
-  expect(liveRow(host).querySelector("[data-live-turn-omitted-chars]")?.textContent).toContain("12");
+  expect(host.querySelector("[data-live-turn-omitted-chars]")?.textContent).toContain("12");
 });
 
 test("a completed item that rewrites its draft is re-rendered from scratch", () => {

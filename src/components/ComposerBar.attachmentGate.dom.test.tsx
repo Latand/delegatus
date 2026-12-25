@@ -61,7 +61,6 @@ function Harness() {
       leftSlot={null}
       sendLabelIdle="Send"
       sendLabelRecording="Stop"
-      sendIdleClassName="bg-accent"
     />
   );
 }

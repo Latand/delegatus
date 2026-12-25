@@ -20,6 +20,8 @@
 # production
 /build
 /dist
+# The diagram render frame's renderer, built by scripts/build-diagram-frame.ts
+/public/diagram-frame/
 
 # misc
 .DS_Store

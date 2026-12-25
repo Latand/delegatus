@@ -1,0 +1,3 @@
+/* The product stylesheet for the visual components' evidence fixture. This
+   directory is under src/, which globals.css already scans for utilities. */
+@import "../../../../app/globals.css";

@@ -10,15 +10,10 @@ function tool(over: Partial<ToolEvent> & { id: string }): ToolEvent {
     ts: null,
     srcCall: 0,
     family: "other",
-    icon: "note",
     tool: "Bash",
-    summary: "ls",
-    chips: [],
     status: "run",
-    statusLabel: "running",
     outputPreview: "",
     outputTruncated: false,
-    open: false,
     ...over,
   } as ToolEvent;
 }
@@ -65,19 +60,6 @@ describe("a newly appended call ticks even when it arrives already settled", () 
     ]);
   });
 
-  test("a fast call folded into a command group still ticks", () => {
-    const scanner = createToolCueScanner("conv-1");
-    expect(scanner.scan([], 10)).toEqual([]);
-    const group = {
-      kind: "cmd-group" as const,
-      ids: ["fast-a"],
-      calls: [tool({ id: "fast-a", status: "ok", srcCall: 11 })],
-      t0: null,
-    } as FeedEntry["item"];
-    expect(scanner.scan([row(group)], 13)).toEqual([
-      { cue: "typing", eventId: "tool:conv-1:fast-a", pan: 0 },
-    ]);
-  });
 });
 
 describe("history is silent, wherever it comes from", () => {
@@ -186,19 +168,7 @@ describe("identities", () => {
   });
 });
 
-describe("folded command groups", () => {
-  test("a live call inside a collapsed run still ticks", () => {
-    const group = {
-      kind: "cmd-group" as const,
-      ids: ["a", "b"],
-      calls: [tool({ id: "a", status: "ok" }), tool({ id: "b", status: "run" })],
-      t0: null,
-    } as FeedEntry["item"];
-
-    expect(toolActivityCues([row(group)], "conv-1")).toEqual([
-      { cue: "typing", eventId: "tool:conv-1:b", pan: 0 },
-    ]);
-  });
+describe("other rows", () => {
 
   test("rows that are not tool activity are ignored", () => {
     const items = [

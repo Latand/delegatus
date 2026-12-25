@@ -130,6 +130,7 @@ import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "@/lib/agent/capabilityHeader";
 import { existingInternalServiceHeaders, INTERNAL_SERVICE_HEADER } from "@/lib/agent/callerClaims";
 import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
+import { readVisualCall } from "@/lib/visual/tool";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { currentMcpHttpCaller, resolveMcpCallerValue, runWithMcpCallerResolution } from "./callerContext";
 import { mcpPageCursorCaller } from "./pageCursors";
@@ -693,8 +694,10 @@ async function postViewerControl(
   if (pathname === "/api/projects/cloud-environments" && response.status === 409 && result.ok === false && result.conflict === true
     && (result.binding === null || objectRecord(result.binding))) {
     // CAS conflicts are answered domain results. Preserve the saved binding
-    // so the tool caller can read its revision and choose a new request.
-    return { conflict: true, binding: result.binding };
+    // so the tool caller can read its revision and choose a new request. With
+    // no override row the binding is null, and only overrideRevision and the
+    // reason tell the caller which revision the next request needs.
+    return { conflict: true, binding: result.binding, overrideRevision: result.overrideRevision, reason: result.reason };
   }
   if (deployment && result.code === "deploy_not_admitted" && response.status === 409) {
     throw new McpToolRefusal("Deployment was not admitted; this request key is permanently closed. A new key is permitted.", {
@@ -9541,6 +9544,13 @@ function resolveRemoteSeatMachine(machine: string, project: string, dependencies
   }
 }
 
+/** Checks a figure for its writer. The feed draws the call itself, so there is nothing to keep. */
+function showVisual(args: McpToolArgs): McpToolPayload {
+  const read = readVisualCall(args);
+  if (!read.ok) throw new McpToolRefusal(read.error, { code: "visual_invalid", retryable: false });
+  return { shown: read.visual.kind === "mermaid" ? "Shown. Its syntax is read when it is drawn." : "Shown." };
+}
+
 /** The Viewer binds this ordinary agent to one live owner request. */
 function ownerRelayCaller(dependencies: ViewerMcpDomainDependencies, project?: string): boolean {
   const caller = attributionOf(dependencies);
@@ -10641,6 +10651,7 @@ export function viewerMcpBindings(
     manage_settings: async (args, context) => manageSettingsTool(args, viewerControlForCall(controlDependencies, context)),
     legatus_changes: async (args, context) => legatusChangesTool(args, viewerControlForCall(controlDependencies, context)),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
+    show_visual: async (args) => showVisual(args),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),
     send_message_to_orchestrator: async (args, context) => {
       const attribution = attributionOf(domainDependencies);

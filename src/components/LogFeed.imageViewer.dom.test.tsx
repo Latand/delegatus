@@ -132,6 +132,14 @@ const position = () => viewer()!.querySelector("[data-lightbox-position]")?.text
 const step = (which: "previous" | "next") => viewer()!.querySelector<HTMLButtonElement>(`[data-lightbox-step=${which}]`);
 const thumb = (host: Element, src: string) => host.querySelector<HTMLImageElement>(`[data-log-feed-scroller] img[src="${src}"]`);
 
+/** Opens every folded block, then every call: a call's pictures stand with
+    its output. */
+function unfold(host: Element): void {
+  for (const closed of ['[data-block-line][aria-expanded="false"]', '[data-tool-row] .tl-line[aria-expanded="false"]']) {
+    for (const button of host.querySelectorAll<HTMLElement>(closed)) flushSync(() => button.click());
+  }
+}
+
 function fire(target: Element, event: Event): void {
   flushSync(() => target.dispatchEvent(event));
 }
@@ -184,10 +192,10 @@ test("arrows walk every picture of the conversation in feed order across the thr
   expect([position(), shown().getAttribute("src")]).toEqual(["6 / 6", FINAL]);
   expect(step("next")).toBeNull();
 
-  /* Each picture keeps the caption its own card gives it. */
+  /* Each picture keeps its own words for a screen reader. */
   press(document.body, "ArrowLeft");
   press(document.body, "ArrowLeft");
-  expect(viewer()!.textContent).toContain("shot-01.png");
+  expect(shown().getAttribute("alt")).toBe(viewer()!.getAttribute("aria-label"));
 
   press(document.body, "Escape");
   expect(isOpen()).toBe(false);
@@ -197,33 +205,31 @@ test("the edge buttons step like the arrows, and every move resets zoom and pan"
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, INBOX);
   expect(position()).toBe("4 / 6");
-  const zoomIn = viewer()!.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!;
-  fire(zoomIn, clickAt(0, 0));
+  press(document.body, "+");
   expect(shown().getAttribute("style")).toContain("scale(1.4)");
 
   tap(step("next")!, 1400, 450, step("next")!, "touch");
   expect([position(), shown().getAttribute("src")]).toEqual(["5 / 6", FRAME]);
   expect(shown().getAttribute("style")).toContain("translate(0px, 0px) scale(1)");
-  expect(viewer()!.querySelector('[aria-label="Reset zoom"]')!.textContent).toBe("100%");
 
   tap(step("previous")!, 40, 450);
   expect([position(), shown().getAttribute("src")]).toEqual(["4 / 6", INBOX]);
 
   /* The arrows reset the same way, after a zoom and after a pan. */
-  const zoomed = () => [shown().getAttribute("style"), viewer()!.querySelector('[aria-label="Reset zoom"]')!.textContent];
-  fire(zoomIn, clickAt(0, 0));
-  expect(zoomed()).toEqual(["transform: translate(0px, 0px) scale(1.4);", "140%"]);
+  const zoomed = () => shown().getAttribute("style");
+  press(document.body, "+");
+  expect(zoomed()).toBe("transform: translate(0px, 0px) scale(1.4);");
   press(document.body, "ArrowRight");
-  expect([position(), ...zoomed()]).toEqual(["5 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
+  expect([position(), zoomed()]).toEqual(["5 / 6", "transform: translate(0px, 0px) scale(1);"]);
   /* A mouse can pan once the picture is zoomed. */
-  fire(zoomIn, clickAt(0, 0));
+  press(document.body, "+");
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 760, 480));
   fire(area, pointer("pointerup", 760, 480));
-  expect(zoomed()).toEqual(["transform: translate(40px, 30px) scale(1.4);", "140%"]);
+  expect(zoomed()).toBe("transform: translate(40px, 30px) scale(1.4);");
   press(document.body, "ArrowLeft");
-  expect([position(), ...zoomed()]).toEqual(["4 / 6", "transform: translate(0px, 0px) scale(1);", "100%"]);
+  expect([position(), zoomed()]).toEqual(["4 / 6", "transform: translate(0px, 0px) scale(1);"]);
 });
 
 test("a picture an answer shows twice opens at the copy that was clicked", async () => {
@@ -263,6 +269,7 @@ test("every copy opens at its own place, in bold, a table, a picture row, a tool
     line({ type: "user", uuid: "u-teammate", timestamp: at(4), message: { role: "user", content:
       '<teammate-message teammate_id="lead" summary="See ![six](/work/same.png)">and again ![seven](/work/same.png)</teammate-message>' } }),
   ] }]);
+  unfold(host!);
   const opened: (string | null)[][] = [];
   for (const src of [SAME, FRAME]) {
     const copies = [...host!.querySelectorAll(`[data-log-feed-scroller] img[src="${src}"]`)];
@@ -285,7 +292,7 @@ const around = (...rows: string[]) => [answer("a-x", 1, "First ![x](/work/x.png)
 const sdkDelivery = (uuid: string, text: string) => line({ type: "user", uuid, timestamp: at(2), promptSource: "sdk",
   sessionId: "fixture-delivered", message: { role: "user", content: text } });
 /* The pictures a feed draws, by alt; the product's own mark is no picture. */
-const drawn = (host: Element) => [...host.querySelectorAll("[data-log-feed-scroller] img:not([data-brand-mark])")].map((img) => img.getAttribute("alt"));
+const drawn = (host: Element) => [...host.querySelectorAll("[data-log-feed-scroller] img:not([data-brand-mark], [data-role-avatar])")].map((img) => img.getAttribute("alt"));
 
 /* Opens `x`, walks right to the end, and names each stop by place and alt. */
 async function walkFromX(host: Element): Promise<string[]> {
@@ -385,10 +392,10 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
   await open(host!, AFTER);
   const area = shown().parentElement!;
-  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
+  press(document.body, "+");
   tap(shown(), 720, 450, area);
   expect(isOpen()).toBe(true);
-  tap(viewer()!.querySelector('[aria-label="Zoom out"]')!, 1300, 20);
+  tap(viewer()!.querySelector("[data-viewer-track]")!, 720, 880);
   expect(isOpen()).toBe(true);
 
   tap(area, 60, 450);
@@ -402,8 +409,9 @@ test("a click on the dimmed area around the picture closes the viewer, and a cli
 
 test("a pan that ends off the picture keeps the viewer open, and a still click there then closes it", async () => {
   const [host] = await mount([{ path: "/fixture/gallery", lines: GALLERY }]);
+  unfold(host!);
   await open(host!, FRAME);
-  fire(viewer()!.querySelector('[aria-label="Zoom in"]')!, clickAt(1300, 20));
+  press(document.body, "+");
   const area = shown().parentElement!;
   fire(shown(), pointer("pointerdown", 720, 450));
   fire(area, pointer("pointermove", 900, 700));

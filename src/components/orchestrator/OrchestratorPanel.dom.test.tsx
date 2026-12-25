@@ -2137,7 +2137,7 @@ test("the dock renders the delivered mandate as the seat's own card, not as the 
   expect(host.textContent).not.toContain("You are replacing orchestrator conversation");
   expect(card!.textContent).toContain("Rotation handoff");
   /* The operator's bubble is gone from the row entirely. */
-  expect(host.innerHTML).not.toContain("bg-user");
+  expect(host.innerHTML).not.toContain("data-user-bubble");
 });
 
 test("the same row without that evidence stays the message it was", async () => {
@@ -2151,7 +2151,7 @@ test("the same row without that evidence stays the message it was", async () => 
   const host = await mountLive();
 
   expect(host.querySelector("[data-mandate-card]")).toBeNull();
-  expect(host.innerHTML).toContain("bg-user");
+  expect(host.innerHTML).toContain("data-user-bubble");
 });
 
 test("coming back to a project paints its conversation in the first commit, transcript and all", async () => {

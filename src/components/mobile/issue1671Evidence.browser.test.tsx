@@ -671,7 +671,7 @@ describe("shared memory settings", () => {
         try {
           const offer = page.locator("[data-memory-offer]"); await offer.waitFor();
           expect(await offer.count()).toBe(1); expect(await offer.textContent()).toContain("Widget parser rule");
-          expect(await offer.locator("..").textContent()).toContain(prompt);
+          expect(await page.locator("[data-message-row-root]", { has: offer }).textContent()).toContain(prompt);
           await page.screenshot({ path: path.join(out, `${lang}-${width}-offer.png`) });
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
           for (const reason of ["delivered", "noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "prepared", "capped", "unprovenOrigin", "ledgerPending", "unconfirmed"] as const) {
@@ -990,9 +990,10 @@ describe("shared memory settings", () => {
       };
       const box = (el: Element | null) => { const r = el?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, height: r.height } : null; };
       return {
-        bubble: box(scope.querySelector("[data-user-bubble]"))!, answer: box(scope.querySelector("[data-user-bubble]")!.closest(".my-3")!.nextElementSibling),
+        bubble: box(scope.querySelector("[data-user-bubble]"))!, answer: box(scope.querySelector("[data-answer]")),
         sender: box(scope.querySelector("[data-message-sender]")), actions: box(scope.querySelector("[data-mobile-message-actions] button")),
-        chip: text(scope.querySelector("[data-memory-chip]")), chevronRight: scope.querySelector("[data-memory-chip] svg:last-child")?.getBoundingClientRect().right ?? null,
+        chip: text(scope.querySelector("[data-memory-chip]")), chipIcon: scope.querySelector("[data-memory-chip] svg")?.getBoundingClientRect().left ?? null,
+        words: scope.querySelector(".tl-own-body")?.getBoundingClientRect().left ?? null,
         expanded: scope.querySelector("[data-memory-chip]")?.getAttribute("aria-expanded") ?? null,
         titles: [...scope.querySelectorAll("[data-memory-title]")].filter(el => (el as HTMLElement).offsetParent !== null).map(text),
         none: text(scope.querySelector("[data-memory-none]")),
@@ -1018,8 +1019,8 @@ describe("shared memory settings", () => {
             expect(closed.chip!.contrast).toBeGreaterThanOrEqual(4.5);
             expect(closed.expanded).toBe("false");
             expect(closed.titles).toEqual([]);
-            /* The chip ends on the bubble's trailing edge and sits under the bubble; on the phone it is a 44 px target clear of the copy control. */
-            expect(Math.abs(closed.chevronRight! - closed.bubble.right)).toBeLessThanOrEqual(1);
+            /* The chip starts on the message's text edge and sits under the block; on the phone it is a 44 px target clear of the copy control. */
+            expect(Math.abs(closed.chipIcon! - closed.words!)).toBeLessThanOrEqual(1);
             expect(closed.chip!.top).toBeGreaterThanOrEqual(closed.bubble.bottom);
             if (phone) {
               expect(closed.chip!.height).toBeGreaterThanOrEqual(44); expect(closed.chip!.width).toBeGreaterThanOrEqual(44);
@@ -1070,7 +1071,7 @@ describe("shared memory settings", () => {
             const seen = await read(page);
             expect(seen.none).toMatchObject({ text: translate(lang, "memory.message.none"), tag: "P", size: 12, clipped: false });
             expect(seen.none!.contrast).toBeGreaterThanOrEqual(4.5);
-            expect(Math.abs(seen.none!.right - seen.bubble.right)).toBeLessThanOrEqual(1);
+            expect(Math.abs(seen.none!.left - seen.words!)).toBeLessThanOrEqual(1);
             expect(seen.chip).toBeNull();
             expect(await page.locator("[data-memory-case] [data-memory-none] button, [data-memory-case] [data-memory-none] a").count()).toBe(0);
             expect(seen.fits).toBe(true); expect(pageErrors).toEqual([]);
@@ -1102,8 +1103,8 @@ describe("shared memory settings", () => {
             const after = await read(page);
             expect(after.bubble).toEqual(before.bubble); expect(after.sender).toEqual(before.sender);
             expect(after.answer!.top).toBeGreaterThan(before.answer!.top);
-            /* The sender caption stays above the bubble and the chip below it. */
-            expect(after.sender!.bottom).toBeLessThanOrEqual(after.bubble.top); expect(after.chip!.top).toBeGreaterThanOrEqual(after.bubble.bottom);
+            /* The sender is named at the head of the block and the chip stands below it. */
+            expect(after.sender!.top).toBeGreaterThanOrEqual(after.bubble.top); expect(after.sender!.bottom).toBeLessThan(after.bubble.bottom); expect(after.chip!.top).toBeGreaterThanOrEqual(after.bubble.bottom);
             expect(pageErrors).toEqual([]);
             await shot(page, "live-team-arrived");
             cases.push({ lang, width, scheme, outcome: "live with a sender caption", before: { bubble: before.bubble, sender: before.sender, answer: before.answer },
@@ -2209,15 +2210,16 @@ browserTest("agent-delivered seat message keeps its author at desktop and phone 
           await page.goto(`${base}/?agent-label=1#c=conversation_running`);
           await page.waitForSelector("[data-agent-author]", { timeout: 15_000 });
           await page.waitForSelector("[data-user-bubble]", { timeout: 15_000 });
-          const label = await page.locator("[data-agent-author]").first().innerText();
+          const row = page.locator("[data-agent-message]").first();
+          const label = await row.locator("[data-agent-author]").innerText();
           /* The sender's costume says "an agent"; the label names the role alone (docs/design/role-avatars.md). */
           const roleLabel = locale === "uk" ? "Оркестратор" : "Orchestrator";
-          if (!label.startsWith(roleLabel) || !label.includes("wardrobe-agent")) throw new Error(`agent label missing: ${label}`);
+          if (label !== roleLabel) throw new Error(`agent label missing: ${label}`);
           if (!await page.locator('[data-role-avatar="orchestrator"]').first().isVisible()) throw new Error("the sender's costume is missing");
-          const projectName = page.locator("[data-agent-project]").first();
-          if (await projectName.textContent() !== " · wardrobe-agent") throw new Error("sender project name changed");
+          const projectName = row.locator("[data-agent-project]");
+          if (await projectName.textContent() !== "wardrobe-agent") throw new Error("sender project name changed");
           if (await projectName.evaluate((element) => getComputedStyle(element).whiteSpace) !== "nowrap") throw new Error("sender project name can split across lines");
-          const link = await page.locator("[data-agent-author] a").first().getAttribute("href");
+          const link = await row.locator("a[data-agent-link]").getAttribute("href");
           if (link !== `#c=${evidence.senderConversationId}`) throw new Error(`sender link missing: ${link}`);
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
           if (overflow) throw new Error(`horizontal overflow at ${width}px`);
@@ -2259,6 +2261,8 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
         page.on("pageerror", (error) => pageErrors.push(error.message));
         await page.goto(`${base}/?agent-label=1#c=conversation_running`);
         await page.getByText(MID_TURN_DELIVERIES.at(-1)!.text, { exact: true }).first().waitFor({ timeout: 15_000 });
+        /* A window that is still opening is a few pixels wider than its place. */
+        await page.waitForFunction(() => document.getAnimations().every((animation) => animation.playState !== "running" || animation.effect?.getComputedTiming().endTime === Infinity));
         /* Desktop shows the seat in its dock and again in the reader window:
            each feed pane must hold every message exactly once. */
         const panes = await page.evaluate((texts) => Array.from(document.querySelectorAll("[data-log-feed-scroller]")).flatMap((scroller) => {
@@ -2274,7 +2278,7 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
             return {
               count: hits.length, top: Math.round(box.top + scroller.scrollTop), left: Math.round(box.left), right: Math.round(box.right),
               bubble: Boolean(element.closest("[data-user-bubble]")),
-              voice: row.querySelector("[data-voice-relay-author]")?.textContent?.trim() ?? null,
+              voice: row.querySelector("[data-spoken]")?.textContent?.trim() ?? null,
               agentRole: author?.getAttribute("data-agent-role") ?? null,
               agentLabel: author?.textContent?.trim() ?? null,
             };
@@ -2289,7 +2293,7 @@ browserTest("messages delivered mid-turn show once, in place, with their senders
           expect(builder!.agentLabel).toBe(translate(locale, "roleCopy.builder.name"));
           expect(operator!.bubble).toBe(true);
           expect(tick!.agentRole).toBe("seat-tick");
-          expect(tick!.agentLabel).toBe(`${translate(locale, "render.agentLabel")} · Delegatus`);
+          expect(tick!.agentLabel).toBe("Delegatus");
           /* Transcript order, every row inside the viewport's width. */
           for (let index = 1; index < rows.length; index += 1) expect(rows[index]!.top!).toBeGreaterThan(rows[index - 1]!.top!);
           for (const row of rows) { expect(row.left!).toBeGreaterThanOrEqual(0); expect(row.right!).toBeLessThanOrEqual(width); }
@@ -3246,8 +3250,8 @@ browserTest("#1865: the phone names a stage and its attempt in the queue row and
  *
  *   - the command's and the output's copy controls neither touch nor overlap,
  *     no glyph of the card sits under either, and no call's copy control
- *     hangs past its call into the next one; the desktop keeps its small
- *     22 px controls;
+ *     hangs past its call into the next one; the desktop's controls are
+ *     28 px;
  *   - with the task strip right above the feed, the first visible feed row
  *     starts at or below the strip's bottom edge, and while following the tail no glyph line or control straddles its
  *     top edge, including after the card opens. Released phone rests are
@@ -3324,13 +3328,11 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
   const feed = document.querySelector("[data-log-feed-scroller]")!;
   const feedBox = box(feed);
   const edge = feedBox.t + feed.clientTop;
-  /* The command's control sits in the card's readable body (the sunken
-     well): in the command block for a mouse, and at the end of the meta row
-     over the command for a finger (#2148). The output's control is the
-     body's other one. */
-  const command = document.querySelector('[aria-label="Copy command"]');
-  const body = command?.closest(".bg-sunken") ?? null;
-  const output = body?.querySelector('[aria-label="Copy output"]') ?? null;
+  /* The command's and the output's controls each sit in the head of their own
+     section of the opened call. */
+  const command = document.querySelector("[data-detail-input] [data-copy]");
+  const body = command?.closest("[data-call-detail]") ?? null;
+  const output = body?.querySelector("[data-detail-output] [data-copy]") ?? null;
   const controls = [command, output].filter((element): element is Element => !!element);
   const under = body ? ink(body).filter((line) => line.seen && controls.some((control) => area(line.seen!, box(control)) > 0.25)).map((line) => line.text) : [];
   const strip = document.querySelector("[data-task-relations]");
@@ -3359,8 +3361,8 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
     })(),
     /* Every copy control of a run's calls stays inside its own call: one that
        hangs past the call's box lands on the next call's header. */
-    overhangs: [...feed.querySelectorAll<HTMLElement>("li button[aria-label^='Copy']")]
-      .map((control) => ({ label: control.getAttribute("aria-label") ?? "", by: box(control).b - box(control.closest("li")!).b }))
+    overhangs: [...feed.querySelectorAll<HTMLElement>("[data-call] [data-copy]")]
+      .map((control) => ({ label: control.getAttribute("aria-label") ?? "", by: box(control).b - box(control.closest("[data-call]")!).b }))
       .filter((control) => control.by > 0.5),
     /* A row of any size left showing only its frame (a card's bottom border
        and padding) under the edge reads as a cut row too. */
@@ -3381,6 +3383,24 @@ const readInk = (page: Page) => page.evaluate((): InkReading => {
     })(),
   };
 });
+
+/* Open the finished run from its line and its shell call from its row, as the
+   operator does. */
+async function openTheRun(page: Page, cdp: CDPSession, phone: boolean): Promise<void> {
+  for (const line of [page.locator("[data-block-line]").last(), page.locator("[data-call] .tl-line", { hasText: "Run the board tests" })]) {
+    /* The opened run ends under the way back, where a finger would press that instead. */
+    if (await line.evaluate((row) => row.closest("[data-call]") !== null)) {
+      await line.evaluate((row) => row.scrollIntoView({ block: "center" }));
+      await feedAtRest(page);
+    }
+    const r = await line.boundingBox();
+    if (!r) throw new Error("the run's line is not on screen");
+    if (phone) await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
+    else await line.click();
+    await feedAtRest(page);
+  }
+  await page.waitForSelector("[data-detail-input] [data-copy]", { timeout: 5_000 });
+}
 
 /* The feed at rest: its scroll position unchanged across 400 ms, so momentum
    and any settling move have run out before anything is read. */
@@ -3428,16 +3448,7 @@ browserTest("#1978: copy controls stay apart and followed content and released p
         await feedAtRest(page);
         readings.following = await readInk(page);
 
-        /* Open the run from its line, as the operator does: the phone folds
-           it to one line, the desktop shows it as a group. */
-        if (phone) {
-          const r = await page.locator("[data-mobile-run-fold]").last().boundingBox();
-          if (!r) throw new Error("the run's line is not on screen");
-          await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
-        } else if (!(await page.locator('[aria-label="Copy command"]').count())) {
-          await page.locator("[data-log-feed-scroller] summary").last().click();
-        }
-        await page.waitForSelector('[aria-label="Copy command"]', { timeout: 5_000 });
+        await openTheRun(page, cdp, phone);
         await pause(page, 900);
         await feedAtRest(page);
         readings.opened = await readInk(page);
@@ -3449,13 +3460,15 @@ browserTest("#1978: copy controls stay apart and followed content and released p
              lines and its copy control meet the edge together there, where
              clearing one used to cut the other and the feed stepped between
              two positions forever. Every stop must come to rest clean. */
-          await page.locator("[data-log-feed-scroller] li", { hasText: "bands.ts" }).getByText("show all output").first().tap();
+          const long = page.locator("[data-call]", { hasText: "bands.ts" }).first();
+          await long.locator(".tl-line").tap();
+          await long.locator(".tl-detail-more").tap();
           await feedAtRest(page);
           await page.mouse.move(viewport.width / 2, viewport.height / 2);
           for (const offset of [2, 7, 13, 19, 26, 34, 43, 55]) {
             const delta = await page.evaluate((into) => {
               const feed = document.querySelector("[data-log-feed-scroller]")!;
-              const long = [...feed.querySelectorAll("li pre")].find((pre) => pre.textContent?.includes("band(0)"));
+              const long = [...feed.querySelectorAll("[data-detail-text]")].find((pre) => pre.textContent?.includes("band(0)"));
               if (!long) throw new Error("the long result is not open");
               return long.getBoundingClientRect().top - (feed.getBoundingClientRect().top + feed.clientTop) + into;
             }, offset);
@@ -3510,21 +3523,20 @@ browserTest("#1978: copy controls stay apart and followed content and released p
         if (opened.controlsOverlap > 0) fail(`the copy controls overlap by ${opened.controlsOverlap} px²`);
         if (opened.controlsGap !== null && opened.controlsGap <= 0) fail(`the copy controls touch: the output's starts ${opened.controlsGap} px below the command's`);
         if (opened.inkUnderControls.length) fail(`text under a copy control: ${JSON.stringify(opened.inkUnderControls)}`);
-        /* Phone only: the desktop's 22 px control overhangs a one-line output
-           by ~2.6 px today, and the desktop keeps its present look. */
-        if (phone && opened.overhangs.length) fail(`copy controls hang past their call: ${JSON.stringify(opened.overhangs)}`);
-        const size = phone ? 44 : 22;
+        if (opened.overhangs.length) fail(`copy controls hang past their call: ${JSON.stringify(opened.overhangs)}`);
+        const size = phone ? 44 : 28;
         for (const control of [opened.command, opened.output]) {
           if (control && (Math.abs(control.width - size) > 0.5 || Math.abs(control.height - size) > 0.5)) fail(`a copy control is ${control.width}x${control.height}, expected ${size}`);
         }
         if (phone) {
           for (const [moment, reading] of Object.entries(readings)) {
-            if (reading.stripBottom === null) fail(`${moment}: no task strip above the feed`);
-            else if (reading.feedTop < reading.stripBottom - 0.5) fail(`${moment}: the feed starts above the strip's bottom edge`);
+            /* The strip stands in the bar's menu on a phone; when it is above the feed, it is above all of it. */
+            const edge = reading.stripBottom ?? reading.feedTop;
+            if (reading.feedTop < edge - 0.5) fail(`${moment}: the feed starts above the strip's bottom edge`);
             if (reading.cutLines.length) fail(`${moment}: lines cut by the feed's top edge: ${JSON.stringify(reading.cutLines)}`);
             if (reading.slivers.length) fail(`${moment}: rows showing only a sliver under the edge: ${JSON.stringify(reading.slivers)}`);
             if (!reading.firstRow) fail(`${moment}: no feed row on screen`);
-            else if (reading.stripBottom !== null && reading.firstRow.top < reading.stripBottom) fail(`${moment}: the first visible row starts at ${reading.firstRow.top}, above the strip's bottom ${reading.stripBottom}: ${JSON.stringify(reading.firstRow)}`);
+            else if (reading.firstRow.top < edge - 0.5) fail(`${moment}: the first visible row starts at ${reading.firstRow.top}, above the feed's edge ${edge}: ${JSON.stringify(reading.firstRow)}`);
           }
         }
         if (pageErrors.length) fail(`page errors ${pageErrors.join(" | ")}`);
@@ -3542,14 +3554,13 @@ browserTest("#1978: copy controls stay apart and followed content and released p
 }, 300_000);
 
 /*
- * The command's copy follows its last word and the output's control keeps the
- * body's right inset, so no two copy icons stand in one column; the command's
- * target rectangle crosses no text outside its own block, at 390 (44 px target,
+ * An opened command names its command and its output, each with one copy in its
+ * own head: no target rectangle crosses a line of text, at 390 (44 px target,
  * finger) and at 1280, en and uk, light and dark. Readings
  * go to `evidence/shared-states-and-hints/copy-edge.json`; frames to
  * `.artifacts/shared-states-and-hints-copy/`.
  */
-browserTest("the command's copy follows its command and covers no other text at 390 and 1280, en and uk", async () => {
+browserTest("the command and the output each have one copy, and it covers no text at 390 and 1280, en and uk", async () => {
   const out = path.resolve(".artifacts/shared-states-and-hints-copy");
   const evidence = path.resolve("evidence/shared-states-and-hints");
   fs.mkdirSync(out, { recursive: true });
@@ -3569,49 +3580,38 @@ browserTest("the command's copy follows its command and covers no other text at 
         const pageErrors: string[] = [];
         page.on("pageerror", (error) => pageErrors.push(error.message));
         const cdp = await context.newCDPSession(page);
-        const command = translate(lang, "tools.copyCommand");
+        const command = translate(lang, "conversation.detail.copyCommand");
         const output = translate(lang, "tools.copyOutput");
         await page.goto(`${fixtureBase}/?toolcard=1#f=${encodeURIComponent(RUNNING_PATH)}`);
         await page.waitForSelector("[data-log-feed-scroller]", { timeout: 20_000 });
         await page.getByText("The projection replays every band", { exact: false }).first().waitFor({ timeout: 20_000 });
         await pause(page, 900);
-        if (phone) {
-          const r = await page.locator("[data-mobile-run-fold]").last().boundingBox();
-          if (!r) throw new Error(`${key}: the run's line is not on screen`);
-          await touch(cdp, [[r.x + r.width / 2, r.y + r.height / 2]]);
-        } else if (!(await page.locator(`[aria-label="${command}"]`).count())) {
-          await page.locator("[data-log-feed-scroller] summary").last().click();
-        }
-        await page.waitForSelector(`[aria-label="${command}"]`, { timeout: 5_000 });
+        await openTheRun(page, cdp, phone);
         await pause(page, 900);
         const reading = await page.evaluate(({ command: commandLabel, output: outputLabel }) => {
-          const copy = document.querySelector(`[aria-label="${commandLabel}"]`);
-          const body = copy?.closest(".bg-sunken") ?? null;
-          const result = body?.querySelector(`[aria-label="${outputLabel}"]`) ?? null;
-          const right = (element: Element | null) => element ? Math.round(element.getBoundingClientRect().right * 10) / 10 : null;
-          /* The control's target rectangle crosses no line of text outside the command's own block (its pre). */
-          const own = copy?.closest("pre") ?? null;
-          const target = copy?.getBoundingClientRect();
+          const detail = document.querySelector("[data-call-detail]");
+          const controls = [commandLabel, outputLabel].map((label) => [...document.querySelectorAll(`[data-call-detail] [aria-label="${label}"]`)]);
           const covered: string[] = [];
-          if (body && own && target) {
-            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+          if (detail) {
+            const walker = document.createTreeWalker(detail, NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
+              if (!(node.textContent ?? "").trim()) continue;
               const range = document.createRange();
               range.selectNodeContents(node);
-              for (const line of range.getClientRects()) {
-                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { covered.push((node.textContent ?? "").trim().slice(0, 24)); break; }
+              for (const line of range.getClientRects()) for (const control of controls.flat()) {
+                const target = control.getBoundingClientRect();
+                if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) covered.push((node.textContent ?? "").trim().slice(0, 24));
               }
             }
           }
-          return { command: right(copy ?? null), output: right(result), commandCopies: document.querySelectorAll(`[aria-label="${commandLabel}"]`).length, covered, target: target ? [Math.round(target.width), Math.round(target.height)] : null };
+          return { copies: controls.map((found) => found.length), covered, targets: controls.flat().map((control) => { const box = control.getBoundingClientRect(); return [Math.round(box.width), Math.round(box.height)]; }) };
         }, { command, output });
         readings[key] = reading;
-        if (reading.commandCopies !== 1) failures.push(`${key}: ${reading.commandCopies} command copy controls, not one`);
-        if (reading.covered.length) failures.push(`${key}: the command's copy target covers text outside its command: ${reading.covered.join(" | ")}`);
-        if (reading.command === null || reading.output === null) failures.push(`${key}: a copy control is missing ${JSON.stringify(reading)}`);
-        else if (Math.abs(reading.command - reading.output) <= 1) failures.push(`${key}: the command's copy and the output's share a right edge (${reading.command}), one column of two copy icons`);
-        await page.locator(`[aria-label="${command}"]`).locator("xpath=ancestor::*[contains(@class,'bg-sunken')][1]").screenshot({ path: path.join(out, `${key}.png`) });
+        if (reading.copies.some((count) => count !== 1)) failures.push(`${key}: ${reading.copies.join(" and ")} copies of the command and the output, not one each`);
+        if (reading.covered.length) failures.push(`${key}: a copy target covers text: ${reading.covered.join(" | ")}`);
+        const side = phone ? 44 : 28;
+        if (reading.targets.some(([width, height]) => width !== side || height !== side)) failures.push(`${key}: copy targets are ${JSON.stringify(reading.targets)}, expected ${side}`);
+        await page.locator("[data-call-detail]").screenshot({ path: path.join(out, `${key}.png`) });
         if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
         await page.close();
       } finally {
@@ -7461,7 +7461,7 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
     const pill = root.querySelector("[data-runtime-pill]");
     const chips = [...root.querySelectorAll<HTMLElement>('[data-launch-chip="error"]')];
 
-    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, MCP task rows and shell rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
+    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, call rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
     const box = (el: Element) => el.getBoundingClientRect();
     const inside = (el: Element, row: Element) => box(el).right <= box(row).right + 1 && box(el).left >= box(row).left - 1;
     const launchLines = [...root.querySelectorAll<HTMLElement>("[data-launch-chip-line]")].map((row) => ({
@@ -7471,33 +7471,21 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
       retryInside: row.querySelector("[data-launch-retry]") ? inside(row.querySelector("[data-launch-retry]")!, row) : null,
       rowInside: box(row).right <= box(row.parentElement!).right + 1,
     }));
-    const mcpRows = [...root.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] summary")].map((row) => {
-      const title = row.querySelector<HTMLElement>("[data-mcp-title]")!;
-      const links = [...row.querySelectorAll<HTMLElement>("[data-testid^=mcp-link-]")];
-      return {
-        height: Math.round(box(row).height),
-        text: (title.textContent ?? "").trim(),
-        titleAttr: title.getAttribute("title"),
-        cut: title.scrollWidth > title.clientWidth,
-        titleWidth: Math.round(box(title).width),
-        links: links.map((el) => ({ text: (el.textContent ?? "").trim(), title: el.getAttribute("title"), inside: inside(el, row), width: Math.round(box(el).width), height: Math.round(box(el).height) })),
-      };
-    });
-    const shellRows = [...root.querySelectorAll<HTMLElement>("[data-tool-row]")].filter((row) => (row.textContent ?? "").includes("ls -d /workspace")).map((row) => {
-      const label = [...row.querySelectorAll<HTMLElement>("span")].find((el) => (el.textContent ?? "").includes("ls -d /workspace") && el.getAttribute("title"))!;
-      return { height: Math.round(box(row).height), titleAttr: label.getAttribute("title"), cut: label.scrollWidth > label.clientWidth, inside: inside(label, row) };
+    const calls = [...root.querySelectorAll<HTMLElement>("[data-call]")].map((row) => {
+      const line = row.querySelector<HTMLElement>(".tl-line")!, title = row.querySelector<HTMLElement>("[data-call-title]")!;
+      return { height: Math.round(box(line).height), text: (title.textContent ?? "").trim(), titleAttr: line.getAttribute("title"), titleWidth: Math.round(box(title).width), inside: inside(title, line), failed: row.getAttribute("data-call-state") === "failed" };
     });
     return {
       launchLines,
-      mcpRows,
-      shellRows,
+      calls,
       envelope: /structured launch recovery|"phase"|\{\s*"/.test(visible),
       rawRecords: /transcript record|"type"\s*:/.test(visible),
       toolSearch,
       errorChips: chips.map((el) => ({ text: el.textContent, title: el.getAttribute("title") })),
       mandateCards: root.querySelectorAll("[data-mandate-card]").length,
       operatorBubbles: [...root.querySelectorAll("[data-outbox-entry], [data-user-bubble]")].filter((el) => (el.textContent ?? "").includes("Keep the project moving")).length,
-      pill: pill ? (pill.textContent ?? "").trim() : null,
+      /* The reasoning is a scale on the face and a word in the control's title. */
+      pill: pill ? (pill.getAttribute("title") ?? "").trim() : null,
       overflowX: document.documentElement.scrollWidth - innerWidth,
       zeroWidthControls: controls.filter((el) => el.getBoundingClientRect().width < 1).map((el) => el.tagName + (el.getAttribute("aria-label") ? `[${el.getAttribute("aria-label")}]` : "")),
       answer: text.includes("Search: the verifier passed"),
@@ -7506,9 +7494,9 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
   try {
     for (const lang of ["en", "uk"] as const) for (const scheme of SCHEMES) for (const kind of ["i", "ii", "iii", "iv", "v"] as const) {
       const label = `${kind}-390-${scheme}-${lang}`;
-      /* The phone's pill names the tier by its id in every language. */
-      const high = "high";
-      const low = "low";
+      /* The pill names the level in the reader's words, as on the desktop. */
+      const high = translate(lang, "reasoningTier.high");
+      const low = translate(lang, "reasoningTier.low");
       const sentence = translate(lang, "spawnCard.failedDetail");
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, colorScheme: scheme });
       await context.addInitScript((language) => { localStorage.setItem("llv_lang", language); }, lang);
@@ -7535,6 +7523,8 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
           await page.waitForFunction(() => (document.body.textContent ?? "").includes("Search: the verifier passed"), undefined, { timeout: 25_000 }).catch(() => undefined);
         }
         await page.waitForTimeout(600);
+        /* A finished turn folds its calls into one line: open every block. */
+        await page.evaluate(() => { for (const line of document.querySelectorAll<HTMLElement>("[data-block-line][aria-expanded=false]")) line.click(); });
         const read = await readPanel(page);
         await page.screenshot({ path: path.join(out, `${label}.png`) });
         frames[label] = { ...read, rotation, pageErrors };
@@ -7561,19 +7551,14 @@ browserTest("seat panel noise: cases i-v hold no internal noise on the phone at 
         if (kind === "iii" && read.launchLines[0]?.retryInside === false) failures.push(`${label}: a retry action leaves the line`);
         if (launchWindow && !read.launchLines[0]?.chips.some((chip) => chip.kind === "id")) failures.push(`${label}: the launch id chip is gone`);
         const claudeRows = kind === "ii" || kind === "iv";
-        if (read.mcpRows.length !== (claudeRows ? 2 : 0)) failures.push(`${label}: ${read.mcpRows.length} MCP rows`);
-        for (const row of read.mcpRows) {
-          if (row.height > 48) failures.push(`${label}: the MCP row "${row.text}" wraps (${row.height}px)`);
-          if (row.titleAttr !== row.text) failures.push(`${label}: the MCP row "${row.text}" does not carry its whole text as a tooltip`);
-          if (row.titleWidth < 60) failures.push(`${label}: the MCP title holds ${row.titleWidth}px`);
-          if (row.links.some((link) => !link.inside || link.width < 24 || link.height < 24 || !link.title)) failures.push(`${label}: an MCP action leaves its row or is squeezed ${JSON.stringify(row.links)}`);
+        if (read.calls.length !== (claudeRows ? 3 : 0)) failures.push(`${label}: ${read.calls.length} call rows`);
+        for (const row of read.calls) {
+          if (!row.failed && (row.height < 44 || row.height > 45)) failures.push(`${label}: the call "${row.text}" is ${row.height}px tall`);
+          if (row.titleAttr !== row.text) failures.push(`${label}: the call "${row.text}" does not carry its whole text as a tooltip`);
+          if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
+          if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
         }
-        if (claudeRows && !read.mcpRows.some((row) => row.text.includes("3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41") && row.links.length)) failures.push(`${label}: the task row lost its id or its action`);
-        if (read.shellRows.length !== (claudeRows ? 1 : 0)) failures.push(`${label}: ${read.shellRows.length} shell rows`);
-        for (const row of read.shellRows) {
-          if (row.height > 48) failures.push(`${label}: the shell row wraps (${row.height}px)`);
-          if (!row.titleAttr?.includes("/workspace/demo/projects/atlas-pipeline-9c1d2e3f status")) failures.push(`${label}: the shell row does not carry its whole command as a tooltip`);
-        }
+        if (claudeRows && !read.calls.some((row) => row.text.includes("Check the worktree"))) failures.push(`${label}: the shell row lost its words`);
         if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
         if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
         if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -7951,19 +7936,19 @@ describe("phone chrome", () => {
           const barSmall = await smallControls(page, "[data-mobile2-bar]");
           if (barSmall.length) fail(`bar controls under 44 px: ${barSmall.join(", ")}`);
           await page.screenshot({ path: path.join(out, `${key}-conversation.png`) });
-          /* Read-aloud: in the message's own action row, at 44 px, with copy beside it. */
-          await page.waitForSelector("[data-mobile-message-actions] [data-tts-trigger]", { timeout: 10_000 });
+          /* Read-aloud: in the head of the answer, at 44 px, with copy beside it. */
+          await page.waitForSelector("[data-answer-head] [data-tts-trigger]", { timeout: 10_000 });
           const speak = await page.evaluate(() => {
-            const trigger = [...document.querySelectorAll<HTMLElement>("[data-mobile-message-actions] [data-tts-trigger]")].at(-1)!;
+            const trigger = [...document.querySelectorAll<HTMLElement>("[data-answer-head] [data-tts-trigger]")].at(-1)!;
             const rect = trigger.getBoundingClientRect();
-            const row = trigger.closest("[data-mobile-message-actions]")!;
-            return { width: rect.width, height: rect.height, copy: !!row.querySelector("button[aria-label]:not([data-tts-trigger])"), inMessage: !!trigger.closest("[data-mobile-message]"), header: trigger.hasAttribute("data-tts-header"), label: trigger.getAttribute("aria-label") };
+            const row = trigger.closest("[data-answer-head]")!;
+            return { width: rect.width, height: rect.height, copy: !!row.querySelector("button[aria-label]:not([data-tts-trigger])"), inMessage: !!trigger.closest("[data-tts-message]"), header: trigger.hasAttribute("data-tts-header"), label: trigger.getAttribute("aria-label") };
           });
           if (speak.width < 44 || speak.height < 44) fail(`the read-aloud control is ${speak.width}x${speak.height}`);
           if (!speak.copy || !speak.inMessage || speak.header) fail(`the read-aloud control sits wrong: ${JSON.stringify(speak)}`);
-          const messageSmall = await smallControls(page, "[data-mobile-message-actions]");
+          const messageSmall = await smallControls(page, "[data-answer-head], [data-mobile-message-actions]");
           if (messageSmall.length) fail(`message controls under 44 px: ${messageSmall.join(", ")}`);
-          await page.locator("[data-mobile-message-actions]").last().scrollIntoViewIfNeeded();
+          await page.locator("[data-answer-head]").last().scrollIntoViewIfNeeded();
           await page.screenshot({ path: path.join(out, `${key}-read-aloud.png`) });
           /* The header menu, open. */
           await page.locator("[data-mobile2-bar] [data-mobile2-open=menu]").click();
@@ -8088,14 +8073,31 @@ type ContextEvidence = {
 };
 const contextHook = (page: Page, call: "idle" | "running") => page.evaluate((turn) => (window as unknown as { evidence: ContextEvidence }).evidence.setContextTurn(turn), call);
 const composerMode = (page: Page) => page.evaluate(() => document.querySelector("[data-composer-mode]")?.getAttribute("data-composer-mode") ?? "normal");
-const toggleReading = (page: Page) => page.evaluate(() => {
-  const button = document.querySelector<HTMLElement>("[data-composer-context-toggle]");
-  const box = button?.getBoundingClientRect();
-  return button && box ? {
-    pressed: button.getAttribute("aria-pressed"), disabled: button.getAttribute("aria-disabled") === "true",
-    width: Math.round(box.width * 10) / 10, height: Math.round(box.height * 10) / 10,
-  } : null;
+/** What Send looks like and says: its colour, its glyph, its name. */
+const sendFace = (page: Page) => page.evaluate(() => {
+  const send = document.querySelector<HTMLElement>(".fld-send")!;
+  return {
+    color: getComputedStyle(send.querySelector(".fld-send-face")!).backgroundColor,
+    glyph: send.querySelector("svg")?.getAttribute("class") ?? "", label: send.getAttribute("aria-label") ?? "",
+  };
 });
+/** The Context choice: a word in the desktop's row, a switch in the phone's sheet of the next message, which is opened to read it. */
+const contextChoice = (page: Page, phone: boolean) => page.locator(phone ? '[role="dialog"] [data-delivery="context"]' : "[data-composer-context-toggle]");
+const toggleReading = async (page: Page, phone: boolean, keepOpen = false) => {
+  if (phone) await page.locator("[data-mobile2-composer] .fld-model").tap();
+  const button = contextChoice(page, phone);
+  await button.waitFor();
+  if (phone) await page.waitForTimeout(350);
+  const reading = await button.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    return {
+      pressed: element.getAttribute("aria-pressed") ?? element.getAttribute("aria-checked"), disabled: element.getAttribute("aria-disabled") === "true" || (element as HTMLButtonElement).disabled,
+      width: Math.round(box.width * 10) / 10, height: Math.round(box.height * 10) / 10,
+    };
+  });
+  if (phone && !keepOpen) { await page.locator("[data-runtime-sheet-close]").last().tap(); await button.waitFor({ state: "detached" }); }
+  return reading;
+};
 const waitForMode = async (page: Page, want: string, timeoutMs: number) => {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -8129,13 +8131,14 @@ browserTest("composer context mode: the toggle, auto switching and the context r
 
         await page.goto(`${base}/?context-mode=1#c=conversation_running`);
         const input = page.locator("textarea:visible").first();
-        await page.waitForSelector("[data-composer-context-toggle]");
+        await input.waitFor();
         await page.waitForTimeout(600);
 
-        /* 1: idle, off; the phone's target is 44 x 44. */
-        reading.idle = await toggleReading(page);
+        /* 1: idle, off; the phone's switch is at least 44 px tall. */
+        reading.idle = await toggleReading(page, phone);
+        const ordinarySend = await sendFace(page);
         expect((reading.idle as { pressed: string }).pressed).toBe("false");
-        if (phone) expect(reading.idle).toMatchObject({ width: 44, height: 44 });
+        if (phone) expect((reading.idle as { height: number }).height).toBeGreaterThanOrEqual(44);
         await page.screenshot({ path: path.join(out, `${tag}-1-idle.png`) });
 
         /* 2: the turn starts; off at +300 ms, on by +700 ms, dashed box. */
@@ -8146,8 +8149,12 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         await page.waitForTimeout(Math.max(0, 700 - (Date.now() - started)));
         const onAt = Date.now() - started + await waitForMode(page, "context", 1_000);
         reading.enterMs = onAt;
-        reading.running = { toggle: await toggleReading(page), borderStyle: await page.evaluate(() => getComputedStyle(document.querySelector("[data-composer-mode]")!).borderStyle) };
-        expect((reading.running as { borderStyle: string }).borderStyle).toBe("dashed");
+        reading.running = { toggle: await toggleReading(page, phone), send: await sendFace(page) };
+        /* Send says it: its own colour, its glyph and its words. */
+        const contextSend = (reading.running as { send: Awaited<ReturnType<typeof sendFace>> }).send;
+        expect(contextSend.color).not.toBe(ordinarySend.color);
+        expect(contextSend.glyph).not.toBe(ordinarySend.glyph);
+        expect(contextSend.label).toBe(text("composer.context.send"));
         expect((reading.running as { toggle: { pressed: string } }).toggle.pressed).toBe("true");
         await page.screenshot({ path: path.join(out, `${tag}-2-running.png`) });
 
@@ -8283,13 +8290,14 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         /* 10: a host that has not advertised injection: a disabled toggle that says why, as text. */
         const bare = await context.newPage();
         await bare.goto(`${base}/?context-mode=noinject#c=conversation_running`);
-        await bare.waitForSelector("[data-composer-context-toggle]");
+        await bare.locator("textarea:visible").first().waitFor();
         await bare.waitForTimeout(600);
-        const before = await toggleReading(bare);
-        await bare.locator("[data-composer-context-toggle]").click({ force: true });
+        const before = await toggleReading(bare, phone, true);
+        await contextChoice(bare, phone).click({ force: true });
         const reason = text("inject.unsupported");
         await bare.getByText(reason).first().waitFor({ state: "visible", timeout: 2_000 });
-        const after = await toggleReading(bare);
+        if (phone) { const close = bare.locator("[data-mobile2-close]"); if (await close.count()) await close.last().tap(); }
+        const after = await toggleReading(bare, phone);
         readings.push({ width, locale, scheme, noInject: { before, after, reasonVisible: true, reason } });
         expect(before).toMatchObject({ disabled: true, pressed: "false" });
         expect(after).toMatchObject({ disabled: true, pressed: "false" });
@@ -8452,119 +8460,6 @@ describe("synced task card on the phone", () => {
   }, 400_000);
 });
 
-/*
- * Tool call context tokens (docs/design/tool-call-tokens.md): the feed's real
- * tool rows, drawn from one parsed conversation that holds a call in each of
- * the four bands, a pair sharing a measured round, a call with nothing to
- * count, and the worst-case row of §11 — an error chip, 59 s and ~99.9k —
- * at 390 and 1440 px, light and dark, in both languages.
- *
- *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=google-chrome-stable \
- *     CONTEXT_TOKENS_PNG_DIR=docs/design/tool-call-tokens \
- *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "tool call context tokens"
- */
-describe("tool call context tokens", () => {
-  const measureRows = `(() => {
-    const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
-    const lineHeight = parseFloat(getComputedStyle(document.body).lineHeight) || 16;
-    const rows = [...document.querySelectorAll('[data-tool-row], [data-testid="mcp-call-card"] summary')].map((row) => {
-      const caption = row.querySelector("[data-context-tokens]");
-      const title = row.querySelector("span.flex-1") || row.querySelector("[data-mcp-title]");
-      const value = caption && caption.querySelector("span:not([aria-hidden])");
-      const cap = caption ? box(caption) : null;
-      const r = box(row);
-      /* The dot joins the duration to the counter: the same space on both sides of it. */
-      const dot = caption ? caption.querySelector("[aria-hidden]") : null;
-      const duration = caption ? caption.previousElementSibling : null;
-      const dotBefore = dot && duration && value ? Math.round((box(dot).left - box(duration).right) * 10) / 10 : null;
-      const dotAfter = dot && duration && value ? Math.round((box(value).left - box(dot).right) * 10) / 10 : null;
-      return {
-        dotBefore, dotAfter,
-        label: (row.textContent || "").trim().slice(0, 70),
-        row: r,
-        caption: cap,
-        band: caption ? Number(caption.getAttribute("data-context-band")) : null,
-        basis: caption ? caption.getAttribute("data-context-basis") : null,
-        text: caption ? caption.textContent : null,
-        title: caption ? caption.getAttribute("title") : null,
-        color: value ? getComputedStyle(value).color : null,
-        weight: value ? Number(getComputedStyle(value).fontWeight) : null,
-        titleWidth: title ? box(title).width : null,
-        pushedOut: [...row.children].filter((child) => box(child).right > r.right + 0.5).map((child) => (child.textContent || "").trim().slice(0, 20) + " +" + Math.round(box(child).right - r.right) + "px"),
-        oneLine: cap ? cap.height < lineHeight * 1.6 : null,
-        inside: cap ? cap.left >= r.left - 0.5 && cap.right <= r.right + 0.5 && cap.top >= r.top - 1 && cap.bottom <= r.bottom + 1 : null,
-      };
-    });
-    return { rows, scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth };
-  })()`;
-
-  type Reading = {
-    label: string; row: { height: number }; caption: { height: number } | null; band: number | null; basis: string | null;
-    text: string | null; title: string | null; color: string | null; weight: number | null; titleWidth: number | null;
-    oneLine: boolean | null; inside: boolean | null; pushedOut: string[]; dotBefore: number | null; dotAfter: number | null;
-  };
-
-  browserTest("every band, the shared pair and the worst-case row hold their geometry in both themes and languages", async () => {
-    const { openFixture } = await import("@/components/kanban/issue1695BrowserHarness");
-    const pngDir = path.resolve(process.env.CONTEXT_TOKENS_PNG_DIR ?? ".artifacts/context-tokens");
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(OUT, "src/components/feed/__fixtures__/contextTokens.fixture.tsx");
-    const browser = await launchChromium();
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    try {
-      for (const width of [390, 1440]) {
-        for (const scheme of SCHEMES) {
-          for (const lang of ["en", "uk"] as const) {
-            const tag = `${width}px ${scheme} ${lang}`;
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1500 }, scheme, lang, "no-preference", width < 500, width < 500 ? 2 : 1);
-            try {
-              await page.locator("[data-context-tokens-feed]").waitFor();
-              const read = await page.evaluate(measureRows) as { rows: Reading[]; scrollWidth: number; clientWidth: number };
-              readings[tag] = read.rows.map((row) => ({ label: row.label, band: row.band, basis: row.basis, text: row.text, height: row.row.height, titleWidth: row.titleWidth, dotBefore: row.dotBefore, dotAfter: row.dotAfter }));
-              const captions = read.rows.filter((row) => row.caption);
-              if (!read.rows.some((row) => (row.label.includes("Listing pipelines") || row.label.includes("Список пайплайнів")) && row.caption)) failures.push(`${tag}: the MCP row carries no caption`);
-              const bare = read.rows.find((row) => !row.caption && row.label.includes("ls tmp"));
-              if (!bare) failures.push(`${tag}: the uncaptioned baseline row is missing`);
-              if (!captions.some((row) => row.dotBefore !== null)) failures.push(`${tag}: no row carries a duration and a counter to measure the dot between`);
-              const bands = new Set(captions.map((row) => row.band));
-              for (const band of [0, 1, 2, 3]) if (!bands.has(band)) failures.push(`${tag}: no row in band ${band}`);
-              for (const row of captions) {
-                const at = `${tag} "${row.label}"`;
-                if (!row.oneLine) failures.push(`${at}: the caption wraps`);
-                if (!row.inside) failures.push(`${at}: the caption leaves its row`);
-                if (row.pushedOut.length) failures.push(`${at}: ${row.pushedOut.join(", ")} is pushed past the row's edge`);
-                if (bare && Math.abs(row.row.height - bare.row.height) > 1) failures.push(`${at}: row is ${row.row.height}px, baseline ${bare.row.height}px`);
-                if (width === 390 && (row.titleWidth ?? 0) < 96) failures.push(`${at}: the title keeps only ${row.titleWidth}px`);
-                if (!row.title || !/\d/.test(row.title)) failures.push(`${at}: no hover title`);
-                if (row.dotBefore !== null && row.dotAfter !== null && Math.abs(row.dotBefore - row.dotAfter) > 1) failures.push(`${at}: the dot sits ${row.dotBefore}px after the duration and ${row.dotAfter}px before the counter`);
-                if ((row.basis === "measured") === (row.text ?? "").includes("~")) failures.push(`${at}: basis ${row.basis} but caption "${row.text}"`);
-              }
-              /* Each band reads heavier than the one below: the colours differ and the weight never drops. */
-              const byBand = [0, 1, 2, 3].map((band) => captions.find((row) => row.band === band));
-              for (let band = 1; band < 4; band += 1) {
-                const low = byBand[band - 1]; const high = byBand[band];
-                if (low && high && low.color === high.color) failures.push(`${tag}: bands ${band - 1} and ${band} share the colour ${high.color}`);
-                if (low && high && (high.weight ?? 0) < (low.weight ?? 0)) failures.push(`${tag}: band ${band} is lighter than band ${band - 1}`);
-              }
-              if ((byBand[3]?.weight ?? 0) < 600) failures.push(`${tag}: band 3 is not semibold`);
-              const worst = captions.find((row) => row.text?.includes("99.9k"));
-              if (!worst) failures.push(`${tag}: the worst-case row is missing`);
-              const unit = lang === "uk" ? "токен" : "token";
-              if (!captions.every((row) => (row.title ?? "").includes(unit))) failures.push(`${tag}: a hover title is not in ${lang}`);
-              if (read.scrollWidth > read.clientWidth + 0.5) failures.push(`${tag}: the page overflows sideways`);
-              if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join(" | ")}`);
-              await page.locator("[data-context-tokens-feed]").screenshot({ path: path.join(pngDir, `tool-call-tokens-${width}-${scheme}-${lang}.png`) });
-            } finally { await context.close(); }
-          }
-        }
-      }
-    } finally { await browser.close(); server.stop(); }
-    fs.mkdirSync("evidence/tool-call-tokens", { recursive: true });
-    fs.writeFileSync("evidence/tool-call-tokens/rows.json", `${JSON.stringify({ readings }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-  }, 120_000);
-});
 
 browserTest("task chip: the phone task screen's Ask button attaches the task and opens the orchestrator's conversation", async () => {
   /* The phone's card is one button (#699), so the task chip's button sits where the phone keeps the card's
@@ -8962,6 +8857,7 @@ describe("an unused voice head and an agent's request on the phone", () => {
           await page.click("[data-mobile2-seat-card] [data-mobile2-seat-open]");
           await page.waitForSelector("[data-composer-field]", { timeout: 15_000 });
           await read("conversation");
+          if (!(readings[name("conversation")] as { docked: boolean }).docked) failures.push(`${name("conversation")}: the head is not in the composer's row`);
           if (pageErrors.length) failures.push(`${lang}: ${pageErrors.join("; ")}`);
         } finally { await context.close(); }
       }
@@ -11490,22 +11386,20 @@ describe("long conversation scroll", () => {
   }, 300_000);
 
   /*
-   * Folding a long operator message under the reader. Its «collapse» label is
-   * the deepest block under the top edge while the message is open; folding
-   * leaves the label in the DOM with no box, and a label with no box reads as
-   * a rectangle of zeros, which the feed used to take for the content having
-   * moved by the feed's own offset from the window. The message must stay put
-   * at every depth the label can sit at, and a row appended at the tail
-   * afterwards must not push it either.
+   * Folding a long operator message under the reader. The control that folds
+   * it stands under its text, so the row's top is off the screen when it is
+   * pressed: the control and what follows it must stay where they were, at
+   * every height the control can stand at, in the middle of the feed and at
+   * its followed end, and rows appended afterwards must not push them either.
    */
-  browserTest("folding a long message under the reader leaves it where it was", async () => {
+  browserTest("folding a long message under the reader leaves its control and what follows in place", async () => {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();
     const out = path.resolve(".artifacts/scroll-history");
     fs.mkdirSync(out, { recursive: true });
     const readings: unknown[] = [];
     try {
-      for (const locale of ["en", "uk"] as const) for (const depth of [-3, 3, 8, 14]) {
+      for (const locale of ["en", "uk"] as const) for (const depth of [120, 300, 520, "tail"] as const) {
         const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
         try {
           await context.addInitScript((lang) => localStorage.setItem("llv_lang", lang), locale);
@@ -11517,50 +11411,61 @@ describe("long conversation scroll", () => {
           await page.waitForTimeout(500);
           const cdp = await context.newCDPSession(page);
           const scroller = page.locator("[data-log-feed-scroller]");
-          // The twelfth long operator message, opened with a tap on its summary.
-          const mark = () => page.evaluate(() => {
-            const feed = document.querySelector<HTMLElement>("[data-log-feed-scroller]")!;
-            const details = feed.querySelectorAll<HTMLElement>("[data-user-bubble] details")[12]!;
-            details.dataset.probe = "1";
-            details.closest<HTMLElement>("[data-feed-key]")!.dataset.probeRow = "1";
-            feed.scrollTop += details.getBoundingClientRect().top - feed.getBoundingClientRect().top - 300;
+          // The control's height in the feed, and the top of the row after its message.
+          const place = () => page.evaluate(() => {
+            const top = document.querySelector("[data-log-feed-scroller]")!.getBoundingClientRect().top;
+            const control = document.querySelector("[data-probe]")!;
+            return { control: control.getBoundingClientRect().top - top, open: control.getAttribute("aria-expanded") === "true",
+              row: control.closest("[data-feed-key]")!.getBoundingClientRect().top - top,
+              next: control.closest("[data-feed-key]")!.nextElementSibling!.getBoundingClientRect().top - top };
           });
-          await mark();
+          const stand = (at: number) => scroller.evaluate((el, target) => {
+            el.scrollTop += el.querySelector("[data-probe]")!.getBoundingClientRect().top - el.getBoundingClientRect().top - target;
+          }, at);
+          await page.evaluate((last) => {
+            const controls = document.querySelectorAll<HTMLElement>("[data-user-bubble] button[aria-expanded]");
+            controls[last ? controls.length - 1 : 12]!.dataset.probe = "";
+          }, depth === "tail");
+          await stand(300);
           await page.waitForTimeout(400);
-          await tap(page, cdp, "[data-probe] > summary");
+          await tap(page, cdp, "[data-probe]");
           await page.waitForTimeout(400);
-          const rowTop = () => page.evaluate(() => document.querySelector<HTMLElement>("[data-probe-row]")!.getBoundingClientRect().top
-            - document.querySelector<HTMLElement>("[data-log-feed-scroller]")!.getBoundingClientRect().top);
-          await scroller.evaluate((el, target) => {
-            const row = el.querySelector<HTMLElement>("[data-probe-row]")!;
-            el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - target;
-          }, depth);
-          await page.waitForTimeout(300);
-          // One real wheel step releases the tail, so the feed keeps an anchor of its own.
-          await scroller.hover();
-          await page.mouse.wheel(0, 1);
-          await page.waitForTimeout(900);
-          const before = await rowTop();
-          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-before.png`) });
-          await tap(page, cdp, "[data-probe] > summary");
-          await page.waitForTimeout(900);
-          const folded = await rowTop();
-          const closed = await page.evaluate(() => !document.querySelector<HTMLDetailsElement>("[data-probe]")!.open);
-          for (let n = 0; n < 5; n += 1) {
-            await page.evaluate(() => (window as unknown as { historyFixture: { append(): void } }).historyFixture.append());
-            await page.waitForTimeout(150);
+          if (depth === "tail") {
+            // The way back to the end: the feed follows again.
+            await tap(page, cdp, "[data-feed-jump-pill]");
+            await page.waitForFunction(() => !document.querySelector("[data-feed-faded]"));
+          } else {
+            await stand(depth);
+            await page.waitForTimeout(300);
+            // One real wheel step releases the tail, so the feed keeps an anchor of its own.
+            await scroller.hover();
+            await page.mouse.wheel(0, 1);
           }
-          await page.waitForTimeout(500);
-          const appended = await rowTop();
-          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-after.png`) });
-          const reading = { locale, depth, before: Math.round(before * 100) / 100, folded: Math.round(folded * 100) / 100,
-            appended: Math.round(appended * 100) / 100, closed };
+          await page.waitForTimeout(900);
+          const before = await place();
+          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-before.png`) });
+          await tap(page, cdp, "[data-probe]");
+          await page.waitForTimeout(900);
+          const folded = await place();
+          await page.screenshot({ path: path.join(out, `fold-${locale}-${depth}-folded.png`) });
+          if (depth !== "tail") {
+            for (let n = 0; n < 5; n += 1) {
+              await page.evaluate(() => (window as unknown as { historyFixture: { append(): void } }).historyFixture.append());
+              await page.waitForTimeout(150);
+            }
+            await page.waitForTimeout(500);
+          }
+          const after = await place();
+          const reading = { locale, depth, before, folded, after };
           readings.push(reading);
           console.log(`scroll-history fold ${JSON.stringify(reading)}`);
           expect(errors).toEqual([]);
-          expect(closed).toBe(true);
-          expect(Math.abs(folded - before)).toBeLessThanOrEqual(3);
-          expect(Math.abs(appended - before)).toBeLessThanOrEqual(3);
+          expect([before.open, folded.open]).toEqual([true, false]);
+          expect(before.row).toBeLessThan(0);
+          for (const now of [folded, after]) {
+            expect(Math.abs(now.control - before.control)).toBeLessThanOrEqual(1);
+            expect(Math.abs(now.next - before.next)).toBeLessThanOrEqual(1);
+          }
           await cdp.detach();
         } finally { await context.close(); }
       }
@@ -12301,9 +12206,13 @@ describe("prototype review on the phone", () => {
         };
         await pinch(40, 90);
         const viewer = page.locator('[role=dialog]:has([data-lightbox-position])');
-        const zoomed = await viewer.locator('button[aria-label="'+translate(lang, "lightbox.resetZoom")+'"]').innerText();
-        expect(parseInt(zoomed)).toBeGreaterThan(100);
-        await viewer.locator('button[aria-label="'+translate(lang, "lightbox.resetZoom")+'"]').click();
+        /* The viewer draws no zoom of its own: the picture's size says it, and a double tap brings it back to fit. */
+        const scale = () => viewer.locator("img:not([hidden])").evaluate((image) => new DOMMatrix(getComputedStyle(image).transform).a);
+        const zoomed = await scale();
+        expect(zoomed).toBeGreaterThan(1);
+        for (let tap = 0; tap < 2; tap += 1) { await touch(cdp, [[195, 420]]); await pause(page, 90); }
+        await pause(page, 450);
+        expect(await scale()).toBe(1);
         const place = await page.locator('[data-lightbox-position]').innerText();
         await touch(cdp, along([300, 420], [110, 422], 10));
         await page.waitForFunction(before => document.querySelector("[data-lightbox-position]")?.textContent !== before, place);
@@ -12990,6 +12899,16 @@ describe("phone lane checks", () => {
   }, 1_800_000);
 });
 
+/** What the voice head says: in its row in a conversation, in its bubble elsewhere. */
+const VOICE_WORDS = "[data-phone-voice-bubble], [data-phone-voice-said]";
+/** A failure or a change of the connection the head says in a conversation's row. */
+const VOICE_NOTICE = "[data-phone-voice-said][data-code]";
+/** A press of the head opens its sheet; the sheet's own × closes it. */
+const tapVoiceHead = async (page: Page) => {
+  const close = page.locator("[data-phone-voice-sheet] [data-mobile2-close]");
+  await (await close.count() ? close : page.locator("[data-phone-voice-head]")).tap();
+};
+
 describe("phone voice head", () => {
   /*
    * The voice companion's head on the phone (docs/design/phone-voice-head-build.md, the operator's variant 1 of
@@ -13096,9 +13015,11 @@ describe("phone voice head", () => {
     const head = rect(document.querySelector("[data-phone-voice-head]"));
     const bubbleNode = document.querySelector<HTMLElement>("[data-phone-voice-bubble]");
     const bubble = rect(bubbleNode);
+    /* In a conversation the head and its words stand in the row over the field. */
+    const row = document.querySelector<HTMLElement>(".pvc-docked"), saidNode = row?.querySelector<HTMLElement>("[data-phone-voice-said]") ?? null;
     const plateNode = document.querySelector<HTMLElement>("[data-phone-voice-plate]");
     const plate = rect(plateNode);
-    const pop = rect(document.querySelector("[data-phone-voice-pop]"));
+    const pop = rect(document.querySelector("[data-phone-voice-pop], [data-phone-voice-sheet] [role=dialog]"));
     /* What the cleared page hides whole is not on screen: the head and its words stand on the plate, not on those rows. */
     const shown = (item: R) => !plate || area(plate, item) < item.width * item.height - 1;
     const under = (shape: R | null, list: R[]) => Math.round(list.filter(shown).reduce((sum, item) => sum + area(shape, item), 0));
@@ -13125,7 +13046,7 @@ describe("phone voice head", () => {
     const inside = (shape: R | null) => !shape || (shape.x >= 0 && shape.y >= 0 && shape.x + shape.width <= innerWidth + 0.5 && shape.y + shape.height <= innerHeight + 0.5);
     const headNode = document.querySelector<HTMLElement>("[data-phone-voice-head]");
     return {
-      head, bubble, plate, pop, sheet: rect(sheetNode), footer: rect(footerNode),
+      docked: row !== null, head, bubble, plate, pop, sheet: rect(sheetNode), footer: rect(footerNode),
       phase: root?.getAttribute("data-phase") ?? null, side: root?.getAttribute("data-side") ?? null, sheetState: root?.getAttribute("data-sheet") ?? null,
       callStart: Number(root?.getAttribute("data-call-start") ?? NaN),
       chromeLine: chrome.length ? Math.min(...chrome.map(lineAbove)) : null,
@@ -13152,11 +13073,13 @@ describe("phone voice head", () => {
         return { atEnd: body.scrollHeight - body.scrollTop - body.clientHeight < 2, bottom: frame.bottom, lastBottom, padding: parseFloat(getComputedStyle(body).paddingBottom) };
       })(),
       inViewport: inside(head) && inside(bubble) && inside(pop),
-      wordsCut: !!bubbleNode && (() => { const text = bubbleNode.querySelector<HTMLElement>(".vc-text")!; return text.scrollHeight > text.clientHeight + 1; })(),
-      words: bubbleNode?.textContent ?? null,
+      wordsCut: bubbleNode ? (() => { const text = bubbleNode.querySelector<HTMLElement>(".vc-text")!; return text.scrollHeight > text.clientHeight + 1; })()
+        /* Speech in the row is one line that ends in dots; a notice is said whole. */
+        : !!saidNode?.dataset.code && (saidNode.scrollHeight > saidNode.clientHeight + 1 || saidNode.scrollWidth > saidNode.clientWidth + 1),
+      words: (bubbleNode ?? saidNode)?.textContent ?? null,
       dot: rect(document.querySelector("[data-phone-voice-dot]"))?.width ?? null,
       headLook: headNode ? { border: getComputedStyle(headNode).borderTopStyle, character: getComputedStyle(headNode.querySelector(".vc-char")!).opacity } : null,
-      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem]")].map((row) => {
+      popRows: [...document.querySelectorAll<HTMLElement>("[data-phone-voice-pop] [role=menuitem], [data-phone-voice-sheet] :is([data-phone-voice-mute], [data-phone-voice-end], [data-phone-voice-resume], [data-phone-voice-talk], [data-phone-voice-settings], [data-phone-voice-transcript], [data-phone-voice-hide])")].map((row) => {
         const r = row.getBoundingClientRect(); const label = document.createRange(); label.selectNodeContents(row);
         return { key: [...row.attributes].find((a) => a.name.startsWith("data-phone-voice-"))?.name.replace("data-phone-voice-", "") ?? null, height: Math.round(r.height), text: row.textContent, cut: label.getBoundingClientRect().right > r.right + 0.5 };
       }),
@@ -13288,7 +13211,7 @@ describe("phone voice head", () => {
             if (!reading.inViewport) fail(scene, "the head, its words or its menu leave the viewport");
             if (reading.sideways > 0) fail(scene, `the page scrolls sideways by ${reading.sideways}px`);
             if (reading.wordsCut) fail(scene, "the bubble's text is cut");
-            if (reading.head && scene !== "drag") {
+            if (reading.head && scene !== "drag" && !reading.docked) {
               if (Math.round(reading.head.width) !== 52 || Math.round(reading.head.height) !== 52) fail(scene, `the head is ${reading.head.width}×${reading.head.height}`);
               /* Over an open sheet the page is dimmed and takes no touch: the sheet's own readings below answer for it. Over a
                  list read away from its end, rows pass under the head as the operator scrolls; at its end the band holds them clear. */
@@ -13310,7 +13233,7 @@ describe("phone voice head", () => {
           };
           const tapAt = async (selector: string) => { await page.waitForSelector(selector, { timeout: 10_000 }); await tap(page, cdp, selector); await pause(page, 300); };
           const headRow = async (row: string) => {
-            if (!await page.locator("[data-phone-voice-pop]").count()) await tapAt(HEAD);
+            if (!await page.locator("[data-phone-voice-pop], [data-phone-voice-sheet]").count()) await tapAt(HEAD);
             await tapAt(`[data-phone-voice-${row}]`);
           };
           const boardOf = async (index: number) => {
@@ -13330,21 +13253,22 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 500);
               const talk = await shot("talk");
-              if (!talk.bubble || !talk.words) fail("talk", "no words are shown while it speaks");
+              if (!talk.words) fail("talk", "no words are shown while it speaks");
               if (talk.feedAtEnd !== true) fail("talk", "the conversation is not at its end with the band in place");
 
               await tapAt(HEAD);
-              await page.waitForSelector("[data-phone-voice-pop] [data-phone-voice-end]", { timeout: 5_000 });
+              await page.waitForSelector("[data-phone-voice-sheet] [data-phone-voice-end]", { timeout: 5_000 });
               const menu = await shot("menu");
               if (menu.popRows.map((row) => row.key).join() !== "mute,end,hide") fail("menu", `the rows in a call are ${JSON.stringify(menu.popRows.map((row) => row.key))}`);
               if (menu.popRows.some((row) => row.height < 44 || row.cut)) fail("menu", `a row is under 44 px or cut: ${JSON.stringify(menu.popRows)}`);
               if (!/\d+:\d\d/u.test(menu.status ?? "")) fail("menu", `the status line has no clock: ${menu.status}`);
-              await tapAt(HEAD);
+              await tapVoiceHead(page);
+              await page.waitForSelector("[data-phone-voice-sheet]", { state: "detached", timeout: 5_000 });
 
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 10_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 10_000 });
               await page.locator(BAR_MENU).first().click();
               await page.waitForSelector("[data-mobile2-sheet=menu]", { timeout: 10_000 });
               await pause(page, 700);
@@ -13383,14 +13307,14 @@ describe("phone voice head", () => {
               if (hidden.head) fail("hidden", "the head is still on screen after «Сховати»");
               if (hidden.record.closes < 1) fail("hidden", "«Сховати» did not close the call");
               if (!hidden.stored || JSON.parse(hidden.stored).hidden !== true) fail("hidden", `the stored choice reads ${hidden.stored}`);
-              if (before.feedBand === null || hidden.feedBand === null || before.feedBand < 60 || hidden.feedBand !== 0) fail("hidden", `the band did not go with the head: ${before.feedBand} then ${hidden.feedBand}`);
+              if (before.feedBand !== 0 || hidden.feedBand !== 0) fail("hidden", `a conversation keeps a band for the head: ${before.feedBand} then ${hidden.feedBand}`);
               if (hidden.record.starts.length !== 1) fail("hidden", `${hidden.record.starts.length} calls were started`);
             } else if (group === "devices") {
               await page.waitForSelector("[data-mobile-message=agent]", { timeout: 30_000 });
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               const said = await shot("mic-fallback");
               const normal = (text: string | null) => (text ?? "").replace(/[\s\u200b\u00a0]+/gu, " ").trim();
@@ -13398,10 +13322,10 @@ describe("phone voice head", () => {
               if (said.wordsCut) fail("mic-fallback", "the notice is cut");
 
               await tapAt(HEAD);
-              await page.waitForSelector("[data-phone-voice-pop] [data-phone-voice-mic]", { timeout: 5_000 });
+              await page.waitForSelector("[data-phone-voice-sheet] [data-phone-voice-mic]", { timeout: 5_000 });
               const line = await shot("mic-line");
               const mic = await page.evaluate(() => {
-                const pop = document.querySelector<HTMLElement>("[data-phone-voice-pop]")!.getBoundingClientRect();
+                const pop = document.querySelector<HTMLElement>("[data-phone-voice-sheet] [role=dialog]")!.getBoundingClientRect();
                 const row = document.querySelector<HTMLElement>("[data-phone-voice-mic]")!;
                 const name = row.querySelector<HTMLElement>(".pvc-mic-name")!;
                 const box = row.getBoundingClientRect();
@@ -13416,7 +13340,6 @@ describe("phone voice head", () => {
               if (mic.cut) fail("mic-line", `the line is cut by its box without room (${mic.popWidth}px popover)`);
               if (line.popRows.map((row) => row.key).join() !== "mute,end,settings,hide") fail("mic-line", `the rows are ${JSON.stringify(line.popRows.map((row) => row.key))}`);
               if (line.popRows.some((row) => row.height < 44 || row.cut)) fail("mic-line", `a row is under 44 px or cut: ${JSON.stringify(line.popRows)}`);
-              await tapAt(HEAD);
               await headRow("end");
               await pause(page, 400);
               await tapAt(HEAD);
@@ -13426,7 +13349,7 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               const said = await shot("speakers-fallback");
               const normal = (text: string | null) => (text ?? "").replace(/[\s\u200b\u00a0]+/gu, " ").trim();
@@ -13437,7 +13360,7 @@ describe("phone voice head", () => {
               await pause(page, 900);
               step = "talk tap";
               await headRow("talk");
-              await page.waitForSelector("[data-phone-voice-bubble]", { timeout: 20_000 });
+              await page.waitForSelector(VOICE_WORDS, { timeout: 20_000 });
               await pause(page, 400);
               step = "open the settings";
               await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-voice-companion-settings")));
@@ -13629,16 +13552,16 @@ describe("phone orchestrator reads", () => {
           await page.goto(`${base}/?voice=reads&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           const head = page.locator("[data-phone-voice-head]");
           await head.waitFor(); await page.locator("[data-mobile-message=agent]").first().waitFor(); await pause(page, 900);
-          await head.tap(); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-talk]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           const panel = page.locator("[data-companion-transcript-view]");
           await panel.locator("[data-transcript-report]").waitFor();
           // Capture the settled panel: an entrance frame still shows the page through it.
           await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); const end = animation.effect?.getComputedTiming().endTime; animation.currentTime = typeof end === "number" && Number.isFinite(end) ? end : 0; } });
           expect(await panel.getAttribute("aria-modal")).toBe("true");
           expect(await panel.locator(".vc-answer").textContent()).toBe(text);
-          expect(await page.locator("[data-phone-voice-bubble]").count()).toBe(0);
+          expect(await page.locator(VOICE_NOTICE).count()).toBe(0);
           const geometry = await panel.evaluate(node => {
             const r = node.getBoundingClientRect();
             return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height, sideways: node.scrollWidth - node.clientWidth,
@@ -13672,15 +13595,15 @@ describe("phone orchestrator reads", () => {
           expect(await page.locator("[data-phone-voice]").getAttribute("data-phase")).not.toBe("offline");
           await close.tap(); await panel.waitFor({ state: "detached" });
           await page.waitForFunction(() => document.activeElement?.hasAttribute("data-phone-voice-head"));
-          await head.tap(); await page.locator("[data-phone-voice-end]").tap(); ended = true;
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-end]").tap(); ended = true;
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           await panel.locator("[data-transcript-report]").waitFor();
           await page.waitForFunction(label => document.querySelector(".pvc-conversation .vc-tr-sub")?.textContent?.includes(label), lang === "uk" ? "завершено" : "ended");
           expect(await panel.locator(".vc-answer").textContent()).toBe(text);
           expect(await panel.locator(".vc-tr-sub").textContent()).toContain(lang === "uk" ? "завершено" : "ended");
           await page.keyboard.press("Escape"); await panel.waitFor({ state: "detached" });
-          await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
           await panel.waitFor();
           await page.locator("[data-phone-voice-conversation]").tap({ position: { x: 2, y: size.height - 2 } });
           await panel.waitFor({ state: "detached" });
@@ -13761,7 +13684,7 @@ describe("phone voice call history", () => {
           const head = page.locator("[data-phone-voice-head]");
           await head.waitFor(); await pause(page, 900);
           expect(await page.evaluate(() => (history.state as { mobile2?: { stack: Array<{ kind: string }> } } | null)?.mobile2?.stack.at(-1)?.kind ?? "board")).toBe("board");
-          await head.tap();
+          await tapVoiceHead(page);
           await page.locator("[data-phone-voice-transcript]").tap();
           const panel = page.locator("[data-companion-transcript-view]");
           const picker = panel.locator("select[data-transcript-calls]");
@@ -13833,7 +13756,7 @@ describe("phone voice drop", () => {
       }
     }
     return { text: node.textContent, inside: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight, clipped,
-      clamped: [...node.querySelectorAll<HTMLElement>(".vc-text")].some(text => text.scrollHeight > text.clientHeight + 1) };
+      clamped: [node as HTMLElement, ...node.querySelectorAll<HTMLElement>(".vc-text")].some(text => text.scrollHeight > text.clientHeight + 1) };
   };
   browserTest("same-part voice recovery notice on phone", async () => {
     const out = path.resolve(process.env.LLV_VOICE_RECONNECT_EVIDENCE ?? ".artifacts/voice-reconnect", "phone");
@@ -13853,17 +13776,17 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
           await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.blip());
           await page.clock.runFor(1_500);
-          const notice = page.locator('[data-phone-voice-bubble][data-code="CONNECTION_UNSTEADY"]');
+          const notice = page.locator('[data-phone-voice-said][data-code="CONNECTION_UNSTEADY"]');
           const geometry = await notice.evaluate(voiceBubbleGeometry);
           expect(geometry).toMatchObject({ inside: true, clipped: [], clamped: false });
           expect(geometry.text?.replace(/\u00a0/gu, " ")).toBe(lang === "uk" ? "Перепідключаюся…" : "Reconnecting…");
           await page.screenshot({ path: path.join(out, `${width}-${lang}-${scheme}-same-part.png`) });
-          await head.tap(); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await head.tap();
+          await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await tapVoiceHead(page);
           const session = await page.evaluate(() => {
             const control = (window as unknown as { voiceReconnect: Controls }).voiceReconnect;
             control.heal(); return control.read();
@@ -13901,7 +13824,7 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           const root = page.locator("[data-phone-voice]");
           const ring = () => root.evaluate(node => getComputedStyle(node).getPropertyValue("--vc-ring").trim());
@@ -13934,43 +13857,43 @@ describe("phone voice drop", () => {
           await page.clock.runFor(1_500);
           const head = page.locator("[data-phone-voice-head]");
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
-          await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap();
           await page.clock.runFor(100);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
           const control = (action: "drop" | "release" | "fail") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
           const capture = async (state: string) => {
             await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 1000; } });
             await page.clock.runFor(400);
-            const bubble = page.locator("[data-phone-voice-bubble]"); await bubble.waitFor();
+            const bubble = page.locator(VOICE_NOTICE); await bubble.waitFor();
             const geometry = await bubble.evaluate(voiceBubbleGeometry);
             expect(geometry.inside).toBe(true); expect(geometry.clipped).toEqual([]); expect(geometry.clamped).toBe(false);
             const frame = `${lang}-${scheme}-${state}.png`; await page.screenshot({ path: path.join(out, frame) }); readings.push({ lang, scheme, state, frame, ...geometry });
           };
           await control("drop"); await page.clock.runFor(300);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "reconnecting");
-          await head.tap(); expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await head.tap();
+          await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0); expect(await page.locator("[data-phone-voice-end]").isEnabled()).toBe(true); await tapVoiceHead(page);
           await capture("reconnecting");
-          await head.tap();
+          await tapVoiceHead(page);
           const mute = page.locator("[data-phone-voice-mute]"); expect(await mute.isEnabled()).toBe(true); await mute.tap();
           expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
           expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true);
-          await head.tap();
-          await page.clock.runFor(5_000); await head.tap(); await page.clock.runFor(1_000);
+          await tapVoiceHead(page);
+          await page.clock.runFor(5_000); await tapVoiceHead(page); await page.clock.runFor(1_000);
           const beforeClock = await page.locator("[data-phone-voice-clock]").innerText();
           const seconds = (value: string) => { const parts = value.match(/(\d+):(\d+)/)!; return Number(parts[1]) * 60 + Number(parts[2]); };
-          expect(seconds(beforeClock)).toBeGreaterThanOrEqual(5); await head.tap();
+          expect(seconds(beforeClock)).toBeGreaterThanOrEqual(5); await tapVoiceHead(page);
           await control("release"); await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "idle");
-          await head.tap(); expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
-          expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true); await head.tap();
-          await head.tap(); expect(seconds(await page.locator("[data-phone-voice-clock]").innerText())).toBeGreaterThanOrEqual(seconds(beforeClock)); await head.tap();
+          await tapVoiceHead(page); expect((await mute.innerText()).trim()).toBe(translate(lang, "voiceCompanion.unmute"));
+          expect((await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read())).muted).toBe(true); await tapVoiceHead(page);
+          await tapVoiceHead(page); expect(seconds(await page.locator("[data-phone-voice-clock]").innerText())).toBeGreaterThanOrEqual(seconds(beforeClock)); await tapVoiceHead(page);
           await capture("back");
           await control("fail"); await control("drop"); await page.clock.runFor(60_000);
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
-          await capture("gave-up"); await head.tap(); expect(await page.locator("[data-phone-voice-resume]").isEnabled()).toBe(true);
+          await capture("gave-up"); await tapVoiceHead(page); expect(await page.locator("[data-phone-voice-resume]").isEnabled()).toBe(true);
           const observed = await page.evaluate(() => (window as unknown as { voiceReconnect: Controls }).voiceReconnect.read());
           expect(observed.opens).toBe(1); expect(observed.sounds.filter(sound => sound === "give-up")).toHaveLength(1); expect(errors).toEqual([]);
           await page.locator("[data-phone-voice-resume]").tap();
-          await page.waitForFunction(() => document.querySelector("[data-phone-voice-bubble]")?.textContent?.length);
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice-said]")?.textContent?.length);
         } finally { await context.close(); }
       }
       fs.mkdirSync("evidence/voice-companion", { recursive: true });
@@ -13993,7 +13916,7 @@ describe("phone voice drop", () => {
           await page.clock.install({ time: Date.UTC(2026, 10, 4, 12) }); await page.clock.pauseAt(Date.UTC(2026, 10, 4, 12, 1));
           await page.goto(`${base}/?voice=reconnect&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           await page.clock.runFor(1_500);
-          const head = page.locator("[data-phone-voice-head]"), bubble = page.locator("[data-phone-voice-bubble]");
+          const head = page.locator("[data-phone-voice-head]"), bubble = page.locator(VOICE_NOTICE);
           for (let frame = 0; frame < 50 && !(await head.count()); frame++) await page.clock.runFor(100);
           const phase = (value: string) => page.waitForFunction(value => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === value, value);
           const control = (action: "drop" | "release" | "fail") => page.evaluate(action => (window as unknown as { voiceReconnect: Controls }).voiceReconnect[action](), action);
@@ -14003,8 +13926,8 @@ describe("phone voice drop", () => {
             await page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 1000; } });
             const name = `${lang}-${scheme}-${state}.png`; await page.screenshot({ path: path.join(out, name) }); return name;
           };
-          const talk = async () => { await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100); await phase("idle"); };
-          const end = async () => { await head.tap(); await page.clock.runFor(100); await page.locator("[data-phone-voice-end]").tap(); await phase("offline"); };
+          const talk = async () => { await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-talk]").tap(); await page.clock.runFor(100); await phase("idle"); };
+          const end = async () => { await tapVoiceHead(page); await page.clock.runFor(100); await page.locator("[data-phone-voice-end]").tap(); await phase("offline"); };
 
           /* The attempt's start is held by the fixture, so End finds it unanswered. */
           await talk();
@@ -14023,11 +13946,11 @@ describe("phone voice drop", () => {
           await control("release"); await page.clock.runFor(1_000);
           expect(await page.locator("[data-phone-voice]").getAttribute("data-phase")).toBe("offline");
           expect(await bubble.count()).toBe(0); expect(await starts()).toBe(dialled);
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           expect(await page.locator("[data-phone-voice-resume]").count()).toBe(0);
           expect(await page.locator("[data-phone-voice-talk]").isEnabled()).toBe(true);
           const endedMenu = await frame("ended-unanswered-menu");
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           readings.push({ lang, scheme, state: "ended-unanswered", frame: ended, menuFrame: endedMenu, bubbles: 0, label: offline });
 
           /* A later call of the same page says its own reconnect again; its attempt is refused, and End lands in the backoff. */
@@ -14036,13 +13959,13 @@ describe("phone voice drop", () => {
           expect(await bubble.getAttribute("data-code"), "the later reconnect says its line").toBe("RECONNECTING");
           expect(await starts()).toBe(dialled + 2);
           await end();
-          await page.waitForFunction(() => document.querySelector("[data-phone-voice-bubble]")?.getAttribute("data-code") === "CONNECTION_LOST");
+          await page.waitForFunction(() => document.querySelector("[data-phone-voice-said]")?.getAttribute("data-code") === "CONNECTION_LOST");
           await page.clock.runFor(12_400);
           expect(await bubble.getAttribute("data-code"), "the drop line stays past the linger while the call is offered").toBe("CONNECTION_LOST");
           const geometry = await bubble.evaluate(voiceBubbleGeometry);
           expect(geometry.inside).toBe(true); expect(geometry.clipped).toEqual([]); expect(geometry.clamped).toBe(false);
           const backoff = await frame("ended-backoff");
-          await head.tap(); await page.clock.runFor(100);
+          await tapVoiceHead(page); await page.clock.runFor(100);
           const resume = page.locator("[data-phone-voice-resume]");
           expect(await resume.isEnabled()).toBe(true);
           expect((await resume.innerText()).trim()).toBe(translate(lang, "voiceCompanion.reconnect"));
@@ -14127,12 +14050,12 @@ describe("phone voice drop", () => {
           const prefix = `${size.width}x${size.height}-${lang}-${scheme}`;
           const head = page.locator("[data-phone-voice-head]");
           const voice = page.locator("[data-phone-voice]");
-          const bubble = page.locator("[data-phone-voice-bubble]");
+          const bubble = page.locator(VOICE_NOTICE);
           const panel = page.locator("[data-companion-transcript-view]");
           const settled = () => page.evaluate(() => { for (const animation of document.getAnimations()) { animation.pause(); const end = animation.effect?.getComputedTiming().endTime; animation.currentTime = typeof end === "number" && Number.isFinite(end) ? end : 0; } });
           const inside = (box: { x: number; y: number; width: number; height: number } | null) => !!box && box.x >= 0 && box.y >= 0 && box.x + box.width <= size.width + 0.5 && box.y + box.height <= size.height + 0.5;
           const readHistory = async (frame: string, expected: string[]) => {
-            await head.tap(); await page.locator("[data-phone-voice-transcript]").tap();
+            await tapVoiceHead(page); await page.locator("[data-phone-voice-transcript]").tap();
             await panel.locator("[data-transcript-text]").first().waitFor();
             await page.waitForFunction((last) => document.querySelector("[data-companion-transcript-view]")?.textContent?.includes(last), expected.at(-1)!);
             await settled();
@@ -14150,14 +14073,14 @@ describe("phone voice drop", () => {
 
           await page.goto(`${base}/?voice=drop&voice-long=1&seatnoise=ii&runtime=structured#c=conversation_running`);
           await head.waitFor(); await page.locator("[data-mobile-message=agent]").first().waitFor(); await pause(page, 600);
-          await head.tap(); await page.locator("[data-phone-voice-talk]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-talk]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
           await pause(page, 900);
 
           /* The network goes mid-call. */
           await page.clock.install(); await page.clock.pauseAt(new Date());
           await page.evaluate(() => (window as unknown as { phoneVoice: { lose(): void } }).phoneVoice.lose());
-          await head.tap(); await page.locator("[data-phone-voice-end]").tap();
+          await tapVoiceHead(page); await page.locator("[data-phone-voice-end]").tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") === "offline");
           await bubble.waitFor();
           expect(closes.at(-1)).toMatchObject({ action: "close", sessionId: "drop-call-1", reason: "transport" });
@@ -14166,32 +14089,32 @@ describe("phone voice drop", () => {
           expect(inside(await bubble.boundingBox())).toBe(true);
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-1-dropped.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const resumeRow = page.locator("[data-phone-voice-resume]");
           await resumeRow.waitFor();
           expect(await resumeRow.textContent()).toBe(lang === "uk" ? "Відновити розмову" : "Reconnect");
-          expect(inside(await page.locator("[data-phone-voice-pop]").boundingBox())).toBe(true);
+          expect(inside(await page.locator('[data-phone-voice-sheet] [role="dialog"]').boundingBox())).toBe(true);
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-2-menu.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const dropped = await readHistory("3-history", said.map(([, text]) => text));
 
           /* A reload: nothing in the page's memory, the call still offered and readable. */
           await page.clock.resume();
           await page.reload();
           await head.waitFor(); await pause(page, 900);
-          await head.tap(); await resumeRow.waitFor();
+          await tapVoiceHead(page); await resumeRow.waitFor();
           await settled();
           await page.screenshot({ path: path.join(out, `${prefix}-4-reloaded-menu.png`) });
-          await head.tap();
+          await tapVoiceHead(page);
           const reloaded = await readHistory("5-reloaded-history", said.map(([, text]) => text));
 
           /* One tap continues the same call. */
-          await head.tap(); await resumeRow.tap();
+          await tapVoiceHead(page); await resumeRow.tap();
           await page.waitForFunction(() => document.querySelector("[data-phone-voice]")?.getAttribute("data-phase") !== "offline");
           expect(starts.at(-1)).toMatchObject({ action: "start", resume: "drop-call-1" });
           await bubble.waitFor();
-          await page.waitForFunction((text) => document.querySelector("[data-phone-voice-bubble]")?.textContent?.replace(/\u00a0/gu, " ") === text,
+          await page.waitForFunction((text) => document.querySelector("[data-phone-voice-said]")?.textContent?.replace(/\u00a0/gu, " ") === text,
             lang === "uk" ? "Зʼєднання відновлено." : "Connection restored.");
           expect(inside(await bubble.boundingBox())).toBe(true);
           await settled();
@@ -16098,16 +16021,15 @@ describe("Telegram multiple bots", () => {
 });
 
 /*
- * #1484: the phone composer's tools row lays the settings (model/effort chip,
- * Context toggle) out at the box's left edge and the actions (attach, dictate,
- * mic, send slot) at its right edge, on one line, every control a 44 px box.
+ * #1484: the phone composer's tools row lays the model and its effort out at
+ * the row's left edge and the actions (attach, dictate, mic, send) at its right
+ * edge, on one line, every control a 44 px box.
  * Read at both named phone widths and one between them, plus a landscape phone
  * (either axis under 640 × 600 takes the phone shell), with an empty field,
  * with a draft and while dictating (Chromium's fake microphone), in both
- * languages and both schemes. Recording takes the settings off the row so the
- * meter has width; the actions keep the right edge. Two conversations: a
- * structured Claude one (the chip alone) and the Codex one that offers context
- * mode (the chip and the Context toggle).
+ * languages and both schemes. Two conversations: a structured Claude one and
+ * the Codex one that offers context mode, whose toggle stands in the model's
+ * sheet on a phone and never on this row.
  *
  *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=… LLV_PHONE_TOOLS_OUT=<scratch> \
  *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "phone composer tools row"
@@ -16151,11 +16073,16 @@ describe("phone composer tools row", () => {
                 return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10, top: Math.round(r.top * 10) / 10, bottom: Math.round(r.bottom * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 };
               };
               const row = document.querySelector("[data-mobile2-tools]")!;
-              const settings = row.querySelector("[data-mobile2-tools-settings]");
-              const actions = row.querySelector("[data-mobile2-tools-actions]");
+              const settings = row.querySelector(".fld-lead button")?.closest(".fld-lead") ?? null;
+              /* The row's own padding is the edge both groups stand at. */
+              const pad = getComputedStyle(row), whole = row.getBoundingClientRect();
+              const inner = new DOMRect(whole.left + parseFloat(pad.paddingLeft), whole.top, whole.width - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight), whole.height);
+              const acting = [...row.querySelectorAll("button")].filter((element) => element.getClientRects().length > 0 && !settings?.contains(element)).map((element) => element.getBoundingClientRect());
+              const round = (value: number) => Math.round(value * 10) / 10;
+              const actions = acting.length ? { left: round(Math.min(...acting.map((r) => r.left))), right: round(Math.max(...acting.map((r) => r.right))) } : null;
               const name = (element: Element) => element.getAttribute("aria-label") ?? element.textContent?.trim() ?? element.tagName;
               const controls = [...row.querySelectorAll("button")].filter((element) => element.getClientRects().length > 0)
-                .map((element) => ({ name: name(element), toggle: element.hasAttribute("data-composer-context-toggle"), voiceCall: element.getAttribute("data-testid") === "voice-call-button", group: settings?.contains(element) ? "settings" : actions?.contains(element) ? "actions" : "row", box: box(element)! }));
+                .map((element) => ({ name: name(element), toggle: element.hasAttribute("data-composer-context-toggle"), voiceCall: element.getAttribute("data-testid") === "voice-call-button", group: settings?.contains(element) ? "settings" : "actions", box: box(element)! }));
               /* Text measured from its ranges, not its element boxes: each line of
                  visible text on the row and whether its own box clips it. */
               const range = document.createRange();
@@ -16174,7 +16101,7 @@ describe("phone composer tools row", () => {
               }
               const unit = document.querySelector("[data-mobile2-composer]");
               return {
-                row: box(row), settings: box(settings), actions: box(actions), unit: box(unit),
+                row: { ...box(row)!, left: round(inner.left), right: round(inner.right) }, settings: box(settings), actions, unit: box(unit),
                 rowStyle: { paddingLeft: getComputedStyle(unit!).paddingLeft, paddingRight: getComputedStyle(unit!).paddingRight },
                 rowOverflow: row.scrollWidth > row.clientWidth + 0.5,
                 pageOverflow: document.documentElement.scrollWidth > innerWidth,
@@ -16191,8 +16118,8 @@ describe("phone composer tools row", () => {
             if (unitBox) await page.screenshot({ path: path.join(out, `${shot}-unit.png`), clip: { x: 0, y: Math.max(0, unitBox.top - 8), width: viewport.width, height: Math.min(viewport.height - Math.max(0, unitBox.top - 8), unitBox.height + 16) } });
             const { row, settings, actions } = reading;
             if (!row || !actions) { failures.push(`${at}: the tools row is not whole`); continue; }
-            if (scene === "context" && draft !== "recording" && !reading.controls.some((control) => control.group === "settings" && control.toggle)) failures.push(`${at}: the Context toggle is not in the settings group`);
-            if (draft === "recording" ? settings : !settings) failures.push(`${at}: ${settings ? "settings stay on the row while recording" : "no settings group on the row"}`);
+            if (reading.controls.some((control) => control.toggle)) failures.push(`${at}: the Context toggle is on the phone's row`);
+            if (draft !== "recording" && !settings) failures.push(`${at}: no model on the row`);
             if (settings && settings.left - row.left > 1) failures.push(`${at}: settings start ${settings.left - row.left}px in from the row's left edge`);
             if (row.right - actions.right > 1) failures.push(`${at}: actions end ${row.right - actions.right}px short of the row's right edge`);
             if (settings && settings.right > actions.left + 0.5) failures.push(`${at}: settings run into the actions`);
@@ -16209,7 +16136,6 @@ describe("phone composer tools row", () => {
                  belongs to the voice lane; its size stays in the readings. */
               if (!control.voiceCall && (control.box.width < 44 - 0.5 || control.box.height < 44 - 0.5)) failures.push(`${at}: «${control.name}» is ${control.box.width}×${control.box.height}`);
               if (control.box.top < row.top - 0.5 || control.box.bottom > row.bottom + 0.5) failures.push(`${at}: «${control.name}» leaves the row's line`);
-              if (control.group === "row") failures.push(`${at}: «${control.name}» belongs to neither group`);
             }
             const ordered = [...reading.controls].sort((a, b) => a.box.left - b.box.left);
             for (let index = 1; index < ordered.length; index += 1) {
@@ -16606,6 +16532,9 @@ describe("phone composer multiline growth", () => {
             await field.waitFor();
             const tag = `${viewport.width}-${scheme}-${locale}`;
             await field.fill("");
+            /* At rest: a field that is written in stands at its full height at once. */
+            await field.evaluate(element => element.blur());
+            await page.waitForTimeout(100);
             const unit = page.locator("[data-mobile2-composer]");
             const empty = (await field.boundingBox())!.height;
             const emptyUnit = (await unit.boundingBox())!.height;
@@ -16618,7 +16547,7 @@ describe("phone composer multiline growth", () => {
                 expect(box.y).toBeGreaterThanOrEqual(0);
                 expect(box.y + box.height).toBeLessThanOrEqual(visibleHeight + 1);
               }
-              const box = (await page.locator("[data-mobile2-tools-actions]").boundingBox())!;
+              const box = (await page.locator("[data-mobile2-tools]").boundingBox())!;
               expect(box.x).toBeGreaterThanOrEqual(0);
               expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 1);
               expect(box.y + box.height).toBeLessThanOrEqual(visibleHeight + 1);
