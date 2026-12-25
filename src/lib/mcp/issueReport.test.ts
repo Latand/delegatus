@@ -156,7 +156,7 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
         : { kind: "unidentified" }),
       callerAttribution: () => caller,
       workspaceConversation: () => null,
-      workspaceProject: (id: string) => options.projects?.[id] ?? PROJECT,
+      workspaceProject: (id: string) => (options.projects?.[id] ?? PROJECT) || null,
       authorizedSeats: () => {
         const sources = productionManagerAuthoritySources();
         return authorizedManagerSeats({ ...sources, conversationFacts: id => id === legatusCaller.conversationId
@@ -220,6 +220,14 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
     expect(asked).toMatchObject({ ok: true, taskId: null });
     return resolvePrototypeReviewId(loadSeatRounds(), asked.reviewId as string)!;
   };
+  /** A seat asks with the whole form text and no stored preview, which stays
+      possible for a seat outside the report's project. */
+  const composes = async (digest: string, seat: CallerAttribution): Promise<string> => {
+    const asked = await as(seat).callTool("publish_prototype_review", { clientRequestId: `form-${next += 1}`,
+      ...issueReportApprovalForm({ digest, title: REPORT.title }, "en") }) as McpToolResult & Record<string, unknown>;
+    expect(asked).toMatchObject({ ok: true, taskId: null });
+    return resolvePrototypeReviewId(loadSeatRounds(), asked.reviewId as string)!;
+  };
   /** The operator answers the form in Delegatus, through the decision route. */
   const decides = async (reviewId: string, answer: Partial<DecidePrototypeInput> = YES, operatorToken?: string) => {
     reviewId = resolvePrototypeReviewId(loadSeatRounds(), reviewId)!;
@@ -235,7 +243,7 @@ function harness(options: { legatusProject?: () => string; readDenyList?: () => 
   /** The seat asks, and the operator chooses the approving option. */
   const approves = async (digest: string, seat = SEAT_CALLER) => decides(await asks(digest, seat));
   const reads = (reviewId: string) => as(legatusCaller).callTool("read_prototype_review", { reviewId });
-  return { as, call, published, asks, decides, approves, reads };
+  return { as, call, published, asks, composes, decides, approves, reads };
 }
 
 async function previewed(h: ReturnType<typeof harness>, report = REPORT, reporter = REPORTER): Promise<string> {
@@ -245,9 +253,8 @@ async function previewed(h: ReturnType<typeof harness>, report = REPORT, reporte
   return issueReportDigest(report);
 }
 
-/** A preview written before previews carried a project. A seat reads it back
-    in any project, which keeps cross-project form rules reachable. Its
-    creator's seat lineage is what proves its source to a Legatus reader. */
+/** A preview written before previews carried a project. Its creator's seat
+    lineage, or the project recorded for the creator, proves its owner. */
 function unscopedPreview(report = REPORT, createdBy = SEAT): string {
   const preview = recordIssueReportPreview({ ...report, privacyJudgment: JUDGMENT, hints: [], hintWarnings: [] }, createdBy, { directory: sandbox });
   expect(preview.project).toBeUndefined();
@@ -683,10 +690,10 @@ test.each(["foreign project", "different digest", "changed text", "agent answer"
   const foreign = "conversation_foreign_seat";
   designate("repo-foreign", foreign);
   const h = harness({ projects: { [foreign]: "repo-foreign" } });
-  const digest = kind === "foreign project" ? unscopedPreview() : await previewed(h);
-  const approver = kind === "foreign project" ? { ...SEAT_CALLER, conversationId: foreign } : SEAT_CALLER;
+  const digest = await previewed(h);
   const form = kind === "different digest" ? issueReportApprovalForm({ digest: "e".repeat(64), title: REPORT.title }, "en") : undefined;
-  const reviewId = await h.asks(digest, approver, form);
+  const reviewId = kind === "foreign project" ? await h.composes(digest, { ...SEAT_CALLER, conversationId: foreign })
+    : await h.asks(digest, SEAT_CALLER, form);
   if (kind === "agent answer") {
     expect(decidePrototype({ kind: "autonomous-seat", project: PROJECT, conversationId: SEAT, authorize: () => {} }, null,
       { reviewId, chosen: [], comment: "", ...YES }, { ...prototypeWorld, orchestrator: () => null })).toBe(true);
@@ -746,8 +753,8 @@ test("a predecessor's approval form in another project stays with that project",
   designate(PROJECT, SEAT);
   designate("repo-foreign", SEAT);
   const h = harness({ projects: { [SEAT]: "repo-foreign" } });
-  const digest = unscopedPreview();
-  await h.approves(digest);
+  const digest = await previewed(h);
+  await h.decides(await h.composes(digest, SEAT_CALLER));
   tick();
   designate(PROJECT, OTHER_SEAT);
   await h.call(OTHER_SEAT_CALLER, { action: "show", digest });
@@ -953,9 +960,10 @@ test.each([
 });
 
 test("an approved legacy preview with hints reaches the publisher", async () => {
+  designate(PROJECT, SEAT);
   const h = harness();
   const report = { title: REPORT.title, body: "It could not reach local" + "host." };
-  const legacy = recordIssueReportPreview(report, null, { directory: sandbox });
+  const legacy = recordIssueReportPreview(report, SEAT, { directory: sandbox });
   const shown = await h.call(SEAT_CALLER, { action: "show", digest: legacy.digest });
   expect(shown.hints).toEqual(expect.arrayContaining([expect.objectContaining({ class: "host" })]));
   expect(shown.privacyJudgment).toMatchObject({ assessment: expect.stringContaining("legacy preview") });
@@ -1065,10 +1073,10 @@ test("a Legatus publisher honors the effective operator choice across projects f
   designate(project, legatusCaller.conversationId!);
   designate(PROJECT, SEAT);
   const h = harness({ repository: () => ownRepository, projects: { [legatusCaller.conversationId!]: project } });
-  const digest = unscopedPreview();
+  const digest = await previewed(h, REPORT, legatusCaller);
   const proof = process.env.DELEGATUS_OPERATOR_TOKEN;
   await h.decides(await h.asks(digest, legatusCaller), YES, proof);
-  const otherForm = await h.asks(digest);
+  const otherForm = await h.composes(digest, SEAT_CALLER);
   const publish = () => h.call(legatusCaller, { action: "publish", digest });
   await h.decides(otherForm, NO, proof);
   expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });
@@ -1206,6 +1214,106 @@ test("a preview stays closed to a caller whose project cannot be told", async ()
   expect(await h.call(REPORTER, { action: "show", digest })).toMatchObject({ ok: true, title: REPORT.title });
 });
 
+test("the same words previewed in another project neither read nor change the first project's review", async () => {
+  const foreign = "repo-report-foreign";
+  const people: string[] = [];
+  const h = harness({ projects: { [OTHER_SEAT]: foreign }, readDenyList: () => ({ ...DENY, people }) });
+  const digest = await previewed(h);
+  const mine = () => readIssueReportPreview(digest, sandbox);
+  const before = mine();
+  const files = () => fs.readdirSync(sandbox).sort();
+  const stored = files();
+  // The other project's own deny list and judgment would both add to the review.
+  people.push("recipient");
+  const hints = await h.call(OTHER_SEAT_CALLER, { action: "hints", ...REPORT });
+  expect(hints).toMatchObject({ ok: true, hints: expect.arrayContaining([expect.objectContaining({ class: "person" })]) });
+  const refused = await h.call(OTHER_SEAT_CALLER, { action: "preview", ...REPORT,
+    privacyJudgment: { ...JUDGMENT, removed: "Another project's notes.", disposition: "operator-review" } });
+  expect(refused).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(JSON.stringify(refused)).not.toContain(JUDGMENT.removed);
+  expect(mine()).toEqual(before);
+  expect(files()).toEqual(stored);
+  people.length = 0;
+  expect(await h.call(REPORTER, { action: "preview", ...REPORT })).toMatchObject({ ok: true, hints: [], privacyJudgment: JUDGMENT });
+  expect(await h.call(REPORTER, { action: "show", digest })).toMatchObject({ ok: true, privacyJudgment: JUDGMENT });
+  // The refused project can still prepare its own words.
+  expect(await h.call(OTHER_SEAT_CALLER, { action: "preview", ...REPORT, title: `${REPORT.title} again` })).toMatchObject({ ok: true });
+});
+
+test("a competing project can win the digest while the privacy scan is running", async () => {
+  const rival = "repo-other-project";
+  const h = harness({ readDenyList: () => {
+    recordIssueReportPreview({ ...REPORT, privacyJudgment: JUDGMENT, hints: [], hintWarnings: [] },
+      OTHER_SEAT, { directory: sandbox, project: rival });
+    return { ...DENY, people: ["recipient"] };
+  } });
+  const result = await h.call(REPORTER, { action: "preview", ...REPORT,
+    privacyJudgment: { ...JUDGMENT, disposition: "operator-review" } });
+  expect(result).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(JSON.stringify(result)).not.toContain(JUDGMENT.removed);
+  expect(readIssueReportPreview(issueReportDigest(REPORT), sandbox)).toMatchObject({
+    project: rival, hints: [], hintWarnings: [], privacyJudgment: JUDGMENT,
+  });
+});
+
+test("losing the caller project during a privacy scan cannot create a preview or mark a legacy report shown", async () => {
+  const projects = { [SEAT]: PROJECT };
+  const h = harness({ projects, readDenyList: () => { projects[SEAT] = ""; return DENY; } });
+  const legacy = recordIssueReportPreview(REPORT, REPORTER.conversationId, { directory: sandbox });
+  const reply = await h.call(SEAT_CALLER, { action: "show", digest: legacy.digest });
+  expect(reply).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(JSON.stringify(reply)).not.toContain(REPORT.body);
+  expect(readIssueReportPreview(legacy.digest, sandbox)?.shown).toEqual([]);
+  projects[SEAT] = PROJECT;
+  const draft = { ...REPORT, title: "A draft while the project changes" };
+  expect(await h.call(SEAT_CALLER, { action: "preview", ...draft })).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(readIssueReportPreview(issueReportDigest(draft), sandbox)).toBeNull();
+});
+
+test("a saved MCP receipt cannot disclose a legacy review after its source becomes unprovable", async () => {
+  const creator = REPORTER.conversationId!;
+  const projects = { [creator]: PROJECT };
+  const h = harness({ projects });
+  const digest = unscopedPreview(REPORT, creator);
+  const receipts = new MemoryMcpReceiptStore();
+  const read = () => h.as(SEAT_CALLER, receipts).callTool("issue_report", {
+    clientRequestId: "read-retained-report", action: "show", digest: shortId(digest),
+  });
+  expect(await read()).toMatchObject({ ok: true, title: REPORT.title });
+  expect(await read()).toMatchObject({ ok: true, replayed: true });
+  projects[creator] = "";
+  const denied = await read();
+  expect(denied).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(JSON.stringify(denied)).not.toContain(JUDGMENT.removed);
+});
+
+test("a preview kept from before projects opens only to its author's proved project", async () => {
+  const foreign = "repo-report-foreign";
+  const reporter = REPORTER.conversationId!;
+  const h = harness({ projects: { [OTHER_SEAT]: foreign, [reporter]: PROJECT } });
+  const legacy = unscopedPreview(REPORT, reporter);
+  const unknown: CallerAttribution = { kind: "agent", conversationId: "conversation_adrift", role: "issue-reporter" };
+  const adrift = harness({ projects: { [unknown.conversationId!]: "" } });
+  const orphan = unscopedPreview({ ...REPORT, title: "A report whose author is unknown" }, unknown.conversationId!);
+  for (const [answer, title] of [
+    [await adrift.call(unknown, { action: "show", digest: legacy }), REPORT.title],
+    [await h.call(OTHER_SEAT_CALLER, { action: "show", digest: legacy }), REPORT.title],
+    [await h.call(OTHER_SEAT_CALLER, { action: "preview", ...REPORT }), REPORT.title],
+    [await adrift.call(SEAT_CALLER, { action: "show", digest: orphan }), "A report whose author is unknown"],
+  ] as const) {
+    expect(answer).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+    expect(JSON.stringify(answer)).not.toContain(title);
+    expect(JSON.stringify(answer)).not.toContain(JUDGMENT.removed);
+  }
+  expect(readIssueReportPreview(legacy, sandbox)?.shown).toEqual([]);
+  expect(await h.call(SEAT_CALLER, { action: "show", digest: legacy })).toMatchObject({ ok: true, title: REPORT.title });
+  expect(await h.call(REPORTER, { action: "preview", ...REPORT })).toMatchObject({ ok: true, privacyJudgment: JUDGMENT });
+  // No caller without a project adds another such record.
+  const draft = { ...REPORT, title: "A new draft from nowhere" };
+  expect(await adrift.call(unknown, { action: "preview", ...draft })).toMatchObject({ ok: false, code: "issue_report_project_forbidden" });
+  expect(readIssueReportPreview(issueReportDigest(draft), sandbox)).toBeNull();
+});
+
 test("Legatus form read refuses an unproved source before returning its stored title", async () => {
   const project = ensureLegatusProject();
   designate(project, legatusCaller.conversationId!);
@@ -1304,7 +1412,7 @@ test("privacy handover retires duplicate pending forms and keeps Legatus's first
   expect(readLegatusDecisions(5).decisions[0]).toMatchObject({
     reviewId, at: firstDecision.at, decidedBy: firstDecision.decidedBy, chosen: firstDecision.chosen,
   });
-  const other = await h.asks(digest, OTHER_SEAT_CALLER);
+  const other = await h.composes(digest, OTHER_SEAT_CALLER);
   const publish = () => h.call(SEAT_CALLER, { action: "publish", digest });
   await h.decides(other, NO, process.env.DELEGATUS_OPERATOR_TOKEN);
   expect(await publish()).toMatchObject({ ok: false, code: "issue_report_approval_required" });

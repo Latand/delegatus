@@ -3,6 +3,7 @@ import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchest
 import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
+import { issueReportProject } from "@/lib/issueReports/ownership";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { operatorLocale } from "@/lib/operator/settings";
 import { NextRequest, NextResponse } from "next/server";
@@ -201,8 +202,7 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
       const preview = result.kind === "match" ? readIssueReportPreview(result.value) : null;
       if (!preview) throw new PrototypeError("issue-report preview not found", 404);
-      if (preview.project && target.caller.project
-        && canonicalProject(preview.project) !== canonicalProject(target.caller.project)) {
+      if (!target.caller.project || issueReportProject(preview) !== canonicalProject(target.caller.project)) {
         throw new PrototypeError("issue-report preview is outside this seat's project", 403);
       }
       raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };

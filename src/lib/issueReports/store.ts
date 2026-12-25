@@ -188,10 +188,27 @@ function writeObservedHints(digest: string, review: ReportHints, directory: stri
 }
 
 /** Positive observations belong to the bytes even before their first preview. */
-export function retainIssueReportHints(digest: string, review: ReportHints, directory = issueReportsDir()): void {
+export function retainIssueReportHints(digest: string, review: ReportHints, directory = issueReportsDir(), allowsSource?: ReportSourceCheck): void {
   if (!ISSUE_REPORT_DIGEST.test(digest)) return;
   if (!review.hints.length && !review.hintWarnings.length && !fs.existsSync(reviewFile(digest, directory))) return;
-  withIssueReportReview(digest, directory, () => writeObservedHints(digest, review, directory));
+  withIssueReportReview(digest, directory, () => {
+    // Another project's stored preview keeps the review its own project made.
+    if (!sourceAllowed(digest, directory, allowsSource)) return;
+    writeObservedHints(digest, review, directory);
+  });
+}
+
+/** Read under the digest's lock, so a preview another project is storing now
+    is either seen here or stored after this caller finished. */
+function sourceAllowed(digest: string, directory: string, allowsSource?: ReportSourceCheck): boolean {
+  if (!allowsSource) return true;
+  const existing = readIssueReportRecord(digest, directory);
+  return !existing || allowsSource(existing);
+}
+
+/** The same exact text is already stored for a project the caller is not proved to be in. */
+export class IssueReportOwnedElsewhereError extends Error {
+  constructor() { super("this exact text is already stored as a preview that does not belong to the caller's project"); }
 }
 
 function readIssueReportRecord(digest: string, directory: string, allowsSource?: ReportSourceCheck) {
@@ -261,12 +278,15 @@ export function readIssueReportPreview(digest: string, directory = issueReportsD
 export function recordIssueReportPreview(
   report: { title: string; body: string } & Partial<IssueReportReview>,
   createdBy: string | null,
-  options: { directory?: string; now?: Date; project?: string } = {},
+  options: { directory?: string; now?: Date; project?: string; allowsSource?: ReportSourceCheck } = {},
 ): IssueReportPreview {
   const directory = options.directory ?? issueReportsDir();
   const now = options.now ?? new Date();
   const digest = issueReportDigest(report);
   return withIssueReportReview(digest, directory, () => {
+    // Refuse before the shared review file is read or merged.
+    const allowsSource = options.allowsSource ?? (source => source.project === options.project);
+    if (!sourceAllowed(digest, directory, allowsSource)) throw new IssueReportOwnedElsewhereError();
     const hintWarnings = [...(report.hintWarnings ?? [])];
     if (report.privacyJudgment && report.privacyJudgment.disposition !== "clear") {
       hintWarnings.push("The reporter has not cleared this report for delegated publication.");

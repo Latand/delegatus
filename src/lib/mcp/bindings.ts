@@ -185,7 +185,8 @@ import { ISSUE_REPORT_QUESTION_ID, explicitIssueReportApproval, ISSUE_REPORT_RES
 import { delegatusIssueRepository, reportIssueUrl, issueReportFinder, issueReportPublisher, type IssueReportFinder, type IssueReportPublisher } from "@/lib/issueReports/publish";
 import { issueReportPreviewText } from "@/lib/issueReports/previewText";
 import { reportHintLocation, ISSUE_REPORT_MAX_BODY_CHARS, ISSUE_REPORT_MAX_TITLE_CHARS } from "@/lib/issueReports/scrub";
-import { issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportFormWasRead, readIssueReportPreview, readIssueReportText, recordIssueReportFormRead, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, resolveIssueReportDigestForReplay, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
+import { issueReportProject } from "@/lib/issueReports/ownership";
+import { IssueReportOwnedElsewhereError, issueReportDigest, withIssueReportReview, claimIssueReportPublication, markIssueReportShown, issueReportFormWasRead, readIssueReportPreview, readIssueReportText, recordIssueReportFormRead, recordIssueReportPreview, retainIssueReportHints, releaseIssueReportPublication, settleIssueReportPublication, resolveIssueReportDigestForReplay, type IssueReportPreview, type IssueReportPublication } from "@/lib/issueReports/store";
 import { ForgeAppWriteRefused } from "@/lib/forge/appWrite";
 import { renderPlain, type TaskChanges } from "@/lib/bridge/reportRender";
 import { SEAT_SECTION_IDS, type SeatSectionId } from "@/lib/bridge/reportWords";
@@ -2352,6 +2353,48 @@ async function collectIssueReportHints(report: { title: string; body: string }, 
   return { hints: await scrubIssueReportAsync(report, deny), hintWarnings };
 }
 
+function issueReportAccess(caller: CallerAttribution, dependencies: ViewerMcpDomainDependencies) {
+  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
+  const callerConversation = caller.via?.deputy ?? caller.conversationId;
+  const resolveProject = () => {
+    const named = dependencies.callerProject?.() ?? (callerConversation ? dependencies.workspaceProject?.(callerConversation) : undefined)
+      ?? (seat ? orchestratorSeatIdentityForConversation(seat)?.project : undefined);
+    return named?.trim() ? canonicalProject(named) : undefined;
+  };
+  const callerProject = resolveProject();
+  const ownsPreview = (preview: Pick<IssueReportPreview, "createdBy" | "project">) =>
+    !!callerProject && issueReportProject(preview, dependencies.workspaceProject) === callerProject;
+  const outsideProject = () => new McpToolRefusal(callerProject ? "this report preview is outside the caller's proven project"
+    : "the caller's project is unknown", { code: "issue_report_project_forbidden", status: 403, retryable: false });
+  return { seat, callerProject, resolveProject, ownsPreview, outsideProject };
+}
+
+/** A saved MCP response can carry the full private review. Recheck the
+ * source even when this invocation will never enter the tool binding. */
+async function authorizeIssueReportReceipt(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies) {
+  const action = text(args.action);
+  if (action === "hints") return;
+  const caller = attributionOf(dependencies);
+  if (action === "preview" && (caller.kind === "unidentified" || !caller.conversationId)) {
+    throw new McpToolRefusal("a report needs an identified calling session", { code: "issue_report_caller_unidentified", status: 403, retryable: false });
+  }
+  const { callerProject, resolveProject, ownsPreview, outsideProject } = issueReportAccess(caller, dependencies);
+  if (!callerProject) throw outsideProject();
+  const directory = dependencies.issueReportsDir?.();
+  const given = text(args.digest);
+  let digest = action === "preview" ? issueReportDigest({ title: text(args.title), body: text(args.body) }) : given;
+  if (action !== "preview" && given.length < 64) {
+    const resolved = await resolveIssueReportDigest(given, directory);
+    if (resolved.kind === "ambiguous") throw new McpToolRefusal("digest is ambiguous; pass more characters",
+      { code: "short_id_ambiguous", field: "digest", retryable: false, candidates: resolved.candidates });
+    if (resolved.kind === "match") digest = resolved.value;
+  }
+  const preview = readIssueReportText(digest, directory);
+  if (!preview && given && action !== "preview") throw new McpToolRefusal("no stored preview matches this digest",
+    { code: "issue_report_digest_mismatch", status: 409, retryable: false });
+  if (resolveProject() !== callerProject || (preview && !ownsPreview(preview))) throw outsideProject();
+}
+
 /** Advisory hints and an agent judgment accompany the exact report text.
     Approval remains bound to that text's digest and the operator's conversation. */
 async function issueReportTool(args: McpToolArgs, control: ViewerControlDependencies | null, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
@@ -2377,6 +2420,7 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       fixNext: `The approving choice also asks for the fix: start a lane that implements it in Delegatus and opens a pull request to ${preview.publication!.repository ?? "the Delegatus repository"} that links this issue, in the project whose checkout is that repository or in a fresh clone of it. Report the pull request link.`,
     } : {}),
   });
+  const { seat, callerProject, resolveProject, ownsPreview, outsideProject } = issueReportAccess(caller, dependencies);
   if (action === "hints" || action === "preview") {
     if (caller.kind === "unidentified" || !caller.conversationId) throw refuse("a report needs an identified calling session", "issue_report_caller_unidentified", { status: 403 });
     const title = typeof args.title === "string" ? args.title.trim() : "";
@@ -2386,7 +2430,8 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
     if (body.length > ISSUE_REPORT_MAX_BODY_CHARS) throw refuse(`the body is at most ${ISSUE_REPORT_MAX_BODY_CHARS} characters`, "issue_report_invalid", { field: "body" });
     const review = await collectIssueReportHints({ title, body }, control, dependencies);
     if (action === "hints") {
-      await waitForStateLock("issue-report.hints", () => retainIssueReportHints(issueReportDigest({ title, body }), review, directory));
+      await waitForStateLock("issue-report.hints", () => retainIssueReportHints(
+        issueReportDigest({ title, body }), review, directory, source => resolveProject() === callerProject && ownsPreview(source)));
       return {
         hintLocations: review.hints.map(reportHintLocation), hintWarnings: review.hintWarnings,
         next: "Re-read the whole title and body yourself. A hint may be a false alarm; a clean result proves nothing. Rewrite private content and provide your own privacyJudgment with the preview.",
@@ -2401,15 +2446,19 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       disposition: judgment.disposition, assessment: judgment.assessment, removed: judgment.removed,
       harmlessHints: judgment.harmlessHints, uncertainties: judgment.uncertainties,
     };
-    const project = dependencies.callerProject?.() ?? dependencies.workspaceProject?.(caller.via?.deputy ?? caller.conversationId);
-    const preview = await waitForStateLock("issue-report.preview", () => recordIssueReportPreview({ title, body, privacyJudgment, ...review },
-      caller.conversationId, { directory, project: project ? canonicalProject(project) : undefined }));
+    const preview = await waitForStateLock("issue-report.preview", () => {
+      if (!callerProject || resolveProject() !== callerProject) throw outsideProject();
+      return recordIssueReportPreview({ title, body, privacyJudgment, ...review }, caller.conversationId,
+        { directory, project: callerProject, allowsSource: ownsPreview });
+    }).catch((error: unknown) => {
+      if (error instanceof IssueReportOwnedElsewhereError) throw outsideProject();
+      throw error;
+    });
     return {
       ...view(preview),
       next: `Return PREVIEW with this digest, exact title and body, your privacy judgment and remaining hints as a short list beside the text. Preparation needs no separate consent. The operator reviews hinted reports. Under the installation’s issue-report policy, Legatus can explicitly approve a clean report for the Delegatus repository. Publication is the orchestrator seat's after exact-text approval. ${ISSUE_REPORT_RESPONSE_RULE}`,
     };
   }
-  const seat = caller.kind === "manager" && !caller.via ? caller.conversationId : null;
   const initialLegatus = action === "publish" && seat ? currentLegatusSeat(seat) : null;
   const givenDigest = text(args.digest);
   const resolvedDigest = await resolveIssueReportDigest(givenDigest ?? "", directory);
@@ -2423,21 +2472,19 @@ async function issueReportTool(args: McpToolArgs, control: ViewerControlDependen
       "issue_report_digest_mismatch", { status: 409 },
     );
   }
-  const callerConversation = caller.via?.deputy ?? caller.conversationId;
-  const callerProject = dependencies.callerProject?.() ?? (callerConversation ? dependencies.workspaceProject?.(callerConversation) : undefined)
-    ?? (seat ? orchestratorSeatIdentityForConversation(seat)?.project : undefined);
-  // A preview that names its project opens only to a caller proved to be in it.
-  if (stored.project && (!callerProject || canonicalProject(stored.project) !== canonicalProject(callerProject))) {
-    throw refuse(callerProject ? "this report preview belongs to another project" : "this report preview belongs to a project, and the caller's project is unknown",
-      "issue_report_project_forbidden", { status: 403 });
-  }
+  if (!ownsPreview(stored) || resolveProject() !== callerProject) throw outsideProject();
   if (action === "show") {
     if (!stored.hints) {
       const review = await collectIssueReportHints(stored, control, dependencies);
-      await waitForStateLock("issue-report.hints", () => retainIssueReportHints(digest, review, directory));
+      await waitForStateLock("issue-report.hints", () => {
+        if (resolveProject() !== callerProject) throw outsideProject();
+        retainIssueReportHints(digest, review, directory, ownsPreview);
+      });
+      if (resolveProject() !== callerProject || !ownsPreview(stored)) throw outsideProject();
       Object.assign(stored, review);
     }
     const shown = seat ? markIssueReportShown(digest, seat, { directory }) : readIssueReportPreview(digest, directory);
+    if (!shown || !ownsPreview(shown)) throw outsideProject();
     const presented = { ...stored, ...shown };
     if (!seat) return view(presented);
     return {
@@ -10173,7 +10220,7 @@ function prototypeSeatReceiptScope(mode: "publish" | "read", args: McpToolArgs, 
     const directory = dependencies.issueReportsDir?.();
     const digest = resolveIssueReportDigestForReplay(args.issueReport, directory);
     const preview = digest ? readIssueReportPreview(digest, directory) : null;
-    if (preview?.project && canonicalProject(preview.project) === project) {
+    if (preview && issueReportProject(preview, dependencies.workspaceProject) === project) {
       reconcilePendingIssueReportForms(project, preview);
     }
   }
@@ -10749,7 +10796,10 @@ export function viewerMcpBindings(
       const caller = attributionOf(domainDependencies);
       if (!caller.conversationId || caller.via || !["manager", "gateway"].includes(caller.kind)) throw new McpToolRefusal("Only a project's designated seat or the operator's own session asks to connect a repository.", { code: "not_permitted", status: 403, retryable: false });
     }, receiptScope: async () => `forge-connect:${attributionOf(domainDependencies).conversationId}` }),
-    issue_report: (args, context) => issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
+    issue_report: Object.assign((args: McpToolArgs, context?: McpToolCallContext) =>
+      issueReportTool(args, viewerControlForCall(controlDependencies, context), domainDependencies, context), {
+      authorizeReceipt: (args: McpToolArgs) => authorizeIssueReportReceipt(args, domainDependencies),
+    }),
     link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),

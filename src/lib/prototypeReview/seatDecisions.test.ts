@@ -464,7 +464,7 @@ test("an issue-report reference stores the exact full consent form and legacy co
   const { recordIssueReportPreview } = await import("@/lib/issueReports/store");
   const { issueReportApprovalForm } = await import("@/lib/issueReports/approvalForm");
   const { operatorLocale } = await import("@/lib/operator/settings");
-  const preview = recordIssueReportPreview({ title: "A repeated answer", body: "The tool answered twice." }, "conversation_reporter");
+  const preview = recordIssueReportPreview({ title: "A repeated answer", body: "The tool answered twice." }, "conversation_reporter", { project: "project-a" });
   const response = await publishPOST(request("/api/prototype-reviews", { clientRequestId: "report-reference", issueReport: preview.digest.slice(0, 8) }), seat);
   expect(response.status).toBe(200);
   const id = (await response.json()).reviewId;
@@ -482,6 +482,13 @@ test("an issue-report reference stores the exact full consent form and legacy co
   expect(loadSeatRounds().find(round => round.id === recommendedId)!.questions).toEqual(issueReportApprovalForm(preview, operatorLocale() ?? "en", "fix-locally").questions);
   const unknown = await publishPOST(request("/api/prototype-reviews", { clientRequestId: "report-unknown", issueReport: preview.digest.slice(0, 8), issueReportRecommend: "edit" }), seat);
   expect(unknown.status).toBe(400);
+  // Neither another project's preview nor one with no provable owner lends its title to this seat's form.
+  for (const project of ["project-b", undefined]) {
+    const foreign = recordIssueReportPreview({ title: `Private title of ${project}`, body: "Elsewhere." }, "conversation_unknown", { project });
+    const refused = await publishPOST(request("/api/prototype-reviews", { clientRequestId: `report-foreign-${project}`, issueReport: foreign.digest }), seat);
+    expect(refused.status).toBe(403);
+    expect(JSON.stringify(await refused.json())).not.toContain("Private title");
+  }
 });
 
 test("review id prefixes resolve, keep full values and refuse unknown or ambiguous ids", async () => {
