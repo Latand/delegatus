@@ -1051,7 +1051,7 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
     } finally { f.close(); }
   });
 
-test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable"] as const)(
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read"] as const)(
   "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
     const f = await fixture();
     try {
@@ -1073,13 +1073,15 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
       if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
       let reads = 0;
       ports.conversationTurnInterrupted = async () => "idle";
+      const unreadable = mode === "unreadable" || mode === "expired read";
+      if (mode === "expired read") f.h.advanceWallClock(21 * 60_000);
       let transcriptReads = 0;
       ports.durableTurnEvidence = async () => {
-        if (mode === "unreadable" && ++transcriptReads === 2) throw new Error("transcript busy");
+        if (unreadable && ++transcriptReads === 2) throw new Error("transcript busy");
         return { turn: "terminal", message: null, backgroundTasks: transcriptReads === 1
           ? [{ id: "repair-command", kind: "command", startedAt: Date.parse(ports.now()), expiresAt: null }] : [] };
       };
-      if (mode === "unreadable") {
+      if (unreadable) {
         ports.conversationHostProcess = async () => ({ state: "alive", pid: process.pid });
         ports.stageRepairDelivery = async () => ({ state: "delivered", safeToReplace: false, operationId: "repair" });
       }
@@ -1087,14 +1089,19 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
         ({ state: "in-flight", safeToReplace: false, operationId: "pending" });
       ports.publicationRepairProducerState = async () => {
         if (mode === "revived") return reads++ ? "active" : "idle";
-        if (mode === "queued" || mode === "dirty" || mode === "in-flight" || mode === "unreadable") return "idle";
+        if (mode === "queued" || mode === "dirty" || mode === "in-flight" || unreadable) return "idle";
         return mode;
       };
       ports.conversationDeliveryOutstanding = () => mode === "queued";
       await tickPipelines([], ports);
       const updated = current();
-      if (mode === "unreadable") {
+      if (unreadable) {
         expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
+        if (mode === "expired read") {
+          expect(updated.state).toBe("needs_decision");
+          expect(updated.stateDetail).toContain("Producer transcript is unavailable");
+          return;
+        }
         expect(updated.cursor?.stageId).toBe("build");
         await tickPipelines([], ports);
         expect(current().cursor?.stageId).toBe("review");
