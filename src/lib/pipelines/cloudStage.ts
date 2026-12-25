@@ -93,8 +93,16 @@ export function cloudTaskDeadlineMs(runtime: CloudRuntime, access: EffectivePipe
 export type CloudThreadReference = { threadId: string; turnId: string;
   hosted?: { environmentId: string; cwd: string; model: string } };
 
+/** The assignment text a new journal's digests cover. */
+export const CLAUDE_SUBMISSION_FORMAT = 2;
+
 /** Claude's run and follow-up receipts, persisted before every remote write. */
 export type ClaudeSubmission = {
+  /** Recovery rebuilds the parts and compares digests, so a journal keeps the text
+   * it began with. Absent is the first text, without the line about replies to a
+   * hook; any change to the submitted bytes needs a new number. A number a later
+   * version wrote stays readable, and recovery refuses to continue it. */
+  format?: number;
   nonce: string;
   startedAt: number;
   /** Digest of the user whose login starts the run, beside the organization `environmentPrincipal` names. Saved before that request. */
@@ -126,6 +134,10 @@ export type CloudStageAttempt = {
   environmentId: string;
   branch: string;
   headSha: string;
+  /** Set when the attempt starts from a published, unreviewed head of an
+      earlier attempt of this stage instead of the accepted head. `parentSha`
+      is the accepted head the lane must still hold when the result settles. */
+  continuedFrom?: { sha: string; parentSha: string; attempt: number };
   deadlineAt: string;
   nextPollAt: string;
   polls: number;
@@ -256,6 +268,10 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
   return ["reserved", "submitting", "polling", "completed", "failed"].includes(String(row.phase))
     && typeof row.environmentId === "string" && typeof row.branch === "string"
     && typeof row.headSha === "string" && /^[a-f0-9]{40}$/i.test(row.headSha)
+    && (row.continuedFrom === undefined || (/^[a-f0-9]{40}$/i.test(String(record(row.continuedFrom).sha))
+      && /^[a-f0-9]{40}$/i.test(String(record(row.continuedFrom).parentSha))
+      && Number.isSafeInteger(record(row.continuedFrom).attempt) && Number(record(row.continuedFrom).attempt) > 0
+      && String(record(row.continuedFrom).sha).toLowerCase() === row.headSha.toLowerCase()))
     && typeof row.deadlineAt === "string" && Number.isFinite(Date.parse(row.deadlineAt))
     && typeof row.nextPollAt === "string" && Number.isFinite(Date.parse(row.nextPollAt))
     && Number.isSafeInteger(row.polls) && Number(row.polls) >= 0
@@ -303,7 +319,7 @@ export function validClaudeSubmission(value: unknown): value is ClaudeSubmission
   const row = record(value), sending = record(row.sending);
   const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const token = (value: unknown) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
-  return token(row.nonce) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
+  return token(row.nonce) && (row.format === undefined || Number.isSafeInteger(row.format) && Number(row.format) > 0) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
     && (row.login === undefined || digest(row.login))
     && (row.sessionId === undefined || typeof row.sessionId === "string" && /^(?:session|cse)_[A-Za-z0-9_-]{1,150}$/.test(row.sessionId))
     && Array.isArray(row.sent) && row.sent.length <= 100 && row.sent.every(digest)

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { ClaudeSubmission } from "./cloudStage";
-import { validClaudeSubmission } from "./cloudStage";
+import { CLAUDE_SUBMISSION_FORMAT, validClaudeSubmission } from "./cloudStage";
 import type { AccountContext } from "@/lib/accounts/contracts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cloud-client-"));
@@ -18,7 +18,7 @@ const { CloudSubmissionNotStartedError } = await import("./cloudHostedClient");
 const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown } = await import("./cloudHostedErrors");
 const { fakeClaudeCloud, sessionShellEnvironment } = await import("./claudeCloud.fixture");
 const { setClaudeCloudTasks } = await import("@/lib/projects/settings");
-const { transcriptSteps } = await import("./cloudTranscript");
+const { createCloudTranscriptReader, transcriptSteps } = await import("./cloudTranscript");
 type CloudTranscriptPage = import("./cloudStage").CloudTranscriptPage;
 
 const account: AccountContext = { engine: "claude", accountId: "account-a", kind: "managed", home: path.join(root, "account-a"), transcriptRoot: path.join(root, "account-a"), env: { NODE_ENV: "test" } };
@@ -453,6 +453,7 @@ test("a part that joined the running turn binds through the turn's result, which
 test.each([
   ["no receipt", (_token: string) => '```json\n{"status":"pass","findings":[]}\n```'],
   ["another part's token", (_token: string) => `Receipt ${"f".repeat(32)}\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\``],
+  ["the receipt below its first line", (token: string) => `Done.\nReceipt ${token}\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\``],
 ])("a turn that read the last part and ended with %s is a confirmed failure, never a verdict", async (_name, final) => {
   const fake = provider({ onSend: (text, id) => {
     if (!text.startsWith("Input part")) return null;
@@ -461,10 +462,147 @@ test.each([
   } });
   const client = createClaudeCloudStageClient(fake.dependencies);
   const submitted = await client.submit(submitInput()), bound = access(submitted);
+  /* A right receipt from a turn before the part was read is outside the bound turn. */
+  fake.sessions.get(fake.sessionId)!.events.splice(1, 0, { sequence_num: "1.5", event_type: "assistant", payload: { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: `Receipt ${submitted.thread!.turnId}\nEarlier.` }] } } });
   fake.assistant(fake.sessionId, [{ type: "text", text: final(submitted.thread!.turnId) }]);
+  fake.assistant(fake.sessionId, [{ type: "text", text: "Nothing more to add." }]);
   fake.endTurn(fake.sessionId, "last-part");
   expect(await client.poll(bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
   await expect(client.readFinalMessage(bound)).rejects.toThrow("not bound");
+});
+
+/** A writer's turn as a live session ran it: the export, the answer, then a stop hook's message and one more reply before the turn's result. */
+async function hookedWriterTurn() {
+  const fake = provider({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last-part", message: { role: "user", content: text } });
+    return { state: "queued" };
+  } });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const submitted = await client.submit(submitInput({ writable: true }));
+  const id = fake.sessionId, nonce = /nonce ([a-f0-9]{32}),/.exec(fake.sent.at(-1)!)![1]!;
+  let calls = 0;
+  const exportPatch = (patch: string) => {
+    const bytes = Buffer.from(patch), call = ++calls;
+    fake.bash(id, `export-${call}`, "git add -A", `DELEGATUS-DIFF ${nonce} ${bytes.length} ${createHash("sha256").update(bytes).digest("hex")}\n1`);
+    fake.bash(id, `blocks-${call}`, "awk", `DELEGATUS-DIFF-BLOCK ${nonce} 1 ${bytes.toString("base64")}`);
+  };
+  const reply = (text: string, model?: string) => fake.assistant(id, [{ type: "text", text }], model);
+  const hook = () => {
+    fake.push(id, { type: "user", uuid: "stop-hook", isSynthetic: true, message: { role: "user", content: "Stop hook feedback: there are uncommitted changes. Please commit and push." } });
+  };
+  return { fake, client, bound: access(submitted), token: submitted.thread!.turnId, exportPatch, reply, hook, end: () => fake.endTurn(id, "last-part") };
+}
+const patchOf = (line: string) => `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+${line}\n`;
+const answer = (token: string, status: string, summary: string) => `Receipt ${token}\n${summary}\n\n\`\`\`json\n{"status":"${status}","findings":[]}\n\`\`\``;
+
+test("a reply a stop hook draws after the receipt changes neither the verdict, the model nor the patch", async () => {
+  const turn = await hookedWriterTurn();
+  turn.exportPatch(patchOf("answered"));
+  turn.reply(answer(turn.token, "needs_decision", "The suite could not run."));
+  turn.hook();
+  /* The later reply edits and exports again without a receipt: the answer keeps the state it described. */
+  turn.exportPatch(patchOf("edited after the answer"));
+  turn.reply("I am not committing or pushing: this session's instructions rule both out.", "claude-haiku-5-5");
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+  const final = await turn.client.readFinalMessage(turn.bound);
+  expect(final).toEqual({ model: "claude-opus-5-5", message: `The suite could not run.\n\n\`\`\`json\n{"status":"needs_decision","findings":[]}\n\`\`\`` });
+  expect(await turn.client.readDiff(turn.bound)).toBe(patchOf("answered"));
+});
+
+test("of two replies carrying the receipt the last one is the result, with the export before it", async () => {
+  const turn = await hookedWriterTurn();
+  turn.exportPatch(patchOf("first"));
+  turn.reply(answer(turn.token, "fail", "First answer."));
+  turn.hook();
+  turn.exportPatch(patchOf("second"));
+  turn.reply(answer(turn.token, "pass", "Second answer."), "claude-sonnet-5-5");
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-sonnet-5-5" });
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toStartWith("Second answer.");
+  expect(await turn.client.readDiff(turn.bound)).toBe(patchOf("second"));
+});
+
+const verdict = (status: string) => `\`\`\`json\n{"status":"${status}","findings":[]}\n\`\`\``;
+
+test.each([
+  ["prose", "Reading the change."],
+  ["a command", "Running the suite:\n\n```sh\nbun test\n```"],
+])("a progress note of %s with the receipt, then a verdict without it, is reported as a missing receipt", async (_name, progress) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\n${progress}`);
+  turn.exportPatch(patchOf("finished"));
+  turn.reply(`All checked.\n\n${verdict("pass")}`);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
+  await expect(turn.client.readDiff(turn.bound)).rejects.toThrow("not bound");
+});
+
+test.each([
+  ["object findings", '{"status":"fail","findings":[{"severity":"P1","file":"src/a.ts","line":12,"summary":"a defect"}]}'],
+  ["malformed JSON", '{"status":"pass",}'],
+  ["an unknown status", '{"status":"approved","findings":[]}'],
+])("a progress note with the receipt, then a verdict with %s and no receipt, is reported as a missing receipt", async (_name, payload) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(`All checked.\n\n\`\`\`json\n${payload}\n\`\`\``);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
+});
+
+test.each([
+  ["a verdict", verdict("fail"), verdict("pass")],
+  ["a malformed verdict", '```json\n{"status":"pass",}\n```', verdict("pass")],
+  ["two conflicting verdicts", `${verdict("pass")}\n\n${verdict("fail")}`, verdict("pass")],
+  ["no verdict, and nothing after it gives one,", "Done.", "Nothing more to add."],
+])("a receipt message with %s stays the result", async (_name, body, later) => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\n${body}`);
+  turn.hook();
+  turn.reply(later);
+  turn.end();
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toBe(body);
+});
+
+test("a progress note with the receipt gives way to the answer that carries it too", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(answer(turn.token, "pass", "All checked."));
+  turn.end();
+  expect((await turn.client.readFinalMessage(turn.bound)).message).toStartWith("All checked.");
+});
+
+test("a verdict with the receipt in a later turn does not revive a turn that ended on a progress note", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(`Receipt ${turn.token}\nReading the change.`);
+  turn.reply(`All checked.\n\n${verdict("pass")}`);
+  turn.end();
+  turn.reply(answer(turn.token, "pass", "Once more, with the receipt."));
+  turn.fake.endTurn(turn.fake.sessionId, "later");
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+});
+
+test("an export made only after the answer is no part of it", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(answer(turn.token, "pass", "Nothing exported yet."));
+  turn.hook();
+  turn.exportPatch(patchOf("late"));
+  turn.reply("Exported after the fact.");
+  turn.end();
+  await expect(turn.client.readDiff(turn.bound)).rejects.toThrow("export is missing");
+});
+
+test("a failed turn stays failed although a reply before it carried the receipt", async () => {
+  const turn = await hookedWriterTurn();
+  turn.reply(answer(turn.token, "pass", "Answered."));
+  turn.hook();
+  turn.fake.endFailedTurn(turn.fake.sessionId, "last-part", "tool exploded");
+  expect(await turn.client.poll(turn.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("tool exploded") });
+  await expect(turn.client.readFinalMessage(turn.bound)).rejects.toThrow("not bound");
 });
 
 test("an error result settles the stage only when it names the last part's own message", async () => {
@@ -778,9 +916,106 @@ test("a changed prompt cannot replay an already delivered input digest", async (
   const journal = { ...submissionJournal(), sessionId: fake.sessionId,
     sent: [createHash("sha256").update("/model sonnet").digest("hex")] };
   const result = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ claudeSubmission: journal }));
-  expect(result.state).toBe("unknown");
+  expect(result.state === "unknown" && result.reason).toContain("Claude Cloud recovered input differs from its saved digest");
   expect(fake.runCalls()).toBe(0);
   expect(fake.sent).toHaveLength(0);
+});
+
+/* Digests of what the installed build (a9b672476) submits for `submitInput`,
+ * taken from its own client: /model, /effort, then the assignment parts. Its
+ * journals carry no `format`, and recovery has to rebuild these bytes. */
+const COMMANDS = ["e2c324715d6689e8738dc998821db097a076106c13f4e8ce78c3d346c530fd0e", "13f861383899177f6973382852e1a02c8658d38e4366425f172f212e75d8b404"];
+const INSTALLED = {
+  "one-part": { input: {}, sent: [...COMMANDS, "f41f9a0c93cc852f6d78c7d6aa4b8ae66964fb2a6e68decee7182b22f13fba1d"] },
+  "two-part": { input: { prompt: "x".repeat(118_000), writable: true }, sent: [...COMMANDS,
+    "0897f0930b0352e227c2f34db26c47e2a902de5b5fd0cb75933a23312e022176", "c5c4b47feaba4d2dd4c7ff5c25932e048ebd90905af583873ece8230844c309d"] },
+};
+const digestOf = (text: string) => createHash("sha256").update(text).digest("hex");
+const partToken = (part: number) => digestOf(`${"a".repeat(32)}:part:${part}`).slice(0, 32);
+
+async function recoverJournal(fake: ReturnType<typeof fakeClaudeCloud>, saved: ClaudeSubmission, overrides: Record<string, unknown>) {
+  let journal = structuredClone(saved);
+  const result = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ ...overrides, claudeSubmission: journal,
+    checkpointSubmission: async (next: ClaudeSubmission) => {
+      expect(validClaudeSubmission(JSON.parse(JSON.stringify(next)))).toBe(true);
+      journal = structuredClone(next);
+    } }));
+  return { result, journal };
+}
+
+test.each([["one-part", 0], ["one-part", 1], ["one-part", 2], ["two-part", 0], ["two-part", 1], ["two-part", 2], ["two-part", 3]] as const)(
+  "a %s journal of the installed build, saved after %i messages, is finished with exactly the rest", async (size, delivered) => {
+    const fake = provider(), { input, sent } = INSTALLED[size];
+    fake.open(fake.sessionId, `Delegatus stage run, nonce ${"a".repeat(32)}`);
+    const { result, journal } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, delivered) }, input);
+    if (result.state !== "found") throw new Error(result.reason);
+    expect(fake.sent.map(digestOf)).toEqual(sent.slice(delivered));
+    expect(journal).toMatchObject({ sent, complete: true });
+    expect(journal.format).toBeUndefined();
+    expect(fake.runCalls()).toBe(0);
+    expect(await createClaudeCloudStageClient(fake.dependencies).poll(access(result.receipt))).toMatchObject({ state: "completed" });
+  });
+
+test.each([[2, 0], [3, 1]] as const)("an installed build's journal with message %i in flight is read back, and that message is not sent again", async (index, part) => {
+  const { input, sent } = INSTALLED["two-part"];
+  /* The session holds the delivered text; a journal without `format` rebuilds it. */
+  const earlier = provider();
+  await createClaudeCloudStageClient(earlier.dependencies).submit(submitInput({ ...input, claudeSubmission: submissionJournal(), checkpointSubmission: async () => {} }));
+  expect(earlier.sent.map(digestOf)).toEqual(sent);
+  const fake = provider();
+  fake.open(fake.sessionId, `Delegatus stage run, nonce ${"a".repeat(32)}`);
+  fake.deliver(earlier.sent[index]!, fake.sessionId);
+  const { result, journal } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, index),
+    sending: { digest: sent[index]!, token: partToken(part), final: index === 3 } }, input);
+  expect(result.state).toBe("found");
+  expect(fake.sent.map(digestOf)).toEqual(sent.slice(index + 1));
+  expect(journal).toMatchObject({ sent, complete: true, lastToken: partToken(1) });
+});
+
+test.each(["saved", "in flight"])("a new journal interrupted with part one %s recovers with the text it began with", async stop => {
+  const fake = provider(), { input, sent: installed } = INSTALLED["two-part"];
+  let journal: ClaudeSubmission = { ...submissionJournal(), format: 2 };
+  let stopped = false;
+  const checkpoint = async (next: ClaudeSubmission) => {
+    expect(validClaudeSubmission(JSON.parse(JSON.stringify(next)))).toBe(true);
+    /* Part one in flight: it was delivered and the save that would say so is lost. */
+    if (!stopped && stop === "in flight" && next.sent.length === 3) { stopped = true; throw new Error("fixture controller stopped"); }
+    journal = structuredClone(next);
+    if (!stopped && stop === "saved" && next.sent.length === 3) { stopped = true; throw new Error("fixture controller stopped"); }
+  };
+  await expect(createClaudeCloudStageClient(fake.dependencies).submit(submitInput({ ...input, claudeSubmission: journal, checkpointSubmission: checkpoint }))).rejects.toThrow("fixture controller stopped");
+  expect(fake.sent).toHaveLength(3);
+  const recovered = await createClaudeCloudStageClient(fake.dependencies).recoverSubmission!(submitInput({ ...input, claudeSubmission: journal, checkpointSubmission: checkpoint }));
+  expect(recovered.state).toBe("found");
+  expect(fake.sent).toHaveLength(4);
+  expect(journal).toMatchObject({ format: 2, sent: fake.sent.map(digestOf), complete: true });
+  /* The new text, so the cases above are not passing on a build that never changed it. */
+  expect(journal.sent[2]).not.toBe(installed[2]);
+});
+
+test("an installed journal whose assignment changed stays unknown and names the mismatch", async () => {
+  const fake = provider(), { input, sent } = INSTALLED["two-part"];
+  const { result } = await recoverJournal(fake, { ...submissionJournal(), sessionId: fake.sessionId, sent: sent.slice(0, 3) }, { ...input, prompt: "y".repeat(118_000) });
+  expect(result.state === "unknown" && result.reason).toContain("Claude Cloud recovered input differs from its saved digest");
+  expect(fake.sent).toHaveLength(0);
+});
+
+test.each([
+  ["before its run was known", {}],
+  ["with parts still to send", { sessionId: "cse_fixture0001", sent: COMMANDS }],
+  ["with a part in flight", { sessionId: "cse_fixture0001", sent: COMMANDS, sending: { digest: "c".repeat(64), token: partToken(0), final: true } }],
+  ["after its last part", { sessionId: "cse_fixture0001", sent: INSTALLED["one-part"].sent, lastToken: partToken(0), complete: true }],
+])("a journal in a later format, saved %s, stays unknown with its reason and reaches no session", async (_name, saved) => {
+  for (const format of [1, 3]) {
+    const fake = provider(), before: ClaudeSubmission = { ...submissionJournal(), ...saved, format };
+    fake.open(fake.sessionId, `Delegatus stage run, nonce ${before.nonce}`);
+    const { result, journal } = await recoverJournal(fake, before, {});
+    expect(result.state === "unknown" && result.reason).toContain("saved in a format this version does not know");
+    await expect(createClaudeCloudStageClient(fake.dependencies).submit(submitInput({ claudeSubmission: before }))).rejects.toThrow("format this version does not know");
+    expect(journal).toEqual(before);
+    expect(fake.calls).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+  }
 });
 
 /* ── The conversation window's read ── */
@@ -845,9 +1080,9 @@ test("a transcript page removes the login's token, organization and account ids 
 
 const signedInAs = (accountUuid: string | undefined, login = `login-of-${accountUuid}`) => ({ ["accessToken" as const]: login, organization: "org-fixture", expiresAt: 0, ...(accountUuid ? { accountUuid } : {}) });
 /** A journaled submission by one user, and what the window later reads it by. */
-async function submittedBy(user: string | undefined, prompt = "Review the change.") {
+async function submittedBy(user: string | undefined, prompt = "Review the change.", shape: Pick<ClaudeSubmission, "format"> = {}) {
   const fake = provider();
-  let saved: ClaudeSubmission = { ...submissionJournal(), nonce: "c0ffee".padEnd(32, "0123456789") }, login = signedInAs(user), lookups = 0;
+  let saved: ClaudeSubmission = { ...submissionJournal(), ...shape, nonce: "c0ffee".padEnd(32, "0123456789") }, login = signedInAs(user), lookups = 0;
   const client = createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async () => { lookups++; return login; } });
   const receipt = await client.submit(submitInput({ prompt, claudeSubmission: saved, checkpointSubmission: async (next: ClaudeSubmission) => { saved = next; } }));
   const at = fake.calls.length;
@@ -951,6 +1186,35 @@ test("unbound Claude attempts refuse a replacement login before events GET", asy
     await expect(s.client.readTranscript!(s.page({ claudeSubmission }))).rejects.toBeInstanceOf(HostedSubmitterUnknown);
   }
   expect(s.reads()).toBe(0);
+});
+
+test.each([
+  ["with `format` and `login`", { format: CLAUDE_SUBMISSION_FORMAT }, "user-a"],
+  ["with `login` and no `format`", {}, "user-a"],
+  ["with `format` and no `login`", { format: CLAUDE_SUBMISSION_FORMAT }, undefined],
+  ["with neither `format` nor `login`", {}, undefined],
+] as const)("the window reads a stored journal %s through its own reader", async (_name, shape, user) => {
+  const s = await submittedBy(user, "Review the change.", shape);
+  // What the store holds: the client's last save, through the validator that reads it back.
+  const stored = JSON.parse(JSON.stringify(s.saved())) as ClaudeSubmission;
+  expect(validClaudeSubmission(stored)).toBe(true);
+  expect([stored.format, stored.login]).toEqual(["format" in shape ? CLAUDE_SUBMISSION_FORMAT : undefined, user && loginOf(user)]);
+  const { taskId, thread } = s.page();
+  const lane = { id: "lane-1", project: "repo-fixture", closedAt: null, stages: [{ id: "build", kind: "run", runtime: "claude-cloud", effectiveRole: { model: "opus" } }],
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "passed", effectiveRole: { model: "opus" }, definition: { runtime: "claude-cloud" }, cloud: { phase: "completed", environmentId: "task-1",
+      branch: "pipeline/x", headSha: head, taskId, thread, accountId: account.accountId, environmentPrincipal: principalOf(), claudeSubmission: stored } }] }] };
+  const reader = createCloudTranscriptReader({ pipeline: () => lane as never, account: () => account, client: () => s.client });
+  const read = () => reader({ pipelineId: "lane-1", stageId: "build", attempt: 1, before: null, limit: 100, signal: controller.signal });
+  const refused = () => read().then(() => "answered", error => error.code as string);
+  if (!user) {
+    expect(await refused()).toBe("submitter_unknown");
+    expect(s.reads()).toBe(0);
+    return;
+  }
+  expect((await read()).steps.length).toBeGreaterThan(0);
+  s.signIn(signedInAs("user-b"));
+  expect(await refused()).toBe("login_changed");
+  expect(s.reads()).toBe(1);
 });
 
 test("multipart input and final receipt hide part tokens", async () => {

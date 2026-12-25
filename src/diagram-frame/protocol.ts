@@ -96,7 +96,7 @@ export type DiagramReply =
   | { id: number; ok: false; error: DiagramError; type?: string; counts?: Record<string, number> };
 
 /** Where the frame's renderer assets are served from, relative to the Viewer's origin. */
-export const DIAGRAM_FRAME_BASE = "/diagram-frame/";
+export const DIAGRAM_FRAME_BASE = "/diagram-frame/dist/";
 export const DIAGRAM_FRAME_ENTRY = "renderer.js";
 /** The frame's sandbox: scripts and nothing else, so its origin is opaque. The
     document preview's frame uses the same policy (`FRAME_SANDBOX` in

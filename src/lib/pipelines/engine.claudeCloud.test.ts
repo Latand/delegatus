@@ -117,6 +117,28 @@ test("the session receipt survives a real process restart and the session comple
 });
 
 test.each([
+  ["a pass", '{"status":"pass","findings":[]}'],
+  ["a fail with object findings", '{"status":"fail","findings":[{"severity":"P1","file":"src/a.ts","line":12,"summary":"a defect"}]}'],
+])("%s given without the receipt an earlier note carried falls back with that cause, never as a verdict", async (_name, payload) => {
+  const { h, fake } = await fixture({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
+    fake.assistant(id, [{ type: "text", text: `Receipt ${/token ([a-f0-9]+),/.exec(text)![1]}\nReading the change.` }]);
+    fake.assistant(id, [{ type: "text", text: `All checked.\n\n\`\`\`json\n${payload}\n\`\`\`` }]);
+    fake.endTurn(id, "last");
+    return { state: "queued" };
+  } });
+  try {
+    for (let i = 0; i < 10 && !h.spawnInputs.length && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
+    expect(attempt().cloud?.fallback?.reason).toContain("without the receipt of the last input part");
+    expect(attempt().cloud?.result).toBeUndefined();
+    expect(attempt().verdict ?? null).toBeNull();
+    expect(h.spawnInputs).toHaveLength(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
+test.each([
   ["missing binding", { taskBinding: false }],
   ["connector on the task", { task: { enabled: false, mcp_connections: [{ name: "connector" }], job_config: { ccr: { session_context: { sources: [{ git_repository: { url: "https://github.com/sample/project" } }] } } } } }],
 ])("admission prepares %s and executes in Claude Cloud", async (_name, options) => {
@@ -322,6 +344,25 @@ async function interruptedSubmission() {
   return result;
 }
 
+test("the journal the controller writes is finished after an interruption with the bytes it began with", async () => {
+  const { h, fake } = await fixture();
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await step(h);
+    const record = lane(), cloud = record.runs[0]!.attempts.at(-1)!.cloud!, journal = cloud.claudeSubmission!;
+    expect(journal.format).toBe(2);
+    expect(journal.sent).toHaveLength(3);
+    const delivered = [...fake.sent];
+    delete journal.lastToken; delete journal.complete; delete cloud.thread;
+    Object.assign(journal, { sent: journal.sent.slice(0, 2) });
+    Object.assign(cloud, { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true });
+    savePipelines([record]);
+    for (let i = 0; i < 6 && !attempt().cloud?.taskId; i++) await step(h);
+    expect(attempt().cloud?.submissionRecovery?.state).toBe("found");
+    expect(fake.sent).toEqual([...delivered, delivered[2]!]);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
 test("an interrupted Claude submission adopts its bound session after restart without sending again", async () => {
   const { h, fake } = await interruptedSubmission();
   try {
@@ -501,6 +542,32 @@ test("a retained interrupted submission without a nonce records unknown and can 
       expectedStageId: "review", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, h.ports)).error).toBeUndefined();
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
     expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
+test("a submission saved in a later format leaves the lane readable and only itself unresolved", async () => {
+  const { h, fake } = await interruptedSubmission();
+  try {
+    const record = lane(); record.runs[0]!.attempts[0]!.cloud!.claudeSubmission!.format = 3; savePipelines([record]);
+    /* A new controller process reads the whole record back. */
+    const reread = restartCloud("read", h);
+    expect(reread.status, reread.stderr).toBe(0);
+    expect(JSON.parse(reread.stdout).claudeSubmission).toEqual(attempt().cloud!.claudeSubmission);
+    const calls = fake.calls.length;
+    for (let i = 0; i < 4 && advancing(); i++) await step(h);
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("format this version does not know");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: true, submissionRecovery: { state: "unknown" }, claudeSubmission: { format: 3 } });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeDefined();
+    await step(h);
+    expect(fake.calls).toHaveLength(calls);
+    expect(fake.sent).toHaveLength(3);
+    expect(h.spawnInputs).toHaveLength(0);
+    expect((await patchPipeline(lane().id, { action: "resolve-decision", clientRequestId: "later-format-release", answer: "Checked the later version's submission and accepted its unknown outcome.",
+      expectedStageId: "review", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 10 && !attempt().verdict; i++) await step(h);
+    expect(attempt()).toMatchObject({ n: 2, verdict: { status: "pass" }, cloud: { claudeSubmission: { format: 2 } } });
   } finally { fake.stop(); }
 });
 

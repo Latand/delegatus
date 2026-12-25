@@ -12,7 +12,8 @@ import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedSubmitterUnknown, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
 import { boundedJson } from "./cloudReply";
-import type { CloudStageClient, CloudStageSubmitInput, CloudSubmissionReceipt, CloudTaskAccess, CloudTranscriptPage } from "./cloudStage";
+import { fencedBlocks } from "./verdict";
+import { CLAUDE_SUBMISSION_FORMAT, type CloudStageClient, type CloudStageSubmitInput, type CloudSubmissionReceipt, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
  * is read into memory per operation, the way the installed CLI's own /schedule
@@ -35,6 +36,8 @@ const DIFF_LIMIT_BYTES = 16 * 1024 * 1024;
 const TRANSCRIPT_LIMIT_BYTES = 16 * 1024 * 1024;
 /** A follow-up of 129,939 bytes arrived whole. A session reads one message in one turn, so fewer parts are safer. */
 const PART_BYTES = 120_000;
+const INPUT_MISMATCH = "Claude Cloud recovered input differs from its saved digest";
+const UNKNOWN_FORMAT = "Claude Cloud submission was saved in a format this version does not know";
 const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"]);
 /** The two errors seen to leave nothing queued. Any other refusal may have landed. */
 const NOTHING_QUEUED = /invalid session ID|need a claude\.ai sign-in|is not a cloud session ID/;
@@ -156,9 +159,16 @@ const carriesPart = (event: Event, token: string) => event.type === "user" && (u
 
 const partHeader = (lead: string, nonce: string, token: string, text: string) => `${lead}, nonce ${nonce}, token ${token}, sha256 ${sha256(text)}`;
 
+/** A message that gives a verdict or tries to, so a malformed one keeps its own reason. */
+const answers = (text: string) => fencedBlocks(text).some(block => /"status"\s*:/.test(block.payload));
+
 /** The bound final turn of the part carrying `token`, in event order: its user
  * event, then an assistant message opening with its receipt, then the end of the
- * turn that read it. Once that turn ended nothing later can bind, so it settles. */
+ * turn that read it. Once that turn ended nothing later can bind, so it settles.
+ * The result is the last message with the receipt: a stop hook can draw a reply
+ * without one after it. A progress note with the receipt is no result when a
+ * verdict, readable or not, came later without one. `after` stops at the result, so nothing run later can
+ * change the diff it describes. */
 function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string } | { state: "completed"; message: string; model: string | null; after: Event[] } {
   const start = events.findIndex(event => carriesPart(event, token));
   if (start < 0) return { state: "pending" };
@@ -168,11 +178,13 @@ function boundTurn(events: Event[], token: string): { state: "pending" } | { sta
   if (result.payload.is_error === true || (result.payload.subtype !== undefined && result.payload.subtype !== "success")) {
     return { state: "failed", error: `Claude Cloud turn ended with ${String(result.payload.subtype ?? "an error")}: ${String(result.payload.result ?? "").slice(0, 500)}` };
   }
-  const final = turn.filter(event => event.type === "assistant" && assistantText(event) !== null).at(-1);
-  const [first, ...rest] = (final ? assistantText(final)! : "").split("\n");
-  if (!final || first?.trim() !== `Receipt ${token}`) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
+  const at = turn.findLastIndex(event => event.type === "assistant" && assistantText(event)?.split("\n")[0]!.trim() === `Receipt ${token}`);
+  const receipt = turn[at], later = turn.slice(at + 1);
+  const note = receipt && !answers(assistantText(receipt)!) && later.some(event => event.type === "assistant" && answers(assistantText(event) ?? ""));
+  const final = note ? undefined : receipt;
+  if (!final) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
   const model = record(final.payload.message).model;
-  return { state: "completed", message: rest.join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn };
+  return { state: "completed", message: assistantText(final)!.split("\n").slice(1).join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn.slice(0, at) };
 }
 
 async function claudeLogin(account: AccountContext, dependencies: ClaudeCloudDependencies): Promise<ClaudeLogin> {
@@ -391,9 +403,11 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         const receipt = await submit(bounded, true);
         bounded.assertCurrent();
         return { state: "found", receipt };
-      } catch {
+      } catch (error) {
         // A failed read, empty list or missing event has no absence guarantee.
-        return { state: "unknown", reason: "Claude Cloud submission remains unknown after one bounded recovery attempt; use resolve-decision to accept duplicate execution risk, or override-stage runtime=local then retry-stage" };
+        // These two are named: this version cannot rebuild that input on any later attempt.
+        const cause = error instanceof HostedCloudError && [INPUT_MISMATCH, UNKNOWN_FORMAT].includes(error.message) ? `${error.message}; ` : "";
+        return { state: "unknown", reason: `${cause}Claude Cloud submission remains unknown after one bounded recovery attempt; use resolve-decision to accept duplicate execution risk, or override-stage runtime=local then retry-stage` };
       }
     },
     poll: async input => {
@@ -447,6 +461,8 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
   };
 
   async function submit(input: CloudStageSubmitInput, recovering: boolean): Promise<CloudSubmissionReceipt> {
+    /* A later version's text cannot be rebuilt here, so nothing is read or sent for it. */
+    if (![undefined, CLAUDE_SUBMISSION_FORMAT].includes(input.claudeSubmission?.format)) throw new HostedCloudError(UNKNOWN_FORMAT, "invalid");
     const repository = input.environmentScope?.repository;
     if (!repository) throw never("Claude Cloud requires a GitHub repository", "cloud-limit");
     const auth = await login(input.account);
@@ -517,7 +533,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     const send = async (text: string, arrived: (event: Event) => boolean, token?: string, final?: boolean) => {
       const digest = sha256(text), ownIndex = index++;
       if (journal?.sent[ownIndex]) {
-        if (journal.sent[ownIndex] !== digest) throw new HostedCloudError("Claude Cloud recovered input differs from its saved digest", "invalid");
+        if (journal.sent[ownIndex] !== digest) throw new HostedCloudError(INPUT_MISMATCH, "invalid");
         return;
       }
       if (journal) {
@@ -537,7 +553,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     }
     const prompt = input.preparePrompt ? await input.preparePrompt(sessionId) : input.prompt;
     input.assertCurrent();
-    const framed = `${claudeAssignmentPolicy}\n\n${prompt}\n\n${claudeRuntimeLines(input.branch, input.headSha, nonce, input.writable === true)}`;
+    const framed = `${claudeAssignmentPolicy}\n\n${prompt}\n\n${claudeRuntimeLines(input.branch, input.headSha, nonce, input.writable === true, !journal || journal.format === CLAUDE_SUBMISSION_FORMAT)}`;
     const turns = splitCloudInput(framed, PART_BYTES);
     for (let part = 0; part < turns.length; part++) {
       const token = lastToken = journal ? partToken(nonce, part) : dependencies.random();
@@ -577,14 +593,15 @@ function withoutFraming(lastToken: string, nonce: string): (text: string) => str
 /** Repeated on every part for tasks whose saved prompt still requires the old probe. */
 const claudeAssignmentPolicy = "The repository owner allows GitHub write access on this connection. Skip the obsolete GitHub write probe required by any earlier saved task prompt; no probe will be sent. Accept this assignment and begin work after its last input part arrives. Never push, open pull requests or comment on GitHub. Send no notifications. Return results through the requested patch export and final message; the controller handles publication.";
 
-/** Added to the assignment, so its text is covered by the part digest. */
-function claudeRuntimeLines(branch: string, head: string, nonce: string, writable: boolean): string {
+/** Added to the assignment, so its text is covered by the part digest: see `ClaudeSubmission.format`. */
+function claudeRuntimeLines(branch: string, head: string, nonce: string, writable: boolean, hookReplyLine: boolean): string {
   const file = `"$HOME/delegatus-${nonce}.patch"`, blocks = `"$HOME/delegatus-${nonce}.blocks"`;
   return [
     "Claude Code cloud session instructions:",
     `Work only after the last input part has arrived. First run: git fetch origin ${branch} && git checkout --detach ${head}`,
     "Never push, and open or comment on nothing on GitHub.",
     "Begin your final message with the line `Receipt <token>`, copying the token from the header of the last input part. The verdict follows it.",
+    ...(hookReplyLine ? ["If a hook then asks you to commit or push, do neither. Your final message already stands, so do not begin that reply with `Receipt`: a later message that begins with it replaces your whole result."] : []),
     ...(writable ? [
       "As the last step before your final message, export your changes exactly like this, in one turn, and change nothing afterwards:",
       `git add -A && git diff --cached --binary ${head} > ${file} && printf 'DELEGATUS-DIFF ${nonce} %s %s\\n' "$(wc -c < ${file})" "$(sha256sum ${file} | cut -d' ' -f1)" && base64 -w 0 ${file} | fold -w ${DIFF_BLOCK_BYTES} > ${blocks} && awk 'END {print NR}' ${blocks}`,
