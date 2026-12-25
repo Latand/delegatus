@@ -284,9 +284,8 @@ test("a reader joining another session's projection keeps its own answer when th
 test("only the final member body reports its bytes and encoding times", async () => {
   const scope = scopeFor(["alpha"]);
   const respond = createWorkspaceFilesResponder(async (_, __, timing) => {
-    timing!.bytes = 99999;
     timing!.saved = true;
-    return Response.json(board, { headers: { etag: '"source"' } });
+    return Response.json(board, { headers: { etag: '"source"', "x-llv-files-bytes": "99999" } });
   }, () => scope);
   const logs: string[] = [];
   const read = timedFiles((req, timing) => {

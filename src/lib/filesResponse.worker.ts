@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { buildFilesResponse } from "@/app/api/files/response";
+import { buildFilesResponse, type FilesBuildTiming } from "@/app/api/files/response";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { stateDir, statePath } from "@/lib/configDir";
@@ -186,9 +186,11 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   let plain: ({ body: string; etag: string; stateWrites: unknown } & Partial<ReturnType<typeof encodeFilesBody>>) | undefined;
   const liveness = newLivenessWitness();
   let health: FilesResponse["systemHealth"] | undefined;
+  const buildTiming: FilesBuildTiming = {};
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
+    buildTiming,
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
     liveness,
@@ -252,6 +254,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   return {
     bodyFile,
     ...(gzipFile ? { gzipFile } : {}),
+    ...buildTiming,
     ...(gzipMs ? { gzipMs } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
     livenessJson: JSON.stringify(liveness),

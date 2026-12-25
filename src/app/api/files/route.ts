@@ -13,8 +13,7 @@ import { HEAD as operatorHEAD } from "./operatorProjection";
 const scopedFilesResponse = createWorkspaceFilesResponder(filesResponse, requestWorkspaceScope);
 
 async function memberFiles(request: Request, timing?: FilesTiming): Promise<Response> {
-  const scope = requestWorkspaceScope(request, () => { if (timing) timing.caller = "agent"; });
-  if (timing && !timing.caller) timing.caller = scope && !scope.owner ? "member" : "owner";
+  const scope = requestWorkspaceScope(request);
   const response = await (!scope || scope.owner ? filesResponse(request, after, timing) : scopedFilesResponse(request, scope, after, timing));
   /* The scope this request was served under, so the browser keeps the body for
      that member only, whoever its views still name. */
@@ -22,7 +21,9 @@ async function memberFiles(request: Request, timing?: FilesTiming): Promise<Resp
   return response;
 }
 
-export const GET = timedFiles(workspaceRoute("/api/files", memberFiles, true));
+export const GET = timedFiles(workspaceRoute("/api/files", memberFiles, true, (caller, timing) => {
+  if (timing) timing.caller = caller;
+}));
 export const HEAD = workspaceRoute("/api/files", (request: Request) => {
   const scope = requestWorkspaceScope(request);
   return !scope || scope.owner ? operatorHEAD(request) : new NextResponse(null, { headers: { "cache-control": "private, no-store" } });

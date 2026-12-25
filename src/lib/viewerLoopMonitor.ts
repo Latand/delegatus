@@ -159,6 +159,8 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   // Request readers share the first poll, so a pause already in progress
   // at dispatch is clipped at dispatch. No history or active request list.
   let paused = 0, poll: { paused: boolean } | undefined;
+  // Only admitted lines that end inside an undecided poll need its verdict.
+  const pendingLines: Array<(late: boolean) => void> = [];
   const gapLimit = () => process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500;
   let gapCount = 0, gapTotalMs = 0, maxGapMs = 0, omittedLabels = 0, droppedOperations = 0;
   const gapLabels = new Set<ViewerOperation>();
@@ -183,6 +185,8 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
     const late = gapMs > gapLimit();
+    // Readers clip this poll at their saved end, before it joins the total.
+    if (pendingLines.length) for (const emit of pendingLines.splice(0)) emit(late);
     if (poll) poll.paused = late;
     poll = undefined;
     if (late) paused += gapMs;
@@ -342,16 +346,19 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     timer.unref();
   }
   return {
+    resolvePause(end: number, emit: (late: boolean) => void) {
+      const pending = end - last - intervalMs;
+      if (timer && pending > 0 && pending <= gapLimit() && pendingLines.length < 2) pendingLines.push(emit);
+      else emit(pending > gapLimit());
+    },
     pauseReader() {
       if (!timer) return () => null;
       const start = now(), before = paused, deadline = last + intervalMs;
       const first = poll ??= { paused: false };
-      return () => {
+      return (end = now(), late = end - last - intervalMs > gapLimit()) => {
         if (!timer) return null;
-        // A synchronous response can finish before the overdue tick runs.
-        const pending = now() - last - intervalMs;
-        const prefix = first.paused || (first === poll && pending > gapLimit()) ? Math.max(0, start - deadline) : 0;
-        return Math.max(0, paused - before + (pending > gapLimit() ? pending : 0) - prefix);
+        const prefix = first.paused || (first === poll && late) ? Math.max(0, start - deadline) : 0;
+        return Math.max(0, paused - before + (late ? end - last - intervalMs : 0) - prefix);
       };
     },
     pendingOperations() {
@@ -440,7 +447,10 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       requestWorkload.forgetOpening(opening);
       profiler?.stop(); profiler = undefined;
       if (timer) clearTimeout(timer);
-      timer = undefined; heapSignals.stop(); completed = []; spans.observeSite();
+      timer = undefined;
+      for (const emit of pendingLines.splice(0)) emit(false);
+      poll = undefined;
+      heapSignals.stop(); completed = []; spans.observeSite();
       void watchdog?.stop().catch(() => {}); watchdog = undefined;
     },
   };

@@ -5,7 +5,7 @@ import { gunzip, gunzipSync } from "node:zlib";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 
 import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
-import { byteStream, gzipResponse } from "@/lib/http/gzipResponse";
+import { byteStream, gzipResponse, sizedJson } from "@/lib/http/gzipResponse";
 import { filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
 
 import { existingTeamStore } from "./store";
@@ -38,10 +38,9 @@ export function filesAuthorityFor(scope: Scope | null): string {
   }));
 }
 
-function unavailable(timing?: FilesTiming) {
+function unavailable() {
   const body = { error: "board unavailable" };
-  if (timing) timing.bytes = Buffer.byteLength(JSON.stringify(body));
-  return Response.json(body, { status: 503 });
+  return sizedJson(Response.json(body, { status: 503 }), body);
 }
 
 /** One bounded cache per route module. Its key includes the freshly verified
@@ -68,7 +67,7 @@ export function createWorkspaceFilesResponder(
     }
     if (cached) headers.set("if-none-match", cached.sourceEtag);
     const source = await sourceResponse(new Request(request.url, { headers, signal: request.signal }), after, timing);
-    if (timing) { timing.bytes = undefined; timing.saved = false; }
+    if (timing) timing.saved = false;
     let entry = cached;
     if (source.status === 200) {
       const sourceEtag = source.headers.get("etag") ?? "";
@@ -127,12 +126,12 @@ export function createWorkspaceFilesResponder(
         }
         const projected = await made;
         // The refusal belongs to the session that was building; this reader's own is checked below.
-        if (!projected) return joined && signature(refresh(request)) === authority ? unavailable(timing) : workspaceDenied();
+        if (!projected) return joined && signature(refresh(request)) === authority ? unavailable() : workspaceDenied();
         entry = projected;
       }
     } else if (source.status !== 304 || !cached) {
       await source.body?.cancel();
-      return unavailable(timing);
+      return unavailable();
     }
     if (!entry || signature(refresh(request)) !== authority) return workspaceDenied();
     if (timing) timing.saved = entry.gzip === cached?.gzip;

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { addBuildTiming, timedFiles } from "./filesTiming";
-import { byteStream, gzipResponse } from "./http/gzipResponse";
+import { byteStream, gzipResponse, sizedJson } from "./http/gzipResponse";
 import { createViewerLoopMonitor } from "./viewerLoopMonitor";
 
 const request = (signal?: AbortSignal) => new Request("http://localhost/api/files?view=summary&project=private&path=private", {
@@ -34,7 +34,8 @@ test("fresh build marks exclude totals and overlap only the late portion of a mo
       at += 20;
       const read = timedFiles(async (_, timing) => {
         timing!.caller = "owner";
-        addBuildTiming(timing!, "files-worker-queue;dur=3, files-worker-build;dur=99, files-task-store;dur=2, files-flows;dur=88, files-authorship;dur=4, files-json;dur=6", "5");
+        timing!.queueMs = 3;
+        addBuildTiming(timing!, { storesMs: "2", assembleMs: "4", jsonMs: "6", gzipMs: "5" });
         at += late ? 600 : 20;
         monitor.tick();
         at += 5;
@@ -47,6 +48,22 @@ test("fresh build marks exclude totals and overlap only the late portion of a mo
         queueMs: 3, storesMs: 2, assembleMs: 4, jsonMs: 6, gzipMs: 5, restMs: late ? 585 : 5,
         pauseOverlapMs: late ? 600 : 0, bodyMs: 3, bodyPauseMs: 0 });
     }
+    for (const late of [false, true]) {
+      at += 20;
+      monitor.tick();
+      at += 30;
+      const { sink, lines, row } = capture();
+      const reply = await timedFiles(async () => {
+        at += 400;
+        return new Response(null, { status: 304 });
+      }, sink, now, monitor)(request());
+      expect(reply.status).toBe(304);
+      expect(lines).toHaveLength(0);
+      at += late ? 200 : 1;
+      monitor.tick();
+      expect(row()).toMatchObject({ status: 304, readyMs: 400, elapsedMs: 400, pauseOverlapMs: late ? 400 : 0 });
+    }
+    at += 8;
     const { sink, row } = capture();
     const crossing = await timedFiles(async () => {
       at += 400;
@@ -70,9 +87,8 @@ test("304 and refusal leave absent phases null and never echo validator or heade
     const { sink, row } = capture();
     const read = timedFiles(async (_, timing) => {
       timing!.saved = status === 304;
-      timing!.bytes = 2;
       timing!.caller = "agent";
-      return new Response(status === 304 ? null : "{}", { status, headers: { etag: "private", "server-timing": "files-json;dur=343" } });
+      return sizedJson(new Response(status === 304 ? null : "{}", { status, headers: { etag: "private", "server-timing": "files-json;dur=343" } }), {});
     }, sink);
     const response = await read(request());
     expect(response.headers.get("etag")).toBe("private");
@@ -94,6 +110,25 @@ test("abort before ready, signal after ready and body cancellation each finish o
     await response.body?.cancel();
     client.abort();
     expect(row()).toMatchObject({ status: "aborted", readyMs: when === "before" ? null : 0, bodyMs: when === "before" ? null : 0 });
+  }
+});
+
+test("signal and cancellation agree on the first departure and bytes already sent", async () => {
+  for (const signalFirst of [true, false]) {
+    const { sink, row } = capture();
+    let at = 0;
+    const client = new AbortController();
+    const piece = 1024 * 1024;
+    const read = timedFiles(async () => new Response(byteStream(() => new Uint8Array(2 * piece))), sink, () => at);
+    const reader = (await read(request(client.signal))).body!.getReader();
+    expect((await reader.read()).value?.byteLength).toBe(piece);
+    at = 25;
+    if (signalFirst) client.abort();
+    else await reader.cancel();
+    at = 50;
+    if (signalFirst) await reader.cancel();
+    else client.abort();
+    expect(row()).toMatchObject({ status: "aborted", bytes: piece, elapsedMs: 25, bodyMs: 25 });
   }
 });
 

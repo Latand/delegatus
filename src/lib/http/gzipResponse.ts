@@ -44,34 +44,49 @@ function pendingBodies(): Map<string, Pending> {
 const PIECE_BYTES = 1024 * 1024;
 
 type Handover = (bytes: number, cancelled: boolean) => void;
-const streams = new WeakMap<ReadableStream, { done?: Handover }>();
+type StreamState = { done?: Handover; offset: number };
+const streams = new WeakMap<ReadableStream, StreamState>();
+const sizes = new WeakMap<Response, number>();
+
+// Small JSON refusals can replace another response after its body was built.
+export function sizedJson<T extends Response>(response: T, body: unknown): T {
+  sizes.set(response, Buffer.byteLength(JSON.stringify(body)));
+  return response;
+}
+
+export function responseBytes(response: Response) {
+  if (response.status === 304) return 0;
+  const bytes = response.headers.get("x-llv-files-bytes");
+  return bytes === null ? sizes.get(response) : Number(bytes);
+}
 
 /** Observe only the final route body. Internal reads and discarded projections
  * also use byteStream. Never wrap, pull or lock a stream for diagnostics. */
-export function observeByteStream(stream: ReadableStream | null, done: Handover): boolean {
+export function observeByteStream(stream: ReadableStream | null, done: Handover) {
   const state = stream && streams.get(stream);
-  if (!state) return false;
+  if (!state) return;
   state.done = done;
-  return true;
+  return state;
 }
 
 /** The bytes in pieces, chosen when the first one is asked for. */
 export function byteStream(bytes: () => Uint8Array, cancelled?: () => void): ReadableStream<Uint8Array> {
-  let body: Uint8Array | undefined, offset = 0;
-  const state: { done?: Handover } = {};
+  let body: Uint8Array | undefined;
+  const state: StreamState = { offset: 0 };
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
+      const { offset } = state;
       if (offset) await new Promise<void>((resolve) => { setImmediate(resolve); });
       body ??= bytes();
       const end = Math.min(offset + PIECE_BYTES, body.byteLength);
       if (end > offset) controller.enqueue(body.subarray(offset, end));
-      offset = end;
-      if (offset === body.byteLength) {
+      state.offset = end;
+      if (end === body.byteLength) {
         controller.close();
-        state.done?.(offset, false);
+        state.done?.(end, false);
       }
     },
-    cancel() { cancelled?.(); state.done?.(offset, true); },
+    cancel() { cancelled?.(); state.done?.(state.offset, true); },
   }, { highWaterMark: 0 });
   streams.set(stream, state);
   return stream;
