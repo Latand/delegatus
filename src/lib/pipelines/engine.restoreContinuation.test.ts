@@ -630,8 +630,49 @@ test.each(["gone", "gone on dead row", "cleared host exits", "unknown at reset",
   } finally { await r.f.end(); }
 });
 
-test.each(["legacy timeout", "another park", "successor", "generation changed during report"] as const)(
-  "a resumed report settles its parked attempt while that attempt is current (%s)", async scenario => {
+test.each(["pass", "fail", "needs_decision"] as const)(
+  "a restart continuation that re-hosted the stage still settles it with its own late %s", async verdict => {
+    const r = await restoredStage();
+    try {
+      const lane = await parkAtRestoreDeliveryDeadline(r);
+      const attempt = lane.runs[0]!.attempts[0]!;
+      // Delivering the continuation resumes the same session under its own host operation.
+      r.f.registry.upsert({ ...r.f.row(), structuredHostOperationId: "operation-restart-continuation" });
+      expect(r.ports.spawnReceipt(attempt.launchId!)).toMatchObject({ state: "completed", currentGeneration: false,
+        conversationId: attempt.conversationId, sessionId: attempt.sessionId });
+      const says = (text: string, stop: string | null) => {
+        r.advance(1_000);
+        r.records.push({ type: "assistant", timestamp: r.ports.now(), message: { role: "assistant", model: "claude-test",
+          stop_reason: stop, content: [{ type: "text", text }] } });
+        r.write();
+      };
+      r.advance(17 * 60_000);
+      r.setCompleted(true);
+      r.setActive();
+      says("The review is finished.", null);
+      const report = await engineModule.reportStageCompletion({ verdict, summary: "Finished after the restart.",
+        ...(verdict === "pass" ? {} : { findings: [{ severity: "P1", text: "What the late report found" }] }) },
+        { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
+      expect(report.error).toBeUndefined();
+      expect(report).toMatchObject({ attempt: 1, report: { verdict: { status: verdict } } });
+      expect(loadPipelines()[0]).toMatchObject({ state: "running", stateDetail: null });
+      says("Reported.", "end_turn");
+      r.ports.conversationAgentActive = async () => false;
+      await tickPipelines([], r.ports);
+      await tickPipelines([], r.ports);
+      const settled = loadPipelines()[0]!;
+      expect(settled.runs[0]!.attempts).toHaveLength(1);
+      expect(settled.runs[0]!.attempts[0]).toMatchObject({ conversationId: attempt.conversationId, verdict: { status: verdict },
+        state: verdict === "pass" ? "passed" : verdict === "fail" ? "failed" : "needs_decision" });
+      expect(settled.state).toBe(verdict === "pass" ? "completed" : "needs_decision");
+      expect(r.sends).toHaveLength(1);
+      expect(r.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+    } finally { await r.f.end(); }
+  },
+);
+
+test.each(["legacy timeout", "successor", "other park", "generation changed during report"] as const)(
+  "a resumed report is accepted for any controller park of its current owner (%s)", async scenario => {
     const r = await restoredStage();
     try {
       const lane = await parkAtRestoreDeliveryDeadline(r);
@@ -640,11 +681,8 @@ test.each(["legacy timeout", "another park", "successor", "generation changed du
       if (scenario === "legacy timeout") {
         attempt.error = lane.stateDetail = "Claude stage build restart continuation 1 of 3 stopped: continuation delivery did not complete before its deadline; inspect background command outputs and retry-stage to continue";
       } else if (scenario === "successor") {
-        // A replacement attempt carries its own accounting, never attempt 1's.
-        const successor = { ...attempt, n: 2, conversationId: "conversation_replacement", state: "running" as const };
-        delete successor.accounting;
-        run.attempts.push(successor);
-      } else if (scenario === "another park") {
+        run.attempts.push({ ...attempt, n: 2, conversationId: "conversation_replacement", state: "running", accounting: undefined });
+      } else if (scenario === "other park") {
         attempt.error = lane.stateDetail = "An operator decision is required.";
       } else {
         r.ports.durableTurnEvidence = async () => { r.ports.conversationGeneration = () => null; return null; };
@@ -653,8 +691,7 @@ test.each(["legacy timeout", "another park", "successor", "generation changed du
       const before = loadPipelines();
       const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Design complete." },
         { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, r.ports);
-      // While the attempt is current, its own conversation may end any park without an answer.
-      if (scenario === "legacy timeout" || scenario === "another park") {
+      if (scenario === "legacy timeout" || scenario === "other park") {
         expect(report.report?.verdict.status).toBe("pass");
       } else {
         expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });

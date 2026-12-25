@@ -68,6 +68,35 @@ test("attempt Git custody refuses a commit outside its owned scratch scope", asy
   } finally { savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test.each(["owned", "foreign"] as const)("attempt Git custody decides a late report after a controller park from an %s checkout", async checkout => {
+  const f = await detachedAttemptFixture(`attempt-git-late-report-${checkout}`);
+  try {
+    if (checkout === "foreign") {
+      const scratch = path.join(f.root, "owned-scratch");
+      fs.mkdirSync(scratch);
+      f.env.TMPDIR = scratch;
+      const { agentPublicationIdentityEnv } = await import("@/lib/git/agentPublicationIdentity");
+      Object.assign(f.env, agentPublicationIdentityEnv(f.env));
+    }
+    const parked = loadPipelines().find(p => p.id === f.id)!;
+    const attempt = parked.runs[0]!.attempts[0]!;
+    const detail = "stage cut by provider error after 0 tries; last: Provider refused the turn";
+    Object.assign(attempt, { state: "needs_decision", error: detail, completedAt: f.h.ports.now() });
+    Object.assign(parked, { state: "needs_decision", stateDetail: detail });
+    savePipelines([parked]);
+    f.h.ports.conversationGeneration = () => ({ engine: attempt.effectiveRole.engine as "codex", model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort,
+      serviceTier: null, accountId: attempt.accountId ?? null, sessionId: attempt.sessionId!, agentPath: attempt.agentPath });
+
+    const fixed = await f.commit();
+    const pushed = await realExec("git", ["push", "origin", `HEAD:refs/heads/${f.lane.branch}`], f.detached, f.env);
+    expect(pushed.code === 0).toBe(checkout === "owned");
+    const settled = await f.finish();
+    expect(settled.runs[0]!.attempts[0]!.report?.verdict.status).toBe("pass");
+    expect(settled.lastPassedCommit).toBe(checkout === "owned" ? fixed : f.base);
+    if (checkout === "owned") expect(settled.cursor?.stageId).toBe("review");
+  } finally { savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("attempt Git custody restores report provenance after an interrupted fast-forward", async () => {
   const f = await detachedAttemptFixture("attempt-git-report-replay");
   try {
