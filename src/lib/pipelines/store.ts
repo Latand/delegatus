@@ -29,7 +29,7 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readTaskPipelineHistory, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -1604,11 +1604,15 @@ export function loadPipelinesForTask(taskId: string): Pipeline[] {
   });
 }
 
-export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[]): Pipeline[] {
+export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[], options?: { hideArchived: boolean }): Pipeline[] {
   const lanes = new Map<string, Pipeline>();
-  for (const row of readPipelineRowsForTasks(stateDatabaseFile(), taskIds, laneIds)) {
-    const lane = decodePipeline(row);
-    if (lane && !lanes.has(lane.id)) lanes.set(lane.id, lane);
+  for (const row of readTaskPipelineHistory(stateDatabaseFile(), taskIds, laneIds)) {
+    const lane = decodePipeline(row.value);
+    if (!lane || lanes.has(lane.id)) continue;
+    // Keep archived outcomes and prerequisites in the agenda projection, but
+    // retire their waits. A completed lane in the active store also has closedAt.
+    if (options?.hideArchived && row.archived) lane.hiddenAt ??= lane.closedAt ?? lane.createdAt;
+    lanes.set(lane.id, lane);
   }
   return [...lanes.values()];
 }

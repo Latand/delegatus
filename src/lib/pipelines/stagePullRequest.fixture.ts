@@ -20,14 +20,18 @@ async function fixture(task?: string, reviewBudget = false) {
   const calls: string[][] = [];
   let exists = false, refuse = false, loseResponse = false;
   let expectedBody = "Stage implementation summary.";
-  let body = "", prBase = "main";
+  let title = p.task, body = "", prBase = "main";
   let prShape: "fork" | "head" | "ambiguous" | "closed" | "merged" | "branch" | "number" | undefined;
   let race: { call: number; kind: "pause" | "release" } | undefined;
+  let rowPatch: Record<string, unknown> = {};
+  let forge: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string } | undefined>) | undefined;
   f.h.ports.exec = async (command, args, cwd, env, options) => {
     // The fake forge's delivery repository is the native fixture origin.
     if (command === "git" && args[0] === "remote" && args[1] === "get-url" && args.at(-1) === REMOTE)
       return { code: 0, stdout: `${f.origin}\n`, stderr: "" };
     if (command === "gh") {
+      const answered = await forge?.(args);
+      if (answered) return answered;
       // Provenance observations are independent of the delivery guarantee.
       // Only count the controller's exact PR lookup/create/patch awaits here.
       if (args[1] !== "create" && args[1] !== "edit" && !isBodyPatch(args) && !args.some(arg => arg.includes("isCrossRepository")))
@@ -40,8 +44,8 @@ async function fixture(task?: string, reviewBudget = false) {
         savePipelines([current]);
       }
       if (args[0] === "pr" && (args[1] === "list" || args[1] === "view")) {
-        const row = { body, title: p.task, number: prShape === "number" ? 18 : 17, headRefName: prShape === "branch" ? "other-head" : p.branch, baseRefName: prBase, state: prShape === "closed" ? "CLOSED" : prShape === "merged" ? "MERGED" : "OPEN", isCrossRepository: prShape === "fork",
-          headRefOid: prShape === "head" ? "f".repeat(40) : await f.git(f.origin, "rev-parse", `refs/heads/${p.branch}`) };
+        const row = { body, title, number: prShape === "number" ? 18 : 17, headRefName: prShape === "branch" ? "other-head" : p.branch, baseRefName: prBase, state: prShape === "closed" ? "CLOSED" : prShape === "merged" ? "MERGED" : "OPEN", isCrossRepository: prShape === "fork",
+          headRefOid: prShape === "head" ? "f".repeat(40) : await f.git(f.origin, "rev-parse", `refs/heads/${p.branch}`), ...rowPatch };
         if (args[1] === "view") return { code: exists ? 0 : 1, stdout: exists ? JSON.stringify(row) : "", stderr: "" };
         const base = args.indexOf("--base");
         return { code: 0, stdout: JSON.stringify(exists && (base < 0 || args[base + 1] === row.baseRefName) && row.state === "OPEN"
@@ -50,6 +54,7 @@ async function fixture(task?: string, reviewBudget = false) {
       if (args[0] === "pr" && args[1] === "create") {
         if (refuse) return { code: 1, stdout: "", stderr: "forge refused" };
         expect(fs.readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8")).toBe(expectedBody);
+        title = args[args.indexOf("--title") + 1]!;
         body = expectedBody;
         exists = true;
         return loseResponse ? { code: null, stdout: "", stderr: "response lost" } : { code: 0, stdout: "https://github.com/example/widgets/pull/17\n", stderr: "" };
@@ -59,6 +64,10 @@ async function fixture(task?: string, reviewBudget = false) {
       if (isBodyPatch(args)) {
         expect(args[3]).toBe("repos/example/widgets/pulls/17");
         expect(env).toEqual(engineForgeWriteEnv());
+        if (args[4] === "-f" && args[5]?.startsWith("title=")) {
+          if (!refuse) title = args[5].slice("title=".length);
+          return { code: refuse ? 1 : loseResponse ? null : 0, stdout: "", stderr: "" };
+        }
         const field = args[args.indexOf("-F") + 1]!;
         expect(field.startsWith("body=@")).toBe(true);
         if (refuse) return { code: 1, stdout: "", stderr: "forge refused" };
@@ -82,6 +91,8 @@ async function fixture(task?: string, reviewBudget = false) {
   };
   return { ...f, calls, finish, commit, body: () => body, setBody: (value: string) => { body = value; }, setExpectedBody: (body: string) => { expectedBody = body; }, setPrShape: (shape: typeof prShape) => { exists = true; prShape = shape; }, setRace: (call: number, kind: "pause" | "release") => { race = { call, kind }; }, setMissing: () => { exists = false; }, setExisting: () => { exists = true; }, setRefused: (value = true) => { refuse = value; }, setLost: () => { loseResponse = true; },
     setPrBase: (base: string) => { prBase = base; },
+    setRowPatch: (patch: Record<string, unknown>) => { rowPatch = patch; },
+    setForge: (handler: typeof forge) => { forge = handler; },
     link: () => {
       const current = loadPipelines().find(lane => lane.id === f.id)!;
       current.delivery!.target.pr = 17;

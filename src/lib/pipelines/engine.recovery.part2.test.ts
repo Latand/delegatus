@@ -264,6 +264,8 @@ test("a controller awaiting the staged host owner uses bounded observer backoff"
   await tickPipelines([], f.h.ports);
   const first = f.attempt().controllerWait!;
   expect(first).toBeDefined();
+  expect(scheduled.shift()).toBe(0); // immediate provisioning wake
+  expect(scheduled.length).toBeGreaterThan(0);
   expect(scheduled.every((delay) => delay >= 1_000)).toBe(true);
   f.advance(2_000);
   await tickPipelines([], f.h.ports);
@@ -1100,7 +1102,6 @@ test.each(["released", "exhausted"] as const)("a contended retry claim keeps the
 test.each(RAW_ADMISSION_BUSY.flatMap(message => (["released", "exhausted"] as const).map(outcome => ({ message, outcome }))))("raw SQLite admission contention before a receipt uses bounded retry: %j", async ({ message, outcome }) => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   let calls = 0;
@@ -1170,7 +1171,6 @@ test.each(RAW_ADMISSION_BUSY.flatMap(message => (["released", "exhausted"] as co
 test.each([...RAW_ADMISSION_BUSY])("raw SQLite contention after reservation retains the unresolved receipt: %s", async message => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   frozenWallClock(h);
   let calls = 0;
   h.ports.spawnAgent = async (_input, reserved) => {
@@ -1190,7 +1190,6 @@ test.each([...RAW_ADMISSION_BUSY])("raw SQLite contention after reservation reta
 test.each(["SQLITE_CORRUPT: database disk image is malformed", "disk I/O error"])("permanent storage admission failures retain their cause: %s", async message => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   frozenWallClock(h);
   let calls = 0;
   h.ports.spawnAgent = async () => { calls++; throw new Error(message); };
@@ -1216,7 +1215,6 @@ test.each(["registry", "account-commit", "lease", "deferred", "wrapped-deferred"
     : Object.assign(new Error("SQLite admission is temporarily unavailable"), { code: kind === "busy-code" ? "SQLITE_BUSY" : "SQLITE_LOCKED" });
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   let calls = 0;
@@ -1240,7 +1238,6 @@ test.each(["registry", "account-commit", "lease", "deferred", "wrapped-deferred"
 test("the final three seconds of a persisted spawn wait survive a controller restart", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
   frozenWallClock(h);
   const busy = RAW_ADMISSION_BUSY.at(-1)!;
   h.ports.spawnAgent = async () => { throw new Error(busy); };

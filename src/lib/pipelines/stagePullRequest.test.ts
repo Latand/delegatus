@@ -202,7 +202,7 @@ test.each([false, true])("an unchanged successor still verifies its linked PR (c
 
 
 test.each([
-  ["closed", "state"], ["merged", "state"], ["fork", "isCrossRepository"],
+  ["closed", "state"], ["fork", "isCrossRepository"],
   ["head", "headRefOid"], ["branch", "headRefName"], ["number", "number"],
 ] as const)("linked PR refuses a mismatched %s with its field", async (shape, field) => {
   const f = await fixture();
@@ -315,6 +315,101 @@ test("a terminal PR refusal stays parked after controller restart and accepts sk
     expect(skipped.runs[1]!.attempts[0]!.state).toBe("skipped");
   } finally { f.close(); }
 });
+
+
+/* A merger stage lands the PR its lane publishes, plainly or through a merge
+   batch that closes the original. The lane must complete, never park. */
+const BATCH = 90;
+async function mergerLane() {
+  const f = await fixture();
+  f.link();
+  fs.writeFileSync(path.join(f.worktree, "feature.txt"), "landed change\n");
+  await f.git(f.worktree, "add", "feature.txt");
+  await f.git(f.worktree, "commit", "-m", "feature");
+  expect((await f.finish()).cursor?.stageId).toBe("review");
+  await tickPipelines([], f.h.ports);
+  const head = loadPipelines().find(lane => lane.id === f.id)!.lastPassedCommit;
+  expect(await f.git(f.origin, "rev-parse", `refs/heads/${loadPipelines().find(lane => lane.id === f.id)!.branch}`)).toBe(head);
+  return { ...f, head };
+}
+
+/** The batch squashes the reviewed head onto main and closes the original
+ * with its landing receipt; `batch` is the batch PR the forge reports. */
+async function landThroughBatch(f: Awaited<ReturnType<typeof mergerLane>>, batch: Record<string, unknown> = {},
+  receipt = true, author = "example") {
+  await f.git(f.repo, "merge", "--squash", f.head);
+  await f.git(f.repo, "commit", "-m", "Batch landing");
+  await f.git(f.repo, "push", "origin", "main");
+  const landing = await f.git(f.repo, "rev-parse", "HEAD");
+  const reads: string[] = [];
+  f.setForge(async args => {
+    const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+    if (args[0] === "api" && args[1]?.startsWith("repos/example/widgets/issues/17/comments")) {
+      reads.push("comments");
+      return ok(receipt ? `${JSON.stringify({ body: `Landed on main as ${landing} through #${BATCH}. https://github.com/example/widgets/pull/${BATCH}`,
+        author })}\n` : "");
+    }
+    if (args[0] === "pr" && args[1] === "view" && args[2] === String(BATCH)) {
+      reads.push("batch");
+      return ok(JSON.stringify({ state: "MERGED", baseRefName: "main", mergeCommit: { oid: landing },
+        mergedAt: "2026-12-16T10:19:00Z", ...batch }));
+    }
+    if (args[0] === "api" && args[1] === "repos/example/widgets/branches/main") { reads.push("base"); return ok(`${landing}\n`); }
+    return undefined;
+  });
+  f.setPrShape("closed");
+  return { landing, reads };
+}
+
+test("a terminal stage completes its lane after the PR merged at the accepted head", async () => {
+  const f = await mergerLane();
+  try {
+    f.setPrShape("merged");
+    const p = await f.finish("Merged the delivery pull request.", 2);
+    expect(p.stateDetail ?? null).toBeNull();
+    expect(p.state).toBe("completed");
+    expect(p.runs[1]!.attempts[0]!.state).toBe("passed");
+    expect(p.delivery?.target.pr).toBe(17);
+    expect(p.delivery?.pullRequestRefusal).toBeUndefined();
+    expect(f.calls.filter(args => args[1] === "create" || isBodyPatch(args))).toHaveLength(0);
+  } finally { f.close(); }
+}, 40_000);
+
+test("a terminal stage completes its lane after a merge batch landed and closed its PR", async () => {
+  const f = await mergerLane();
+  try {
+    const { reads } = await landThroughBatch(f);
+    const p = await f.finish("Landed through the merge batch.", 2);
+    expect(p.stateDetail ?? null).toBeNull();
+    expect(p.state).toBe("completed");
+    expect(p.runs[1]!.attempts[0]!.state).toBe("passed");
+    expect(reads).toEqual(["comments", "batch", "base", "base"]);
+    expect(f.calls.filter(args => args[1] === "create" || isBodyPatch(args))).toHaveLength(0);
+  } finally { f.close(); }
+}, 40_000);
+
+test.each([
+  ["a closed PR without a landing receipt", { receipt: false }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose receipt is not the repository owner's", { author: "someone-else" }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose batch never merged", { batch: { state: "OPEN", mergeCommit: null } }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose batch targets another base", { batch: { baseRefName: "release" } }, "state (expected OPEN, received CLOSED)"],
+  ["a closed PR whose landing cannot be read", { unreadable: true }, "received CLOSED); its merge-batch landing could not be verified"],
+  ["a PR merged at another head", { mergedAt: true }, "state (expected OPEN, received MERGED), headRefOid"],
+] as const)("%s still parks the terminal stage", async (_name, shape, detail) => {
+  const f = await mergerLane();
+  try {
+    if ("mergedAt" in shape) f.setRowPatch({ state: "MERGED", headRefOid: f.base });
+    else {
+      await landThroughBatch(f, "batch" in shape ? shape.batch : {}, !("receipt" in shape), "author" in shape ? shape.author : undefined);
+      if ("unreadable" in shape) f.setForge(async () => undefined);
+    }
+    const p = await f.finish("Merged the delivery pull request.", 2);
+    expect(p.state).toBe("needs_decision");
+    expect(p.cursor).toMatchObject({ stageId: "review", state: "committing" });
+    expect(p.stateDetail).toContain(detail);
+    expect(p.delivery?.pullRequestRefusal?.reason).toContain(detail);
+  } finally { f.close(); }
+}, 40_000);
 
 
 test("C: a lost creation response recovers the PR from the delivery branch", async () => {
@@ -447,5 +542,81 @@ test("C: retrying a legacy terminal-output forge refusal never publishes its loc
     expect(retried.runs[1]!.attempts[0]!.terminalOutputPublication).toBeUndefined();
     expect(retried.delivery?.target.pr).toBe(17);
     expect(retried.state).toBe("completed");
+  } finally { f.close(); }
+});
+
+test("set-pr-title replaces the initial override and edits only the linked title once across retries", async () => {
+  const f = await fixture("Original board task");
+  try {
+    const lane = loadPipelines().find(p => p.id === f.id)!;
+    lane.srcConversationId = "conversation_creator";
+    lane.prTitle = "Original scope";
+    savePipelines([lane]);
+    const creator = { kind: "agent", role: null, conversationId: lane.srcConversationId } as const;
+    const set = (prTitle: string) => engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle }, f.h.ports, creator);
+    expect((await set("  Narrow the scope  ")).error).toBeUndefined();
+    expect(f.calls).toEqual([]);
+    await f.commit();
+    const published = await f.finish();
+    expect(published.task).toBe("Original board task");
+    const create = f.calls.find(args => args[1] === "create")!;
+    expect(create[create.indexOf("--title") + 1]).toBe("Narrow the scope");
+    published.state = "completed";
+    published.cursor = null;
+    savePipelines([published]);
+    f.setLost();
+    for (let i = 0; i < 2; i++) expect((await set("Document the narrower scope")).error).toBeUndefined();
+    expect(f.calls.filter(isBodyPatch)).toEqual([
+      ["api", "-X", "PATCH", "repos/example/widgets/pulls/17", "-f", "title=Document the narrower scope"],
+    ]);
+    expect(f.body()).toBe("Stage implementation summary.");
+    expect(loadPipelines().find(p => p.id === f.id)?.prTitle).toBe("Document the narrower scope");
+  } finally { f.close(); }
+});
+
+test("set-pr-title refuses untrusted callers and malformed titles before forge access", async () => {
+  const f = await fixture();
+  try {
+    f.link();
+    const before = loadPipelines();
+    const request = { action: "set-pr-title", prTitle: "Revised title" } as const;
+    for (const actor of [null, { kind: "agent", role: "orchestrator", designatedSeat: true, conversationId: "conversation_other" }] as const) {
+      expect((await engineModule.patchPipeline(f.id, request, f.h.ports, actor)).status).toBe(403);
+    }
+    expect((await engineModule.patchPipeline(f.id, request, f.h.ports, { kind: "operator" }, undefined, "member")).status).toBe(403);
+    for (const prTitle of [undefined, "", " ", "two\nlines", "two\rlines", "x".repeat(121), "Назва", ["private", "invalid.test"].join("@"), 42]) {
+      expect((await engineModule.patchPipeline(f.id, { ...request, prTitle: prTitle as string }, f.h.ports)).status).toBe(400);
+    }
+    expect(f.calls).toEqual([]);
+    expect(loadPipelines()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("set-pr-title checks the live seat, forge readback and delivery ownership", async () => {
+  const f = await fixture();
+  try {
+    const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+    await f.commit();
+    const { project } = await f.finish();
+    const seat = { project, clientRequestId: "title-seat", now: "2026-10-02T14:28:00.000Z" };
+    const conversationId = "conversation_title_seat";
+    expect(beginOrchestratorSeatIntent({ ...seat, mode: "spawn", mandate: "Run the project" }).kind).toBe("begun");
+    expect(completeOrchestratorSeatIntent({ ...seat, conversationId, path: null }).kind).toBe("activated");
+    const set = () => engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle: "Updated scope" }, f.h.ports,
+      { kind: "agent", role: null, conversationId });
+    f.setRefused();
+    expect((await set()).status).toBe(409);
+    expect(loadPipelines().find(p => p.id === f.id)?.prTitle).toBeUndefined();
+    f.setRefused(false);
+    expect((await set()).pipeline?.prTitle).toBe("Updated scope");
+    const writes = f.calls.filter(isBodyPatch).length;
+    // The reader accepts a landed PR as a delivery; a title edit needs an open one.
+    f.setPrShape("merged");
+    expect(await engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle: "Late scope" }, f.h.ports))
+      .toMatchObject({ status: 409, error: expect.stringContaining("already landed") });
+    f.setPrShape(undefined);
+    f.setRace(f.calls.length + 1, "release");
+    expect((await engineModule.patchPipeline(f.id, { action: "set-pr-title", prTitle: "Another scope" }, f.h.ports)).status).toBe(409);
+    expect(f.calls.filter(isBodyPatch)).toHaveLength(writes);
   } finally { f.close(); }
 });

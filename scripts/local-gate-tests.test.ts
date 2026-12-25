@@ -806,6 +806,7 @@ test("controller restart and isolated launch cases share a nested runner reserva
   const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
   expect(comparisonFileWorkers(mixed, 4)).toBe(2);
   expect(comparisonFileWorkers(mixed, 4, true)).toBe(1);
+  expect(comparisonFileWorkers(mixed, 3, false, 4)).toBe(2);
 });
 
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {

@@ -101,6 +101,9 @@ export async function openPublicationRepairFixtures() {
       durableTurnEvidence: async () => turn, conversationDeliveryOutstanding: () => false,
       publicationRepairProducerState: async () => "idle",
       conversationAgentActive: async () => false, stageHostResident: async () => false, paneAgentAlive: async () => false,
+      // The producer has no registry row, so the production exit probe can
+      // never prove its exit. stageHostResident above answers for it.
+      stageHostTermination: undefined,
       stageRepairDelivery: async (_conversationId: string, _clientMessageId: string, deadline: number) => ({ operationId: null,
         state: wall >= deadline ? "failed" as const : "unavailable" as const, safeToReplace: false }),
       getFlow: () => null, worktreePresent: () => true,

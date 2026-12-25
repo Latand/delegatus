@@ -22,6 +22,10 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
   })]); } finally { clearTimeout(timer); }
 }
 
+// The parent also pays for Bun startup, module loading and fixture teardown.
+// Keep the child's own deadline independent of that overhead.
+const childCaseMs = 30_000;
+const parentCaseMs = childCaseMs + 30_000;
 const cases = ["git-guard", "role-memory", "activation", "pause", "epoch", "owner", "admission", "privacy-failure",
   "runtime-retry", "runtime-pause", "runtime-backoff-pause", "runtime-close", "runtime-epoch", "runtime-owner", "runtime-admission"] as const;
 test.each([...cases])("reserved launch survives pass expiry with its fences: %s", async boundary => {
@@ -29,7 +33,7 @@ test.each([...cases])("reserved launch survives pass expiry with its fences: %s"
   if (process.env.LLV_LAUNCH_LEASE_CASE !== boundary) {
     const directory = fs.mkdtempSync(path.join(process.env.TMPDIR!, "launch-lease-case-"));
     try {
-      const child = Bun.spawn([process.execPath, "test", "--timeout=30000", import.meta.path,
+      const child = Bun.spawn([process.execPath, "test", `--timeout=${childCaseMs}`, import.meta.path,
         "-t", `^reserved launch survives pass expiry with its fences: ${boundary}$`], {
         env: { ...process.env, LLV_STATE_DIR: directory, LLV_LAUNCH_LEASE_CASE: boundary }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
@@ -234,4 +238,4 @@ test.each([...cases])("reserved launch survives pass expiry with its fences: %s"
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
   }
-}, 30_000);
+}, process.env.LLV_LAUNCH_LEASE_CASE ? childCaseMs : parentCaseMs);

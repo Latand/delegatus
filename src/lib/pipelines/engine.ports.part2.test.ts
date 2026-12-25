@@ -762,6 +762,8 @@ test("held pending cursors let the real controller idle and release one successo
   const heartbeats: import("./controller").FlowPipelineControllerHeartbeat[] = [];
   h.ports.drainHold = () => held ? { id: "hold", target: "a".repeat(40), since: "2026-01-01T00:00:00Z", until: Number.MAX_SAFE_INTEGER } : null;
   await create(h.ports);
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.cursor?.state).toBe("pending");
   const controller = new FlowPipelineController({
     tickPipelines: (entries) => tickPipelines(entries, h.ports),
     scan: async () => ({ files: [], complete: true }),

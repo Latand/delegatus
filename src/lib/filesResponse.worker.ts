@@ -306,7 +306,7 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
       const taskIds = new Set([...held.map(task => task.id), ...prerequisites.filter(id => knownTasks.has(id))]);
       const laneIds = new Set(prerequisites.filter(id => !knownTasks.has(id)));
       const projected = new Set(body.pipelines.map(lane => lane.id));
-      const retained = loadPipelinesForTasks([...taskIds], [...laneIds])
+      const retained = loadPipelinesForTasks([...taskIds], [...laneIds], { hideArchived: true })
         .filter(lane => !projected.has(lane.id) && canonicalOrchestratorProject(lane.project) === project);
       if (retained.some(lane => !lane.hiddenAt)) {
         overlayAttentionRoutes([], retained, waitingRoundIds(tasks, body.seatDecisions), request.now);

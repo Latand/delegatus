@@ -1204,6 +1204,50 @@ test("the seat agenda worker returns a task ask and the task carried by a due pa
   } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
 });
 
+test("an open PR on an archived delivery branch leaves only active merge stops on the seat agenda", async () => {
+  const { seatAgendaInWorker } = await import("./filesResponseWorker");
+  const { buildPipeline, PIPELINES_SCHEMA_VERSION } = await import("@/lib/pipelines/store");
+  const { initializeStateCollections } = await import("@/lib/state/sqliteStateStore");
+  const { isPipeline } = await import("@/lib/pipelines/storedRecord");
+  const { emptyRepositoryEntry, updateForgeCache } = await import("@/lib/forge/cache");
+  const { MERGE_REASONS } = await import("@/lib/forge/mergeReasons");
+  const state = scratchState(), project = "fixture", repository = "fixture/repo";
+  const at = "2026-11-10T12:00:00Z", now = "2026-11-17T12:00:00Z";
+  const seat = { project, seatEpoch: 1, conversationId: "conversation_fixture", path: null, mandate: "Run checks", state: "active",
+    intent: { clientRequestId: "fixture-intent", mode: "existing" }, designatedAt: at, activatedAt: at };
+  const task = (id: string) => ({ id, project, text: id, status: "blocked", placement: "unplaced",
+    assignments: [], updatedAt: at, createdAt: at, hold: { kind: "pr", ref: "41", since: at, note: "", by: "agent" } });
+  const lane = (id: string) => ({
+    ...buildPipeline({ id, task: id, taskIds: [id], project, repoDir: state, srcPath: null, srcConversationId: null, now: at,
+      stages: [{ kind: "run", id: "build", next: null, prompt: "Build the fixture",
+        effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }] }),
+    state: "completed", cursor: null, closedAt: at,
+    delivery: { target: { repository: project, remote: "https://github.com/fixture/repo.git", branch: `refs/heads/${id}` },
+      disposition: "owner", publish: "enabled", ownerId: id, epoch: 1, active: false, journal: [] },
+    merge: { state: "blocked", by: null, repository, prNumber: null, policyChangedAt: at, reviewedHead: "",
+      chain: [], updates: [], seenChecks: [], head: null, headSeenAt: null, lastChecks: null, readAt: null, nextReadAt: null,
+      requestedAt: at, mergedHead: null, mergeCommit: null, method: null, mergedAt: null, attempts: 0,
+      reason: MERGE_REASONS.noPr, blockedAt: at, updatedAt: at },
+  });
+  try {
+    fs.writeFileSync(path.join(state, "orchestrator-seats.json"), JSON.stringify({ schemaVersion: 1, nextSeatEpoch: 2, seats: { fixture: seat }, pending: {} }));
+    const archived = lane("archived"), active = lane("active");
+    expect(isPipeline(archived)).toBe(true);
+    initializeStateCollections(path.join(state, "state.sqlite"), ["pipelines", "pipelines_archive"].map(collection => ({
+      collection, schemaVersion: PIPELINES_SCHEMA_VERSION, migrationId: "fixture", key: (row: { id: string }) => row.id,
+      loadRecords: () => [collection === "pipelines_archive" ? archived : active],
+    })));
+    const pr = { number: 41, url: "https://github.com/fixture/repo/pull/41", headRefName: "archived", createdAt: now, checkedAt: now, closes: [] };
+    updateForgeCache(cache => {
+      cache.repositories[repository] = { ...emptyRepositoryEntry(), prs: { 41: { ...pr, state: "open" } } };
+    }, path.join(state, "forge-links.json"));
+    const body = { files: [], pipelines: [], tasks: [task("archived"), task("active")],
+      workLinks: { pipelines: {}, tasks: { archived: { repository, links: [], noPr: false } } } };
+    const agenda = await seatAgendaInWorker(JSON.stringify(body), project, Date.parse(now) / 1000, runtimeFor(state));
+    expect(agenda.asks.map(ask => ask.seatOwnedLane?.id)).toEqual(["active"]);
+  } finally { await stopTestWorker(); fs.rmSync(state, { recursive: true, force: true }); }
+});
+
 test("retained lanes share the seat agenda's prerequisite rows and live assignments", async () => {
   const { seatAgendaInWorker } = await import("./filesResponseWorker");
   const { buildPipeline } = await import("@/lib/pipelines/store");

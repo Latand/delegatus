@@ -927,6 +927,8 @@ export type PipelineStageAttempt = {
   /** Independent bounded budgets for earlier agents, visited in one sweep.
       Entries are removed once their recorded processes are proven gone. */
   priorWriterStops?: PipelinePriorWriterStop[];
+  /** Exit verified before replacing this stage's preceding conversation. */
+  priorWriterExit?: { conversationId: string; confirmedAt: string };
   /** Tool permission requests this attempt's agent raised and nobody could
       answer, each denied so the turn went on (#2215). Bounded, oldest first. */
   permissionDenials?: PipelinePermissionDenial[];
@@ -1642,6 +1644,7 @@ export type CreatePipelineRequest = {
    to one and forgotten in the other is the defect this constant prevents. */
 export const PIPELINE_ACTIONS = [
   "publish",
+  "set-pr-title",
   "set-delivery-remote",
   "takeover",
   "start",
@@ -1695,6 +1698,8 @@ export type PatchPipelineRequest = {
   expectedOwner?: string;
   expectedEpoch?: number;
   acceptedSha?: string;
+  /** set-pr-title: replace the public title independently of the board. */
+  prTitle?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
   reason?: string;

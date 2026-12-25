@@ -1170,6 +1170,8 @@ function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean } = {}): 
     const prior = reviewRun.attempts.at(-1)!;
     const attempt = structuredClone(prior);
     attempt.n = prior.n + 1;
+    // The historical reviewer predates per-attempt accounting.
+    delete attempt.accounting;
     attempt.state = "running";
     attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
     attempt.verdict = null;
@@ -1510,7 +1512,6 @@ function interruptedSpawnAttempt(h: ReturnType<typeof harness>, startedAt: strin
    which parks the stage. */
 async function legacySpawnAttempt(h: ReturnType<typeof harness>) {
   const created = await create(h.ports);
-  await tickPipelines([], h.ports);
   const advance = frozenWallClock(h);
   const baseSpawn = h.ports.spawnAgent;
   const scheduled: number[] = [];
@@ -1615,7 +1616,6 @@ async function stagedRecoveryHarness(
   await create(h.ports, [
     { id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build {{task}}", next: null },
   ] as never);
-  await tickPipelines([], h.ports);
   const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
   const { spawnStructuredConversation, recoverStagedStructuredLaunch } = await import("@/lib/runtime/structuredSpawn");
   const { RuntimeHostUnavailableError, isRuntimeHostTransportFailure } = await import("@/lib/runtime/client");

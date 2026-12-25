@@ -214,11 +214,18 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const replacementStarts = new Set<string>();
     const run = pipeline.runs?.find(run => run.attempts.some(item => item.launchId === attempt.launchId));
     const attempts = new Map(run?.attempts.map(item => [item.n, item]));
-    const metadataRewrite = attempt.publicationMetadataRewrite;
+    let metadataRewrite = attempt.publicationMetadataRewrite;
     if (metadataRewrite) {
-      const prior = pipeline.runs?.find(candidate => candidate.stageId === metadataRewrite.stageId)
-        ?.attempts.find(item => item.n === metadataRewrite.attempt);
+      const { stageId, attempt: previousAttempt } = metadataRewrite;
+      const prior = pipeline.runs?.find(candidate => candidate.stageId === stageId)
+        ?.attempts.find(item => item.n === previousAttempt);
       const priorOutcome = prior?.publicationRepair?.outcome;
+      // Older first-push repairs copied the refused local tip into publishedSha.
+      // Recover the recorded base only for that same unpublished attempt.
+      if (!pipeline.publishedCommit && metadataRewrite.publishedSha === start.head
+        && prior?.publicationRepair && prior.publicationRepair.sha === start.head && prior.publicationRepair.baseSha === pipeline.baseRef) {
+        metadataRewrite = { ...metadataRewrite, publishedSha: pipeline.baseRef };
+      }
       const rewritePublished = metadataRewrite.publishedSha;
       if (!prior || metadataRewrite.attempt >= attempt.n
         || attempt.publicationRepairFrom?.stageId !== metadataRewrite.stageId
@@ -495,6 +502,14 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     if (metadataRewrite) {
       if (!directory || await smallFile(path.join(directory, "commits", head)) !== "")
         return refuse(`metadata replacement ${head} has no producer creation receipt`);
+      if (!pipeline.publishedCommit && head !== start.head) {
+        // A metadata-only amendment must preserve the entire tree and parent
+        // list, including any earlier work that has yet to reach the remote.
+        const identity = await exec("git", ["show", "--no-patch", "--format=%T %P", start.head, head], pipeline.worktreeDir);
+        const rows = identity.stdout.trimEnd().split("\n");
+        if (identity.code !== 0 || rows.length !== 2 || !/^[0-9a-f]{40}( [0-9a-f]{40})+$/.test(rows[0]!)
+          || rows[0] !== rows[1]) return refuse("metadata replacement must preserve the accepted tree and parents");
+      }
       const error = await verifiedSuffix(head, metadataRewrite.publishedSha);
       if (error) return refuse(error);
     }
