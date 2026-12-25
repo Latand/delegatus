@@ -44,6 +44,21 @@ function uniqueRegistration(run: TestRun, site: TestSite): boolean {
   return !!key && (!site.ambiguous || [...run.failures, ...run.passed, ...run.skipped ?? []]
     .filter(other => observationKey(other) === key).length === 1);
 }
+/** One version of a test file gives every registration its own source line,
+ * whatever order the calls run in and whichever namesakes register. Samples
+ * of the candidate and of its removals share that file, so confirmation and
+ * attribution follow this key. Native main can hold another version. */
+function registrationKey(site: TestSite): string | undefined {
+  if (site.ambiguous && !(site.registrationFingerprint && site.sourceLine)) return undefined;
+  return site.kind === "test" && site.sourceLine
+    ? JSON.stringify([namesakeIdentity(site), site.sourceLine]) : testIdentity(site);
+}
+/** A sample that reports one registration key twice cannot say which instance
+ * passed or failed. */
+const repeatsRegistration = (run: TestRun, site: TestSite) => site.kind === "test"
+  && [...run.failures, ...run.passed, ...run.skipped ?? []].filter(other => registrationKey(other) === registrationKey(site)).length > 1;
+/** Recorded lists keep two registrations that took the same occurrence. */
+const recordIdentity = (site: TestSite) => JSON.stringify([testIdentity(site), registrationKey(site)]);
 export const INCOMPLETE_FILE = "<incomplete file: no usable report>";
 export const fileFault = (file: string, name: string): TestSite => ({ file, suite: "", name, kind: "error" });
 /** A complete focused report without the requested case proves absence, even
@@ -62,7 +77,7 @@ export function compareBatchTests(base: BatchTestRun, candidate: TestRun) {
       && observationKey(before) === observationKey(after)) matched.add(after);
   });
   const failed = new Set(base.failures.filter(site => !site.ambiguous).map(testIdentity));
-  const absent = new Set(base.absent?.map(testIdentity));
+  const absent = new Set(base.absent?.map(recordIdentity));
   const incomplete = new Set(base.failures.filter(site => site.name === INCOMPLETE_FILE).map(site => site.file));
   const result = { preExisting: [] as TestSite[], introduced: [] as TestSite[], uncompared: [] as TestSite[] };
   for (const site of candidate.failures) {
@@ -71,7 +86,7 @@ export function compareBatchTests(base: BatchTestRun, candidate: TestRun) {
       continue;
     }
     if (!site.ambiguous && failed.has(testIdentity(site))) result.preExisting.push(site);
-    else if (site.kind === "test" && incomplete.has(site.file) && observed(base, site) !== "pass" && !absent.has(testIdentity(site))) result.uncompared.push(site);
+    else if (site.kind === "test" && incomplete.has(site.file) && observedOnMain(base, site) !== "pass" && !absent.has(recordIdentity(site))) result.uncompared.push(site);
     else result.introduced.push(site);
   }
   return result;
@@ -95,18 +110,22 @@ export type BatchTestDecision = {
 export const UNATTRIBUTABLE_RULE = "rule: no removal clears it, so nothing narrows it to a PR";
 /** Missing, skipped and unreported assertions are no observation at all:
  * they provide neither passing nor failing evidence. */
-function observed(run: TestRun, test: TestSite): "pass" | "fail" | "unreported" {
-  if (!uniqueRegistration(run, test)) return "unreported";
-  const key = observationKey(test);
-  if (run.failures.some(site => observationKey(site) === key)) return "fail";
+function outcomeBy(keyOf: (site: TestSite) => string | undefined, run: TestRun, test: TestSite): "pass" | "fail" | "unreported" {
+  const key = keyOf(test);
+  if (run.failures.some(site => keyOf(site) === key)) return "fail";
   if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "unreported";
-  return run.passed.some(site => observationKey(site) === key) ? "pass" : "unreported";
+  return run.passed.some(site => keyOf(site) === key) ? "pass" : "unreported";
 }
+const observedOnMain = (run: TestRun, test: TestSite) => uniqueRegistration(run, test) ? outcomeBy(observationKey, run, test) : "unreported";
+/** The outcome in another sample of the same test file. */
+const observed = (run: TestRun, test: TestSite) => registrationKey(test) && !repeatsRegistration(run, test)
+  ? outcomeBy(registrationKey, run, test) : "unreported";
 /** A removal that does not report the case did not clear it. */
 const removalOutcome = (run: TestRun, test: TestSite): "pass" | "fail" => observed(run, test) === "pass" ? "pass" : "fail";
-const addUnique = (sites: TestSite[], additions: TestSite[]) => {
-  for (const site of additions) if (!sites.some(other => testIdentity(other) === testIdentity(site))) sites.push(site);
+const addUnique = (sites: TestSite[], additions: TestSite[], identity = testIdentity) => {
+  for (const site of additions) if (!sites.some(other => identity(other) === identity(site))) sites.push(site);
 };
+const addRecords = (sites: TestSite[], additions: TestSite[]) => addUnique(sites, additions, recordIdentity);
 /** The parsed report's own registrations, with the ancestry and occurrence
  * numbering its failures and passes use. */
 const registeredTests = (parsed: ReturnType<typeof parseReport>): TestSite[] =>
@@ -126,9 +145,9 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
 ): Promise<{ decision: BatchTestDecision; confirmed: ConfirmedFailure[] }> {
   const probed = new Set<string>();
   const compare = async (run: TestRun) => {
-    const sites = compareBatchTests(base, run).uncompared.filter(site => !probed.has(testIdentity(site)));
+    const sites = compareBatchTests(base, run).uncompared.filter(site => !probed.has(recordIdentity(site)));
     if (!mainCases || !sites.length) return compareBatchTests(base, run);
-    for (const site of sites) probed.add(testIdentity(site));
+    for (const site of sites) probed.add(recordIdentity(site));
     const focused = await mainCases(sites);
     base = { ...base, failures: [...base.failures, ...focused.failures], passed: [...base.passed, ...focused.passed],
       absent: [...base.absent ?? [], ...focused.absent ?? []] };
@@ -136,33 +155,42 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
   };
   const comparison = await compare(candidate);
   const decision: BatchTestDecision = { preExisting: [], intermittent: [], attributed: [], uncompared: [] };
-  addUnique(decision.preExisting, comparison.preExisting);
-  addUnique(decision.uncompared!, comparison.uncompared);
+  addRecords(decision.preExisting, comparison.preExisting);
+  addRecords(decision.uncompared!, comparison.uncompared);
   record?.(decision);
-  const pending = new Map<string, ConfirmedFailure>(comparison.introduced.map(test => [testIdentity(test), { test, confirmation: [], unreported: 0 }]));
+  // Two registrations can take the same occurrence in different samples. Each
+  // proven one is pending by itself, so one's recovery never clears the other.
+  const pending = new Map<string, ConfirmedFailure>();
+  const track = (tests: TestSite[]) => {
+    for (const test of tests) {
+      const key = registrationKey(test) ?? recordIdentity(test);
+      if (!pending.has(key)) pending.set(key, { test, confirmation: [], unreported: 0 });
+    }
+  };
+  track(comparison.introduced);
   const files = [...new Set(comparison.introduced.map(test => test.file))];
   if (!files.length) return { decision, confirmed: [] };
   // A late discovery can already have passed in an earlier candidate sample.
   const observations = [candidate];
   const hasPassed = (test: TestSite) => observations.some(run => observed(run, test) === "pass");
+  const inconclusive = (test: TestSite) => !registrationKey(test) || observations.some(run => repeatsRegistration(run, test));
   for (let round = 0; round < MAX_TEST_CONFIRMATION_RUNS; round++) {
     const run = await rerun(files);
     observations.push(run);
     const discovered = await compare(run);
-    addUnique(decision.preExisting, discovered.preExisting);
-    addUnique(decision.uncompared!, discovered.uncompared);
+    addRecords(decision.preExisting, discovered.preExisting);
+    addRecords(decision.uncompared!, discovered.uncompared);
     record?.(decision);
     for (const entry of pending.values()) {
       const outcome = observed(run, entry.test);
       if (outcome === "unreported") entry.unreported++;
       else entry.confirmation.push(outcome);
     }
-    for (const test of discovered.introduced) {
-      if (!pending.has(testIdentity(test))) pending.set(testIdentity(test), { test, confirmation: [], unreported: 0 });
-    }
+    track(discovered.introduced);
     if ([...pending.values()].every(entry => entry.confirmation.length >= MAX_TEST_CONFIRMATIONS)) break;
   }
-  const unclassified = [...pending.values()].filter(entry => entry.confirmation.length < MAX_TEST_CONFIRMATIONS && !hasPassed(entry.test));
+  const unclassified = [...pending.values()].filter(({ test, confirmation }) => inconclusive(test)
+    || (confirmation.length < MAX_TEST_CONFIRMATIONS && !hasPassed(test)));
   if (unclassified.length) {
     throw new Error(`Candidate confirmation budget exhausted with unclassified failures: ${unclassified.map(({ test }) => `${test.file} > ${test.suite} > ${test.name}`).join("; ")}; batch not gated`);
   }
@@ -248,7 +276,7 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
         entry.reason = "isolated test regression";
       } else {
         const origin = await options.memberTests?.([test]);
-        if (origin?.preExisting.length) { addUnique(decision.preExisting, [test]); continue; }
+        if (origin?.preExisting.length) { addRecords(decision.preExisting, [test]); continue; }
         const owners = origin?.added[0]?.prs;
         if (owners?.length !== 1 || await probe(owners) !== "fail" || !await reproduces(owners)) throw new Error("No clearing control for " + test.name);
         // The native control proved the case absent and this one patch
@@ -265,9 +293,9 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   const affected = [...new Set(confirmed.map(test => test.file))];
   const removals: { removed: number[]; run: TestRun }[] = [];
   for (const pr of prs) removals.push({ removed: [pr], run: await without([pr], affected, confirmed) });
-  const evidence = new Map(confirmed.map(test => [testIdentity(test),
+  const evidence = new Map(confirmed.map(test => [test,
     removals.map((entry): TestObservation => ({ removed: entry.removed, outcome: removalOutcome(entry.run, test) }))]));
-  const cleared = (test: TestSite) => evidence.get(testIdentity(test))!.some(entry => entry.outcome === "pass");
+  const cleared = (test: TestSite) => evidence.get(test)!.some(entry => entry.outcome === "pass");
   // Several independent changes can keep the same assertion red after each
   // single removal. One all-removed sample serves every such failure; one that
   // clears there finds a minimal clearing removal set, retaining unrelated PRs.
@@ -275,13 +303,13 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   const all = uncleared.length ? await without([...prs], [...new Set(uncleared.map(test => test.file))], uncleared) : undefined;
   const held = uncleared.filter(test => observed(all!, test) !== "pass");
   const origins = held.length && options.memberTests ? await options.memberTests(held) : { preExisting: [], added: [] };
-  addUnique(decision.preExisting, origins.preExisting);
+  addRecords(decision.preExisting, origins.preExisting);
   for (const { test, confirmation } of failures) {
-    const samples = evidence.get(testIdentity(test))!;
+    const samples = evidence.get(test)!;
     if (held.includes(test)) {
       samples.push({ removed: [...prs], outcome: removalOutcome(all!, test) });
-      const added = origins.added.find(entry => testIdentity(entry.test) === testIdentity(test));
-      if (added?.prs.length && !origins.preExisting.some(site => testIdentity(site) === testIdentity(test))) {
+      const added = origins.added.find(entry => recordIdentity(entry.test) === recordIdentity(test));
+      if (added?.prs.length && !origins.preExisting.some(site => recordIdentity(site) === recordIdentity(test))) {
         decision.attributed.push({ test, prs: added.prs, reason: "member-specific: adds the failing test", confirmation, removals: samples });
       }
       continue;
@@ -301,9 +329,9 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
     decision.attributed.push({ test, prs: responsible, reason, confirmation, removals: samples });
   }
   const unresolved = held.filter(test => ![...decision.preExisting, ...decision.attributed.map(entry => entry.test)]
-    .some(site => testIdentity(site) === testIdentity(test)));
+    .some(site => recordIdentity(site) === recordIdentity(test)));
   if (unresolved.length) decision.unattributed = failures.filter(entry => unresolved.includes(entry.test))
-    .map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: UNATTRIBUTABLE_RULE, removals: evidence.get(testIdentity(test))! }));
+    .map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: UNATTRIBUTABLE_RULE, removals: evidence.get(test)! }));
   else delete decision.unattributed;
   options.record?.(decision);
   if (unresolved.length) {
@@ -1367,7 +1395,7 @@ export class MergeBatch {
     return this.subject(state, removed, async work => {
       const selected = stable ? files : files.filter(file => existsSync(join(work, file)) && statSync(join(work, file)).isFile());
       const sample = await this.testSample(work, selected, stable, focus);
-      addUnique(sample.absent ??= [], focus.sites.filter(site => !selected.includes(site.file)));
+      addRecords(sample.absent ??= [], focus.sites.filter(site => !selected.includes(site.file)));
       return sample;
     });
   }
@@ -1546,19 +1574,19 @@ export class MergeBatch {
     // Only failures held by the all-removed control reach here. A namesake in
     // another main file must never suppress a regression that removal clears.
     await this.movedTests(state, baseline, tests);
-    addUnique(result.preExisting, compareBatchTests(baseline, { failures: tests, passed: [], completed: [], elapsedMs: 0 }).preExisting);
-    addUnique(result.preExisting, tests.filter(site => !site.ambiguous && !baseline.registered?.some(other => namesakeIdentity(other) === namesakeIdentity(site))
+    addRecords(result.preExisting, compareBatchTests(baseline, { failures: tests, passed: [], completed: [], elapsedMs: 0 }).preExisting);
+    addRecords(result.preExisting, tests.filter(site => !site.ambiguous && !baseline.registered?.some(other => namesakeIdentity(other) === namesakeIdentity(site))
       && !baseline.passed.some(other => testIdentity(other) === testIdentity(site))
       && baseline.failures.some(other => other.kind === "test" && other.file !== site.file && other.name === site.name)));
     const pending = tests.filter(site => !result.preExisting.includes(site));
     if (!pending.length) return result;
     const native = await this.testSubject(state, [...new Set(pending.map(site => site.file))], undefined, false, { sites: pending, only: true });
     addUnique(baseline.failures, native.failures); addUnique(baseline.passed, native.passed);
-    addUnique(baseline.absent ??= [], native.absent ?? []);
+    addRecords(baseline.absent ??= [], native.absent ?? []);
     addUnique(baseline.registered ??= [], native.registered ?? []);
-    addUnique(result.preExisting, compareBatchTests(baseline, { failures: pending, passed: [], completed: [], elapsedMs: 0 }).preExisting);
+    addRecords(result.preExisting, compareBatchTests(baseline, { failures: pending, passed: [], completed: [], elapsedMs: 0 }).preExisting);
     const absent = pending.filter(site => !result.preExisting.includes(site)
-      && baseline.absent!.some(other => testIdentity(other) === testIdentity(site)));
+      && baseline.absent!.some(other => recordIdentity(other) === recordIdentity(site)));
     for (const row of state.rows.filter(row => row.status === "clean")) {
       const changed = new Set(git(state.work, ["diff", "--name-only", "-z", row.reviewBase, row.head, "--"]).split("\0"));
       const owned = absent.filter(site => changed.has(site.file));
@@ -1572,9 +1600,9 @@ export class MergeBatch {
         // merged. Inventory growth identifies every contributing member for
         // that namesake group without equating those tree-local ordinals.
         const count = (run: BatchTestRun) => run.registered?.filter(site => namesakeIdentity(site) === namesakeIdentity(test)).length ?? 0;
-        if (!before.absent?.some(site => testIdentity(site) === testIdentity(test))
+        if (!before.absent?.some(site => recordIdentity(site) === recordIdentity(test))
           || count(after) <= count(before)) continue;
-        let entry = result.added.find(entry => testIdentity(entry.test) === testIdentity(test));
+        let entry = result.added.find(entry => recordIdentity(entry.test) === recordIdentity(test));
         if (!entry) result.added.push(entry = { test, prs: [] });
         entry.prs.push(row.number);
       }
@@ -2267,10 +2295,10 @@ export class MergeBatch {
 }
 
 function testDecisionReport(decisions: BatchTestDecision[], log: AttributionRecord[]): string[] {
-  const describe = (site: TestSite) => `${site.file} > ${site.suite} > ${site.name}${site.occurrence ? ` [occurrence ${site.occurrence}]` : ""}`.replace(/[\r\n]/g, " ");
-  const existing = new Map(decisions.flatMap(decision => decision.preExisting).map(site => [testIdentity(site), site]));
-  const intermittent = new Map(decisions.flatMap(decision => decision.intermittent).map(site => [testIdentity(site), site]));
-  const uncompared = new Map(decisions.flatMap(decision => decision.uncompared ?? []).map(site => [testIdentity(site), site]));
+  const describe = (site: TestSite) => `${site.file} > ${site.suite} > ${site.name}${site.occurrence ? ` [occurrence ${site.occurrence}]` : ""}${site.ambiguous && site.sourceLine ? ` [line ${site.sourceLine}]` : ""}`.replace(/[\r\n]/g, " ");
+  const existing = new Map(decisions.flatMap(decision => decision.preExisting).map(site => [recordIdentity(site), site]));
+  const intermittent = new Map(decisions.flatMap(decision => decision.intermittent).map(site => [recordIdentity(site), site]));
+  const uncompared = new Map(decisions.flatMap(decision => decision.uncompared ?? []).map(site => [recordIdentity(site), site]));
   const unattributed = decisions.flatMap(decision => decision.unattributed ?? []);
   const attributed = log.filter(entry => !entry.stale), stale = log.filter(entry => entry.stale);
   const evidence = (entry: AttributionRecord) => `${entry.prs.map(number => `#${number}`).join(", ")}: ${entry.reason}: ${describe(entry.test)}; candidate failed; confirmations ${entry.confirmation.join(", ")}${entry.unreported ? ` (${entry.unreported} unreported)` : ""}; `
