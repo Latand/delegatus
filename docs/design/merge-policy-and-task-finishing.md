@@ -590,12 +590,12 @@ A marked pipeline finishes its tasks when:
 
 | Merge setting | Lane has a PR | Finishes when |
 |---|---|---|
-| off | any | the lane is `completed` (the PR stays open) |
+| off | no | the lane is `completed` |
 | on | no, exact base/head equality proves no commits | the lane is `completed` |
 | on | no, executed stages are read-only or a later output settlement proves writers left the accepted head at the base | the lane is `completed`, including controller-committed declared outputs |
 | on | no, its terminal passed attempt published a prototype decision form at the final head | the lane is `completed` |
 | on | no, commits remain or the base is unproved | waits for its PR to be opened or attached and merged |
-| on | yes | the lane is `completed` **and** `merge.state` is `merged` (by the runner or anyone) |
+| either | yes | the lane is `completed` and the merge record or forge cache confirms the PR merged |
 
 A completed reviewed implementation lane with changes and no uniquely linked PR records a
 blocked merge with `prNumber: null` and the reason to open or attach its PR.
@@ -655,10 +655,9 @@ on, which is still open while they do.
 
 The mandate (`prompt.ts`) gains one paragraph: "Set `finishesTask: true` when
 this lane's PR delivers the whole task. For a task split into slices, mark only
-the lane of the last slice, or mark none and move the task yourself. With the
-merge setting on, a marked lane's task moves to Done when its PR merges;
-with it off, when the lane completes. Either way it waits for every other
-started lane on the task to end." Nothing is backfilled for pipelines already
+the lane of the last slice, or mark none and move the task yourself. Done waits
+for lane completion, any linked PR to merge even with automatic merging off,
+and every other started lane on the task to end." Nothing is backfilled for pipelines already
 in flight.
 
 ## 6. Part 4: board and phone

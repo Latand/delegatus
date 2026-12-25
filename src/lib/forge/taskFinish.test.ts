@@ -93,8 +93,13 @@ function harness(options: { lanes: Pipeline[]; setting?: boolean; pr?: boolean; 
 }
 
 describe("§5.2: when a marked lane finishes its task", () => {
-  test("setting off: the lane completing moves the task once, attributed to the pipeline, and its PR stays open", async () => {
+  test("setting off: a linked PR still has to land before the task moves once", async () => {
     const h = harness({ lanes: [lane("marked", "completed", { finishesTaskIds: [TASK] })], setting: false, pr: true, cached: "open" });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    expect(h.moves).toEqual([]);
+    expect(h.pipeline("marked").taskFinishes).toBeUndefined();
+    h.ports.cachedState = () => "merged";
     await h.sweep();
     expect(h.status()).toBe("done");
     expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "marked" }]);
@@ -133,10 +138,10 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(h.status()).toBe("done");
   });
 
-  test("a recorded PR keeps the task open when its lookup disappears, until the cache observes its merge", async () => {
+  test.each([true, false])("a recorded PR keeps the task open after lookup disappears with automatic merging %s", async setting => {
     const h = harness({ lanes: [lane("awaiting-merge", "completed", {
       finishesTaskIds: [TASK], baseRef: "a".repeat(40), merge: { ...merged(), state: "blocked", by: null },
-    })], setting: true, pr: false });
+    })], setting, pr: false });
     await h.sweep();
     expect(h.status()).toBe("assigned");
     expect(h.moves).toHaveLength(0);

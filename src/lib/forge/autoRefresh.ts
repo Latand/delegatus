@@ -71,34 +71,25 @@ export function mergerScopePullRequests(prs: string): number[] | null {
   return numbers;
 }
 
-/** Why no refresh lane may start for this PR while a live standalone merger
- * of the lane's project holds it in its authorized scope, or while that hold
- * cannot be read; null when no merger holds it. A merger of another project
- * holds nothing here; one whose project or scope cannot be read holds
- * whatever it might name. */
-export function liveMergerHold(lane: Pipeline, scopes: () => readonly LiveMergerScope[], canonical: (project: string) => string = project => project): string | null {
-  const pr = lane.merge?.prNumber;
+/** A scope can withhold writes only. Unknown ownership fails closed. */
+export function liveMergerHold(lane: Pipeline, scopes: () => readonly LiveMergerScope[],
+  canonical: (project: string) => string = project => project, pr = lane.merge?.prNumber ?? lane.delivery?.target.pr): string | null {
   if (!pr) return null;
   let read: readonly LiveMergerScope[];
   try { read = scopes(); }
-  catch (error) {
-    return `refresh skipped: merger ownership of PR #${pr} could not be read: ${error instanceof Error ? error.message : String(error)}`;
+  catch {
+    return `Merge queue held: merger ownership of PR #${pr} could not be read`;
   }
+  if (!read.length) return null;
   const project = canonical(lane.project);
   for (const scope of read) {
     if (scope.project !== null && canonical(scope.project) !== project) continue;
-    if (scope.prs === null) {
-      return `refresh skipped: live merger ${scope.conversationId} recorded no authorized PR scope, so its ownership of PR #${pr} could not be read`;
-    }
-    const numbers = mergerScopePullRequests(scope.prs);
-    if (numbers === null) {
-      return `refresh skipped: live merger ${scope.conversationId} has an unreadable authorized PR scope, so its ownership of PR #${pr} could not be read`;
-    }
-    if (!numbers.includes(pr)) continue;
-    if (scope.project === null) {
-      return `refresh skipped: live merger ${scope.conversationId} names PR #${pr} but no project, so its ownership could not be read`;
-    }
-    return `refresh held: live merger ${scope.conversationId} holds PR #${pr} in its authorized scope`;
+    const owner = scope.pipelineId ? `batch pipeline ${scope.pipelineId}` : `live merger ${scope.conversationId}`;
+    const numbers = scope.prs === null ? null : mergerScopePullRequests(scope.prs);
+    if (!numbers) return `Merge queue held: ${owner} has no readable PR scope for PR #${pr}`;
+    if (!numbers.includes(pr) && !scope.members?.includes(pr)) continue;
+    if (scope.project === null) return `Merge queue held: ${owner} names PR #${pr} without a project`;
+    return `Merge queue held: ${owner} holds PR #${pr}`;
   }
   return null;
 }

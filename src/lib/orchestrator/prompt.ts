@@ -131,7 +131,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v80 delegates authorized batch discovery to the merger.
 // v81 drops the duty to point the operator's view: an agent's request never moves it.
 // v82 records decisions given in chat with record_operator_decision.
-export const ORCHESTRATOR_PROMPT_VERSION = 82;
+// v83 keeps tasks with open PRs pending under either merge setting.
+export const ORCHESTRATOR_PROMPT_VERSION = 83;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -630,6 +631,9 @@ const SHIPPED_TASK_CURRENT_BULLETS = [
 ] as const;
 const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a brief update_task note and progress (0-100) in plain operator language. Give every promise a dueAt: a task due then, or an open task step due no later.";
 
+const TASK_FINISH_RULE = "Done waits for lane completion, any linked PR to merge even with automatic merging off, and every other started lane on the task to end. A task the operator reopens stays open.";
+const SHIPPED_TASK_FINISH_RULE = "With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.";
+
 /** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
 const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
 const ORCHESTRATOR_REVIEW_POLICY = `Review: read-only reviewer with onFail:{to,maxRounds}; fix next: review. advance: one final fix when the budget is spent, then follow the pass edge. Merge per setting and file residual findings as board tasks. No further review rounds in forms, questions or successor lanes. Legacy re-check: accept-head. stop-after-fix: wait on a new head. park: stop before the fix.`;
@@ -715,7 +719,7 @@ ${ORCHESTRATOR_REVIEW_POLICY}
 Choose review rounds from risk = consequences × probability: low risk 1; normal risk 2; high risk (data loss, security, production, the project's critical runtime, migrations) 3. The default is 3. More than 3 only when the operator asks; state the reason in the brief.
 The kind "review-loop" is a legacy form kept for stored lanes; do not compose it.
 src is your transcript path; a draft that pins baseBranch must also pass baseRef, a SHA you resolve.
-Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.
+Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. ${TASK_FINISH_RULE}
 
 ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 
@@ -912,7 +916,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_RED_CHECK_STOP).join(ORCHESTRATOR_RED_CHECK_STOP)
-    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY);
+    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY)
+    .split(SHIPPED_TASK_FINISH_RULE).join(TASK_FINISH_RULE);
   for (const previous of SHIPPED_REVIEW_WORKING_RULES) {
     const prefix = previous.slice(0, previous.indexOf(" ") + 1);
     const current = WORKING_RULES_SHORT.split("\n").find(line => line.startsWith(prefix))!;
