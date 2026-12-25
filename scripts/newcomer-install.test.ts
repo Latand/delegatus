@@ -2,13 +2,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, test } from "bun:test";
-import { finalizeCases, installedPackageIdentity, promptCommand, readInstallPrompt, runCases, safeStubCall, startCase, writeReport } from "./newcomer-install.mjs";
+import { finalizeCases, installedPackageIdentity, promptCommand, promptInstaller, readInstallPrompt, runCases, safeStubCall, startCase, writeReport } from "./newcomer-install.mjs";
 
 test("rehearsal consumes the shipped commands for both prompt variants", () => {
   for (const agent of ["claude", "codex"]) {
     const prompt = readInstallPrompt(agent);
-    expect(promptCommand(prompt, "bun add -g delegatus-cli")).toBe("bun add -g delegatus-cli");
-    expect(promptCommand(prompt, "curl -fsSL https://bun.com/install")).toBe("curl -fsSL https://bun.com/install | bash");
+    expect(promptCommand(prompt, "bun add -g delegatus-cli")).toBe("bun add -g delegatus-cli </dev/null");
+    expect(promptInstaller(prompt, "https://bun.com/install")).toBe(`(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://bun.com/install -o "$installer" && bash "$installer" </dev/null)`);
     expect(promptCommand(prompt, `${agent} --version`)).toBe(`${agent} --version`);
     expect(promptCommand(prompt, `${agent} mcp add viewer`)).toContain('-- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"');
     expect(promptCommand(prompt, "mkdir -p ~/.cache/delegatus")).toContain("~/.bun/bin/delegatus --no-open");
@@ -17,6 +17,7 @@ test("rehearsal consumes the shipped commands for both prompt variants", () => {
 
 test("prompt drift fails explicitly instead of skipping a missing step", () => {
   expect(() => promptCommand("No commands", "bun add")).toThrow("Install prompt has no command");
+  expect(() => promptInstaller("`curl -fsSL https://bun.com/install.other -o x`", "https://bun.com/install")).toThrow("Install prompt has no installer");
 });
 
 test("read-only startup probes are allowed; logins and agent execution are refused", () => {
@@ -292,7 +293,7 @@ fs.mkdtempSync = () => mkdtempSync(path.join(process.env.TMPDIR, "rehearsal-"));
 child.spawnSync = (file, args, options) => {
   const command = args[1];
   const install = options.env.BUN_INSTALL;
-  if (command.startsWith("curl -fsSL https://bun.com/install")) {
+  if (command.includes("curl -fsSL https://bun.com/install ")) {
     const bin = path.join(install, "bin");
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(path.join(bin, "bun"), "", { mode: 0o755 });
