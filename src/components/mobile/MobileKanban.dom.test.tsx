@@ -16,7 +16,7 @@ import { receipts, useReceipt } from "./MobileReceipt";
 import { resetTaskIconLoaderForTests } from "@/components/tasks/taskIconLoader";
 import { attentionKey } from "./phoneKanbanModel";
 import { firstScreenCards, resetPhoneColumnFillForTests } from "./phoneColumnFill";
-import { resetPhoneKanbanPlaces, writePlace } from "./phoneKanbanPlace";
+import { readPlace, resetPhoneKanbanPlaces, writePlace } from "./phoneKanbanPlace";
 import { LONG_PRESS_MS } from "./swipeIntent";
 import { CARD_LIFT_MS } from "./phoneCardLift";
 import { timelineStorageKey } from "@/components/kanban/boardTimelineStore";
@@ -292,6 +292,65 @@ test("a cold board draws the open column's first screen at once, then the rest u
     await sleep(200);
   }
   expect(drawn("assigned")).toHaveLength(40);
+});
+
+/** Until the board has drawn every column. */
+async function wholeBoard(host: HTMLElement) {
+  for (let turn = 0; turn < 200 && host.querySelector("[data-phone-kanban-waiting]"); turn++) await sleep(20);
+  expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
+}
+const columnTasks = (...columns: [TaskStatus, number][]) => columns.flatMap(([status, count]) => Array.from({ length: count }, (_, index) => task(`${status}${index}`, status)));
+
+test("a column left before the board is whole keeps the cards it has drawn", async () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 20], ["assigned", 40], ["blocked", 20]) });
+  const drawn = (status: TaskStatus) => qa(host, `[data-phone-kanban-column="${status}"] [data-phone-card]`);
+  const left = drawn("assigned");
+  expect(left).toHaveLength(firstScreenCards(844));
+  click(q(host, '[data-phone-kanban-tab="blocked"]'));
+  expect(q(host, '[data-phone-kanban-waiting="assigned"]')).toBeNull();
+  expect(drawn("assigned").length).toBeGreaterThanOrEqual(left.length);
+  expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
+  // The column just opened draws its first screen at once.
+  expect(drawn("blocked").length).toBeGreaterThanOrEqual(firstScreenCards(844));
+  await wholeBoard(host);
+  expect(drawn("assigned")).toHaveLength(40);
+  expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
+});
+
+test("a closed column keeps its saved offset through the scroll its placeholders cut short, and stands at it once whole", async () => {
+  resetPhoneColumnFillForTests();
+  writePlace("fixture", { offsets: { inbox: 900, blocked: 1500 } });
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 40], ["assigned", 40], ["blocked", 40]) });
+  const page = (status: TaskStatus) => q(host, `[data-phone-kanban-column="${status}"]`)!;
+  // What a browser does with a page too short for its offset.
+  for (const status of ["inbox", "blocked"] as const) {
+    page(status).scrollTop = 79;
+    page(status).dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  }
+  expect(readPlace("fixture").offsets).toEqual({ inbox: 900, blocked: 1500 });
+  // Opened before the board got to it, it draws whole and stands at its offset at once.
+  click(q(host, '[data-phone-kanban-tab="blocked"]'));
+  expect(cardsIn(host, "blocked")).toHaveLength(40);
+  expect(page("blocked").scrollTop).toBe(1500);
+  await wholeBoard(host);
+  expect(page("inbox").scrollTop).toBe(900);
+  expect(readPlace("fixture").offsets).toEqual({ inbox: 900, blocked: 1500 });
+  page("inbox").scrollTop = 640;
+  page("inbox").dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  expect(readPlace("fixture").offsets.inbox).toBe(640);
+});
+
+test("a column scrolled while it shows its first screen keeps that place", async () => {
+  resetPhoneColumnFillForTests();
+  const { host } = mount({ files: [], tasks: columnTasks(["inbox", 20], ["assigned", 40]) });
+  const page = q(host, '[data-phone-kanban-column="assigned"]')!;
+  page.scrollTop = 120;
+  page.dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  await wholeBoard(host);
+  expect(cardsIn(host, "assigned")).toHaveLength(40);
+  expect(page.scrollTop).toBe(120);
+  expect(readPlace("fixture").offsets.assigned).toBe(120);
 });
 
 test("a cold board of no more than one screen of cards is whole in its first frame", () => {

@@ -174,7 +174,9 @@ The projection's version (`PERSISTED_PROJECTION_VERSION`) rises with the shape, 
 
 ## What the phone draws first
 
-The board model is complete before the first card, so order, counts and tabs are final from the first frame. Drawing is not: `phoneColumnFill.tsx` draws the cards that cover the open column's screen, then the rest of that column, then each other column, one transition apiece. A touch between two steps is answered first, and every step only adds below what is drawn. A column still to come shows card placeholders. A board whose cards all fit one screen has nothing to spread and is whole in its first frame. A board opened at a kept offset draws that column whole at once, and a board this document has already drawn returns whole.
+The board model is complete before the first card, so order, counts and tabs are final from the first frame. Drawing is not: `phoneColumnFill.tsx` draws the cards that cover the open column's screen, then the rest of that column, then each other column, one transition apiece. A touch between two steps is answered first, and every step only adds below what is drawn. A column still to come shows card placeholders. A board whose cards all fit one screen has nothing to spread and is whole in its first frame. A column opened at a kept offset is drawn whole at once, and a board this document has already drawn returns whole.
+
+Leaving a column takes nothing off it: what it has drawn stays drawn while another column is open. A closed column's placeholders are too short to hold a kept offset, so the browser cuts its scroll position down. No scroll of a column is recorded until that column is whole, and it then stands at the offset it was left at (`cold board` cases of the phone driver, at 390×664 with the orchestrator card).
 
 ## Paging older finished tasks
 

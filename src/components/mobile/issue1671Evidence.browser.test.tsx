@@ -4251,6 +4251,99 @@ browserTest("#2072 slice 4 touch: the pager swipes, a column scrolls alone, a he
 }, 300_000);
 
 /*
+ * The cold board while it fills (docs/design/board-cold-load-summary.md): the
+ * open column's first screen is drawn first and the rest follows. A finger that
+ * leaves that column in between finds its cards still there, and a reload keeps
+ * the offset of a closed column, whose placeholders are too short to hold it.
+ *
+ *   LLV_SWIPE_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+ *     bun test src/components/mobile/issue1671Evidence.browser.test.tsx -t "cold board"
+ */
+describe("cold board", () => {
+  const CARDS = 60;
+  interface Fill { first: Element[]; log: Array<{ assigned: number; kept: boolean }>; release: () => void }
+  type FillWindow = { fill: Fill };
+  /** A phone on a board of three long columns, held at its first frame until `rest` draws the others, with what a reload finds in the session. */
+  async function coldBoard(run: (page: Page, cdp: CDPSession, rest: () => Promise<void>) => Promise<void>, offsets: Record<string, number> = {}): Promise<void> {
+    const { base, stop } = await serveFixture();
+    const browser = await launchChromium();
+    try {
+      const context = await browser.newContext({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true, deviceScaleFactor: 2, colorScheme: "light" });
+      await context.addInitScript((saved) => {
+        localStorage.setItem("llv_lang", "en");
+        sessionStorage.setItem("llv.phoneKanban.atlas", JSON.stringify({ column: "assigned", offsets: saved, doneShown: 20 }));
+        /* React asks for its next task through a message port; a touch or a scroll is answered without one. */
+        const post = MessagePort.prototype.postMessage;
+        const held: Array<() => void> = [];
+        let holding = false;
+        MessagePort.prototype.postMessage = function (this: MessagePort, ...message: unknown[]) {
+          const send = () => Reflect.apply(post, this, message);
+          if (holding) held.push(send);
+          else send();
+        } as typeof post;
+        const fill: Fill = { first: [], log: [], release: () => { holding = false; for (const send of held.splice(0)) send(); } };
+        (window as unknown as FillWindow).fill = fill;
+        new MutationObserver(() => {
+          const cards = document.querySelectorAll('[data-phone-kanban-column="assigned"] [data-phone-card]');
+          if (!fill.first.length && cards.length) { fill.first = [...cards]; holding = true; }
+          if (fill.first.length) fill.log.push({ assigned: cards.length, kept: fill.first.every((card) => card.isConnected) });
+        }).observe(document, { childList: true, subtree: true });
+      }, offsets);
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      const cdp = await context.newCDPSession(page);
+      await page.goto(`${base}/?kanban=1&plain=${CARDS}#p=atlas`);
+      await page.waitForFunction(() => (window as unknown as FillWindow).fill.first.length > 0, undefined, { timeout: 30_000 });
+      await run(page, cdp, async () => {
+        await page.evaluate(() => (window as unknown as FillWindow).fill.release());
+        await page.waitForFunction((cards) => ["inbox", "assigned", "blocked"].every((status) => document.querySelectorAll(`[data-phone-kanban-column="${status}"] [data-phone-card]`).length >= cards), CARDS, { timeout: 30_000 });
+        await pause(page, 600);
+      });
+      expect(errors).toEqual([]);
+    } finally {
+      await browser.close();
+      stop();
+    }
+  }
+
+  browserTest("cold board swipe: the cards of the column a finger leaves while the board fills stay drawn", async () => {
+    await coldBoard(async (page, cdp, rest) => {
+      await touch(cdp, along([350, 420], [40, 424], 10), 16);
+      await page.waitForFunction(() => document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") === "blocked", undefined, { timeout: 10_000 });
+      const swiped = await page.evaluate(() => (window as unknown as FillWindow).fill.first.length);
+      expect(swiped).toBeLessThan(CARDS);
+      expect(await page.locator('[data-phone-kanban-column="assigned"] [data-phone-card]').count()).toBe(swiped);
+      expect(await page.locator('[data-phone-kanban-column="blocked"] [data-phone-card]').count()).toBeGreaterThan(0);
+      await rest();
+      const log = await page.evaluate(() => (window as unknown as FillWindow).fill.log);
+      expect(log.filter((entry) => !entry.kept || entry.assigned < swiped)).toEqual([]);
+    });
+  }, 120_000);
+
+  browserTest("cold board offsets: closed columns stand where they were left, on screen and in the session", async () => {
+    const saved = { inbox: 900, blocked: 1500 };
+    await coldBoard(async (page, _cdp, rest) => {
+      const read = () => page.evaluate(() => {
+        const top = (status: string) => Math.round(document.querySelector(`[data-phone-kanban-column="${status}"]`)!.scrollTop);
+        const { offsets } = JSON.parse(sessionStorage.getItem("llv.phoneKanban.atlas")!) as { offsets: Record<string, number> };
+        return { shown: { inbox: top("inbox"), blocked: top("blocked") }, kept: { inbox: offsets.inbox, blocked: offsets.blocked } };
+      });
+      expect(await page.locator("[data-mobile2-seat-card]").count()).toBe(1);
+      // Longer than the session copy waits for a scroll to rest.
+      await pause(page, 600);
+      const waiting = await read();
+      // The placeholders are too short for the offsets: otherwise this case has shown nothing.
+      expect(waiting.shown.inbox).toBeLessThan(saved.inbox);
+      expect(waiting.shown.blocked).toBeLessThan(saved.blocked);
+      expect(waiting.kept).toEqual(saved);
+      await rest();
+      expect(await read()).toEqual({ shown: saved, kept: saved });
+    }, saved);
+  }, 120_000);
+});
+
+/*
  * Independent panel scroll on the phone (docs/design/independent-panel-scroll.md).
  * The phone board has no page to carry a scroll to: the document does not
  * overflow, the seat card, the tabs and the dock never leave the screen, and

@@ -6,7 +6,7 @@ import type { TaskStatus } from "@/lib/tasks/types";
 
 import { KANBAN_STATUSES } from "../kanban/kanbanModel";
 
-import { readPlace } from "./phoneKanbanPlace";
+import { readPlace, writePlace } from "./phoneKanbanPlace";
 
 /*
  * What the phone's board draws first (docs/design/board-cold-load-summary.md):
@@ -15,6 +15,7 @@ import { readPlace } from "./phoneKanbanPlace";
  * transition, so a touch between two of them is answered first, and renders
  * its own column alone. The order of the cards is final from the first frame
  * and every step only adds under what is drawn, so nothing on screen moves.
+ * That holds for a column left behind too: what it has drawn stays drawn.
  * The tabs' counts come from the model and are whole from the start. A board
  * whose cards all fit one screen is drawn whole at once.
  */
@@ -23,7 +24,7 @@ import { readPlace } from "./phoneKanbanPlace";
     the screen. */
 const CARD_STEP_PX = 88;
 
-/** `first`: the open column's first screen; `waiting`: not drawn yet. */
+/** `first`: the first screen of a column that has been open; `waiting`: not drawn yet. */
 export type ColumnFill = "whole" | "first" | "waiting";
 
 /** Boards this document has drawn whole: coming back to one draws it whole. */
@@ -50,6 +51,9 @@ export interface PhoneColumnFill {
   join: (status: TaskStatus, fill: (() => void) | null) => void;
   /** Draws the next waiting column: the open one first, then left to right. */
   advance: () => void;
+  /** A column scrolled. Its offset is kept only once it is whole: before that
+      the browser cuts the offset down to the cards there are. */
+  scrolled: (status: TaskStatus, offset: number) => void;
 }
 
 export function usePhoneColumnFill(project: string, active: TaskStatus, pages: RefObject<Map<TaskStatus, HTMLElement>>, small: boolean): PhoneColumnFill {
@@ -65,28 +69,38 @@ export function usePhoneColumnFill(project: string, active: TaskStatus, pages: R
     if (next === undefined) drawn.add(project);
     else startTransition(waiting.current.get(next)!);
   }, [project]);
+  const scrolled = useCallback((status: TaskStatus, offset: number) => {
+    if (!waiting.current.has(status)) writePlace(project, { offsets: { [status]: offset } });
+  }, [project]);
   /* The first step follows the first frame; each column's own effect asks for the one after it. */
   useEffect(advance, [advance]);
-  return { project, active, pages, small, join, advance };
+  return { project, active, pages, small, join, advance, scrolled };
 }
 
 /** One column's cards, drawn as far as the board has got. Keyed by project. */
 export function PhoneColumnCards({ status, fill: { project, active, pages, small, join, advance }, children }: { status: TaskStatus; fill: PhoneColumnFill; children: (fill: ColumnFill) => ReactNode }) {
-  /* A kept offset needs the cards above it, so that column opens whole. */
-  const [whole, setWhole] = useState(() => small || drawn.has(project) || (status === active && (readPlace(project).offsets[status] ?? 0) > 0));
+  const [drawnTo, setDrawnTo] = useState<ColumnFill>(() => small || drawn.has(project) ? "whole" : "waiting");
+  /* The open column draws its first screen, and keeps it when another opens.
+     A kept offset needs the cards above it, so that column opens whole. */
+  const opened: ColumnFill = drawnTo !== "waiting" || status !== active ? drawnTo : (readPlace(project).offsets[status] ?? 0) > 0 ? "whole" : "first";
+  if (opened !== drawnTo) setDrawnTo(opened);
+  const whole = opened === "whole";
   const filled = useRef(false);
   useLayoutEffect(() => {
     if (!whole) {
       filled.current = true;
-      join(status, () => setWhole(true));
+      join(status, () => setDrawnTo("whole"));
       return () => join(status, null);
     }
-    /* A column drawn after the board opened takes the offset it was left at,
-       which it had no cards to hold before. */
+    if (!filled.current) return;
+    /* It now has the cards to hold the offset it was left at. One scrolled
+       while it drew its first screen keeps the place it was scrolled to. */
     const page = pages.current.get(status);
     const offset = readPlace(project).offsets[status] ?? 0;
-    if (page && offset > 0 && page.scrollTop === 0) page.scrollTop = offset;
+    if (!page) return;
+    if (offset > 0) page.scrollTop = offset;
+    else if (page.scrollTop > 0) writePlace(project, { offsets: { [status]: page.scrollTop } });
   }, [whole, status, join, pages, project]);
   useEffect(() => { if (whole && filled.current) advance(); }, [whole, advance]);
-  return children(whole ? "whole" : status === active ? "first" : "waiting");
+  return children(opened);
 }

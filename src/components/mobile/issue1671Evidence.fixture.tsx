@@ -818,6 +818,11 @@ if (KANBAN && MANY_CARDS > 0) {
     kanbanTasks.push(kanbanTask(id, "assigned", title, { assignments: [kanbanAssign(worker)], updatedAt: iso(600 + index * 60) }));
   }
 }
+/* `?plain=N` (the cold board's fill): N more plain tasks in each of Inbox, Assigned and Waiting. */
+const PLAIN_CARDS = Number(new URLSearchParams(location.search).get("plain") ?? "0");
+if (KANBAN) for (const status of ["inbox", "assigned", "blocked"]) for (let index = 0; index < PLAIN_CARDS; index += 1) {
+  kanbanTasks.push(kanbanTask(`t-plain-${status}-${index}`, status, `Read the export of partner ledger ${index + 1} again and say which of its rows arrived after the cut-off`, { updatedAt: iso(600 + index * 60) }));
+}
 /* The conversations of the stage-shape lanes, which the transcript route answers with a short feed: the stage's brief, then two replies (invented). */
 const shapePaths = new Set<string>();
 const shapeLang = localStorage.getItem("llv_lang") === "uk" ? "uk" : "en";

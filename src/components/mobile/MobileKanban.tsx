@@ -1056,6 +1056,11 @@ export function MobileKanban(props: MobileKanbanProps) {
   const pager = useRef<HTMLDivElement>(null);
   const boardRoot = useRef<HTMLDivElement>(null);
   const pages = useRef(new Map<TaskStatus, HTMLElement>());
+  /* One callback per column for the board's life: a new one on each render would take the page away while its cards' effects run. */
+  const [pageRefs] = useState(() => new Map(KANBAN_STATUSES.map((status) => [status, (element: HTMLElement | null) => {
+    if (element) pages.current.set(status, element);
+    else pages.current.delete(status);
+  }])));
   const [firstCards] = useState(() => firstScreenCards(typeof window === "undefined" ? 0 : window.innerHeight));
   const boardCards = Object.values(phone.columns).reduce((sum, column) => sum + column.pinned.length + column.cards.length + column.unlinked.length, 0);
   const columnFill = usePhoneColumnFill(project, active, pages, boardCards <= firstCards);
@@ -1554,16 +1559,13 @@ export function MobileKanban(props: MobileKanbanProps) {
           return (
             <section
               key={status}
-              ref={(element) => {
-                if (element) pages.current.set(status, element);
-                else pages.current.delete(status);
-              }}
+              ref={pageRefs.get(status)}
               id={`${ids}-panel-${status}`}
               role="tabpanel"
               aria-labelledby={`${ids}-tab-${status}`}
               data-phone-kanban-column={status}
               className="h-full w-full min-w-full shrink-0 snap-start snap-always overflow-y-auto overflow-x-hidden overscroll-y-contain"
-              onScroll={(event) => writePlace(project, { offsets: { [status]: event.currentTarget.scrollTop } })}
+              onScroll={(event) => columnFill.scrolled(status, event.currentTarget.scrollTop)}
             >
               <PhoneColumnCards key={project} status={status} fill={columnFill}>{(fill) => {
                 const whole = fill === "whole";
