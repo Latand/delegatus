@@ -2884,19 +2884,25 @@ export class SqliteStateCollection<T> {
         if (value) records.push(value);
         return value;
       };
-      let order = Number.MIN_SAFE_INTEGER, key = "";
-      for (;;) {
-        const headers = forgeSelectionPage(db, kind, order, key);
-        await forEachCooperatively(headers, row => {
-          const value = read(row);
-          const delivery = kind === "admission" && value ? deliveryOf(value) : undefined;
-          if (delivery) for (const owner of forgeSuccessors(db, delivery)) owners.set(owner.row_key, owner);
-          order = row.row_order;
-          key = row.row_key;
-        }, { batchSize: 4, timeBudgetMs: 8 });
-        if (headers.length < 16) break;
-        await yieldToRuntime();
-      }
+      const collect = async (selection: ForgeSelection) => {
+        let order = Number.MIN_SAFE_INTEGER, key = "";
+        for (;;) {
+          const headers = forgeSelectionPage(db, selection, order, key);
+          await forEachCooperatively(headers, row => {
+            const value = read(row);
+            const delivery = selection === "admission" && value ? deliveryOf(value) : undefined;
+            if (delivery) for (const owner of forgeSuccessors(db, delivery)) owners.set(owner.row_key, owner);
+            order = row.row_order;
+            key = row.row_key;
+          }, { batchSize: 4, timeBudgetMs: 8 });
+          if (headers.length < 16) break;
+          await yieldToRuntime();
+        }
+      };
+      await collect(kind);
+      // A predecessor may have neither an active claim nor a queue entry.
+      // Read its hold in this same snapshot, without scanning retired lanes.
+      if (kind === "admission" || kind === "queue") await collect("holds");
       // Append only otherwise ineligible owners. Leave admission order intact.
       await forEachCooperatively([...owners.values()], row => { read(row); }, { batchSize: 4, timeBudgetMs: 8 });
       db.exec("COMMIT");

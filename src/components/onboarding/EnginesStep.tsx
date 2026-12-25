@@ -6,7 +6,7 @@ import { useState, type ReactNode } from "react";
 import type { EngineStatus } from "@/components/onboarding/AgentMappingTable";
 
 import { accountSessionLeft, accountSignInAvailable, accountSignInPhase, AccountSignInBlock, AddAccountForm, useAccountSignIn } from "@/components/AccountsPanel";
-import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotFooterRow";
+import { copilotSignedIn, useCopilotAccounts, type CopilotAccounts } from "@/components/CopilotAccounts";
 import { antigravityCardState, AntigravitySignIn, type AntigravityAccount, type AntigravityCliPresence } from "@/components/onboarding/AntigravityAccount";
 import { InstallFailureBody, installPhase, InstallProgress, InstallSourceLine, installStateWords, type RowInstall } from "@/components/onboarding/ProgramInstall";
 import { DotNotePlace, InstallCommand, ProgramHead, RowDot, TONE_INK, useNarrowRows, useOnHost, usePhoneRows, type ProgramId, type ProgramInstall, type ProgramInstalls, type ProgramStateWords } from "@/components/onboarding/ProgramRowParts";

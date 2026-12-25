@@ -81,13 +81,6 @@ import { roleMemoryCollection } from "@/lib/memory/roleStore";
    opened before the next case starts, and sizes the deadline for a loaded
    machine. Launch through `chromium` from the harness so the case owns them. */
 const browserTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1");
-/** The share a "used / total" reading names, in percent. */
-const usedShare = (value: string): number | null => {
-  const ratio = /^([\d.,]+) (GiB|MiB) \/ ([\d.,]+) (GiB|MiB)$/.exec(value.trim());
-  if (!ratio) return null;
-  const gib = (amount: string, unit: string) => Number(amount.replace(",", ".")) / (unit === "MiB" ? 1024 : 1);
-  return (100 * gib(ratio[1]!, ratio[2]!)) / gib(ratio[3]!, ratio[4]!);
-};
 const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) };
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
@@ -3300,6 +3293,20 @@ describe("lane changes", () => {
   }, 600_000);
 });
 
+/** The head of the cleanup window as the sidebar opens it, from its readings: a shortage, in words. */
+async function openSystemWarnings(page: Page) {
+  await page.locator("[data-system-readings]").click();
+  const warnings = page.locator("[data-resources-panel] [data-system-warnings]");
+  await warnings.waitFor();
+  return warnings;
+}
+
+/** The phone's block with its readings open: it rests as one line. */
+async function openPhoneReadings(page: Page) {
+  await page.locator("[data-resources-fold]").click();
+  await page.locator("[data-resources-readings]").waitFor();
+}
+
 describe("what an agent made", () => {
   for (const surface of ["review", "preview"] as const) {
     browserTest(`${surface} on a computer and on a phone`, async () => {
@@ -3322,11 +3329,11 @@ describe("retained worktree drilldown", () => {
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [390, 844]] as const) {
         const { context, page, pageErrors } = await openFixture(browser,
-          `${server.base}?disk-density=${width === 390 ? "full" : "detail"}&disk-role=all&worktree-state=ready`,
+          `${server.base}?disk-density=${width === 390 ? "full" : "window"}&disk-role=all&worktree-state=ready`,
           { width, height }, theme, lang, "reduce", width === 390);
         const text = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(lang, key, values);
         const dialog = page.locator("[data-worktree-drilldown]");
-        const footerButton = page.getByRole("button", { name: text("resources.openAria"), exact: true });
+        const footerButton = width === 390 ? page.getByRole("button", { name: text("resources.openAria"), exact: true }) : page.locator("[data-system-readings]");
         const state = async (value: string) => page.evaluate(value => {
           const url = new URL(location.href); url.searchParams.set("worktree-state", value); history.replaceState(null, "", url);
         }, value);
@@ -3452,6 +3459,7 @@ describe("retained worktree drilldown", () => {
           readings.push({ width, lang, theme, name, ...geometry });
         };
         try {
+          if (width === 390) await openPhoneReadings(page);
           await open("ready", true);
           await page.waitForFunction(() => document.querySelectorAll("[data-retained-worktree]").length === 4);
           const firstText = await dialog.innerText();
@@ -4640,6 +4648,9 @@ describe("board poll delta equivalence", () => {
 });
 
 describe("Overview incremental catalog", () => {
+  /* The first task's card, in the Overview and on its project's board; the second form is the Overview of the revisions before
+     docs/design/navigation-rewrite, which a baseline bundle may still draw. */
+  const CATALOG_CARD = "[data-card='task:catalog-0'], .card[data-id='task:catalog-0']";
   browserTest("measures changed files payloads with the rendered catalog unchanged", async () => {
     const out = path.resolve(".artifacts/overview-performance");
     fs.mkdirSync(out, { recursive: true });
@@ -4669,7 +4680,7 @@ describe("Overview incremental catalog", () => {
             Object.assign(window, { overviewLongTasks: timings });
           });
           await page.goto(`${server.base}?scenario=overview-performance&cards=closed`);
-          await page.locator(card("catalog-0")).waitFor({ timeout: 30_000 });
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
           await page.waitForTimeout(1500);
           type TraceEvent = { name: string; ph: string; ts: number; dur?: number; pid: number; tid: number; args?: { name?: string } };
           const trace: TraceEvent[] = [];
@@ -4699,10 +4710,10 @@ describe("Overview incremental catalog", () => {
               && event.ph === "X" && /(?:^|::)RunTask$/.test(event.name) && event.ts + (event.dur ?? 0) > mark.ts && event.ts < end).map(event => (event.dur ?? 0) / 1000));
           });
           fs.writeFileSync(path.join(out, `${variant}-trace.json`), JSON.stringify(trace));
-          const output = await page.locator("[data-kanban-board]").innerText();
-          const geometry = await page.locator("[data-kanban-board]").evaluate(board => [...board.querySelectorAll(".card[data-id]")].map(element => {
+          const output = await page.locator("[data-overview]").innerText();
+          const geometry = await page.locator("[data-overview]").evaluate(board => [...board.querySelectorAll("[data-card]")].map(element => {
             const rect = element.getBoundingClientRect();
-            return { id: element.getAttribute("data-id"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            return { id: element.getAttribute("data-card"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
           }));
           readings.push({ variant, browser: browser.version(), viewport: VIEWPORT, catalog: { projects: 194, conversations: 1071, tasks: 1331, pipelines: 1071 }, samples: samples.map((sample, i) => ({ ...sample, longestTaskMs: longestTasks[i] })), renderedText: output, geometry });
           fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -4728,6 +4739,68 @@ describe("Overview incremental catalog", () => {
       fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+
+  /* Every press is timed inside the page, from the click to the second frame after the asked-for board is drawn, in the
+     sidebar an operator with 40 projects and 300 tasks has. `OVERVIEW_BASELINE_BUNDLE` names a bundle of another
+     revision's fixture to time beside this one in fresh pages; which goes first changes every round. */
+  browserTest("switching projects and opening the Overview over 40 projects and 300 tasks", async () => {
+    const out = path.resolve(".artifacts/project-switch");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const baseline = process.env.OVERVIEW_BASELINE_BUNDLE;
+    const samples: Record<string, { open: number[]; overview: number[] }> = {};
+    const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+    try {
+      for (let round = 0; round < 8; round++) for (const variant of !baseline ? ["candidate"] : round % 2 ? ["candidate", "baseline"] : ["baseline", "candidate"]) {
+        const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "light", "en", "reduce");
+        try {
+          if (variant === "baseline") {
+            await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+            /* Its own stylesheet, when one lies beside the bundle. */
+            const style = path.join(path.dirname(baseline!), "style.css");
+            if (fs.existsSync(style)) await page.route("**/style.css", (route) => route.fulfill({ path: style, contentType: "text/css" }));
+          }
+          await page.goto(`${server.base}?scenario=overview-performance&cards=closed&size=40x300`);
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
+          await page.locator("[data-rail-project='catalog-39']").waitFor({ state: "attached" });
+          await page.waitForTimeout(1_000);
+          const timed = await page.evaluate(async () => {
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+            const press = async (selector: string, drawn: () => boolean) => {
+              const start = performance.now();
+              document.querySelector<HTMLElement>(selector)!.click();
+              while (!drawn()) {
+                if (performance.now() - start > 10_000) throw new Error(`${selector} drew nothing`);
+                await frame();
+              }
+              await frame(); await frame();
+              const took = performance.now() - start;
+              await new Promise((resolve) => setTimeout(resolve, 150));
+              return took;
+            };
+            const ids = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-'], [data-overview] [data-card^='task:catalog-']")].map((element) => element.getAttribute("data-id") ?? element.getAttribute("data-card")!);
+            const cards = () => ids().map((id) => Number(id.slice("task:catalog-".length)) % 40);
+            const open: number[] = [], overview: number[] = [];
+            for (let at = 1; at <= 6; at++) {
+              open.push(await press(`[data-rail-project='catalog-${at}']`, () => { const shown = cards(); return shown.length > 0 && shown.every((project) => project === at); }));
+              overview.push(await press("[data-rail-overview]", () => new Set(cards()).size > 1));
+            }
+            return { open, overview };
+          });
+          const held = samples[variant] ??= { open: [], overview: [] };
+          held.open.push(...timed.open); held.overview.push(...timed.overview);
+          expect(pageErrors).toEqual([]);
+          if (round === 0) await page.screenshot({ path: path.join(out, `${variant}.png`) });
+        } finally { await context.close(); }
+      }
+      const readings = Object.fromEntries(Object.entries(samples).map(([variant, held]) => [variant, { presses: held.open.length, openProjectMedianMs: Math.round(median(held.open)), openOverviewMedianMs: Math.round(median(held.overview)) }]));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, samples }, null, 2) + "\n");
+      console.log(`project-switch ${JSON.stringify(readings)}`);
+      fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
+      fs.writeFileSync("evidence/navigation-rewrite/project-switch.json", JSON.stringify({ catalog: { projects: 40, tasks: 300 }, viewport: VIEWPORT, readings }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
 });
 
 describe("prototype Telegram resend", () => {
@@ -8713,8 +8786,8 @@ describe("#1695 K1+K2 kanban board", () => {
         menuHeight: menu ? Math.round(menu.getBoundingClientRect().height) : 0,
         tileWidth: tile ? Math.round(tile.getBoundingClientRect().width) : null,
       } : null,
-      /* The Overview's pill, or the count a project's bar carries for its Hidden row of ⋯. */
-      hiddenCount: board.querySelector("[data-hidden-pill] .count")?.textContent ?? board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
+      /* The count a project's bar carries for its Hidden row of ⋯. */
+      hiddenCount: board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
       cards: board.querySelectorAll(".card[data-id]").length,
       pipelineSections: board.querySelectorAll(".pblock").length,
     };
@@ -13748,17 +13821,17 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
 
   const railFooter = (page: Page) => page.evaluate(() => {
     const rail = document.querySelector<HTMLElement>("aside")!;
-    const footer = rail.querySelector<HTMLElement>("[data-rail-footer]")!;
-    const toggle = footer.querySelector<HTMLElement>("[data-rail-footer-toggle]")!;
+    const footer = rail.querySelector<HTMLElement>("[data-system]")!;
+    const toggle = footer.querySelector<HTMLElement>("[data-system-toggle]")!;
     const list = rail.querySelector<HTMLElement>("nav")!;
     const toggleBox = toggle.getBoundingClientRect();
     return {
-      state: footer.dataset.railFooter!,
+      state: footer.dataset.system!,
       footerHeight: Math.round(footer.getBoundingClientRect().height),
       toggle: { width: Math.round(toggleBox.width), height: Math.round(toggleBox.height), text: (toggle.textContent ?? "").trim() },
       /* Everything below the project list, as the operator reads it. */
       railText: (footer.textContent ?? "").replace(/\s+/g, " ").trim(),
-      subtrees: footer.querySelectorAll(":scope > div").length,
+      subtrees: footer.querySelectorAll("[data-system-lines], [data-system-readings]").length,
       listHeight: Math.round(list.getBoundingClientRect().height),
     };
   });
@@ -13790,16 +13863,16 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
         const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, scheme, "en");
         try {
           await page.waitForSelector("[data-kanban-seat]");
-          await page.waitForSelector("[data-rail-footer]");
+          await page.waitForSelector("[data-system]");
           /* The rail's resources probe starts 1.5 s after mount by design: wait
              for its figures, so the fold is asked to hide a painted footer. */
-          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-rail-footer]")?.textContent ?? ""), null, { timeout: 20_000 });
+          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-system-readings]")?.textContent ?? ""), null, { timeout: 20_000 });
 
           const railOpen = await railFooter(page);
           if (!/\d/.test(railOpen.railText)) failures.push(`${scheme}: the open rail footer printed no figure to hide`);
           if (railOpen.state !== "open") failures.push(`${scheme}: the rail footer did not start open`);
 
-          await page.click("[data-rail-footer-toggle]");
+          await page.click("[data-system-toggle]");
           const railFolded = await railFooter(page);
           if (railFolded.state !== "folded") failures.push(`${scheme}: the rail footer did not fold`);
           if (/\d/.test(railFolded.railText)) failures.push(`${scheme}: the folded rail footer still prints ${JSON.stringify(railFolded.railText)}`);
@@ -13808,6 +13881,18 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
           if (railFolded.subtrees !== 0) failures.push(`${scheme}: the folded rail footer left ${railFolded.subtrees} subtree(s) mounted`);
           if (railFolded.footerHeight >= railOpen.footerHeight) failures.push(`${scheme}: folding did not shrink the footer (${railOpen.footerHeight} → ${railFolded.footerHeight})`);
           if (railFolded.listHeight <= railOpen.listHeight) failures.push(`${scheme}: the project list did not take the freed height`);
+
+          /* Opened again, it shows its last readings in the frame it opens in, while the server has not answered. */
+          await page.evaluate(() => {
+            const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch };
+            page.heldFetch = page.fetch;
+            page.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : page.heldFetch(input, init)) as typeof fetch;
+          });
+          const readingsOf = () => page.locator("[data-system-readings] [data-meter-value]").allInnerTexts();
+          await page.click("[data-system-toggle]");
+          const again = await readingsOf();
+          if (again.length < 2 || again.some((text) => !/\d/.test(text))) failures.push(`${scheme}: opened again, the readings are ${JSON.stringify(again)}`);
+          await page.evaluate(() => { const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch }; page.fetch = page.heldFetch; });
 
           /* The fixture's pending permission prompt raises an attention toast
              over the seat's right-hand controls; the operator closes it before
@@ -13850,7 +13935,7 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
   }, 300_000);
 });
 
-describe("#1820 the Overview is the project board over every project", () => {
+describe("#1820 the phone's Overview is the project board over every project", () => {
   /*
    * Rendered evidence for #1820: the real Viewer on its Overview, over
    * `issue1695Evidence.fixture.tsx?scenario=issue1820` — three invented
@@ -13860,14 +13945,14 @@ describe("#1820 the Overview is the project board over every project", () => {
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=$(which google-chrome-stable) \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx
    *
-   * What only a browser settles, and is gated here, at a desktop and a phone
-   * viewport:
+   * What only a browser settles, and is gated here on the phone, and for the
+   * first run on the desktop too (the desktop's Overview has its own case,
+   * "where to go, what waits there"):
    *   - the Overview draws the kanban board's own columns, not a grid of
    *     project cards and not a column per project;
    *   - the cards in them come from three projects at once, each carrying its
    *     own project's display name, and no canonical project key is drawn;
-   *   - a card with nobody working on it is absent from every column, and the
-   *     column head says how many of its cards are shown;
+   *   - a card with nobody working on it is absent from every column;
    *   - what needs one project to write into — «+ Task», «+ Agent», the
    *     orchestrator seat — is drawn nowhere;
    *   - `?scenario=issue1820-quiet` — projects and tasks, nobody working —
@@ -13954,7 +14039,7 @@ describe("#1820 the Overview is the project board over every project", () => {
     };
   });
 
-  browserTest("#1820: the Overview draws one board of working cards from three projects, each labelled with its own", async () => {
+  browserTest("#1820: the phone's Overview draws one board of working cards from three projects, each labelled with its own", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
@@ -14064,8 +14149,10 @@ describe("#1820 the Overview is the project board over every project", () => {
 
     try {
       for (const viewport of VIEWPORTS) {
-        await board(viewport);
-        await quiet(viewport);
+        if (viewport.width < 640) {
+          await board(viewport);
+          await quiet(viewport);
+        }
         await empty(viewport);
       }
     } finally {
@@ -14079,7 +14166,7 @@ describe("#1820 the Overview is the project board over every project", () => {
 });
 
 describe("#1796 per-model limits", () => {
-  browserTest("Fable and Opus lines survive the footer fold and render on desktop and phone", async () => {
+  browserTest("Fable and Opus lines render on desktop and phone", async () => {
     const out = path.resolve(".artifacts/issue-1796/browser");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -14102,18 +14189,8 @@ describe("#1796 per-model limits", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
-            await page.click("[data-rail-footer-detail]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText).toContain("Opus · Week");
-            await page.screenshot({ path: path.join(out, "desktop-footer.png") });
-            await page.click("[data-rail-footer-toggle]");
-            expect(await page.locator("[data-rail-footer]").innerText()).not.toContain("Fable");
-            await page.click("[data-rail-footer-toggle]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            evidence.footer = { text: footerText, restoredAfterFold: true };
-            await page.click('button[aria-label="Claude accounts — switch or add"]');
+            /* The sidebar's line names what is left of the account's week; a press opens every tier's window. */
+            await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
             selector = '[role="dialog"][aria-label="Claude accounts"]';
           } else {
             await page.waitForSelector('[data-mobile2-screen="board"]');
@@ -14161,15 +14238,7 @@ describe("#1839 a tier the provider files under a codename", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
-            await page.click("[data-rail-footer-detail]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText).toContain("Cedar Ember · Week");
-            expect(footerText).not.toContain("Nimbus");
-            evidence.footer = { text: footerText };
-            await page.screenshot({ path: path.join(out, "desktop-footer.png") });
-            await page.click('button[aria-label="Claude accounts — switch or add"]');
+            await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
             selector = '[role="dialog"][aria-label="Claude accounts"]';
           } else {
             await page.waitForSelector('[data-mobile2-screen="board"]');
@@ -14244,7 +14313,7 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
     const main = document.querySelector<HTMLElement>("main")!;
     const restore = document.querySelector<HTMLElement>("[data-rail-restore]");
     const neighbours = [
-      ...[...main.querySelectorAll<HTMLElement>("button")].slice(0, 12).map((el, index) => ({ label: `main control ${index + 1}`, box: box(el) })),
+      ...[...main.querySelectorAll<HTMLElement>("button:not([data-rail-restore])")].slice(0, 12).map((el, index) => ({ label: `main control ${index + 1}`, box: box(el) })),
       ...[...document.querySelectorAll<HTMLElement>("[data-orchestrator-dock]")].map((el) => ({ label: "orchestrator dock", box: box(el) })),
     ].filter((entry) => entry.box.w > 0 && entry.box.h > 0);
     return {
@@ -14255,7 +14324,7 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           /* The header's own words: the open menu hangs inside the header element, and its rows carry counts of their own. */
           headerText: [...(header?.childNodes ?? [])].map((node) => (node instanceof HTMLElement ? (node.cloneNode(true) as HTMLElement) : null))
             .map((node) => { node?.querySelector("[data-rail-menu-panel]")?.remove(); return node?.textContent ?? ""; }).join(" ").replace(/\s+/g, " ").trim(),
-          headerButtons: [...(header?.querySelectorAll<HTMLElement>(":scope > button, :scope > div > button") ?? [])].map((el) => el.getAttribute("aria-label") ?? ""),
+          headerButtons: [...(header?.querySelectorAll<HTMLElement>("button") ?? [])].filter((el) => !el.closest("[data-rail-menu-panel]")).map((el) => el.getAttribute("aria-label") ?? ""),
         }
         : null,
       menu: panel ? { open: true, rows: [...panel.querySelectorAll<HTMLElement>("[data-header-menu-cells] > *, [data-header-menu] > :not([data-header-menu-cells])")].map((row) => (row.textContent ?? "").replace(/\s+/g, " ").trim()) } : null,
@@ -14292,9 +14361,9 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           if (/\d/.test(shown.rail?.headerText ?? "")) failures.push(`${scheme}: the rail header still prints a count: ${JSON.stringify(shown.rail?.headerText)}`);
           if ((shown.rail?.headerText ?? "").includes("⏸")) failures.push(`${scheme}: the rail header still carries the paused badge`);
           if ((shown.rail?.headerButtons.length ?? 0) !== 2) failures.push(`${scheme}: the rail header carries ${shown.rail?.headerButtons.length} controls, not the hide control and one menu`);
-          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings and Help. */
-          if ((shown.menu?.rows.length ?? 0) !== 6) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not six`);
-          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning"]) {
+          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings, Help and the owner's Stop. */
+          if ((shown.menu?.rows.length ?? 0) !== 7) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not seven`);
+          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning", translate("en", "headerMenu.stopAll")]) {
             if (!(shown.menu?.rows ?? []).some((row) => row.includes(needle))) failures.push(`${scheme}: the menu says nothing about "${needle}" (${JSON.stringify(shown.menu?.rows)})`);
           }
 
@@ -16875,8 +16944,8 @@ describe("#2072 one pipeline block, desktop and phone", () => {
   }, 900_000);
 });
 
-describe("#2102 task icons on the desktop board and the Overview", () => {
-  /* Every card of the pipeline-block scenario and of the Overview, with some
+describe("#2102 task icons on the desktop board", () => {
+  /* Every card of the pipeline-block scenario, with some
      tasks carrying a stored icon (`&icons=1`), at 1440 and 1080 px, in en and
      uk, light and dark. Each icon is lucide's own drawing, served the way the
      Viewer serves it. Gated per card: the icon is the head's first box and has
@@ -16926,7 +16995,7 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
   type IconReading = { cards: number; loaded: number; sources: Record<"stored" | "suggested" | "default", number>; problems: unknown[]; offsets: number[] };
   const iconsDrawn = () => [...document.querySelectorAll("[data-kanban-board] .card .task-icon [data-task-icon]")].every((element) => element.querySelector("svg"));
 
-  browserTest("icons lead every card's title without taking its room, on the board and the Overview, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
+  browserTest("icons lead every card's title without taking its room, on the board, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
     const out = path.resolve(".artifacts/task-icons");
     const pngDir = process.env.TASK_ICONS_PNG_DIR ?? "/var/tmp/llv-task-icons-evidence";
     fs.mkdirSync(out, { recursive: true });
@@ -16938,7 +17007,6 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
     const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
     const surfaces = [
       { name: "board", query: "?scenario=pipeline-block&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-upload"]' },
-      { name: "overview", query: "?scenario=issue1820&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-ledger"]' },
     ] as const;
     try {
       for (const surface of surfaces) {
@@ -18978,7 +19046,7 @@ describe("#2179 #2185 agent replies in the column of the operator's block, a sea
    *     «Not on a task» divider, the origin chip against the card's text edge
    *     and baseline, the left edges of everything in an open conversation and
    *     in the seat, the gaps between the seat's header items, Fold's inset,
-   *     and the rail's filter row.
+   *     and the head of the rail's list.
    *
    *   AGENT_REPLY_STAMP=after AGENT_REPLY_PNG_DIR=… CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies in the column"
@@ -19205,11 +19273,10 @@ describe("#2179 #2185 agent replies in the column of the operator's block, a sea
     const w = window as unknown as { __box: (el: Element | null) => { top: number; left: number; right: number; bottom: number; width: number; height: number } | null };
     const aside = document.querySelector("aside")!;
     const asideBox = w.__box(aside)!;
-    const header = aside.querySelector("header");
-    /* The filter's frame is the label around the field and its glyph. */
-    const input = aside.querySelector("input")?.closest("label") ?? aside.querySelector("input");
+    /* The head of the list: its filter, or its name where there is nothing to filter by. */
+    const input = aside.querySelector("[data-rail-list-head] > :first-child");
     const folder = aside.querySelector('[data-testid="rail-create-project"]');
-    const first = aside.querySelector("nav button");
+    const first = aside.querySelector("nav [data-rail-row]");
     const menu = aside.querySelector("[data-rail-menu]");
     const brand = aside.querySelector("[data-brand-mark]");
     const inputBox = w.__box(input)!;
@@ -19223,8 +19290,6 @@ describe("#2179 #2185 agent replies in the column of the operator's block, a sea
       rowRight: asideBox.right - 1 - w.__box(first)!.right,
       input: { top: inputBox.top, height: inputBox.height },
       folder: folderBox ? { top: folderBox.top, width: folderBox.width, height: folderBox.height } : null,
-      headerToFilter: inputBox.top - w.__box(header)!.bottom,
-      filterToFirstRow: w.__box(first)!.top - inputBox.bottom,
     };
   });
 
@@ -19348,8 +19413,8 @@ describe("#2179 #2185 agent replies in the column of the operator's block, a sea
             const edges = [reader.head, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
             if (edges.some((value) => Math.abs(value - reader.composerBox!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
             const rail = await readRail(board.page);
-            if (rail.folder && (Math.abs(rail.folder.top - rail.input.top) > 0.5 || Math.abs(rail.folder.height - rail.input.height) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the field ${JSON.stringify(rail.input)}`);
-            if (Math.abs(rail.headerToFilter - rail.filterToFirstRow) > 0.5 || Math.abs(rail.filterLeft - rail.rowLeft) > 0.5) failures.push(`${label}: the rail's filter row ${JSON.stringify(rail)}`);
+            if (rail.folder && (Math.abs(rail.folder.top + rail.folder.height / 2 - rail.input.top - rail.input.height / 2) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the list's head ${JSON.stringify(rail.input)}`);
+            if (Math.abs(rail.filterLeft - rail.rowLeft) > 0.5 || Math.abs((rail.folderRight ?? 0) - rail.rowRight) > 0.5) failures.push(`${label}: the head of the rail's list ${JSON.stringify(rail)}`);
           }
           if (board.pageErrors.length) failures.push(`${label} board: page errors ${board.pageErrors.join(" | ")}`);
         } finally {
@@ -19633,6 +19698,42 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     }
     return out;
   });
+
+  browserTest("a held merge names the project seat in the existing lane status", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "merge-hold");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/merge-hold-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&hold`,
+          { width: 1440, height: 900 }, scheme, lang);
+        try {
+          const element = page.locator(card("t-merge-wait"));
+          await element.locator('[data-merge-state="held"]').waitFor({ state: "visible", timeout: 30_000 });
+          await element.scrollIntoViewIfNeeded();
+          const holder = translate(lang, "pipelineBlock.merge.heldSeat");
+          const toggle = element.locator("[data-card-state-toggle]");
+          for (const collapsed of ["0", "1", "0"]) {
+            if (await element.getAttribute("data-collapsed") !== collapsed) await toggle.click();
+            expect(await element.getAttribute("data-collapsed")).toBe(collapsed);
+            expect(await toggle.innerText()).toContain(translate(lang, "kanban.motion.waiting"));
+            expect((await element.innerText()).split(holder)).toHaveLength(2);
+          }
+          await element.scrollIntoViewIfNeeded();
+          await element.screenshot({ path: path.join(out, `held-${lang}-${scheme}.png`) });
+          expect(await element.evaluate(card => {
+            const arrow = card.querySelector(".pb-open > svg")!.getBoundingClientRect();
+            return arrow.right <= card.getBoundingClientRect().right - 4;
+          })).toBe(true);
+          const [reading] = await page.evaluate(READ, ["t-merge-wait"]);
+          expect(reading).toMatchObject({ wordText: translate(lang, "pipelineBlock.merge.heldSeat"),
+            note: null, answers: [], clipped: [], overlaps: [], escapes: [] });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
 
   browserTest("optional check failures remain a readable merge note after landing", async () => {
     fs.mkdirSync(OUT, { recursive: true });
@@ -20136,13 +20237,11 @@ describe("#2166 the desktop leads with the orchestrator", () => {
     const title = range(band.querySelector("h2"));
     const text = range(band.querySelector("p"));
     const button = band.querySelector<HTMLElement>("[data-overview-orchestrator-create]")!.getBoundingClientRect();
-    const firstColumn = document.querySelector<HTMLElement>("[data-kanban-board] section.column")?.getBoundingClientRect() ?? null;
     const page = band.parentElement!.getBoundingClientRect();
     return {
       band: { left: round(box.left), right: round(box.right), top: round(box.top), height: round(box.height) },
-      columnLeft: firstColumn ? round(firstColumn.left) : null,
-      /* The page the band and the columns stand in: the band keeps the same
-         edge on both sides of it. */
+      /* The page the band stands in: the band keeps the columns' 16 px on
+         both sides of it. */
       pageLeft: round(page.left),
       pageRight: round(page.right),
       insets: {
@@ -20215,7 +20314,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
         const label = `overview-band-${frame.label}`;
         const opened = await openFixture(browser, `${server.base}?scenario=orchestrator-first-overview`, viewport, "light", frame.lang);
         try {
-          await opened.page.waitForSelector("[data-kanban-board] section.column", { state: "attached", timeout: 30_000 });
+          await opened.page.waitForSelector("[data-overview]", { state: "attached", timeout: 30_000 });
           if (!BEFORE) await opened.page.waitForSelector("[data-overview-orchestrator-band]", { state: "visible", timeout: 15_000 });
           await opened.page.waitForTimeout(700);
           const reading = await readBand(opened.page);
@@ -20223,7 +20322,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
           readings[label] = reading;
           if (!BEFORE) {
             if (!reading) throw new Error("no band on an install with no seat");
-            if (!near(reading.band.left, reading.columnLeft)) failures.push(`${label}: the band starts at ${reading.band.left}, the columns at ${reading.columnLeft}`);
+            if (!near(reading.band.left - reading.pageLeft, 16)) failures.push(`${label}: the band starts ${reading.band.left - reading.pageLeft} px into the page, the columns at 16`);
             if (!near(reading.band.left - reading.pageLeft, reading.pageRight - reading.band.right)) failures.push(`${label}: the band's edges differ, ${reading.band.left - reading.pageLeft} left and ${reading.pageRight - reading.band.right} right`);
             const { insets } = reading;
             if (!near(insets.pictureLeft, 12) || !near(insets.buttonRight, 12)) failures.push(`${label}: side insets ${insets.pictureLeft} / ${insets.buttonRight}`);
@@ -24164,7 +24263,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
               island: document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero") ? 0 : number("[data-attention-count]"),
               tab: number('[data-legatus-column] [data-decision-tab="decisions"] [data-decision-tab-count]'),
               tabSelected: column?.querySelector('[data-decision-tab="decisions"]')?.getAttribute("aria-selected") ?? null,
-              rail: number("[data-rail-legatus] [data-rail-needs]"),
+              rail: number("[data-rail-legatus] [data-rail-count]"),
               rows: Number(column?.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"),
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               cards: document.querySelectorAll("[data-legatus-card]").length,
@@ -24612,7 +24711,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             phoneEntry: phone ? document.querySelector('[data-mobile2-open="attention"]') !== null : null,
             title: document.title,
             tab: root ? Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.getAttribute("data-decision-tab-count") ?? "0") : null,
-            rail: phone ? null : number("[data-rail-legatus] [data-rail-needs]"),
+            rail: phone ? null : number("[data-rail-legatus] [data-rail-count]"),
             listed: root ? Number(root.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1") : null,
             empty: root ? (root.querySelector<HTMLElement>("[data-decision-list-empty]")?.innerText ?? null) : null,
             questions: root ? root.querySelectorAll("[data-prototype-questions]").length : 0,
@@ -29622,8 +29721,7 @@ describe("task motion and waiting reasons", () => {
 describe("needs-you filter: the board dims every card that does not wait on the operator", () => {
   /* The `needs-filter` scenario (docs/design/needs-me-filter.md): six cards on
      one board — a conversation that asks, a lane parked on a decision, a lane
-     whose decision was dismissed, and two that wait on no one — plus the
-     Overview (`issue1820`, where a conversation asks in another project), and
+     whose decision was dismissed, and two that wait on no one — plus
      a finished card that folds its outside conversations into one line. At
      1440×900 the funnel and the F key; at 390×844 the funnel in the ⚠ sheet's
      header; the last case walks 1440, 1000, 700 and 390 px in en and uk. Every reading is the production stylesheet's computed style, in
@@ -29826,36 +29924,6 @@ describe("needs-you filter: the board dims every card that does not wait on the 
         expect(await filterAttr(page), "F arms nothing").toBe(false);
         for (const id of [...LIT, ...DIM]) expect((await cardReading(page, card(id)))!.opacity, `${id} stays at full strength`).toBe(1);
         await page.screenshot({ path: path.join(SHOTS, "board-desktop-1440-light-en-nothing-waits.png") });
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    } finally { await browser.close(); server.stop(); }
-  }, 300_000);
-
-  browserTest("Overview 1440: the filter dims the cards of every project that do not wait", async () => {
-    fs.mkdirSync(SHOTS, { recursive: true });
-    const out = path.resolve(".artifacts/needs-filter-bundle");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=issue1820`, VIEWPORT, "light", "en");
-      try {
-        await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-        await page.waitForSelector("[data-attention-filter]", { timeout: 10_000 });
-        await clearStage(page);
-        await page.waitForTimeout(600);
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-off.png") });
-        await pressF(page);
-        await page.mouse.move(0, 0);
-        await page.waitForTimeout(700);
-        expect(await filterAttr(page), "F turns the Overview's filter on").toBe(true);
-        const cards = await page.evaluate(() => [...document.querySelectorAll("[data-kanban-board] .card")].map((el) => ({
-          waits: el.hasAttribute("data-attention"), opacity: Number(getComputedStyle(el).opacity),
-        })));
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-on.png") });
-        expect(cards.some((entry) => entry.waits), "a card in some project waits").toBe(true);
-        expect(cards.some((entry) => !entry.waits), "a card in some project does not").toBe(true);
-        for (const entry of cards) expect(entry.opacity, entry.waits ? "a waiting card stays lit" : "a quiet card recedes").toBeCloseTo(entry.waits ? 1 : DIM_OPACITY.light, 2);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
@@ -38222,548 +38290,786 @@ describe("creating a new agent: the composer alone, and the conversation after S
   }, 3_600_000);
 });
 
-describe("the left sidebar: one tidy panel with a compact system block", () => {
+describe("the sidebar and the Overview: where to go, what waits there, what the machine has left", () => {
   /*
-   * Rendered evidence for the built sidebar (docs/design/sidebar-redesign.md, variant 1):
-   * the real Viewer over `issue1695Evidence.fixture.tsx?rail=few|many` at 1440x900 and
-   * 1000x700, light and dark, en and uk, in the states few / selected / folded / many /
-   * empty / loading / unreachable / archive, then the states "every function is kept"
-   * rests on, once each.
+   * Rendered evidence for the built sidebar and Overview (docs/design/navigation-rewrite/README.md):
+   * the real Viewer over `issue1695Evidence.fixture.tsx` with the invented projects of
+   * `?rail=few|many`, at 1440x900 and 1280x720, light and dark, en and uk, in every
+   * state its controls reach.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_FRAMES_DIR=<a directory outside the checkout> \
-   *     SIDEBAR_TODAY_DIR=<frames of the sidebar this one replaced> \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "one tidy panel"
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "where to go"
    *
-   * The sidebar this one replaced is gone from the product, so its frames come from
-   * SIDEBAR_TODAY_DIR: the `v0-<state>-<size>-<scheme>-<lang>.png` files the design
-   * lane's block wrote at the commit before the build. With them the run lays every
-   * state out as "today | built"; without them the sheets hold the built side alone.
-   * Frames and sheets go to SIDEBAR_FRAMES_DIR and are never committed; the readings
-   * each frame is judged by go to `evidence/sidebar-redesign/built.json`, beside the
-   * design lane's `measurements.json`, whose readings of the replaced sidebar are the
-   * numbers the built one is compared with. SIDEBAR_FRAMES_ONLY narrows a run to the
-   * frame names a pattern matches and then writes neither sheets nor readings;
-   * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4).
+   * The Overview's states are drawn over the approved prototype's own fleet (`?rail=fleet`,
+   * `overviewFleet.fixture.ts`), so a frame here and the prototype's frame show the same work.
+   *
+   * Each frame fails when a word of the sidebar, the Overview or an opened window is cut by a box, a
+   * scroll edge or the window; when half a row shows; when the line under a list counts
+   * other rows than the hidden ones; when a popover comes within 4 px of a word it does not
+   * hold, or covers its own trigger; when the page scrolls; when two cards of the Overview
+   * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ; when
+   * the system block is taller than the project list; when a card with no agent has the full dot;
+   * when an account's mark is green, the colour of a working agent; when the readings over the
+   * sessions leave the heading's edges or name the processor by another word.
+   * States marked `narrow` are drawn at 1000x700 too. SIDEBAR_FRAMES_ONLY narrows a
+   * run to the frames a pattern matches, and then writes no readings;
+   * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4). Frames are never
+   * committed; the readings go to `evidence/navigation-rewrite/sidebar.json` and `overview.json`.
    */
-  const OUT = path.resolve(process.env.SIDEBAR_FRAMES_DIR?.trim() || ".artifacts/sidebar-built");
-  const TODAY = process.env.SIDEBAR_TODAY_DIR?.trim() ? path.resolve(process.env.SIDEBAR_TODAY_DIR.trim()) : null;
+  const OUT = path.resolve(process.env.SIDEBAR_FRAMES_DIR?.trim() || ".artifacts/navigation-sidebar");
   const ONLY = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
-  /* How many frames are shot at once. */
   const PARALLEL = Math.max(1, Number(process.env.SIDEBAR_FRAMES_PARALLEL) || 4);
-  /* The design lane printed a variant's number on a strip above the frame; its frames of the replaced sidebar still carry it. */
-  const TODAY_STRIP = 32;
-  const SIZES = [{ width: 1440, height: 900 }, { width: 1000, height: 700 }] as const;
-  const CROP = 320;
-  /* Where every name and label of the sidebar starts. */
-  const EDGE = 19;
-  const RAIL_WIDTH = 248;
+  const SIZES = [{ width: 1440, height: 900 }, { width: 1280, height: 720 }] as const;
+  const NARROW = { width: 1000, height: 700 } as const;
+  const RAIL = "aside[data-project-rail]";
+  const HINT = "[data-hint-panel]";
 
-  /* `everywhere` states are shot at both sizes, both schemes and both languages; the rest at 1440x900 light, once in `lang` or once per language. */
+  type Lang = "en" | "uk";
+  type Say = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => string;
   interface State {
-    name: string; query: string; folded?: boolean; detail?: boolean; click?: string; first?: boolean; bare?: boolean; everywhere: boolean; lang?: "en" | "uk" | "both";
-    /** Shot in the dark scheme too, at 1440x900. */
-    dark?: boolean;
-    /** A low-disk state: the frame of the same sidebar without the warning, and the level it draws. */
-    disk?: { beside: string; level: "warning" | "critical" };
-    /** The frame of the replaced sidebar this state stands beside, when its name differs. */
-    today?: string;
-    /** What the state is about: a selector that has to match something drawn inside the window. A click that opens no panel names what it opens here. */
-    shows?: string;
-    /** A row's crown control, reached by the pointer or by the keyboard. */
-    crown?: "hover" | "focus";
-    /** Accounts per engine the fixture was given: the footer's lines are counted against it. */
-    accounts?: number;
-  }
-  const langsOf = (state: State): readonly ("en" | "uk")[] => state.lang === "both" ? ["uk", "en"] : [state.lang ?? "en"];
-  const ACCOUNT = '[data-engine-limits="claude"] button[aria-haspopup="dialog"]';
-  const STATES: readonly State[] = [
-    { name: "few", today: "overview", query: "rail=few&railview=overview", everywhere: true },
-    { name: "selected", query: "rail=few", everywhere: true },
-    { name: "folded", query: "rail=few", folded: true, everywhere: true },
-    { name: "many", query: "rail=many", everywhere: true },
-    /* The list's three states before it has a project, each read at rest. */
-    { name: "empty", query: "rail=few&railstate=empty&railview=overview", everywhere: true, shows: '[data-testid="rail-create-project"] span' },
-    { name: "loading", query: "rail=few&railstate=loading", bare: true, everywhere: true, shows: 'nav [data-skeleton="rows-rail"]' },
-    { name: "unreachable", query: "rail=few&railstate=unreachable", bare: true, everywhere: true, shows: "nav [data-catalog-error] button" },
-    /* Two archived projects under the short list, unfolded by its own control. */
-    { name: "archive", query: "rail=few&railarchive=1", click: "nav [data-rail-archive]", everywhere: true, shows: "nav [data-rail-archived] [data-rail-project]" },
-    /* The states "every function is kept" rests on. */
-    { name: "menu", query: "rail=few", click: "[data-rail-menu]", everywhere: false, lang: "both" },
-    { name: "create", query: "rail=few", click: '[data-testid="rail-create-project"]', everywhere: false, lang: "both", shows: "[data-create-project-form]" },
-    { name: "copilot", query: "rail=few&railstate=copilot", everywhere: false, lang: "both" },
-    { name: "copilot-accounts", query: "rail=few&railstate=copilot", click: '[data-engine-limits="copilot"] button', first: true, everywhere: false, lang: "uk" },
-    { name: "stale", query: "rail=few&railstate=stale", everywhere: false, lang: "both" },
-    /* The compact footer names every account of each engine, one line each: one, three and eight accounts per engine, and a click on a non-active line. */
-    ...([1, 3, 8] as const).map((count): State => ({ name: `accounts-${count}`, query: `rail=few&railaccounts=${count}`, everywhere: false, lang: "both", dark: true, shows: "[data-footer-account]", accounts: count })),
-    { name: "accounts-3-focus", query: "rail=few&railaccounts=3", click: '[data-engine-limits="codex"] [data-footer-account-active="false"] button', first: true, everywhere: false, lang: "both", dark: true, shows: '[data-engine-limits="codex"] [class*="ring-accent/50"]', accounts: 3 },
-    { name: "accounts-3-detail", query: "rail=few&railaccounts=3", detail: true, everywhere: false, lang: "en", shows: "[data-rail-footer] [data-meter-window]", accounts: 3 },
-    { name: "detail", query: "rail=few", detail: true, everywhere: false, lang: "both", shows: "[data-rail-footer] [data-meter-window]" },
-    { name: "detail-copilot", query: "rail=few&railstate=copilot", detail: true, everywhere: false, lang: "uk", shows: '[data-engine-limits="copilot"] [data-meter-window]' },
-    { name: "detail-stale", query: "rail=few&railstate=stale", detail: true, everywhere: false, lang: "uk" },
-    { name: "detail-toggle", query: "rail=few", click: "[data-rail-footer-detail]", everywhere: false, lang: "uk", shows: "[data-rail-footer] [data-meter-window]" },
-    { name: "panel-accounts", query: "rail=few", click: ACCOUNT, first: true, everywhere: false, lang: "uk" },
-    { name: "panel-burndown", query: "rail=few", click: ACCOUNT, everywhere: false, lang: "uk" },
-    { name: "panel-cleanup", query: "rail=few", click: "[data-resources-footer] > button", everywhere: false, lang: "uk" },
-    { name: "panel-telegram", query: "rail=few", click: "[data-rail-footer] button[aria-haspopup='dialog']", everywhere: false, lang: "uk" },
-    { name: "crown-hover", query: "rail=few", crown: "hover", everywhere: false, lang: "uk" },
-    { name: "crown-focus", query: "rail=few", crown: "focus", everywhere: false, lang: "both" },
-    /* Low disk space on the block's grid: one volume under state, worktrees and temp, three consumers, at each level. */
-    ...(["critical", "warning"] as const).flatMap((level): State[] => {
-      const query = `disk-role=all${level === "warning" ? "&disk-level=warning" : ""}`;
-      const shared = { everywhere: false, lang: "both", dark: true, shows: "[data-disk-pressure] [data-meter-line]" } as const;
-      return [
-        { name: `disk-${level}`, query: `rail=few&${query}`, disk: { beside: "selected", level }, ...shared },
-        { name: `disk-${level}-many`, query: `rail=many&${query}`, disk: { beside: "many", level }, ...shared },
-        { name: `disk-${level}-detail`, query: `rail=few&${query}`, detail: true, disk: { beside: "detail", level }, ...shared },
-      ];
-    }),
-  ];
-  /* The fixture's machine: what a memory or disk line's amount is a share of. */
-  const TOTAL_GIB: Record<string, number> = { RAM: 32, Swap: 8, Disk: 256, "Диск": 256 };
-  /* What the disk warning may add to the compact block, and the rows a long list keeps beside it. */
-  const DISK_ADDS = 66;
-  const DISK_ROWS = 13;
-
-  interface Reading {
-    frame: string; state: string; width: number; height: number; scheme: Scheme; lang: "en" | "uk";
-    rail: { width: number; listHeight: number; footerHeight: number; rows: number; rowsInView: number; clippedNames: number; overflowX: boolean };
-    /** The left edge, inside the sidebar, of every name and label, of each mark column, and of every line of the system block: one value each when they line up. */
-    edges: { text: number[]; needs: number[]; live: number[]; system: number[] };
-    /** Each labelled section: its word, the count beside it, and the rows under it. */
-    sections: { label: string; count: number | null; rows: number | null }[];
-    /** Labels, readings and control words that are cut or leave the sidebar's box. */
-    clipped: string[];
-    /** A failed read's reason on an engine line: cut there by design, so the tooltip has to carry all of it. */
-    reasons: { text: string; cut: boolean; inTooltip: boolean }[];
-    /** The small lines behind "Windows + priority": the plan, the resets, the age of the memory reading, a failed read's reason. */
-    notes: string[];
-    /** The account named on each engine line, and whether the line cuts it. */
-    accounts: { name: string; cut: boolean }[];
-    /** Every account line of the limits footer, in the order drawn: the engine, whether it is the active account, its reading and the share its bar draws. */
-    lines: { engine: string; id: string; name: string; active: boolean; value: string; bar: number | null; dimmed: boolean }[];
-    /** Whether the page itself scrolls, and whether the footer is taller than the sidebar's list. */
-    fit: { pageScrolls: boolean; footerBottom: number; windowHeight: number };
-    /** A footer line: the share its bar draws, and the reading beside the bar. */
-    meters: { label: string; value: string; bar: number | null }[];
-    /** The archive: where its label starts, whether it is unfolded, and the archived rows inside the list's box. */
-    archive: { labelLeft: number | null; open: boolean; rows: number };
-    /** How many elements the state is about are drawn inside the window; null when the state names none. */
-    shows: number | null;
-    /** The low-disk lines: each volume's level and the colour its reading is drawn in. */
-    disk: { level: string; color: string }[];
-    /** A panel opened in this frame, and whether all of it is inside the window. */
-    panel: { width: number; height: number; inside: boolean } | null;
-    /** A row whose crown control is reached: the control and the row's age, and whether one is drawn over the other. */
-    crown: { reached: boolean; crownOpacity: number; ageOpacity: number; ageText: string; overlapsMarks: boolean; elsewhere: { crowns: number; ages: number } } | null;
-    main: { width: number };
-    controls: { inRail: number; smallest: { width: number; height: number } | null };
-    /** What the design lane measured of the replaced sidebar in the same state, size, scheme and language. */
-    today: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number; mainWidth: number } | null;
-    pageErrors: string[];
+    name: string;
+    query: string;
+    /** Reaches the state through the real controls. */
+    act?: (page: Page, say: Say) => Promise<void>;
+    /** What the state is about, drawn inside the window. */
+    shows: string;
+    /** A popover that keeps 4 px from every word outside it. */
+    clear?: string;
+    /** A menu beside the sidebar: it keeps clear of the sidebar's words and may lie over the page's. */
+    beside?: string;
+    /** What a window or panel over the page holds: its words are read as the sidebar's are. */
+    window?: string;
+    /** The sidebar is put away. */
+    hidden?: boolean;
+    /** The list has no board beside it yet. */
+    bare?: boolean;
+    /** The Overview is on the page: its words are read as the sidebar's are. */
+    overview?: boolean;
+    /** Drawn in a 1000x700 window too. */
+    narrow?: boolean;
+    check?: (page: Page, say: Say) => Promise<string[]>;
   }
 
-  const readRail = (page: Page, shows: string | null) => page.evaluate((shows) => {
-    const rail = document.querySelector<HTMLElement>("aside[data-project-rail]")!;
-    const railBox = rail.getBoundingClientRect();
-    const list = rail.querySelector<HTMLElement>("nav");
-    const footer = rail.querySelector<HTMLElement>("[data-rail-footer]");
-    const listBox = list?.getBoundingClientRect() ?? null;
-    const rows = list ? [...list.querySelectorAll<HTMLElement>("[data-flip-key]:not([data-flip-key^='__'])")] : [];
-    const names = list ? [...list.querySelectorAll<HTMLElement>("[data-rail-name]")] : [];
-    const controls = [...rail.querySelectorAll<HTMLElement>("button, a, input")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0 && box.height > 0);
-    const smallest = controls.reduce<DOMRect | null>((least, box) => (!least || box.width * box.height < least.width * least.height ? box : least), null);
-    const lefts = (selector: string) => [...new Set([...rail.querySelectorAll<HTMLElement>(selector)].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0).map((box) => Math.round((box.left - railBox.left) * 2) / 2))].sort((a, b) => a - b);
-    const dialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"], [data-rail-menu-panel], [data-resources-panel]')].map((element) => element.getBoundingClientRect()).find((box) => box.width > 0) ?? null;
-    const SYSTEM = "[data-rail-footer] [data-rail-label], [data-rail-footer] [data-meter-label], [data-rail-footer] [data-meter-name], [data-rail-footer] [data-meter-note]";
-    /* A word is cut when its box hides part of it, or when it runs past the sidebar's right edge. */
-    const WORDS = "[data-rail-label], [data-rail-count], [data-rail-brand], [data-rail-footer-detail], [data-testid='rail-create-project'] span, [data-meter-label], [data-meter-value], [data-meter-note], [data-rail-slot='age'], [data-rail-needs], [data-rail-live]";
-    const sectionRows = (section: HTMLElement) => {
-      /* The pinned rows run from their label to the label of the projects; the projects run to the end of the same list. */
-      const projects = rail.querySelector('[data-flip-key="__projects-label__"]');
-      const all = [...rail.querySelectorAll<HTMLElement>("nav [data-flip-key]:not([data-flip-key^='__'])")].filter((row) => !row.closest("[data-rail-archived]"));
-      if (!projects) return null;
-      const before = all.filter((row) => Boolean(row.compareDocumentPosition(projects) & Node.DOCUMENT_POSITION_FOLLOWING)).length;
-      return projects.contains(section) ? all.length - before : before;
-    };
-    return {
-      edges: { text: lefts(`nav [data-rail-name], nav [data-rail-label], ${SYSTEM}`), needs: lefts('[data-rail-slot="needs"] [data-rail-needs]'), live: lefts('[data-rail-slot="live"] [data-rail-live]'), system: lefts(SYSTEM) },
-      sections: [
-        ...[...rail.querySelectorAll<HTMLElement>("[data-rail-section]")].map((section) => ({ label: section.querySelector("[data-rail-label]")?.textContent ?? "", count: section.querySelector("[data-rail-count]") ? Number(section.querySelector("[data-rail-count]")!.textContent) : null, rows: sectionRows(section) })),
-        ...[...rail.querySelectorAll<HTMLElement>("[data-rail-archive]")].map((fold) => ({ label: fold.querySelector("[data-rail-label]")?.textContent ?? "", count: fold.querySelector("[data-rail-count]") ? Number(fold.querySelector("[data-rail-count]")!.textContent) : null, rows: fold.getAttribute("aria-expanded") === "true" ? rail.querySelectorAll("[data-rail-archived] [data-rail-project]").length : null })),
-      ],
-      clipped: [...rail.querySelectorAll<HTMLElement>(WORDS)].filter((word) => {
-        const box = word.getBoundingClientRect();
-        if (box.width === 0 || !(word.textContent ?? "").trim()) return false;
-        return word.scrollWidth > word.clientWidth + 1 && word.clientWidth > 0 || box.right > railBox.right + 0.5 || box.left < railBox.left - 0.5;
-      }).map((word) => (word.textContent ?? "").trim().slice(0, 40)),
-      notes: [...rail.querySelectorAll<HTMLElement>("[data-rail-footer] [data-meter-note]")].map((note) => (note.textContent ?? "").trim()),
-      reasons: [...rail.querySelectorAll<HTMLElement>("[data-limits-reason]")].map((reason) => ({ text: (reason.textContent ?? "").trim(), cut: reason.scrollWidth > reason.clientWidth + 1, inTooltip: (reason.title || reason.closest("[data-engine-limits]")?.querySelector("button")?.title || "").includes((reason.textContent ?? "").trim()) })),
-      accounts: [...rail.querySelectorAll<HTMLElement>("[data-meter-line] [data-meter-name]")].map((name) => ({ name: name.textContent ?? "", cut: name.scrollWidth > name.clientWidth + 1 })),
-      lines: [...rail.querySelectorAll<HTMLElement>("[data-footer-account]")].map((line) => {
-        const track = line.querySelector<HTMLElement>("[data-meter-bar]");
-        const fill = track?.firstElementChild as HTMLElement | null;
-        return {
-          engine: line.closest<HTMLElement>("[data-engine-limits]")?.dataset.engineLimits ?? "",
-          id: line.dataset.footerAccount ?? "",
-          name: line.querySelector("[data-meter-name]")?.textContent ?? "",
-          active: line.dataset.footerAccountActive === "true",
-          value: (line.querySelector("[data-meter-value]") ?? line.querySelector("[data-limits-reason]"))?.textContent?.trim() ?? "",
-          bar: track && fill ? Math.round((1000 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width) / 10 : null,
-          dimmed: line.className.includes("opacity-60"),
-        };
-      }),
-      fit: { pageScrolls: document.documentElement.scrollHeight > innerHeight + 1, footerBottom: Math.round(footer?.getBoundingClientRect().bottom ?? 0), windowHeight: innerHeight },
-      meters: [...rail.querySelectorAll<HTMLElement>("[data-meter-line]")].map((line) => {
-        const track = line.querySelector<HTMLElement>("[data-meter-bar]");
-        const fill = track?.firstElementChild as HTMLElement | null;
-        return {
-          label: (line.querySelector("[data-meter-value]") ? line.textContent!.replace(line.querySelector("[data-meter-value]")!.textContent!, "") : line.textContent!).trim(),
-          value: line.querySelector("[data-meter-value]")?.textContent?.trim() ?? "",
-          bar: track && fill ? Math.round((1000 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width) / 10 : null,
-        };
-      }),
-      archive: (() => {
-        const fold = rail.querySelector<HTMLElement>("[data-rail-archive]");
-        const label = fold?.querySelector<HTMLElement>("[data-rail-label]")?.getBoundingClientRect() ?? null;
-        const within = fold?.closest("nav")?.getBoundingClientRect().bottom ?? innerHeight;
-        return {
-          labelLeft: label ? Math.round((label.left - railBox.left) * 2) / 2 : null,
-          open: fold?.getAttribute("aria-expanded") === "true",
-          rows: [...rail.querySelectorAll<HTMLElement>("[data-rail-archived] [data-rail-project]")].map((row) => row.getBoundingClientRect()).filter((box) => box.height > 0 && box.bottom <= within + 1).length,
-        };
-      })(),
-      disk: [...rail.querySelectorAll<HTMLElement>("[data-disk-pressure] [data-disk-level]")].map((line) => ({ level: line.dataset.diskLevel ?? "", color: getComputedStyle(line.querySelector("[data-meter-value] span") ?? line).color })),
-      shows: shows === null ? null : [...rail.querySelectorAll<HTMLElement>(shows)].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight).length,
-      panel: dialog ? { width: Math.round(dialog.width), height: Math.round(dialog.height), inside: dialog.left >= 0 && dialog.top >= 0 && dialog.right <= innerWidth && dialog.bottom <= innerHeight } : null,
-      crown: (() => {
-        const opacity = (element: Element | null) => (element ? Number(getComputedStyle(element).opacity) : -1);
-        /* The row's one control on hover or focus is its ⋯ now (docs/design/project-rail-context-menu/README.md), in the crown's old place. */
-        const reached = rail.querySelector<HTMLElement>("[data-rail-row-menu]:focus-visible") ?? rail.querySelector<HTMLElement>("[data-flip-key]:hover [data-rail-row-menu]");
-        if (!reached) return null;
-        const row = reached.closest<HTMLElement>("[data-flip-key]")!;
-        const age = row.querySelector<HTMLElement>('[data-rail-slot="age"]');
-        const box = reached.getBoundingClientRect();
-        const meets = (other: DOMRect) => other.width > 0 && other.left < box.right && other.right > box.left && other.top < box.bottom && other.bottom > box.top;
-        const others = [...rail.querySelectorAll<HTMLElement>("nav [data-flip-key]")].filter((entry) => entry !== row);
-        return {
-          reached: true,
-          crownOpacity: opacity(reached),
-          ageOpacity: opacity(age),
-          ageText: age?.textContent ?? "",
-          overlapsMarks: [...row.querySelectorAll<HTMLElement>("[data-rail-needs], [data-rail-live]")].some((mark) => meets(mark.getBoundingClientRect())),
-          /* Every other row keeps its age and shows no control. */
-          elsewhere: { crowns: others.filter((entry) => opacity(entry.querySelector("[data-rail-row-menu]")) > 0).length, ages: others.filter((entry) => entry.querySelector('[data-rail-slot="age"]') && opacity(entry.querySelector('[data-rail-slot="age"]')) < 1).length },
-        };
-      })(),
-      rail: {
-        width: Math.round(railBox.width),
-        listHeight: Math.round(listBox?.height ?? 0),
-        footerHeight: Math.round(footer?.getBoundingClientRect().height ?? 0),
-        rows: rows.length,
-        rowsInView: listBox ? rows.filter((row) => { const box = row.getBoundingClientRect(); return box.top >= listBox.top - 1 && box.bottom <= listBox.bottom + 1; }).length : 0,
-        clippedNames: names.filter((name) => name.scrollWidth > name.clientWidth + 1 || name.scrollHeight > name.clientHeight + 1).length,
-        overflowX: rail.scrollWidth > rail.clientWidth + 1,
-      },
-      main: { width: Math.round(document.querySelector<HTMLElement>("main")?.getBoundingClientRect().width ?? 0) },
-      controls: { inRail: controls.length, smallest: smallest ? { width: Math.round(smallest.width), height: Math.round(smallest.height) } : null },
-    };
-  }, shows);
-
-  const caption = (text: string, width: number, height = 26, size = 13) => Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#262a36"/>`
-    + `<text x="8" y="${Math.round(height * 0.68)}" font-family="Inter, Arial, sans-serif" font-size="${size}" font-weight="600" fill="#fbebdd">${text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text></svg>`,
-  );
-
-  /** Lays pictures out in a grid, each under a caption, and writes one sheet. */
-  async function sheet(file: string, columns: number, cells: { label: string; picture: Buffer | null; width: number; height: number }[]) {
-    const GAP = 10;
-    const CAP = 26;
-    const rows: (typeof cells)[] = [];
-    for (let index = 0; index < cells.length; index += columns) rows.push(cells.slice(index, index + columns));
-    const columnWidths = Array.from({ length: columns }, (_, column) => Math.max(0, ...rows.map((row) => row[column]?.width ?? 0)));
-    const rowHeights = rows.map((row) => Math.max(...row.map((cell) => cell.height)) + CAP);
-    const width = columnWidths.reduce((sum, value) => sum + value + GAP, GAP);
-    const height = rowHeights.reduce((sum, value) => sum + value + GAP, GAP);
-    const composite: Parameters<ReturnType<typeof sharp>["composite"]>[0] = [];
-    let top = GAP;
-    rows.forEach((row, rowIndex) => {
-      let left = GAP;
-      row.forEach((cell, column) => {
-        composite.push({ input: caption(cell.label, columnWidths[column]!), left, top });
-        if (cell.picture) composite.push({ input: cell.picture, left, top: top + CAP });
-        left += columnWidths[column]! + GAP;
-      });
-      top += rowHeights[rowIndex]! + GAP;
+  const dot = (project: string) => `[data-rail-row="${project}"] [data-hint]`;
+  const hoverDot = (project: string) => async (page: Page) => { await page.hover(dot(project)); await page.waitForSelector(HINT); };
+  const says = (key: Parameters<Say>[0], params?: Record<string, string | number>) => async (page: Page, say: Say) => {
+    const text = await page.locator(HINT).innerText();
+    return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
+  };
+  const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
+  const memoryWindow = async (page: Page) => {
+    const { heading, lefts, meters, text } = await page.evaluate(() => {
+      const panel = document.querySelector("[data-resources-panel]")!, warnings = panel.querySelector<HTMLElement>("[data-system-warnings]")!;
+      const left = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return range.getBoundingClientRect().left; };
+      return {
+        heading: left(panel.querySelector("header span")!),
+        lefts: [...warnings.querySelectorAll("strong, strong ~ div")].map((element) => ({ name: element.textContent!.slice(0, 40), at: left(element) })),
+        meters: [...document.querySelectorAll("[data-system-readings] [data-meter-label]")].map((label) => label.textContent),
+        text: document.querySelector<HTMLElement>("[data-system]")!.innerText,
+      };
     });
-    await sharp({ create: { width, height, channels: 3, background: "#8d8d98" } }).composite(composite).png().toFile(file);
-  }
+    const wrong: string[] = [];
+    if (lefts.length < 6) wrong.push(`only ${lefts.length} left edges were read`);
+    for (const { name, at } of lefts) if (Math.abs(at - heading) > 0.5) wrong.push(`«${name}» starts at ${at}, the heading at ${heading}`);
+    if (meters.length !== 4) wrong.push(`the readings are ${JSON.stringify(meters)}`);
+    if (/1000/.test(text)) wrong.push("a service weight is on the screen");
+    return wrong;
+  };
+  /** Every account's name and every reading start on one edge, and every bar ends on one. */
+  const blockEdges = async (page: Page) => page.evaluate(() => {
+    const block = document.querySelector("[data-system]")!;
+    const side = (selector: string, edge: "left" | "right") => [...block.querySelectorAll(selector)].map((element) => Math.round(element.getBoundingClientRect()[edge] * 2) / 2);
+    const lefts = new Set(side("[data-meter-name], [data-meter-label]", "left")), rights = new Set(side("[data-meter-bar]", "right"));
+    const errors = [...(lefts.size > 1 ? [`the lines start at ${[...lefts].join(", ")}`] : []), ...(rights.size > 1 ? [`the bars end at ${[...rights].join(", ")}`] : [])];
+    if (!new URLSearchParams(location.search).has("sidebarweekly")) return errors;
+    if (!block.querySelector("[data-antigravity-state='signed-out']") || !block.querySelector("[data-telegram-line]")) errors.push("missing Antigravity or Telegram");
+    const bars = [...block.querySelectorAll("[data-meter-bar]")];
+    const expected = [77, 41, 78, 23, 100 * 23 / 32, 100 * 5.8 / 24, 100 / 8];
+    if (bars.length !== expected.length) errors.push(`expected ${expected.length} bars, found ${bars.length}`);
+    bars.forEach((bar, index) => {
+      const track = bar.getBoundingClientRect();
+      const fill = bar.firstElementChild?.getBoundingClientRect();
+      if (!fill || !track.width || Math.abs(fill.width - track.width * expected[index]! / 100) > 0.1) errors.push(`bar ${index} shows ${fill?.width} of ${track.width}px for ${expected[index]}%`);
+    });
+    return errors;
+  });
+  const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
-  browserTest("the built sidebar beside the one it replaced, in the same states, at two sizes, both schemes and both languages", async () => {
+  const STATES: readonly State[] = [
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    {
+      name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
+      check: async (page) => {
+        /* A question to the operator, then the crown, then the latest work. */
+        const [first, rest] = await page.evaluate(() => {
+          const at = document.querySelector("[data-rail-divider]")!;
+          const split: [string[], string[]] = [[], []];
+          for (const row of document.querySelectorAll<HTMLElement>("nav [data-rail-project]")) split[at.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : 0].push(row.dataset.railProject!);
+          return split;
+        });
+        const asks = await page.locator("nav [data-rail-row]:has([data-state-dot='form'])").count();
+        const told = Number(await page.locator("[data-rail-legatus] [data-rail-count]").innerText());
+        return [...(asks === 2 && told === 2 ? [] : [`${asks} projects ask, and Legatus says ${told}`]), ...(first!.length < asks ? [`${asks} projects ask and ${first!.length} stand above the line`] : []), ...(rest!.length ? [] : ["nothing stands under the line"])];
+      },
+    },
+    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => (await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : []) },
+    {
+      name: "row-hover", query: "rail=few", shows: "[data-rail-row-menu='harbor-docs']",
+      act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
+    },
+    {
+      name: "row-menu", query: "rail=few", shows: "[data-row-menu]", beside: "[data-row-menu]", window: "[data-row-menu]",
+      act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); await page.click("[data-rail-row-menu='harbor-docs']"); await page.waitForSelector("[data-row-menu]"); },
+    },
+    { name: "dot-form", query: "rail=few&railforms=1", shows: HINT, clear: HINT, act: hoverDot("river-mesh"), check: says("nav.formsWaitForYou", { count: 1 }) },
+    { name: "dot-stopped", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("river-mesh") },
+    { name: "dot-working", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("northwind-customer-data-platform-migration"), check: says("nav.agentsWorking", { count: 1 }) },
+    { name: "dot-quiet", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("paper-kite") },
+    {
+      name: "keyboard", query: "rail=few", shows: "[data-rail-row-menu]:focus-visible",
+      act: async (page) => {
+        await page.locator("[data-rail-project='atlas']").focus();
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("Tab");
+      },
+    },
+    /* Eight accounts of each engine leave the list too little room, so it has something to search for. */
+    { name: "search-open", query: "rail=many&railaccounts=8", shows: "[data-rail-search-field]:focus", act: async (page) => { await page.click("[data-rail-search]"); await page.waitForSelector("[data-rail-search-field]"); } },
+    {
+      name: "search-found", query: "rail=many&railaccounts=8", shows: "[data-rail-found]",
+      act: async (page) => {
+        /* Typing with the focus on the list starts the search by itself. */
+        await page.locator("nav [data-rail-project]").first().focus();
+        await page.keyboard.type("or");
+        await page.waitForSelector("[data-rail-found]");
+      },
+    },
+    { name: "search-nothing", query: "rail=many&railaccounts=8", shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    {
+      name: "filter-menu", query: "scenario=workspaces&rail=1&railview=overview&ws=all", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await page.click("[data-rail-filter]"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    { name: "filter-chosen", query: "scenario=workspaces&rail=1&railview=overview&ws=client", shows: "[data-rail-filter]" },
+    {
+      name: "archive", query: "rail=few&railarchive=1", shows: "[data-rail-archived] [data-rail-project]",
+      act: async (page, say) => { await page.click("[data-rail-filter]"); await page.getByRole("menuitemradio", { name: say("nav.archive") }).click(); },
+      check: async (page) => { const listed = await rows(page); return JSON.stringify([...listed].sort()) === JSON.stringify(["birch-notes", "quiet-orchard"]) ? [] : [`the archive lists ${JSON.stringify(listed)}`]; },
+    },
+    { name: "new-project", query: "rail=few", shows: "[data-nav-window='new-project']", window: "[data-nav-window='new-project']", act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.waitForSelector("[data-create-project-form]"); } },
+    {
+      name: "new-project-folder", query: "rail=few", shows: "[data-create-existing-toggle][aria-expanded='true']", window: "[data-nav-window='new-project']",
+      act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.fill("[data-create-project-form] input", "Harbor Docs"); await page.click("[data-create-existing-toggle]"); },
+    },
+    { name: "empty", query: "rail=few&railstate=empty&railview=overview", shows: "[data-testid='rail-create-project'] span" },
+    { name: "loading", query: "rail=few&railstate=loading", bare: true, shows: "nav [data-skeleton='rows-rail']" },
+    { name: "unreachable", query: "rail=few&railstate=unreachable", bare: true, shows: "nav [data-catalog-error] button" },
+    { name: "hidden", query: "rail=few", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
+    { name: "hidden-overview", query: "rail=few&railview=overview", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
+    { name: "header-menu", query: "rail=few", shows: "[data-rail-menu-panel]", window: "[data-rail-menu-panel]", act: async (page) => { await page.click("[data-rail-menu]"); await page.waitForSelector("[data-rail-menu-panel]"); } },
+    {
+      name: "telegram", query: "rail=few", shows: "[data-telegram-account-page]", window: "[data-settings-window]",
+      act: async (page) => {
+        await page.click("[data-rail-menu]");
+        await page.click("[data-rail-menu-settings]");
+        await page.click("[data-settings-section-row='telegram']");
+        await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click();
+        await page.waitForSelector("[data-telegram-account-page] button");
+      },
+    },
+    { name: "system-open", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]", check: blockEdges },
+    { name: "system-folded", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
+    {
+      name: "system-reopened", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]",
+      act: async (page) => {
+        await page.click("[data-system-toggle]");
+        await page.waitForSelector("[data-system='folded']");
+        /* The server is still reading when the block opens again. */
+        await page.evaluate(() => { const real = window.fetch; window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : real(input, init)) as typeof fetch; });
+        await page.click("[data-system-toggle]");
+      },
+      check: async (page) => { const count = await page.locator("[data-system-readings] [data-meter-line]").count(); return count === 3 ? blockEdges(page) : [`${count} readings are drawn before the server answers`]; },
+    },
+    { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-system-readings] [data-disk-level]" },
+    { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-system-readings]" },
+    { name: "system-many", narrow: true, query: "rail=many&railaccounts=8&load=calm", shows: "[data-system-line]" },
+    { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]", check: blockEdges },
+    { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
+    { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-chart-open]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
+    ...(["copilot", "antigravity"] as const).map((engine): State => {
+      const panel = `[data-engine-panel='${engine}']`;
+      const row = `[data-engine-limits='${engine}'] [data-account-open]`;
+      return {
+        name: engine, query: `rail=few&railstate=${engine}`, shows: panel, window: panel,
+        act: async (page) => { await page.locator(row).click(); await page.waitForSelector(panel); },
+        check: async (page, say) => {
+          const label = say(engine === "copilot" ? "limits.month" : "limits.5h");
+          const detail = (await page.locator(panel).innerText()).split("\n").find((line) => line.includes(label));
+          const title = await page.locator(row).getAttribute("title");
+          return detail && /\d{2}:\d{2}/.test(detail) && title?.includes(detail) ? [] : [`${engine} is missing the local reset for ${label}`];
+        },
+      };
+    }),
+    {
+      name: "antigravity-connected", query: "rail=few&railstate=connected", shows: "[data-antigravity-state='connected']",
+      check: async (page) => await page.locator("[data-engine-limits='antigravity'] button").count() ? ["connected account has an empty action"] : [],
+    },
+    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=warning", shows: "[data-system-warnings]", window: "[data-system-warnings]", act: async (page) => { await page.click("[data-system-readings]"); await page.waitForSelector("[data-system-warnings]"); }, check: memoryWindow },
+    {
+      name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
+      act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
+    },
+    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
+    {
+      name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await openStart(page); await page.click("[data-pick='project']"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    {
+      name: "start-agent", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await openStart(page); await page.click("[data-pick='agent']"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    {
+      name: "start-written", query: "rail=many", shows: "[data-start-agent]:not([disabled])", window: "[data-nav-window='new-agent']",
+      act: async (page, say) => {
+        await openStart(page);
+        await page.fill("[data-start-question]", `${say("nav.start.question")}\n${say("nav.start.refused")}`);
+        await page.click("[data-pick='project']");
+        await page.click("[data-drop-choice='atlas']");
+      },
+    },
+    {
+      name: "start-pictures", query: "rail=many", shows: "[data-nav-window='new-agent'] [data-tile='2'] img", window: "[data-nav-window='new-agent']",
+      act: async (page) => {
+        await openStart(page);
+        await page.locator("[data-start-question]").evaluate(async (field) => {
+          const held = new DataTransfer();
+          for (const [name, width, height] of [["wide.png", 640, 360], ["tall.png", 300, 520]] as const) {
+            const canvas = Object.assign(document.createElement("canvas"), { width, height }), draw = canvas.getContext("2d")!;
+            draw.fillStyle = "#5b7fb5"; draw.fillRect(0, 0, width, height); draw.fillStyle = "#e9c46a"; draw.fillRect(width / 4, height / 4, width / 2, height / 2);
+            held.items.add(new File([await new Promise<Blob>((done) => canvas.toBlob((blob) => done(blob!)))], name, { type: "image/png" }));
+          }
+          field.dispatchEvent(new ClipboardEvent("paste", { clipboardData: held, bubbles: true, cancelable: true }));
+        });
+        await page.waitForSelector("[data-tile='2'] img:not([data-reading])");
+      },
+      check: async (page) => page.locator("[data-nav-window='new-agent'] [data-clear-all]").evaluate((button) => {
+        const style = getComputedStyle(button);
+        return style.borderTopWidth === "0px" && button.getBoundingClientRect().height >= 28 ? [] : ["the tray's control is drawn without the field's rules"];
+      }),
+    },
+  ];
+
+  /* The Overview, in every scene of the approved prototype and in what the prototype did not draw. */
+  const O = "[data-overview]";
+  const fleet = (scene = "busy") => `rail=fleet&railview=overview&railaccounts=2&load=calm&fleet=${scene}`;
+  const find = (words: string | ((say: Say, lang: Lang) => string)) => async (page: Page, say: Say) => {
+    const lang = await page.evaluate(() => localStorage.getItem("llv_lang")) as Lang;
+    await page.fill("[data-overview-search]", typeof words === "string" ? words : words(say, lang));
+    await page.waitForTimeout(650);
+  };
+  const unfold = async (page: Page) => { await page.click("[data-stopped-fold]"); await page.waitForSelector("[data-column='stopped'] [data-card]"); await page.mouse.move(700, 880); };
+  /** The column's numbers, the sidebar's rows and the cards say one thing. */
+  const agree = async (page: Page) => page.evaluate(() => {
+    const count = (selector: string) => Number(document.querySelector(selector)?.textContent?.match(/\d+/)?.[0] ?? 0);
+    const rows = [...document.querySelectorAll("nav [data-rail-live]")];
+    const working = rows.reduce((sum, row) => sum + Number(row.textContent!.match(/\d+/)?.[0] ?? 0), 0);
+    const live = count("[data-column='live'] [data-column-count] [aria-hidden]"), forms = count("[data-column='form'] [data-column-count] [aria-hidden]"), told = count("[data-rail-legatus] [data-rail-count]");
+    const wrong: string[] = [];
+    if (live !== working) wrong.push(`${live} agents in the column, ${working} in the sidebar`);
+    if (forms !== told) wrong.push(`${forms} forms in the column, ${told} beside Legatus`);
+    if (document.querySelectorAll("[data-column='form'] [data-card]").length !== forms) wrong.push(`${forms} forms and another number of cards`);
+    return wrong;
+  });
+  const OVERVIEW_STATES: readonly State[] = ([
+    { name: "overview", narrow: true, query: fleet(), shows: "[data-column='live'] [data-card]", check: async (page) => [...await agree(page), ...(await page.locator("[data-column='live'] [data-card]").count() === 14 ? [] : ["the prototype's 14 cards are not all drawn"]), ...((await rows(page)).slice(0, 2).join(" ") === "harbor bramble" ? [] : ["the projects that ask are not in the order of latest work"])] },
+    { name: "overview-empty-column", query: fleet("empty-column"), shows: "[data-column='form'] [data-column-empty]", check: async (page) => {
+      /* The latest work on top, as the ages of the cards beside the list say. */
+      const listed = (await rows(page)).slice(0, 7).join(" ");
+      return [...await agree(page), ...(listed === "parts harbor kestrel quarry bramble saffron trellis" ? [] : [`the projects stand as ${listed}`])];
+    } },
+    { name: "overview-nobody", query: fleet("idle"), shows: "[data-overview-empty] [data-column='stopped']" },
+    { name: "overview-stopped", narrow: true, query: fleet(), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-card-dot", query: fleet(), shows: HINT, act: async (page) => { await page.hover("[data-card='task:fleet-photos'] [data-hint]"); await page.waitForSelector(HINT); }, check: async (page) => { const text = await page.locator(HINT).innerText(); return text.includes("photo-thumbnails") ? [] : [`the dot does not name the copy: «${text}»`]; } },
+    { name: "overview-filter", query: fleet(), shows: "[data-drop-menu]", window: "[data-drop-menu]", act: async (page) => { await page.click("[data-overview-filter]"); await page.waitForSelector("[data-drop-menu]"); } },
+    { name: "overview-filtered", query: fleet(), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.click("[data-overview-filter]"); await page.click("[data-drop-choice='codex']"); }, check: async (page, say) => [
+      ...(await page.locator("[data-column='live'] [data-card]").count() === 5 ? [] : ["the filter does not leave the five Codex agents"]),
+      /* Two forms wait and the filter hides them: the column may not claim there are none. */
+      ...(await page.locator("[data-column='form'] [data-column-empty]").innerText() === say("overview.noMatch") ? [] : ["a column emptied by the filter says there is no work"]),
+    ] },
+    { name: "overview-hidden", query: fleet(), hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 880); } },
+    { name: "overview-found", query: fleet(), shows: "[data-overview-found]", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-found-tasks", query: fleet(), shows: "[data-found^='task:']", window: "[data-overview-found]", act: find((_, lang) => (lang === "uk" ? "відповід" : "answers")), check: async (page) => page.evaluate(() => {
+      const list = document.querySelector("[data-overview-found]")!.getBoundingClientRect();
+      return [...document.querySelectorAll("[data-overview-empty] :is(h2, p)")].filter((line) => line.getBoundingClientRect().right > list.left - 4).map((line) => `the list covers «${line.textContent}»`);
+    }) },
+    { name: "overview-found-nothing", query: fleet(), shows: "[data-overview-empty]", act: find("zzz") },
+    { name: "overview-found-error", query: `${fleet()}&found=error`, shows: "[data-found='retry']", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-crowd", query: fleet("crowd"), shows: "[data-below]", check: agree },
+    { name: "overview-crowd-end", query: fleet("crowd"), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.locator("[data-column='live'] [data-whole-rows]").evaluate((list) => list.scrollTo(0, list.scrollHeight)); await page.waitForTimeout(400); }, check: async (page, say) => {
+      const between = await page.locator("[data-card='task:fleet-between']").innerText();
+      return between.includes(say("overview.next", { role: say("roleCopy.reviewer.name") })) ? [] : [`the card between two agents says «${between}»`];
+    } },
+    { name: "overview-crowd-stopped", narrow: true, query: fleet("crowd"), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-keyboard", query: fleet(), shows: "[data-card-title]:focus-visible", act: async (page) => {
+      await page.locator("[data-overview-filter]").focus();
+      await page.keyboard.press("Tab");
+      for (const key of ["ArrowRight", "ArrowDown", "ArrowDown"]) await page.keyboard.press(key);
+    } },
+    { name: "overview-forty", query: fleet("forty"), shows: "[data-rail-search]", check: agree },
+    { name: "overview-forty-found", query: fleet("forty"), shows: "[data-rail-found]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("co"); await page.waitForSelector("[data-rail-found]"); } },
+    { name: "overview-forty-nothing", query: fleet("forty"), shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    { name: "overview-project", query: "rail=fleet&railaccounts=2&load=calm", shows: "[data-kanban-board]" },
+    { name: "overview-loading", query: "rail=few&railview=overview&railstate=loading", bare: true, shows: "[data-overview-skeleton]" },
+    { name: "overview-unreachable", query: "rail=few&railview=overview&railstate=unreachable", bare: true, shows: "[data-overview-bar]" },
+  ] satisfies State[]).map((state) => ({ ...state, overview: state.name !== "overview-project" }));
+
+  /** What only the Overview promises: cards that keep apart, words that can be read, a bar of one line. */
+  const auditOverview = (page: Page) => page.evaluate((root) => {
+    const problems: string[] = [];
+    const page = document.querySelector<HTMLElement>(root);
+    if (!page) return problems;
+    const cards = [...page.querySelectorAll<HTMLElement>("article[data-card]")].map((card) => ({ id: card.dataset.card!, box: card.getBoundingClientRect() }));
+    for (const [at, one] of cards.entries()) for (const other of cards.slice(at + 1)) {
+      if (one.box.left < other.box.right + 4 && other.box.left < one.box.right + 4 && one.box.top < other.box.bottom + 4 && other.box.top < one.box.bottom + 4) problems.push(`${one.id} touches ${other.id}`);
+    }
+    for (const card of page.querySelectorAll<HTMLElement>("article[data-card]")) {
+      if (card.querySelector("[data-state-dot='live']") && !card.querySelector("[data-card-agent]")) problems.push(`${card.dataset.card} has the dot of work and no agent`);
+    }
+    const bar = page.querySelector<HTMLElement>("[data-overview-bar]")!;
+    if (Math.round(bar.getBoundingClientRect().height) !== 48) problems.push(`the bar is ${bar.getBoundingClientRect().height} px high`);
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (color: string) => { paint.clearRect(0, 0, 1, 1); paint.fillStyle = color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data]; };
+    const light = ([r, g, b]: number[]) => { const [x, y, z] = [r!, g!, b!].map((value) => { const part = value / 255; return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+    const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+    const read = new Set<Element>();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement!;
+      if (read.has(owner) || !node.textContent?.trim() || owner.closest(".sr-only, svg")) continue;
+      read.add(owner);
+      let back = [255, 255, 255, 255];
+      for (let box: Element | null = owner; box; box = box.parentElement) { const color = rgba(getComputedStyle(box).backgroundColor); if (color[3]! > 250) { back = color; break; } }
+      const [one, two] = [light(rgba(getComputedStyle(owner).color)), light(back)].sort((a, b) => b - a) as [number, number];
+      const contrast = (one + 0.05) / (two + 0.05);
+      if (contrast < 4.5) problems.push(`«${node.textContent.trim().slice(0, 40)}» has a contrast of ${contrast.toFixed(2)}`);
+    }
+    return [...new Set(problems)];
+  }, O);
+
+  /** Reads one frame: what is cut, which rows are halved, what a popover stands on. */
+  const audit = (page: Page, roots: string[], clear: string | null, among: string) => page.evaluate(({ roots, clear, among }) => {
+    const problems: string[] = [];
+    const words = (root: Element) => {
+      const found: { text: string; boxes: DOMRect[]; owner: Element }[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const owner = node.parentElement!;
+        if (!node.textContent?.trim() || owner.closest(".sr-only, style, script") || !owner.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const boxes = [...range.getClientRects()].filter((box) => box.width > 0.5 && box.height > 0.5);
+        if (boxes.length) found.push({ text: node.textContent.trim().slice(0, 60), boxes, owner });
+      }
+      return found;
+    };
+    /* What every box that clips or scrolls leaves of the element. */
+    const clipOf = (owner: Element) => {
+      const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+      for (let box: Element | null = owner; box && box !== document.body; box = box.parentElement) {
+        const style = getComputedStyle(box);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const edge = box.getBoundingClientRect();
+        clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right);
+        clip.top = Math.max(clip.top, edge.top); clip.bottom = Math.min(clip.bottom, edge.bottom);
+      }
+      return clip;
+    };
+    for (const selector of roots) for (const root of document.querySelectorAll(selector)) for (const { text, boxes, owner } of words(root)) {
+      /* The sessions under the cleanup window's head are the phone's list too, and scroll by the pixel. */
+      if (owner.closest("[data-resources-panel]") && !owner.closest("[data-system-warnings]")) continue;
+      /* The reason an amount is missing takes what the account's name leaves; the line's tooltip says it whole. */
+      const note = owner.closest<HTMLElement>("[data-account-note]");
+      if (note?.closest<HTMLElement>("[title]")?.title.includes(note.textContent ?? "")) continue;
+      const clip = clipOf(owner);
+      for (const box of boxes) {
+        const away = box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1;
+        if (away) continue;
+        if (box.left < clip.left - 1 || box.right > clip.right + 1 || box.top < clip.top - 1.5 || box.bottom > clip.bottom + 1.5) problems.push(`«${text}» is cut in ${selector}`);
+      }
+    }
+    for (const list of document.querySelectorAll<HTMLElement>("[data-whole-rows]")) {
+      const edge = list.getBoundingClientRect();
+      const listed = [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => ({ box: row.getBoundingClientRect(), counted: row.dataset.counted !== undefined }));
+      const half = listed.filter(({ box }) => box.top < edge.bottom - 1 && box.bottom > edge.bottom + 1 || box.top < edge.top - 1 && box.bottom > edge.top + 1);
+      if (half.length) problems.push(`${half.length} rows of a list show by half`);
+      const last = listed.at(-1);
+      const tallest = Math.max(...listed.map(({ box }) => box.height));
+      if (list.scrollTop > 0 && last && edge.bottom - last.box.bottom > tallest + 8) problems.push(`a list scrolled to its end leaves ${Math.round(edge.bottom - last.box.bottom)} px empty`);
+      const hidden = listed.filter(({ box, counted }) => counted && box.top >= edge.bottom - 1).length;
+      const said = Number(/\d+/.exec(list.parentElement?.querySelector("[data-below]")?.textContent ?? "0")?.[0] ?? 0);
+      if (hidden !== said) problems.push(`the line under a list says ${said} more, ${hidden} are hidden`);
+    }
+    if (clear) {
+      const panel = [...document.querySelectorAll<HTMLElement>(clear)].at(-1)!;
+      const own = panel.getBoundingClientRect();
+      if (own.left < 0 || own.top < 0 || own.right > innerWidth || own.bottom > innerHeight) problems.push(`${clear} leaves the window`);
+      for (const { text, boxes, owner } of words(document.querySelector(among)!)) {
+        if (panel.contains(owner)) continue;
+        const clip = clipOf(owner);
+        for (const box of boxes) {
+          if (box.bottom <= clip.top || box.top >= clip.bottom) continue;
+          if (box.right > own.left - 4 && box.left < own.right + 4 && box.bottom > own.top - 4 && box.top < own.bottom + 4) { problems.push(`${clear} stands on «${text}»`); break; }
+        }
+      }
+    }
+    if (document.documentElement.scrollHeight > innerHeight + 1 || document.documentElement.scrollWidth > innerWidth + 1) problems.push("the page scrolls");
+    const rail = document.querySelector<HTMLElement>("aside[data-project-rail]");
+    const system = rail?.querySelector<HTMLElement>("[data-system]");
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    for (const mark of system?.querySelectorAll("[data-system-line] [data-engine-mark]") ?? []) {
+      const { color, backgroundColor } = getComputedStyle(mark);
+      for (const ink of [color, backgroundColor]) {
+        paint.clearRect(0, 0, 1, 1); paint.fillStyle = ink; paint.fillRect(0, 0, 1, 1);
+        const [red, green, blue, alpha] = [...paint.getImageData(0, 0, 1, 1).data] as [number, number, number, number];
+        if (alpha > 0 && green > Math.max(red, blue) + 20) problems.push(`the mark of «${mark.closest("[data-system-line]")!.textContent}» is green`);
+      }
+    }
+    return {
+      problems: [...new Set(problems)],
+      rail: rail ? {
+        width: Math.round(rail.getBoundingClientRect().width),
+        listHeight: Math.round(rail.querySelector("nav")!.getBoundingClientRect().height),
+        systemHeight: Math.round(system?.getBoundingClientRect().height ?? 0),
+        rows: rail.querySelectorAll("nav [data-rail-row]").length,
+      } : null,
+      main: Math.round(document.querySelector("main")?.getBoundingClientRect().width ?? 0),
+    };
+  }, { roots, clear, among });
+
+  const shootAll = async (states: readonly State[], record: string) => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-sidebar-")));
-    /* The design lane's readings of the replaced sidebar, by frame. */
-    const before = new Map<string, { rail: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number }; main: { width: number } }>();
-    try {
-      const recorded = JSON.parse(fs.readFileSync(path.resolve("evidence/sidebar-redesign/measurements.json"), "utf8")) as { readings: { frame: string; variant: number; rail: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number }; main: { width: number } }[] };
-      for (const reading of recorded.readings) if (reading.variant === 0) before.set(reading.frame, reading);
-    } catch { /* a checkout without the design lane's readings compares nothing */ }
-    /* The browser runs as a server of its own so its process id is on record and the run can prove it gone. */
-    const identities: ProcessIdentity[] = [];
-    const launch = async () => {
-      const browserServer = await chromium.launchServer(LAUNCH);
-      identities.push(captureProcessIdentity(browserServer.process().pid!));
-      fs.writeFileSync(path.join(OUT, "browser.pid"), `${identities.map(identity => identity.pid).join("\n")}\n`);
-      return { browserServer, browser: await chromium.connect(browserServer.wsEndpoint()) };
-    };
-    let running = await launch();
-    const readings: Reading[] = [];
+    const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
+    const readings: Record<string, unknown>[] = [];
     try {
-      const jobs: { state: State; size: (typeof SIZES)[number]; scheme: Scheme; lang: "en" | "uk"; frame: string }[] = [];
-      for (const state of STATES) for (const size of SIZES) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        if (!state.everywhere && !(size.width === 1440 && (scheme === "light" || state.dark) && langsOf(state).includes(lang))) continue;
-        const frame = `built-${state.name}-${size.width}x${size.height}-${scheme}-${lang}`;
-        if (!ONLY || ONLY.test(frame)) jobs.push({ state, size, scheme, lang, frame });
-      }
-      let relaunch: Promise<void> | null = null;
+      const jobs = states.flatMap((state) => [...SIZES, ...(state.narrow ? [NARROW] : [])].flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
+        state, size, scheme, lang, frame: `${state.name}-${size.width}-${scheme}-${lang}`,
+      }))))).filter(({ frame }) => !ONLY || ONLY.test(frame));
       const shoot = async ({ state, size, scheme, lang, frame }: (typeof jobs)[number]) => {
-        if (!running.browser.isConnected()) {
-          relaunch ??= (async () => {
-            await running.browserServer.close().catch(() => {});
-            running = await launch();
-            relaunch = null;
-          })();
-          await relaunch;
-        }
-        const context = await running.browser.newContext({ viewport: size, colorScheme: scheme, reducedMotion: "reduce" });
-        await context.addInitScript(({ lang, folded, detail }) => {
-          try {
-            localStorage.setItem("llv_lang", lang);
-            localStorage.setItem("llv:rail-footer:v1", folded ? "folded" : "open");
-            localStorage.setItem("llv:rail-footer-detail:v1", detail ? "full" : "line");
-          } catch { /* the page then renders its defaults */ }
-        }, { lang, folded: state.folded === true, detail: state.detail === true });
-        const page = await context.newPage();
-        const pageErrors: string[] = [];
-        page.on("pageerror", (error) => pageErrors.push(error.message));
+        const say: Say = (key, params) => translate(lang as Lang, key, params);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${state.query.startsWith("scenario") ? "" : "scenario=tier-limits&"}${state.query}`, size, scheme, lang, "reduce");
+        const fail = (text: string) => failures.push(`${frame}: ${text}`);
         try {
-          await page.goto(`${server.base}?scenario=tier-limits&${state.query}`);
-          await page.waitForSelector("aside[data-project-rail]", { timeout: 20_000 });
-          /* A list that never loads or cannot be reached has no board to wait for. */
-          if (!state.bare) await page.waitForSelector("main", { timeout: 20_000 });
-          /* The resources probe starts 1.5 s after mount by design; an open footer is read once its blocks are drawn. */
-          if (!state.folded) await page.waitForSelector("[data-resources-footer]", { timeout: 20_000 });
-          await page.waitForSelector("[data-engine-limits]", { state: state.folded ? "detached" : "attached", timeout: 20_000 });
-          await page.waitForTimeout(state.folded ? 2_200 : state.bare ? 2_500 : 700);
-          if (state.click) {
-            const target = page.locator(state.click);
-            await (state.first ? target.first() : target.last()).click();
-            await page.waitForTimeout(600);
-          }
-          if (state.crown === "hover") {
-            await page.locator("nav [data-rail-project]").nth(2).hover();
-            await page.waitForTimeout(400);
-          }
-          if (state.crown === "focus") {
-            /* The keyboard alone: Tab from the filter until a row's crown control holds the focus. */
-            await page.locator("[data-rail-filter]").focus();
-            for (let presses = 0; presses < 40; presses += 1) {
-              await page.keyboard.press("Tab");
-              if (await page.evaluate(() => document.activeElement?.hasAttribute("data-rail-row-menu") === true)) break;
-            }
-            await page.mouse.move(size.width - 200, 400);
-            await page.waitForTimeout(400);
-          }
+          await page.waitForSelector(RAIL, { timeout: 20_000 });
+          if (!state.bare) await page.waitForSelector("nav [data-rail-project], [data-testid='rail-create-project'] span", { timeout: 20_000 });
+          await page.waitForSelector("[data-system-readings]", { timeout: 20_000 });
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          await page.waitForTimeout(400);
+          await state.act?.(page, say);
+          await page.waitForTimeout(350);
           await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
-          const was = before.get(`v0-${state.today ?? state.name}-${size.width}x${size.height}-${scheme}-${lang}`) ?? null;
-          const reading: Reading = {
-            frame, state: state.name, width: size.width, height: size.height, scheme, lang, ...(await readRail(page, state.shows ?? null)),
-            today: was ? { listHeight: was.rail.listHeight, footerHeight: was.rail.footerHeight, rowsInView: was.rail.rowsInView, clippedNames: was.rail.clippedNames, mainWidth: was.main.width } : null,
-            pageErrors,
-          };
-          readings.push(reading);
-          const fail = (text: string) => failures.push(`${frame}: ${text}`);
+          const { problems, rail, main } = await audit(page, [RAIL, ...(state.overview ? [O] : []), ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
+          problems.forEach(fail);
+          if (rail && rail.systemHeight > rail.listHeight) fail(`the system block is ${rail.systemHeight} px high, the project list ${rail.listHeight}`);
+          if (state.overview) (await auditOverview(page)).forEach(fail);
+          if (state.hidden ? rail : rail?.width !== 240) fail(`the sidebar is ${rail?.width ?? "absent"} px wide`);
+          const shown = await page.locator(state.shows).evaluateAll((all) => all.filter((element) => {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight + 0.5 && box.right <= innerWidth + 0.5;
+          }).length);
+          if (!shown) fail(`nothing in the window matches ${state.shows}`);
+          for (const text of await state.check?.(page, say) ?? []) fail(text);
           if (pageErrors.length) fail(pageErrors.join(" | "));
-          /* Nothing outside the sidebar moves: it keeps its width, and the board keeps the width it had beside the replaced one. */
-          if (reading.rail.width !== RAIL_WIDTH) fail(`the sidebar is ${reading.rail.width} px wide`);
-          if (reading.today && !state.bare && reading.main.width !== reading.today.mainWidth) fail(`the board is ${reading.main.width} px wide, ${reading.today.mainWidth} px beside the replaced sidebar`);
-          /* One left edge: names, labels and every line of the system block, the windows and resets behind "Windows + priority" included. */
-          for (const [what, values] of Object.entries(reading.edges)) if (values.length > 1) fail(`${what} starts at ${values.join(", ")} px`);
-          for (const what of ["text", "system"] as const) if (reading.edges[what].length === 1 && reading.edges[what][0] !== EDGE) fail(`${what} starts at ${reading.edges[what][0]} px`);
-          /* Every section says how many rows it holds: "Pinned" as "Projects" does, and the archive. */
-          for (const section of reading.sections) {
-            if (section.count === null) fail(`the section "${section.label}" carries no count`);
-            else if (section.rows !== null && section.count !== section.rows) fail(`the section "${section.label}" says ${section.count} over ${section.rows} rows`);
-          }
-          /* No label, reading or control word is cut, and no project name: the fixture's long name fits its two lines in both languages. */
-          if (reading.clipped.length) fail(`cut: ${reading.clipped.join(" | ")}`);
-          if (reading.rail.clippedNames) fail(`${reading.rail.clippedNames} project name(s) cut`);
-          for (const reason of reading.reasons) if (reason.cut && !reason.inTooltip) fail(`the reason "${reason.text}" is cut and its tooltip does not complete it`);
-          /* Behind "Windows + priority" the same reason is on the screen whole. */
-          if (state.detail && reading.reasons.some((reason) => reason.cut) && !reading.notes.some((note) => reading.reasons.some((reason) => note === reason.text))) fail("a failed read's reason is cut and no line under its account says it whole");
-          /* A bar draws the share the reading beside it names. */
-          for (const meter of reading.meters) {
-            if (meter.bar === null) continue;
-            const percent = /(\d+(?:[.,]\d+)?)\s*%/.exec(meter.value);
-            const amount = /(\d+(?:[.,]\d+)?)\s*GiB/.exec(meter.value);
-            /* The memory lines name used of total ("23 GiB / 32 GiB"). The disk line names what is free ("1.4 GiB free"), and its bar fills by the share used, as the memory bars do. */
-            const amountShare = amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null;
-            const diskLine = meter.label === "Disk" || meter.label === "Диск";
-            const named = percent ? Number(percent[1]!.replace(",", ".")) : usedShare(meter.value)
-              ?? (amountShare !== null && diskLine ? 100 - amountShare : amountShare);
-            if (named === null) fail(`the line "${meter.label}" has a bar and no reading to compare it with: "${meter.value}"`);
-            else if (Math.abs(named - meter.bar) > 2) fail(`"${meter.label} ${meter.value}" stands beside a bar drawn at ${meter.bar}%`);
-          }
-          /* An engine line shows its account whole in every state, an aged or failed reading included. */
-          for (const account of reading.accounts) if (account.cut) fail(`the engine line cuts the account "${account.name}"`);
-          /* A panel lies outside the sidebar's box by design. */
-          if (reading.rail.overflowX && !reading.panel) fail("the sidebar is wider than its box");
-          if (state.click && !state.shows && !reading.panel) fail("nothing opened");
-          if (reading.panel && !reading.panel.inside) fail("the opened panel leaves the window");
-          /* A state is read off the frame: what it is about is drawn inside the window. */
-          if (reading.shows === 0) fail(`the state shows nothing that matches ${state.shows}`);
-          if (state.name === "archive") {
-            if (reading.archive.labelLeft !== EDGE) fail(`the archive label starts at ${reading.archive.labelLeft} px`);
-            if (!reading.archive.open || reading.archive.rows !== 2) fail(`the archive is ${reading.archive.open ? "unfolded" : "folded"} with ${reading.archive.rows} of 2 rows in the frame`);
-          }
-          /* The list has the height the old footer took, and shows no fewer rows than the replaced sidebar did. */
-          if (reading.today && !state.folded && reading.rail.listHeight <= reading.today.listHeight) fail(`the list is ${reading.rail.listHeight} px, ${reading.today.listHeight} px in the replaced sidebar`);
-          if (reading.today && reading.rail.rowsInView < reading.today.rowsInView) fail(`${reading.rail.rowsInView} rows in view, ${reading.today.rowsInView} in the replaced sidebar`);
-          if (state.accounts) {
-            /* One line per account of each engine, Claude first, the active account marked once per engine; "Windows + priority" keeps one account per engine. */
-            const expected = state.detail ? 1 : state.accounts;
-            for (const engine of ["claude", "codex"]) {
-              const lines = reading.lines.filter((line) => line.engine === engine);
-              if (lines.length !== expected) fail(`${engine} draws ${lines.length} account line(s) for ${state.accounts} account(s)`);
-              if (lines.filter((line) => line.active).length !== 1) fail(`${engine} marks ${lines.filter((line) => line.active).length} lines as the active account`);
-              if (lines[0] && !lines[0].active) fail(`${engine} does not start with its active account`);
-            }
-            if (reading.lines.length && reading.lines[0]!.engine !== "claude") fail("the first account line is not Claude's");
-            /* A line with no reading says so and draws no bar; a line with one draws the bar of the share it names (the shared check above). */
-            if (!state.detail && state.accounts > 2) {
-              const empty = reading.lines.filter((line) => line.bar === null);
-              if (empty.length !== 2) fail(`${empty.length} lines without a reading, 2 expected`);
-              if (reading.lines.filter((line) => line.dimmed).length < 2) fail("the aged readings are not dimmed");
-            }
-            /* The footer stays inside the window: the page does not scroll, and the project list keeps room. */
-            if (reading.fit.pageScrolls) fail("the page scrolls");
-            if (reading.fit.footerBottom > reading.fit.windowHeight + 1) fail(`the footer ends at ${reading.fit.footerBottom} px in a window of ${reading.fit.windowHeight} px`);
-            if (reading.rail.listHeight < 120) fail(`the project list is ${reading.rail.listHeight} px high`);
-          }
-          if (state.crown) {
-            /* The control stands in the age's place: while it shows, the age of its row does not, and no mark is under it. */
-            const crown = reading.crown;
-            if (!crown) fail(`no crown control was reached by ${state.crown}`);
-            else {
-              if (crown.crownOpacity !== 1) fail(`the reached crown control is drawn at opacity ${crown.crownOpacity}`);
-              if (crown.ageText && crown.ageOpacity !== 0) fail(`the crown control stands over the age "${crown.ageText}", drawn at opacity ${crown.ageOpacity}`);
-              if (crown.overlapsMarks) fail("the crown control stands over a mark of its row");
-              if (crown.elsewhere.crowns || crown.elsewhere.ages) fail(`${crown.elsewhere.crowns} other row(s) show a crown control and ${crown.elsewhere.ages} hide their age`);
-            }
-          }
+          readings.push({ frame, rail, main });
         } catch (error) {
-          failures.push(`${frame}: ${(error as Error).message.split("\n")[0]}`);
+          fail((error as Error).message.split("\n")[0]!);
           await page.screenshot({ path: path.join(OUT, `${frame}.failed.png`) }).catch(() => {});
         } finally {
           await context.close().catch(() => {});
         }
       };
-      /* Each frame has a context of its own, so several are shot at once; the readings keep the order of the states. */
       let next = 0;
-      await Promise.all(Array.from({ length: Math.min(PARALLEL, jobs.length) }, async () => {
-        while (next < jobs.length) await shoot(jobs[next++]!);
-      }));
-      const order = new Map(jobs.map((job, index) => [job.frame, index]));
-      readings.sort((one, other) => order.get(one.frame)! - order.get(other.frame)!);
-      /* The disk warning is judged beside the same sidebar without it: what it adds, what the list keeps, and a critical volume that reads apart from a warning. */
-      for (const reading of readings) {
-        const disk = STATES.find((state) => state.name === reading.state)?.disk;
-        if (!disk) continue;
-        const fail = (text: string) => failures.push(`${reading.frame}: ${text}`);
-        const combo = (scheme: Scheme) => `${reading.width}x${reading.height}-${scheme}-${reading.lang}`;
-        /* The schemes share a geometry, and the frame without the warning is shot in the light one. */
-        const beside = readings.find((entry) => entry.frame === `built-${disk.beside}-${combo(reading.scheme)}`) ?? readings.find((entry) => entry.frame === `built-${disk.beside}-${combo("light")}`);
-        if (reading.disk.length !== 1 || reading.disk[0]!.level !== disk.level) fail(`the block draws ${JSON.stringify(reading.disk)} for one ${disk.level} volume`);
-        if (!beside) fail(`no frame of "${disk.beside}" to stand beside`);
-        else if (disk.beside === "detail") {
-          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "Windows + priority" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
-        } else if (reading.rail.footerHeight - beside.rail.footerHeight > DISK_ADDS) fail(`the warning adds ${reading.rail.footerHeight - beside.rail.footerHeight} px to a footer of ${beside.rail.footerHeight} px`);
-        if (disk.beside === "many" && reading.rail.rowsInView < DISK_ROWS) fail(`${reading.rail.rowsInView} of ${reading.rail.rows} rows in view beside the warning`);
-        const other = readings.find((entry) => entry.frame === reading.frame.replace(`disk-${disk.level}`, `disk-${disk.level === "critical" ? "warning" : "critical"}`));
-        if (other?.disk[0] && other.disk[0].color === reading.disk[0]?.color) fail(`a ${disk.level} volume is drawn in the colour of the other level, ${other.disk[0].color}`);
-      }
-      failures.sort();
+      await Promise.all(Array.from({ length: Math.min(PARALLEL, jobs.length) }, async () => { while (next < jobs.length) await shoot(jobs[next++]!); }));
+      expect(readings.length).toBe(jobs.length);
     } finally {
-      await running.browser.close().catch(() => {});
-      await running.browserServer.close().catch(() => {});
+      await browser.close();
       server.stop();
-      await Promise.all(identities.map(identity => stopFixtureIdentity(identity)));
-      const closed = identities.map(identity => `${identity.pid} closed`);
-      fs.writeFileSync(path.join(OUT, "browser.pid"), `${closed.join("\n")}\n`);
-    }
-
-    /* The footer's account lines, as drawn: one record per frame, kept whether the run was narrowed or not. */
-    const accountFrames = readings.filter((reading) => reading.state.startsWith("accounts-"));
-    if (accountFrames.length) {
-      fs.mkdirSync(path.resolve("evidence/sidebar-footer-accounts"), { recursive: true });
-      fs.writeFileSync(path.resolve("evidence/sidebar-footer-accounts/readings.json"), `${JSON.stringify({
-        driver: "src/components/kanban/kanbanBoard.browser.test.tsx",
-        block: "the compact footer: one line per account of each engine",
-        values: "invented",
-        readings: accountFrames.map(({ frame, state, scheme, lang, lines, rail, fit, panel }) => ({ frame, state, scheme, lang, rail, fit, panel, lines })),
-        failures: failures.filter((failure) => failure.includes("-accounts-")),
-      }, null, 2)}\n`);
+      fs.writeFileSync(path.join(OUT, `${record}-failures.txt`), `${failures.join("\n")}\n`);
     }
     if (!ONLY) {
-      /* The left part of a frame at full size, or the whole frame scaled; a frame of the replaced sidebar loses the design lane's strip. */
-      const picture = async (file: string, strip: number, width: number | null, scale: number) => {
-        if (!fs.existsSync(file)) return null;
-        const meta = await sharp(file).metadata();
-        const cut = { left: 0, top: strip, width: Math.min(width ?? meta.width!, meta.width!), height: meta.height! - strip };
-        const data = await sharp(file).extract(cut).resize({ width: Math.round(cut.width * scale) }).png().toBuffer();
-        const sized = await sharp(data).metadata();
-        return { picture: data, width: sized.width!, height: sized.height! };
-      };
-      const cell = async (label: string, file: string | null, strip: number, width: number | null, scale: number) => {
-        const drawn = file ? await picture(file, strip, width, scale) : null;
-        return { label: drawn ? label : `${label} (no frame)`, picture: drawn?.picture ?? null, width: drawn?.width ?? Math.round((width ?? 1440) * scale), height: drawn?.height ?? 60 };
-      };
-      const todayFile = (state: State, combo: string) => (TODAY ? path.join(TODAY, `v0-${state.today ?? state.name}-${combo}.png`) : null);
-      const pair = async (state: State, combo: string, width: number | null, scale: number) => [
-        ...(TODAY ? [await cell(`today · ${state.name}`, todayFile(state, combo), TODAY_STRIP, width, scale)] : []),
-        await cell(`built · ${state.name}`, path.join(OUT, `built-${state.name}-${combo}.png`), 0, width, scale),
-      ];
-      const everywhere = STATES.filter((state) => state.everywhere);
-      const perRow = TODAY ? 8 : 4;
-      /* Every state as "today | built", the sidebars alone at full size: one sheet per size, scheme and language. */
-      for (const size of SIZES) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        const combo = `${size.width}x${size.height}-${scheme}-${lang}`;
-        const cells = [];
-        for (const state of everywhere) cells.push(...(await pair(state, combo, CROP, 1)));
-        await sheet(path.join(OUT, `sheet-compare-${combo}.png`), perRow, cells);
-      }
-      /* Whole frames, so what is outside the sidebar can be compared too. */
-      for (const lang of ["en", "uk"] as const) {
-        const whole = [];
-        for (const size of SIZES) for (const state of everywhere.filter((entry) => entry.name === "few" || entry.name === "selected" || entry.name === "many")) whole.push(...(await pair(state, `${size.width}x${size.height}-light-${lang}`, null, 0.5)));
-        await sheet(path.join(OUT, `sheet-compare-whole-light-${lang}.png`), TODAY ? 2 : 3, whole);
-      }
-      /* The states behind "every function is kept": the left part of each frame at full size. */
-      const kept = [];
-      for (const state of STATES.filter((entry) => !entry.everywhere)) for (const lang of langsOf(state)) kept.push(await cell(`built · ${state.name} · ${lang}`, path.join(OUT, `built-${state.name}-1440x900-light-${lang}.png`), 0, 760, 1));
-      await sheet(path.join(OUT, "sheet-built-states.png"), 4, kept);
-      /* The disk warning beside the same sidebar without it: the sidebars alone, per scheme and language. */
-      for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        const combo = `1440x900-${scheme}-${lang}`;
-        const cells = [];
-        for (const name of ["selected", "disk-critical", "disk-warning", "many", "disk-critical-many", "disk-warning-many", "disk-critical-detail", "disk-warning-detail"]) cells.push(await cell(`built · ${name}`, path.join(OUT, `built-${name}-${combo}.png`), 0, CROP, 1));
-        await sheet(path.join(OUT, `sheet-disk-${combo}.png`), 8, cells);
-      }
-      fs.writeFileSync(path.resolve("evidence/sidebar-redesign/built.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "the left sidebar: one tidy panel with a compact system block", readings, failures }, null, 2)}\n`);
+      readings.sort((one, other) => String(one.frame).localeCompare(String(other.frame)));
+      fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
+      fs.writeFileSync(`evidence/navigation-rewrite/${record}.json`, `${JSON.stringify({ values: "invented", readings, failures }, null, 1)}\n`);
     }
-    if (failures.length) throw new Error(failures.join("\n"));
     expect(failures).toEqual([]);
-  }, 3_600_000);
+  };
+
+  browserTest("every state of the sidebar fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(STATES, "sidebar"), 1_800_000);
+  /* docs/design/needs-attention.md §6: an agent's request is a notice, and only
+     the operator's press moves the screen. The press ends on what is drawn —
+     the parent card holding the conversation, its words in the window — and
+     Back ends on the screen it left. */
+  browserTest("request_attention opens the agent's conversation in its card, and Back returns to the screen it left", async () => {
+    type Ask = { evidence: { presence: Array<{ mode: string; focusedPath: string | null }>; askEvents: string[]; raiseAsk(path: string, reason: string, origin?: string): void } };
+    const out = path.join(OUT, "attention");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-")));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const TARGET = "/repo/fleet-stock.jsonl";
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const name = `${width}-${scheme}-${lang}`;
+        const fail = (text: string) => failures.push(`${name}: ${text}`);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        /** What the screen shows: the page, the conversations open on it, and what presence tells `operator_snapshot`. */
+        const where = () => page.evaluate(() => {
+          const posts = (window as unknown as Ask).evidence.presence;
+          const focused = posts[posts.length - 1]?.focusedPath ?? null;
+          const readers = [...document.querySelectorAll<HTMLElement>("[data-kanban-reader]")].filter((reader) => reader.getClientRects().length).map((reader) => reader.dataset.kanbanReader);
+          return { overview: Boolean(document.querySelector("[data-overview]")), legatus: Boolean(document.querySelector("[data-legatus-screen]")), project: document.querySelector("[data-rail-project][aria-current]")?.getAttribute("data-rail-project") ?? null, readers, focused, hash: location.hash };
+        });
+        type Where = Awaited<ReturnType<typeof where>>;
+        const reach = async (wanted: (now: Where) => boolean, what: string) => {
+          const until = Date.now() + 12_000;
+          for (;;) {
+            const now = await where();
+            if (wanted(now)) return now;
+            if (Date.now() > until) { fail(`${what}: ${JSON.stringify(now)}`); await page.screenshot({ path: path.join(out, `${name}-failed.png`) }); return now; }
+            await page.waitForTimeout(100);
+          }
+        };
+        const same = (one: Where, other: Where) => one.overview === other.overview && one.legatus === other.legatus && one.project === other.project && one.focused === other.focused;
+        const shown = (now: Where) => now.focused === TARGET && now.readers.includes("conversation_fleet-stock");
+        /** The conversation as it is drawn: the card's agent window, whose list names the card, wholly on the page, its words under the pointer. */
+        const readable = () => page.evaluate(() => {
+          const reader = [...document.querySelectorAll<HTMLElement>('[data-kanban-reader="conversation_fleet-stock"]')].find((entry) => entry.getClientRects().length);
+          if (!reader) return "no conversation is drawn";
+          const list = document.querySelector<HTMLElement>("[data-agent-window]");
+          if (!list || !/Залишки на складі не збігаються|Stock counts differ/.test(list.innerText)) return "the window does not name the card";
+          const box = reader.getBoundingClientRect();
+          if (box.left < -1 || box.top < -1 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) return `it reaches past the window: ${JSON.stringify(box)}`;
+          const words = [...reader.querySelectorAll<HTMLElement>("*")].filter((entry) => entry.getBoundingClientRect().height > 8 && getComputedStyle(entry).visibility === "visible" && /Перша половина готова|The first half is done/.test(entry.textContent ?? "")).at(-1);
+          if (!words) return "its last answer is not drawn";
+          const line = words.getBoundingClientRect();
+          const hit = document.elementFromPoint(line.left + Math.min(20, line.width / 2), line.top + line.height / 2);
+          if (!hit || !(words.contains(hit) || hit.contains(words))) return `its last answer is covered by ${hit?.className}`;
+          return parseFloat(getComputedStyle(words).fontSize) >= 12 ? null : "its words are under 12 px";
+        });
+        const raise = (origin?: string) => page.evaluate(([target, reason, from]) => (window as unknown as Ask).evidence.raiseAsk(target!, reason!, from), [TARGET, lang === "uk" ? "Прайси імпортуються, перегляньте перші рядки" : "The import works, please look at the first rows", origin] as const);
+        /* From four screens: the Overview, Legatus's, another project with a conversation open, and the same project with another card open. */
+        const leaveFrom: Array<[string, (now: Where) => boolean, () => Promise<void>]> = [
+          ["overview", (now) => now.overview, async () => {}],
+          ["legatus", (now) => now.legatus, async () => { await page.click("[data-rail-legatus]"); }],
+          ["other-project", (now) => now.focused === "/repo/fleet-webhook.jsonl", async () => { await page.click('[data-rail-project="harbor"]'); await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click(); }],
+          ["same-project", (now) => now.focused === "/repo/fleet-prices.jsonl", async () => { await page.keyboard.press("Escape"); await page.click('[data-rail-project="parts"]'); await page.locator('[data-id="task:fleet-prices"] [data-stage="builder"]').first().click(); }],
+        ];
+        try {
+          await page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          for (const [from, there, stand] of leaveFrom) {
+            await stand();
+            const before = await reach(there, `${from}: the screen to leave`);
+            await page.waitForTimeout(500);
+            await raise();
+            const notice = page.locator('[data-sound-caption="your-move"]:not([data-leaving])').last();
+            await notice.waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            if (!same(await where(), before)) fail(`${from}: the request moved the screen to ${JSON.stringify(await where())}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-1-asked.png`) });
+            await notice.click();
+            const opened = await reach(shown, `${from}: the press did not open the conversation`);
+            await page.waitForTimeout(600);
+            const problem = await readable();
+            if (problem) fail(`${from}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-2-opened.png`) });
+            await page.goBack();
+            const after = await reach((now) => same(now, before), `${from}: Back did not return to ${JSON.stringify(before)}`);
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-3-back.png`) });
+            readings[`${name}-${from}`] = { before, opened, after };
+          }
+          /* The operator's own command follows at once and leaves its own way back. */
+          await page.goto("about:blank");
+          await page.goto(home);
+          await page.waitForSelector("[data-overview-board] [data-card='task:fleet-stock']");
+          const before = await reach((now) => now.overview, "command: the Overview");
+          await raise("operator");
+          const opened = await reach(shown, "command: the screen did not follow");
+          const chip = page.locator("[data-agent-window] [data-testid='attention-return']");
+          await chip.waitFor({ timeout: 10_000 });
+          await page.waitForTimeout(600);
+          const problem = await readable();
+          if (problem) fail(`command: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${name}-command-opened.png`) });
+          await chip.click();
+          const after = await reach((now) => same(now, before), "command: the way back did not return");
+          readings[`${name}-command`] = { before, opened, after, events: await page.evaluate(() => (window as unknown as Ask).evidence.askEvents) };
+          if (pageErrors.length) fail(pageErrors.join(" | "));
+        } catch (error) {
+          fail((error as Error).message.split("\n").slice(0, 3).join(" "));
+          await page.screenshot({ path: path.join(out, `${name}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  /* docs/design/navigation-rewrite/README.md, «Dropped and moved functions»:
+     each row that moved is pressed where it now lives, and what it did before
+     is read back from the page. */
+  browserTest("every function the redesign moved works in its new place", async () => {
+    const out = path.join(OUT, "moved");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-moved-")));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const tried: string[] = [];
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const say: Say = (key, params) => translate(lang as Lang, key, params);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        page.setDefaultTimeout(8_000);
+        const start = async () => { await page.goto("about:blank"); await page.goto(home); await see("[data-overview-board]"); };
+        const see = (selector: string) => page.locator(selector).first().waitFor({ state: "visible" });
+        const gone = (selector: string) => page.locator(selector).first().waitFor({ state: "detached" });
+        const overview = async () => { await page.click("[data-rail-overview]"); await see("[data-overview-board]"); };
+        const search = async (words: string) => { await page.keyboard.press("/"); await page.waitForSelector("[data-overview-search]:focus"); await page.fill("[data-overview-search]", words); await page.waitForTimeout(650); };
+        const openProject = () => page.locator("nav [data-rail-project][aria-current='page']").getAttribute("data-rail-project");
+        const expectProject = async (project: string) => { await page.waitForSelector(`nav [data-rail-project='${project}'][aria-current='page']`); await see("[data-kanban-board]"); };
+        const steps: Array<[string, () => Promise<void>]> = [
+          ["S2 hide and restore by B", async () => { await page.keyboard.press("b"); await see("[data-rail-restore]"); await page.keyboard.press("b"); await see("nav [data-rail-project]"); }],
+          ["S4 the list's search opens a project", async () => {
+            /* The list fits the taller window, which has no magnifier. */
+            if (!await page.locator("[data-rail-search]").count()) { if (height < 900) throw new Error("the list does not fit and has no search"); return; }
+            await page.click("[data-rail-search]");
+            await page.keyboard.type("loom");
+            await page.waitForSelector("[data-rail-found='loom'][aria-selected='true']");
+            await page.keyboard.press("Enter");
+            await expectProject("loom");
+            await overview();
+          }],
+          ["S5 a new project from the folder control", async () => { await page.click("[data-testid='rail-create-project']"); await see("[data-create-project-form] input"); await page.keyboard.press("Escape"); await gone("[data-nav-window='new-project']"); }],
+          ["S11 the dot's popover names the questions", async () => {
+            await page.hover(dot("harbor"));
+            await see(HINT);
+            const text = await page.locator(HINT).innerText();
+            if (!/^1 (форма|form) .*3 (агенти|agents)/.test(text)) throw new Error(`it says «${text}»`);
+            await page.mouse.move(width / 2, height - 10);
+          }],
+          ["S12, S13 the row's menu archives, the filter's Archive restores", async () => {
+            /* A scroll closes an open menu, so the row is brought into view first. */
+            await page.locator("[data-rail-project='pebble']").scrollIntoViewIfNeeded();
+            await page.waitForTimeout(400);
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='archive']");
+            await page.click("[data-row-menu-confirm='archive']");
+            await gone("nav [data-rail-project='pebble']");
+            await page.click("[data-rail-filter]");
+            await page.getByRole("menuitemradio", { name: say("nav.archive") }).click();
+            await see("[data-rail-archived] [data-rail-project='pebble']");
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='unarchive']");
+            /* Its last project restored, the archive gives way to the whole list. */
+            await gone("[data-rail-archived]");
+            await see("nav [data-rail-project='pebble']");
+          }],
+          ["S16 the readings open the cleanup window", async () => { await page.click("[data-system-readings]"); await see("[data-resources-panel]"); await page.keyboard.press("Escape"); await gone("[data-resources-panel]"); }],
+          ["S17, S18 an account's line opens its chart by its value and the accounts by its name, and the chart from there", async () => {
+            await page.locator("[data-account-chart-open]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
+            await page.locator("[data-account-open]").first().click();
+            await see("[data-engine-panel='claude'] [role='dialog']");
+            await page.locator("[data-account-open-chart]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
+            if (await page.locator("[data-engine-panel='claude']").count()) { await page.keyboard.press("Escape"); await gone("[data-engine-panel='claude'] [role='dialog']"); }
+          }],
+          ["S19 Telegram in the settings", async () => { await page.click("[data-rail-menu]"); await page.click("[data-rail-menu-settings]"); await see("[data-settings-window]"); await page.click("[data-settings-section-row='telegram']"); await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click(); await see("[data-telegram-account-page]"); await start(); }],
+          ["O2 the one field finds a message", async () => { await search("api"); await page.locator("[data-found^='message:']").first().click(); await page.waitForFunction(() => location.hash.startsWith("#f=")); await start(); }],
+          ["O2 and every message with the words", async () => {
+            await search("api");
+            await page.click("[data-found='all-messages']");
+            await see("[data-global-search]");
+            if (await page.inputValue("[data-search-input]") !== "api") throw new Error("the search window lost the words");
+            await page.keyboard.press("Escape");
+            await gone("[data-global-search]");
+          }],
+          ["O5 the one field finds a project and a task", async () => {
+            await overview();
+            await search("api");
+            await page.keyboard.press("Enter");
+            await expectProject("harbor");
+            await overview();
+            await search(lang === "uk" ? "стислі відповіді" : "compressed answers");
+            await page.locator("[data-found^='task:']").first().click();
+            await expectProject("harbor");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-h4']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            await overview();
+          }],
+          ["O6 the filter by agent and by stopped work", async () => {
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='codex']");
+            await page.waitForFunction(() => document.querySelectorAll("[data-column='live'] [data-card]").length === 5);
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='all']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await gone("[data-column='stopped']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await see("[data-column='stopped']");
+          }],
+          ["O7, O8, O11 a card opens on its project's board, which has the rest", async () => {
+            await page.click("[data-card='task:fleet-typos'] [data-card-title]");
+            await expectProject("parts");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-typos']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            for (const status of ["inbox", "done"]) if (!await page.locator(`.column[data-status='${status}'] .card`).count()) throw new Error(`the board has no ${status} card`);
+            if (!await page.locator("[data-id='task:fleet-typos'] [data-rename]").count()) throw new Error("the card has no rename");
+            await overview();
+          }],
+          ["O1 a stop leads to its board", async () => { await page.click("[data-stopped-fold]"); await page.click("[data-column='stopped'] [data-card='task:fleet-pdf']"); await expectProject("loom"); await overview(); }],
+          ["O4 the questions stand on Legatus's row", async () => { await page.click("[data-rail-legatus]"); await see("[data-legatus-screen]"); await overview(); }],
+          ["O16, S8 New agent starts work from the Overview", async () => {
+            await page.click("[data-rail-new-agent]");
+            await see("[data-nav-window='new-agent']");
+            await page.waitForSelector("[data-start-question]:focus");
+            await page.keyboard.type("Why is the stock wrong?");
+            await page.waitForSelector("[data-start-agent]:not([disabled])");
+            await page.keyboard.press("Escape");
+            await gone("[data-nav-window='new-agent']");
+          }],
+        ];
+        await see("[data-overview-board]");
+        await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+        for (const [step, act] of steps) {
+          try {
+            await act();
+            tried.push(`${width}-${scheme}-${lang}: ${step}`);
+          } catch (error) {
+            failures.push(`${width}-${scheme}-${lang}: ${step}: ${(error as Error).message.split("\n").slice(0, 3).join(" ")} (in ${await openProject().catch(() => null) ?? "the Overview"})`);
+            await page.screenshot({ path: path.join(out, `${width}-${step.split(" ")[0]!.replace(",", "")}.png`) });
+            await start().catch(() => {});
+          }
+        }
+        if (pageErrors.length) failures.push(`${width}: ${pageErrors.join(" | ")}`);
+        await context.close();
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "tried.json"), `${JSON.stringify({ tried: tried.sort(), failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("every state of the Overview fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(OVERVIEW_STATES, "overview"), 1_800_000);
 });
 
 describe("disk warning destinations", () => {
@@ -38780,7 +39086,7 @@ describe("disk warning destinations", () => {
       for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
         for (const lang of ["en", "uk"] as const)
           for (const scheme of ["light", "dark"] as const) {
-            const { context, page, pageErrors } = await openFixture(browser, size.width < 640 ? server.base : `${server.base}?scenario=issue1820-quiet`, size, scheme, lang, "reduce", size.width < 640);
+            const { context, page, pageErrors } = await openFixture(browser, server.base, size, scheme, lang, "reduce", size.width < 640);
             try {
               try { await page.waitForSelector(size.width < 640 ? "[data-phone-kanban]" : "[data-kanban-board]"); }
               catch (error) {
@@ -38830,7 +39136,7 @@ describe("disk warning destinations", () => {
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
     try {
-      for (const density of ["line", "detail", "full"] as const)
+      for (const density of ["window", "full"] as const)
         for (const role of ["state", "temp", "required-temp"] as const)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
@@ -38838,16 +39144,17 @@ describe("disk warning destinations", () => {
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&disk-role=${role}`, size, scheme, lang, "reduce", density === "full");
               try {
-                await page.waitForSelector("[data-disk-pressure]");
+                /* The sidebar's readings gain a disk line while its space is short; their window prints the notice the phone's block prints. */
+                if (density === "window") {
+                  await page.locator("[data-system-readings] [data-disk-level='critical']").waitFor();
+                  expect(await page.locator("[data-system-readings]").getAttribute("title")).toContain(translate(lang, "resources.diskLow"));
+                  await openSystemWarnings(page);
+                } else await openPhoneReadings(page);
                 const notice = page.locator("[data-disk-pressure]");
-                const text = await notice.innerText();
-                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "Windows + priority" the volume's tooltip does. */
-                const waiting = translate(lang, "resources.diskWaiting");
-                if (density === "full") expect(text.includes(waiting)).toBe(role !== "temp");
-                else {
-                  expect(text.includes(translate(lang, "resources.diskWaitingShort"))).toBe(density === "line" && role !== "temp");
-                  expect(await notice.locator(`[title*="${waiting}"]`).count()).toBe(role === "temp" ? 0 : 1);
-                }
+                await notice.waitFor();
+                /* The phone's lines are drawn; the sentence is their spoken name. */
+                const words = density === "full" ? await notice.getAttribute("aria-label") ?? "" : await notice.innerText();
+                expect(words.includes(translate(lang, "resources.diskWaiting"))).toBe(role !== "temp");
                 const geometry = await notice.evaluate(element => {
                   const box = element.getBoundingClientRect();
                   return { width: box.width, right: box.right, bottom: box.bottom, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
@@ -38868,10 +39175,8 @@ describe("disk warning destinations", () => {
   }, 180_000);
 });
 
-describe("compact System disk rows", () => {
-  browserTest("filesystem rows and translated readings fit the compact footer", async () => {
-    const baseline = process.env.LLV_DISK_ROWS_BASELINE === "1";
-    const phase = baseline ? "before" : "after";
+describe("disk rows in the cleanup window", () => {
+  browserTest("one row per filesystem, with every translated reading whole", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "disk-rows");
     fs.mkdirSync(out, { recursive: true });
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "disk-rows-"));
@@ -38884,47 +39189,27 @@ describe("compact System disk rows", () => {
     try {
       expect(server.process().pid).toBeGreaterThan(0);
       for (const scenario of ["same-filesystem", "different-filesystems"] as const)
-        for (const width of [390, 900, 1440])
+        for (const width of [900, 1440])
           for (const lang of ["en", "uk"] as const)
             for (const theme of ["light", "dark"] as const) {
-              const phone = width === 390;
-              const size = { width, height: phone ? 844 : 900 };
               const { context, page, pageErrors } = await openFixture(browser,
-                `${fixture.base}?disk-density=line&disk-rows=${scenario}`, size, theme, lang, "reduce", phone, 1, now);
-              const name = `${scenario}-${phase}-${width}-${lang}-${theme}.png`;
+                `${fixture.base}?disk-density=window&disk-rows=${scenario}`, { width, height: 900 }, theme, lang, "reduce", false, 1, now);
+              const name = `${scenario}-${width}-${lang}-${theme}.png`;
               try {
-                const notice = page.locator("[data-disk-pressure]");
+                const notice = (await openSystemWarnings(page)).locator("[data-disk-pressure]");
                 await notice.waitFor();
                 await page.evaluate(async () => { await document.fonts.ready; });
                 const same = scenario === "same-filesystem";
-                const roleKeys = ["state", "worktrees", "temp", "repository"] as const;
-                const roles = roleKeys.map(role => translate(lang, `resources.diskRole.${role}`));
+                const roles = (["state", "worktrees", "temp", "repository"] as const).map(role => translate(lang, `resources.diskRole.${role}`));
                 const amounts = translate(lang, "resources.free", { amount: "69 GiB" });
-                const criticalAmount = translate(lang, "resources.free", { amount: "1.5 GiB" });
-                const readings = same ? (baseline ? roles : [roles.join(" / ")]).map(role => `${role}: ${amounts}`)
-                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${criticalAmount}`];
-                const heading = translate(lang, "resources.diskLow");
-                const disk = notice.locator("[data-disk-level]");
-                const count = readings.length;
-                const access = (await notice.getAttribute("aria-label"))?.split(" · ");
-                expect(await disk.locator("[data-meter-label]").allTextContents()).toEqual(Array(count).fill(translate(lang, "resources.disk")));
-                expect(await disk.locator("[data-meter-value]").allTextContents()).toEqual(same ? Array(count).fill(amounts) : [amounts, criticalAmount]);
-                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("title")))).toEqual(readings.map(reading => `${heading} · ${reading}`));
-                expect(access?.slice(0, count + 1)).toEqual([heading, ...readings]);
-                expect(access).toHaveLength(count + (same ? 2 : 3));
-                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("data-disk-level")))).toEqual(same ? Array(count).fill("warning") : ["warning", "critical"]);
-                expect((await notice.innerText()).includes(translate(lang, "resources.diskWaitingShort"))).toBe(!same);
-                /* The bar fills by the share used, as RAM's does, while the reading names what is free: 69 of 1024 GiB free draws 93%, 1.5 of 128 GiB free draws 99%. */
-                const usedShares = same ? Array(count).fill(100 - (100 * 69) / 1024) : [100 - (100 * 69) / 1024, 100 - (100 * 1.5) / 128];
-                const drawn = await disk.evaluateAll(rows => rows.map(row => {
-                  const track = row.querySelector<HTMLElement>("[data-meter-bar]")!;
-                  return (100 * (track.firstElementChild as HTMLElement).getBoundingClientRect().width) / track.getBoundingClientRect().width;
-                }));
-                expect(drawn).toHaveLength(count);
-                for (const [index, share] of usedShares.entries()) expect(Math.abs(drawn[index]! - share), `${name} row ${index}: drawn ${drawn[index]}%, used ${share}%`).toBeLessThan(1.5);
+                const rows = same ? [`${roles.join(" / ")}: ${amounts}`]
+                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${translate(lang, "resources.free", { amount: "1.5 GiB" })}`];
+                const lines = await notice.locator(":scope > *").allInnerTexts();
+                expect(lines.slice(0, rows.length + 1), name).toEqual([translate(lang, "resources.diskLow"), ...rows]);
+                expect(lines.includes(translate(lang, "resources.diskWaiting")), name).toBe(!same);
 
                 const clipped = await notice.evaluate(element => {
-                  const footer = element.closest("[data-resources-footer]")!.getBoundingClientRect();
+                  const footer = element.closest("[data-resources-panel]")!.getBoundingClientRect();
                   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
                   const clippedText: string[] = [];
                   while (walker.nextNode()) {
@@ -38957,75 +39242,11 @@ describe("compact System disk rows", () => {
   }, 180_000);
 });
 
-describe("service priority on the System panel", () => {
-  for (const installation of ["systemd", "container"] as const) browserTest(`${installation} weights and warning fit in English and Ukrainian`, async () => {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
-    const server = await serveEvidenceFixture(scratch);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
-    if (out) fs.mkdirSync(out, { recursive: true });
-    try {
-      for (const [density, width] of [["line", 900], ["line", 1280], ["detail", 1280], ["full", 320], ["full", 390]] as const)
-        for (const lang of ["en", "uk"] as const)
-          for (const scheme of ["light", "dark"] as const)
-            for (const warning of [false, true]) {
-              const container = installation === "container";
-              const mode = (container ? "container-" : "") + (warning ? "warning" : "ready");
-              const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&service-priority=${mode}`,
-                { width, height: 700 }, scheme, lang, "reduce", density === "full");
-              try {
-                const weights = page.locator("[data-service-priority]");
-                await weights.waitFor();
-                const values = await weights.innerText();
-                const missing = translate(lang, "resources.priorityMissing");
-                const label = translate(lang, container ? "resources.priorityContainer" : "resources.priorityViewer");
-                expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
-                const agents = translate(lang, "resources.priorityAgents");
-                if (container) expect(values).not.toContain(agents);
-                else expect(values).toContain(`${agents} · ${translate(lang, "resources.priorityWeights", { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
-                const status = weights.getByRole("status");
-                expect(await status.count()).toBe(warning ? 1 : 0);
-                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? "resources.priorityContainerWarning" : "resources.priorityWarning"));
-                const cut = await weights.evaluate(element => {
-                  const clipped: string[] = [];
-                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                    const range = document.createRange();
-                    range.selectNodeContents(node);
-                    for (const rect of range.getClientRects()) {
-                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
-                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
-                        const box = parent.getBoundingClientRect();
-                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
-                      }
-                    }
-                  }
-                  return clipped;
-                });
-                expect(cut).toEqual([]);
-                expect(pageErrors).toEqual([]);
-                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
-              } finally { await context.close(); }
-            }
-    } finally {
-      await browser.close();
-      sockets.close();
-      server.stop();
-      fs.rmSync(scratch, { recursive: true, force: true });
-    }
-  }, 180_000);
-});
-
-/* RAM and swap stand once each, on their meters, as used of the total; /tmp
-   adds one line and a memory pressure episode its warning. CPU load stands
-   once beside RAM: quiet in the calm frames, amber in the swap frames (18 of
-   24 cores) and red in the tmp frames (30 of 24). */
+/* The sidebar's readings say memory, the processor's load and swap, a line and a bar each; their window repeats none
+   of them and names a memory pressure episode in words. The phone's block says all of it itself. The service's
+   weights and /tmp have no reading on either. */
 describe("memory pressure on the System block", () => {
-  browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, at every density in both languages and themes", async () => {
+  browserTest("RAM, the load and swap stand once each and fit, calm and warning, in the sidebar and on the phone in both languages and themes", async () => {
     const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-memory-")));
@@ -39034,7 +39255,7 @@ describe("memory pressure on the System block", () => {
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const readings: unknown[] = [];
     try {
-      for (const density of ["line", "detail", "full"] as const)
+      for (const density of ["window", "full"] as const)
         for (const state of ["calm", "swap", "tmp"] as const)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
@@ -39042,10 +39263,11 @@ describe("memory pressure on the System block", () => {
               const frame = `${density}-${state}-${lang}-${scheme}`;
               const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=warning`, size, scheme, lang, "reduce", density === "full");
               try {
-                await page.waitForSelector("[data-memory-pressure]");
-                const block = page.locator("[data-resources-footer]");
+                const block = page.locator(density === "window" ? "[data-system-readings]" : "[data-resources-footer]");
+                await block.waitFor();
+                if (density === "full") await openPhoneReadings(page);
                 const reading = await block.evaluate((footer) => {
                   /* The ink of every text node, held against the window and every box that clips it. */
                   const cut: string[] = [];
@@ -39074,48 +39296,34 @@ describe("memory pressure on the System block", () => {
                       const track = line.querySelector<HTMLElement>("[data-meter-bar]");
                       const fill = track?.firstElementChild as HTMLElement | null;
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
-                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null,
-                        fill: fill ? getComputedStyle(fill).backgroundColor : null };
+                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
                     }),
-                    statuses: footer.querySelectorAll('[role="status"]').length,
-                    /* The three bar colours as the theme resolves them. */
-                    palette: Object.fromEntries(["muted", "warning", "danger"].map((name) => {
-                      const probe = document.createElement("i"); probe.style.backgroundColor = `var(--color-${name})`; footer.append(probe);
-                      const colour = getComputedStyle(probe).backgroundColor; probe.remove();
-                      return [name, colour];
-                    })) as Record<"muted" | "warning" | "danger", string>,
                   };
                 });
-                const times = (part: string) => reading.text.split(part).length - 1;
-                const swapUsed = state === "swap" ? "6.0 GiB" : "1.0 GiB";
-                const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
-                const ofTotal = (used: string, total: string) => density === "full"
-                  ? translate(lang, "resources.usedOfTotalInWords", { used, total }) : translate(lang, "resources.usedOfTotal", { used, total });
+                const of = (used: string, total: string) => translate(lang, "resources.usedOfTotal", { used, total });
                 const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
-                const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
-                for (const fact of [loadFact, ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
-                  expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
-                /* One RAM name, one swap name and one /tmp name outside the warning sentence. */
-                expect({ frame, ram: times(translate(lang, "resources.ram")), cpu: times(translate(lang, "resources.cpu")) }).toEqual({ frame, ram: 1, cpu: 1 });
-                expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
+                expect(reading.meters.slice(0, 3).map(({ label, value }) => [label, value]), frame).toEqual([
+                  [translate(lang, "resources.ram"), of("23 GiB", "32 GiB")],
+                  [translate(lang, "resources.cpu"), translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 })],
+                  [translate(lang, "resources.swap"), of(state === "swap" ? "6.0 GiB" : "1.0 GiB", "8.0 GiB")],
+                ]);
+                expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([70, { calm: 25, busy: 75, over: 100 }[loadState], state === "swap" ? 75 : 15]);
+                /* Those three and no other: the fixture's server reports no memory of its own. */
+                expect(reading.meters.length, frame).toBe(3);
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
-                const warning = translate(lang, "resources.memoryHigh");
-                expect({ frame, warned: reading.text.includes(warning), statuses: reading.statuses }).toEqual({ frame, warned: state !== "calm", statuses: state === "calm" ? 0 : 1 });
-                if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
-                if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
-                if (density !== "full") {
-                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.cpu"), translate(lang, "resources.swap"), "/tmp"]);
-                  const cpuShare = Math.min(100, (100 * Number(loadAverage)) / 24);
-                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - (meter.label === translate(lang, "resources.cpu") ? cpuShare : usedShare(meter.value)!))).toBeLessThanOrEqual(3);
-                  const cpuFill = reading.meters.find((meter) => meter.label === translate(lang, "resources.cpu"))!.fill;
-                  expect({ frame, cpuFill }).toEqual({ frame, cpuFill: { calm: reading.palette.muted, busy: reading.palette.warning, over: reading.palette.danger }[loadState] });
-                }
-                expect(pageErrors).toEqual([]);
+                expect({ frame, weights: /1000|100 ·/.test(reading.text), tmp: state !== "tmp" && reading.text.includes("/tmp") }).toEqual({ frame, weights: false, tmp: false });
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });
+                const notice = state === "calm" ? null : density === "window" ? await openSystemWarnings(page) : block.locator("[data-memory-pressure]");
+                if (notice) {
+                  const words = await notice.innerText();
+                  expect(words).toContain(translate(lang, "resources.memoryHigh"));
+                  expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
+                expect(pageErrors).toEqual([]);
                 readings.push({ frame, ...reading });
               } finally { await context.close(); }
             }
-      expect(readings).toHaveLength(36);
+      expect(readings).toHaveLength(24);
       const record = path.resolve("evidence/memory-pressure/system-block.json");
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
@@ -40359,7 +40567,7 @@ describe("orchestrator wires after a seat action", () => {
     } finally { await browser.close(); server.stop(); server = null; }
   }, 300_000);
 
-  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side and on top, and 390", async () => {
+  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side, 1400 with it on top, and 390", async () => {
     fs.mkdirSync(out, { recursive: true });
     server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -40414,9 +40622,12 @@ describe("orchestrator wires after a seat action", () => {
     try {
       for (const [form, placement] of [["desktop", "side"], ["desktop", "top"], ["phone", "side"]] as const) {
         const phone = form === "phone";
-        const name = phone ? "390" : `1440-${placement}`;
+        /* At 1440 a board under its seat shows all four columns and has no tabs. */
+        const width = placement === "top" ? 1400 : 1440;
+        const name = phone ? "390" : `${width}-${placement}`;
         const { context, page, pageErrors, tab, shoot } = await open(browser, form, "", "no-preference", placement);
         try {
+          if (!phone) { await page.setViewportSize({ width, height: 900 }); await page.waitForTimeout(400); }
           await tab("assigned");
           await act(page, { kind: "stage", taskId: "t-upload" });
           await act(page, { kind: "pipeline", taskId: "t-onboarding" });
@@ -40426,7 +40637,8 @@ describe("orchestrator wires after a seat action", () => {
           expect(shown).toEqual(phone ? ["t-upload"] : ["t-onboarding", "t-upload"]);
           const tabs = await tabsTake(page, phone);
           runs.push({ form: name, frame: "tabs", wires: shown, tabs });
-          expect(tabs.length).toBe(4);
+          /* The phone has a fifth tab, the timeline. */
+          expect(tabs.length).toBe(phone ? 5 : 4);
           expect(tabs.filter((reading) => reading.lost > 0)).toEqual([]);
           if (!phone) {
             /* The board scrolled all the way right: the cards it carried out under its left edge have no wire. */
@@ -40461,11 +40673,10 @@ describe("sidebar and board count working agents by one rule", () => {
    * The sidebar row said 38 working while the board said 12 for the same
    * project at the same moment (2026-10-07). Both now read `isWorkingAgent`:
    * the selected project's sidebar row and the board header show one number,
-   * the Overview row is the sum of the rows, the In progress column counts the
+   * the Overview's In progress column says the sum of the rows, the board's own column counts the
    * same agents on its own cards, and the phone's project list says the
-   * desktop's number in the same green ● style. On the Overview the top line
-   * says who is working, and the attention island alone says who needs you,
-   * with the rail's Overview row 👤.
+   * desktop's number in the same green ● style. The Overview's Needs you column
+   * and the Legatus row say one number of open forms.
    * Desktop 1440 and phone 390, English and Ukrainian.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "one rule"
@@ -40482,7 +40693,7 @@ describe("sidebar and board count working agents by one rule", () => {
     const count = (text: string | null) => Number(text?.match(/\d+/)?.[0] ?? 0);
     try {
       for (const lang of ["en", "uk"] as const) {
-        const desk = await openFixture(browser, `${server.base}?rail=few`, VIEWPORT, "light", lang, "reduce");
+        const desk = await openFixture(browser, `${server.base}?rail=few&railforms=1`, VIEWPORT, "light", lang, "reduce");
         let header = 0;
         try {
           await desk.page.waitForSelector("aside[data-project-rail] [data-rail-project='atlas']", { timeout: 20_000 });
@@ -40491,13 +40702,12 @@ describe("sidebar and board count working agents by one rule", () => {
           const read = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             const rail = document.querySelector("aside[data-project-rail]")!;
-            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.querySelector("[data-rail-live]")) }));
+            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.closest("[data-rail-row]")!.querySelector("[data-rail-live]")) }));
             return {
-              row: text(rail.querySelector("[data-rail-project='atlas'] [data-rail-live]")),
-              rowTitle: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("title") ?? null,
-              overview: text(rail.querySelector("[data-rail-overview] [data-rail-live]")),
+              row: text(rail.querySelector("[data-rail-row='atlas'] [data-rail-live]")),
+              rowSays: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("aria-label") ?? "",
               rows,
-              header: text(document.querySelector("[data-bar-working]")),
+              header: document.querySelector("[data-bar-working]")?.getAttribute("aria-label") ?? null,
               column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
             };
           });
@@ -40506,38 +40716,31 @@ describe("sidebar and board count working agents by one rule", () => {
           expect(header).toBeGreaterThan(0);
           expect(count(read.row)).toBe(header);
           expect(read.header).toBe(translate(lang, "kanban.summaryWorking", { count: header }));
-          expect(read.rowTitle).toContain(translate(lang, "rail.rowWorking", { count: header }));
-          expect(count(read.overview)).toBe(sum);
+          expect([translate(lang, "nav.agentsWorking", { count: header }), translate(lang, "nav.agentsWorkingAfter", { count: header })].some((words) => read.rowSays.includes(words))).toBeTrue();
           expect(count(read.column)).toBeLessThanOrEqual(header);
           /* The column says its agents with the header's plural forms: «3 працюють». */
           expect(read.column).toBe(translate(lang, "kanban.columnWorking", { count: count(read.column) }));
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440.png`) });
           readings.push({ lang, width: 1440, ...read, sum });
 
-          /* The Overview says who is working once, on its top line, and who needs you once,
-             in the attention island, whose number is the rail's Overview row 👤. */
+          /* The Overview says who is working and how many forms wait in the heads of its columns:
+             the sum of the sidebar's rows, and the number beside Legatus. */
           await desk.page.locator("aside[data-project-rail] [data-rail-overview]").click();
-          await desk.page.waitForSelector(".bar[data-bar='overview']", { timeout: 20_000 });
+          await desk.page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
           await desk.page.waitForTimeout(500);
           const overview = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             return {
-              railNeeds: text(document.querySelector("aside[data-project-rail] [data-rail-overview] [data-rail-needs]")),
-              railLive: text(document.querySelector("aside[data-project-rail] [data-rail-overview] [data-rail-live]")),
-              topLine: text(document.querySelector("h1")?.nextElementSibling),
-              summary: text(document.querySelector(".bar[data-bar='overview'] .summary")),
-              island: text(document.querySelector("[data-attention-island] [data-attention-count] .tabular-nums")),
-              column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
+              railNeeds: text(document.querySelector("aside[data-project-rail] [data-rail-legatus] [data-rail-count]")),
+              forms: text(document.querySelector("[data-column='form'] [data-column-count] .sr-only")),
+              working: text(document.querySelector("[data-column='live'] [data-column-count] .sr-only")),
+              cards: document.querySelectorAll("[data-column='form'] [data-card]").length,
             };
           });
-          const working = count(overview.railLive);
-          expect(overview.topLine).toContain(translate(lang, "overview.agentsWorkingIn", { count: working, projects: translate(lang, "overview.projects", { count: read.rows.filter((row) => count(row.live) > 0).length }) }));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewWorking", { count: working }));
+          expect(overview.working).toBe(translate(lang, "nav.agentsWorking", { count: sum }));
           expect(count(overview.railNeeds)).toBeGreaterThan(0);
-          expect(count(overview.island)).toBe(count(overview.railNeeds));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewNeeds", { count: count(overview.railNeeds) }));
-          expect(overview.summary).toBe(translate(lang, "kanban.overviewTasks", { count: count(overview.summary) }));
-          if (overview.column) expect(overview.column).toBe(translate(lang, "kanban.columnWorking", { count: count(overview.column) }));
+          expect(overview.forms).toBe(translate(lang, "nav.formsWaitForYou", { count: count(overview.railNeeds) }));
+          expect(overview.cards).toBe(count(overview.railNeeds));
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440-overview.png`) });
           expect(desk.pageErrors).toEqual([]);
           readings.push({ lang, width: 1440, surface: "overview", ...overview });
@@ -43273,7 +43476,7 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
             const heading = document.querySelector("[data-legatus-screen] h1");
             const seat = document.querySelector("[data-legatus-seat]");
             const rail = document.querySelector("[data-rail-legatus]");
-            const railLabel = rail?.querySelector("[data-rail-label]") ?? null;
+            const railLabel = rail?.querySelector("span.flex-1") ?? null;
             const range = document.createRange();
             if (railLabel) range.selectNodeContents(railLabel);
             return {
@@ -43300,7 +43503,7 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
           if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
           if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
-          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
+          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 18) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
           if ((reading.rail.labelCut ?? 0) > 0.5) fail(`the rail's label is cut by ${reading.rail.labelCut} px`);
           if (reading.landmarks) fail(`${reading.landmarks} Landmark glyphs left`);
           const marks = [...reading.heading.marks, ...reading.seat.marks, ...reading.rail.marks];
@@ -43726,8 +43929,8 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
    * The operator's reading (2026-10-11): a Claude account with 77 % of its week and 36 % of its 5-hour window left
    * read 36 in the sidebar. Over the board fixture with `&accountpicker=1&sidebarweekly=1`: Claude «Main» 77 % week
    * and 36 % 5h, «Work» a week only (41 %), «Night» a 5-hour window only (70 %); Codex 78 % and 23 %, weekly only.
-   * The desktop sidebar footer at 1440 and 1000, dark and light, one line per account (each names the week), then
-   * «Windows + priority»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
+   * The desktop's system block at 1440 and 1000, dark and light, one line per account with what is left of its week,
+   * the 5-hour figure in the line's tooltip; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
    *
    *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_WEEKLY_OUT=<dir> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "weekly limit left, Claude as Codex"
@@ -43744,75 +43947,34 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
     try {
       for (const lang of ["en", "uk"] as const) {
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
-        const left = (percent: number) => `${tr("limits.weekValue")} ${percent}%`;
 
-        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «Windows + priority». */
+        /* The desktop's block at 1440 and 1000, dark and light: one line per account, the shorter window in its tooltip. */
         for (const [width, scheme] of [[1440, "dark"], [1440, "light"], [1000, "dark"], [1000, "light"]] as const) {
           const name = `sidebar-${width}-${scheme}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width, height: VIEWPORT.height }, scheme, lang, "reduce");
           try {
-            await page.locator('[data-engine-limits="claude"] [data-footer-account="night"]').waitFor({ timeout: 40_000 });
-            await page.locator('[data-engine-limits="codex"] [data-footer-account="review"] [data-meter-value]').waitFor({ timeout: 15_000 });
+            await page.locator('[data-engine-limits="claude"] [data-account-line-of="night"]').waitFor({ timeout: 40_000 });
+            await page.locator('[data-engine-limits="codex"] [data-account-line-of="review"] [data-account-left]').waitFor({ timeout: 15_000 });
             await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            const lines = () => page.locator("[data-engine-limits] [data-footer-account]").evaluateAll((rows) => rows.map((row) => ({
-              engine: row.closest("[data-engine-limits]")?.getAttribute("data-engine-limits"), id: row.getAttribute("data-footer-account"),
-              text: (row as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
-              value: (row.querySelector("[data-meter-value]") ?? row.querySelector("[data-limits-reason]"))?.textContent ?? null,
-              bar: row.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null,
+            const lines = await page.locator("[data-engine-limits] [data-account-line-of]").evaluateAll((rows) => rows.map((row) => ({
+              engine: row.closest("[data-engine-limits]")?.getAttribute("data-engine-limits"), id: row.getAttribute("data-account-line-of"),
+              value: (row.querySelector("[data-account-left]") ?? row.querySelector("[data-account-note]"))?.textContent ?? null,
+              windows: row.querySelector("[data-account-open]")?.getAttribute("title") ?? "",
               overflow: row.scrollWidth > row.clientWidth + 0.5,
             })));
-            const compact = await lines();
-            const value = (engine: string, id: string) => compact.find((row) => row.engine === engine && row.id === id)?.value;
+            const line = (engine: string, id: string) => lines.find((row) => row.engine === engine && row.id === id)!;
+            const value = (engine: string, id: string) => line(engine, id).value;
+            const left = (n: number) => `${n}%`;
             expect([value("claude", "default"), value("claude", "work"), value("claude", "night")], `${name} Claude lines`).toEqual([left(77), left(41), tr("limits.noWeekly")]);
             expect([value("codex", "default"), value("codex", "review")], `${name} Codex lines`).toEqual([left(78), left(23)]);
-            expect(compact.map((row) => row.bar), `${name} bars`).toEqual(["77", "41", null, "78", "23"]);
-            expect(compact.filter((row) => row.overflow).map((row) => row.text), `${name} lines hold their contents`).toEqual([]);
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText, `${name} no 5-hour figure on a line`).not.toMatch(/\b(36|70)%/);
-            expect(compact.filter((row) => row.value?.endsWith("%") && !row.value.startsWith(tr("limits.weekValue"))).map((row) => row.text), `${name} every percent on a line names the week`).toEqual([]);
+            expect(lines.filter((row) => row.overflow).map((row) => row.id), `${name} lines hold their contents`).toEqual([]);
+            const hours = (n: number) => `${tr("limits.5h")} ${tr("limits.left")} ${n}%`;
+            expect([line("claude", "default").windows.includes(hours(36)), line("claude", "night").windows.includes(hours(70))], `${name} the 5-hour figures under their own name`).toEqual([true, true]);
             await page.mouse.move(0, 0);
-            const footer = (await page.locator("[data-rail-footer]").boundingBox())!;
-            await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, footer.y - 40), width: Math.ceil(footer.x + footer.width), height: Math.min(VIEWPORT.height, footer.y + footer.height + 4) - Math.max(0, footer.y - 40) } });
-
-            await page.click("[data-rail-footer-detail]");
-            await page.locator('[data-engine-limits="claude"] [data-limits-windows]').waitFor({ timeout: 10_000 });
-            const windows = await page.locator('[data-engine-limits="claude"] [data-limits-windows] [data-meter-window]').evaluateAll((rows) => rows.map((row) => (row as HTMLElement).innerText.replace(/\s+/g, " ").trim()));
-            const detailLine = await page.locator('[data-engine-limits="claude"] [data-footer-account-active="true"] [data-meter-value]').textContent();
-            expect(detailLine, `${name} the line under «Windows + priority»`).toBe(left(77));
-            expect(windows.some((row) => row.startsWith(tr("limits.5h")) && row.includes("36%")), `${name} the 5-hour figure under its label: ${JSON.stringify(windows)}`).toBe(true);
-            expect(windows.some((row) => row.startsWith(tr("limits.week")) && row.includes("77%")), `${name} the week under its label`).toBe(true);
-            const detailBox = (await page.locator("[data-rail-footer]").boundingBox())!;
-            await page.screenshot({ path: path.join(out, `${name}-all-windows.png`), clip: { x: 0, y: Math.max(0, detailBox.y - 40), width: Math.ceil(detailBox.x + detailBox.width), height: Math.min(VIEWPORT.height, detailBox.y + detailBox.height + 4) - Math.max(0, detailBox.y - 40) } });
+            const block = (await page.locator("[data-system]").boundingBox())!;
+            await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, block.y - 40), width: Math.ceil(block.x + block.width), height: Math.min(VIEWPORT.height, block.y + block.height + 4) - Math.max(0, block.y - 40) } });
             expect(pageErrors, `${name} page errors`).toEqual([]);
-            readings.push({ shot: name, lines: compact, allWindows: { line: detailLine, windows } });
-          } finally { await context.close(); }
-        }
-
-        /* The phone: its account lines are the accounts screen behind the menu; each collapsed card's corner names the week, and the active card, which lists its windows, repeats none. */
-        {
-          const name = `accounts-390-${lang}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width: 390, height: 844 }, "dark", lang, "reduce", true);
-          try {
-            await page.waitForSelector('[data-mobile2-screen="board"]', { timeout: 40_000 });
-            await page.click('[data-mobile2-open="menu"]');
-            await page.click('[data-mobile2-go="accounts"]');
-            await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account-corner]').nth(2).waitFor({ timeout: 15_000 });
-            await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            const cards = await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account]').evaluateAll((elements) => elements.map((card) => {
-              const corner = card.querySelector<HTMLElement>("[data-mobile2-account-corner]");
-              const box = corner?.getBoundingClientRect();
-              return {
-                id: card.getAttribute("data-mobile2-account"), corner: corner?.innerText.replace(/\s+/g, " ").trim() ?? null,
-                inside: box ? box.right <= innerWidth + 0.5 && box.left >= -0.5 : null,
-              };
-            }));
-            const week = (percent: number) => `${tr("mobile2.meter.left", { left: percent })} ${tr("limits.week")}`;
-            expect(cards.map((card) => card.corner), `${name} corners`).toEqual([null, week(41), tr("limits.noWeekly"), null, week(23)]);
-            expect(cards.every((card) => card.inside !== false), `${name} corners inside the screen`).toBe(true);
-            expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), `${name} no sideways scroll`).toBe(0);
-            await page.screenshot({ path: path.join(out, `${name}.png`) });
-            expect(pageErrors, `${name} page errors`).toEqual([]);
-            readings.push({ shot: name, cards });
+            readings.push({ shot: name, lines });
           } finally { await context.close(); }
         }
       }
@@ -47373,10 +47535,6 @@ describe("team workspaces slice (a)", () => {
     const cutNames = (page: Page, selector: string) => page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)]
       .filter((element) => element.getClientRects().length > 0 && element.scrollWidth > element.clientWidth + 0.5)
       .map((element) => element.textContent ?? ""), selector);
-    /* A rail heading that counts nothing under it. */
-    const emptyHeadings = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-rail-section]")]
-      .filter((label) => label.querySelector("[data-rail-count]")?.textContent?.trim() === "0")
-      .map((label) => label.textContent ?? ""));
 
     async function frame(page: Page, tag: string, state: string, defining: Array<[selector: string, text: string]>, popover?: string) {
       for (const [selector, text] of defining) {
@@ -47401,100 +47559,61 @@ describe("team workspaces slice (a)", () => {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [820, 900], [390, 844]] as const) {
         const tag = `${lang}-${theme}-${width}`;
         const phone = width === 390;
-        let chipRight: number | null = null;
         const open = async (query: string) => {
           const opened = await openFixture(browser, `${server.base}?${query}`, { width, height }, theme, lang, "reduce", phone);
           return opened;
         };
         if (!phone) {
-          /* D1: the chip names the chosen workspace in place of the product name; the rail lists its projects alone. */
+          /* D1: the head of the list names the chosen workspace, and the list holds its projects alone. */
           {
             const { context, page, pageErrors } = await open("scenario=workspaces&rail=1&railview=overview&ws=client");
             try {
-              await page.locator("[data-workspace-chip]").waitFor();
+              await page.locator("[data-rail-filter]").waitFor();
               await page.locator("[data-rail-project]").first().waitFor();
               const listed = await page.locator("[data-rail-project]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-rail-project")));
               if (JSON.stringify([...listed].sort()) !== JSON.stringify(["acme-ledger", "harbor-docs"])) failures.push(`${tag} D1: the rail lists ${JSON.stringify(listed)}`);
-              if (await page.locator("[data-rail-brand]").count()) failures.push(`${tag} D1: the product name is still in the header`);
-              await frame(page, tag, "D1-client", [["[data-workspace-chip]", names[lang].client]]);
-              const empty = await emptyHeadings(page);
-              if (empty.length) failures.push(`${tag} D1: a heading counts nothing under it ${JSON.stringify(empty)}`);
-              chipRight = await page.locator("[data-workspace-chip]").evaluate((chip) => chip.getBoundingClientRect().right);
-              /* D2 as the owner: the menu with the counts, the check, settings, New and Manage. */
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              await frame(page, tag, "D2-owner", [
-                ["[data-workspace-menu]", words(lang, "workspaces.heading")],
-                ["[data-workspace-menu]", words(lang, "workspaces.all")],
-                ["[data-workspace-menu]", words(lang, "workspaces.settings")],
-                ["[data-workspace-menu]", words(lang, "workspaces.new")],
-                ["[data-workspace-menu]", words(lang, "workspaces.manage")],
-              ], "[data-workspace-menu]");
+              await frame(page, tag, "D1-client", [["[data-rail-filter]", names[lang].client]]);
+              /* D2: the menu of workspaces, the shown one checked. Their settings are on the Team page. */
+              await page.locator("[data-rail-filter]").click();
+              await page.locator("[data-drop-menu]").waitFor();
+              await frame(page, tag, "D2", [
+                ["[data-drop-menu]", words(lang, "workspaces.all")],
+                ["[data-drop-menu]", names[lang].client],
+                ["[data-drop-menu]", names[lang].long],
+                ["[data-drop-menu]", words(lang, "workspaces.unassigned")],
+              ], "[data-drop-menu]");
+              const checked = await page.locator("[data-drop-choice][aria-checked='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-drop-choice")));
+              if (JSON.stringify(checked) !== JSON.stringify([FIXTURE_IDS.client])) failures.push(`${tag} D2: checked ${JSON.stringify(checked)}`);
               if (pageErrors.length) failures.push(`${tag} D1/D2: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
           }
-          /* D2 as a member: the rows and Manage only. */
-          {
-            const { context, page } = await open("scenario=workspaces&rail=1&railview=overview&ws=client&member=1");
-            try {
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              const links = await page.locator("[data-workspace-link]").evaluateAll((items) => items.map((item) => item.getAttribute("data-workspace-link")));
-              if (JSON.stringify(links) !== JSON.stringify(["manage"])) failures.push(`${tag} D2 member: the menu offers ${JSON.stringify(links)}`);
-              await frame(page, tag, "D2-member", [["[data-workspace-menu]", words(lang, "workspaces.manage")]], "[data-workspace-menu]");
-            } finally { await context.close(); }
-          }
-          /* The longest name truncates inside the chip, clear of the hide control. */
+          /* The longest name ends in an ellipsis at the head, clear of the folder control, and is whole in its title and the menu. */
           {
             const { context, page } = await open("scenario=workspaces&rail=1&railview=overview&ws=long");
             try {
-              await page.locator("[data-workspace-chip]").waitFor();
-              const chip = await page.evaluate(() => {
-                const label = document.querySelector<HTMLElement>("[data-workspace-chip-label]")!;
-                const chipBox = document.querySelector<HTMLElement>("[data-workspace-chip]")!.getBoundingClientRect();
-                const hide = document.querySelector<HTMLElement>("[data-rail-hide]")!.getBoundingClientRect();
-                const labelBox = label.getBoundingClientRect();
-                return { truncated: label.scrollWidth > label.clientWidth, labelRight: labelBox.right, chipRight: chipBox.right, hideLeft: hide.left };
+              await page.locator("[data-rail-filter]").waitFor();
+              const head = await page.evaluate(() => {
+                const filter = document.querySelector<HTMLElement>("[data-rail-filter]")!;
+                return { right: filter.getBoundingClientRect().right, next: filter.nextElementSibling?.getBoundingClientRect().left ?? null, title: filter.querySelector("[title]")?.getAttribute("title") ?? null };
               });
-              if (!chip.truncated) failures.push(`${tag} long name: the chip label is not truncated`);
-              if (chip.labelRight > chip.chipRight + 0.5 || chip.chipRight > chip.hideLeft + 0.5) failures.push(`${tag} long name: the chip overruns ${JSON.stringify(chip)}`);
-              readings.push({ tag, state: "chip-long", ...chip, clientChipRight: chipRight });
-              /* The chip fills the header: its edge stands where it stood for a short name. */
-              if (chipRight === null || Math.abs(chip.chipRight - chipRight) > 0.5) failures.push(`${tag} long name: the chip's right edge moved from ${chipRight} to ${chip.chipRight}`);
-              await frame(page, tag, "D1-long", [["[data-workspace-chip]", names[lang].long.slice(0, 8)]]);
+              readings.push({ tag, state: "filter-long", ...head });
+              if (head.title !== names[lang].long || (head.next !== null && head.right > head.next + 0.5)) failures.push(`${tag} long name: ${JSON.stringify(head)}`);
+              await frame(page, tag, "D1-long", [["[data-rail-filter]", names[lang].long.slice(0, 8)]]);
             } finally { await context.close(); }
           }
-          /* D3: All, the sections in order, and Move to… from the selected Unassigned row's menu. */
+          /* D3: every project under All, the pinned ones first, and Move to… from an unassigned row's menu. */
           {
             const { context, page, pageErrors } = await open("scenario=workspaces&rail=1&railview=overview&ws=all");
             try {
-              await page.locator("[data-rail-workspace-section='unassigned']").waitFor();
-              /* The headings count once the catalog's rows have arrived, not while the sections stand empty. */
               await page.locator("[data-rail-project='paper-kite']").waitFor();
               await page.locator("[data-rail-project='acme-ledger']").waitFor();
-              const order = await page.locator("[data-rail-workspace-section]").evaluateAll((items) => items.map((item) => item.getAttribute("data-rail-workspace-section")));
-              if (order.at(-1) !== "unassigned" || order.length !== 4) failures.push(`${tag} D3: sections ${JSON.stringify(order)}`);
-              /* Each heading counts what the switcher counts for its workspace, pinned projects included. */
-              const headed = await page.locator("[data-rail-workspace-section]").evaluateAll((items) => Object.fromEntries(items
-                .filter((item) => item.getAttribute("data-rail-workspace-section") !== "unassigned")
-                .map((item) => [item.getAttribute("data-rail-workspace-section"), Number(item.querySelector("[data-rail-count]")?.textContent)])));
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              const menuCounts = await page.locator("[data-workspace-option]").evaluateAll((items) => Object.fromEntries(items
-                .filter((item) => item.getAttribute("data-workspace-option") !== "all")
-                .map((item) => [item.getAttribute("data-workspace-option"), Number(/\d+/.exec(item.textContent ?? "")?.[0])])));
-              await page.keyboard.press("Escape");
-              await page.waitForFunction(() => !document.querySelector("[data-workspace-menu]"));
-              readings.push({ tag, state: "D3-counts", headed, menuCounts });
-              if (JSON.stringify(headed) !== JSON.stringify(menuCounts)) failures.push(`${tag} D3: headings count ${JSON.stringify(headed)}, the switcher ${JSON.stringify(menuCounts)}`);
-              if (await page.locator("[data-rail-section]").filter({ has: page.locator("[data-testid='crown-marker']") }).count()) failures.push(`${tag} D3: a Pinned section stands apart from the workspaces`);
               const marked = await page.locator("[data-rail-pinned-mark]").evaluateAll((marks) => marks.map((mark) => mark.closest("[data-rail-project]")?.getAttribute("data-rail-project")).sort());
               if (JSON.stringify(marked) !== JSON.stringify(["acme-ledger", "harbor-docs"])) failures.push(`${tag} D3: the pinned rows' crowns ${JSON.stringify(marked)}`);
+              const order = await page.locator("[data-rail-project]").evaluateAll((rows) => rows.map((row) => Boolean(row.querySelector("[data-rail-pinned-mark]"))));
+              if (order.lastIndexOf(true) > order.indexOf(false)) failures.push(`${tag} D3: a pinned project stands under one that is not ${JSON.stringify(order)}`);
               await page.locator("[data-rail-project='paper-kite']").click();
-              if (await page.locator("[data-rail-move]").count()) failures.push(`${tag} D3: a row still carries Move`);
               await frame(page, tag, "D3-all", [
-                ["[data-rail-workspace-section='unassigned']", words(lang, "workspaces.unassigned")],
-                ["[data-workspace-chip]", words(lang, "workspaces.all")],
+                ["[data-rail-filter]", words(lang, "workspaces.all")],
                 ["[data-rail-project='paper-kite']", "Paper Kite"],
               ]);
               await page.locator("[data-rail-project='paper-kite']").hover();
@@ -47512,15 +47631,12 @@ describe("team workspaces slice (a)", () => {
               await frame(page, tag, "D3-move", [["[data-row-menu-page='move']", words(lang, "workspaces.moveTo")], ["[data-row-menu-page='move']", names[lang].client]], "[data-row-menu]");
               const cutTargets = await cutNames(page, "[data-row-menu-page='move'] [data-row-menu-space] span");
               if (cutTargets.length) failures.push(`${tag} D3: Move to… cuts ${JSON.stringify(cutTargets)}`);
-              /* The move lands: the row joins Client work and leaves Unassigned. */
+              /* The move lands: the project is in Client work's list. */
               await page.locator(`[data-row-menu-space='${FIXTURE_IDS.client}']`).click();
               await page.waitForFunction(() => !document.querySelector("[data-row-menu]"));
-              const moved = await page.evaluate(() => [...document.querySelectorAll("[data-rail-workspace-section], [data-rail-project]")]
-                .map((element) => element.getAttribute("data-rail-workspace-section") ?? element.getAttribute("data-rail-project")));
-              const at = moved.indexOf("paper-kite");
-              const start = moved.indexOf(FIXTURE_IDS.client);
-              const next = moved.findIndex((entry, index) => index > start && entry !== null && entry.startsWith("w_") || (index > start && entry === "unassigned"));
-              if (at < 0 || start < 0 || at < start || (next >= 0 && at > next)) failures.push(`${tag} D3: after the move the order is ${JSON.stringify(moved)}`);
+              await page.locator("[data-rail-filter]").click();
+              await page.locator(`[data-drop-choice='${FIXTURE_IDS.client}']`).click();
+              await page.waitForFunction(() => JSON.stringify([...document.querySelectorAll("[data-rail-project]")].map((row) => row.getAttribute("data-rail-project")).sort()) === JSON.stringify(["acme-ledger", "harbor-docs", "paper-kite"]));
               if (pageErrors.length) failures.push(`${tag} D3: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
           }
@@ -47734,7 +47850,7 @@ describe("a project row's menu in the rail, variant 2", () => {
           const text = node.textContent ?? "";
           const owner = node.parentElement!;
           const style = getComputedStyle(owner);
-          if (!text.trim() || style.visibility === "hidden" || Number(style.opacity) === 0 || owner.closest("[aria-hidden='true'], .sr-only, [data-rail-slot='age']")) continue;
+          if (!text.trim() || style.visibility === "hidden" || Number(style.opacity) === 0 || owner.closest("[aria-hidden='true'], .sr-only")) continue;
           for (const match of text.matchAll(/\S+/g)) {
             const range = document.createRange();
             range.setStart(node, match.index!);
@@ -47796,17 +47912,13 @@ describe("a project row's menu in the rail, variant 2", () => {
         const covered: string[] = [];
         const walker = document.createTreeWalker(row.querySelector("[data-rail-project]")!, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if (!(node.textContent ?? "").trim() || Number(getComputedStyle(node.parentElement!).opacity) === 0 || node.parentElement!.closest("[data-rail-slot='age']")) continue;
+          if (!(node.textContent ?? "").trim() || Number(getComputedStyle(node.parentElement!).opacity) === 0) continue;
           const range = document.createRange();
           range.selectNodeContents(node);
           for (const rect of range.getClientRects()) if (rect.width > 0 && rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top) covered.push(node.textContent!.trim());
         }
         return { project: button.getAttribute("data-rail-row-menu"), width: box.width, height: box.height, covered };
       }));
-    const ages = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("aside[data-project-rail] [data-rail-slot='age']")]
-      .filter((age) => (age.textContent ?? "").trim() && age.getClientRects().length)
-      .filter((age) => { const range = document.createRange(); range.selectNodeContents(age); return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1; })
-      .map((age) => age.textContent));
     const hold = async (page: Page, selector: string, tag?: string) => {
       const box = (await page.locator(selector).boundingBox())!;
       const x = box.x + box.width / 3, y = box.y + box.height / 2;
@@ -47912,14 +48024,11 @@ describe("a project row's menu in the rail, variant 2", () => {
             await page.locator("[data-rail-project='paper-kite']").click();
             await page.mouse.move(width - 40, height - 40);
             await page.waitForTimeout(300);
-            /* At rest: no control on any row, the selected one included, and every age on one line. */
+            /* At rest: no control on any row, the selected one included. */
             const resting = await triggers(page);
             if (resting.length) failures.push(`${tag} rest: ⋯ drawn on ${JSON.stringify(resting.map((entry) => entry.project))}`);
-            if (await page.locator("[data-rail-move], [data-rail-crown]").count()) failures.push(`${tag} rest: a Move or crown control is on a row`);
-            const broken = await ages(page);
-            if (broken.length) failures.push(`${tag} rest: ages over two lines ${JSON.stringify(broken)}`);
             await frame(page, tag, "rest", ["Paper Kite", "Harbor Docs"], rail);
-            /* Hover: one ⋯ in the age's place, 24 px or more, over no word of its row. */
+            /* Hover: one ⋯ in the number's place, 24 px or more, over no word of its row. */
             await page.locator("[data-rail-project='harbor-docs']").hover();
             await page.waitForTimeout(250);
             const hovered = await triggers(page);
@@ -48005,7 +48114,7 @@ describe("a project row's menu in the rail, variant 2", () => {
             await page.locator("[data-row-menu-item='reset']").waitFor();
             await frame(page, tag, "renamed", [renamed[lang], words(lang, "rail.row.resetName"), words(lang, "rail.row.resetNameHint", { folder: "paper-kite" })], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-item='reset']").click();
-            /* The row's name line also holds its marks and age: the chosen name is gone and the folder's is back. */
+            /* The row's name line also holds its marks: the chosen name is gone and the folder's is back. */
             await page.waitForFunction((chosen) => {
               const text = document.querySelector("[data-rail-project='paper-kite'] [data-rail-name]")?.textContent ?? "";
               return text.includes("Paper Kite") && !text.includes(chosen);
@@ -48049,23 +48158,24 @@ describe("a project row's menu in the rail, variant 2", () => {
             await frame(page, tag, "delete", [words(lang, "rail.row.deleteTitle", { name: "Harbor Docs" }), words(lang, "rail.row.deleteBody", { count: 1 }), words(lang, "trash.confirmYes")], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-cancel]").click();
             await dismiss(page);
-            /* Archive confirmed: the row goes to the archive fold, and its menu there restores it. */
+            /* Archive confirmed: the row leaves for the archive, the last choice of the list's filter, and its menu there restores it. */
             await page.locator("[data-rail-project='paper-kite']").hover();
             await page.locator("[data-rail-row-menu='paper-kite']").click();
             await page.locator("[data-row-menu-item='archive']").click();
             await page.locator("[data-row-menu-confirm='archive']").click();
-            await page.locator("[data-rail-archive]").waitFor();
-            await page.locator("[data-rail-archive]").click();
+            await page.locator("[data-rail-filter]").click();
+            await page.locator("[data-drop-choice='archive']").click();
             await page.locator("[data-rail-archived] [data-rail-project='paper-kite']").hover();
             await page.locator("[data-rail-archived] [data-rail-row-menu='paper-kite']").click();
             await frame(page, tag, "archived", [words(lang, "dash.unarchive"), words(lang, "rail.row.unarchiveHint")], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-item='unarchive']").click();
-            await page.locator("[data-rail-archive]").waitFor({ state: "detached" });
-            /* A project with agents working: Archive and Delete closed, with the reason. */
+            await page.locator("[data-rail-archived]").waitFor({ state: "detached" });
+            await page.locator("[data-rail-project='paper-kite']").waitFor();
+            /* A project with agents working: Archive and Delete closed, with the reason. Sharing is closed while its answer is on the way. */
             await page.locator("[data-rail-project='acme-ledger']").hover();
             await page.locator("[data-rail-row-menu='acme-ledger']").click();
             await page.locator("[data-row-menu='acme-ledger']").waitFor();
-            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
+            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']:not([data-row-menu-item='share'])").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
             if (JSON.stringify(closed) !== JSON.stringify(["archive", "delete"])) failures.push(`${tag} working: closed rows ${JSON.stringify(closed)}`);
             await frame(page, tag, "working", [words(lang, "rail.row.working"), words(lang, "rail.uncrown")], desk, "[data-row-menu]", true);
             if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join("; ")}`);
@@ -48079,7 +48189,7 @@ describe("a project row's menu in the rail, variant 2", () => {
               await page.locator("[data-rail-row-menu='paper-kite']").click();
               await page.locator("[data-row-menu='paper-kite']").waitFor();
               const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
-              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
+              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "share", "links", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
               await frame(page, tag, "member", [words(lang, "rail.row.ownerRenames"), words(lang, "rail.row.ownerMoves"), words(lang, "rail.row.ownerArchives"), words(lang, "rail.row.workspaceCrowns")], desk, "[data-row-menu]", true);
               if (pageErrors.length) failures.push(`${tag} member: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
@@ -55519,9 +55629,10 @@ describe("background maintenance in the System panel and Settings", () => {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 800 }, { width: 1440, height: 900 }]) {
         const phone = viewport.width < 640, name = `${viewport.width}-${lang}-${theme}`;
         enabled = true;
-        const panel = await openFixture(browser, `${server.base}?disk-density=detail&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        const panel = await openFixture(browser, `${server.base}?disk-density=${phone ? "full" : "window"}&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
         try {
-          await panel.page.locator("[data-resources-footer] button[aria-expanded]").first().click();
+          if (phone) await openPhoneReadings(panel.page);
+          await panel.page.locator(phone ? "[data-resources-readings] button[aria-expanded]" : "[data-system-readings]").first().click();
           const section = panel.page.getByTestId("resources-background");
           await section.waitFor();
           const text = (await section.innerText()).replace(/\s+/g, " ");

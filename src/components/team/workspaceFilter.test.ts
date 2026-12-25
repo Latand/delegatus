@@ -35,8 +35,9 @@ const view: TeamWorkspaces = {
 describe("scope", () => {
   test("All shows everything; a workspace shows its projects", () => {
     expect(workspaceScope(view, ALL_WORKSPACES)).toBeNull();
-    expect([...workspaceScope(view, CLIENT)!]).toEqual(["shop-app", "shop-backend"]);
-    expect([...workspaceScope(view, EMPTY)!]).toEqual([]);
+    const shown = (id: string) => ["shop-app", "shop-backend", "voice-lab", "scratch-notes"].filter((project) => workspaceScope(view, id)!.has(project));
+    expect(shown(CLIENT)).toEqual(["shop-app", "shop-backend"]);
+    expect(shown(EMPTY)).toEqual([]);
   });
 
   test("an unknown stored id, or any choice without a view, reads as All", () => {

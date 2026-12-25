@@ -137,9 +137,9 @@ account has usage windows: five-hour and weekly for Claude and Codex, and a
 monthly allowance for Copilot.
 
 The sidebar's system block shows each account with what is left of its
-weekly limit, and **Windows + priority** in its header lists every window
-with its reset time and the service priority readings. A project can be limited to some of your accounts on the
-**Accounts** page of the board's ⋯ menu.
+weekly limit. Press an account's name for every window with its reset time,
+or its percentage for the chart. A project can be limited to some of your
+accounts on the **Accounts** page of the board's ⋯ menu.
 
 When a pipeline stage hits a usage limit, Delegatus moves it to another
 allowed account of the same engine. When none has room, the stage waits and

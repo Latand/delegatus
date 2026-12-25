@@ -9,6 +9,7 @@ import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { projectForCwd } from "@/lib/scanner/describe";
 import type { Member } from "@/lib/team/contract";
@@ -102,6 +103,21 @@ async function launch(src: string | undefined, overrides: Partial<SpawnCommandDe
   } as SpawnCommandDependencies);
   return { status: response.status, body: await response.json() as Record<string, unknown>, profile: registry.spawnReceiptForClientAttempt(clientAttemptId)?.launchProfile };
 }
+
+test("only trusted seat admission can move role rules into a linked file", async () => {
+  const body = { role: "orchestrator", prompt: "Read the linked handoff.", seatRulesInFile: true, linkedRotation: "file" };
+  const role = resolveSpawnRole({ ...body, cwd });
+  if (!role.ok || !role.value) throw new Error("missing seat role");
+  const ordinary = roleSpawnPrompt(role.value, body.prompt);
+  const linked = roleSpawnPrompt(role.value, body.prompt, true);
+  expect(linked).not.toBe(ordinary);
+  for (const trusted of [false, true]) {
+    const clientAttemptId = trusted ? "trusted_file_seat" : "untrusted_file_seat";
+    const result = await launch(undefined, trusted ? { seatRulesInFile: true } : {}, { ...body, clientAttemptId });
+    expect(result.status, JSON.stringify(result.body)).toBe(202);
+    expect(registry.spawnReceiptForClientAttempt(clientAttemptId)?.launchDisplay?.echo).toBe(trusted ? linked : ordinary);
+  }
+});
 
 test("a caller's unbound decision launches unbound, whatever the parent's reach", async () => {
   const launched = await launch(fencedParent(), { workspacePrincipal: null });

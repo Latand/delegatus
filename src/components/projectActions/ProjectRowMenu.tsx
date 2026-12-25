@@ -44,7 +44,7 @@ export type ProjectMenuAt = { from: "trigger" | "keyboard" | "pointer"; x?: numb
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
 /* The header menu's page row (src/components/headerMenu/HeaderMenu.tsx). */
 const BACK_ROW = `mb-1 flex w-full min-h-[30px] items-center gap-1.5 rounded-t-[8px] border-b border-border px-2 py-1.5 text-left text-[12px] hover:bg-sunken ${FOCUS}`;
-/* The create form's controls (ProjectRail.tsx CreateProjectForm). */
+/* The create form's controls (CreateProjectForm.tsx). */
 const INPUT = `w-full rounded-[9px] border border-border bg-canvas px-2.5 py-1.5 text-[13px] font-bold outline-none ${FOCUS}`;
 const CANCEL = `rounded-[9px] px-2.5 py-1.5 text-[12px] font-semibold text-muted hover:bg-canvas disabled:opacity-60 ${FOCUS}`;
 const CONFIRM = `rounded-[9px] px-3 py-1.5 text-[12px] font-semibold disabled:opacity-60 ${FOCUS}`;

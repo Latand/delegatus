@@ -385,6 +385,11 @@
 .pblock .pb-line[data-wrap="1"] .pb-pills.fold .pb-name { white-space: normal; overflow-wrap: anywhere; }
 .pblock .pb-age, .pblock .pb-ended { flex: none; font-size: var(--text-label); color: var(--color-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pblock .pb-ended { display: inline-flex; align-items: center; gap: 5px; color: var(--color-secondary); }
+/* A held lane names the actor. Let the opener wrap within the card, keeping its chevron visible. */
+.pblock[data-merge-held] .pb-tail { min-width: 0; max-width: 100%; }
+.pblock[data-merge-held] .pb-tail .pb-open { margin-right: 0; }
+.pblock[data-merge-held] .pb-merge { text-wrap: balance; }
+.pblock[data-merge-held] :is(.pb-age, .pb-ended, .pb-meta, .pb-merge) { flex-shrink: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .pblock .pb-ended .pmark { color: var(--color-muted); }
 .pblock .pb-reason { font-size: var(--text-label); font-weight: 600; color: var(--color-warning); overflow-wrap: anywhere; }
 .pblock .pb-pr { flex: none; }
