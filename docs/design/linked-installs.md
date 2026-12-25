@@ -112,7 +112,7 @@ builds on that pull.
 | ssh pull | `src/lib/activity/pull.ts` | `pullHost(store, host, config, transport)` pages by version cursor, detects a recreated remote store by `store_id` (or `latest < cursor`), takes each row whole or refuses the page (an unknown `type` fails `parseRemoteRow`, `pull.ts:300-306`, so the page is `malformed`), and takes the remote's read span only with the last page. The wire format is NDJSON: one `state` line (`v: 1`), then `input` / `turn` lines. Only the transport is ssh-specific (`sshTransport` at `pull.ts:129`, `REMOTE_READER`). |
 | Host list | `src/lib/activity/hostSources.ts` | `activity/hosts.json` (`{ v: 1, local, hosts: [{ id, label, projects, since, pull? }] }`) names expected hosts; `storeSource("pull", …)` turns a pulled host's `activity_hosts` row into coverage, `readAt`, `error`. Host ids match `/^[a-z0-9][a-z0-9._-]{0,62}$/` (`validHostId`, `humanInput.ts`). |
 | Schedule | `src/lib/activity/continuous.ts` | After each ingest pass, `startDuePulls` pulls every host whose interval passed, one at a time, beside the index queue. |
-| Hosts table | `src/components/activity/ActivityDashboard.tsx`, `HostsTable` | One row per expected host with a line per source: last read, last error (`unreachable`, `timeout`, `no-ingest`, `malformed`), "not connected". |
+| Hosts list | none since December 2026 | The answer's `coverage.hosts` holds one row per expected host with a line per source: last read, last error (`unreachable`, `timeout`, `no-ingest`, `malformed`), "not connected". The Activity page names a host only when it was not read. |
 | Access gate | `src/proxy.ts` | `LLV_TOKEN` unset: every request passes. Set: cookie `llv_auth`, `Authorization: Bearer`, or `?k=` link, compared with `tokensMatch` (`src/lib/authToken.ts`, sha256 + `timingSafeEqual`). `/api/artifact/frame/` is already exempt because it authorizes itself (`FRAME_PREFIX`, `proxy.ts:7`). |
 | Host pin | `src/lib/sameOrigin.ts` | `rejectCrossOrigin` / `rejectForeignHost` admit only a `Host` of `localhost`, `127.0.0.1`, `::1` or `LLV_TS_HOST` (`allowedHostNames`, `sameOrigin.ts:32`). Not every route calls it: of 130 `route.ts` files, 79 call it directly, most of the rest reach it through a shared handler (spawn, runtime, conversation host, self-update, MCP), and 23 never do. Those 23 are nearly all reads, among them `/api/conversations`, `/api/files`, `/api/logs`, `/api/logs/stream`, `/api/timeline`, `/api/session`, `/api/search/transcripts` and `/api/accounts`; they answer any `Host`, and only `LLV_TOKEN` stands in front of them. |
 | Gateway | `src/runtime-host/deploymentProxy.ts` | The runtime host's stable port (8898, bound to `127.0.0.1`). With `viewer-gateway.json` `{ remoteEntryPort, localEntry: "trusted" }`, `serveViewerLocalEntry` replaces the `Authorization` header of any request whose `Host` is loopback (`isLoopbackHost`, `:209`; `vouchedCredential`, `:274-302`) with the release's own credential. The remote entry (`remoteEntryPort`, also loopback, 8897 in `docs/docker.md`) is a raw pipe where the Viewer's gate decides. Every other header is forwarded as is (`forwardedHeaders`). `src/runtime-host/viewerEntries.ts` records which ports were bound (`readViewerEntries`). |
@@ -1306,7 +1306,10 @@ On success the step shows "Connected: {name}. Its activity appears on
 
 ### 8.3 /activity hosts table
 
-`HostsTable` (`ActivityDashboard.tsx`) keeps its layout. Changes:
+Not built, and without a surface since December 2026: the Activity page was cut
+to hours and spend and lists no hosts, it only names one that was not read. The
+states below stay as the list of what a hosts table would have to say, wherever
+one is drawn. It was planned as:
 
 - A linked host's source line reads "Linked over HTTPS · last read 4 min ago
   · caught up", or the §8.4 error, with a "Manage" link to Settings.

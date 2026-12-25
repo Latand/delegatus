@@ -56790,3 +56790,193 @@ describe("Year in Delegatus", () => {
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 360_000);
 });
+
+/* The Activity page over invented work counted by the product's own functions
+   (src/components/activity/activityEvidence.fixture.ts). Every scene is drawn
+   whole at each width, in Ukrainian and light and in English and dark, and
+   measured: figures and ticks apart and whole, every hatch named, an axis with
+   one unit, no band without a bar, notes of two lines at most, a project's line
+   equal to its page, targets a finger can hit. ACTIVITY_SCENES, a pattern over
+   `scene-width-language-theme`, chooses others. */
+describe("activity page", () => {
+  browserTest("activity: hours and spend of a period, on the desktop and the phone", async () => {
+    const { activityEvidence, ACTIVITY_NOW } = await import("@/components/activity/activityEvidence.fixture");
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", process.env.ACTIVITY_OUT ?? "activity");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "activity-"));
+    const answers = activityEvidence(scratch);
+    type World = Parameters<typeof answers.time>[1] | "loading" | "failed";
+    /* A page names its world in its own address, so six pages can be drawn at once.
+       The clock stands still, so an answer is counted once for every width and language. */
+    const serve = (read: typeof answers.time) => {
+      const counted = new Map<string, Promise<Response>>();
+      return async (request: Request) => {
+        const world = (new URL(request.headers.get("referer") ?? request.url).searchParams.get("world") ?? "team") as World;
+        if (world === "loading") return new Promise<Response>(() => undefined);
+        if (world === "failed") return new Response("{}", { status: 500 });
+        const key = `${world} ${new URL(request.url).search}`;
+        if (!counted.has(key)) counted.set(key, read(request, world));
+        return (await counted.get(key)!).clone();
+      };
+    };
+    const server = await serveEvidenceFixture(path.join(scratch, "bundle"), "src/components/activity/activityPage.fixture.tsx", {
+      "/api/activity": serve(answers.time), "/api/activity/tokens": serve(answers.tokens),
+    });
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const wanted = new RegExp(process.env.ACTIVITY_SCENES ?? "(uk-light|en-dark)$");
+    const failures: string[] = [];
+    /* The tokens arrive after the hours, today's after the period's. */
+    const settle = (page: Page) => page.waitForFunction(() => ![...document.querySelectorAll("[data-activity-answer] td")].some((cell) => cell.textContent?.includes("…")) && !document.querySelector("[data-activity-page] [aria-busy=true], [data-activity-skeleton]"));
+    /* Every line opened in turn: its page says what the line said. */
+    const lines = async (page: Page) => {
+      const more = page.locator("[data-activity-more]");
+      if (await more.count()) await more.click();
+      const said = await page.locator("[data-activity-row] > button").evaluateAll((rows) => rows.map((row) => [row.parentElement!.getAttribute("data-activity-row")!, row.getAttribute("aria-label")!] as const));
+      if (!said.length) throw new Error("no lines to open");
+      const wrong: string[] = [];
+      for (const [project, label] of said) {
+        if (await more.count()) await more.click();
+        await page.locator(`[data-activity-row="${project}"] > button`).click();
+        await page.locator("[data-activity-projects]").waitFor({ state: "detached" });
+        await settle(page);
+        const opened = await page.evaluate(() => `${document.querySelector("[data-activity-scope]")?.textContent}: ${["you", "agents", "tokens"].map((row) => `${document.querySelector(`[data-activity-answer-row="${row}"] th`)?.textContent} ${[...document.querySelectorAll(`[data-activity-answer-row="${row}"] td .sr-only`)].at(-1)?.textContent}`).join(", ")}`);
+        if (opened !== label) wrong.push(`the line «${label}» opens «${opened}»`);
+        await page.locator("[data-activity-scope-clear]").click();
+        await page.locator("[data-activity-projects]").waitFor();
+        await settle(page);
+      }
+      if (wrong.length) throw new Error(wrong.join("; "));
+    };
+    const scenes: Array<{ name: string; query: string; world?: World; /** The clock is the scene's to move. */ still?: true; act?(page: Page): Promise<void> }> = [
+      { name: "week", query: "" },
+      { name: "today", query: "?range=today" },
+      { name: "month", query: "?range=30d" },
+      { name: "quarter", query: "?range=90d" },
+      { name: "year", query: "?range=365d" },
+      { name: "dates", query: "?from=2026-11-02&to=2026-11-13", act: async (page) => { await page.locator('[data-activity-option="custom"]').click(); } },
+      { name: "dates-short", query: "?from=2026-11-28&to=2026-11-30" },
+      { name: "sorted", query: "", act: async (page) => { await page.locator('[data-activity-sort="tokens"]').click(); } },
+      { name: "one-project", query: "", act: async (page) => { await page.locator('[data-activity-row="harbor-ledger"] > button').click(); await page.locator("[data-activity-projects]").waitFor({ state: "detached" }); } },
+      /* No tokens; agents at work on the silent workday; tokens alone; two computers with gaps of their own. */
+      { name: "project-zero", query: "?project=atlas-docs" },
+      { name: "project-silent", query: "?project=tidewater-app" },
+      { name: "project-tokens", query: "?project=quill-docs" },
+      { name: "project-year", query: "?range=365d&project=harbor-ledger" },
+      { name: "project-unread", query: "?from=2026-12-15&to=2026-12-16&project=harbor-ledger" },
+      /* Nothing in the period: today, on free dates, and before the tokens were counted. */
+      { name: "project-none", query: "?range=today&project=fennel-site" },
+      { name: "project-none-dates", query: "?from=2026-12-12&to=2026-12-13&project=fennel-site" },
+      { name: "project-none-early", query: "?from=2026-10-03&to=2026-10-04&project=fennel-site" },
+      { name: "counting", query: "", world: "counting" },
+      { name: "counting-zero", query: "?project=atlas-docs", world: "counting" },
+      { name: "counting-none", query: "?range=today&project=fennel-site", world: "counting" },
+      { name: "lines", query: "", act: lines },
+      { name: "lines-year", query: "?range=365d", act: lines },
+      { name: "lines-counting", query: "", world: "counting", act: lines },
+      { name: "many", query: "", world: "many" },
+      { name: "many-found", query: "", world: "many", act: async (page) => { await page.locator("[data-activity-more]").click(); await page.locator("[data-activity-search]").fill("ember"); } },
+      { name: "elsewhere", query: "", world: "elsewhere" },
+      { name: "solo", query: "", world: "solo" },
+      { name: "member", query: "", world: "member" },
+      { name: "unread", query: "", world: "unread" },
+      { name: "empty", query: "", world: "empty" },
+      { name: "fresh", query: "", world: "fresh" },
+      { name: "loading", query: "", world: "loading" },
+      { name: "failed", query: "", world: "failed" },
+      { name: "empty-no-tokens", query: "", world: "empty", act: async (page) => {
+        await page.route("**/api/activity/tokens?*", (route) => route.fulfill({ status: 500, body: "{}" }));
+        await page.locator('[data-activity-option="30d"]').click();
+        await page.locator("[data-activity-failed]").waitFor();
+      } },
+      /* A period whose tokens were refused, and the same hours refused a minute later: the page keeps what it had. */
+      { name: "no-tokens", query: "", act: async (page) => {
+        await page.route("**/api/activity/tokens?*", (route) => route.fulfill({ status: 500, body: "{}" }));
+        await page.locator('[data-activity-option="30d"]').click();
+        await page.locator("[data-activity-failed]").waitFor();
+      } },
+      { name: "stale", query: "", still: true, act: async (page) => {
+        await page.route("**/api/activity?*", (route) => route.fulfill({ status: 500, body: "{}" }));
+        await page.clock.runFor(61_000);
+        await page.locator("[data-activity-failed]").waitFor();
+      } },
+    ];
+    const jobs = ([[1440, 900], [1000, 700], [768, 1024], [640, 900], [390, 844], [320, 640]] as const).flatMap(([width, height]) => (["uk", "en"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((scheme) =>
+      scenes.map((scene) => ({ scene, width, height, lang, scheme, name: `${scene.name}-${width}-${lang}-${scheme}` }))))).filter((job) => wanted.test(job.name));
+    const draw = async ({ scene, width, height, lang, scheme, name }: typeof jobs[number]) => {
+      const phone = width < 500;
+      const world = scene.world ?? "team";
+      const url = `${server.base}activity?${new URLSearchParams([...new URLSearchParams(scene.query), ["world", world]])}`;
+      const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, scheme, lang, "reduce", phone, phone ? 2 : 1, ...(scene.still ? [undefined, new Date(ACTIVITY_NOW)] as const : [new Date(ACTIVITY_NOW)] as const));
+      try {
+        page.setDefaultTimeout(8_000);
+        await page.locator("[data-activity-page]").waitFor();
+        if (world !== "loading") await page.locator("[data-activity-loaded], [data-activity-failed], [role=alert]").first().waitFor();
+        if (world !== "loading") await settle(page);
+        await scene.act?.(page);
+        if (world !== "loading") await settle(page);
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        /* The page scrolls inside itself: the second frame is as tall as what it holds. */
+        const tall = await page.evaluate(() => { const box = document.querySelector("[data-activity-page]")!; return { height: box.scrollHeight, over: box.scrollWidth - box.clientWidth }; });
+        if (tall.over > 0) failures.push(`${name}: ${tall.over}px sideways`);
+        const wrong = await page.evaluate((finger) => {
+          const found: string[] = [];
+          const page = document.querySelector("[data-activity-page]")!;
+          const boxes = (selector: string, within: ParentNode = page) => [...within.querySelectorAll(selector)].map((node) => ({ box: node.getBoundingClientRect(), text: node.textContent ?? "" }));
+          const meet = (a: DOMRect, b: DOMRect) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+          for (const chart of page.querySelectorAll("[data-activity-chart] svg")) {
+            const edge = chart.getBoundingClientRect();
+            const week = chart.parentElement!.getAttribute("data-activity-chart") === "7" && innerWidth >= 390;
+            for (const [selector, room] of [["[data-activity-figure]", 6], ["[data-activity-tick]", week ? 10 : 5]] as const) {
+              const rows = Map.groupBy(boxes(selector, chart), ({ box }) => Math.round(box.top));
+              for (const row of rows.values()) row.sort((a, b) => a.box.left - b.box.left).forEach(({ box, text }, at) => {
+                const next = row[at + 1];
+                if (next && next.box.left - box.right < room - 0.5) found.push(`${text} and ${next.text} ${(next.box.left - box.right).toFixed(1)}px apart`);
+                if (box.left < edge.left - 0.5 || box.right > edge.right + 0.5) found.push(`${text} cut by the chart`);
+              });
+            }
+            const axis = boxes("[data-activity-axis]", chart).map(({ text }) => text);
+            if (axis.length && axis.filter((text) => /\p{L}/u.test(text)).length !== 1) found.push(`the axis ${axis.join(", ")} does not name its unit once`);
+            for (const band of chart.querySelectorAll("[data-activity-token-chart]")) if (!band.querySelector("path")) found.push("a token band with no bar");
+            const names = boxes("[data-activity-unread-name]", chart);
+            for (const name of names) if (boxes("path", chart).some((bar) => meet(name.box, bar.box))) found.push(`${name.text} touches a column`);
+            for (const { box } of boxes("[data-activity-unread]", chart)) if (!names.some((name) => meet(name.box, box))) found.push("a hatch with no name");
+          }
+          for (const { box, text } of boxes("[data-activity-gaps] p")) {
+            if (/[).]\.$/.test(text)) found.push(`${text} ends twice`);
+            if (innerWidth >= 390 && box.height > 41) found.push(`${text} takes ${Math.round(box.height / 20)} lines`);
+          }
+          if (page.querySelector("[data-activity-empty]") && page.querySelector("[data-activity-answer], [data-activity-chart], [data-activity-clock], [data-activity-gaps]")) found.push("an empty period with something beside its sentence");
+          const least = finger ? 44 : 24;
+          for (const { box, text } of boxes("[data-activity-sort], [data-activity-option], [data-activity-row] > button, [data-activity-more], [data-activity-scope-clear], [data-activity-failed] button")) {
+            if (box.width < least - 0.5 || box.height < least - 0.5) found.push(`${text} is ${Math.round(box.width)}x${Math.round(box.height)}`);
+          }
+          const [first, second] = boxes("[data-activity-answer] thead th");
+          if (first && second && second.box.left - first.box.left > 180) found.push(`the answer's columns are ${Math.round(second.box.left - first.box.left)}px apart`);
+          /* No word of a list line meets the one beside it. */
+          for (const row of page.querySelectorAll("[data-activity-row]")) {
+            const parts = boxes("span", row).filter(({ box, text }) => text && box.width).sort((a, b) => a.box.left - b.box.left);
+            parts.forEach(({ box, text }, at) => { const next = parts[at + 1]; if (next && next.box.left - box.right < 6) found.push(`${text} meets ${next.text}`); });
+          }
+          return found;
+        }, phone && width >= 360);
+        if (wrong.length) failures.push(`${name}: ${[...new Set(wrong)].join("; ")}`);
+        if (tall.height > height + 1) {
+          await page.setViewportSize({ width, height: tall.height });
+          await page.waitForTimeout(150);
+          await page.screenshot({ path: path.join(out, `${name}-whole.png`) });
+        }
+      } catch (error) {
+        failures.push(`${name}: ${String(error).split("\n")[0]}`);
+        await page.screenshot({ path: path.join(out, `${name}-broken.png`) }).catch(() => {});
+      } finally { await context.close(); }
+      if (pageErrors.length) failures.push(`${name}: ${pageErrors.join("; ")}`);
+    };
+    try {
+      await Promise.all(Array.from({ length: 6 }, async () => { for (let job = jobs.shift(); job; job = jobs.shift()) await draw(job); }));
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); sockets.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 900_000);
+});

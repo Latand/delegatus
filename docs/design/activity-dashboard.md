@@ -540,31 +540,9 @@ and a member whose hours could live only there reads **Not covered**, never 0.
 Under `all`, such a host counts as unread whenever someone besides the operator
 is listed. A solo remote host has one person and stays covered for everyone.
 
-The page (`src/components/activity/ActivityMembers.tsx`) draws a member
-filter beside the project picker for the owner: `All members`, then each
-member with their initials on their colour and their report hours, the owner
-marked `(you)`. The owner's own view stays the default. `?member=` holds the
-choice like `?project=`: a choice is a history step Back undoes, and a reload
-keeps it. Under `All members` a card per person shows their report hours,
-requests and minutes, the projects they worked on, and the host a member was
-not read on; a card opens that member's page. The hero's `You` label names the
-member, or `All members`. A member who is not the owner is sent no members and
-sees no filter. The phone draws the same filter full-width with 44 px rows,
-and the same cards.
-
-Nothing on the page calls another member's figures the viewer's own. When the
-answer counts someone other than the viewer, every label on the human axis
-takes its `activity.others.*` wording (`countedWording` in
-`ActivityMembers.tsx`): the Projects column and the legend read `Human`/`Human
-time`, the Rhythm legend and the chart's tooltips name the person or `All
-members`, and the tiles, gap banner, sort option, chart and grid labels, the
-drawer's flags and method notes say `human time` for `your time`. The
-viewer's own figures keep `You` and `Your time`.
-
-A member who opens a link the owner shared (`?member=all`, or another member's
-id) is answered `403 activity_member_forbidden`. The page then drops `member`
-from its state and, by replacing the entry, from the address, and reads the
-member's own figures, so the link lands on their own page instead of an error.
+The page once drew these figures as a People list and took `?member=`. Since
+December 2026 it counts the viewer's own hours only: the parameter and the
+answer's `member` stay on the API, and the page neither sends nor reads them.
 
 ### Only real human input counts
 
@@ -703,7 +681,10 @@ stage host is not on the page yet (see Deferred).
 
 ## Coverage gaps
 
-The page shows these in its "What is counted" panel, with a hosts table.
+The page marks a figure that misses something (`+` for a lower bound, `?` for
+not read) and names the computers that were not read, with their dates, in one
+line under its table. The rest of these tables is a reference for the answer's
+own fields; the page has no panel for it.
 
 ### By host
 
@@ -768,19 +749,19 @@ project only when it won the hour, so the Rhythm cells of a day still add up to
 its report hours. An older key of a project names it. An empty, overlong or
 control-character key scopes nothing. The row with no project cannot be
 chosen. Each host row carries `inScope`: whether it can hold the project, so
-the Today bands, the drawer's flags and "nothing read" consider only those.
+the day's clock, the line of unread hosts and "nothing read" consider only those.
 
 ### What the page shows
 
-- A click on a project's row scopes the page to it and opens the row; a
-  second click, or the chip beside the title, returns to every project.
-- The header's picker (`ActivityProjectPicker`) lists every project of the
-  range with your hours and agent time, filtered by name as you type, since
-  the list folds what does not fit into "+ N more".
-- The choice is `?project=`: a click is a history step Back undoes, the
-  range and view switches keep it, and a reload opens it.
-- Your time reads `Unknown` wherever it is zero and a host holding it was
-  not read, on every page and every figure.
+- Pressing a project's line narrows the whole page to it: the table and the
+  chart read that project alone, and the list gives way. The × of the chip under
+  the header returns to every project.
+- The list shows twelve projects, or all of a list hardly longer. `N more`
+  opens the rest with a search by name.
+- The choice is `?project=`: it is a history step Back undoes, the period keeps
+  it, and a reload opens it.
+- A person's hours read `?` wherever they are zero and a host holding them was
+  not read, on every figure.
 
 ### Agent time a host did not send
 
@@ -790,8 +771,8 @@ host's pull. `HostCoverage.agents` holds what each host's turns were read
 for (`agentSpans`, `src/lib/activity/report.ts`), and `agentCoverage` sits
 beside `coverage` on the range, each day and each project. A host listed in
 `hosts.json` whose pull never answered, or that only an export reads, leaves
-every agent figure that misses it a lower bound: `≥ ≈` on the figure, the
-chip at "Lower bound", and the host named in the drawer and the hosts table.
+every agent figure that misses it a lower bound: `+` after the figure, and the
+host named under the table.
 
 ## Privacy boundary
 
@@ -843,13 +824,66 @@ chip at "Lower bound", and the host named in the drawer and the hosts table.
 - `src/lib/view/device.ts`: the device rules, shared by the presence heartbeat
   and the ledger.
 - `/activity` (`src/app/activity/page.tsx`,
-  `src/components/activity/ActivityDashboard.tsx`), reached from the desktop
-  rail's "More" menu and the phone's board menu: range and view controls,
-  four tiles (your time with report hours and the billable figure when
-  configured, agents working, supervised agent time with its split, agent-hours),
-  a day view with a two-lane 24-hour strip per day, a project ranking with
-  breakdowns by host, surface, input kind, engine, role and pipeline, and the
-  "What is counted" panel with the hosts table. English and Ukrainian.
+  `src/components/activity/ActivityPage.tsx`), reached from the desktop
+  rail's "More" menu and the phone's board menu. See [The page](#the-page).
+
+### The page
+
+One page answers one question for a chosen period: how many hours, and what
+they spent (`src/components/activity/ActivityPage.tsx`). A desktop and a phone
+draw the same parts:
+
+- **Header:** back to the board and the period: Today, 7, 30 and 90 days, Year,
+  or any two dates up to a year apart, whose fields open as a line of the header
+  (`PeriodControl.tsx`).
+- **Answer** (`Answer.tsx`): a small table: your hours, the agents', the tokens
+  and their price at API rates, today beside the chosen period. Its columns keep
+  their places when the period changes. `33+ h` is a lower bound, the plus
+  straight after the last digit, and `?` is not known. A project's line and the
+  page it opens print the same three figures by the same rule (`view.ts`,
+  `tokenFigures.ts`): with every token counted a project without any reads `0`,
+  and while older transcripts are still being counted, or where the period starts
+  before counting does, it reads `?`. A model with no published price makes the
+  price a lower bound.
+- **What was not read** stands under the table, a short sentence each: the days
+  no computer was read for, said once; a computer with the days it alone missed;
+  your hours and the agents' apart where their days differ;
+  the workdays with agents at work and no request of the person's, on a project's
+  page only where those agents worked on that project; and tokens still being
+  counted or counted from a later day.
+- **Codex outside this machine** is one line under the table, where the server
+  estimates it (`codexOutside` of the token answer). It is of whole accounts, so
+  it is in no figure of the page and a project's page has none. The plus after it
+  means that an account's total was not read; no line stands where nothing was
+  found (`tokenFigures.ts`).
+- **A period with nothing in it**, for every project or for one, is one sentence
+  in place of the table, the chart and the list. It claims no more than is known:
+  nothing happened, or no work was found and the tokens are not all counted.
+- **Chart** (`TimeChart.tsx`, `Columns.tsx`): a pair of columns, you and the
+  agents, per day, per week past 31 days and per month past 124, and the tokens
+  in a lower band on the same dates. Under months the tokens stay weeks, as the
+  server counts them. The figures stand under the columns as rows, one per
+  measure, where the widest fits its column with 6 px to spare; otherwise the
+  hours get an axis, whose top number names the unit, and the tokens name their
+  highest column. The date of today is the strong one. A band with nothing to
+  draw is left out. A stretch that was
+  not read is hatched with its name in it, or a `?` where the name does not fit.
+  One day is a 24-hour clock with a lane per measure. The chart holds nothing to
+  press or hover; a screen reader gets it as a table.
+- **Projects** (`ProjectsList.tsx`): a line per project with the three measures.
+  A heading sorts the list, and the bar draws what it is sorted by.
+
+The hours and the tokens are two reads (`useAnswer.ts`), and today's tokens a
+third, because a long period is counted by the week. Tokens stand beside hours
+only when both answers are of the same dates and project; until then their
+places hold `…`. When the tokens cannot be read, the hours stay and one line
+offers to try again.
+
+The page had more until December 2026 and lost it on purpose: the list of
+people, the side panel that explained the method, the readings of a column or an
+hour, the grid of hours, a project's own breakdown, and the tokens by model,
+role, person, account and kind. The answers of both APIs still carry all of it.
+Links with `?view=`, `?member=`, `?stack=` or `?list=` open the page as it is.
 
 ### Tests, by path
 
@@ -886,12 +920,11 @@ chip at "Lower bound", and the host named in the drawer and the hosts table.
   owner's default equals the member-blind count, `all` equals the members
   added up (two people in one hour are two hours), a member a one-person host
   was not read for reads not covered, and only the owner names someone else.
-- `src/components/activity/ActivityDashboard.dom.test.tsx`: no filter for a
-  member, the owner's filter, `All members` with its cards, a card opening a
-  member, Back, and the narrow page in Ukrainian; no `You`/`Your`/`Ви`/`Ваш`
-  on the human axis for one member or `All members`, desktop and narrow, en
-  and uk; a member opening the owner's `?member=` link lands on their own
-  figures with `member` gone from the address.
+- `src/components/activity/ActivityPage.dom.test.tsx`: the table's four measures
+  for today and the period, one project's page equal to its line, its chip and
+  Back, the list's sorting and search, free dates, lower bounds and unread hosts
+  and their sentences, a period with nothing in it, each read failing by itself,
+  and the chart's arithmetic.
 - `src/lib/runtime/startup.test.ts`: the Codex continuation carries the
   `startup-recovery` origin.
 - `src/lib/activity/requestLedger.test.ts`, `src/app/api/activity/route.test.ts`,
@@ -901,26 +934,20 @@ chip at "Lower bound", and the host named in the drawer and the hosts table.
 
 ### Renders
 
-The `activity` case of `scripts/capture-board-geometry.ts`
-(`BOARD_CAPTURE_CASE=activity`) seeds a home with invented projects, a local
-ledger, this host's own export up to last midnight (with a few terminal
-prompts), a stage host export that stops two days back, invented transcripts
-indexed by the Viewer's own scan, and `hosts.json`, then captures at
-1440 x 900 and 390 x 844: the day view, the project view with one row
-expanded, the unknown-coverage state (the stage host not read for the last two
-days, and today's terminal input on this host not exported yet, which the
-hosts table names), and a home with no data at all. Output:
-`~/Pictures/delegatus-review/activity-dashboard/`.
-
-The `activity-members` case (`BOARD_CAPTURE_CASE=activity-members`) seeds an
-invented team of four (the owner and three members) with authored ledger rows,
-this host's export, and a stage host whose export carries the owner's input
-alone, signs in as the owner, and captures at 1440 x 900 and 390 x 844 in
-light: the owner's own page, the member filter open, `All members` (en and
-uk) with a card per person, one member's page, and a member's own page with no
-filter. It requires the members to add up to the total, the member who works
-only on the stage host to read "Not covered", and a member's request for
-everyone to answer 403.
+The `activity page` case of the kanban driver
+(`src/components/kanban/kanbanBoard.browser.test.tsx`, over
+`src/components/activity/activityEvidence.fixture.ts`) answers the page from the
+real report functions over an invented team and draws each period, free dates,
+one project (with no tokens, with tokens alone, with nothing in the period), many
+projects, a member's own page, nothing read, nothing at all, tokens still being
+counted, loading and each failed read, from 1440 down to 320 px, light and dark,
+Ukrainian and English. Its `lines` scenes open every line in turn and compare the
+page with it. It fails on sideways overflow, on figures or ticks that touch or
+are cut, on dates of a week under 10 px apart, on a `?` that touches a column, on
+a hatch with no name, on an axis that does not name its unit once, on a token
+band with no bar, on a note of more than two lines, on an empty period with
+anything beside its sentence, on a target under 24 px (44 px on a phone), on
+words of a line that meet and on a page error. `ACTIVITY_SCENES` narrows it.
 
 ### What it does not do
 

@@ -1,8 +1,9 @@
 # Activity dashboard v2: the desktop presentation
 
-- Status: built on PR #2126. The desktop page is `ActivityDesktop` and the
-  components beside it in `src/components/activity/`, from 1024 px wide; the
-  presentation fields are in `src/lib/activity/method.ts` and
+- Status: built on PR #2126 and since replaced by the page described in
+  `docs/design/activity-dashboard.md`, "The page". Its colours, its hatch and
+  its presentation fields remain; the layout, components and capture case named
+  below are gone. The presentation fields are in `src/lib/activity/method.ts` and
   `src/lib/activity/report.ts`. "Build" below lists where the build differs
   from this concept.
 - Grounded on: PR #2126, branch `pipeline/activity-dashboard-prototype` at

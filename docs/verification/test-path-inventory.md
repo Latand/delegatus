@@ -659,7 +659,7 @@ O23: owned by lane 909814bf (PR #2430) / lane d713000d (PR #2474).
 | `src/components/VoiceConversation.dom.test.tsx` | P | P | — |
 | `src/components/WakeupChip.dom.test.tsx` | P | P | — |
 | `src/components/WakeupChip.render.test.tsx` | P | P | — |
-| `src/components/activity/ActivityDashboard.dom.test.tsx` | P | P | — |
+| `src/components/activity/ActivityPage.dom.test.tsx` | P | P | — |
 | `src/components/activity/format.test.ts` | P | P | — |
 | `src/components/agentCapabilities.test.ts` | P | P | — |
 | `src/components/attention.test.ts` | P | P | — |

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 
-import { ActivityDashboard } from "@/components/activity/ActivityDashboard";
-import { byFromSearch, rangeFromSearch, viewFromSearch } from "@/components/activity/pageParams";
+import { ActivityPage } from "@/components/activity/ActivityPage";
+import { rangeFromSearch } from "@/components/activity/pageParams";
 import { PRODUCT_NAME } from "@/lib/brand";
 
 export const metadata: Metadata = {
@@ -12,32 +12,20 @@ function first(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-/** Human interaction time, agent activity and token usage per day and per
-    project (docs/design/activity-dashboard.md,
-    docs/design/activity-token-usage.md). `?range=` (`today|7d|30d|90d`) or
-    `?from=`/`?to=` open it on a range, `?view=` (`days|projects|tokens`) on
-    a view, `?stack=`/`?list=` on a token breakdown, `?project=` scopes it to
-    one project, and `?member=` (the owner's) counts one member or `all`. */
-export default async function ActivityPage({
+/** The hours a person and their agents worked and what they spent, for a
+    period (docs/design/activity-dashboard.md). `?range=`
+    (`today|7d|30d|90d|365d`) or `?from=`/`?to=` choose it, and `?project=`
+    narrows the page to one project. */
+export default async function ActivityRoute({
   searchParams,
 }: {
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
   const params = await searchParams;
   const search = new URLSearchParams();
-  for (const key of ["range", "from", "to", "view", "stack", "list"]) {
+  for (const key of ["range", "from", "to"]) {
     const value = first(params[key]);
     if (value !== undefined) search.set(key, value);
   }
-  const project = first(params.project)?.trim();
-  const member = first(params.member)?.trim();
-  return (
-    <ActivityDashboard
-      initialRange={rangeFromSearch(search)}
-      initialView={viewFromSearch(search)}
-      initialBy={byFromSearch(search)}
-      initialProject={project ? project : null}
-      initialMember={member ? member : null}
-    />
-  );
+  return <ActivityPage initialRange={rangeFromSearch(search)} initialProject={first(params.project)?.trim() || null} />;
 }

@@ -1,21 +1,13 @@
-import type { TokenDimension } from "@/lib/activity/tokenReport";
 import { shiftDay } from "@/lib/activity/range";
 
 /*
- * What the Activity page's address says (docs/design/activity-token-usage.md
- * §9.1): `range` or `from`/`to`, `view`, and the Tokens tab's breakdown in
- * `stack`/`list`. Plain functions, so the server page and the client read
- * the address the same way.
+ * What the Activity page's address says: `range` or `from`/`to`, and the one
+ * project the page is narrowed to. Plain functions, so the server page and the
+ * client read the address the same way.
  */
 
-export type ActivityView = "days" | "projects" | "tokens";
-
-/** What «Розбити за» offers; `kind` stacks the chart by kind and lists the kinds. */
-export type TokenBy = Exclude<TokenDimension, "engine">;
-export const TOKEN_BY: readonly TokenBy[] = ["kind", "model", "role", "project", "member", "account"];
-
-export type RangePreset = "today" | "7d" | "30d" | "90d";
-export const RANGE_PRESETS: readonly RangePreset[] = ["today", "7d", "30d", "90d"];
+export type RangePreset = "today" | "7d" | "30d" | "90d" | "365d";
+export const RANGE_PRESETS: readonly RangePreset[] = ["today", "7d", "30d", "90d", "365d"];
 
 /** A preset, or free dates (`YYYY-MM-DD`, inclusive). */
 export type PageRange = { preset: RangePreset } | { preset: null; from: string; to: string };
@@ -63,15 +55,7 @@ export function todayIn(tz: string, now = Date.now()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now));
 }
 
-/** The view an address names: `days`, `projects` or `tokens`. */
-export function viewFromSearch(search: string | URLSearchParams): ActivityView {
-  const view = (typeof search === "string" ? new URLSearchParams(search) : search).get("view");
-  return view === "projects" || view === "tokens" ? view : "days";
-}
-
-/** «Розбити за» from the address: `stack`, which is `kind` for «Тип», else `list`; models by default. */
-export function byFromSearch(search: string | URLSearchParams): TokenBy {
-  const params = typeof search === "string" ? new URLSearchParams(search) : search;
-  for (const value of [params.get("stack"), params.get("list")]) if (TOKEN_BY.includes(value as TokenBy)) return value as TokenBy;
-  return "model";
+/** The project the page is narrowed to: `?project=`. */
+export function projectFromSearch(search: string): string | null {
+  return new URLSearchParams(search).get("project")?.trim() || null;
 }

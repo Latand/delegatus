@@ -198,49 +198,34 @@ extras, seven days by default, members and accounts as separate breakdowns,
 and one free range for the whole page, the Time tab included. The last one
 replaces §9.2's "the custom range belongs to «Токени» only".
 
-- `src/components/activity/ActivityTokens.tsx` reads
-  `GET /api/activity/tokens` while the tab is shown, once a minute while the
-  page is visible, and draws the total with its coverage dot, the kind meter,
-  one stacked column chart and «Розбити за». The chart stacks by the list's
-  choice; «Тип» stacks by kind. The seven largest entries take a colour and
-  the rest fold into «Інші», a slate in the light theme and a taupe in the dark
-  one, both above 3:1 on the card, so a list row and its column share one
-  colour. Days not counted yet are one hatched band over the whole plot,
-  never a column with a height, and the legend names it. A share that is not
-  zero but rounds to nothing reads «<1%». On the phone a range over 31 days
-  draws Monday weeks, and a failed read offers a 44 px Retry as on desktop.
-- A row filters the page: a project scopes both tabs, a member sets the
-  page's member, and a role, model or account adds a chip that clears it.
-  Member and account breakdowns are offered only when the answer says
-  `canChoose`; the route refuses them otherwise, and a refused link drops the
-  member, the breakdown and the account filter.
-- The project picker's rows come from one `list=project&top=all` read when it
-  opens. `top=all` raises the list's bound from 12 to 500 named rows; the
-  answer still holds one row of the rest beyond it.
+The page was later rewritten, and in December 2026 cut to one page of hours and
+spend (`docs/design/activity-dashboard.md`, "The page"). What it draws of the
+tokens:
+
+- `src/components/activity/ActivityPage.tsx` reads `GET /api/activity/tokens`
+  for the period with `stack=kind&list=project&top=all`, and once more for
+  today, each once a minute while the page is visible.
+- `src/components/activity/tokenFigures.ts` turns an answer into the total and
+  its price, and prints a project's tokens in the list by the same rule. A period
+  that starts before counting is a lower bound with a line that names the first
+  counted day; one wholly before it reads `?`, and no zero or price is printed
+  for it. While older transcripts are still being counted every figure is a lower
+  bound and a zero reads `?`.
 - `src/lib/activity/tokenPrices.ts` is the dated price table (read
   2026-10-18 from the providers' pricing pages), per model and tier, with
   five-minute and one-hour cache writes priced apart. It lists every model the
   two pages print, retired Claude models and older OpenAI ones included. A
-  model or tier neither page lists reads «—» and stays out of the sum; the estimate's tooltip
-  and the drawer name those models. The figure is labelled an estimate at API
-  prices and never called spending. A range wholly before counting replaces the figure,
-  the extras and the kind meter with the words that the period is not counted;
-  no «≥ 0», «≈ $0» or share is printed for it.
-- `src/components/activity/ActivityRangeControl.tsx` is the page's one range
-  control: Today, 7, 30 and 90 days and «Період…», two native date fields
-  that apply once both are valid and keep at most 366 days. The address
-  carries `range` or `from`/`to`, `view` and the breakdown. The Time tab
-  reads the same range; past 92 days its chart draws one pair per Monday week,
-  and a range of one date draws hours. Past 92 days the weeks before the
-  request ledger begins are one hatched span with one label («Ваш час до … не
-  прочитано») instead of a «?» per week, Rhythm keeps the newest 92 days and
-  says so, and the phone lists the newest 14 days and says so.
-- The drawer opened from the Tokens tab holds the tokens section: coverage,
-  what one count is, which engines report, the zone notes, and the price
-  table's date and sources.
+  model or tier neither page lists stays out of the sum, and the sum then
+  carries a `+`. The row is named «API price» and never called spending.
+- `src/components/activity/PeriodControl.tsx` is the page's one period control.
+  The address carries `range` or `from`/`to`, and `project`.
 
-Rendered evidence comes from the board-geometry driver's `activity-tokens`
-case over `src/lib/activity/tokenEvidence.fixture.ts` (invented history
+The splits by model, role, person, account and kind, the shares of cache reads
+and of reasoning, the zone notes and the price sources are no longer drawn; the
+API answers them as before.
+
+The rendered evidence of the first interface came from the board-geometry
+driver's former `activity-tokens` case over `src/lib/activity/tokenEvidence.fixture.ts` (invented history
 written through the ingest's own commit) and is recorded in
 `evidence/activity-tokens/ui.json`: fourteen states (seven days, the free range
 open and applied, one project, by member, by account, by kind, the coverage
@@ -249,8 +234,10 @@ nothing counted yet, and the Time tab on the free range) at 1440, 1024 and
 390 px, light and dark, Ukrainian and English, plus the Time tab over 366 days
 at 1440 and 390 px, 172 frames with no failed check, made from the commit the
 record names. A range that starts before the first
-counted moment reads as a lower bound (amber dot, a leading ≥), and one wholly
-before it says it is not counted. The frames stay outside the repository.
+counted moment reads as a lower bound (amber dot), and one wholly before it says it is
+not counted. The frames stay outside the repository. The page is now drawn by the
+`activity page` case of `src/components/kanban/kanbanBoard.browser.test.tsx`,
+over the same token fixture.
 
 The Time tab over 366 days, measured in the same run on that revision
 (production build, one Chromium, through `scripts/gate-slot.sh`) over a store

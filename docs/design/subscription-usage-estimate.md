@@ -529,10 +529,9 @@ One task: Claude Opus 5.5, 70.0 M tokens (0.3 M input, 68.6 M cache reads,
 ## 4. The data file
 
 One file, `src/lib/activity/usageEstimates.json`, importable by the server and
-by the client components that price tokens today (`ActivityTokens.tsx`,
-`ActivityCountingDrawer.tsx`, `OrchestratorStep.tsx`; `resolveJsonModule` is
-on, `tsconfig.json:16`). It replaces the hard-coded table in
-`tokenPrices.ts:17-77`. `tokenPrices.ts` keeps its exported functions and
+by the client components that price tokens today (`tokenFigures.ts` of the
+Activity page, `OrchestratorStep.tsx`; `resolveJsonModule` is on,
+`tsconfig.json:16`). It replaces the hard-coded table in `tokenPrices.ts:17-77`. `tokenPrices.ts` keeps its exported functions and
 reads the file. One row per line, so a price change is a one-line diff.
 
 ```json

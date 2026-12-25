@@ -1,7 +1,9 @@
 # Activity: token usage — data design and UI variants
 
-- Status: design. No product change in this lane; the prototype stage renders
-  the variants in §9 and the operator chooses one.
+- Status: built (`docs/verification/activity-tokens.md`). The data design
+  stands. The interface of §9 was built as variant 1 and since replaced by the
+  page described in `docs/design/activity-dashboard.md`, "The page"; the
+  components §9 names are gone.
 - Grounded on: `main` at `c62bc941a` (2026-10-17). The files this design
   touches (`src/lib/activity/**`, `src/components/activity/**`,
   `src/app/activity/**`, `src/app/api/activity/**`) did not change between that
@@ -624,7 +626,7 @@ or 92 day buckets × 13 parts, about 60 KB.
 The cache is one instance on `globalThis` (compiled bundles duplicate module
 state), owned by the tokens report, 16 entries, least recently used evicted.
 The page polls every 60 s (`REFRESH_MS`,
-`src/components/activity/ActivityDashboard.tsx:34`); a poll after a commit
+`src/components/activity/useAnswer.ts`); a poll after a commit
 recomputes, other polls hit the cache. The route runs under
 `withViewerOperation("activity.tokens.read")`.
 

@@ -6,11 +6,9 @@ import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
 import type { Locale, TFunction } from "@/lib/i18n";
 
 /*
- * Number and date formats of the desktop activity page
- * (docs/design/activity-dashboard-v2.md, "Number formats"): reported hours in
- * halves, your time to the minute, agent time as an estimate that is never
- * printed to the minute, and every split rounded so its parts add up to the
- * total beside it.
+ * Number and date formats of the Activity page: hours in halves for people and
+ * agents alike, dates in the product's language, and the names of projects and
+ * computers.
  */
 
 const MINUTE = 60_000;
@@ -29,72 +27,21 @@ export function hoursText(hours: number, locale: Locale, t: TFunction): string {
   return t("activity.reportHoursShort", { hours: hoursNumber(hours, locale) });
 }
 
-/** Your time, to the minute: `23 h 42 m`. */
-export function minutesText(ms: number, t: TFunction): string {
-  const minutes = Math.round(ms / MINUTE);
-  if (minutes <= 0) return t("activity.dur.m", { m: 0 });
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (!h) return t("activity.dur.m", { m });
-  return m ? t("activity.dur.hm", { h, m }) : t("activity.dur.h", { h });
-}
-
-/** Agent time has no minute precision: whole hours from 10 h, five-minute
-    steps below, and null for none (drawn as a dash). */
-export function agentText(ms: number, t: TFunction): string | null {
+/** Agent time in a figure or a row, in the same halves a person's hours are
+    printed in: `55 h`, `3.5 h`, `35 m` under an hour, null for none. It is an
+    estimate and is never printed to the minute. */
+export function agentHours(ms: number, locale: Locale, t: TFunction): string | null {
   const minutes = ms / MINUTE;
   if (minutes < 2.5) return null;
-  if (minutes >= 600) return t("activity.dur.h", { h: Math.round(minutes / 60) });
-  return minutesText(Math.round(minutes / 5) * 5 * MINUTE, t);
+  if (minutes < 57.5) return t("activity.dur.m", { m: Math.round(minutes / 5) * 5 });
+  const hours = minutes / 60;
+  return hoursText(hours >= 10 ? Math.round(hours) : Math.round(hours * 2) / 2, locale, t);
 }
 
-/** `≈ 8 h 50 m`, or `–`. */
-export function approxText(ms: number, t: TFunction): string {
-  const text = agentText(ms, t);
-  return text === null ? "–" : t("activity.approx", { value: text });
-}
-
-/** Agent time where a host's agent turns were not read: `≥ ≈ 8 h 50 m`, and
-    `?` for none, since a lower bound of zero says nothing. */
-export function approxAtLeast(ms: number, lower: boolean, t: TFunction): string {
-  const text = approxText(ms, t);
-  if (!lower) return text;
-  return text === "–" ? "?" : `≥ ${text}`;
-}
-
-/** Agent-hours are a count of hours: halves below 10, whole above. */
-export function agentHoursText(ms: number, locale: Locale): string {
-  const hours = ms / (60 * MINUTE);
-  return `≈ ${hoursNumber(hours >= 10 ? Math.round(hours) : Math.round(hours * 2) / 2, locale)}`;
-}
-
-/** A split rounded so its parts add up to the total shown beside it, in the
-    total's own step (largest remainder). Values in ms. */
-export function partsRound(totalMs: number, parts: readonly number[]): number[] {
-  const unit = (totalMs / MINUTE >= 600 ? 60 : 5) * MINUTE;
-  const target = Math.round(totalMs / unit);
-  const raw = parts.map((part) => Math.max(0, part) / unit);
-  const out = raw.map(Math.floor);
-  let rest = target - out.reduce((sum, value) => sum + value, 0);
-  const order = raw.map((value, index) => [value - out[index]!, index] as const).sort((a, b) => b[0] - a[0]);
-  for (let k = 0; rest > 0 && k < order.length; k += 1, rest -= 1) out[order[k]![1]]! += 1;
-  for (let k = order.length - 1; rest < 0 && k >= 0; k -= 1) {
-    if (out[order[k]![1]]! > 0) {
-      out[order[k]![1]]! -= 1;
-      rest += 1;
-    }
-  }
-  return out.map((value) => value * unit);
-}
-
-/** The agent split of a figure: supervised, unattended (read), unclear. */
-export function agentParts(split: { wallMs: number; supervisedMs: number; unattendedMs: number; unattendedUnreadMs: number }): [number, number, number] {
-  const [supervised = 0, unattended = 0, unclear = 0] = partsRound(split.wallMs, [
-    split.supervisedMs,
-    split.unattendedMs - split.unattendedUnreadMs,
-    split.unattendedUnreadMs,
-  ]);
-  return [supervised, unattended, unclear];
+/** A figure that misses a source is at least itself, and the plus follows the
+    last digit whatever the unit: `33+ h`, `2.1+bn`. Only for a text with one number. */
+export function orMore(text: string, lower: boolean): string {
+  return lower ? text.replace(/\d(?=\D*$)/, "$&+") : text;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -129,7 +76,7 @@ export function dayShort(day: Pick<DayActivity, "start">, locale: Locale, tz: st
   return format(locale, tz, { weekday: "short", day: "numeric" }, day.start + NOON).replace(", ", " ");
 }
 
-/** `Wed 23 Sept`, `ср, 23 вер.`: a day in a tooltip or a sentence. */
+/** `Wed 23 Sept`, `ср, 23 вер.`: a day in full. */
 export function dayLong(day: Pick<DayActivity, "start">, locale: Locale, tz: string): string {
   return format(locale, tz, { weekday: "short", day: "numeric", month: "short" }, day.start + NOON);
 }
@@ -149,31 +96,37 @@ export function dateTimeText(at: number, locale: Locale, tz: string): string {
   return format(locale, tz, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }, at);
 }
 
-/** The header's range: `Thursday, 24 Sept`, `18–24 Sept`, `26 Aug – 24 Sept`. */
-export function rangeText(data: ActivityResponse, locale: Locale): string {
-  const tz = data.params.tz;
-  const first = data.days[0];
-  const last = data.days.at(-1);
-  if (!first || !last) return "";
-  if (data.range.key === "today") return format(locale, tz, { weekday: "long", day: "numeric", month: "short" }, first.start + NOON);
-  const dayFormatter = dateTimeFormatter(intlLocale(locale), tz, { day: "numeric", month: "short" });
-  return dayFormatter.formatRange(new Date(first.start + NOON), new Date(last.start + NOON));
+/** `Dec`, `груд.`: a month under its column. */
+export function monthShort(day: Pick<DayActivity, "start">, locale: Locale, tz: string): string {
+  return format(locale, tz, { month: "short" }, day.start + NOON);
 }
 
-/** Consecutive dates as runs: `22–23 Sept`, `18 Sept, 22–23 Sept`. */
-export function datesText(dates: readonly string[], days: readonly DayActivity[], locale: Locale, tz: string): string {
-  const index = new Map(days.map((day, position) => [day.date, position]));
-  const positions = dates.map((date) => index.get(date)).filter((value): value is number => value !== undefined).sort((a, b) => a - b);
-  const runs: Array<[number, number]> = [];
-  for (const position of positions) {
-    const last = runs.at(-1);
-    if (last && position === last[1] + 1) last[1] = position;
-    else runs.push([position, position]);
+/** `1–16 Oct`, `16 Oct` for two `YYYY-MM-DD` dates. */
+export function datesLabel(from: string, to: string, locale: Locale): string {
+  const a = new Date(`${from}T12:00:00Z`);
+  const b = new Date(`${to}T12:00:00Z`);
+  /* Across a year change a day and a month name would print both years in full: numbers keep it on one line. */
+  if (from.slice(0, 4) !== to.slice(0, 4)) {
+    return dateTimeFormatter(intlLocale(locale), "UTC", { day: "2-digit", month: "2-digit", year: "2-digit" }).formatRange(a, b);
   }
-  const dayFormatter = dateTimeFormatter(intlLocale(locale), tz, { day: "numeric", month: "short" });
-  return runs.map(([from, to]) => from === to
-    ? dayFormatter.format(new Date(days[from]!.start + NOON))
-    : dayFormatter.formatRange(new Date(days[from]!.start + NOON), new Date(days[to]!.start + NOON))).join(", ");
+  const dayFormatter = dateTimeFormatter(intlLocale(locale), "UTC", { day: "numeric", month: "short" });
+  return from === to ? dayFormatter.format(a) : dayFormatter.formatRange(a, b);
+}
+
+/** `11 July`, `11 липня`, with its year only when that is not `year`: `11 July 2025`. */
+export function dateText(at: number, locale: Locale, tz: string, year: string): string {
+  const parts = dateTimeFormatter(intlLocale(locale), tz, { day: "numeric", month: "long", year: "numeric" }).formatToParts(new Date(at));
+  const place = parts.findIndex((part) => part.type === "year");
+  /* What stands after the year (`2025 р.`) would end a sentence twice. */
+  return parts.slice(0, parts[place]!.value === year ? place - 1 : place + 1).map((part) => part.value).join("");
+}
+
+/** The first and the last of some days in a row: `15–16 December`, `30 December 2025 – 2 January`. */
+export function datesText(from: Pick<DayActivity, "date" | "start">, to: Pick<DayActivity, "date" | "start">, locale: Locale, tz: string, year: string): string {
+  const last = dateText(to.start + NOON, locale, tz, year);
+  if (from.date === to.date) return last;
+  if (from.date.slice(0, 7) === to.date.slice(0, 7)) return `${Number(from.date.slice(8))}–${last}`;
+  return `${dateText(from.start + NOON, locale, tz, to.date.slice(0, 4))} – ${last}`;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -202,19 +155,9 @@ export function nameList(names: readonly string[], t: TFunction): string {
   return t("activity.list.andMore", { a: names[0]!, b: names[1]!, count: names.length - 2 });
 }
 
-export const ENGINE_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", copilot: "Copilot", antigravity: "Antigravity" };
-
-export function roleName(role: string, t: TFunction): string {
-  if (role === "unregistered") return t("activity.role.unregistered");
-  if (role === "none") return t("activity.role.none");
-  return role;
-}
-
 /* ------------------------------------------------------------------------ */
 /* Trust                                                                    */
 /* ------------------------------------------------------------------------ */
-
-export type TrustState = "ok" | "lower" | "none";
 
 /** The hosts whose reading bears on the figures shown: every host, or on a
     project's page the hosts that can hold that project. */
@@ -232,29 +175,11 @@ export function nothingRead(data: ActivityResponse): boolean {
 }
 
 /** None of your input was read for any project: every expected host was
-    unread for the whole range and no row counted any. The Projects list and
-    the picker judge their rows by this, whatever project the page is scoped
-    to. Unscoped, the same as `nothingRead`. */
+    unread for the whole range and no row counted any. The projects' list
+    judges its rows by this, whatever project the page is scoped to. Unscoped,
+    the same as `nothingRead`. */
 export function listUnread(data: ActivityResponse): boolean {
   const window = Math.min(data.range.end, data.range.now) - data.range.start;
   return data.coverage.hosts.length > 0 && data.projects.every((row) => row.humanMs === 0 && row.requests === 0)
     && data.coverage.hosts.every((host) => host.unread.reduce((sum, span) => sum + span.end - span.start, 0) >= window);
-}
-
-/** Your time says nothing: nothing was read, or a host holding it was not
-    read and nothing counted (a lower bound of zero). */
-export function youUnknown(data: ActivityResponse): boolean {
-  return nothingRead(data) || (!data.totals.coverage.complete && data.totals.humanMs === 0);
-}
-
-export function trustState(data: ActivityResponse): TrustState {
-  if (nothingRead(data)) return "none";
-  const { totals } = data;
-  return totals.coverage.complete && totals.agentCoverage.complete && totals.missingSourceDays === 0 ? "ok" : "lower";
-}
-
-/** The project the page is scoped to, from the address: `?project=`. */
-export function projectFromSearch(search: string): string | null {
-  const value = new URLSearchParams(search).get("project")?.trim();
-  return value ? value : null;
 }

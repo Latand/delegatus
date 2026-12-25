@@ -1233,7 +1233,7 @@ roots** and nothing else:
   propagated.
 - **Output-directory variables** classified `output-dir`: for example
   `LLV_KANBAN_FRAMES`, `LLV_SEAT_TICK_SHOTS_DIR`, `LLV_TASK_STATES_PNG_DIR`,
-  `ACTIVITY_RENDER_DIR`, `PD_OUT`, `SEND_PAINT_OUT` and
+  `PD_OUT`, `SEND_PAINT_OUT` and
   `LLV_LONG_HISTORY_OUT`. When such a variable holds an absolute local
   directory outside the tree, the runner sets it to `<dir>/out/<NAME>`, and
   the client writes that directory's files into the original local
