@@ -47938,6 +47938,32 @@ describe("team workspaces slice (b)", () => {
    real components, at 1440, 900 and a short 1000 × 700, in both languages and themes. `LLV_SETTINGS_WINDOW_ONLY=<substring,…>`
    reruns a subset and `LLV_SETTINGS_WINDOW_OUT` says where its frames go. */
 describe("the Settings window", () => {
+  browserTest("project memory source Settings frames", async () => {
+    const { captureSettingsWindowFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "project-memory-settings");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+    try {
+      browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_BIN, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+      const only = (frame: string) => frame.includes("-memory-project-");
+      for (const phone of [false, true]) {
+        const frames = await captureSettingsWindowFrames(browser, server.base, path.join(out, phone ? "phone" : "desktop"), phone,
+          only, undefined, phone ? ["phoneSmall", "phone"] : ["desktop", "mid"]);
+        expect(frames.readings).toHaveLength(56);
+        const inherited = frames.readings.filter(reading => reading.key.includes("-memory-project-inherited-"));
+        expect(inherited).toHaveLength(16);
+        for (const reading of inherited) {
+          const lang = reading.key.includes("-uk-") ? "uk" : "en";
+          const visible = reading.definingText?.filter(node => node.rects.length).map(node => node.text.trim());
+          expect(visible).toContain(translate(lang, "memorySource.restoreInstallation"));
+          if (reading.key.includes("-inherited-refused-")) expect(visible).toContain(translate(lang, "memorySource.restoreInstallationFailed"));
+        }
+        expect(frames.failures).toEqual([]);
+      }
+    } finally { await browser?.close(); server.stop(); }
+  }, 300_000);
+
   browserTest("every state renders whole on the desktop, with its numbers read", async () => {
     const { captureSettingsWindowFrames, serveEvidenceFixture } = await import("@/components/kanban/issue1695BrowserHarness");
     const out = path.resolve(process.env.LLV_SETTINGS_WINDOW_OUT ?? ".artifacts/settings-window", "desktop");

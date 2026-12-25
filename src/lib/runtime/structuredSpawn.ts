@@ -47,6 +47,7 @@ import { explicitLaunchProfileSandbox, launchProfileEngineReadOnly, type LaunchP
 import { learnedRulesForLaunchProfile, memoryStartIdentity } from "@/lib/memory/roleLaunch";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
+import { memoryLaunchProject } from "@/lib/memory/source";
 import { codexNativeMemoryEnabled } from "@/lib/agent/codexSpawnPolicy";
 import type { SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
@@ -2719,6 +2720,7 @@ export async function claudeStructuredHostOptions(
 ) {
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
   const launchPaths = claudeHostLaunchPaths(input.account);
+  const project = memoryLaunchProject(input.receipt?.explicitProject ?? profile.project ?? profile.learnedRules?.project, input.spec.cwd);
   return {
     cwd: input.spec.cwd,
     claudeProjectsDir: input.account.transcriptRoot,
@@ -2727,7 +2729,8 @@ export async function claudeStructuredHostOptions(
     allowSubagents: profile.allowSubagents,
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, input.spec.transcript),
     cleanMemory: profile.cleanMemory === true,
-    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
+    project,
+    appendSystemPrompt: await learnedRulesForLaunchProfile(profile, input.receipt && input.registry ? { engine: "claude", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, project, home: input.account.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.account.claudeProvider) } : undefined, onMemoryPrepared),
     mcpServers: profile.mcpServers,
     validateTelegramGrant,
     ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -2814,7 +2817,8 @@ export async function defaultStartHost(
   const env = access.env;
   if (mcpInitializeDeadline !== undefined) env[MCP_INITIALIZE_DEADLINE_ENV] = String(mcpInitializeDeadline);
   if (input.engine === "codex") {
-    const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true);
+    const project = memoryLaunchProject(input.receipt.explicitProject ?? profile.project ?? profile.learnedRules?.project, input.spec.cwd);
+    const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.account.home, profile.allowSubagents, profile.cleanMemory === true, project);
     const options: CodexAppServerHostOptions = {
       cwd: input.spec.cwd,
       codexHome: input.account.home,
@@ -2826,9 +2830,10 @@ export async function defaultStartHost(
       operatorDecisionForms: operatorDecisionFormsRequired(input.receipt.agentRole, input.receipt.artifactPath ?? input.spec.transcript),
       cleanMemory: profile.cleanMemory === true,
       nativeMemoryEnabled,
+      project,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
       omitSkillsInstructions: profile.omitSkillsInstructions === true || sessionOriginFor(input.receipt) === "delegated",
-      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
+      developerInstructions: await learnedRulesForLaunchProfile(profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.receipt.conversationId), cwd: input.spec.cwd, project, home: input.account.home, env, nativeMemoryEnabled }, onMemoryPrepared),
       mcpServers: profile.mcpServers,
       validateTelegramGrant,
       /* Plugin grant from the durable profile (issue #687): present only for

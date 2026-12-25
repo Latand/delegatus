@@ -1842,11 +1842,13 @@ for (const [label, orchestrator] of [["without an orchestrator", false], ["with 
     document.body.appendChild(host);
     const root = createRoot(host);
     try {
-      flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="memory" marker={null} onClose={() => {}} />));
+      flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="memory" currentProject="atlas" marker={null} onClose={() => {}} />));
       await until(() => Boolean(host.querySelector("[data-memory-source-state]")) && host.querySelector("[data-memory-source-state]")!.getAttribute("data-memory-source-state") !== "loading");
       expect(host.querySelector("[data-onboarding-step=memory]")?.getAttribute("aria-current")).toBe("step");
-      expect(host.textContent).toContain("Keep one memory in Delegatus");
+      expect(host.textContent).toContain("Project memory");
       const toggle = host.querySelector("[data-memory-source-switch]") as HTMLButtonElement;
+      // The row reports its loaded state to the parent in a separate effect.
+      if (!orchestrator) await until(() => Boolean(host.querySelector("[data-onboarding-memory-go=orchestrator]")));
       const go = host.querySelector("[data-onboarding-memory-go=orchestrator]") as HTMLElement | null;
       /* Memory is the step under Later: its footer is the one way back, bordered. */
       expect(Array.from(host.querySelectorAll("footer button")).map((button) => button.textContent)).toEqual(["Back to setup"]);
@@ -1854,7 +1856,7 @@ for (const [label, orchestrator] of [["without an orchestrator", false], ["with 
       if (!orchestrator) {
         expect(host.querySelector("[data-memory-source-state]")!.getAttribute("data-memory-source-state")).toBe("needs-orchestrator");
         expect(toggle.disabled).toBe(true);
-        expect(host.querySelector("[data-memory-source-line]")!.textContent).toBe("Needs an orchestrator first: create one in a project.");
+        expect(host.querySelector("[data-memory-source-line]")!.textContent).toBe("Create an orchestrator in this project to start the import.");
         expect(go?.textContent).toBe("Go to Orchestrator");
         flushSync(() => go!.click());
         expect(host.querySelector("[data-onboarding-step=orchestrator]")?.getAttribute("aria-current")).toBe("step");

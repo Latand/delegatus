@@ -2,14 +2,13 @@
 /* The weekly memory report: docs/design/memory-source-switch.md §6 (slice 6)
    and the weekly metrics of docs/design/memory-quality-benchmark.md §4.2.
 
-   bun scripts/memory-weekly-metrics.ts --state-dir <dir> [--baseline FROM/TO] [--window FROM/TO]...
+   bun scripts/memory-weekly-metrics.ts --state-dir <dir> [--project <key>] [--baseline FROM/TO] [--window FROM/TO]...
      [--deployments <deployments.json>]... [--held-change <ISO time>]... [--now <ISO time>]
 
    It copies the state database and the delivery ledger with VACUUM INTO into
    a private temporary directory, reads only the copies, and removes the
-   directory it created. Without --baseline and --window it derives them from
-   memory-source.json: the baseline is the 7 days before the switch press and
-   each trial week starts at drainedAt. A week whose reviews may still complete
+   directory it created. The project trial uses the seven days before the press
+   and the seven days starting at drainedAt. A week whose reviews may still complete
    (until 24 hours after it ends, by --now) is reported as provisional and
    decides nothing; neither does a week the delivery ledger cannot check,
    because it is missing or no longer reaches back over the week. The report
@@ -22,11 +21,16 @@ import os from "node:os";
 import path from "node:path";
 import { weeklyReport, type MetricsInput, type MetricsPipeline, type MetricsWindow } from "../src/lib/memory/weeklyMetrics";
 import { ROLE_HISTORY_COLLECTION, rowsWithCollectedHistory } from "../src/lib/memory/roleHistoryRows";
+import { projectMemoryTrial, validMemoryProject } from "../src/lib/memory/source";
+import { projectAliasResolver } from "../src/lib/projects/aliases";
+import { readProjectDocument, projectAliasStore } from "../src/lib/projects/persistence";
+import { WORKTREE_RECOVERY_COLLECTION } from "../src/lib/projects/worktreeRecoveryStore";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface MetricsArgs {
   stateDir: string;
+  project?: string;
   baseline?: MetricsWindow;
   windows: MetricsWindow[];
   deployments: string[];
@@ -45,6 +49,7 @@ export function parseArgs(argv: readonly string[]): MetricsArgs {
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i], value = argv[i + 1];
     if (flag === "--state-dir" && value) { args.stateDir = value; i += 1; }
+    else if (flag === "--project" && validMemoryProject(value) && !value.startsWith("-") && args.project === undefined) { args.project = value; i += 1; }
     else if (flag === "--baseline") { args.baseline = windowArg(value, flag); i += 1; }
     else if (flag === "--window") { args.windows.push(windowArg(value, flag)); i += 1; }
     else if (flag === "--deployments" && value) { args.deployments.push(value); i += 1; }
@@ -105,7 +110,8 @@ export function readMetricsInput(args: MetricsArgs, scratch: string): MetricsInp
       deliveries = table ? db.query<{ body: string }, []>("SELECT body FROM deliveries ORDER BY sequence").all().map(row => JSON.parse(row.body)) : { unavailable: "missing-table" };
     } finally { db.close(); }
   }
-  const deployments = args.deployments.flatMap(file => { const value = readJson(file); return Array.isArray(value) ? value : []; });
+  const deploymentFiles = args.deployments.length ? args.deployments : [path.join(args.stateDir, "self-update", "deployments.json")];
+  const deployments = deploymentFiles.flatMap(file => { const value = readJson(file); return Array.isArray(value) ? value : []; });
   return {
     pipelines: rows(["pipelines", "pipelines_archive"]) as unknown as MetricsPipeline[],
     memory: rowsWithCollectedHistory(rows(["role_memory"]), () => rows([ROLE_HISTORY_COLLECTION])),
@@ -117,13 +123,47 @@ export function readMetricsInput(args: MetricsArgs, scratch: string): MetricsInp
   };
 }
 
+function reportProject(stateDir: string, scratch: string, requested: string) {
+  const legacy = path.join(stateDir, "project-aliases.json");
+  if (fs.existsSync(legacy)) fs.copyFileSync(legacy, path.join(scratch, "project-aliases.json"));
+  const saved = readProjectDocument(projectAliasStore, "project-aliases.json", scratch);
+  const snapshot = { ...saved, aliases: { ...saved.aliases } };
+  const state = path.join(scratch, "state.sqlite");
+  if (fs.existsSync(state)) {
+    const db = new Database(state, { readonly: true });
+    try {
+      const recovered = db.query<{ value_json: string }, [string]>("SELECT value_json FROM state_rows WHERE collection = ?").all(WORKTREE_RECOVERY_COLLECTION);
+      for (const { value_json } of recovered) {
+        const row = JSON.parse(value_json) as { source: string; target: string };
+        snapshot.aliases[row.source] = row.target;
+      }
+    } finally { db.close(); }
+  }
+  const canonical = projectAliasResolver(snapshot);
+  const key = canonical(requested);
+  const trial = [key, ...Object.keys(snapshot.aliases).filter(alias => alias !== key && canonical(alias) === key)]
+    .map(candidate => projectMemoryTrial(candidate, stateDir)).find(Boolean);
+  return { key, canonical, trial, endedAt: trial?.undo?.at };
+}
+
 export function run(argv: readonly string[]) {
   const args = parseArgs(argv);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "memory-weekly-"));
   try {
     const input = readMetricsInput(args, scratch);
-    const { baseline, windows } = args.baseline ? { baseline: args.baseline, windows: args.windows } : derivedWindows(readJson(path.join(args.stateDir, "memory-source.json")) as never, args.now);
-    return weeklyReport(input, baseline, windows, args.now);
+    const project = args.project ? reportProject(args.stateDir, scratch, args.project) : undefined;
+    if (args.baseline) return weeklyReport(input, args.baseline, args.windows, args.now, project);
+    if (!project) {
+      const source = readJson(path.join(args.stateDir, "memory-source.json")) as Parameters<typeof derivedWindows>[0];
+      const { baseline, windows } = derivedWindows(source, args.now);
+      return weeklyReport(input, baseline, windows, args.now);
+    }
+    if (!project.trial || project.trial.failed) throw Error("project has no recorded trial; give --baseline and --window for an explicit comparison");
+    const source = project.trial.source;
+    const week = 7 * DAY_MS;
+    const throughFirstWeek = source.drainedAt ? new Date(Date.parse(source.drainedAt) + week).toISOString() : args.now;
+    const { baseline, windows } = derivedWindows(source, throughFirstWeek);
+    return weeklyReport(input, baseline, windows, args.now, project);
   } finally {
     // Only the directory this run created.
     fs.rmSync(scratch, { recursive: true, force: true });

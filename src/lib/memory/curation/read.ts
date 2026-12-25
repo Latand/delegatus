@@ -16,7 +16,7 @@ import { leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsage
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
-import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import { projectOnlyCuration, recordDecisionEvidenceRead, type CuratorPass } from "./store";
 import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
@@ -26,7 +26,7 @@ function isPendingCorrection(rule: RuleView): boolean {
 }
 
 function decisionPage(pass: CuratorPass, cursor?: string) {
-  const refs = roleMemoryEnabled() ? pass.decisionEvidence ?? [] : [];
+  const refs = roleMemoryEnabled(pass.project) && !projectOnlyCuration(pass) ? pass.decisionEvidence ?? [] : [];
   let offset = 0;
   if (cursor) {
     const match = /^(curate_[a-f0-9]{24}):(\d{1,2})$/.exec(cursor);
@@ -75,18 +75,19 @@ async function readRuleCuration(pass: CuratorPass, scope: string | undefined, cu
 
 async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined, cursor: string | undefined, now: number, signal?: AbortSignal) {
   const aliases = projectAliasSnapshot();
+  const projectOnly = projectOnlyCuration(pass);
   const { scopes, resolvedScope, project } = withProjectAliasSnapshot(aliases, () => {
-    const scopes = [...new Set(pass.scopes.map(canonicalScope))];
+    const scopes = [...new Set(pass.scopes.map(canonicalScope))].filter(key => !projectOnly || scopeProject(key) === canonicalProject(pass.project));
     const resolvedScope = scope ? canonicalScope(scope) : null;
     if (resolvedScope && !scopes.includes(resolvedScope)) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
     return { scopes, resolvedScope, project: canonicalProject(resolvedScope && scopeProject(resolvedScope) || pass.project) };
   });
   if (resolvedScope) pipelineSelectionSource();
   const attempts = resolvedScope ? await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal }) : {};
-  const views = await curatorScopeViews(project, resolvedScope, now, signal);
+  const views = await curatorScopeViews(project, resolvedScope, now, signal, projectOnly);
   signal?.throwIfAborted();
-  if (JSON.stringify(projectAliasSnapshot().aliases) !== JSON.stringify(aliases.aliases)) throw new StateSnapshotChangedError();
-  if (!resolvedScope) return withProjectAliasSnapshot(aliases, () => inventory(pass, scopes, views));
+  if (projectOnly !== projectOnlyCuration(pass) || JSON.stringify(projectAliasSnapshot().aliases) !== JSON.stringify(aliases.aliases)) throw new StateSnapshotChangedError();
+  if (!resolvedScope) return withProjectAliasSnapshot(aliases, () => inventory(pass, scopes, views, projectOnly));
 
   const held = roleScopeReadMetadata(resolvedScope, pass.id);
   const rules = views[0]!;
@@ -102,7 +103,7 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
   const definition = role ? listRoles().find(r => r.id === role) : null;
   const scaffold = definition ? roleScaffoldBody(definition, Object.fromEntries(definition.parameters.map(parameter => [parameter.key, defaultRoleParameterValue(parameter)]))) + roleFenceBlock(definition) : null;
   const meta = { pass: pass.id, scope: resolvedScope, revision, chars: rules.chars, bound: ROLE_MEMORY_BOUND, attempts, scaffold,
-    ...(swarmRulesEnabled() ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
+    ...(swarmRulesEnabled(pass.project) ? { swarmReceiving: true, swarm: role ? swarmRulesForRole(role).map(({ id, rule }) => ({ id, rule, readOnly: true })) : [] } : {}) };
   const page: Record<string, unknown>[] = [];
   let bytes = Buffer.byteLength(JSON.stringify(meta)) + 512;
   const end = offset < reviewEnd ? reviewEnd : entries.length;
@@ -122,7 +123,7 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
 }
 
-function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
+function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[], projectOnly: boolean) {
   const byScope = new Map(views.map(view => [view.scope, view]));
   const foreign = scopes.filter(scope => !byScope.has(scope));
   const membership = new Map(scopeMembershipRows(foreign).map(row => [row.scope, row]));
@@ -148,10 +149,10 @@ function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
       || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)))
     .slice(0, 4).map(row => row.scope);
   return { pass: pass.id, reviewScopes, ...(pass.resumedFrom ? { resumedFrom: pass.resumedFrom } : {}),
-    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
+    ...(!projectOnly && pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
       decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
-    ...(pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
-    ...(roleMemoryEnabled() && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
+    ...(!projectOnly && pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
+    ...(!projectOnly && roleMemoryEnabled(pass.project) && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
     ...(pass.importBatch ? { import: { candidates: pass.importBatch.candidates.length, scope: "imports" } } : {}), scopes: rows };
 }
 
