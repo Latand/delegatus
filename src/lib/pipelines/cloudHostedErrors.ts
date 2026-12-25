@@ -18,10 +18,43 @@ export class HostedSessionTimeout extends HostedCloudError {
   constructor() { super("Codex Cloud session deadline expired", "invalid"); }
 }
 
+/** The provider asked this account to slow down (429). `category` stays what each
+ * transport already reported, so the engine's own polling reads it as before. */
+export class HostedRateLimit extends HostedCloudError {
+  constructor(message: string, category: HostedCloudFailure, readonly retryAfterMs: number | null) { super(message, category, true); }
+}
+
+/** The account is signed in as somebody else than when the task was submitted. */
+export class HostedLoginChanged extends HostedCloudError {
+  constructor(label: string) { super(`${label} login changed since the task was submitted`, "account-limit", true); }
+}
+
+/** Nothing records which user of the account submitted the task, so no login can be shown to be theirs. */
+export class HostedSubmitterUnknown extends HostedCloudError {
+  constructor(label: string) { super(`${label} task has no record of the login that submitted it`, "account-limit", true); }
+}
+
+/** One reply was larger than the transport reads; a smaller page may fit. */
+export class HostedReplyTooLarge extends HostedCloudError {
+  constructor(label: string) { super(`${label} reply exceeded its byte limit`, "unavailable", true); }
+}
+
+/** The longest delay a timer holds (24.8 days); a longer one would fire at once. */
+const LONGEST_WAIT_MS = 2 ** 31 - 1;
+const boundedWait = (wait: number): number | null => Number.isFinite(wait) ? Math.min(LONGEST_WAIT_MS, Math.max(1_000, Math.ceil(wait))) : null;
+
+/** `Retry-After` as seconds or an HTTP date, at least one second and never shortened. */
+export function retryAfterMs(header: unknown, now: number): number | null {
+  if (typeof header !== "string" || !header.trim()) return null;
+  return boundedWait(/^\d+$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - now);
+}
+
 /** How a provider refusal reads: a known limit, a proven error in the stage's
  * own configuration, or an unknown cause that proves nothing about the stage. */
 export type HostedRefusalKind = "account-limit" | "cloud-limit" | "configuration" | "unknown";
 export class HostedRpcRefusal extends HostedCloudError {
+  /** Set when the refusal is a slow-down by its own code: how long it asked for, if it said. */
+  throttle?: { retryAfterMs: number | null };
   constructor(message: string, category: HostedCloudFailure, readonly refusal: HostedRefusalKind) { super(message, category, true); }
 }
 
@@ -37,18 +70,31 @@ export class HostedEnvironmentOffline extends HostedRegistryConnectRefusal {
 }
 
 type Secrets = readonly (string | undefined)[];
-/** Remove the session's own credentials, URLs, header values and quoted
- * credential assignments as well as the shared redactor's token families. */
-export function scrubCloudText(value: string, secrets: Secrets, limit: number): string {
+const AUTHORIZATION_VALUE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/._=-]+/gi;
+const CREDENTIAL_ASSIGNMENT = /(["']?[\w.-]*(?:api[_-]?key|token|authorization|cookie|secret|password|passwd|pwd)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi;
+
+/** Every spelling of the session's own credentials, removed. */
+export function withoutSecrets(value: string, secrets: Secrets): string {
   let clean = value;
   for (const secret of secrets) if (secret) {
     for (const form of new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])) {
       clean = clean.replaceAll(form, "[redacted]");
     }
   }
-  clean = clean.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/._=-]+/gi, "[redacted]")
+  return clean;
+}
+
+/** Authorization values and quoted or bare credential assignments. */
+export function withoutCredentials(value: string): string {
+  return value.replace(AUTHORIZATION_VALUE, "[redacted]").replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
+}
+
+/** Remove the session's own credentials, URLs, header values and quoted
+ * credential assignments as well as the shared redactor's token families. */
+export function scrubCloudText(value: string, secrets: Secrets, limit: number): string {
+  const clean = withoutSecrets(value, secrets).replace(AUTHORIZATION_VALUE, "[redacted]")
     .replace(/https?:\/\/[^\s<>"']+/gi, "[redacted-url]")
-    .replace(/(["']?[\w.-]*(?:api[_-]?key|token|authorization|cookie|secret|password|passwd|pwd)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi, "$1[redacted]");
+    .replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
   return redactBounded(clean, limit).replace(/\p{Cc}+/gu, " ").trim();
 }
 
@@ -70,7 +116,20 @@ const CLOUD_LIMIT_CODES = ["cloudCapacityExceeded", "environmentTimeLimitExceede
 // only its bad-request refusal proves a stage configuration error.
 const CONFIGURATION_CODES: Record<string, string[]> = { "thread/start": ["badRequest"] };
 
-export function hostedRpcFailure(error: { code?: unknown; message?: unknown; data?: { code?: unknown; codexErrorInfo?: unknown } },
+type RpcError = { code?: unknown; message?: unknown; data?: { code?: unknown; codexErrorInfo?: unknown; retryAfterMs?: unknown; retryAfter?: unknown; retry_after?: unknown } };
+
+/** Only an explicit slow-down counts; a spent quota is not one. */
+function rpcThrottle(error: RpcError): HostedRpcRefusal["throttle"] {
+  const info = error.data?.codexErrorInfo, nested = info && typeof info === "object" ? Object.values(info) : [];
+  const codes = [error.code, error.data?.code, info, ...(info && typeof info === "object" ? Object.keys(info) : []),
+    ...nested.map(value => value && typeof value === "object" ? (value as { httpStatusCode?: unknown }).httpStatusCode : undefined)];
+  if (!codes.some(code => ["429", "rateLimitExceeded", "rate_limit_exceeded"].includes(String(code)))) return undefined;
+  const { retryAfterMs: milliseconds, retryAfter, retry_after } = error.data ?? {}, seconds = retryAfter ?? retry_after;
+  return { retryAfterMs: typeof milliseconds === "number" ? boundedWait(milliseconds)
+    : typeof seconds === "number" ? boundedWait(seconds * 1000) : retryAfterMs(seconds, Date.now()) };
+}
+
+export function hostedRpcFailure(error: RpcError,
   context: { method?: string; secrets?: Secrets } = {}): HostedRpcRefusal {
   const info = error.data?.codexErrorInfo;
   const raw = error.data?.code ?? (info && typeof info === "object" && Object.keys(info).length === 1 ? Object.keys(info)[0] : info) ?? error.code;
@@ -95,7 +154,9 @@ export function hostedRpcFailure(error: { code?: unknown; message?: unknown; dat
   const summary = [context.method && plain(context.method) ? context.method : "",
     `code ${!code ? "none" : plain(code) ? code : "unrecognised"}`, rpc && rpc !== code ? `rpc ${rpc}` : "", `category ${refusal}`].filter(Boolean).join(", ");
   const message = cloudDiagnosticText(error.message, context.secrets ?? [], 600);
-  return new HostedRpcRefusal(`Codex Cloud RPC refused (${summary})${message ? `: ${message}` : ""}`, category, refusal);
+  const failure = new HostedRpcRefusal(`Codex Cloud RPC refused (${summary})${message ? `: ${message}` : ""}`, category, refusal);
+  failure.throttle = rpcThrottle(error);
+  return failure;
 }
 
 /** A non-zero exit of the pre-model lane branch fetch/checkout. The provider
@@ -108,7 +169,8 @@ export function hostedPreparationFailure(exitCode: unknown, stderr: unknown, sec
   return new HostedCloudError(`Codex Cloud lane branch preparation failed (exit ${exit}, category preparation)${tail ? `: ${tail}` : ""}`, "cloud-limit", true);
 }
 
-export function hostedHttpFailure(status: number): HostedCloudError {
+export function hostedHttpFailure(status: number, retryAfter?: unknown): HostedCloudError {
+  if (status === 429) return new HostedRateLimit("Codex Cloud handshake refused", "account-limit", retryAfterMs(retryAfter, Date.now()));
   return new HostedCloudError("Codex Cloud handshake refused",
     [401, 403, 429].includes(status) ? "account-limit"
       : [500, 502, 503, 504].includes(status) ? "unavailable" : "invalid");

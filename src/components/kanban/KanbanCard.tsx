@@ -17,7 +17,7 @@ import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { EngineMark } from "@/components/EngineMark";
 import { cleanTitle, fmtAge } from "@/components/utils";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
-import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
 import { PipelineBlock, PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/components/pipelines/DraftStageControls";
@@ -121,7 +121,8 @@ function selectedStages(pipeline: Pipeline, readerKeys: readonly string[], draft
   const selected = new Set<string>(drafts.filter((draft) => draft.pipelineId === pipeline.id).map((draft) => draft.stageId));
   for (const run of pipeline.runs) {
     const attempt = latestAttempt(pipeline, run.stageId);
-    const identity = attempt?.conversationId ?? attempt?.agentPath;
+    const target = attemptConversation(pipeline, run.stageId, attempt);
+    const identity = target?.conversationId ?? target?.agentPath;
     if (identity && open.has(identity)) selected.add(run.stageId);
   }
   return selected;

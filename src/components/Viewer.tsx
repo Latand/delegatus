@@ -1032,6 +1032,15 @@ function ViewerApp() {
   const openOverOverview = useCallback((file: FileEntry, { catalog = false }: { catalog?: boolean } = {}) => {
     const nav = mobileNav;
     const onTop = topScreen(nav.getState());
+    /* A cloud conversation is no file: no address names it and nothing is
+       asked of the file list, so only its screen goes on the stack. Its lane
+       names the project, after a reload too (`overviewScreenProject`). */
+    if (file.cloudAttempt) {
+      if (onTop.kind !== "chat" || onTop.id !== file.path) nav.push({ kind: "chat", id: file.path });
+      setPendingHash(null);
+      setStaleFocusNotice(false);
+      return;
+    }
     const fileProject = projectKey(file);
     setOpenedOverOverview((known) => (known.get(file.path) === fileProject ? known : new Map(known).set(file.path, fileProject)));
     recordFocusNavigation(file, fileProject, { restore: true });

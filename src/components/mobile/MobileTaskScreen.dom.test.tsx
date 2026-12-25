@@ -523,6 +523,23 @@ test("a live lane is its numbered stage list: who runs each stage once, the curr
   expect(done.querySelector("ol.pb-stages")).toBeNull();
 });
 
+test("a cloud attempt opens the conversation screen from its lane and from the chronology, as a local one does", () => {
+  const running = lane("running-a", "running", "running", 420);
+  Object.assign(running.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "polling", taskId: "session_fixture", taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn" } } });
+  const done = lane("done-a", "completed", "passed", 3_600);
+  Object.assign(done.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "completed", taskId: "session_done", taskUrl: "https://example.com/cloud/session_done", thread: { threadId: "session_done", turnId: "turn" } } });
+  const opened: FileEntry[] = [];
+  const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { pipelines: [running, done], onOpen: (entry) => opened.push(entry) });
+  click(q(host, '[data-phone-task-lane="running-a"] [data-open-conversation="implement"]'));
+  for (const row of qa(host, "button.chronology-open")) click(row);
+  const paths = [...new Set(opened.map((entry) => entry.path))];
+  expect(paths).toContain("cloud:running-a:implement:1");
+  expect(paths).toContain("cloud:done-a:implement:1");
+  expect(opened.every((entry) => entry.cloudAttempt !== undefined)).toBe(true);
+});
+
 test("the task screen groups what it holds: 24 px between the stages, the task with its agents and its history, 8 px inside each (#2148)", () => {
   const { host } = mount(taskPorts([]), noPipelinePorts);
   const groups = q(host, "[data-phone-task-groups]")!;

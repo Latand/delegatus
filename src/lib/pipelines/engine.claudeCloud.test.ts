@@ -209,6 +209,21 @@ test.each([
   } finally { fake.stop(); }
 });
 
+test("a completed turn whose stage then fails keeps the record that it completed", async () => {
+  const { h, fake } = await fixture();
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await step(h);
+    const exec = h.ports.exec;
+    h.ports.exec = async (command, args, ...rest) => args[0] === "ls-remote"
+      ? { code: 0, stdout: `${"f".repeat(40)}\t${args.at(-1)}\n`, stderr: "" } : exec(command, args, ...rest);
+    for (let i = 0; i < 8 && attempt().state !== "failed"; i++) { h.advanceWallClock(30_000); await step(h); }
+    expect(attempt().error).toContain("reviewed head moved");
+    /* The conversation reads this: the turn ended, whatever the stage did next. */
+    expect(attempt().cloud?.observed?.state).toBe("completed");
+    expect(attempt().cloud?.failureConfirmed).toBeUndefined();
+  } finally { fake.stop(); }
+});
+
 test("an unknown run outcome keeps custody: no second run, no local start", async () => {
   const { h, fake } = await fixture({ runAnswer: () => new Response("{}", { status: 503 }) });
   try {
