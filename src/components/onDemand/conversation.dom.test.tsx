@@ -49,6 +49,8 @@ const waitingFeed = () => document.querySelector("[data-skeleton='feed']");
 const waitingField = () => document.querySelector<HTMLElement>("[data-late-composer] textarea");
 const failures = () => [...document.querySelectorAll("[data-load-failure]")];
 const focused = () => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.id;
+/* The waiting field hands the keyboard over in a frame after the composer is drawn. */
+const handedOver = async () => { for (let turn = 0; turn < 100 && focused() !== "Real"; turn += 1) await settle(() => {}); };
 afterEach(async () => { await act(async () => { root?.unmount(); }); root = null; document.body.innerHTML = ""; });
 
 test("the transcript and the composer have their places at once and arrive in one download", async () => {
@@ -65,6 +67,7 @@ test("the keyboard put in the waiting field goes to the composer's field", async
   await open();
   waitingField()!.focus();
   await settle(() => asks[0]!.arrive());
+  await handedOver();
   expect(focused()).toBe("Real");
 });
 
@@ -72,6 +75,8 @@ test("the composer takes no keyboard from another control", async () => {
   await open();
   document.getElementById("elsewhere")!.focus();
   await settle(() => asks[0]!.arrive());
+  await settle(() => {});
+  expect(document.querySelector("textarea[aria-label=Real]")).not.toBeNull();
   expect(focused()).toBe("elsewhere");
 });
 
