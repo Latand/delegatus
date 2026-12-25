@@ -151,7 +151,7 @@ export const LATE = 9_000;
 export function peopleSteps(lang: Lang, pictures: readonly string[]): Step[] {
   const text = PEOPLE[lang];
   return [
-    { ask: text.short }, { ask: text.seen, pictures: pictures.slice(1) }, { ask: "", pictures: pictures.slice(0, 1) }, { ask: text.long }, { ask: text.count }, { ask: text.lines }, { ask: text.form }, { ask: text.nobody, nobody: true },
+    { ask: text.short }, { ask: text.seen, pictures: pictures.slice(1) }, { ask: "", pictures: pictures.slice(0, 1) }, { ask: text.long }, { ask: text.count }, { ask: text.lines }, { ask: text.form }, { ask: text.nobody, nobody: true as const },
     { ask: text.agent, by: "reviewer" }, { ask: text.tick, by: "seat-tick" },
   ].flatMap((step): Step[] => [step, { say: text.reply }]);
 }
