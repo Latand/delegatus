@@ -42,6 +42,8 @@ import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
 import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
+import { seatFormSourceVisible } from "@/lib/prototypeReview/reportRead";
+import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
@@ -458,6 +460,25 @@ export function retainResponseAuthority(context: McpToolCallContext, check: () =
   if (!context.responseAuthority) return;
   const withinCall = AsyncLocalStorage.snapshot();
   context.responseAuthority.checks.push(() => withinCall(check));
+}
+
+/** A keyed read can contain an older projection. Recheck the report source
+ * while the receipt still carries full digests, before returning any text. */
+function disclosePrototypeRead(args: McpToolArgs, result: McpToolResult, context?: McpToolCallContext): McpToolResult {
+  if (!result.ok || result.taskId !== null || !Array.isArray(result.rounds)) return result;
+  const rounds = result.rounds as PrototypeRoundRead[];
+  const visible = rounds.filter(round => seatFormSourceVisible(round));
+  const refusal = () => new McpToolRefusal("the report has no proved preview in this project", { code: "workspace_forbidden", retryable: false });
+  if (visible.length !== rounds.length && args.reviewId !== undefined) {
+    const error = refusal();
+    return failure("read_prototype_review", clientRequestId(args), "workspace_forbidden", error.message, false, false, error.details);
+  }
+  if (context) retainResponseAuthority(context, () => {
+    if (visible.some(round => !seatFormSourceVisible(round))) throw refusal();
+  });
+  if (visible.length === rounds.length) return result;
+  return { ...result, rounds: visible,
+    waitingReviewId: visible.filter(round => !round.decision && !round.hidden && !round.supersededBy).at(-1)?.id ?? null };
 }
 
 export interface McpBoardRead {
@@ -3189,6 +3210,7 @@ export function createMcpToolService(
         }
       });
       let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
+      if (tool === "read_prototype_review") result = disclosePrototypeRead(effective, result, context);
       if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
@@ -3263,6 +3285,7 @@ export function createMcpToolService(
         }
         if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
+        if (typedTool === "read_prototype_review") result = disclosePrototypeRead(effectiveArgs, result, context);
         // A hints receipt carries locations. Only the original request can
         // supply the draft bytes to render those locations, including on replay.
         if (typedTool === "issue_report" && effectiveArgs.action === "hints" && result.ok && Array.isArray(result.hintLocations)
@@ -4617,7 +4640,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   "request_secret": "Ask the operator for a secret (a password, token or key) that Delegatus writes to a file for you; you never see the value. Never ask for a secret in chat. Only this project's orchestrator and the agents it launched may ask. The operator types the value in Delegatus (Decisions, desktop and phone) and sees who asks, the purpose and the exact destination. destination: {kind:\"file\", path, replace?, trailingNewline?} writes a file holding the value (and by default one newline), or {kind:\"env\", path, key} adds or replaces one KEY=value line in a .env file. Use an absolute path (~/ expands) inside a registered folder of the calling project or an operator-allowed folder, for example /workspace/project/.env.local if /workspace/project is an allowed root. The parent directory must exist. In a Git worktree the file must be untracked and ignored. The file ends at mode 600. format: line (default, one line of text) or token (printable ASCII, no spaces); minLength optional; expiresInMinutes 5–10080, default 1440. The answer is pending with the resolved destination; when the request is saved, declined or expires you get one message with the destination and the value's length, and read_secret_request reads its state. cancelRequestId with clientRequestId alone withdraws your own pending request. Do not print, copy or commit the written file.",
   read_secret_request: "Read secret requests: requestId reads one, otherwise your own requests newest first (state filter, limit 1–20). The project's orchestrator reads every request of its project. Answers carry the state, destination, purpose, times and, once saved, the value's length; never the value. A pending request past its expiry is recorded as expired by the read.",
   read_prototype_review: "Rounds carry questions; decision.answers holds option indexes per question id. Local decisions expose decision.decidedBy.kind (operator, member, agent, or legatus). decision.skipped:true means the author took the recommendations. An answer's skipped:true (no options) means the author set that question aside as already decided or no longer relevant; do not ask it again. Read a task's prototype reviews, newest waiting round, chosen variant numbers, exact comment, time and delivery state. Only the newest round can wait; an undecided round a later decision retired stays in the history with supersededBy naming that decided round. Pipeline callers may omit taskId; a seat that omits it reads its own taskless questions; other callers supply it. The current Legatus seat can pass the full reviewId alone to read one form in its reach, or a taskless form it published itself. Read the full form before deciding. Media URLs are installation-local and absent where copies are unavailable. This tool makes no choice and sends no message.",
-  legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Read ordinary forms with read_prototype_review using the full reviewId from the wake. Pass the same reviewId with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. For a Delegatus issue-report form, review the exact preview and explicitly select the first option to approve. The operator must have enabled the separate issue-report policy. Leave hinted reports for the operator. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
+  legatus_decide: "The current Legatus seat can answer a waiting local seat form when the installation's Legatus decision setting is enabled. Read forms with read_prototype_review using the full reviewId from the wake. Pass the same reviewId with skip:true to take every recommendation, or answers with one entry per question and zero-based option indexes. Consult role memory for the project and optionally cite one ruleId you received or opened. For a Delegatus issue-report form, read issueReportPreview in the form response and explicitly select the first option to approve. The operator must have enabled the separate issue-report policy. Leave hinted reports for the operator. The saved answer is authored by Legatus and delivered through the usual seat decision path. Native associations, secret requests, variant reviews and previously settled forms are ineligible.",
   dismiss_attention: [
     'Use target {kind:"unconfirmed-delivery",conversationId} to read the current unconfirmed message list. Add an operationId from that list to acknowledge that one row. The installation owner or the recipient seat (including Legatus) may do this. Acknowledgement records the caller and time, clears the row from the alarm count and keeps its delivery outcome. Supply a clientRequestId on either form. This target takes no undo, reason, escalate or separate acknowledge argument.',
     'For a decided round whose answer was carried out another way, pass a prototype target and acknowledge:{evidence:"What was carried out and its durable proof"}. Only its project seat or operator may acknowledge. Stores evidence (1–2000 characters), server attribution and time; settles delivery as acknowledged without sending anything. The task may then complete, its delivery attention clears and its wake signal stops. Undecided, successfully sent and pending deliveries refuse. Same evidence replays; different evidence conflicts. Cannot combine with undo, reason or escalate. Read read_prototype_review for the retained evidence. This acknowledgement is available through MCP.',

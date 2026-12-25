@@ -105,7 +105,7 @@ test("status distinguishes the installation owner's review chat from the fallbac
   team.insertMember({ id: "review-owner", name: "Owner", role: "owner", status: "active", color: "coral",
     telegram: { userId: owner.owner.id, username: null, firstName: null, linkedAt: owner.pairedAt },
     createdAt: owner.pairedAt, createdBy: "fixture", revokedAt: null });
-  const session = mintSession(team, "review-owner", "telegram", { surface: "desktop", browser: "chrome" });
+  const session = mintSession(team, "review-owner", "telegram", { surface: "desktop", browser: "chrome" }, undefined, owner.owner.id);
   const destination = async () => {
     const response = await GET(new NextRequest(`${origin}/api/external-relay`, {
       headers: { ...operator(), cookie: `${MEMBER_COOKIE}=${session.value}` },

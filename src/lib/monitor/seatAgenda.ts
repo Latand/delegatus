@@ -63,7 +63,7 @@ type AgendaFormRef = Pick<SeatAgendaEntry, "ref" | "task_id" | "source_project">
 
 function waitingAgendaForm(entry: AgendaFormRef, recipient: string) {
   try {
-    const target = legatusFormTarget(recipient, entry.ref, entry.task_id, "agenda");
+    const target = legatusFormTarget(recipient, entry.ref, entry.task_id, undefined, "agenda");
     return target.project === canonicalProject(entry.source_project) ? target : null;
   } catch (error) {
     if (error instanceof PrototypeError) return null;

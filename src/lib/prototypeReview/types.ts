@@ -135,6 +135,8 @@ export interface PrototypeReviewRound {
   questions?: PrototypeQuestion[];
   decision?: PrototypeDecision;
   priorDelegatedReport?: { at: string; revision: number };
+  /** A replacement seat form owns the pending approval for this report. */
+  supersededBy?: string;
   mediaRemovedAt?: string;
   /** Local Telegram receipt. Reasons are codes, never provider descriptions. */
   telegramPost?: PrototypeTelegramPost;
@@ -193,12 +195,10 @@ export type FormTimerView = {
   /** What Legatus takes at the deadline: each question's recommended option. */
   takes: Array<{ questionId: string; label: string }>;
 } | { state: "operator-only" };
-/** A read's round. Superseded rounds name the later decided round that retired
-    them; the mark is derived on read and never crosses to another installation. */
+/** A read's round. Superseded rounds name the round that retired them. */
 export interface PrototypeRoundRead extends PrototypeRoundView {
   /** Local author kind. Linked metadata and old replicas may omit it. */
   decision?: NonNullable<PrototypeRoundView["decision"]> & { decidedBy?: { kind: NonNullable<PrototypeDecision["decidedBy"]>["kind"] } };
-  supersededBy?: string;
   hidden?: { at: string; by: import("@/lib/attention/dismissalTypes").DismissedBy };
 }
 export interface PrototypeReviewRead {

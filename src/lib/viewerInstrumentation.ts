@@ -1410,6 +1410,13 @@ export async function registerViewerRuntime(): Promise<void> {
     await startupBarrier.run(() => retireSeatRecoveryPlaceholdersAtStartup(undefined, assertStartupActive));
     assertStartupActive();
     activationStep();
+    const { reconcilePendingIssueReportForms } = await import("@/lib/prototypeReview/seatRounds");
+    await startupBarrier.run(() => waitForStateLock("issue-report.recover-forms", () => {
+      assertStartupActive();
+      reconcilePendingIssueReportForms();
+    }, { signal: startupAbort.signal }));
+    assertStartupActive();
+    activationStep();
     const { migrateWaitingFormRefsInWorker } = await import("@/lib/state/durability");
     await completeViewerRuntimeActivation({
       migrateWaitingFormRefs: async () => {

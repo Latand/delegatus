@@ -62,6 +62,8 @@ export interface PublicDenyList {
   accounts: readonly string[];
   /** People the bot has seen in its chats: display names and handles. */
   people: readonly string[];
+  /** Explicit team-directory names, including short names and common words. */
+  teamNames?: readonly string[];
   /** The OS user name, the home directory's name and the machine's host names. */
   local: readonly string[];
   /** Other projects: their `owner/repo` and their repository or folder names. */
@@ -157,6 +159,40 @@ export interface PrivateMatch {
   end: number;
 }
 
+/** NFKC can compose across original characters and reorder combining marks.
+ * The two decompositions contain the same scalars, and canonical ordering
+ * preserves the relative order of equal scalars. Match their occurrences to
+ * recover the source of each scalar, even when the compose step moved it. */
+function normalizedNameOffsets(text: string, normalized: string): Array<{ start: number; end: number }> {
+  const sources = new Map<string, { spans: Array<{ start: number; end: number }>; next: number }>();
+  let start = 0;
+  for (const scalar of text) {
+    const end = start + scalar.length;
+    for (const part of scalar.normalize("NFKD")) {
+      let source = sources.get(part);
+      if (!source) {
+        source = { spans: [], next: 0 };
+        sources.set(part, source);
+      }
+      source.spans.push({ start, end });
+    }
+    start = end;
+  }
+  const offsets = [];
+  for (const scalar of normalized) {
+    let start = text.length;
+    let end = 0;
+    for (const part of scalar.normalize("NFD")) {
+      const source = sources.get(part)!;
+      const span = source.spans[source.next++]!;
+      start = Math.min(start, span.start);
+      end = Math.max(end, span.end);
+    }
+    for (let i = 0; i < scalar.length; i++) offsets.push({ start, end });
+  }
+  return offsets;
+}
+
 /** Shared pattern occurrences. Issue reports use these as advisory pointers.
     Manager reports retain their existing class-based filtering policy. */
 export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_LIST): PrivateMatch[] {
@@ -186,6 +222,31 @@ export function privateMatches(text: string, deny: PublicDenyList = EMPTY_DENY_L
   };
   names("account", deny.accounts);
   names("person", deny.people);
+  if (deny.teamNames?.length) {
+    const canonicalText = text.normalize("NFKC");
+    let offsets: ReturnType<typeof normalizedNameOffsets> | undefined;
+    const teamNames = new Set(deny.teamNames.map(value => value.normalize("NFKC").trim()));
+    for (const name of teamNames) {
+      if (!name) continue;
+      const pattern = wholeWord(name);
+      for (const match of canonicalText.matchAll(new RegExp(pattern.source, pattern.flags + "g"))) {
+        let start = match.index;
+        let end = start + match[0].length;
+        if (canonicalText !== text) {
+          offsets ??= normalizedNameOffsets(text, canonicalText);
+          let sourceStart = text.length;
+          let sourceEnd = 0;
+          for (let i = start; i < end; i++) {
+            sourceStart = Math.min(sourceStart, offsets[i]!.start);
+            sourceEnd = Math.max(sourceEnd, offsets[i]!.end);
+          }
+          start = sourceStart;
+          end = sourceEnd;
+        }
+        found.push({ class: "person", start, end });
+      }
+    }
+  }
   names("host", deny.local);
   for (const project of deny.projects) {
     if (project.repository?.includes("/")) scan("project", new RegExp(escape(project.repository), "i"));

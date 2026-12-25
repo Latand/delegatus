@@ -801,7 +801,8 @@ test("Add me refuses a second pairing and a solo install without an entry or aud
   const request = new NextRequest("http://127.0.0.1:1");
   await expect(addPairedOwnerRequester(request, a.id, target.id, 0)).rejects.toMatchObject({ code: "owner_required" });
   const store = ownerMember();
-  const session = mintSession(store, store.owner()!.id, "telegram", { surface: "desktop", browser: "chrome" });
+  const member = store.owner()!;
+  const session = mintSession(store, member.id, "telegram", { surface: "desktop", browser: "chrome" }, undefined, member.telegram?.userId);
   const ownerRequest = new NextRequest("http://127.0.0.1:1", { headers: { cookie: `${MEMBER_COOKIE}=${session.value}` } });
   await expect(addPairedOwnerRequester(ownerRequest, b.id, target.id, 0)).rejects.toMatchObject({ code: "owner_required" });
   expect(fs.readFileSync(externalRelayFile("relays"), "utf8")).toBe(before);

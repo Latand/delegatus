@@ -79,6 +79,8 @@ export interface IssueReportPreview extends Partial<IssueReportReview> {
   createdAt: string;
   /** The conversation that wrote it. */
   createdBy: string | null;
+  /** Server-resolved project of the original preview. */
+  project?: string;
   /** When each seat first read the stored text back, which is what it shows the operator. */
   shown: { seat: string; at: string }[];
   /** `publishing` is a claim nobody settled: the forge may hold the issue. */
@@ -94,6 +96,7 @@ export function issueReportDigest(report: { title: string; body: string }): stri
 export const issueReportsDir = () => statePath("issue-reports");
 
 const textFile = (digest: string, directory: string) => path.join(directory, `${digest}.json`);
+type ReportSourceCheck = (source: Pick<IssueReportPreview, "createdBy" | "project">) => boolean;
 const publicationFile = (digest: string, directory: string) => path.join(directory, `${digest}.publication.json`);
 const shownFile = (digest: string, seat: string, directory: string) =>
   path.join(directory, `${digest}.shown.${crypto.createHash("sha256").update(seat).digest("hex").slice(0, 16)}.json`);
@@ -191,23 +194,41 @@ export function retainIssueReportHints(digest: string, review: ReportHints, dire
   withIssueReportReview(digest, directory, () => writeObservedHints(digest, review, directory));
 }
 
+function readIssueReportRecord(digest: string, directory: string, allowsSource?: ReportSourceCheck) {
+  if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
+  const parsed = readJson(textFile(digest, directory));
+  if (!parsed || parsed.schemaVersion !== 1 || parsed.digest !== digest) return null;
+  const createdBy = typeof parsed.createdBy === "string" ? parsed.createdBy : null;
+  const project = typeof parsed.project === "string" && parsed.project ? parsed.project : undefined;
+  if (allowsSource && !allowsSource({ createdBy, project })) return null;
+  const { title, body } = parsed;
+  if (typeof title !== "string" || typeof body !== "string" || issueReportDigest({ title, body }) !== digest) return null;
+  return { parsed, title, body, createdBy, project };
+}
+
+/** Authenticate the source and verify the exact text before exposing its title. */
+export function readIssueReportFormSource(digest: string, allowsSource: ReportSourceCheck,
+  directory = issueReportsDir()): { digest: string; title: string } | null {
+  const record = readIssueReportRecord(digest, directory, allowsSource);
+  return record && { digest, title: record.title };
+}
+
 /** The stored preview, or null when there is none or its text no longer
     matches the digest it is filed under. */
 export function readIssueReportText(digest: string, directory = issueReportsDir()): Omit<IssueReportPreview, "shown" | "state" | "publication"> | null {
-  if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
-  const parsed = readJson(textFile(digest, directory));
-  if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.title !== "string" || typeof parsed.body !== "string") return null;
-  if (parsed.digest !== digest || issueReportDigest({ title: parsed.title, body: parsed.body }) !== digest) return null;
+  const record = readIssueReportRecord(digest, directory);
+  if (!record) return null;
+  const { parsed, title, body, createdBy, project } = record;
   const review = storedHints(digest, directory);
   const merged = mergeHints({
     hints: Array.isArray(parsed.hints) ? parsed.hints.map(reportHintLocation) : [],
     hintWarnings: Array.isArray(parsed.hintWarnings) ? parsed.hintWarnings : [],
   }, review);
-  const report = { title: parsed.title, body: parsed.body };
+  const report = { title, body };
   return {
-    schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title: parsed.title, body: parsed.body,
+    schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title, body,
     createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
-    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+    createdBy, ...(project ? { project } : {}),
     ...(parsed.privacyJudgment ? { privacyJudgment: { ...parsed.privacyJudgment as IssueReportPrivacyJudgment,
       ...(review.reporterDisposition ? { disposition: review.reporterDisposition } : {}) } } : {}),
     ...(Array.isArray(parsed.hints) || merged.hints.length ? { hints: restoreReportHints(report, merged.hints) } : {}),
@@ -240,7 +261,7 @@ export function readIssueReportPreview(digest: string, directory = issueReportsD
 export function recordIssueReportPreview(
   report: { title: string; body: string } & Partial<IssueReportReview>,
   createdBy: string | null,
-  options: { directory?: string; now?: Date } = {},
+  options: { directory?: string; now?: Date; project?: string } = {},
 ): IssueReportPreview {
   const directory = options.directory ?? issueReportsDir();
   const now = options.now ?? new Date();
@@ -262,6 +283,7 @@ export function recordIssueReportPreview(
     createOnce(file, {
       schemaVersion: 1, consentTracked, digest, title: report.title, body: report.body, privacyJudgment: report.privacyJudgment,
       hints: report.hints, hintWarnings: report.hintWarnings, createdAt: now.toISOString(), createdBy,
+      project: options.project,
     });
     return readIssueReportPreview(digest, directory)!;
   });
@@ -269,6 +291,20 @@ export function recordIssueReportPreview(
 
 export function issueReportWasShown(digest: string, seat: string, directory = issueReportsDir()): boolean {
   return ISSUE_REPORT_DIGEST.test(digest) && readJson(shownFile(digest, seat, directory))?.seat === seat;
+}
+
+function formPreviewReceiptFile(digest: string, scope: string, directory: string): string {
+  const key = crypto.createHash("sha256").update(scope).digest("hex");
+  return path.join(directory, "form-reads", `${digest}.${key}.json`);
+}
+
+/** A scoped MCP read is proof for this form and Legatus designation. */
+export function recordIssueReportFormRead(digest: string, scope: string, directory = issueReportsDir()): void {
+  createOnce(formPreviewReceiptFile(digest, scope, directory), { scope });
+}
+
+export function issueReportFormWasRead(digest: string, scope: string, directory = issueReportsDir()): boolean {
+  return readJson(formPreviewReceiptFile(digest, scope, directory))?.scope === scope;
 }
 
 /** Notes that a seat read the stored text back. The first reading is the one
@@ -311,4 +347,18 @@ export async function resolveIssueReportDigest(given: string, directory = issueR
     const result = resolveShortId(candidates, given);
     return result.kind === "match" ? { ...result, reference: uniqueShortId(result.value, candidates) } : result;
   });
+}
+
+/** Synchronous read-side resolution for receipt replay, which must settle before
+ * a stored response can bypass the report-form recovery path. */
+export function resolveIssueReportDigestForReplay(given: string, directory = issueReportsDir()): string | null {
+  if (!/^[a-f0-9]{7,64}$/i.test(given)) return null;
+  let files: string[];
+  try { files = fs.readdirSync(directory); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const candidates = files.filter(file => /^[a-f0-9]{64}\.json$/.test(file)).map(file => file.slice(0, -5));
+  const result = resolveShortId(candidates, given);
+  return result.kind === "match" ? result.value : null;
 }

@@ -57,7 +57,7 @@ const MESSAGE_AUTHOR_RETENTION_MS = 365 * 24 * 3_600_000;
 export type ChallengeKind = "invite" | "approval" | "telegram" | "handoff" | "passkey" | "recovery";
 
 export type ChallengeResult =
-  | { kind: "telegram"; telegramUserId: string; firstName: string | null; username: string | null; memberId: string | null }
+  | { kind: "telegram"; telegramUserId: string; firstName: string | null; username: string | null; memberId: string | null; linkGeneration?: string | null }
   | { kind: "approved"; memberId: string }
   | { kind: "denied" };
 
@@ -215,6 +215,7 @@ function sessionFrom(row: Row): MemberSession {
     surface: (["desktop", "phone", "tablet", "other"].includes(String(row.surface)) ? row.surface : "other") as SessionSurface,
     browser: (["chrome", "safari", "firefox", "edge", "other"].includes(String(row.browser)) ? row.browser : "other") as SessionBrowser,
     method,
+    ...(method === "telegram" && typeof row.telegram_user_id === "string" ? { telegramUserId: row.telegram_user_id } : {}),
     revokedAt: str(row.revoked_at),
   };
 }
@@ -347,6 +348,7 @@ export class TeamStore {
           surface TEXT NOT NULL,
           browser TEXT NOT NULL,
           method TEXT NOT NULL,
+          telegram_user_id TEXT,
           revoked_at TEXT
         );
         CREATE TABLE IF NOT EXISTS challenges (
@@ -465,6 +467,11 @@ export class TeamStore {
       db.exec(`
         DROP INDEX IF EXISTS challenges_keyless_waiting;
       `);
+      const sessionHasTelegramIdentity = () => db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all()
+        .some(column => column.name === "telegram_user_id");
+      if (!sessionHasTelegramIdentity()) db.transaction(() => {
+        if (!sessionHasTelegramIdentity()) db.exec("ALTER TABLE sessions ADD COLUMN telegram_user_id TEXT");
+      }).immediate();
       teamIndexes.install(db, path.dirname(filename));
       const version = db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema'").get();
       if (!version) db.query("INSERT INTO meta(key, value) VALUES ('schema', ?)").run(String(SCHEMA_VERSION));
@@ -602,10 +609,10 @@ export class TeamStore {
   /* ---- sessions --------------------------------------------------------- */
 
   insertSession(session: MemberSession): void {
-    this.db.query(`INSERT INTO sessions(id, member_id, created_at, last_seen_at, expires_at, surface, browser, method, revoked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    this.db.query(`INSERT INTO sessions(id, member_id, created_at, last_seen_at, expires_at, surface, browser, method, revoked_at, telegram_user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       session.id, session.memberId, session.createdAt, session.lastSeenAt, session.expiresAt,
-      session.surface, session.browser, session.method, session.revokedAt,
+      session.surface, session.browser, session.method, session.revokedAt, session.telegramUserId ?? null,
     );
   }
 
@@ -737,6 +744,18 @@ export class TeamStore {
       guarantee, one conditional UPDATE inside the caller's transaction. */
   consumeChallenge(id: string, at: string): boolean {
     return this.db.query("UPDATE challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL").run(at, id).changes === 1;
+  }
+
+  /** Clear proof under the previous Telegram link while keeping ordinary sessions live. */
+  invalidateTelegramLinkProof(memberId: string, at: string): void {
+    this.db.query(`UPDATE challenges SET consumed_at = ? WHERE kind = 'telegram' AND consumed_at IS NULL AND expires_at > ?
+      AND json_extract(result_json, '$.kind') = 'telegram' AND json_extract(result_json, '$.memberId') = ?
+      AND json_extract(payload_json, '$.purpose') IS NOT 'link'`).run(at, at, memberId);
+    this.db.query(`UPDATE challenges SET consumed_at = ? WHERE kind = 'telegram' AND consumed_at IS NULL AND expires_at > ?
+      AND json_extract(payload_json, '$.purpose') IS NOT 'link'
+      AND json_extract(payload_json, '$.telegramUserId') = (SELECT telegram_user_id FROM members WHERE id = ? AND telegram_user_id IS NOT NULL)`)
+      .run(at, at, memberId);
+    this.db.query(`UPDATE sessions SET telegram_user_id = NULL WHERE member_id = ? AND telegram_user_id IS NOT NULL`).run(memberId);
   }
 
   /** Consumes every open challenge that would sign someone in as this

@@ -35,6 +35,26 @@ test("known names use the shared detectors and include matched text", () => {
   expect(scrubIssueReport({ title: "A failure", body: "Person Bee observed it." }, { accounts: [], people: ["Person Bee"], local: [], projects: [] })).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person", span: { start: 0, end: 10, text: "Person Bee" } })]));
 });
 
+test("report scrub uses the same compatibility normalization for team names", () => {
+  const findings = scrubIssueReport({ title: "A failure", body: "Ｐｅｒｓｏｎ Bee observed it." },
+    { accounts: [], people: [], teamNames: ["Person Bee"], local: [], projects: [] });
+  expect(findings).toEqual(expect.arrayContaining([expect.objectContaining({ class: "person", where: "body" })]));
+}, 5_000);
+
+test("report scrub gives written and decoded spans for the same Hangul name", () => {
+  const prefix = "Observed on startup.\n🔎 Reviewed with ";
+  const written = "\u1100\u1161\u11a8 Sample";
+  const decoded = "\uac01 Sample";
+  const findings = scrubIssueReport({ title: "A failure", body: `${prefix}${written}.` },
+    { accounts: [], people: [], teamNames: [decoded], local: [], projects: [] });
+  expect(findings.filter(hint => hint.class === "person")).toEqual([
+    expect.objectContaining({ where: "body", reading: "written", lines: [2],
+      span: { start: prefix.length, end: prefix.length + written.length, text: written } }),
+    expect.objectContaining({ where: "body", reading: "decoded", lines: [2],
+      span: { start: prefix.length, end: prefix.length + decoded.length, text: decoded } }),
+  ]);
+}, 5_000);
+
 test("a clean result carries no privacy verdict", () => {
   // A reader must still judge this identifying attribution themselves.
   expect(scrubIssueReport({ title: "A failure", body: "An unfamiliar person observed the failure." })).toEqual([]);

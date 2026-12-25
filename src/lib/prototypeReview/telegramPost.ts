@@ -369,7 +369,7 @@ export async function postPrototypeReviewToTelegram(round: PrototypeReviewRound,
 async function postRound(round: PrototypeReviewRound, requestedKey: string): Promise<PrototypeTelegramPost | undefined> {
   return withFileTransaction(path.join(prototypeRoot(), `${round.id}.telegram.lock`), "Telegram review post is busy", async () => {
     const current = await withPrototypeState(() => findPrototypeRound(round.taskId, round.id));
-    if (!current) return undefined;
+    if (!current || current.supersededBy) return undefined;
     if (current.telegramPost?.state === "sent") return current.telegramPost;
     const key = current.telegramPost?.state === "failed" && current.telegramPost.reason === "rate_limited"
       ? current.telegramPost.key : requestedKey;
