@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import type { Pipeline } from "@/lib/pipelines/types";
 import fs from "node:fs";
 import path from "node:path";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -45,31 +47,119 @@ export function standaloneMerger(file: RegistryFile, id: ViewerConversationId): 
     && receipt.artifactPath === generation.path);
 }
 
-/** A standalone merger conversation whose current generation has a live host,
-    with the PR scope it was spawned with (`roleParams.prs`, recorded in the
-    launch profile at spawn). `prs` is null when the launch recorded no role
-    parameters, so its scope cannot be read; an empty string is an unscoped
-    merger. `project` is null when the conversation names no project. */
-export type LiveMergerScope = { conversationId: string; project: string | null; prs: string | null };
+/** Launch scope and any additional members selected by a live batch. */
+export type LiveMergerScope = {
+  conversationId: string; project: string | null; prs: string | null;
+  pipelineId?: string; members?: number[];
+  pullUrls?: { repository: string; number: number }[];
+};
 
-/** Live standalone mergers, read from the registry's live-host index rather
-    than every conversation. Pipeline and flow members are excluded: their
-    delivery ownership is read from the pipeline records. */
-export function liveMergerScopes(file: RegistryFile): LiveMergerScope[] {
+type MergerSource = { directory: string; pipeline: (id: string) => Pipeline | null };
+
+/** Selection reads the forge before saving its file. Protect PRs named in
+ * the launch inputs during that interval, keeping URLs repository-specific. */
+function includeBrief(scope: LiveMergerScope, text?: string | null) {
+  if (!text) return;
+  for (const match of text.matchAll(/#([1-9]\d*)\b|\b([1-9]\d*)@[a-f0-9]{7,40}\b/gi)) {
+    const number = Number(match[1] ?? match[2]);
+    if (Number.isSafeInteger(number)) (scope.members ??= []).push(number);
+  }
+  for (const match of text.matchAll(/\bhttps?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\b/gi)) {
+    const number = Number(match[2]);
+    if (Number.isSafeInteger(number)) (scope.pullUrls ??= []).push({ repository: match[1]!.toLowerCase(), number });
+  }
+}
+
+/** Unscoped mergers can discover their members after launch. Follow only
+ * registered roots of this launch, as in the checkout handover census. */
+function selectedMembers(directory: string, launchId: string, pipelineId: string | null): number[] {
+  const filename = path.join(directory, "attempt-temp.sqlite");
+  if (!fs.existsSync(filename)) return [];
+  const db = new Database(filename, { readonly: true, strict: true });
+  const members: number[] = [];
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    const roots = db.query<{ directory: string; identity: string }, [string, string | null]>(
+      "SELECT directory,identity FROM roots WHERE launchId=? AND pipelineId IS ? LIMIT 17").all(launchId, pipelineId);
+    if (roots.length > 16) throw new Error("Too many merger roots");
+    for (const root of roots) {
+      if (path.dirname(root.directory) !== path.join(directory, "scratch")) continue;
+      const stat = fs.lstatSync(root.directory, { throwIfNoEntry: false });
+      if (!stat?.isDirectory() || root.identity !== `${stat.dev}:${stat.ino}`) continue;
+      const batch = path.join(root.directory, "tmp", "merge-batch.json");
+      const selection = batch + ".selection";
+      const file = fs.existsSync(selection) ? selection : batch;
+      if (!fs.existsSync(file)) continue;
+      if (fs.realpathSync(file) !== file) throw new Error("Invalid merger root");
+      const record = readBoundedJson(file, 1024 * 1024);
+      const rows = file === selection ? record.chosen : record.rows;
+      if (!Array.isArray(rows) || (file === batch && record.building)) throw new Error("Incomplete batch");
+      for (const row of rows) {
+        if (!Number.isSafeInteger(row?.number) || row.number < 1) throw new Error("Invalid batch member");
+        members.push(row.number);
+      }
+    }
+  } finally { db.close(); }
+  return members;
+}
+
+/** Membership identifies the stage, but only the current generation's live
+ * host can hold PRs. Checkout recovery itself remains standalone-only. */
+export function liveMergerScopes(file: RegistryFile, source?: MergerSource): LiveMergerScope[] {
   const scopes = new Map<string, LiveMergerScope>();
   for (const entry of registryRowsMatching(file, "entries", "status", [...LIVE_CHILD_HOST_STATES])) {
     if (!LIVE_CHILD_HOST_STATES.has(entry.status)) continue;
     for (const conversation of registryConversationsForEntryKey(file, sessionKeyId(entry.key))) {
       const generation = conversation.generations.at(-1);
-      if (conversation.supersededBy || generation?.id !== entry.key.sessionId || !standaloneMerger(file, conversation.id)) continue;
+      if (conversation.supersededBy || generation?.id !== entry.key.sessionId) continue;
+      const stage = file.memberships[conversation.id]?.find(member => member.kind === "pipeline" && member.role === "merger");
+      if (!stage && !standaloneMerger(file, conversation.id)) continue;
+      if (conversation.turn?.state === "terminal" && !entry.structuredHost?.activeTurnRef) continue;
+      if (entry.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "dead") continue;
       const profile = generation.launchProfile ?? entry.launchProfile;
       const params = profile?.agentMemoryRoleParams;
-      const prs = params ? params.prs : undefined;
-      scopes.set(conversation.id, {
-        conversationId: conversation.id,
-        project: conversationProjectKey(conversation.projectOwnership, profile),
-        prs: !params ? null : prs === undefined ? "" : String(prs),
-      });
+      const scope: LiveMergerScope = {
+        conversationId: conversation.id, project: conversationProjectKey(conversation.projectOwnership, profile),
+        prs: params ? String(params.prs ?? "") : null,
+      };
+      try {
+        let launchId = entry.structuredHostOperationId;
+        if (stage?.containerId) {
+          scope.pipelineId = stage.containerId;
+          const lane = source?.pipeline(stage.containerId);
+          if (lane) {
+            const attempt = lane.runs.find(run => run.stageId === stage.stageId)?.attempts
+              .findLast(row => !row.historical && row.conversationId === conversation.id);
+            if (lane.state === "completed" || lane.state === "closed" || attempt?.completedAt) continue;
+            launchId = attempt?.launchId ?? launchId;
+            scope.project = lane.project;
+            const definition = attempt?.definition ?? lane.stages.find(row => row.id === stage.stageId);
+            if (!scope.prs && definition?.role?.params?.prs) scope.prs = String(definition.role.params.prs);
+            includeBrief(scope, lane.task);
+            includeBrief(scope, lane.spec);
+            includeBrief(scope, definition?.prompt);
+            includeBrief(scope, attempt?.input);
+          }
+        }
+        const launches = new Set<string>();
+        if (launchId) launches.add(launchId);
+        for (const receipt of registryRowsMatching(file, "receipts", "conversationId", [conversation.id])) {
+          if (receipt.key?.sessionId !== generation.id || receipt.key.engine !== entry.key.engine || receipt.state === "failed") continue;
+          launches.add(receipt.launchId);
+          includeBrief(scope, receipt.launchDisplay?.prompt);
+        }
+        if (source && !scope.prs) {
+          for (const id of launches) {
+            const members = selectedMembers(source.directory, id, scope.pipelineId ?? null);
+            if (members.length) (scope.members ??= []).push(...members);
+          }
+        }
+        if (scope.members?.length) scope.members = [...new Set(scope.members)];
+        if (scope.members?.length || scope.pullUrls?.length) scope.prs ??= "";
+      } catch {
+        scope.prs = null;
+      }
+      scopes.set(conversation.id, scope);
     }
   }
   return [...scopes.values()];

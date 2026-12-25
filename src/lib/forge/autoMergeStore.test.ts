@@ -566,6 +566,81 @@ describe("global merge admission", () => {
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
   });
 
+  test.each(["admission", "checks"] as const)("ambiguous links at %s prevent a Git-only push", async phase => {
+    resetAutoMergeForTests();
+    const fixture = gitOnlyFixture("linked-while-checking");
+    try {
+      const links: Pipeline["workLinks"] = [11, 12].map(number => ({
+        repository: REPO, number, kind: "pr", addedAt: iso(T0), addedBy: "operator",
+      }));
+      if (phase === "admission") fixture.lane.workLinks = links;
+      savePipelines([fixture.lane]);
+      const evidence = gitOnlyHostedEvidence(fixture.head);
+      const ports = productionAutoMergePorts({ loadPipelines, now: () => T0, cachedState: () => null,
+        setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+        run: async args => {
+          const result = await evidence(args);
+          if (phase === "checks" && args[1]?.endsWith("/statuses")) {
+            savePipelines([{ ...loadPipelines()[0]!, workLinks: links }]);
+          }
+          return result;
+        } });
+      await sweepAutoMerge(ports);
+      const current = loadPipelines()[0]!;
+      expect(current.workLinks).toHaveLength(2);
+      expect(current.merge?.state).not.toBe("merged");
+      expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
+    } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
+  });
+
+  test("a linked draft refuses Git fallback after a failed read and a restart with legacy state", async () => {
+    resetAutoMergeForTests();
+    const snapshot = process.env.LINKED_DRAFT_FIXTURE;
+    const fixture = snapshot ? null : gitOnlyFixture("linked-draft");
+    try {
+      const row: Pipeline = fixture?.lane ?? JSON.parse(fs.readFileSync(snapshot!, "utf8"));
+      row.delivery!.target.pr = 17;
+      savePipelines([row]);
+      let clock = T0 + (snapshot ? MERGE_POLL_MS : 0), views = 0, writes = 0;
+      const evidence = gitOnlyHostedEvidence(row.lastPassedCommit);
+      const ports = productionAutoMergePorts({ loadPipelines, now: () => clock,
+        pullRequestOf: () => ({ repository: REPO, number: 17 }), cachedState: () => null,
+        setting: () => ({ enabled: true, changedAt: iso(T0 - 7_200_000), changedBy: "operator" }),
+        write: async () => { writes++; throw new Error("refused"); },
+        run: async args => {
+          if (args[1]?.includes("/reviews")) return "";
+          if (args[0] !== "pr" || args[1] !== "view") return evidence(args);
+          views++;
+          if (!snapshot) throw Object.assign(new Error("forge unavailable"), { code: "ECONNREFUSED" });
+          return JSON.stringify({ state: "OPEN", isDraft: true, headRefOid: row.lastPassedCommit,
+            baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+            statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] });
+        } });
+      await sweepAutoMerge(ports);
+      if (!fixture) {
+        clock += MERGE_POLL_MS;
+        await sweepAutoMerge(ports);
+        expect(views).toBe(1);
+        expect(writes).toBe(0);
+        expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", reason: MERGE_REASONS.draft });
+        expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
+        return;
+      }
+      const saved = loadPipelines()[0]!;
+      expect(saved.merge).toMatchObject({ state: "queued", readFailures: 1, prNumber: 17 });
+      expect(saved.merge?.gitOnly).toBeUndefined();
+      const file = path.join(fixture.directory, "legacy.json");
+      fs.writeFileSync(file, JSON.stringify({ ...saved, merge: { ...saved.merge, gitOnly: true } }));
+      const child = Bun.spawn([process.execPath, "test", "--timeout=60000", import.meta.path, "-t", "a linked draft refuses Git fallback"], {
+        env: { ...process.env, LINKED_DRAFT_FIXTURE: file }, stdout: "pipe", stderr: "pipe",
+      });
+      const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      expect(code, out + err).toBe(0);
+      expect(err).toContain("1 pass");
+      expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
+    } finally { if (fixture) fs.rmSync(fixture.directory, { recursive: true, force: true }); }
+  });
+
   test("a linked PR cannot land without exact-head hosted check evidence", async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
@@ -586,7 +661,8 @@ describe("global merge admission", () => {
         clock += MERGE_POLL_MS;
       }
       expect(forgeReads).toBeGreaterThan(0);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", readFailures: 3, nextReadAt: iso(T0 + 7 * MERGE_POLL_MS) });
+      expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }
@@ -753,10 +829,11 @@ process.exit(1);
         await sweepTaskFinishes(ports);
         clock += MERGE_POLL_MS;
       }
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", gitOnly: true });
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", readFailures: 3, nextReadAt: iso(T0 + 7 * MERGE_POLL_MS) });
+      expect(loadPipelines()[0]!.merge?.gitOnly).toBeUndefined();
       expect(fixture.git(upstream, "--git-dir", upstream, "rev-parse", "refs/heads/main")).toBe(fixture.base);
       expect(fixture.git(fixture.bare, "--git-dir", fixture.bare, "rev-parse", "refs/heads/main")).toBe(fixture.base);
-      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "blocked", repository: "upstream/widgets", gitOnly: true,
+      expect(loadPipelines()[0]!.merge).toMatchObject({ state: "queued", repository: "upstream/widgets", prNumber: 17,
         reviewedHead: fixture.head });
       expect(loadTasks().find(task => task.id === taskId)?.status).not.toBe("done");
     } finally { fs.rmSync(fixture.directory, { recursive: true, force: true }); }

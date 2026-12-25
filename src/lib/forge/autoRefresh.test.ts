@@ -1909,6 +1909,87 @@ async function restartBehindQueue(name: string, h: ReturnType<typeof behindQueue
   expect(err).toContain("0 fail");
 }
 
+function advanceOnMutation(h: ReturnType<typeof harness>) {
+  const mutate = h.ports.mutate;
+  h.ports.mutate = async (...args) => {
+    const changed = await mutate(...args);
+    if (changed) h.advance(1);
+    return changed;
+  };
+}
+
+test("a reopened draft yields to the later update owner across restart with distinct read times", async () => {
+  const fixture = process.env.BASE_UPDATE_QUEUE_FIXTURE;
+  const resume = fixture ? JSON.parse(fs.readFileSync(fixture, "utf8")) as UpdateSnapshot : undefined;
+  const { h, pushes } = behindQueue(2, { refreshConcurrency: 2, resume });
+  advanceOnMutation(h);
+  const first = h.prs.get(11)!;
+  const run = h.ports.run;
+  h.ports.run = async args => {
+    if (args[1] !== "graphql" || !args.includes("number=11")) return run(args);
+    const nodes = first.checks.map(check => ({ __typename: "CheckRun", ...check, startedAt: iso(T0),
+      checkSuite: { app: null, workflowRun: null } }));
+    return JSON.stringify({ data: { repository: { pullRequest: {
+      state: first.state, baseRefName: first.base, baseRef: { target: { oid: MAIN_1 } }, headRefOid: first.head,
+      isDraft: first.isDraft, mergeable: first.mergeable, mergeStateStatus: first.mergeStateStatus, reviewDecision: null,
+      commits: { nodes: [{ commit: { oid: first.head, statusCheckRollup: { contexts: {
+        totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes,
+      } } } }] },
+    } } } });
+  };
+  if (!resume) {
+    h.pipeline("queued-0").publishedCommit = HEAD_A;
+    first.isDraft = true;
+    first.checks = [red("ci")];
+    await h.sweep();
+    expect(h.merge("queued-0")!.state).toBe("blocked");
+    expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-1"]);
+    first.isDraft = false;
+    first.checks = [green("ci")];
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.merge("queued-0")!.reason).toContain("waiting for the update of PR #12");
+    expect(Date.parse(h.merge("queued-1")!.readAt!) - Date.parse(h.merge("queued-0")!.readAt!)).toBe(1);
+    await restartBehindQueue("a reopened draft yields to the later update owner across restart with distinct read times", h);
+    return;
+  }
+  await h.run(15 * MERGE_POLL_MS, () => h.merges().length === 2);
+  expect(h.merges().map(args => args[2])).toEqual(["12", "11"]);
+  expect(pushes.map(push => [push.branch, push.mergesBefore])).toEqual([["refs/heads/topic-0", 1]]);
+  expect(h.creates).toEqual([]);
+});
+
+for (const slots of [1, 2]) test(`a held update lets a clean peer merge past a waiter with ${slots} slots across restart`, async () => {
+  const fixture = process.env.BASE_UPDATE_QUEUE_FIXTURE;
+  const resume = fixture ? JSON.parse(fs.readFileSync(fixture, "utf8")) as UpdateSnapshot : undefined;
+  const { h, pushes, plans } = behindQueue(3, { strict: false, refreshConcurrency: slots, resume });
+  if (!resume) {
+    h.prs.get(13)!.mergeStateStatus = "CLEAN";
+    await h.sweep();
+    expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0"]);
+  }
+  const owner = h.prs.get(11)!.head;
+  Object.assign(h.ports, { mergerScopes: () => [mergerScope(`11@${owner}`)] });
+  advanceOnMutation(h);
+  h.advance(MERGE_POLL_MS);
+  if (!resume) {
+    await h.sweep();
+    expect(h.merge("queued-1")?.reason).toContain("waiting for the update of PR #11");
+    expect(pushes).toHaveLength(1);
+    expect(h.merges()).toEqual([]);
+    await restartBehindQueue(`a held update lets a clean peer merge past a waiter with ${slots} slots across restart`, h);
+    return;
+  }
+  await h.run(12 * MERGE_POLL_MS, () => h.merges().length > 0);
+  expect(h.merges().map(args => args[2])).toEqual(["13"]);
+  expect(h.merge("queued-0")?.reason).toContain("conversation_batch-merger");
+  expect(h.prs.get(11)!.head).toBe(owner);
+  expect(h.calls.filter(args => args[1] === "view" && args[2] === "11")).toEqual([]);
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  expect(h.creates).toEqual([]);
+});
+
 for (const slots of [1, 2]) test(`a recovered queue head keeps polling a later mechanical update owner with ${slots} slots after restart`, async () => {
   const fixture = process.env.BASE_UPDATE_QUEUE_FIXTURE;
   if (fixture) {
@@ -3637,14 +3718,120 @@ test.each([
 const mergerScope = (prs: string | null, project: string | null = "repo-fixture") =>
   ({ conversationId: "conversation_batch-merger", project, prs });
 
+test("a live batch protects clean and behind members while an unrelated PR merges", async () => {
+  const { h, pushes, plans } = behindQueue(3, { strict: false });
+  h.prs.get(12)!.mergeStateStatus = h.prs.get(13)!.mergeStateStatus = "CLEAN";
+  const scopes = [mergerScope(`11@${HEAD_A},12@${HEAD_A}`)];
+  Object.assign(h.ports, { mergerScopes: () => scopes });
+  await h.run(5 * MERGE_POLL_MS);
+  expect(plans).toEqual([]);
+  expect(h.creates).toEqual([]);
+  expect(h.merges().map(args => args[2])).toEqual(["13"]);
+  for (const id of ["queued-0", "queued-1"]) expect(h.merge(id)?.reason).toContain("conversation_batch-merger");
+  scopes.pop();
+  await h.sweep();
+  expect(pushes).toHaveLength(1);
+});
+
+test("a batch arriving after update reservation fences both the first push and replay", async () => {
+  const { h, pushes, git } = behindQueue(1);
+  let live = false;
+  Object.assign(h.ports, { mergerScopes: () => live ? [mergerScope(`11@${HEAD_A}`)] : [] });
+  const mutate = h.ports.mutate;
+  h.ports.mutate = async (id, change) => {
+    const changed = await mutate(id, change);
+    if (h.merge(id)?.updates.length) live = true;
+    return changed;
+  };
+  await h.sweep();
+  const update = h.merge("queued-0")!.updates[0]!;
+  expect(h.merge("queued-0")?.reason).toContain("conversation_batch-merger");
+  h.ports.mutate = mutate;
+  live = false;
+  git.planned = () => { live = true; };
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(live).toBe(true);
+  expect(pushes).toEqual([]);
+  git.planned = null;
+  live = false;
+  await h.sweep();
+  expect(pushes.map(push => push.commit)).toEqual([update.commit!]);
+});
+
+test.each(["params", "task", "relay", "url", "stage receipt", "standalone"] as const)(
+  "a merger starting during final checks holds members from its %s until termination", async mode => {
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const { renderStagePrompt } = await import("@/lib/pipelines/prompts");
+  const id = "conversation_batch";
+  const key = { engine: "claude", sessionId: "batch" };
+  const entry = { key, status: "live", structuredHostOperationId: "batch" };
+  const stage = mode !== "standalone" && mode !== "params";
+  const pairs = [11, 12, 13].map(n => `${n}@${HEAD_A}`).join(",");
+  const brief = `Select ${pairs}`;
+  const params = { prs: mode === "params" ? pairs : "" };
+  const batch = lane("batch");
+  batch.state = "running";
+  batch.task = mode === "task" ? brief : "Land the batch";
+  batch.spec = mode === "url" ? [11, 12, 13].map(n => `https://github.com/Acme/widgets/pull/${n}/files`).join(" ") : "";
+  const definition = batch.stages[0]!;
+  const attempt = batch.runs[0]!.attempts[0]!;
+  Object.assign(attempt, { conversationId: id, state: "running", input: mode === "relay" ? brief : null });
+  const prompt = stage ? renderStagePrompt(batch, definition, definition.effectiveRole!,
+    mode === "stage receipt" ? brief : attempt.input ?? "") : mode === "standalone" ? brief : "Land the batch";
+  const hasReceipt = mode === "stage receipt" || !stage;
+  const receipt = { state: "completed", conversationId: id, launchId: "batch", key, launchDisplay: { prompt, echo: prompt, images: 0 } };
+  const file = {
+    conversations: { [id]: { id, engine: key.engine, agentRole: "merger",
+      generations: [{ id: key.sessionId, launchProfile: { project: batch.project, agentMemoryRoleParams: params } }] } },
+    entries: { "claude:batch": entry }, lineageEdges: {}, conversationAliases: {},
+    receipts: { ...(hasReceipt ? { batch: receipt } : {}), old: { ...receipt, key: { ...key, sessionId: "previous" }, launchDisplay: { prompt: "#14" } } },
+    memberships: stage ? { [id]: [{ kind: "pipeline", role: "merger", containerId: batch.id, stageId: definition.id }] } : {},
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  const { h, pushes, plans } = behindQueue(3, { strict: false });
+  h.prs.get(11)!.mergeStateStatus = "CLEAN";
+  Object.assign(h.prs.get(13)!, { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" });
+  await h.sweep();
+  const run = h.ports.run;
+  let live = false;
+  const scopes = () => live ? liveMergerScopes(file, { directory: sandbox, pipeline: () => batch }) : [];
+  Object.assign(h.ports, { mergerScopes: scopes });
+  h.ports.run = async args => {
+    const result = await run(args);
+    if (h.merge("queued-0")?.state === "merging") live = true;
+    return result;
+  };
+  h.advance(MERGE_SETTLE_MS);
+  await h.sweep();
+  expect(live).toBe(true);
+  expect(h.merges()).toEqual([]);
+  expect(h.merge("queued-0")?.state).toBe("queued");
+  const owner = stage ? "batch pipeline batch" : "live merger conversation_batch";
+  expect(h.merge("queued-0")?.reason).toBe(`Merge queue held: ${owner} holds PR #11`);
+  expect(scopes()[0]?.members ?? []).not.toContain(14);
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.merge("queued-1")?.reason).toContain(owner);
+  expect(h.merge("queued-2")?.reason).toContain(owner);
+  expect(h.creates).toEqual([]);
+  expect(h.merges()).toEqual([]);
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  h.ports.run = run;
+  entry.status = "dead";
+  expect(scopes()).toEqual([]);
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merges()).toHaveLength(1);
+});
+
 test("no refresh lane starts for a PR a live batch merger of the project holds, and one starts once it ends", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   let scopes = [mergerScope(`9@${HEAD_B}, 11@${HEAD_A}`)];
   Object.assign(h.ports, { mergerScopes: () => scopes });
   await h.sweep();
   expect(h.creates).toEqual([]);
-  expect(h.merge("finished")).toMatchObject({ state: "checking",
-    reason: `${MERGE_REASONS.conflict}; refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope` });
+  expect(h.merge("finished")).toMatchObject({ state: "queued",
+    reason: "Merge queue held: live merger conversation_batch-merger holds PR #11" });
   expect(h.merge("finished")!.refresh).toBeUndefined();
   await h.run(3 * MERGE_POLL_MS);
   expect(h.creates).toEqual([]);
@@ -3656,6 +3843,7 @@ test("no refresh lane starts for a PR a live batch merger of the project holds, 
 
 test.each([
   ["another PR", mergerScope(`12@${HEAD_A}`)],
+  ["a pull URL in another repository", { ...mergerScope(""), pullUrls: [{ repository: "acme/other", number: 11 }] }],
   ["another project", mergerScope(`11@${HEAD_A}`, "repo-other")],
   ["an unscoped merger", mergerScope("")],
 ])("a live merger holding %s leaves the refresh to start", async (_case, scope) => {
@@ -3667,28 +3855,25 @@ test.each([
 });
 
 test.each([
-  ["the registry read fails", () => { throw new Error("registry busy"); }, "refresh skipped: merger ownership of PR #11 could not be read: registry busy"],
-  ["the merger recorded no role parameters", () => [mergerScope(null)], "refresh skipped: live merger conversation_batch-merger recorded no authorized PR scope, so its ownership of PR #11 could not be read"],
-  ["the scope is not N@sha pairs", () => [mergerScope("11 and the rest")], "refresh skipped: live merger conversation_batch-merger has an unreadable authorized PR scope, so its ownership of PR #11 could not be read"],
-  ["the merger names the PR but no project", () => [mergerScope(`11@${HEAD_A}`, null)], "refresh skipped: live merger conversation_batch-merger names PR #11 but no project, so its ownership could not be read"],
+  ["the registry read fails", () => { throw new Error("registry busy"); }, "Merge queue held: merger ownership of PR #11 could not be read"],
+  ["the merger recorded no role parameters", () => [mergerScope(null)], "Merge queue held: live merger conversation_batch-merger has no readable PR scope for PR #11"],
+  ["the scope is not N@sha pairs", () => [mergerScope("11 and the rest")], "Merge queue held: live merger conversation_batch-merger has no readable PR scope for PR #11"],
+  ["the merger names the PR but no project", () => [mergerScope(`11@${HEAD_A}`, null)], "Merge queue held: live merger conversation_batch-merger names PR #11 without a project"],
 ])("refresh is skipped with its reason recorded when %s", async (_case, scopes, reason) => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   Object.assign(h.ports, { mergerScopes: scopes });
   await h.sweep();
   expect(h.creates).toEqual([]);
-  expect(h.merge("finished")).toMatchObject({ state: "checking", reason: `${MERGE_REASONS.conflict}; ${reason}` });
+  expect(h.merge("finished")).toMatchObject({ state: "queued", reason });
 });
 
 test("a merger that takes the PR after the reservation keeps the reserved refresh from being created", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
-  let reads = 0;
-  // The reservation reads no hold; the merger appears before creation.
-  Object.assign(h.ports, { mergerScopes: () => (reads++ === 0 ? [] : [mergerScope(`11@${HEAD_A}`)]) });
+  Object.assign(h.ports, { mergerScopes: () => h.merge("finished")?.refresh ? [mergerScope(`11@${HEAD_A}`)] : [] });
   await h.sweep();
-  expect(reads).toBe(2);
   expect(h.creates).toEqual([]);
   expect(h.merge("finished")).toMatchObject({ state: "refreshing",
-    reason: "refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope", refresh: { pipelineId: null } });
+    reason: "Merge queue held: live merger conversation_batch-merger holds PR #11", refresh: { pipelineId: null } });
   Object.assign(h.ports, { mergerScopes: () => [] });
   await h.run(2 * MERGE_POLL_MS, () => h.creates.length > 0);
   expect(h.creates).toHaveLength(1);
@@ -3724,14 +3909,104 @@ test("live merger scopes come from the registry's live hosts and the role parame
       "claude:s-stage": entry("s-stage", "live"),
       "claude:s-replaced": entry("s-replaced", "live"),
     },
-    memberships: { conversation_stage: [{ kind: "pipeline", role: "merger", createdAt: iso(T0) }] },
+    memberships: { conversation_stage: [{ kind: "pipeline", role: "merger", containerId: "batch", stageId: "merge", createdAt: iso(T0) }] },
     conversationAliases: {}, lineageEdges: {}, receipts: {},
   } as unknown as Parameters<typeof liveMergerScopes>[0];
   expect(liveMergerScopes(file).sort((a, b) => a.conversationId.localeCompare(b.conversationId))).toEqual([
     { conversationId: "conversation_legacy", project: "repo-fixture", prs: null },
     { conversationId: "conversation_scoped", project: "repo-fixture", prs: `11@${HEAD_A}` },
+    { conversationId: "conversation_stage", pipelineId: "batch", project: "repo-fixture", prs: `11@${HEAD_A}` },
     { conversationId: "conversation_unscoped", project: "repo-fixture", prs: "" },
   ]);
+
+  const lane = finished();
+  lane.state = "running";
+  lane.spec = "Land #11 and #13 together.";
+  const source = { directory: sandbox, pipeline: () => lane };
+  const id = "conversation_stage";
+  const stage = file.conversations[id]!.generations[0]!;
+  delete stage.launchProfile!.agentMemoryRoleParams;
+  const { h, pushes } = behindQueue(2);
+  Object.assign(h.ports, { mergerScopes: () => liveMergerScopes(file, source).filter(scope => scope.conversationId === id) });
+  await h.sweep();
+  expect(h.merge("queued-0")?.reason).toBe("Merge queue held: batch pipeline batch holds PR #11");
+  expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-1"]);
+  expect(isPipelineMerge(h.merge("queued-0"))).toBe(true);
+  lane.state = "completed";
+  expect(liveMergerScopes(file, source).some(scope => scope.conversationId === id)).toBe(false);
+  lane.state = "running";
+  file.entries["claude:s-stage"]!.status = "dead";
+  await h.run(10 * MERGE_POLL_MS, () => pushes.length === 2);
+  expect(pushes[1]?.branch).toBe("refs/heads/topic-0");
+});
+
+test.each(["empty", "absent", "scoped"] as const)("reviewed pairs protect a live stage before selection with %s parameters", async mode => {
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const id = "conversation_stage";
+  const key = { engine: "claude", sessionId: "batch" };
+  const entry = { key, status: "live", structuredHostOperationId: "batch" };
+  const params = mode === "absent" ? {} : { agentMemoryRoleParams: { prs: mode === "empty" ? "" : `15@${HEAD_A}` } };
+  const file = {
+    conversations: { [id]: { id, engine: key.engine, generations: [{ id: key.sessionId, launchProfile: { project: "repo-fixture", ...params } }] } },
+    entries: { "claude:batch": entry }, receipts: {}, lineageEdges: {}, conversationAliases: {},
+    memberships: { [id]: [{ kind: "pipeline", role: "merger", containerId: "batch", stageId: "merge" }] },
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  const batch = finished();
+  batch.state = "running";
+  batch.spec = `${mode === "absent" ? "Issue #99. " : ""}Run select '11@${HEAD_A},12@${HEAD_A}'`;
+  batch.stages = [{ ...batch.stages[0]!, id: "merge", prompt: "Include 13@abcdef0." }];
+  const { h, pushes, plans } = behindQueue(3, { strict: false, refreshConcurrency: 2 });
+  h.prs.get(12)!.mergeStateStatus = "CLEAN";
+  Object.assign(h.prs.get(13)!, { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" });
+  const scopes = () => liveMergerScopes(file, { directory: sandbox, pipeline: () => batch });
+  Object.assign(h.ports, { mergerScopes: scopes });
+  await h.run(5 * MERGE_POLL_MS);
+  for (const index of [0, 1, 2]) expect(h.merge(`queued-${index}`)?.reason).toBe(
+    `Merge queue held: batch pipeline batch holds PR #${index + 11}`);
+  if (mode === "absent") expect(scopes()[0]?.members).toContain(99);
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  expect(h.creates).toEqual([]);
+  expect(h.merges()).toEqual([]);
+  entry.status = "dead";
+  await h.run(12 * MERGE_POLL_MS);
+  expect(pushes.map(push => push.branch)).toContain("refs/heads/topic-0");
+  expect(h.merges().map(args => args[2])).toContain("12");
+  expect(h.creates).toHaveLength(1);
+});
+
+test("discovered batch members follow the registered live launch and release on a terminal turn", async () => {
+  const { Database } = await import("bun:sqlite");
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const directory = fs.mkdtempSync(path.join(sandbox, "discovery-"));
+  const root = path.join(directory, "scratch", "launch");
+  fs.mkdirSync(path.join(root, "tmp"), { recursive: true });
+  const stat = fs.statSync(root);
+  const db = new Database(path.join(directory, "attempt-temp.sqlite"));
+  try {
+    db.exec("CREATE TABLE roots (directory TEXT, identity TEXT, launchId TEXT, pipelineId TEXT)");
+    db.query("INSERT INTO roots VALUES (?, ?, 'batch', NULL)").run(root, `${stat.dev}:${stat.ino}`);
+  } finally { db.close(); }
+  const id = "conversation_batch";
+  const key = { engine: "claude", sessionId: "batch" };
+  const entry = { key, status: "live", structuredHostOperationId: "batch" };
+  const turn = { state: "busy" };
+  const file = {
+    conversations: { [id]: { id, engine: key.engine, agentRole: "merger", turn,
+      generations: [{ id: key.sessionId, launchProfile: { project: "repo-fixture", agentMemoryRoleParams: {} } }] } },
+    entries: { "claude:batch": entry }, memberships: {}, receipts: {}, lineageEdges: {}, conversationAliases: {},
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  const scopes = () => liveMergerScopes(file, { directory, pipeline: () => null });
+  const batch = path.join(root, "tmp", "merge-batch.json");
+  fs.writeFileSync(batch + ".selection", JSON.stringify({ chosen: [{ number: 12, reviewed: HEAD_A }] }));
+  expect(scopes()[0]?.members).toEqual([12]);
+  fs.unlinkSync(batch + ".selection");
+  fs.writeFileSync(batch, JSON.stringify({ version: 3, rows: [{ number: 11, head: HEAD_A }] }));
+  expect(scopes()[0]?.members).toEqual([11]);
+  fs.writeFileSync(batch, JSON.stringify({ rows: [{}] }));
+  expect(scopes()[0]?.prs).toBeNull();
+  turn.state = "terminal";
+  expect(scopes()).toEqual([]);
 });
 
 test("automatic refresh carries the publication title separately from its local task", async () => {
