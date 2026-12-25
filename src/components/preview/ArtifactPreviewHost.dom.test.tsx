@@ -24,6 +24,7 @@ Object.assign(globalThis, {
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   Event: dom.Event,
   KeyboardEvent: dom.KeyboardEvent,
@@ -85,6 +86,7 @@ beforeEach(() => {
   setLocale("en");
   fetchLog = [];
   routes = [];
+  dom.localStorage.clear();
   host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   root = createRoot(host as unknown as HTMLElement);
@@ -119,6 +121,30 @@ function surface(): HTMLElement | null {
   return dom.document.querySelector("[data-artifact-preview]") as unknown as HTMLElement | null;
 }
 
+const key = (name: string, init: Record<string, unknown> = {}) => act(async () => { surface()!.dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init }) as never); });
+
+/** The file's name opens its facts and what can be done with it. */
+async function about(): Promise<HTMLElement> {
+  await act(async () => (surface()!.querySelector("[data-preview-about]") as HTMLElement).click());
+  return surface()!.querySelector("[data-preview-facts]") as HTMLElement;
+}
+/** Download and a tab of its own; the menu closes again. */
+async function fileLinks(): Promise<number> {
+  const count = (await about()).querySelectorAll("[data-preview-download], [data-preview-open-external]").length;
+  await act(async () => (surface()!.querySelector("[data-preview-about]") as HTMLElement).click());
+  return count;
+}
+/** The search is one key away, and types into its own row. */
+async function find(query: string): Promise<HTMLInputElement> {
+  await act(async () => (surface()!.querySelector("[data-preview-find-open]") as HTMLElement).click());
+  const input = surface()!.querySelector("[data-preview-find] input") as unknown as HTMLInputElement;
+  await act(async () => {
+    input.value = query;
+    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  return input;
+}
+
 test("renders nothing until a preview opens, then shows title, size and bounded text", async () => {
   textRoutes();
   await render();
@@ -137,7 +163,7 @@ test("renders nothing until a preview opens, then shows title, size and bounded 
   expect(text).toContain("second line");
   /* line numbers are rendered in a dedicated gutter */
   expect(sheet!.querySelector("[data-line-number]")).not.toBeNull();
-  expect(sheet!.querySelectorAll('a[download], [data-preview-open-external]').length).toBe(2);
+  expect(await fileLinks()).toBe(2);
   /* only the artifact route was touched: no snapshot, scan or transcript fetch */
   expect(fetchLog.length).toBeGreaterThan(0);
   for (const call of fetchLog) expect(call.url.startsWith("/api/artifact")).toBe(true);
@@ -153,13 +179,13 @@ test("search reports matches within the loaded content", async () => {
   await flush();
   await flush();
 
-  const input = surface()!.querySelector("input[type='search']") as unknown as HTMLInputElement;
-  expect(input).not.toBeNull();
-  await act(async () => {
-    input.value = "needle";
-    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-  });
-  expect(surface()!.textContent).toContain("1/1");
+  /* No search row until it is asked for. */
+  expect(surface()!.querySelector("[data-preview-find]")).toBeNull();
+  const input = await find("needle");
+  expect(surface()!.querySelector("[data-preview-matches]")!.textContent).toBe("1 / 1");
+  /* Escape leaves the search before it leaves the file. */
+  await act(async () => { input.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never); });
+  expect(surface()!.querySelector("[data-preview-find]")).toBeNull();
 });
 
 test("switching files hides the previous file's actions while the new metadata is pending", async () => {
@@ -168,7 +194,7 @@ test("switching files hides the previous file's actions while the new metadata i
   await act(async () => openArtifactPreview(TEXT_PATH));
   await flush();
   await flush();
-  expect(surface()!.querySelectorAll("a").length).toBe(2);
+  expect(await fileLinks()).toBe(2);
 
   const previousFetch = globalThis.fetch;
   const pending = Promise.withResolvers<Response>();
@@ -176,11 +202,11 @@ test("switching files hides the previous file's actions while the new metadata i
   try {
     await act(async () => openArtifactPreview("~/fixtures/next.md"));
     expect(surface()!.getAttribute("data-artifact-state")).toBe("loading");
-    expect(surface()!.querySelectorAll("a").length).toBe(0);
+    expect(await fileLinks()).toBe(0);
     await act(async () => pending.resolve(respond({ status: 403, body: { error: "access denied" } })));
     await flush();
     expect(surface()!.getAttribute("data-artifact-state")).toBe("denied");
-    expect(surface()!.querySelectorAll("a").length).toBe(0);
+    expect(await fileLinks()).toBe(0);
   } finally {
     globalThis.fetch = previousFetch;
   }
@@ -193,20 +219,20 @@ test("missing, denied and oversized artifacts show explicit states", async () =>
   await act(async () => openArtifactPreview("~/fixtures/gone.md"));
   await flush();
   expect(surface()!.getAttribute("data-artifact-state")).toBe("missing");
-  expect(surface()!.querySelectorAll("a").length).toBe(0);
+  expect(await fileLinks()).toBe(0);
   expect(surface()!.querySelector('button[aria-label="Close preview"]')).not.toBeNull();
 
   routes = [() => ({ status: 403, body: { error: "path not allowed", code: "access-denied" } })];
   await act(async () => openArtifactPreview("~/fixtures/denied.md"));
   await flush();
   expect(surface()!.getAttribute("data-artifact-state")).toBe("denied");
-  expect(surface()!.querySelectorAll("a").length).toBe(0);
+  expect(await fileLinks()).toBe(0);
 
   textRoutes();
   await act(async () => openArtifactPreview(TEXT_PATH));
   await flush();
   await flush();
-  expect(surface()!.querySelectorAll('a[download], [data-preview-open-external]').length).toBe(2);
+  expect(await fileLinks()).toBe(2);
 
   routes = [() => ({ status: 413, body: { error: "artifact exceeds the configured byte bound", code: "too-large" } })];
   await act(async () => openArtifactPreview("~/fixtures/huge.md"));
@@ -225,7 +251,7 @@ test("a stale validator mid-read surfaces the changed state", async () => {
   await flush();
   await flush();
   expect(surface()!.getAttribute("data-artifact-state")).toBe("changed");
-  expect(surface()!.querySelectorAll('a[download], [data-preview-open-external]').length).toBe(2);
+  expect(await fileLinks()).toBe(2);
 });
 
 for (const [status, state] of [[404, "missing"], [403, "denied"]] as const) {
@@ -238,7 +264,7 @@ for (const [status, state] of [[404, "missing"], [403, "denied"]] as const) {
     await flush();
     await flush();
     expect(surface()!.getAttribute("data-artifact-state")).toBe(state);
-    expect(surface()!.querySelectorAll("a").length).toBe(0);
+    expect(await fileLinks()).toBe(0);
   });
 }
 
@@ -405,25 +431,21 @@ test("search walks every occurrence: a multi-hit line counts per occurrence and 
   await flush();
   await flush();
 
-  const input = surface()!.querySelector("input[type='search']") as unknown as HTMLInputElement;
-  await act(async () => {
-    input.value = "needle";
-    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-  });
+  await find("needle");
   const counter = () => surface()!.querySelector("[data-preview-matches]")!.textContent;
   /* three occurrences across two lines: two on line 0, one on line 2 */
-  expect(counter()).toBe("1/3");
+  expect(counter()).toBe("1 / 3");
 
   const next = surface()!.querySelector('[aria-label="Next match"]') as unknown as HTMLElement;
   const prev = surface()!.querySelector('[aria-label="Previous match"]') as unknown as HTMLElement;
   await act(async () => next.click());
-  expect(counter()).toBe("2/3");
+  expect(counter()).toBe("2 / 3");
   await act(async () => next.click());
-  expect(counter()).toBe("3/3");
+  expect(counter()).toBe("3 / 3");
   await act(async () => next.click());
-  expect(counter()).toBe("1/3");
+  expect(counter()).toBe("1 / 3");
   await act(async () => prev.click());
-  expect(counter()).toBe("3/3");
+  expect(counter()).toBe("3 / 3");
 });
 
 const IMG_PATH = "~/fixtures/shot.png";
@@ -469,32 +491,140 @@ test("an image over the byte bound shows the explicit oversized state", async ()
   expect(surface()!.getAttribute("data-artifact-state")).toBe("oversized");
 });
 
-test("mobile pane controls carry the 44px touch-target sizing", async () => {
+test("the controls of a phone carry the 44px touch-target sizing", async () => {
   textRoutes();
-  routes.push(imageRoute(200));
   await render(true);
   await act(async () => openArtifactPreview(TEXT_PATH));
   await flush();
   await flush();
-
-  const sheet = surface()!;
-  const input = sheet.querySelector("input[type='search']")!;
+  const input = await find("needle");
   expect(input.className).toContain("h-11");
-  await act(async () => {
-    (input as unknown as HTMLInputElement).value = "needle";
-    input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-  });
-  for (const label of ["Previous match", "Next match", "Wrap lines"]) {
-    expect(sheet.querySelector(`[aria-label="${label}"]`)!.className).toContain("h-11 w-11");
+  for (const label of ["Previous match", "Next match", "Close the search", "Close preview"]) {
+    expect(surface()!.querySelector(`[aria-label="${label}"]`)!.className, label).toContain("h-11 w-11");
   }
+  for (const row of (await about()).querySelectorAll("a, button")) expect(row.className).toContain("min-h-11");
+});
 
+test("the files a preview was opened from stay with it: keys step through them and the menu names them", async () => {
+  const siblings = ["one", "two", "three"].map((name) => ({ path: `~/fixtures/${name}.log` }));
+  routes = [(url) => url.searchParams.get("mode") === "meta"
+    ? { status: 200, body: { name: url.searchParams.get("path")!.split("/").pop(), kind: "text", mime: "text/plain; charset=utf-8", size: 4, etag: '"s"' } }
+    : { status: 206, body: "text" }];
+  await render();
+  await act(async () => openArtifactPreview(siblings[1]!.path, undefined, { siblings }));
+  await flush();
+  const place = () => surface()!.querySelector("[data-preview-place]")!.textContent;
+  expect(place()).toBe("2 / 3");
+  await key("ArrowRight");
+  await flush();
+  expect(place()).toBe("3 / 3");
+  expect(fetchLog.some((call) => call.url === artifactMetaUrl("~/fixtures/three.log"))).toBe(true);
+  /* The last one is the end. */
+  await key("ArrowRight");
+  expect(place()).toBe("3 / 3");
+  await key("ArrowLeft");
+  expect(place()).toBe("2 / 3");
+  const files = [...(await about()).querySelectorAll("[data-preview-file]")];
+  expect(files.map((row) => row.getAttribute("title"))).toEqual(["one.log", "two.log", "three.log"]);
+  await act(async () => (files[0] as unknown as HTMLElement).click());
+  expect(place()).toBe("1 / 3");
+  /* A file opened alone has no place to name. */
+  await act(async () => openArtifactPreview("~/fixtures/alone.log"));
+  await flush();
+  expect(surface()!.querySelector("[data-preview-place]")).toBeNull();
+});
+
+test("a picture takes the whole window and a text stays beside the conversation, until the person chooses", async () => {
+  textRoutes();
+  routes.push(imageRoute(200));
+  await render();
+  const wide = () => surface()!.getAttribute("data-preview-wide");
+  await act(async () => openArtifactPreview(TEXT_PATH));
+  await flush();
+  expect(wide()).toBe("false");
+  await act(async () => (surface()!.querySelector('[aria-label="Close preview"]') as HTMLElement).click());
   await act(async () => openArtifactPreview(IMG_PATH));
   await flush();
+  expect(wide()).toBe("true");
+  await key("f", { code: "KeyF" });
+  expect(wide()).toBe("false");
+  await act(async () => (surface()!.querySelector('[aria-label="Close preview"]') as HTMLElement).click());
+  await act(async () => openArtifactPreview(IMG_PATH));
+  expect(wide()).toBe("false");
+});
+
+test("stepping from a document to a picture widens the sheet, and the step back returns it", async () => {
+  textRoutes();
+  routes.push(imageRoute(200));
+  await render();
+  const wide = () => surface()!.getAttribute("data-preview-wide");
+  await act(async () => openArtifactPreview(TEXT_PATH, undefined, { siblings: [{ path: TEXT_PATH }, { path: IMG_PATH }] }));
   await flush();
+  expect(wide()).toBe("false");
+  await key("ArrowRight");
   await flush();
-  for (const label of ["Zoom out", "Zoom in", "Fit to pane"]) {
-    expect(surface()!.querySelector(`[aria-label="${label}"]`)!.className).toContain("h-11 w-11");
-  }
+  expect(wide()).toBe("true");
+  await key("ArrowLeft");
+  await flush();
+  expect(wide()).toBe("false");
+  /* A width the person chose holds at every step. */
+  await key("f", { code: "KeyF" });
+  expect(wide()).toBe("true");
+  await key("ArrowRight");
+  await key("ArrowLeft");
+  await flush();
+  expect(wide()).toBe("true");
+});
+
+test("over a dialog a file has the whole window, whatever width was chosen beside a conversation", async () => {
+  textRoutes();
+  dom.localStorage.setItem("llvPreviewWide", "0");
+  await render();
+  await act(async () => openArtifactPreview(TEXT_PATH, undefined, { layer: "overlay" }));
+  await flush();
+  expect(surface()!.getAttribute("data-preview-wide")).toBe("true");
+  expect(surface()!.querySelector("[data-preview-wide-toggle]")).toBeNull();
+  await key("f", { code: "KeyF" });
+  expect(surface()!.getAttribute("data-preview-wide")).toBe("true");
+  expect(dom.localStorage.getItem("llvPreviewWide")).toBe("0");
+});
+
+test("a file that cannot be opened keeps its place and says why unasked, and the opener hears where the person left", async () => {
+  textRoutes();
+  await render();
+  const target = { kind: "file", path: "src/gone.ts", line: null, column: null, anchor: null } as const;
+  const left: string[] = [];
+  await act(async () => openArtifactPreview(TEXT_PATH, undefined, {
+    layer: "overlay",
+    siblings: [{ path: TEXT_PATH }, { path: "src/gone.ts", target, refused: "removed" }],
+    onLeave: (file) => { left.push(file.target.path); },
+  }));
+  await flush();
+  fetchLog = [];
+  await key("ArrowRight");
+  await flush();
+  expect(surface()!.querySelector("[data-preview-place]")!.textContent).toBe("2 / 2");
+  expect(surface()!.querySelector("[data-preview-failure]")!.getAttribute("data-preview-failure")).toBe("removed");
+  expect(surface()!.textContent).toContain("The agent deleted this file.");
+  expect(fetchLog).toEqual([]);
+  await act(async () => (surface()!.querySelector('[aria-label="Close preview"]') as HTMLElement).click());
+  expect(surface()).toBeNull();
+  expect(left).toEqual(["src/gone.ts"]);
+});
+
+test("files that share a name are told apart by their folders, in the bar and in the menu", async () => {
+  const siblings = ["accounts/index.ts", "agents/index.ts", "rank.ts"].map((name) => ({ path: `~/fixtures/${name}` }));
+  routes = [(url) => url.searchParams.get("mode") === "meta"
+    ? { status: 200, body: { name: url.searchParams.get("path")!.split("/").pop(), kind: "text", mime: "text/plain; charset=utf-8", size: 4, etag: '"s"' } }
+    : { status: 206, body: "text" }];
+  await render();
+  await act(async () => openArtifactPreview(siblings[0]!.path, undefined, { siblings }));
+  await flush();
+  const menu = await about();
+  expect(surface()!.querySelector("[data-preview-about]")!.textContent).toBe("accounts/index.ts");
+  expect([...menu.querySelectorAll("[data-preview-file]")].map((row) => row.textContent)).toEqual(["1accounts/index.ts", "2agents/index.ts", "3rank.ts"]);
+  /* The actions stand over the list and do not scroll with it. */
+  expect(menu.querySelector("[data-preview-files] [data-preview-download]")).toBeNull();
 });
 
 /* ── #884: the #a= fragment is the preview's own URL entry point ──────── */
@@ -744,8 +874,9 @@ test("an open with a source reads that source and paints above the dialog layer;
   expect(fetchLog[0]!.url).toBe(source.metaUrl);
   expect(fetchLog.some((call) => call.url.startsWith("/api/artifact"))).toBe(false);
   expect(surface()!.style.zIndex).toBe("76");
-  expect(surface()!.textContent).toContain("at ccccccc");
-  expect(surface()!.querySelector("a[download]")!.getAttribute("href")).toBe(`${source.contentUrl}&download=1`);
+  const facts = await about();
+  expect(facts.textContent).toContain("at ccccccc");
+  expect(facts.querySelector("[data-preview-download]")!.getAttribute("href")).toBe(`${source.contentUrl}&download=1`);
   fetchLog = [];
   await act(async () => openArtifactPreview(TEXT_PATH));
   await flush();
@@ -761,5 +892,5 @@ test("an open without a source or a layer reads /api/artifact at the reader laye
   await flush();
   await flush();
   expect(surface()!.style.zIndex).toBe("65");
-  expect(surface()!.textContent).not.toContain("at ");
+  expect((await about()).textContent).not.toContain("at ");
 });
