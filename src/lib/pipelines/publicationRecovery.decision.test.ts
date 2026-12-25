@@ -655,7 +655,11 @@ test.each(["running", "paused", "extra commit", "amended", "failed"] as const)(
       } else {
         if (shape === "paused") expect((await patch({ action: "resume" })).error).toBeUndefined();
         if (shape === "failed") {
-          expect((await patch({ action: "publish", acceptedSha: head })).error).toBeUndefined();
+          const publish = { action: "publish" as const, acceptedSha: head };
+          expect((await patch({ ...publish, publicationRetryChallenge: "0".repeat(64) })).status).toBe(409);
+          expect(current()).toEqual(before);
+          expect((await patch(publish)).error).toBeUndefined();
+          expect(current().delivery!.operation!.origin).toMatchObject({ source: "owner-action", actor: OPERATOR_PAUSE_RESUME_ACTOR });
           await tickPipelines([], f.h.ports);
           expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: before.lastPassedCommit, publishedCommit: head });
           expect(current().runs[0]!.attempts[0]!.verdict).toEqual(before.runs[0]!.attempts[0]!.verdict);
