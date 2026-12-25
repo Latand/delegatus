@@ -64,6 +64,9 @@ type ProjectionResult = {
   /** `coalesced`: the scope's body answers inside its registry rebuild floor.
       Every input but the registry's own counter matches it. */
   cacheStatus: "hit" | "joined" | "miss" | "stale" | "coalesced";
+  /** Joined a build started for other inputs than this caller asked about;
+      registry churn alone does not count, as for `coalesced`. */
+  behind?: true;
 };
 type CachedProjection = {
   key: string;
@@ -104,6 +107,9 @@ const projectionCacheStore = globalThis as typeof globalThis & {
   __llvBoardHistory?: BoardHistory;
   __llvBoardEncoder?: BoardEncoder;
   __llvFilesProjectionInflight?: Map<string, Promise<ProjectionRepresentation>>;
+  /** The inputs each in-flight build was started for (the key without the
+      registry counter that coalesces); goes with the build. */
+  __llvFilesProjectionInflightKeys?: WeakMap<Promise<ProjectionRepresentation>, string>;
   __llvFilesProjectionPersistenceTail?: Promise<void>;
   __llvFilesPersistedProjectionChecked?: boolean;
   __llvFilesProjectionSequence?: number;
@@ -203,6 +209,10 @@ function boardEncoder(): BoardEncoder {
 function projectionInflight(): Map<string, Promise<ProjectionRepresentation>> {
   projectionCacheStore.__llvFilesProjectionInflight ??= new Map();
   return projectionCacheStore.__llvFilesProjectionInflight;
+}
+
+function projectionInflightKeys(): WeakMap<Promise<ProjectionRepresentation>, string> {
+  return projectionCacheStore.__llvFilesProjectionInflightKeys ??= new WeakMap();
 }
 
 function stateFileSignature(filename: string): string {
@@ -565,7 +575,8 @@ async function projectionFor(
     if (cached) {
       return { representation: cached.representation, cacheStatus: "stale" };
     }
-    return { representation: await current, cacheStatus: "joined" };
+    return { representation: await current, cacheStatus: "joined",
+      ...(projectionInflightKeys().get(current) === inputs ? {} : { behind: true as const }) };
   }
 
   const promise = (async () => {
@@ -683,6 +694,7 @@ async function projectionFor(
     return representation;
   })();
   projectionInflight().set(scopeKey, promise);
+  projectionInflightKeys().set(promise, inputs);
   void promise.catch(() => undefined).finally(() => {
     if (projectionInflight().get(scopeKey) === promise) projectionInflight().delete(scopeKey);
   });
@@ -1015,16 +1027,25 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
 }
 
 /** The operator's summary representation, sharing the poll's scan and cache.
-    Internal reads neither mark presence nor run the board migration. */
-async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; etag: string }> {
+    Internal reads neither mark presence nor run the board migration. `stale`
+    says the body was kept from an earlier build. */
+async function operatorBoardBody(signal?: AbortSignal): Promise<{ body: string; etag: string; stale: boolean }> {
   signal?.throwIfAborted();
   const request = new Request("http://localhost/api/files?view=summary");
   const scan = await cachedFileScan(undefined, undefined, Date.now(), undefined, undefined, { copySnapshot: false });
   signal?.throwIfAborted();
   const scope = projectionScopeKey(undefined, true, false);
   const cached = projectionCache().get(scope)?.representation;
-  const projected = filesystemExhausted() && cached ? { representation: cached } : await projectionFor(scope, projectionKeys(projectionBaseKey(scan, undefined)), request, scan, true, false, undefined, "internal");
-  return { body: projected.representation.body, etag: projected.representation.etag };
+  const projected: ProjectionResult = filesystemExhausted() && cached ? { representation: cached, cacheStatus: "stale" }
+    : await projectionFor(scope, projectionKeys(projectionBaseKey(scan, undefined)), request, scan, true, false, undefined, "internal");
+  /* A build that ran out of queue or time answers the retained body as a miss,
+     and one that could not write its result keeps it too. A coalesced body
+     differs from its inputs only in registry churn, and forms live in the
+     state stores, so it is current for the seat's form read. */
+  const current = projected.cacheStatus === "hit" || projected.cacheStatus === "coalesced";
+  const retained = !!cached && (projected.representation === cached && !current
+    || !!projectionCacheStore.__llvFilesWorkerWriteFailedSince);
+  return { body: projected.representation.body, etag: projected.representation.etag, stale: projected.cacheStatus === "stale" || !!projected.behind || retained };
 }
 
 
@@ -1036,7 +1057,8 @@ export async function operatorBoardRepresentation(signal?: AbortSignal): Promise
 
 /** The exact panel representation, decoded and reduced outside the Viewer. */
 export async function operatorSeatAgenda(project: string, seatConversationId?: string, pauses?: import("@/lib/attention/seatAgenda").SeatAgendaPauses): Promise<import("@/lib/monitor/types").SeatTickAgendaInput> {
-  const { body, etag } = await operatorBoardBody();
-  return seatAgendaInWorker(body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
-    { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag });
+  const board = await operatorBoardBody();
+  const agenda = await seatAgendaInWorker(board.body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
+    { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag: board.etag });
+  return board.stale ? { ...agenda, forms: { ...agenda.forms, stale: true } } : agenda;
 }

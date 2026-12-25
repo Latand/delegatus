@@ -36,6 +36,12 @@ after a lane completes, while the lane is on its way through the merge queue,
 or while GitHub's own auto-merge is armed (at most three days). Such a pull
 request gets its images after it lands.
 
+A lane that publishes after its last review may show an early draft while it
+already holds a newer accepted commit. Its section, images included, waits
+until the draft has the accepted commit, so the label compares the check with
+what the pull request contains. A settled label is corrected once whenever the
+pull request leaves the checked commit or returns to it.
+
 ## 2. Which frames may be public
 
 In a private repository every listed frame may be shown. In any other

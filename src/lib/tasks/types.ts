@@ -132,6 +132,9 @@ export interface TaskAssignment {
   /** Last delivery error, shown on the ⚠ edge; null when delivered. */
   error: string | null;
   at: string; // ISO of the last attempt
+  /** When this row's launch started, written once its first message is
+      confirmed, on operator-request tasks only. `at` stays the reservation. */
+  startedAt?: string;
   /** Account fixed when the agent is first launched; retries keep this owner. */
   accountId?: string | null;
   /** Engine paired with accountId. A Claude account id can equal a Codex id. */
@@ -187,7 +190,34 @@ export interface TaskSyncStamps {
   o: string;
 }
 
+export const TASK_OPERATOR_REQUEST_VIAS = ["board", "telegram-dm", "owner-relay", "seat-chat", "legatus"] as const;
+export type TaskOperatorRequestVia = (typeof TASK_OPERATOR_REQUEST_VIAS)[number];
+export const TASK_OPERATOR_QUOTE_LIMIT = 280;
+export const TASK_OPERATOR_CLEAR_REASON_LIMIT = 200;
+/** Who put or removed the mark, from the server's attribution only. */
+export type TaskOperatorRequestMarker =
+  | { kind: "server" }
+  | { kind: "operator" }
+  | { kind: "seat" | "legatus"; conversationId: string };
+/** The task is the operator's own ask
+    (docs/design/operator-requests-not-forgotten.md §2.2). Local; never crosses. */
+export interface TaskOperatorRequest {
+  /** When the operator first asked. Ageing never starts before it. */
+  askedAt: string;
+  /** A later repeat of the same ask; moves no clock. */
+  lastAskedAt?: string;
+  via: TaskOperatorRequestVia;
+  /** The operator's words, redacted on write. Read by get_task only. */
+  quote: string | null;
+  markedBy: TaskOperatorRequestMarker;
+  markedAt: string;
+  /** Set when the mark is removed; the field stays so a later digest can say so. */
+  cleared?: { at: string; by: TaskOperatorRequestMarker; reason: string };
+}
+
 export interface BoardTask {
+  /** Local; never crosses. */
+  operatorRequest?: TaskOperatorRequest;
   /** Creation declaration and explicit acceptance, local to this installation. */
   accounting?: import("./accounting").TaskAccounting;
   /** Installation-local invention identity. Only atomic admission creates it;

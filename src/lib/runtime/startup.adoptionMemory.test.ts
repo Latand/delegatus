@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, expect, test } from "bun:test";
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "startup-adoption-memory-"));
@@ -11,7 +11,27 @@ process.env.HOME = directory;
 process.env.XDG_CONFIG_HOME = path.join(directory, "config");
 process.env.LLV_STATE_DIR = path.join(directory, "state");
 process.env.DELEGATUS_STATE_DIR = process.env.LLV_STATE_DIR;
-afterAll(() => {
+/* The minified fixture below runs a nested `bun test`. Under a gate with
+   several file runners the transform and the nested run together took 45 s,
+   past both the old 15 s child deadline and the 30 s test timeout; a test that
+   timed out left that child running past teardown. So the child's deadline
+   comes from what is left of the test's own budget, the nested tests get that
+   budget in place of the 5 s default, and every exit path, including a
+   timed-out test, stops the child and waits for it to close. */
+const MINIFIED_FIXTURE_TEST_MS = 180_000;
+/** Kept back from the test budget for the kill, the close and the report. */
+const MINIFIED_FIXTURE_MARGIN_MS = 20_000;
+let fixtureChild: { child: ChildProcess; closed: Promise<unknown> } | null = null;
+async function stopFixtureChild(): Promise<void> {
+  const owned = fixtureChild;
+  if (!owned) return;
+  if (owned.child.exitCode === null && owned.child.signalCode === null) owned.child.kill("SIGKILL");
+  await owned.closed;
+  if (fixtureChild === owned) fixtureChild = null;
+}
+
+afterAll(async () => {
+  await stopFixtureChild();
   for (const [key, value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -22,8 +42,6 @@ afterAll(() => {
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
 const { structuredStartupAdoptionFilter } = await import(process.env.STARTUP_ADOPTION_MINIFIED_MODULE ?? "./startup") as typeof import("./startup");
-
-const MINIFIED_FIXTURE_BUDGET_MS = 120_000;
 
 test("completed adoption predicates release the preparation snapshot and retain pending-work decisions", async () => {
   const registry = new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, { sqliteMode: "off" });
@@ -92,28 +110,40 @@ test.skipIf(Boolean(process.env.STARTUP_ADOPTION_MINIFIED_MODULE))(
     });
     const compiled = path.join(directory, "startup.min.mjs");
     fs.writeFileSync(compiled, result.code);
-    const child = spawn(process.execPath, ["test", "--timeout=60000", import.meta.path,
+    const preparedMs = Math.round(performance.now() - started);
+    const childBudgetMs = MINIFIED_FIXTURE_TEST_MS - MINIFIED_FIXTURE_MARGIN_MS - preparedMs;
+    if (childBudgetMs <= 0) throw new Error(`Minifying startup.ts took ${preparedMs} ms, leaving no time for the lifetime fixture`);
+    const child = spawn(process.execPath, ["test", import.meta.path,
       path.join(import.meta.dir, "startup.quarantine.test.ts"), "--test-name-pattern",
-      "completed adoption predicates|scheduled row retry releases"], {
+      "completed adoption predicates|scheduled row retry releases", "--timeout", String(Math.min(60_000, childBudgetMs))], {
       cwd: path.resolve(import.meta.dir, "../../.."),
       env: { ...process.env, STARTUP_ADOPTION_MINIFIED_MODULE: compiled },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(resolve => {
+      child.once("error", error => resolve({ code: null, signal: null, error }));
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    fixtureChild = { child, closed };
     let output = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", (part: Buffer) => {
       output = (output + part.toString()).slice(-8_000);
     });
-    // Loading and running the compiler shares this budget. On a busy runner it
-    // can take longer than the child itself. Stop the child, and let its own
-    // guardian release the pipes, before the runner's test timeout can fire
-    // with the child still alive.
-    const deadline = setTimeout(() => child.kill("SIGKILL"),
-      Math.max(1_000, MINIFIED_FIXTURE_BUDGET_MS - (performance.now() - started)));
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    }).finally(() => clearTimeout(deadline));
-    if (exitCode !== 0) throw new Error(`Minified lifetime fixture exited ${exitCode}:\n${output}`);
-    expect(exitCode).toBe(0);
-  }, MINIFIED_FIXTURE_BUDGET_MS + 30_000,
+    let expired = false;
+    const deadline = setTimeout(() => { expired = true; void stopFixtureChild(); }, childBudgetMs);
+    let exit: Awaited<typeof closed>;
+    try {
+      exit = await closed;
+    } finally {
+      clearTimeout(deadline);
+      await stopFixtureChild();
+    }
+    if (exit.error) throw exit.error;
+    if (exit.code !== 0) {
+      const reason = expired ? `was stopped after ${childBudgetMs} ms (minification took ${preparedMs} ms)`
+        : `exited ${exit.code ?? exit.signal}`;
+      throw new Error(`Minified lifetime fixture ${reason}:\n${output}`);
+    }
+    expect(exit.code).toBe(0);
+  }, MINIFIED_FIXTURE_TEST_MS,
 );

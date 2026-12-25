@@ -806,3 +806,21 @@ test("keyed task reads preserve collection order, caps and frozen values across 
   expect(loadTasksByIds(ids, file)).toEqual(loadTasksForList(file).filter(row => ids.has(row.id)));
   expect(JSON.stringify(frozen)).toBe(before);
 });
+
+test("an unmarked row reads unchanged and a marked row survives a write and a read", () => {
+  const { file } = sandbox();
+  const mark: NonNullable<BoardTask["operatorRequest"]> = {
+    askedAt: "2026-09-01T00:00:00.000Z", lastAskedAt: "2026-09-02T00:00:00.000Z", via: "legatus", quote: "Do it",
+    markedBy: { kind: "legatus", conversationId: "conversation_legatus" }, markedAt: "2026-09-02T00:00:00.000Z",
+    cleared: { at: "2026-09-03T00:00:00.000Z", by: { kind: "operator" }, reason: "" },
+  };
+  saveTasks([task("before"), task("marked", { operatorRequest: mark })], file);
+  const read = new Map(loadTasks(file).map(row => [row.id, row]));
+  expect("operatorRequest" in read.get("before")!).toBe(false);
+  expect(read.get("marked")!.operatorRequest).toEqual(mark);
+  mutateTasks(rows => ({ tasks: rows.map(row => row.id === "marked" ? { ...row, text: "Written again" } : row), result: null }), file);
+  expect(loadTasks(file).find(row => row.id === "marked")!.operatorRequest).toEqual(mark);
+
+  saveTasks([task("broken", { operatorRequest: { ...mark, via: "mail" as never } })], file);
+  expect(loadTasks(file)[0]!.operatorRequest).toBeUndefined();
+});

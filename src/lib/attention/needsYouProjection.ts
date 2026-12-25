@@ -31,6 +31,8 @@ export interface NeedsYouRow {
   /** The question in its author's words and its choices, when the row has them. */
   question?: string; options?: string[]; recommended?: number;
   since: string | null; taskId: string | null;
+  /** Full reads only: the task ids a seat's question names (`PrototypeReviewNotice.taskRefs`). */
+  taskRefs?: string[];
   subject: { conversationId?: string; pipelineId?: string; stageId?: string; reportSeq?: number; reviewId?: string; decisionId?: string; secretRequestId?: string };
   target: DismissalTarget | null; stale: boolean; evidence: Array<string | NeedsYouEvidence>; path?: string;
 }
@@ -162,6 +164,7 @@ function rowOf(entry: MobileAttentionEntry, ports: NeedsYouEvidencePorts, option
     ...(text.recommended !== null ? { recommended: text.recommended } : {}),
     since: iso(needsYouEntrySince(entry)), taskId: task?.id ?? null, subject, target,
     stale: facts.some(f => f.stale), evidence: facts.slice(0, options.full ? facts.length : 4).map(f => options.full ? f : clip(`${f.code}: ${f.detail}`, 140)),
+    ...(options.full && entry.kind === "prototype" && entry.notice.taskRefs ? { taskRefs: entry.notice.taskRefs } : {}),
     ...(options.full && entry.kind === "conversation" ? { path: entry.item.file.path } : {}) };
 }
 

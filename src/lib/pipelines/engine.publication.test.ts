@@ -176,7 +176,7 @@ test("a remote-less unpinned base provisions from local main", async () => {
   } finally { f.cleanup(); }
 });
 
-test("set-delivery-remote adopts a configured remote, clears old publication and publishes the next accepted head", async () => {
+test("set-delivery-remote clears old publication and waits for review before pushing", async () => {
   const f = await repository();
   try {
     const lane = await f.start();
@@ -191,8 +191,11 @@ test("set-delivery-remote adopts a configured remote, clears old publication and
     expect(f.current().delivery!.operation).toBeUndefined(); expect(f.current().publishedCommit).toBeNull();
     expect(f.current().delivery!.journal.at(-1)!.conversationId).toBe("conversation_controller");
     fs.writeFileSync(path.join(lane.worktreeDir, "result.txt"), "published work\n"); await f.pass(1);
-    expect(await f.git(remote, "rev-parse", `refs/heads/${lane.branch}`)).toBe(f.current().lastPassedCommit);
     expect(f.current().cursor?.stageId).toBe("review");
+    expect(f.pushes()).toBe(0);
+    await f.pass(2);
+    expect(await f.git(remote, "rev-parse", `refs/heads/${lane.branch}`)).toBe(f.current().lastPassedCommit);
+    expect(f.pushes()).toBe(1);
   } finally { f.cleanup(); }
 });
 
@@ -209,7 +212,9 @@ test("publish refuses a local-only target with a working recovery hint", async (
 test("an older explicit remote lane parks honestly, admits retry and recovers after adopting origin", async () => {
   const f = await repository();
   try {
-    const lane = await f.start(); lane.publication = "remote-branch"; savePipelines([lane]);
+    const lane = await f.start(); lane.publication = "remote-branch";
+    delete lane.publishAfterReview;
+    savePipelines([lane]);
     fs.writeFileSync(path.join(lane.worktreeDir, "result.txt"), "accepted work\n"); await f.pass(1);
     expect(f.current()).toMatchObject({ state: "needs_decision", cursor: { stageId: "build", state: "committing" },
       stateDetail: expect.stringContaining("set-delivery-remote") });
@@ -250,17 +255,23 @@ for (const refusal of ["unknown", "running", "owned", "redirect", "closed", "hid
   } finally { f.cleanup(); }
 });
 
-test("a default lane with origin publishes before review and a refused push cannot spawn review", async () => {
+test("a default lane with origin retries a refused final push without repeating review", async () => {
   const f = await repository();
   try {
     const remote = await f.addRemote(); const lane = await f.start();
     const hook = path.join(remote, "hooks", "pre-receive");
     fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     fs.writeFileSync(path.join(lane.worktreeDir, "result.txt"), "remote work\n"); await f.pass(1);
-    expect(f.h.spawnInputs).toHaveLength(1); expect(f.current().cursor?.stageId).toBe("build");
+    expect(f.h.spawnInputs).toHaveLength(2);
+    expect(f.pushes()).toBe(0);
+    await f.pass(2);
+    expect(f.current().state).toBe("needs_decision");
+    expect(f.current().cursor?.stageId).toBe("review");
+    expect(f.pushes()).toBe(1);
     fs.rmSync(hook);
     expect((await engineModule.patchPipeline(lane.id, { action: "publish" }, f.h.ports)).error).toBeUndefined(); await f.tick();
-    expect(f.current().cursor?.stageId).toBe("review");
+    expect(f.current().state).toBe("completed");
+    expect(f.h.spawnInputs).toHaveLength(2);
     expect(await f.git(remote, "rev-parse", `refs/heads/${lane.branch}`)).toBe(f.current().lastPassedCommit);
   } finally { f.cleanup(); }
 });
@@ -274,9 +285,11 @@ test.each([true, false])("a recursive publication pass restores caller branch pr
     f.h.ports.stageBranchProtections = protections;
     fs.writeFileSync(path.join(lane.worktreeDir, "result.txt"), "publication work\n");
     await f.pass(1);
-    expect(f.pushes()).toBeGreaterThan(0);
+    expect(f.pushes()).toBe(0);
+    await f.pass(2);
+    expect(f.pushes()).toBe(1);
     expect(f.h.ports.stageBranchProtections).toBe(protections);
-    expect(f.current().cursor?.stageId).toBe(accepted ? "review" : "build");
+    expect(f.current().state).toBe(accepted ? "completed" : "needs_decision");
   } finally { f.cleanup(); }
 });
 
@@ -462,7 +475,7 @@ fi
   });
   const h = harness();
   const lane = buildPipeline({ id: "p0000001", task: "Task 1", project: "fixture", repoDir: path.join(path.dirname(f.dir), "source"),
-    stages: stages.map(stage => {
+    stages: [{ ...stages[0], next: null }].map(stage => {
       const resolved = resolvePipelineRole(stage, "run", h.ports.roleLookup);
       expect(resolved.error).toBeUndefined();
       return { ...stage, effectiveRole: resolved.role! };

@@ -43,7 +43,7 @@ export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefin
  * every comparator write until final completion. `publicationRunnerRoute`
  * marks a gate that sends its test and build steps to the test machine
  * (docs/design/remote-gate-runner.md §8.16). */
-export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "publicationRunnerRoute"): boolean {
+export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "publicationRunnerRoute" | "interimPrivacy"): boolean {
   try {
     const file = path.join(root, "scripts/local-gate-capabilities.json");
     const stat = fs.lstatSync(file);
@@ -91,6 +91,9 @@ export function publicationCheckBinding(env: Partial<NodeJS.ProcessEnv>): string
     || !/^[a-f0-9]{40}$/.test(env.LLV_GATE_PUSH_HEAD!) || !/^[a-f0-9]{40}$/.test(env.LLV_GATE_PUBLICATION_REMOTE_HEAD!)) {
     throw new Error("publication check custody is invalid");
   }
+  // Preserve earlier full and CI handoffs. An interim handoff can only
+  // be consumed by an equally scoped transport.
+  if (env.LLV_GATE_PUBLICATION_POLICY === "light") names.push("LLV_GATE_PUBLICATION_POLICY");
   return crypto.createHash("sha256").update(JSON.stringify(names.map(name => env[name]))).digest("hex");
 }
 
