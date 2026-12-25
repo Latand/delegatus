@@ -57054,7 +57054,7 @@ describe("agent attention while writing", () => {
             await page.waitForFunction(() => (window as WritingWindow).attention.waiting);
           };
           const project = () => page.evaluate(() => (window as WritingWindow).attention.project());
-          await page.locator(phone ? "[data-mobile2-bar]" : "[data-attention-count]").first().waitFor();
+          await page.locator(phone ? "[data-mobile2-bar]" : screen === "overview" ? '[data-testid="overview-body"]' : "[data-attention-count]").first().waitFor();
           if (screen === "switch") {
             expect(await project()).toBe("delegatus");
             await raise();
@@ -57066,15 +57066,24 @@ describe("agent attention while writing", () => {
             } else await page.click("[data-attention-count]");
             await page.locator("[data-legatus-screen]").waitFor();
           }
+          /* The state board has a search field. On the column layout the
+             conversation editor stays over the Overview. */
+          let search = false;
           if (screen === "overview") {
             await page.locator('[data-testid="overview-body"]').waitFor();
             const reader = await page.evaluate(() => (window as WritingWindow).attention.reader);
             if (phone) await page.evaluate(path => { location.hash = "#f=" + encodeURIComponent(path); }, reader);
-            else await page.locator(`[data-member="${reader}"]`).first().click();
+            else {
+              const member = page.locator(`[data-member="${reader}"]`).first();
+              const find = page.locator("[data-overview-search]");
+              await member.or(find).first().waitFor();
+              search = await find.isVisible();
+              if (!search) await member.click();
+            }
           } else if (phone) await page.locator("[data-mobile2-seat-open]").first().click();
 
           const composer = page.locator('[data-testid="composer-input-unit"]:visible').first();
-          const field = composer.locator("textarea[data-composer-field]");
+          const field = search ? page.locator("[data-overview-search]") : composer.locator("textarea[data-composer-field]");
           await field.waitFor();
           const mic = await page.evaluateHandle(() => {
             const tracks: MediaStreamTrack[] = [];
@@ -57087,9 +57096,11 @@ describe("agent attention while writing", () => {
             };
             return tracks;
           });
-          await composer.locator("[data-mic-phase]").click();
           const recording = composer.locator('[data-composer-send="recording"]');
-          await recording.waitFor();
+          if (!search) {
+            await composer.locator("[data-mic-phase]").click();
+            await recording.waitFor();
+          }
           await field.fill("Writing an answer");
           await field.press("Home");
           await field.press("ArrowRight");
@@ -57119,10 +57130,13 @@ describe("agent attention while writing", () => {
           await page.screenshot({ path: path.join(out, name + ".png") });
           expect(await read()).toEqual(before);
           expect(await blurred.jsonValue()).toEqual([]);
-          expect(await mic.evaluate(tracks => tracks.map(track => track.readyState))).toEqual(["live"]);
-          expect(await recording.isVisible()).toBe(true);
+          if (search) expect(before.overview).toBe(true);
+          else {
+            expect(await mic.evaluate(tracks => tracks.map(track => track.readyState))).toEqual(["live"]);
+            expect(await recording.isVisible()).toBe(true);
+          }
           expect(await page.evaluate(() => (window as WritingWindow).__fixtureAsk ?? [])).toEqual(!phone && screen === "switch" ? ["stand-down"] : []);
-          console.log(name, before.project, before.stored, "editor and microphone preserved");
+          console.log(name, before.project, before.stored, search ? "search preserved" : "editor and microphone preserved");
           const target = await page.evaluate(mobile => {
             const { conversationId, target } = (window as WritingWindow).attention;
             return mobile ? conversationId : target;
