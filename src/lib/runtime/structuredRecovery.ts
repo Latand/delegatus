@@ -898,14 +898,8 @@ async function recoverCandidate(
       const entry = registry.structuredRecoveryFacts(current.key).entries[sessionKeyId(current.key)];
       if (!entry || entry.artifactPath !== current.path)
         throw new CodexReconnectPolicyError("Cannot resume Codex without a saved launch for this conversation.");
-      const launch = codexHostLaunchProfile(registry, entry);
-      // Keep later model and tier choices while restoring the original access.
-      current.spec.cwd = launch.cwd;
-      current.spec.launchProfile = emptyLaunchProfile({
-        ...current.spec.launchProfile, cwd: launch.cwd, sandbox: launch.sandbox, readOnly: launch.readOnly,
-        permissionMode: launch.permissionMode, allowSubagents: launch.allowSubagents,
-        ownerRelayHandoffOnly: launch.ownerRelayHandoffOnly, agentMemoryRoleParams: launch.agentMemoryRoleParams,
-      });
+      current.spec.launchProfile = codexHostLaunchProfile(registry, entry, current.spec.launchProfile);
+      current.spec.cwd = current.spec.launchProfile.cwd;
     }
     /* #1279: a resume whose conversation RECORDS an account continues on it —
        the session lives in that home and nothing is being chosen. A resume of a

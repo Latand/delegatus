@@ -426,7 +426,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
   if (input.ownsOperation && !await input.ownsOperation()) return async () => {};
   input.assertCurrent?.();
   if (!structuredHostsEnabled()) return async () => {};
-  assertCodexLaunchProfile(input.profile, input.profile.cwd);
+  assertCodexLaunchProfile(input.profile);
   const key = sessionKey("codex", input.receipt.nativeId);
   if (!key) throw new Error("successor Codex thread identity is invalid");
   if (hasStructuredDeliveryHost(key)) return async () => { await releaseStructuredDeliveryHost(key); };
@@ -1637,7 +1637,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       }
     };
     if (input.engine === "codex") {
-      assertCodexLaunchProfile(input.source.launchProfile, input.source.launchProfile.cwd);
+      assertCodexLaunchProfile(input.source.launchProfile);
       await preflightCodexSource(input.source, this.dependencies.accounts, assertCurrent);
       assertCurrent();
     }

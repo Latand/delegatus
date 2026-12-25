@@ -111,7 +111,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
   const roots = permission ? Object.keys(named[permission]!.filesystem).sort() : [];
   const sandboxMode = scenario.raw && scenario.readOnly ? "read-only" : access.codex.sandbox;
   const projectedSandbox = permission || sandboxMode === "workspace-write"
-    ? { type: "workspaceWrite", networkAccess: false, writableRoots: roots, excludeTmpdirEnvVar: false, excludeSlashTmp: parent === ":read-only" }
+    ? { type: "workspaceWrite", networkAccess: false, writableRoots: roots, excludeTmpdirEnvVar: !!scenario.oneRoot, excludeSlashTmp: parent === ":read-only" }
     : sandboxMode === "read-only" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
   const selection = permission ? { permissions: permission, approvalPolicy } : { sandbox: sandboxMode, approvalPolicy };
   const approvalsReviewer = scenario.reviewer ?? "user";

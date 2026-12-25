@@ -7999,7 +7999,7 @@ test.each([false, true])("Codex child environments preserve the production evide
   } finally { await host.release(); access.cleanup(); }
 });
 
-test.each(["full", "restricted", "missing"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
+test.each(["full", "restricted", "handoff", "missing"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
   const cwd = metadataState;
   const sessionId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
   const artifactPath = path.join(cwd, sessionId + ".jsonl");
@@ -8008,7 +8008,8 @@ test.each(["full", "restricted", "missing"] as const)("a settled Codex message r
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const key = { engine: "codex" as const, sessionId };
   const launchProfile = sandbox === "missing" ? undefined : emptyLaunchProfile({
-    cwd, sandbox, permissionMode: "on-request", serviceTier: "default", title: "Recover settled thread",
+    cwd, sandbox: sandbox === "handoff" ? "restricted" : sandbox, ownerRelayHandoffOnly: sandbox === "handoff",
+    permissionMode: sandbox === "handoff" ? "never" : "on-request", serviceTier: "default", title: "Recover settled thread",
   });
   registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile,
     status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
@@ -8035,8 +8036,10 @@ test.each(["full", "restricted", "missing"] as const)("a settled Codex message r
     } else {
       expect(await recovery).toMatchObject({ spawned: true });
       const resume = server.requests.find(request => request.method === "thread/resume")!;
-      expect(resume.params).toMatchObject({ threadId: sessionId, approvalPolicy: "on-request", approvalsReviewer: "user",
-        serviceTier: "default", ...(sandbox === "full" ? { sandbox: "danger-full-access" } : { permissions: "llv-stage" }) });
+      expect(resume.params).toMatchObject({ threadId: sessionId, approvalsReviewer: "user", serviceTier: "default",
+        approvalPolicy: sandbox === "handoff" ? "never" : "on-request",
+        ...(sandbox === "full" ? { sandbox: "danger-full-access" }
+          : { permissions: sandbox === "handoff" ? READ_ONLY_STAGE_PERMISSION_PROFILE : "llv-stage" }) });
       expect(resume.params).not.toHaveProperty(sandbox === "full" ? "permissions" : "sandbox");
     }
   } finally { registry.close(); }

@@ -1606,7 +1606,10 @@ export function serviceTierForSpeed(tier: string | null | undefined, fast: boole
   return tier && fast === (tier !== "default" && tier !== "standard") ? tier : null;
 }
 
-function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfile): LaunchProfile {
+function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfile, replayCodexAccess: boolean): LaunchProfile {
+  // Structured Codex recovery supplies the original policy as a unit.
+  // Mixing a legacy readOnly launch with a later sandbox can grant shell access.
+  const inheritedAccess = replayCodexAccess ? requested : current;
   const tier = requested.serviceTier ?? current.serviceTier;
   /* A stage cap carries over unless the resume names one; an explicit null
      clears it back to the project and role defaults. */
@@ -1621,10 +1624,11 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     effort: requested.effort ?? current.effort,
     fast: requested.fast ?? current.fast,
     serviceTier: requested.fast == null ? tier : serviceTierForSpeed(tier, requested.fast),
-    permissionMode: requested.permissionMode ?? current.permissionMode,
-    readOnly: requested.readOnly ?? current.readOnly,
-    sandbox: requested.sandbox ?? current.sandbox ?? null,
-    allowSubagents: current.allowSubagents || requested.allowSubagents,
+    permissionMode: requested.permissionMode ?? inheritedAccess.permissionMode,
+    readOnly: requested.readOnly ?? inheritedAccess.readOnly,
+    sandbox: requested.sandbox ?? inheritedAccess.sandbox ?? null,
+    allowSubagents: inheritedAccess.allowSubagents || requested.allowSubagents,
+    ...(current.ownerRelayHandoffOnly || requested.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
     /* Clean once, clean for good: a resume never brings memory back. */
     ...(current.cleanMemory || requested.cleanMemory ? { cleanMemory: true } : {}),
     ...(current.omitSkillsInstructions || requested.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
@@ -10052,7 +10056,8 @@ export class AgentRegistry {
       });
       const currentProfile = existingConversation?.generations.at(-1)?.launchProfile;
       const profile = input.purpose === "resume-successor" && currentProfile
-        ? mergeResumeLaunchProfile(currentProfile, requestedProfile)
+        ? mergeResumeLaunchProfile(currentProfile, requestedProfile, input.engine === "codex"
+          && input.transport === "structured" && !!input.expectedArtifactPath && input.launchProfile?.readOnly !== undefined)
         : requestedProfile;
       /* Reviewer/verifier conversations never regain native multi-agent
          tooling (#393): the sticky-true resume merge and any historically

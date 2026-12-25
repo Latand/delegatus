@@ -15,7 +15,7 @@ export type CodexReconnectAccess = {
 
 const missingPolicy = "Cannot resume Codex because the original access settings are missing or invalid.";
 
-export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd: string): asserts profile is LaunchProfile {
+export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd = profile?.cwd): asserts profile is LaunchProfile {
   if (!profile || typeof profile.cwd !== "string" || !path.isAbsolute(profile.cwd) || profile.cwd !== cwd
     || (profile.sandbox != null && explicitLaunchProfileSandbox(profile) === null)
     || (profile.readOnly != null && typeof profile.readOnly !== "boolean")
@@ -28,7 +28,7 @@ export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd
 
 /** Migration writes the successor profile directly on the host entry. A
  * transcript scan can supply a cwd on the generation without any launch. */
-export function codexHostLaunchProfile(registry: AgentRegistry, entry: AgentRegistryEntry): LaunchProfile {
+export function codexHostLaunchProfile(registry: AgentRegistry, entry: AgentRegistryEntry, current = entry.launchProfile): LaunchProfile {
   const receipt = registry.spawnReceiptForHost(entry.key);
   if (receipt && (receipt.engine !== "codex" || (receipt.key && receipt.key.sessionId !== entry.key.sessionId)
     || (receipt.artifactPath && receipt.artifactPath !== entry.artifactPath))) throw new CodexReconnectPolicyError(missingPolicy);
@@ -36,7 +36,7 @@ export function codexHostLaunchProfile(registry: AgentRegistry, entry: AgentRegi
   assertCodexLaunchProfile(profile, entry.cwd);
   // Model, tier and connector grants on the current host can have changed.
   return {
-    ...(entry.launchProfile ?? profile),
+    ...(current ?? profile),
     cwd: profile.cwd, sandbox: profile.sandbox, readOnly: profile.readOnly,
     permissionMode: profile.permissionMode, allowSubagents: profile.allowSubagents,
     ownerRelayHandoffOnly: profile.ownerRelayHandoffOnly, agentMemoryRoleParams: profile.agentMemoryRoleParams,
@@ -139,13 +139,16 @@ export function assertResumedCodexAccess(access: RetainedAccess, result: unknown
   const named = "permissions" in access;
   const workspace = named || access.sandbox === "workspace-write";
   const unrestricted = !named && access.sandbox === "danger-full-access";
-  const excludeSlashTmp = named && access.parent === ":read-only";
+  // For :read-only Codex projects TMPDIR as writable only when it
+  // already falls inside a granted root. Both layouts keep /tmp excluded.
+  const readOnlyParent = named && access.parent === ":read-only";
   if (!response || !sandbox || response.approvalPolicy !== access.approvalPolicy
     || (access.approvalsReviewer && response.approvalsReviewer !== access.approvalsReviewer)
     || (named ? !profile || profile.id !== access.permissions || profile.extends !== access.parent : response.activePermissionProfile != null)
     || sandbox.type !== (unrestricted ? "dangerFullAccess" : workspace ? "workspaceWrite" : "readOnly")
     || (!unrestricted && sandbox.networkAccess !== false)
-    || (workspace && (sandbox.excludeTmpdirEnvVar !== false || sandbox.excludeSlashTmp !== excludeSlashTmp
+    || (workspace && (typeof sandbox.excludeTmpdirEnvVar !== "boolean"
+      || (!readOnlyParent && sandbox.excludeTmpdirEnvVar) || sandbox.excludeSlashTmp !== readOnlyParent
       || !Array.isArray(sandbox.writableRoots) || sandbox.writableRoots.some(root => typeof root !== "string")
       || !isDeepStrictEqual([...sandbox.writableRoots].sort(), named ? access.roots : [])))
     || ((!unrestricted || access.cleaner) && (response.cwd !== access.cwd || !isDeepStrictEqual(response.runtimeWorkspaceRoots, [access.cwd])))) {
