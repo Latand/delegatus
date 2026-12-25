@@ -200,7 +200,7 @@ export interface RuntimeHostClient {
       record. Optional because a runtime host from before it answers
       "unsupported": the receipt then expires on the ordinary compaction
       cadence, which is exactly the behaviour that predates this method. */
-  acknowledgeTerminalProjection?(operationIds: readonly string[]): Promise<number>;
+  acknowledgeTerminalProjection?(operationIds: readonly string[], authorize?: () => void): Promise<number>;
   requestViewerDeployment(request: ViewerDeploymentRequest, authorize?: () => void): Promise<ViewerDeploymentReceipt>;
   cancelViewerDeployment?(deploymentId: string): Promise<ViewerDeploymentStatus | null>;
   readViewerDeployment(deploymentId: string): Promise<ViewerDeploymentStatus | null>;
@@ -384,8 +384,8 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
       ...(options.confirmedDelivery ? { confirmedDelivery: true } : {}),
     }, options.timeoutMs ?? this.timeoutMs, options.signal, false, options.authorizeBeforeWrite) as Promise<RuntimeOperationResult>;
   }
-  acknowledgeTerminalProjection(operationIds: readonly string[]): Promise<number> {
-    return this.call("operation-projection-ack", { operationIds: [...operationIds] }) as Promise<number>;
+  acknowledgeTerminalProjection(operationIds: readonly string[], authorize?: () => void): Promise<number> {
+    return this.call("operation-projection-ack", { operationIds: [...operationIds] }, this.timeoutMs, undefined, false, authorize) as Promise<number>;
   }
   requestViewerDeployment(request: ViewerDeploymentRequest, authorize?: () => void): Promise<ViewerDeploymentReceipt> {
     const method = request.reconcileOnly ? "viewer-deployment-reconcile"
