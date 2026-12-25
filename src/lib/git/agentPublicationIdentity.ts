@@ -2,7 +2,7 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { agentHistoryGuardEnv, type AgentEnvironment } from "./agentHistoryGuard";
 import { agentForgeWriteEnv } from "./agentForgeCredentials";
 import { agentLessonPublicationEnv } from "@/lib/memory/roleStore";
-import { DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
+import { COMMIT_CONFIG_REFUSAL, DELEGATUS_COAUTHOR, REPOSITORY_IDENTITY, validConfiguredIdentity, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress } from "./forgeCommitAccount";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../runtime/gateCheckRecord";
 import type { GateCheckRoot } from "../runtime/gateCheckTool";
@@ -21,12 +21,15 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
     catch { throw new Error("Invalid repository Git identity (values withheld)"); }
     const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;
     const defaults = controllerCommitIdentityEnv();
-    const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL;
+    const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL || repository?.refusal === COMMIT_CONFIG_REFUSAL;
+    const configured = repository?.configured === true;
     if (repository?.policy !== "repository"
       || (repository.coauthor !== undefined && repository.coauthor !== DELEGATUS_COAUTHOR)
       || (repository.refusal !== undefined && !refused)
+      || (repository.configured !== undefined && (!configured || refused))
       || typeof name !== "string" || typeof email !== "string"
       || (refused ? name !== defaults.GIT_AUTHOR_NAME || email !== defaults.GIT_AUTHOR_EMAIL || repository.coauthor !== undefined
+        : configured ? !validConfiguredIdentity(name) || !validConfiguredIdentity(email)
         : !validRepositoryAuthorName(name) || !isOwnerNoreplyAddress(email))
       || repository.env.GIT_COMMITTER_NAME !== name || repository.env.GIT_COMMITTER_EMAIL !== email) {
       throw new Error("Invalid repository Git identity (values withheld)");
@@ -38,6 +41,7 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
       refusal: repository.refusal,
       omitCoauthor: DELEGATUS_COAUTHOR,
       verifyCommitter: true,
+      offGitHub: configured,
       settingFile: settingsState ? path.join(settingsState, "operator-settings.json") : undefined,
     });
     return { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
