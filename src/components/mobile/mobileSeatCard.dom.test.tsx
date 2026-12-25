@@ -67,6 +67,7 @@ const { MobileFocusView } = await import("./MobileFocusView");
 const { MobileSeatCard } = await import("./MobileSeatCard");
 const { createMobileNav, MobileNavContext } = await import("./mobileNav");
 const { fakeHistory } = await import("./mobileNavTestHistory");
+const { requestOrchestratorDraft, takePendingSeatOpen } = await import("../orchestrator/draftPrefill");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
@@ -491,6 +492,29 @@ test("a refused designation lands on the row and inside the sheet, with the erro
   expect(posts).toHaveLength(2);
   expect(posts[1]!.body.clientRequestId).not.toBe(posts[0]!.body.clientRequestId);
 });
+
+for (const timing of ["before", "after"] as const) {
+  test(`a tour draft requested ${timing} mount opens once and leaves the board in place after creation`, async () => {
+    const files = [conversation({}), orchestrator];
+    const request = () => requestOrchestratorDraft({ project: "atlas", launch: null, create: true });
+    if (timing === "before") request();
+    const { host, root } = await mount(files);
+    if (timing === "after") flushSync(request);
+    await settle(root, view(files));
+    expect(takePendingSeatOpen("atlas")).toBeNull();
+    expect(host.querySelector('[data-orchestrator-sheet-mode="create"]')).not.toBeNull();
+    postSeat = async () => {
+      seatAnswer = { seat: seat(), pending: null, exists: true };
+      return Response.json({ ok: true, state: "starting" });
+    };
+    flushSync(() => confirmButton(host).click());
+    await settle(root, view(files), 5);
+    expect(seatPosts()).toHaveLength(1);
+    expect(sheet(host)).toBeNull();
+    expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
+    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path")).toBe("/other.jsonl");
+  });
+}
 
 test("a created seat hands the phone off from the sheet into the standard focus view, with its composer", async () => {
   const files = [conversation({}), orchestrator];

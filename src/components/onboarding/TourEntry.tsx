@@ -55,7 +55,14 @@ export function TourEntry({ kind, projects, retrying, onClose, onOpenProject, on
     panel.showModal();
     panel.querySelector<HTMLElement>("[data-walk-entry-actions] :is(button, input)")?.focus({ preventScroll: true });
     return () => panel.close();
-  }, [kind]);
+  }, []);
+
+  // A catalog update can remove the focused row or the whole picker.
+  useLayoutEffect(() => {
+    const panel = panelRef.current!;
+    if (panel.contains(document.activeElement) && document.activeElement !== panel) return;
+    panel.querySelector<HTMLElement>("[data-walk-entry-actions] :is(button, input)")?.focus({ preventScroll: true });
+  });
 
   function dismiss() {
     panelRef.current?.close();

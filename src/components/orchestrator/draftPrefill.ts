@@ -32,7 +32,7 @@ export type OrchestratorDraftRequest = {
   project: string;
   /** Null preserves the existing launch choices. */
   launch: OrchestratorDraftLaunch | null;
-  /** Open the create draft with the current choices, without submitting it. */
+  /** The interface walk opens the draft with current choices and continues on the board. */
   create?: boolean;
   /** Designate once the draft is ready (the guide's Create). */
   confirm?: boolean;
@@ -62,7 +62,7 @@ let pendingBoard: string | null = null;
 
 /** What a surface opens for a request: the create draft for a prefill, the
     seat itself for a project that already has one. */
-export type SeatOpening = "draft" | "seat";
+export type SeatOpening = "draft" | "tour" | "seat";
 
 export function requestOrchestratorDraft(request: OrchestratorDraftRequest): void {
   if (typeof window === "undefined") return;
@@ -73,7 +73,7 @@ export function requestOrchestratorDraft(request: OrchestratorDraftRequest): voi
     writeSeatDraftField(request.project, "accountId", request.launch.account ?? "");
   }
   const draft = request.launch || request.create;
-  pendingOpen = { project: request.project, opens: draft ? "draft" : "seat" };
+  pendingOpen = { project: request.project, opens: request.create ? "tour" : request.launch ? "draft" : "seat" };
   pendingReveal = draft ? request.project : null;
   /* A request without confirm clears any older one. */
   pendingConfirm = request.confirm && request.launch ? { project: request.project, at: Date.now(), launch: request.launch } : null;

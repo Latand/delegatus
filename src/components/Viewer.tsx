@@ -949,14 +949,14 @@ function ViewerApp() {
   useEffect(() => onOrchestratorDraftRequest((request) => {
     /* A mounted phone card handles the tour's Create request itself.
        Selecting the same project again would close its new sheet via home(). */
-    if (isMobile && request.create && request.project === phoneRef.current.project) return;
+    if (isMobile && request.create && request.project === phoneRef.current.project && topScreen(mobileNav.getState()).kind === "board") return;
     selectProject(request.project);
     if (isMobile) return;
     expandKanbanSeat(request.project);
     rememberDockOpen(request.project, true);
     setOrchestratorOpenProject(request.project);
     setOrchestratorOpen(true);
-  }), [isMobile, selectProject]);
+  }), [isMobile, mobileNav, selectProject]);
   /* A card's «Ask» button attached a task to this project's orchestrator
      composer: show that composer. The kanban seat expands itself; here the
      dock opens for a board that has no seat on it. The shell stays on the

@@ -64,7 +64,8 @@ import { takeSeatReplaceRequest, useSeatReplaceRequest } from "../orchestrator/s
  * not armed.
  */
 interface SheetOpening {
-  handoff: boolean;
+  /** The interface walk needs the board dock and tabs after creation. */
+  handoff: boolean | "board";
   /** The conversation the armed handoff is replacing: null for a create (any
       live seat lands), the incumbent's id for a rotation (only the successor
       lands — the incumbent stays live for the whole draft). */
@@ -233,7 +234,8 @@ export function MobileSeatCard({
     /* A prefill opens the create draft, as the board's invitation does; a
        project that already has a seat opens the seat. */
     const open = (opens: ReturnType<typeof takePendingSeatOpen>) => {
-      if (opens === "draft") openSheet("rotate", { handoff: true, from: null });
+      if (opens === "tour") openSheet("rotate", { handoff: "board", from: null });
+      else if (opens === "draft") openSheet("rotate", { handoff: true, from: null });
       else if (opens === "seat") openSheet("seat", { handoff: false, from: null });
     };
     open(takePendingSeatOpen(project));
@@ -532,13 +534,13 @@ export function MobileSeatCard({
      conversation other than the one it was replacing, so the phone goes there. */
   const liveConversationId = state.kind === "live" ? state.conversationId : null;
   useEffect(() => {
-    if (!armed?.handoff || liveConversationId === null || !file) return;
+    if (!armed?.handoff || liveConversationId === null || (!file && armed.handoff !== "board")) return;
     if (armed.from !== null && armed.from === liveConversationId) return;
     /* eslint-disable-next-line react-hooks/set-state-in-effect -- the handoff out of the sheet, once per created or rotated seat */
     setArm(null);
     setRotateFrom(null);
     nav.closeSheet();
-    onOpenConversation(file);
+    if (armed.handoff !== "board" && file) onOpenConversation(file);
   }, [armed, liveConversationId, file, nav, onOpenConversation]);
 
   const clock = now ?? Date.now() / 1000;

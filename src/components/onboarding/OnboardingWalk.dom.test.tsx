@@ -249,6 +249,111 @@ for (const { name, mobile } of LAYOUTS) {
     events.stop();
   });
 
+  test(`${name}: changing the catalog keeps focus in the picker until Escape`, async () => {
+    const trigger = menuButton(mobile);
+    act(() => publishOnboarding({ loaded: true, marker: marker("existing"), guideOpen: false }));
+    await mount({ project: null, mobile });
+    trigger.focus();
+    act(() => startInterfaceWalk());
+    const search = document.querySelector<HTMLInputElement>('input[type="search"]');
+    expect(search).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+    await mount({ project: null, mobile, projects: [PROJECTS[0]!] });
+    const open = document.querySelector("[data-walk-entry-open]");
+    expect(open).not.toBeNull();
+    expect(document.activeElement).toBe(open);
+    await mount({ project: null, mobile, projects: [] });
+    expect(document.activeElement).toBe(document.querySelector("[data-walk-entry-guide]"));
+    const close = document.querySelector<HTMLElement>("[data-walk-entry-close]")!;
+    close.focus();
+    await mount({ project: null, mobile });
+    expect(document.activeElement).toBe(close);
+    act(() => { close.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(document.activeElement).toBe(trigger);
+    expect(entry()).toBeNull();
+    expect(selections).toEqual([]);
+  });
+
+  for (const result of ["failure", "vacant", "live"] as const) {
+    test(`${name}: reopening a formerly live project waits for validation (${result})`, async () => {
+      act(() => publishOnboarding({ loaded: true, marker: marker("existing"), guideOpen: false }));
+      seatBody = LIVE_SEAT;
+      await mount({ project: PROJECTS[0]!.project, mobile });
+      act(() => startInterfaceWalk());
+      await settle();
+      click(document.querySelector("[data-walk-skip]"));
+      await mount({ project: null, mobile, projects: [PROJECTS[0]!] });
+      act(() => startInterfaceWalk());
+      const read = Promise.withResolvers<Response>();
+      pendingRead = read.promise;
+      click(document.querySelector("[data-walk-entry-open]"));
+      await settle();
+      expect(popover()).toBeNull();
+      expect(entry()).toBeNull();
+      read.resolve(result === "failure" ? new Response(null, { status: 503 })
+        : Response.json(result === "live" ? LIVE_SEAT : { seat: null, pending: null, exists: false, previous: [] }));
+      await settle();
+      if (result === "live") {
+        expect(popover()?.dataset.walkPopover).toBe("1");
+        click(document.querySelector("[data-walk-skip]"));
+        await settle();
+        expect(popover()).toBeNull();
+      } else {
+        expect(popover()).toBeNull();
+        expect(entry()?.dataset.walkEntry).toBe(result === "failure" ? "unreadable" : "seat");
+      }
+    });
+  }
+
+  for (const exit of ["Escape", "Skip"] as const) {
+    test(`${name}: a second menu request at step two cannot restart the walk after ${exit}`, async () => {
+      seatBody = LIVE_SEAT;
+      act(() => publishOnboarding({ loaded: true, marker: marker("existing"), guideOpen: false }));
+      await mount({ project: PROJECTS[0]!.project, mobile });
+      act(() => startInterfaceWalk());
+      await settle();
+      click(document.querySelector("[data-walk-primary]"));
+      act(() => startInterfaceWalk());
+      await settle();
+      expect(popover()?.dataset.walkPopover).toBe("2");
+      if (exit === "Skip") click(document.querySelector("[data-walk-skip]"));
+      else act(() => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      await settle();
+      expect(popover()).toBeNull();
+      expect(entry()).toBeNull();
+      expect(puts).toEqual([{ walk: "skipped" }]);
+    });
+  }
+
+  test(`${name}: a retry belongs to one project and an old response cannot finish a newer retry`, async () => {
+    const retry = () => document.querySelector<HTMLElement>("[data-walk-entry-retry]")!;
+    act(() => publishOnboarding({ loaded: true, marker: marker("existing"), guideOpen: false }));
+    seatFails = true;
+    await mount({ project: PROJECTS[0]!.project, mobile });
+    act(() => startInterfaceWalk());
+    await settle();
+    const old = Promise.withResolvers<Response>();
+    pendingRead = old.promise;
+    click(retry());
+    expect(retry().getAttribute("aria-busy")).toBe("true");
+    await mount({ project: null, mobile });
+    pendingRead = null;
+    await mount({ project: PROJECTS[1]!.project, mobile });
+    act(() => startInterfaceWalk());
+    await settle();
+    expect(retry().getAttribute("aria-busy")).toBe("false");
+    const current = Promise.withResolvers<Response>();
+    pendingRead = current.promise;
+    click(retry());
+    old.resolve(Response.json(LIVE_SEAT));
+    await settle();
+    expect(retry().getAttribute("aria-busy")).toBe("true");
+    expect(popover()).toBeNull();
+    current.resolve(Response.json({ ...LIVE_SEAT, seat: { ...LIVE_SEAT.seat, project: PROJECTS[1]!.project } }));
+    await settle();
+    expect(popover()?.dataset.walkPopover).toBe("1");
+  });
+
   test(`${name}: a project without a live orchestrator says so and Create leads to the create action; the tour starts once it is live`, async () => {
     const events = watchEvents();
     seatBody = { seat: null, pending: null, exists: false, previous: [] };
@@ -264,7 +369,8 @@ for (const { name, mobile } of LAYOUTS) {
     click(create);
     /* The project's own create draft, not a spawn of this component's. */
     expect(events.drafts).toEqual([{ project: "repo-todo-cli", launch: null, create: true }]);
-    expect(takePendingSeatOpen("repo-todo-cli")).toBe("draft");
+    expect(takePendingSeatOpen("repo-todo-cli")).toBe("tour");
+    expect(takePendingSeatOpen("repo-todo-cli")).toBeNull();
     expect(entry()).toBeNull();
     expect(popover()).toBeNull();
     expect(events.opened).toEqual([]);

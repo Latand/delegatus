@@ -20481,25 +20481,37 @@ describe("#2166 the interface walk", () => {
         if (rect.left < box.left || rect.top < box.top || rect.right > box.right || rect.bottom > box.bottom) clipped.push(node.outerHTML.slice(0, 60));
         return Math.min(rect.width, rect.height);
       });
-      const luminance = (color: string) => {
-        const [r, g, b] = color.match(/\d+/g)!.slice(0, 3).map((part) => {
-          const value = Number(part) / 255;
+      // Canvas resolves CSS color spaces and composites translucent ink.
+      const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      const luminance = () => {
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, (part) => {
+          const value = part / 255;
           return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
         });
         return 0.2126 * r + 0.7152 * g + 0.0722 * b;
       };
-      const contrast = (element: Element) => {
+      const contrast = (element: Element, pseudo?: string) => {
         let surface = element;
         while (surface !== dialog && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement!;
-        const text = luminance(getComputedStyle(element).color);
-        const background = luminance(getComputedStyle(surface).backgroundColor);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = getComputedStyle(surface).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        const background = luminance();
+        const style = getComputedStyle(element, pseudo);
+        ctx.globalAlpha = Number(style.opacity);
+        ctx.fillStyle = style.color;
+        ctx.fillRect(0, 0, 1, 1);
+        const text = luminance();
         return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
       };
+      const search = dialog.querySelector<HTMLInputElement>("input:placeholder-shown");
       const words = [...dialog.querySelectorAll("*")].filter((el) => [...el.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim()));
       return {
         body: dialog.querySelector<HTMLElement>("[data-walk-entry-body]")?.innerText,
         text: (dialog as HTMLElement).innerText, targets, clipped,
-        textContrast: Math.min(...words.map(contrast)), iconContrast: Math.min(...[...dialog.querySelectorAll("svg")].map(contrast)),
+        hint: search && { text: search.placeholder, contrast: contrast(search, "::placeholder") },
+        textContrast: Math.min(...words.map((el) => contrast(el))),
+        iconContrast: Math.min(...[...dialog.querySelectorAll("svg")].map((el) => contrast(el))),
         inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
         modal: dialog.matches(":modal"), focused: dialog.contains(document.activeElement),
       };
@@ -20511,7 +20523,9 @@ describe("#2166 the interface walk", () => {
         for (const spec of states) {
           const label = `tour-entry-${spec.name}-${width}-${lang}-${theme}`;
           const view = spec.kind === "project" ? "&railview=overview" : "#p=atlas";
-          const url = `${server.base}?scenario=orchestrator-first&install=existing&tour=${spec.name}${view}`;
+          const phoneCreate = phone && spec.name === "seat";
+          const scenario = phoneCreate ? "seat-create-cls" : "orchestrator-first";
+          const url = `${server.base}?scenario=${scenario}&install=existing&tour=${spec.name}${view}`;
           const { page, context, pageErrors } = await openFixture(browser, url, viewport, theme, lang, "reduce", phone, 1, new Date("2026-12-03T08:48:00Z"));
           page.setDefaultTimeout(8_000);
           const trigger = page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first();
@@ -20534,6 +20548,10 @@ describe("#2166 the interface walk", () => {
               expect(reading.lines.filter((line) => line.covered || line.clipped)).toEqual([]);
               expect(reading.lines.some((line) => line.text === reading.body?.slice(0, 60))).toBe(true);
               expect(reading.textContrast).toBeGreaterThanOrEqual(4.5);
+              if (spec.name === "picker") {
+                expect(reading.hint?.text).toBe(translate(lang, "activity.filter.search"));
+                expect(reading.hint?.contrast ?? 0).toBeGreaterThanOrEqual(4.5);
+              }
               expect(reading.iconContrast).toBeGreaterThanOrEqual(3);
               expect(reading.inside && reading.modal && reading.focused).toBe(true);
               expect(Math.min(...reading.targets)).toBeGreaterThanOrEqual(phone ? 44 : 32);
@@ -20562,11 +20580,34 @@ describe("#2166 the interface walk", () => {
               expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
             }
             if (spec.name === "single" || spec.name === "picker" || spec.name === "seat") {
+              // Accounts has the same menu but no card to receive the draft.
+              if (phoneCreate && theme === "dark") {
+                await trigger.click();
+                await page.locator('[data-mobile2-menu-row="accounts"]').click();
+                await page.locator("[data-mobile2-accounts]").waitFor();
+                expect(await page.locator("[data-mobile2-seat-card]").count()).toBe(0);
+              }
               await open();
               if (spec.kind === "project") await action.first().click();
               await page.locator("[data-walk-entry-create]").click();
               await page.locator(phone ? '[data-orchestrator-sheet-mode="create"]' : '[data-orchestrator-draft="create"]').first().waitFor();
               expect(await page.locator("[data-onboarding-dialog], [data-walk-popover], [data-walk-entry]").count()).toBe(0);
+              if (phoneCreate) {
+                await page.locator('[data-orchestrator-sheet-mode="create"] [data-orchestrator-confirm]').click();
+                await page.locator("[data-orchestrator-sheet-mode]").waitFor({ state: "detached" });
+                for (const [index, anchor] of ["seat", "board", "needs"].entries()) {
+                  await page.locator(`[data-walk-popover="${index + 1}"]`).waitFor();
+                  await page.locator(`[data-walk-spotlight="${anchor}"]`).waitFor();
+                  expect(await page.locator(`[data-walk-anchor="${anchor}"]`).isVisible()).toBe(true);
+                  expect(await page.locator('[data-mobile2-screen="chat"]').count()).toBe(0);
+                  await page.locator("[data-walk-primary]").click();
+                }
+                await page.locator('[data-mobile2-screen="chat"]').waitFor();
+                expect(await page.locator("[data-walk-popover]").count()).toBe(0);
+                await page.goBack();
+                await page.locator("[data-mobile2-seat-card]").waitFor();
+                expect(await page.locator("[data-orchestrator-sheet-mode]").count()).toBe(0);
+              }
             }
             expect(pageErrors).toEqual([]);
           } catch (error) {
