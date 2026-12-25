@@ -6,7 +6,7 @@ export function latestOperationalStageAttempt(pipeline: Pipeline, stageId: strin
     ?.attempts.findLast((attempt) => !attempt.historical) ?? null;
 }
 
-function sameActivation(left: PipelineEdgeActivation | null, right: PipelineEdgeActivation | null): boolean {
+export function sameActivation(left: PipelineEdgeActivation | null, right: PipelineEdgeActivation | null): boolean {
   if (left === null || right === null) return left === right;
   return left.stageId === right.stageId && left.attempt === right.attempt && left.edge === right.edge;
 }
