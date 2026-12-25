@@ -1383,8 +1383,9 @@ test.each(["grace", "refused"] as const)("a quiet restart survivor schedules the
   } finally { await r.f.end(); }
 });
 
-test.each([[true, false], [false, false], [true, true], [false, true]])(
-  "ordinary background work across restart (queued %s, finishes %s)", async (queued, finishes) => {
+test.each([[true, false, true], [false, false, true], [true, true, true], [false, true, true],
+  [false, false, false], [false, true, false]])(
+  "ordinary background work across restart (queued %s, finishes %s, end turn %s)", async (queued, finishes, ended) => {
   const r = await restoredStage();
   try {
     if (queued) {
@@ -1398,6 +1399,7 @@ test.each([[true, false], [false, false], [true, true], [false, true]])(
         message: { role: "user", content: [{ type: "tool_result", tool_use_id: "background-command", content: "Command running in background" }] } },
       { type: "assistant", timestamp, message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
         content: [{ type: "text", text: "Waiting for results." }] } });
+    if (!ended) r.records.pop();
     r.write();
     await tickPipelines([], r.ports);
     const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;

@@ -9875,7 +9875,7 @@ async function continueRestoredClaudeStage(
   const active = await ports.conversationAgentActive(conversationId);
   if (!current()) return true;
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
-  const background = durable?.turn === "terminal" ? (await stageBackgroundWork(attempt, durable.backgroundTasks, ports)).awaited : [];
+  const background = (await stageBackgroundWork(attempt, durable?.backgroundTasks, ports)).awaited;
   if (!current()) return true;
   if (survived()) {
     // Its own background work can still wake it; the ordinary bounded wait holds the stage.
