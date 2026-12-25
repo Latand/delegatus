@@ -57,6 +57,7 @@ record "waiting for an earlier eligible request, regular queue #2, waited 0s, jo
 case "$STUB_DG_MODE" in
   refused) echo "dg-run: connection refused" >&2; exit 125;;
   busy) echo "dg-run: job ${JOB}: regular queue timeout after \${queue}s, command did not start" >&2; exit 125;;
+  silent) trap 'exit 130' INT; while :; do sleep 0.05; done;;
   queued) sleep "$STUB_QUEUE_S";;
 esac
 record "running on test-host, tree t, job ${JOB}" ',"queue_seconds":0'
@@ -86,7 +87,7 @@ exec /bin/rm "$@"
 `;
 const PRIVACY_LINE = "PRIVACY GATE: FAIL notes.md:1 transcript_content";
 const entry = (calls: string) => `import { main } from ${JSON.stringify(path.join(import.meta.dir, "dg-run-step.ts"))};
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const mode = process.env.STUB_PRIVACY;
 // STUB_LEFT_AT_LAUNCH: the wrapper's clock reads that many milliseconds before
 // the deadline at its first reading, then runs at real speed, however long
@@ -96,8 +97,21 @@ const deadline = Number(argv[argv.indexOf("--deadline") + 1]);
 let first: number | undefined;
 const now = left ? () => { first ??= Date.now(); return deadline - left + Date.now() - first; } : undefined;
 const progressMs = process.env.STUB_PROGRESS_MS ? Number(process.env.STUB_PROGRESS_MS) : undefined;
-process.exit(await main(argv, process.env, process.cwd(), { now, progressMs, privacy: async () => {
+// Advance only the queue timer, once the stub has really started and is
+// stuck before its running record. Each fixture starts a new wrapper.
+const queueTimer = process.env.STUB_DG_MODE === "silent" ? (expire, ms) => {
+  if (ms !== 1_200_000) throw new Error("incorrect queue bound");
+  const advance = () => readFileSync(${JSON.stringify(calls)}, "utf8").includes("run queue=") ? expire() : setTimeout(advance, 10);
+  return setTimeout(advance, 10);
+} : undefined;
+process.exit(await main(argv, process.env, process.cwd(), { now, progressMs, queueTimer, privacy: async (_tree, _shipment, env) => {
   appendFileSync(${JSON.stringify(calls)}, "privacy\\n");
+  if (process.env.STUB_ADMISSION_MS) {
+    if (Number(env.LLV_GATE_PUSH_DEADLINE) !== deadline) throw new Error("scan received a stale push deadline");
+    const dir = JSON.parse(env.LLV_CPU_WAIT_ROOTS).at(-1);
+    const end = Date.now();
+    writeFileSync(dir + "/admission.json", JSON.stringify({ start: end - Number(process.env.STUB_ADMISSION_MS), end, closed: true }));
+  }
   await Bun.sleep(Number(process.env.STUB_PRIVACY_DELAY_MS || 0));
   if (mode === "refuse") return { ok: false, line: ${JSON.stringify(PRIVACY_LINE)} };
   if (mode === "unfinished") return { ok: false, line: "it did not finish within 30 s (the push deadline less a minute)", unfinished: true };
@@ -105,7 +119,7 @@ process.exit(await main(argv, process.env, process.cwd(), { now, progressMs, pri
 } }));
 `;
 
-type Route = "local" | "remote" | "interrupted" | "refused" | "busy" | "slow" | "queued" | "install-fails" | "missing";
+type Route = "local" | "remote" | "interrupted" | "refused" | "busy" | "silent" | "slow" | "queued" | "install-fails" | "missing";
 const git = (cwd: string, ...args: string[]) => {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@invalid" } });
@@ -140,7 +154,7 @@ interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: num
   /** A shell command each check also runs; its output lands in `placed` as `probe <step> <output>`. */
   probe?: string;
   /** The status record's slot fields (JSON members without braces), how long a `queued` job waits and how often it says so. */
-  statusLoad?: string; queueSeconds?: number; progressMs?: number }
+  statusLoad?: string; queueSeconds?: number; progressMs?: number; admissionMs?: number }
 async function judge(route: Route, steps: Step[], check: { output: string; code: number }, setting: Setting = {}) {
   const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra, probe, statusLoad, queueSeconds, progressMs } = setting;
   const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-route-")); roots.push(dir);
@@ -162,6 +176,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   // probe sees only what each place gives a check.
   const gitIdentity = Object.fromEntries(["NAME", "EMAIL", "DATE"].flatMap(field => [`GIT_AUTHOR_${field}`, `GIT_COMMITTER_${field}`]).map(name => [name, undefined]));
   const caller: Record<string, string | undefined> = { ...process.env, ...gitIdentity, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
+    STUB_ADMISSION_MS: setting.admissionMs ? String(setting.admissionMs) : undefined,
     STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, STUB_LEFT_AT_LAUNCH: leftAtLaunchMs === undefined ? undefined : String(leftAtLaunchMs),
     STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off",
     STUB_STATUS_LOAD: statusLoad, STUB_QUEUE_S: queueSeconds === undefined ? undefined : String(queueSeconds), STUB_PROGRESS_MS: progressMs === undefined ? undefined : String(progressMs) };
@@ -368,6 +383,27 @@ test("dg-run's queue budget comes from the runner's queue depth and its executio
   expect(deep.stepLog("types")).toContain("gate-runner: dg-run budgets: queue up to 4320s for a regular slot (regular 4/4 running, 6 queued), run up to 54s; the queue wait is excluded from the execution budget; a caller's own timeout must exceed 4374s");
 }, 120_000);
 
+test("a 90 minute push credits 20 minutes of privacy admission once before launching each check", async () => {
+  const minute = 60_000;
+  const result = await judge("remote", group("eslint", "touched tests"), { output: "ok", code: 0 }, {
+    deadlineMs: 90 * minute, leftAtLaunchMs: 69 * minute, admissionMs: 20 * minute,
+    statusLoad: '"regular_slots":4,"regular_jobs":4,"light_slots":6,"light_jobs":6,"queue":{"regular":0,"light":0}',
+  });
+  expect(result.error).toBeNull();
+  expect(result.passed.sort()).toEqual(["eslint", "touched tests"]);
+  // One minute of work still counts. The runner keeps its 15 s finish margin.
+  expect(result.runs).toEqual(Array(2).fill("run queue=1440 timeout=5325"));
+  expect(result.receipts).toMatchObject([{ exit: 0 }, { exit: 0 }]);
+  expect(result.stepLog("eslint")).toContain("waited 1200000 ms for privacy admission");
+}, 60_000);
+
+test("a silent runner cannot keep the publication waiting past the queue limit", async () => {
+  const result = await judge("silent", group("types"), { output: "never printed", code: 0 });
+  expect(result.error).toBeInstanceOf(RunnerNoVerdict);
+  expect(result.passed).toEqual([]);
+  expect(result.receipts).toMatchObject([{ kind: "remote-runner-queue-timeout", queueSeconds: 1200, attempts: 1 }]);
+}, 30_000);
+
 test("the queue budget grows with the runner's queue depth within a floor and a ceiling, and the execution budget keeps what is left of the deadline", () => {
   const load = (running: number, slots: number, queued: number) => ({ running, slots, queued });
   // Empty: a slot is free, so only the one job length of headroom applies.
@@ -383,7 +419,7 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
   expect(QUEUE_CEILING_MS).toBe(90 * 60_000);
   // Light slots use their own length; a free one still gets the floor.
   expect(queueBudget(load(6, 6, 12), true)).toEqual({ ms: 4 * TYPICAL_JOB_MS.light, basis: "light 6/6 running, 12 queued" });
-  expect(queueBudget(load(6, 6, 0), true).ms).toBe(2 * TYPICAL_JOB_MS.light);
+  expect(queueBudget(load(6, 6, 0), true).ms).toBe(24 * 60_000);
   expect(queueBudget(load(5, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
   // Measured on 2026-12-23: behind 39 light jobs a request moved 18 places in
   // 1354 s, so its turn comes after about 49 minutes. The budget covers that

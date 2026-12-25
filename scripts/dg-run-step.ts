@@ -88,7 +88,7 @@ import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileS
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
-import { cpuBudgetTimer } from "../src/lib/runtime/cpuAdmissionBudget";
+import { cpuBudgetTimer, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmissionBudget";
 import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
 import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
 
@@ -143,6 +143,8 @@ export interface Dependencies {
   now?: () => number;
   /** The interval between progress lines while queued; tests shorten it. */
   progressMs?: number;
+  /** Tests can advance the queue clock independently of the execution timer. */
+  queueTimer?: (expire: () => void, ms: number) => ReturnType<typeof setTimeout>;
 }
 
 export function parseArguments(argv: readonly string[]): Options {
@@ -190,7 +192,10 @@ export function queueBudget(load: RunnerLoad | undefined, light: boolean): { ms:
   const slotClass: SlotClass = light ? "light" : "regular";
   if (!load) return { ms: QUEUE_UNKNOWN_MS, basis: `${slotClass} queue depth unknown` };
   const waves = load.running < load.slots && load.queued === 0 ? 0 : Math.floor(load.queued / load.slots) + 1;
-  const ms = Math.min(QUEUE_CEILING_MS, Math.max(QUEUE_FLOOR_MS, (waves + 1) * TYPICAL_JOB_MS[slotClass]));
+  // Even a shallow queue can be blocked for a full regular job. Two light
+  // job lengths alone would abandon a busy slot after just 16 minutes.
+  const floor = waves ? TYPICAL_JOB_MS.regular : QUEUE_FLOOR_MS;
+  const ms = Math.min(QUEUE_CEILING_MS, Math.max(floor, (waves + 1) * TYPICAL_JOB_MS[slotClass]));
   return { ms, basis: `${slotClass} ${load.running}/${load.slots} running, ${load.queued} queued` };
 }
 
@@ -468,7 +473,7 @@ function creditWait(env: NodeJS.ProcessEnv): (() => void) | undefined {
 }
 
 async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number,
-  credit: Credit, progressMs: number, launched: (child: ChildProcess) => void): Promise<Attempt> {
+  credit: Credit, dependencies: Dependencies, launched: (child: ChildProcess) => void): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
   const slotClass: SlotClass = options.light ? "light" : "regular";
   const queue = queueBudget(runnerLoad(readStatus(options, env, STATUS_TIMEOUT_MS).record, options.light), options.light);
@@ -500,16 +505,28 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined, position: string | undefined;
   // The deadline holds even if dg-run's own clocks would let the job go on.
   // A credited queue wait moved it, as it moved every enclosing deadline.
-  const stopTimer = budgets.stopAt === undefined ? undefined : cpuBudgetTimer(Math.max(0, budgets.stopAt - now()), () => budgets.credited ? waited() : 0, () => {
+  let forceStop: ReturnType<typeof setTimeout> | undefined;
+  const interrupt = () => {
     if (stopped) return;
     stopped = true;
+    stopWaiting();
     // SIGINT lets dg-run close its SSH session; the runner then drops the job.
     child.kill("SIGINT");
-  });
+    forceStop = setTimeout(() => child.kill("SIGKILL"), 5_000);
+  };
+  // A silent transport might never report either admission or queue expiry.
+  // End the wait ledger locally too, so no enclosing timer pauses forever.
+  const queueTimer = (dependencies.queueTimer ?? setTimeout)(() => {
+    if (waitEnd !== undefined) return;
+    queueTimedOut = true;
+    receipt.queueSeconds = budgets.queueSeconds;
+    interrupt();
+  }, budgets.queueSeconds * 1000);
+  const stopTimer = budgets.stopAt === undefined ? undefined : cpuBudgetTimer(Math.max(0, budgets.stopAt - now()), () => budgets.credited ? waited() : 0, interrupt);
   const progress = setInterval(() => {
     if (running || waitEnd !== undefined) return;
     err(`gate-runner: queued ${Math.round(waited() / 1000)}s of up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis} at launch; last: ${position ?? last ?? "no answer yet"})\n`);
-  }, progressMs);
+  }, dependencies.progressMs ?? PROGRESS_MS);
   const lines = (stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
     let pending = "";
     stream.setEncoding("utf8");
@@ -548,7 +565,7 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     child.on("error", error => { setupFailure ??= `dg-run could not start: ${error.message}`; resolve(null); });
     child.on("close", status => resolve(status));
   });
-  stopTimer?.(); clearInterval(progress);
+  stopTimer?.(); clearInterval(progress); clearTimeout(queueTimer); clearTimeout(forceStop);
   flushOut(); flushErr();
   stopWaiting();
   if (budgets.credited) credit.ms += waited();
@@ -608,6 +625,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     try { writeFileSync(path.join(scratch, COPY_OWNER), JSON.stringify(cpuOwnerIdentity(process.pid))); }
     catch { /* without the record the copy goes with this process or its parent directory */ }
     let prepared: ReturnType<typeof prepareCopy>;
+    const credit: Credit = { ms: 0 };
     try {
       const tree = findTree(cwd);
       if ("reason" in tree) throw new NoVerdict(`the checkout cannot be captured: ${tree.reason}`);
@@ -616,7 +634,14 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       try { shipment = ship(tree, scratch, undefined); }
       catch (error) { throw new NoVerdict(`the tree could not be captured: ${(error as Error).message}`); }
       // The tree's own privacy gate, before anything is listed or sent.
-      const scanned = await dependencies.privacy(tree, shipment, env);
+      // The hook already credited prior waits in --deadline. The environment
+      // can still carry the original push time. Only new admission waits in
+      // this step's ledger move the first launch, never the scan's own work.
+      const beforeScan = cpuInheritedWaitMs(env);
+      const scanned = await dependencies.privacy(tree, shipment, options.deadline === undefined ? env
+        : { ...env, LLV_GATE_PUSH_DEADLINE: String(options.deadline) });
+      credit.ms = Math.max(0, cpuInheritedWaitMs(env) - beforeScan);
+      if (credit.ms) err(`gate-runner: waited ${credit.ms} ms for privacy admission before the scan (excluded from execution)\n`);
       if (!scanned.ok && !scanned.unfinished) return finish({ attempts: 0, privacy: scanned.line }, PRIVACY_REFUSED);
       if (!scanned.ok) throw new NoVerdict(`the privacy scan did not finish: ${scanned.line}`);
       // The same selection `dg-run --list` shows: only tracked files leave.
@@ -642,10 +667,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       throw error;
     }
     let result!: Attempt;
-    const credit: Credit = { ms: 0 };
     for (let attempts = 1; ; attempts++) {
       result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now,
-        credit, dependencies.progressMs ?? PROGRESS_MS, child => { job = child; });
+        credit, dependencies, child => { job = child; });
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);

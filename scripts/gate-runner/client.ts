@@ -507,7 +507,9 @@ async function claimScan(env: Env, key: string, until: number, signal?: AbortSig
   const file = path.join(dir, `${key}.lock`);
   const self = `${process.pid} ${processStart(process.pid) ?? "?"}`;
   const started = Date.now();
+  let announced = false;
   for (;;) {
+    if (Date.now() >= until || signal?.aborted) return { owner: false, waited: Date.now() - started };
     try {
       fs.writeFileSync(file, self, { flag: "wx" });
       const release = () => { try { if (fs.readFileSync(file, "utf8") === self) fs.rmSync(file); } catch { /* gone */ } };
@@ -528,8 +530,11 @@ async function claimScan(env: Env, key: string, until: number, signal?: AbortSig
       try { if (fs.readFileSync(file, "utf8") === holder) fs.rmSync(file); } catch { /* raced */ }
       continue;
     }
-    if (Date.now() >= until || signal?.aborted) return { owner: false, waited: Date.now() - started };
-    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!announced) {
+      console.error("gate-runner: waiting for the privacy scan of the same tree");
+      announced = true;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, until - Date.now()))));
   }
 }
 function processStart(pid: number): string | null {
@@ -563,7 +568,13 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
   const hit = readPrivacyCache(env)[key];
   if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
   const chain = callers();
-  const budget = scanBudget(env, Date.now(), bounds(chain));
+  const now = Date.now();
+  const enclosing = bounds(chain, "/proc", now);
+  for (const bound of enclosing) {
+    const waited = bound.endsAt - bound.startedAt - bound.allowanceMs;
+    if (waited > 0) console.error(`gate-runner: ${bound.label} excluded ${waited} ms waiting for admission before the privacy scan`);
+  }
+  const budget = scanBudget(env, now, enclosing);
   progress.budget = budget;
   progress.startedAt = Date.now();
   const flight = await claimScan(env, key, progress.startedAt + budget.ms, signal);
@@ -606,7 +617,7 @@ export interface ScanBudget { ms: number; source: string }
  * fallback here keeps the other half. Tests set it outright. */
 export function scanBudget(env: Env, now = Date.now(), enclosing: Bound[] = []): ScanBudget {
   const override = Number(env.LLV_GATE_RUNNER_SCAN_TIMEOUT_MS);
-  if (override > 0) return { ms: override, source: "LLV_GATE_RUNNER_SCAN_TIMEOUT_MS" };
+  if (Number.isSafeInteger(override) && override > 0) return { ms: override, source: "LLV_GATE_RUNNER_SCAN_TIMEOUT_MS" };
   let budget: ScanBudget = { ms: 15 * 60_000, source: "the default budget" };
   const deadline = Number(env.LLV_GATE_PUSH_DEADLINE);
   if (env.LLV_GATE_PUSH_DEADLINE && Number.isFinite(deadline)) budget = { ms: Math.max(30_000, Math.floor(deadline - now - 60_000)), source: "the push deadline less a minute" };
@@ -835,7 +846,7 @@ async function outsideStop(signal: NodeJS.Signals, startedAt: number): Promise<S
   const seconds = Math.round((at - startedAt) / 1000);
   if (clientStop) return { ok: false, line: `${clientStop} reached this command during the scan after ${seconds} s`, cacheable: false, unfinished: true };
   const chain = callers();
-  const due = expired(bounds(chain), at);
+  const due = expired(bounds(chain, "/proc", at), at);
   return { ok: false, line: `the scan process alone was ended by ${signal} after ${seconds} s, not by this client${due ? `; the ${due.label} deadline had come` : ""} (callers: ${describe(chain)})`, cacheable: false, unfinished: true };
 }
 
@@ -1039,7 +1050,7 @@ export function applyReturn(plan: { target: string; body: Buffer }[]): void {
 /** Why a stop ended this command: what it interrupted, how far a scan had
  * come against which budget, and whether a caller's own deadline had come. */
 export function cancellationReason(signal: NodeJS.Signals, step: string, scan: ScanProgress, now = Date.now(), chain = callers()): string {
-  const due = expired(bounds(chain), now);
+  const due = expired(bounds(chain, "/proc", now), now);
   const progress = step === "the privacy scan" && scan.startedAt !== undefined && scan.budget
     ? ` after ${Math.round((now - scan.startedAt) / 1000)} s of its ${Math.round(scan.budget.ms / 1000)} s budget (${scan.budget.source})` : "";
   return `${signal} reached this command during ${step}${progress}; ${due ? `the ${due.label} deadline had come` : "no caller's deadline had come"} (callers: ${describe(chain)})`;
