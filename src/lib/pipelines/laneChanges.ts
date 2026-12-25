@@ -33,8 +33,6 @@ export type LaneChangeSummary = LaneRevisions & {
   uncommitted: number;
 };
 
-export type LaneReviewTarget = { conversationId: string; stageId: string; attempt: number; stageName: string; engine: string };
-
 export type LaneChangeError = { error: string; code: "head_unavailable" | "base_unavailable" | "git_failed" | "path_not_changed" };
 
 type LanePipeline = Pick<Pipeline, "repoDir" | "worktreeDir" | "branch" | "baseBranch" | "baseRef" | "lastPassedCommit">;
@@ -120,10 +118,10 @@ export async function laneChangeSummary(pipeline: LanePipeline, exec: ExecPort):
 
 /** One file's diff over exactly this pair. A path the pair does not change is
     refused before git sees it, and git reads it as a literal path. */
-export async function laneFileDiff(pipeline: LanePipeline, base: string, head: string, path: string, exec: ExecPort, listed?: readonly LaneChangeFile[]): Promise<FileDiff | LaneChangeError> {
+export async function laneFileDiff(pipeline: LanePipeline, base: string, head: string, path: string, exec: ExecPort): Promise<FileDiff | LaneChangeError> {
   return withViewerOperation("pipelines.laneChanges", async () => {
     if (!SHA_RE.test(base) || !SHA_RE.test(head)) return { error: "base and head must be full commit ids", code: "git_failed" };
-    const files = listed ?? await laneChangeFiles(pipeline, base, head, exec);
+    const files = await laneChangeFiles(pipeline, base, head, exec);
     if (!files) return { error: "git could not list the lane's changes", code: "git_failed" };
     const file = files.find((entry) => entry.path === path);
     if (!file) return { error: "this path is not changed between base and head", code: "path_not_changed" };
@@ -154,24 +152,4 @@ export async function laneFileVersion(pipeline: LanePipeline, base: string, head
     if (content.code !== 0) return { error: "git could not read the file at this revision", code: "git_failed" };
     return Buffer.from(content.stdout, "latin1");
   });
-}
-
-/**
- * The agent a review goes to: the newest non-historical attempt that may write
- * to the branch and has a conversation. Unlike `stagePullRequestProducer`, a
- * writer still running counts, because it is exactly the agent to tell.
- */
-export function laneReviewTarget(pipeline: Pick<Pipeline, "runs" | "stages">): LaneReviewTarget | null {
-  const attempts = pipeline.runs.flatMap((run) => run.attempts.map((attempt) => ({ run, attempt })))
-    .filter(({ attempt }) => !attempt.historical && attempt.effectiveRole?.access !== "read-only" && attempt.conversationId)
-    .sort((a, b) => (b.attempt.startedAt ?? "").localeCompare(a.attempt.startedAt ?? ""));
-  const chosen = attempts[0];
-  if (!chosen) return null;
-  return {
-    conversationId: chosen.attempt.conversationId!,
-    stageId: chosen.run.stageId,
-    attempt: chosen.attempt.n,
-    stageName: chosen.run.stageId,
-    engine: chosen.attempt.effectiveRole?.engine ?? "",
-  };
 }

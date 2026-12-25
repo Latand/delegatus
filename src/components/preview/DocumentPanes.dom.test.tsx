@@ -17,6 +17,7 @@ Object.assign(globalThis, {
   document: dom.document,
   navigator: dom.navigator,
   Node: dom.Node,
+  Element: dom.Element,
   HTMLElement: dom.HTMLElement,
   Event: dom.Event,
   MouseEvent: dom.MouseEvent,
@@ -172,11 +173,17 @@ async function open(spelled: string): Promise<void> {
   await settle();
 }
 
+/** The file's name opens its facts and what can be done with it. */
+async function about(): Promise<HTMLElement> {
+  await act(async () => click(sheet().querySelector("[data-preview-about]")!));
+  return sheet().querySelector("[data-preview-facts]") as HTMLElement;
+}
+
 test("markdown renders as a document: headings, lists, table, code, quote, images and links", async () => {
   await open("/workspace/docs/guide.md");
   const doc = sheet().querySelector("[data-md-document]")!;
   expect(doc).not.toBeNull();
-  expect(sheet().textContent).toContain("Markdown document");
+  expect((await about()).querySelector("[data-preview-fact-line]")!.textContent).toContain("Markdown document");
 
   expect(doc.querySelector("h1")!.textContent).toBe("Release guide");
   expect(Array.from(doc.querySelectorAll("h2")).map((h) => h.getAttribute("data-md-anchor"))).toEqual(["checklist", "wide-table"]);
@@ -230,7 +237,8 @@ test("the link's anchor scrolls to its heading, and an in-document link scrolls 
 test("the raw source is one toggle away", async () => {
   await open("/workspace/docs/guide.md");
   const source = sheet().querySelector('[data-preview-mode="source"]')!;
-  expect(sheet().querySelector('[data-preview-mode="rendered"]')!.getAttribute("aria-pressed")).toBe("true");
+  /* One control, and it offers the face that is not on the screen. */
+  expect(sheet().querySelectorAll("[data-preview-mode]").length).toBe(1);
   await act(async () => {
     source.dispatchEvent(new dom.MouseEvent("click", { bubbles: true }) as unknown as Event);
   });
@@ -248,7 +256,8 @@ test("the owner's link opens the HTML report in a sandboxed frame at its anchor"
   await settle();
 
   expect(fetchLog[0]).toBe(`/api/artifact?path=${encodeURIComponent(path)}&mode=meta`);
-  expect(sheet().textContent).toContain("HTML page");
+  const facts = await about();
+  expect(facts.querySelector("[data-preview-fact-line]")!.textContent).toContain("HTML page");
   const frame = sheet().querySelector("iframe[data-preview-frame]")!;
   expect(frame.getAttribute("src")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   const sandbox = (frame.getAttribute("sandbox") ?? "").split(/\s+/);
@@ -256,7 +265,7 @@ test("the owner's link opens the HTML report in a sandboxed frame at its anchor"
   expect(sandbox).not.toContain("allow-same-origin");
   expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
 
-  const external = sheet().querySelector("[data-preview-open-external]")!;
+  const external = facts.querySelector("[data-preview-open-external]")!;
   expect(external.getAttribute("href")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   expect(external.getAttribute("target")).toBe("_blank");
 
@@ -334,7 +343,7 @@ test("a link to the Viewer's own non-loopback host opens the same anchored repor
     const link = Array.from(sheet().querySelectorAll("a")).find((a) => a.textContent === "The report on this host")!;
     await act(async () => click(link));
     await settle();
-    expect(fetchLog.at(-1)).toBe(`/api/artifact?path=${encodeURIComponent("/workspace/reports/round-2/index.html")}&mode=meta`);
+    expect(fetchLog).toContain(`/api/artifact?path=${encodeURIComponent("/workspace/reports/round-2/index.html")}&mode=meta`);
     expect(sheet().getAttribute("data-artifact-state")).toBe("ready");
     expect(sheet().querySelector("iframe[data-preview-frame]")!.getAttribute("src")).toBe("/api/artifact/frame/SCOPE/index.html#decision-graph");
   } finally {

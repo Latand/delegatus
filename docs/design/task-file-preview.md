@@ -468,8 +468,8 @@ its behaviour:
   `contentUrl`. The sheet paints at `LAYER.overlay` when the request says so; a
   later request that names no layer (a link clicked inside the open document)
   keeps the open sheet's layer. The `#a=` fragment entry never carries a source
-  or a layer. The header subline adds `at <sha>` when `meta.revision` is
-  present.
+  or a layer. The menu under the file name names the revision when
+  `meta.revision` is present.
 - `artifactResource.ts`: `ArtifactMeta` gains optional `revision` and
   `baseDir`.
 - `DocumentPanes.tsx` (`MarkdownPane`, `HtmlPane`), `TextPane.tsx`,
@@ -493,10 +493,25 @@ PR #3705 is changing (§13).
 Tab and restores focus to the opener (`ArtifactPreviewHost.tsx:253-256`,
 `src/components/modalLayer.ts:86-106`). It is pushed after the album's escape
 entry, so Escape closes the sheet first and the album second. On the phone the
-sheet covers the screen with 44 px Download, Open and Close controls; Close
-returns to the list with focus on the row. Pinch zoom on images is existing
-behaviour. On desktop the list stays visible to the left of the sheet, and
-pressing another row switches the sheet, as conversation links already do.
+sheet covers the screen: the file fills it, and one 44 px bar holds the name,
+whose menu has Download, Open in a new tab and the file's facts, and Close.
+Close returns to the list with focus on the row. The row passes the lane's
+other files as `siblings`, so ←/→ or a sideways swipe opens the next one. Over a
+dialog (`layer: "overlay"`) the sheet always has the whole window, on a computer
+too: there is no conversation it could stand beside. A caller that knows a file
+cannot be opened passes `refused`, and `onLeave` hears which file was open when
+the person closed the sheet.
+
+**What the sheet does with each kind.** A picture is shown whole, except a page
+taken whole (`isPagePicture`): it opens as wide as the room, at its top, and
+scrolls. An HTML report stays in its sandbox. On a computer the sheet takes the
+keyboard back after a press inside it, unless the page has a use for keys
+(`readsKeyboard`) or the person walked in with Tab; on a phone the page stands
+in a row that scrolls sideways, so a swipe over it still goes to the next file.
+The page number and the size of a document float over it only while the person
+moves through it. Opened from a conversation, and without a width the person
+chose, a picture takes the window and a document stands beside the conversation,
+at every step between them.
 
 ### 7.5 Strings (en / uk)
 

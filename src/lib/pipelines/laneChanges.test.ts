@@ -5,8 +5,8 @@ import path from "node:path";
 import { createLaneRepo, LANE_BRANCH, type LaneRepo } from "@/lib/laneReview/gitFixture";
 import { numberRows } from "@/lib/laneReview/model";
 import { realExec } from "@/lib/workflows/provision";
-import { LANE_CHANGE_LIMITS, laneChangeSummary, laneFileDiff, laneFileVersion, laneReviewTarget, resolveLaneRevisions, type LaneChangeSummary } from "./laneChanges";
-import type { Pipeline, PipelineStageAttempt } from "./types";
+import { LANE_CHANGE_LIMITS, laneChangeSummary, laneFileDiff, laneFileVersion, resolveLaneRevisions, type LaneChangeSummary } from "./laneChanges";
+import type { Pipeline } from "./types";
 
 const repos: LaneRepo[] = [];
 const repo = () => {
@@ -147,27 +147,5 @@ describe("laneFileDiff", () => {
     const lane = repo();
     const { head } = await summaryOf(lane.pipeline());
     expect(await laneFileDiff(lane.pipeline(), "HEAD~1", head, "src/app.ts", realExec)).toMatchObject({ code: "git_failed" });
-  });
-});
-
-describe("laneReviewTarget", () => {
-  const attempt = (n: number, startedAt: string, extra: Partial<PipelineStageAttempt> = {}): PipelineStageAttempt => ({
-    n, startedAt, conversationId: `conversation-${n}`, effectiveRole: { access: "read-write", engine: "claude" }, ...extra,
-  }) as PipelineStageAttempt;
-  const lane = (runs: Pipeline["runs"]) => ({ runs, stages: [] }) as Pick<Pipeline, "runs" | "stages">;
-
-  test("is the newest writer with a conversation, running or finished", () => {
-    expect(laneReviewTarget(lane([
-      { stageId: "build", attempts: [attempt(1, "2026-10-23T08:00:00.000Z")] },
-      { stageId: "review", attempts: [attempt(2, "2026-10-23T09:00:00.000Z", { effectiveRole: { access: "read-only", engine: "codex" } as PipelineStageAttempt["effectiveRole"] })] },
-      { stageId: "fix", attempts: [attempt(3, "2026-10-23T10:00:00.000Z", { effectiveRole: { access: "read-write", engine: "codex" } as PipelineStageAttempt["effectiveRole"] })] },
-    ]))).toEqual({ conversationId: "conversation-3", stageId: "fix", attempt: 3, stageName: "fix", engine: "codex" });
-  });
-
-  test("skips historical attempts and attempts without a conversation; none left is null", () => {
-    expect(laneReviewTarget(lane([
-      { stageId: "build", attempts: [attempt(1, "2026-10-23T08:00:00.000Z"), attempt(2, "2026-10-23T11:00:00.000Z", { historical: true }), attempt(3, "2026-10-23T12:00:00.000Z", { conversationId: null })] },
-    ]))?.conversationId).toBe("conversation-1");
-    expect(laneReviewTarget(lane([{ stageId: "review", attempts: [attempt(1, "2026-10-23T08:00:00.000Z", { effectiveRole: { access: "read-only" } as PipelineStageAttempt["effectiveRole"] })] }]))).toBeNull();
   });
 });
