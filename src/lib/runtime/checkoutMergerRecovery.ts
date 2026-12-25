@@ -51,9 +51,24 @@ export function standaloneMerger(file: RegistryFile, id: ViewerConversationId): 
 export type LiveMergerScope = {
   conversationId: string; project: string | null; prs: string | null;
   pipelineId?: string; members?: number[];
+  pullUrls?: { repository: string; number: number }[];
 };
 
 type MergerSource = { directory: string; pipeline: (id: string) => Pipeline | null };
+
+/** Selection reads the forge before saving its file. Protect PRs named in
+ * the launch inputs during that interval, keeping URLs repository-specific. */
+function includeBrief(scope: LiveMergerScope, text?: string | null) {
+  if (!text) return;
+  for (const match of text.matchAll(/#([1-9]\d*)\b|\b([1-9]\d*)@[a-f0-9]{7,40}\b/gi)) {
+    const number = Number(match[1] ?? match[2]);
+    if (Number.isSafeInteger(number)) (scope.members ??= []).push(number);
+  }
+  for (const match of text.matchAll(/\bhttps?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\b/gi)) {
+    const number = Number(match[2]);
+    if (Number.isSafeInteger(number)) (scope.pullUrls ??= []).push({ repository: match[1]!.toLowerCase(), number });
+  }
+}
 
 /** Unscoped mergers can discover their members after launch. Follow only
  * registered roots of this launch, as in the checkout handover census. */
@@ -120,25 +135,27 @@ export function liveMergerScopes(file: RegistryFile, source?: MergerSource): Liv
             scope.project = lane.project;
             const definition = attempt?.definition ?? lane.stages.find(row => row.id === stage.stageId);
             if (!scope.prs && definition?.role?.params?.prs) scope.prs = String(definition.role.params.prs);
-            // The batch driver reads the forge before saving its selection.
-            // Hold explicit select pairs alongside older #N references.
-            const text = `${lane.spec ?? ""} ${definition?.prompt ?? ""}`;
-            const members = Array.from(text.matchAll(/#([1-9]\d*)\b|\b([1-9]\d*)@[a-f0-9]{7,40}\b/g),
-              match => Number(match[1] ?? match[2])).filter(Number.isSafeInteger);
-            if (members.length) scope.members = members;
+            includeBrief(scope, lane.task);
+            includeBrief(scope, lane.spec);
+            includeBrief(scope, definition?.prompt);
+            includeBrief(scope, attempt?.input);
           }
         }
+        const launches = new Set<string>();
+        if (launchId) launches.add(launchId);
+        for (const receipt of registryRowsMatching(file, "receipts", "conversationId", [conversation.id])) {
+          if (receipt.key?.sessionId !== generation.id || receipt.key.engine !== entry.key.engine || receipt.state === "failed") continue;
+          launches.add(receipt.launchId);
+          includeBrief(scope, receipt.launchDisplay?.prompt);
+        }
         if (source && !scope.prs) {
-          const launches = new Set(registryRowsMatching(file, "receipts", "conversationId", [conversation.id])
-            .filter(row => row.key?.sessionId === generation.id && row.key.engine === entry.key.engine)
-            .map(row => row.launchId));
-          if (launchId) launches.add(launchId);
           for (const id of launches) {
             const members = selectedMembers(source.directory, id, scope.pipelineId ?? null);
             if (members.length) (scope.members ??= []).push(...members);
           }
-          if (scope.members?.length) scope.prs = "";
         }
+        if (scope.members?.length) scope.members = [...new Set(scope.members)];
+        if (scope.members?.length || scope.pullUrls?.length) scope.prs ??= "";
       } catch {
         scope.prs = null;
       }

@@ -3,7 +3,7 @@ import type { CreatePipelineRequest, Pipeline, PipelineRefresh } from "@/lib/pip
 import type { MergeOnReviewSetting } from "@/lib/projects/settings";
 import type { LiveMergerScope } from "@/lib/runtime/checkoutMergerRecovery";
 import { mergeEligible } from "./autoMerge";
-import { pipelineHasPullRequest } from "./resolve";
+import { pipelineHasPullRequest, pipelineRepository } from "./resolve";
 
 export type RefreshLineage = { srcPath: string | null; srcConversationId: string | null; srcDeputyConversationId?: string };
 export type RefreshOptions = {
@@ -87,7 +87,11 @@ export function liveMergerHold(lane: Pipeline, scopes: () => readonly LiveMerger
     const owner = scope.pipelineId ? `batch pipeline ${scope.pipelineId}` : `live merger ${scope.conversationId}`;
     const numbers = scope.prs === null ? null : mergerScopePullRequests(scope.prs);
     if (!numbers) return `Merge queue held: ${owner} has no readable PR scope for PR #${pr}`;
-    if (!numbers.includes(pr) && !scope.members?.includes(pr)) continue;
+    if (!numbers.includes(pr) && !scope.members?.includes(pr)) {
+      if (!scope.pullUrls?.length) continue;
+      const repository = (lane.merge?.repository ?? pipelineRepository(lane))?.toLowerCase();
+      if (!scope.pullUrls.some(link => link.number === pr && (!repository || link.repository === repository))) continue;
+    }
     if (scope.project === null) return `Merge queue held: ${owner} names PR #${pr} without a project`;
     return `Merge queue held: ${owner} holds PR #${pr}`;
   }

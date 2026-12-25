@@ -127,6 +127,26 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(h.moves).toHaveLength(1);
   });
 
+  test.each(["git@work-alias:acme/widgets.git", ""])("setting off waits for a delivery PR with unresolved remote '%s'", async remote => {
+    const marked = lane("marked", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40),
+      delivery: { target: { repository: "repo-fixture", remote, branch: "refs/heads/topic", pr: 11 },
+        disposition: "owner", publish: "disabled", active: false, ownerId: "marked", epoch: 1, journal: [] } });
+    const h = harness({ lanes: [marked], setting: false, cached: "open" });
+    Object.assign(h.ports, { pullRequestOf: lanePullRequest });
+    expect(lanePullRequest(marked)).toBeNull();
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.merge = merged(); });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.delivery!.target.prRepository = "acme/widgets"; });
+    await h.sweep();
+    expect(h.moves).toEqual([]);
+    h.ports.cachedState = () => "merged";
+    await h.sweep();
+    expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "marked" }]);
+  });
+
   test("setting off lets a PR-free lane with changes finish", async () => {
     const h = harness({ lanes: [lane("free", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40) })] });
     await h.sweep();

@@ -2350,6 +2350,11 @@ function readinessWaitExpired(merge: PipelineMerge, now: number): boolean {
   return merge.state === "checking" && now - Date.parse(merge.headSeenAt ?? "") >= MERGE_UNKNOWN_WAIT_MS;
 }
 
+function updateWaitOwner(merge: PipelineMerge): string | undefined {
+  if (merge.state !== "checking") return;
+  return /^waiting for the update of PR #\d+ \(pipeline ([^)]+)\)$/.exec(merge.reason ?? "")?.[1];
+}
+
 /** A wait label cannot outlive the update owner it describes. No forge read
  * or check-clock change is needed to retire that local dependency. */
 async function clearRetiredUpdateWaits(ports: AutoMergePorts, repository: string, rows: readonly Pipeline[], byId: ReadonlyMap<string, Pipeline>): Promise<void> {
@@ -2357,7 +2362,7 @@ async function clearRetiredUpdateWaits(ports: AutoMergePorts, repository: string
     const row = byId.get(candidate.id) ?? candidate;
     const merge = row.merge;
     if (merge?.repository !== repository || merge.state !== "checking" || merge.readFailures) continue;
-    const ownerId = /^waiting for the update of PR #\d+ \(pipeline ([^)]+)\)$/.exec(merge.reason ?? "")?.[1];
+    const ownerId = updateWaitOwner(merge);
     if (!ownerId) continue;
     const owner = byId.get(ownerId);
     if (owner?.merge?.repository === repository && holdsBaseUpdate(owner, ports.now())) continue;
@@ -2688,7 +2693,9 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     // A paused refresh owns no capacity. Its peers still need to rotate:
     // a draft stop can reopen before every sweep and reclaim the first turn.
     // Keep rotating for a reopened stop even after the last refresh ends.
-    const rotateReads = refreshOutstanding || readinessExpired || candidates.some(({ pipeline: { merge } }) =>
+    // A held member still owns its base update. Its waiters must rotate
+    // even while the member itself is excluded from the read candidates.
+    const rotateReads = refreshOutstanding || readinessExpired || ordered.some(({ pipeline: { merge } }) =>
       merge!.readFailures || merge!.updates.at(-1)?.base || (merge!.state === "queued" && merge!.blockedAt));
     const updateRequestedAt = ({ pipeline }: QueueEntry) => {
       const update = pipeline.merge!.updates.at(-1);
@@ -2752,9 +2759,9 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         const current = ports.loadPipelines().find(pipeline => pipeline.id === head.id);
         if (current) byId.set(current.id, current);
         const progress = current?.merge;
-        // A returning draft can take the first poll every sweep. Once it
-        // stops, let the next selected peer use the unused merge slot.
-        yielded = Boolean(progress?.readFailures || progress?.state === "blocked");
+        // A dependency waiter can be read just before its owner every poll.
+        // Pass the unused turn even when their read timestamps never tie.
+        yielded = Boolean(progress && (progress.readFailures || progress.state === "blocked" || updateWaitOwner(progress)));
         merged ||= progress?.state === "merged" || progress?.state === "merging";
       } catch (error) {
         ports.log?.(`[auto merge] ${head.id}: step failed`, error);
@@ -2939,6 +2946,10 @@ export function laneFinishedForTasks(pipeline: Pipeline, ports: Pick<AutoMergePo
   if (!links.every(landed)) return false;
   const pr = ports.pullRequestOf(pipeline);
   if (pr && !landed(pr)) return false;
+  // An unrecognized delivery remote can hide the PR from both lookups.
+  // A different linked or previously merged PR cannot stand in for it.
+  const delivery = pipeline.delivery?.target.pr;
+  if (delivery && pr?.number !== delivery && !links.some(link => link.number === delivery && link.via.includes("delivery-pr"))) return false;
   if (merge?.prNumber) return landed({ repository: merge.repository, number: merge.prNumber });
   return Boolean(pr || links.length || merge?.state === "merged"
     || !ports.setting(pipeline.project).enabled || laneNeedsNoPr(pipeline, ports));

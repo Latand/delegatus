@@ -473,8 +473,9 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    The branch is kept, because worktree cleanup owns lane branches.
 5. **One at a time per repository.** Each merge moves main and puts every other
    PR behind it, so the runner keeps a FIFO per repository (ordered by
-   completion time). A blocked lane yields its merge turn to the next selected
-   peer, even if a draft reopens on every poll. While a refresh lane is
+   completion time). A blocked lane or a lane waiting for another PR's base
+   update yields its merge turn to the next selected peer. A batch hold keeps
+   the update reservation and other PRs keep rotating. While a refresh lane is
    outstanding, bounded readiness reads rotate by the persisted last-read time,
    with expired check holds first. Clean, green PRs may merge while refreshes
    run. Refresh capacity applies only to the refresh attempt's preparation and
@@ -482,8 +483,9 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    or publish, review and any later stages release it. Each sweep still makes
    at most one merge per repository, and a PR keeps its own check-settle clock.
    A live merger holds its members against updates, refreshes and merges.
-   Before the batch saves its selection, the queue also recognizes `#N` and
-   `N@reviewedSha` in the merger stage prompt and pipeline specification.
+   Before the batch saves its selection, the queue recognizes `#N`,
+   `N@reviewedSha` and GitHub pull URLs in the pinned task and specification,
+   stage prompt, relayed input and current generation's launch brief.
 6. **Merged elsewhere**: when the forge sweep or a read sees the PR `MERGED`,
    whoever merged it, the record becomes `merged` with `by: "outside"`.
    For a closed PR the watcher first reads the merger's retained run record.
@@ -613,6 +615,7 @@ gates. Missing or symbolic legacy bases cannot prove that a lane is unchanged.
 An existing merge record retains its PR identity when the usual lookup loses
 it, so the task still waits for that PR to merge. When several PRs are linked,
 each needs landing evidence. A merge record covers only the PR it names.
+A delivery PR number keeps the task pending while its repository is unresolved.
 Lanes proved to need no PR skip queue admission, and the watcher removes their
 older missing-PR stops. A prototype form must belong to this lane's latest
 terminal passed attempt; a form from another lane or an earlier attempt does
