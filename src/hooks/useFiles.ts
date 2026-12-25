@@ -565,6 +565,31 @@ export function createFilesClientCache(
     return Promise.race([write, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 1500); })])
       .finally(() => clearTimeout(timer));
   };
+  const discardReaderDetails = () => {
+    authorityGeneration++;
+    for (const controller of reservationControllers) controller.abort();
+    reserved = 0;
+    for (const controller of creationControllers) controller.abort();
+    pipelineOverlays.clear();
+    taskOverlays.clear();
+    clearHydrated();
+    spawnedOverlays.clear();
+    cards = EMPTY_CREATIONS;
+    materializedIds = EMPTY_CREATION_IDS;
+    for (const entry of creations.values()) {
+      entry.stored = undefined;
+      entry.card = { id: entry.locator.id, status: "restoring" };
+    }
+  };
+  const discardCatalog = () => {
+    serverPipelines = [];
+    serverTasks = [];
+    serverWorkLinks = EMPTY.workLinks;
+    snapshot = { ...EMPTY };
+    representations.clear();
+    shownBuilt = undefined;
+    shownServed = undefined;
+  };
   const refreshCreationAuthority = () => {
     const next = hooks.authority?.() ?? null;
     if (authority?.signature === next?.signature) return;
@@ -573,11 +598,8 @@ export function createFilesClientCache(
     if (!next && hooks.unsettled?.()) return;
     const old = authority;
     authority = next;
-    authorityGeneration++;
+    discardReaderDetails();
     for (const controller of catalogReads) controller.abort();
-    for (const controller of reservationControllers) controller.abort();
-    reserved = 0;
-    for (const controller of creationControllers) controller.abort();
     if (old && old.owner !== next?.owner) {
       accessNotice = creations.size > 0;
       creations.clear();
@@ -585,28 +607,14 @@ export function createFilesClientCache(
       // The store checks ownership before putting and serializes transactions.
       // An owner-scoped clear cannot delete a replacement's snapshot.
       void hooks.creationStore?.()?.clear(old.owner).catch(() => {});
-    } else {
-      for (const entry of creations.values()) { entry.stored = undefined; entry.card = { id: entry.locator.id, status: "restoring" }; }
     }
     if (old && old.owner === next?.owner) void hooks.creationStore?.()?.clear(old.owner, old.signature).catch(() => {});
-    if (old || next) {
-      pipelineOverlays.clear();
-      taskOverlays.clear();
-      clearHydrated();
-      spawnedOverlays.clear();
-      if (next && shownServed === filesAuthorityStamp(next.owner, next.signature)) {
-        /* The server served this very reader these rows already. */
-        for (const [url, held] of representations) if (held.served !== shownServed) representations.delete(url);
-        composeTasks();
-      } else {
-        serverPipelines = [];
-        serverTasks = [];
-        serverWorkLinks = EMPTY.workLinks;
-        snapshot = { ...EMPTY };
-        representations.clear();
-        shownBuilt = undefined;
-        shownServed = undefined;
-      }
+    if (next && shownServed === filesAuthorityStamp(next.owner, next.signature)) {
+      /* The server served this very reader these rows already. */
+      for (const [url, held] of representations) if (held.served !== shownServed) representations.delete(url);
+      composeTasks();
+    } else {
+      discardCatalog();
     }
     if (restoration && next) {
       if (restoration.owner === next.owner) for (const locator of restoration.entries) {
@@ -1361,7 +1369,7 @@ export function createFilesClientCache(
     completionRetry: CompletionRetry | undefined,
   ): Promise<FilesData> => {
     if (disposed) return snapshot;
-    const accessGeneration = authorityGeneration;
+    let accessGeneration = authorityGeneration;
     const url = filesApiUrl(undefined, pinnedPath);
     if (completionRetry) {
       if (!ownsCompletionRetry(url, completionRetry)) return snapshot;
@@ -1372,7 +1380,7 @@ export function createFilesClientCache(
     }
     const generation = ++requestedGeneration;
     const healthRequest = ++requestedWriteHealth;
-    const representation = representations.get(url);
+    let representation = representations.get(url);
     /* Only a tab holding the server's exact representation can apply a delta
        to it; otherwise the conditional request asks for the whole body. */
     const headers = filesRequestHeaders(representation?.etag ?? "", revision, requiredGeneration, Boolean(representation?.raw));
@@ -1420,7 +1428,20 @@ export function createFilesClientCache(
     const protocol = response.headers.get(BOARD_PROTOCOL_HEADER);
     if (protocol !== null && protocol !== "2") throw new FilesDeltaMismatch("unsupported board protocol");
     const served = response.headers.get(FILES_AUTHORITY_HEADER) ?? undefined;
-    if (served && (response.ok || response.status === 304)) hooks.served?.(served);
+    if (served && (response.ok || response.status === 304)) {
+      const previous = shownServed ?? (snapshot.cached && authority ? filesAuthorityStamp(authority.owner, authority.signature) : undefined);
+      if (previous && served !== previous) {
+        // A row can keep its revision while a member loses access to linked
+        // records. Fence full reads at headers, even if the body or the
+        // workspace confirmation takes a long time to arrive.
+        discardReaderDetails();
+        accessGeneration = authorityGeneration;
+        discardCatalog();
+        if (response.status !== 304) representation = undefined;
+        publish(undefined, "urgent");
+      }
+      hooks.served?.(served);
+    }
     if (response.status === 304) {
       if (!representation) throw new Error("files request returned 304 without a cached representation");
       if (generation < appliedGeneration) return snapshot;
@@ -1471,34 +1492,28 @@ export function createFilesClientCache(
        document was served: the stored snapshot is cleared (`accessDenied`),
        and a restored answer this document never certified leaves the screen. */
     if (response.status === 401 || response.status === 403) {
-      const refusal = response.status === 403 ? await response.json().catch(() => null) : null;
-      if (disposed || accessGeneration !== authorityGeneration) return snapshot;
-      authorityGeneration++;
-      for (const controller of reservationControllers) controller.abort();
-      reserved = 0;
       creations.clear();
-      cards = EMPTY_CREATIONS;
-      materializedIds = EMPTY_CREATION_IDS;
-      for (const controller of creationControllers) controller.abort();
+      discardReaderDetails();
+      accessGeneration = authorityGeneration;
+      discardCatalog();
       hooks.accessDenied?.(authority?.owner);
-      pipelineOverlays.clear();
-      taskOverlays.clear();
-      clearHydrated();
-      spawnedOverlays.clear();
-      serverPipelines = [];
-      serverTasks = [];
-      serverWorkLinks = EMPTY.workLinks;
       // Discard all prior rows before switching back from an inaccessible
       // deep link. The unpinned collection must earn its own fresh answer.
       // The refusal is final for a pinned transcript only. The board's own
       // read is also refused when a placement lands while it is answered, so
       // it drops its rows and keeps asking at its ordinary cadence.
-      snapshot = pinnedPath && refusal?.code === "workspace_forbidden" ? { ...EMPTY, requestScope: url, workspaceDenied: true } : { ...EMPTY };
       cancelCompletionRetry(url);
-      shownBuilt = undefined;
-      shownServed = undefined;
-      representations.clear();
       publish(undefined, "urgent");
+      if (pinnedPath && response.status === 403) {
+        const refusal = await settledOrAborted(response.json(), read.signal).catch(() => null);
+        if (superseded()) return snapshot;
+        if (refusal?.code === "workspace_forbidden") {
+          snapshot = { ...EMPTY, requestScope: url, workspaceDenied: true };
+          publish(undefined, "urgent");
+        }
+      } else {
+        release(response);
+      }
     }
     if (!response.ok) throw new Error(`files request failed: ${response.status}`);
     const etag = response.headers.get("ETag");
