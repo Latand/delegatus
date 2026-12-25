@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import { classifyArtifact, type ArtifactKind } from "@/lib/artifact/classify";
-import { LANE_CHANGE_LIMITS, laneChangeFiles, resolveLaneRevisions, type LaneChangeError, type LaneChangeFile, type LaneChangeOp, type LaneRevisions } from "@/lib/pipelines/laneChanges";
+import { LANE_CHANGE_LIMITS, isAncestor, laneChangeFiles, resolveLaneRevisions, type LaneChangeFile, type LaneChangeOp, type LaneRevisions } from "@/lib/pipelines/laneChanges";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { ExecOptions, ExecPort } from "@/lib/workflows/provision";
@@ -208,53 +208,6 @@ export async function pairList(lane: LanePipeline, realRepo: string, base: strin
 
 const isAbort = (error: unknown): boolean => error instanceof Aborted;
 
-/** A task's revisions: the lane's pair plus the commit the lane was created
-    from when that commit is part of the lane's own history. */
-export type TaskRevisions = LaneRevisions & { taskBase: string | null };
-
-/** The commits a task's files are read between. Head is the lane's tip (its
-    branch, else the last passed commit). The base is the merge base with the
-    fetched base branch, unless the commit the lane was created from
-    (`baseRef`) is a descendant of it. That covers a base branch that lags the
-    lane's start, and a lane that landed (the merge base is then the head
-    itself), so the files stay listed after the branch is swept and
-    `origin/<base>` moves on. A base the lane was created from must be an
-    ancestor of the head, or the pair would not be the task's own interval. */
-export async function taskRevisions(lane: LanePipeline, exec: ExecPort): Promise<TaskRevisions | LaneChangeError> {
-  const resolved = await resolveLaneRevisions(lane, exec);
-  if ("error" in resolved) return resolved;
-  const busy: LaneChangeError = { error: "git did not answer in time", code: "git_failed" };
-  let created: string | null = null;
-  if (lane.baseRef) {
-    if (lane.baseRef === resolved.base || resolved.baseSource === "base-ref") created = resolved.base;
-    else {
-      const answer = await exec("git", ["rev-parse", "--verify", "--quiet", "--end-of-options", `${lane.baseRef}^{commit}`], lane.repoDir, undefined, GIT_OPTIONS);
-      const sha = answer.stdout.trim();
-      if (answer.code === 0 && SHA_RE.test(sha)) created = sha;
-    }
-  }
-  let taskBase: string | null = null;
-  if (created) {
-    const known = created === resolved.head || (resolved.baseSource === "merge-base" && created === resolved.base);
-    const within = known ? true : await isAncestor(lane, created, resolved.head, exec);
-    if (within === "failed") return busy;
-    if (within) taskBase = created;
-    else if (resolved.baseSource === "base-ref" ? resolved.base !== resolved.head : resolved.base === resolved.head) {
-      /* The only base on offer (no fetched base branch, or a lane that landed) must be in the lane's history. */
-      return { error: "the lane's base is not part of its history", code: "base_unavailable" };
-    }
-  }
-  let revisions: LaneRevisions = resolved;
-  if (taskBase && taskBase !== resolved.base) {
-    /* Both are ancestors of the head; the later one starts the task's interval,
-       so a base branch that lags the lane's start never widens it. */
-    const later = resolved.base === resolved.head ? true : await isAncestor(lane, resolved.base, taskBase, exec);
-    if (later === "failed") return busy;
-    if (later) revisions = { ...resolved, base: taskBase, baseSource: "base-ref" };
-  }
-  return { ...revisions, taskBase };
-}
-
 /** One lane's answer. A deadline, a full line or a failure never throws. The
     lane's work runs once for every identical caller and holds its admission
     slot until its own Git work has ended: a deadline or a cancelled request
@@ -290,7 +243,7 @@ async function laneJob(lane: LanePipeline, deps: TaskFilesDeps, signal: AbortSig
   const unavailable = (reason: Extract<TaskFilesLane, { status: "unavailable" }>["reason"]): TaskFilesLane => ({ lane: lane.id, status: "unavailable", reason });
   let realRepo: string;
   try { realRepo = await fs.realpath(lane.repoDir); } catch { return unavailable("repository-missing"); }
-  const revisions = await taskRevisions(lane, deps.exec);
+  const revisions = await resolveLaneRevisions(lane, deps.exec);
   checkpoint(signal);
   if ("error" in revisions) return unavailable(revisions.code === "git_failed" ? "failed" : "commits-gone");
   const result = await pairList(lane, realRepo, revisions.base, revisions.head, deps, signal);
@@ -317,14 +270,6 @@ export type ResolvedFile = {
 };
 
 const fail = (status: number, code: string, error: string, retryAfter?: number): FileFailure => ({ status, code, error, ...(retryAfter ? { retryAfter } : {}) });
-
-async function isAncestor(lane: LanePipeline, head: string, of: string, exec: ExecPort): Promise<boolean | "failed"> {
-  const result = await exec("git", ["merge-base", "--is-ancestor", head, of], lane.repoDir, undefined, GIT_OPTIONS);
-  if (result.code === 0) return true;
-  /* 1: not an ancestor; 128: git does not know the object. */
-  if (result.code === 1 || result.code === 128) return false;
-  return "failed";
-}
 
 /** Checks 5 to 9 of the content route (§6.3): the requested head belongs to
     the lane, the pair lists the file, and the object at that commit is a plain
@@ -357,14 +302,14 @@ export async function resolveFile(lane: LanePipeline, head: string, file: string
 }
 
 async function resolveUncached(lane: LanePipeline, head: string, file: string, realRepo: string, key: string, deps: TaskFilesDeps, signal: AbortSignal): Promise<ResolvedFile | FileFailure> {
-  const current = await taskRevisions(lane, deps.exec);
+  const current = await resolveLaneRevisions(lane, deps.exec);
   if ("error" in current) return current.code === "git_failed" ? fail(503, "busy", "git did not answer in time", 2) : fail(409, "head_unknown", "the lane has no commit to read from");
   let revisions: LaneRevisions = current;
   if (head !== current.head) {
     /* An earlier head stays readable while it is an ancestor of the lane's tip
        and the task's own base is an ancestor of it: a commit from before the
        task started is no task output, whatever it shares with the tip. */
-    const pinned = await taskRevisions({ ...lane, branch: "", lastPassedCommit: head }, deps.exec);
+    const pinned = await resolveLaneRevisions({ ...lane, branch: "", lastPassedCommit: head }, deps.exec);
     if ("error" in pinned && pinned.code === "git_failed") return fail(503, "busy", "git did not answer in time", 2);
     if ("error" in pinned || pinned.head !== head) return fail(409, "head_unknown", "this commit is not known to the lane");
     const ancestor = await isAncestor(lane, head, current.head, deps.exec);
