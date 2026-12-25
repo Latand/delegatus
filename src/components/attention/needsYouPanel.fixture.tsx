@@ -727,7 +727,11 @@ let agentAsk: AttentionRequestV1 | null = null;
 /* Hold the poll with the request already in it while the reader changes screens. */
 const writing = params.get("writing");
 const reply = Promise.withResolvers<void>();
+const catalog = Promise.withResolvers<void>();
+const delayed = params.get("catalog");
 const attention = {
+  filesWaiting: false,
+  releaseFiles: catalog.resolve,
   project: () => viewBus.getContext().project,
   reader: voice,
   target: writing === "other" ? plan : prose,
@@ -1004,8 +1008,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (method !== "GET") fixtureWrites.push({ method, path: url.pathname });
   if (url.pathname === "/api/task-icons") return serverFetch(url.pathname + url.search);
   if (url.pathname === "/api/files") {
+    const pinned = url.searchParams.get("path") === attention.target;
+    if (delayed === "loading" || (delayed === "pinned" && pinned)) {
+      attention.filesWaiting = true;
+      await catalog.promise;
+    }
     return json({
-      files, projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
+      files: delayed === "pinned" && !pinned ? files.filter(file => file.path !== attention.target) : files,
+      projectCatalog: Object.values(KEYS).map((project) => ({ project, conversations: files.filter((entry) => entry.project === project).length, smt: now - 20 })),
       projectDisplayNames: NAMES, flows: [], pipelines, workflows: [], tasks, workLinks: { pipelines: {}, tasks: {} }, systemHealth: {},
       ...(seatDecisions.length ? { seatDecisions } : {}),
       ...(STOPS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}),

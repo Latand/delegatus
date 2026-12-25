@@ -57142,3 +57142,42 @@ describe("agent attention while writing", () => {
     expect(failures).toEqual([]);
   }, 300_000);
 });
+
+describe("agent attention while writing", () => {
+  browserTest("a click survives a slow catalog and a missing summary row", async () => {
+    type WritingWindow = import("../attention/needsYouPanel.fixture").WritingWindow;
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/attention-writing"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const phone of [false, true]) for (const catalog of ["loading", "pinned"]) {
+        const url = `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2&agentAsk=1&writing=other&catalog=${catalog}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+          "dark", "uk", "reduce", phone, 1, new Date("2026-12-03T10:31:01Z"));
+        page.setDefaultTimeout(12_000);
+        try {
+          if (catalog === "loading") await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          else await page.locator(phone ? "[data-phone-card]" : "[data-kanban-board] .card").first().waitFor();
+          await page.evaluate(() => {
+            (window as WritingWindow).__fixtureRaise = true;
+            (window as WritingWindow).attention.release();
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+          if (phone) await page.click("[data-mobile2-open=notices][data-mobile2-notice]");
+          const button = page.locator(phone ? "[data-mobile2-notice-open=conversation]" : "button[data-caption-what=attention]");
+          await button.waitFor();
+          expect(await button.innerText()).toContain("Експорт звітів");
+          await button.click();
+          await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          const target = await page.evaluate(mobile => {
+            const request = (window as WritingWindow).attention;
+            request.releaseFiles();
+            return mobile ? request.conversationId : request.target;
+          }, phone);
+          await page.locator(phone ? `[data-mobile2-screen=chat][data-mobile2-conversation="${target}"]` : `[data-agent-window] [data-reader-path="${target}"]`).waitFor();
+          expect(pageErrors).toEqual([]);
+          console.log(phone ? "phone" : "desktop", catalog, "opened the requested conversation");
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+});

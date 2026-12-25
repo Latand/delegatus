@@ -463,13 +463,13 @@ describe("onPlayed: the caption hook (docs/design/sound-captions.md §2)", () =>
       expect(played).toEqual([{ sound: "reply", batch: 1, captions: ["ask"] }]);
     });
 
-    test("stays the owning tab's alone", () => {
+    test("shows on a visible muted tab even when another tab owns sound", () => {
       const { cues, timers, played } = captioned();
       prefs.cuesEnabled = false;
       context.owner = false;
       cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
       timers.advance(5000);
-      expect(played).toEqual([]);
+      expect(played).toEqual(shown);
     });
   });
 
