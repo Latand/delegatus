@@ -8289,7 +8289,10 @@ async function settleStageVerdict(
       await park(pipeline, parsed.verdict.blockedReason!, attempt);
       return;
     }
-    if (attempt.activatedBy?.budgetRecheck && stage.next === null && publishesRemoteBranch(pipeline)) {
+    // An unpublished fix has no PR result to refresh yet. Record its budget
+    // stop now, even when a pending skip holds the remote action lock.
+    if (attempt.activatedBy?.budgetRecheck && stage.next === null && publishesRemoteBranch(pipeline)
+      && (pipeline.publishedCommit === pipeline.lastPassedCommit || !terminalReviewPendingFromAttempt(pipeline, stage, attempt))) {
       if (ports.deferStageGit) setCursorState(pipeline, stage.id, "committing");
       else await publishFailedTerminalRecheck(pipeline, stage, attempt, ports);
       return;
