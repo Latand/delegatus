@@ -15,7 +15,7 @@ import { askReader, readerOvertaken } from "@/lib/client/readerEvidence";
 import { filesAuthorityStamp, workspacesAuthority } from "@/lib/filesAuthority";
 
 import { teamRequest } from "./ui";
-import { ALL_WORKSPACES, createdLocally, deletedLocally, placedLocally, updatedLocally, type CurrentWorkspace, type TeamWorkspaces } from "./workspaceFilter";
+import { ALL_WORKSPACES, UNASSIGNED_WORKSPACE, createdLocally, deletedLocally, placedLocally, updatedLocally, type CurrentWorkspace, type TeamWorkspaces } from "./workspaceFilter";
 
 /*
  * The browser's workspaces (docs/design/workspaces.md §13.4): one store for
@@ -213,16 +213,17 @@ export const WORKSPACE_STORAGE_KEY = "llv:workspace:v1";
 const currentListeners = new Set<() => void>();
 let unsavedCurrent: string | null = null;
 
-function readCurrent(): string {
+function readCurrent(): string | null {
   try {
-    return unsavedCurrent ?? window.localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? ALL_WORKSPACES;
+    return unsavedCurrent ?? window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
   } catch {
-    return unsavedCurrent ?? ALL_WORKSPACES; /* private mode: the choice holds for this page */
+    return unsavedCurrent; /* private mode: the choice holds for this page */
   }
 }
 
-/** The stored choice, `"all"` or an id; `effectiveWorkspace` says how it applies. */
-export function useStoredWorkspace(): [CurrentWorkspace, (next: CurrentWorkspace) => void] {
+/** Keep the saved choice intact for the next reader. Only managers and
+    owners can read unassigned projects (workspaceAccess.ts). */
+export function useStoredWorkspace(memberView?: TeamWorkspaces | null): [CurrentWorkspace, (next: CurrentWorkspace) => void] {
   const value = useSyncExternalStore(
     (notify) => {
       currentListeners.add(notify);
@@ -240,7 +241,11 @@ export function useStoredWorkspace(): [CurrentWorkspace, (next: CurrentWorkspace
     }
     for (const notify of currentListeners) notify();
   }, []);
-  return [value, set];
+  if (memberView?.workspaces.length && value !== ALL_WORKSPACES) {
+    const unassigned = value === UNASSIGNED_WORKSPACE && memberView.managedWorkspaceIds?.length;
+    if (!unassigned && !memberView.workspaces.some(({ id }) => id === value)) return [memberView.workspaces[0]!.id, set];
+  }
+  return [value ?? ALL_WORKSPACES, set];
 }
 
 /** Tests and fixtures only. */

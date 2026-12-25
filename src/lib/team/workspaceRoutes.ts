@@ -299,6 +299,27 @@ export const WORKSPACE_ROUTES = {
   "/api/workflows": "owner",
   "/api/workflows/[id]": "owner"
 } as const;
+
+/** Routes that hand on a seat, a conversation, a message, a launch, a control
+ * receipt or a review form whole. Any of these can name the account it runs on, and a
+ * conversation, a task or a lane of a project the member does not read. The
+ * workspace gate takes both out of every answer of theirs; a new route of this
+ * kind is listed here. */
+export const MEMBER_ANSWER_ROUTES: ReadonlySet<string> = new Set<keyof typeof WORKSPACE_ROUTES>([
+  "/api/attention/dismissals", "/api/conversation-host", "/api/conversations/[conversationId]/migration", "/api/log/provenance",
+  "/api/orchestrator/ghost", "/api/orchestrator/message", "/api/orchestrator/rotate", "/api/orchestrator/seat", "/api/orchestrator/seat/status",
+  "/api/projects/decisions", "/api/prototype-reviews/read",
+  "/api/runtime/answer", "/api/runtime/delivery-progress", "/api/runtime/inject", "/api/runtime/interrupt", "/api/runtime/queue", "/api/runtime/send", "/api/runtime/steer",
+  "/api/spawn", "/api/tasks/[id]/prototypes", "/api/tasks/[id]/send", "/api/tmux",
+]);
+/** Routes of lanes and tasks whose handlers pass each record they answer through
+ * the caller's reader themselves. What they refuse with is a sentence of the
+ * engine or the store, and it can name the lane or the task that stands in the
+ * way; the workspace gate takes that out of every refusal of theirs. */
+export const MEMBER_REFUSAL_ROUTES: ReadonlySet<string> = new Set<keyof typeof WORKSPACE_ROUTES>([
+  "/api/pipelines", "/api/pipelines/[id]", "/api/pipelines/from-conversation", "/api/pipelines/source",
+  "/api/tasks", "/api/tasks/[id]", "/api/tasks/[id]/assignment",
+]);
 export type WorkspaceRouteDecision = typeof WORKSPACE_ROUTES[keyof typeof WORKSPACE_ROUTES];
 
 export function workspaceRouteDecision(pathname: string): WorkspaceRouteDecision {

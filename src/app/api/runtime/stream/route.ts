@@ -1,3 +1,4 @@
+import { workspaceEventReader } from "@/lib/team/workspaceProjection";
 import { workspaceRoute, requestWorkspaceScope, workspaceConversationResolver } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
@@ -26,8 +27,7 @@ async function memberGET(request: NextRequest): Promise<Response> {
   const initial = requestWorkspaceScope(request);
   const resolve = await workspaceConversationResolver();
   return new Response(sessionBoundStream(request, request.signal, (signal) => runtimeEventStream(client, after, signal, () => {
-    const scope = initial ? requestWorkspaceScope(request) : null;
-    return event => !initial || Boolean(scope && (scope.owner || (event.scope.type === "session" && scope.access(resolve(event.scope.id)) !== "none")));
+    return initial ? workspaceEventReader(requestWorkspaceScope(request), resolve) : event => event;
   })), {
     headers: {
       "content-type": "text/event-stream; charset=utf-8",

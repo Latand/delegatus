@@ -65,6 +65,7 @@ const sources: ObserverSources = {
     if (!found) throw new Error("task not found");
     return { taskId: found.id, task: found, workLinks: { pullRequests: [{ number: 7 }] } };
   },
+  workLinks: async () => ({ pullRequests: [{ number: 7 }] }),
   needsYou: async (project) => ({ project, entries: [{ kind: "form", id: `form-${project}` }] }),
   tasks: async () => TASKS,
   legatusDecisions: async () => ({ decisions: [

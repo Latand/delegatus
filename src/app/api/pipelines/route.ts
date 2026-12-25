@@ -1,8 +1,8 @@
-import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer } from "@/lib/pipelines/briefWarnings";
 import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { teamActor } from "@/lib/team/actor";
-import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestWorkspaceScope, scopeSignature, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { workspaceRecords, workspaceRecordsFor } from "@/lib/team/workspaceRecords";
 import { NextRequest, NextResponse } from "next/server";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
@@ -58,9 +58,14 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<PipelinesRes
   return withViewerOperation("pipelines.get", () => getPipelineList(req));
 }
 
-/** Backpressure keeps only the current encoded row while the client reads. */
-function pipelineListResponse(pipelines: readonly Pipeline[]): NextResponse<PipelinesResponse> {
+/** Owners stream a row at a time. A member may lose access while the stream
+ * waits for the next pull, so recheck once per bounded group of rows. */
+function pipelineListResponse(req: NextRequest, rows: readonly Pipeline[]): NextResponse<PipelinesResponse> {
+  const scope = requestWorkspaceScope(req);
+  const records = workspaceRecordsFor(scope);
+  const authority = scope && !scope.owner ? scopeSignature(scope) : null;
   const encoder = new TextEncoder();
+  let pipelines = records.lanes(rows);
   let index = -1;
   let slice = performance.now();
   let cancelled = false;
@@ -72,10 +77,19 @@ function pipelineListResponse(pipelines: readonly Pipeline[]): NextResponse<Pipe
       }
       if (cancelled) return;
       try {
+        if (authority && index >= 0 && index < pipelines.length && authority !== scopeSignature(requestWorkspaceScope(req))) {
+          pipelines = [];
+        }
         if (index === -1) { index = 0; controller.enqueue(encoder.encode('{"pipelines":[')); }
         else if (index < pipelines.length) {
-          controller.enqueue(withViewerOperation("pipelines.get", () =>
-            encoder.encode(`${index ? "," : ""}${JSON.stringify(publicProvisioningPipeline(pipelines[index++]!))}`)));
+          controller.enqueue(withViewerOperation("pipelines.get", () => {
+            const start = index;
+            let chunk = "";
+            do {
+              chunk += `${index ? "," : ""}${JSON.stringify(records.lane(pipelines[index++]!))}`;
+            } while (authority && index < pipelines.length && index - start < 16 && chunk.length < 65536 && performance.now() - slice < 4);
+            return encoder.encode(chunk);
+          }));
         } else {
           pipelines = [];
           controller.enqueue(encoder.encode("]}"));
@@ -97,7 +111,7 @@ async function getPipelineList(req: NextRequest): Promise<NextResponse<Pipelines
     }, { status: 400 });
   }
   try {
-    if (params.size === 0) return pipelineListResponse(filterWorkspaceRows(requestWorkspaceScope(req), loadPipelinesForList()));
+    if (params.size === 0) return pipelineListResponse(req, loadPipelinesForList());
     const includeClosed = params.get("includeClosed") === "true" || params.get("includeClosed") === "1";
     const limit = params.has("limit") ? Number(params.get("limit")) : null;
     const pipelines = await loadPipelineListRecords({
@@ -106,7 +120,7 @@ async function getPipelineList(req: NextRequest): Promise<NextResponse<Pipelines
       includeClosed,
       limit: Number.isFinite(limit) ? limit : null,
     });
-    return await pipelineListResponse(filterWorkspaceRows(requestWorkspaceScope(req), pipelines));
+    return pipelineListResponse(req, pipelines);
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
   }
@@ -199,15 +213,18 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
     }
     /* #1835: refused by the store before admission, so queued for the serving
        release's controller; 202 says the record is not stored yet. */
+    const records = workspaceRecords(req);
     return NextResponse.json({
       ok: true,
-      pipeline: publicProvisioningPipeline(result.pipeline),
-      ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
-      ...(result.queued ? { queued: result.queued } : {}),
-      ...(result.warnings?.length ? { warnings: result.warnings } : {}),
-      ...briefWarningAnswer(result),
-      ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}),
-      ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}),
+      pipeline: records.lane(result.pipeline),
+      ...records.answer(result.pipeline.project, {
+        ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
+        ...(result.queued ? { queued: result.queued } : {}),
+        ...(result.warnings?.length ? { warnings: result.warnings } : {}),
+        ...briefWarningAnswer(result),
+        ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}),
+        ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}),
+      }, { id: result.pipeline.id }),
     }, { status: result.queued ? 202 : 201 });
   } catch (error) {
     if (error instanceof SeatRevocationStoreUnavailableError) {

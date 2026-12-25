@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
+import { requestAccounts } from "@/lib/team/workspaceRecords";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { cloudEnvironmentActor } from "@/lib/projects/cloudEnvironmentAuthority";
@@ -16,7 +17,11 @@ async function workspaceGET(request: NextRequest) {
   if ([...params.keys()].some(key => params.getAll(key).length !== 1)) return NextResponse.json({ error: "duplicate Claude task query field" }, { status: 400, headers });
   const parsed = z.object(fields).strict().safeParse(Object.fromEntries(params));
   if (!parsed.success) return NextResponse.json({ error: "invalid Claude task request" }, { status: 400, headers });
-  try { return NextResponse.json({ ok: true, project: canonicalProject(parsed.data.project), accounts: readClaudeCloudReadiness(parsed.data.project, parsed.data) }, { headers }); }
+  try {
+    const seen = requestAccounts(request, parsed.data.project);
+    const accounts = readClaudeCloudReadiness(parsed.data.project, parsed.data).filter(row => !seen || seen.shows("claude", row.accountId));
+    return NextResponse.json({ ok: true, project: canonicalProject(parsed.data.project), accounts }, { headers });
+  }
   catch { return NextResponse.json({ error: "Claude task readiness is unreadable" }, { status: 503, headers }); }
 }
 async function workspacePOST(request: NextRequest) {

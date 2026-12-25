@@ -61,6 +61,7 @@ import { POST as pipelinesPOST } from "@/app/api/pipelines/route";
 import { POST as preflightPOST } from "@/app/api/pipelines/preflight/route";
 import * as scanCache from "@/lib/scanner/scanCache";
 import { GET as conversationsGET } from "@/app/api/conversations/route";
+import { createFilesClientCache } from "@/hooks/useFiles";
 import { GET as filesGET } from "@/app/api/files/route";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "@/app/api/files/projectionQueue";
 import { setFilesResponseWorkerRuntimeForTests, shutdownFilesResponseWorker } from "@/lib/scanner/filesResponseWorker";
@@ -126,6 +127,42 @@ afterEach(() => {
   else process.env.LLV_STATE_DIR = previous;
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+test("the browser summary opens each member's own board and refuses foreign targets", async () => {
+  store.putWorkspaceMember(W2, outsider.id, "member", owner.id, new Date(now).toISOString());
+  // The worker opens the per-test directory after the parent imported the task store.
+  saveTasks(structuredClone([...loadTasksForList()]), path.join(root, "tasks.json"));
+  scanCache.resetFilesRouteCacheForTests();
+  scanCache.setFileScanRunnerForTests(async () => ({
+    files: [], complete: true,
+    projectCatalog: [{ project: "repo-alpha", conversations: 1, smt: 100 }],
+  }));
+  setFilesResponseWorkerRuntimeForTests({ launch: { executable: process.execPath, workerPath: path.join(process.cwd(), "src/lib/filesResponse.worker.ts") }, timeoutMs: 30_000 });
+  try {
+    for (const [actor, own, foreign] of [[member, "repo-alpha", "repo-beta"], [outsider, "repo-beta", "repo-alpha"]] as const) {
+      const cache = createFilesClientCache(async (url, init) => {
+        const req = request(url, actor);
+        new Headers(init?.headers).forEach((value, key) => req.headers.set(key, value));
+        expect(teamGate(req, { bearerAuthenticated: false })).toBeNull();
+        return filesGET(req);
+      });
+      try {
+        const board = await cache.revalidate();
+        expect(board.loaded).toBe(true);
+        expect(board.projectCatalog.map(row => row.project)).toEqual([own]);
+        expect(board.tasks.map(row => row.project)).toEqual([own]);
+      } finally { cache.dispose(); }
+      for (const query of [`project=${foreign}`, `project=${own}&project=${foreign}`, "view=storage-health"]) {
+        expect((await filesGET(request(`/api/files?${query}`, actor))).status).toBe(403);
+      }
+    }
+  } finally {
+    scanCache.setFileScanRunnerForTests(null);
+    scanCache.resetFilesRouteCacheForTests();
+    setFilesResponseWorkerRuntimeForTests(null);
+    shutdownFilesResponseWorker("test");
+  }
+}, 30_000);
 
 describe("workspace authority", () => {
   test("raw session, log and search reads keep the Legatus transcript private after workspace placement", async () => {
@@ -254,6 +291,8 @@ describe("workspace authority", () => {
   test("queue readback accepts the non-empty task identifiers the producer stores", async () => {
     const pipeline = queued("legacy-task-ids");
     pipeline.taskIds = ["legacy:task/one", "task with spaces"];
+    const at = new Date(now).toISOString();
+    saveTasks([...structuredClone(loadTasksForList()), ...pipeline.taskIds.map(id => ({ id, project: pipeline.project, text: id, status: "inbox" as const, placement: "unplaced" as const, assignments: [], createdAt: at, updatedAt: at }))]);
     queuePipelineCreation(pipeline, { repository: pipeline.project, remote: "https://example.invalid/project.git", branch: "refs/heads/fixture" }, false, "store busy");
     const response = await pipelineGET(request(`/api/pipelines/${pipeline.id}`, member), { params: Promise.resolve({ id: pipeline.id }) });
     expect(response.status).toBe(404);
@@ -612,7 +651,8 @@ describe("workspace authority", () => {
     try {
       seed();
       const before = await settings(owner);
-      expect(await settings(member)).toEqual(before);
+      // The project has no account list, so a member reads no account's readiness.
+      expect(await settings(member)).toEqual({ ...before, claudeCloudReadiness: [] });
       for (const actor of [member, outsider]) {
         for (const change of [{ mergeOnReview: true }, { bridgeReports: false }, { reportTelegram: null }, { mergeOnReview: true, bridgeReports: false, reportTelegram: null }]) {
           const denied = await settingsPUT(request("/api/projects/settings", actor, "PUT", { project: "repo-alpha", ...change }));
@@ -737,6 +777,28 @@ describe("workspace authority", () => {
     const denied = await pipelinePATCH(request("/api/pipelines/pipeline-beta", member, "PATCH", { action: "hide", project: "repo-alpha" }), { params: Promise.resolve({ id: "pipeline-beta" }) });
     expect(denied.status).toBe(403);
     expect(await denied.json()).toEqual(routeTargetDenied);
+  });
+
+  test("an open pipeline list stops at a workspace change and the owner keeps reading", async () => {
+    savePipelines(["alpha", "beta"].map(name => buildPipeline({
+      id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds: [],
+      srcPath: null, srcConversationId: null, now: "2026-11-02T00:00:00.000Z", stages: [], state: "draft",
+    })));
+    const open = async (actor: Member) => {
+      const response = await pipelinesGET(request("/api/pipelines", actor));
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe('{"pipelines":[');
+      return reader;
+    };
+    const limited = await open(member);
+    const whole = await open(owner);
+    try {
+      store.removeWorkspaceMember(W1, member.id);
+      expect(new TextDecoder().decode((await limited.read()).value)).toBe("]}");
+      expect((await limited.read()).done).toBe(true);
+      expect(new TextDecoder().decode((await whole.read()).value)).toContain("lane-");
+      expect((await (await tasksGET(request("/api/tasks?id=task-alpha&limit=1", member))).json()).tasks).toEqual([]);
+    } finally { await limited.cancel(); await whole.cancel(); }
   });
 
   test("conversation ids and transcript paths cannot be authorized by a different project's hint", async () => {

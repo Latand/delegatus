@@ -18,7 +18,7 @@ import { selfUpdateMobileMenuEntry } from "@/components/selfUpdate/menuEntry";
 import { openSelfUpdate } from "@/components/selfUpdate/openSelfUpdate";
 import { openSettings } from "@/components/settings/openSettings";
 import { teamMobileMenuEntry } from "@/components/team/menuEntry";
-import { useTeamView } from "@/components/team/teamClient";
+import { useTeamView, workspaceMember } from "@/components/team/teamClient";
 import { showPhoneVoice, usePhoneVoice } from "@/components/voiceCompanion/phoneVoiceStore";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
@@ -154,7 +154,7 @@ export function HeaderMenuPanel({ project, onClose }: { project: string | null; 
           {/* Members, who did what, sessions and invitations (sign-in-and-team §6.9). */}
           <a href="/team" data-rail-menu-team="" title={t("team.menu")} className={CELL}><Users className="h-4 w-4 shrink-0" aria-hidden /><span className="max-w-full truncate">{t("headerMenu.cell.team")}</span></a>
           {/* #2007: how this install updates itself. */}
-          <button type="button" data-rail-menu-update="" title={t("selfUpdate.menu")} className={CELL} onClick={act(openSelfUpdate)}><CircleArrowUp className="h-4 w-4 shrink-0" aria-hidden /><span className="max-w-full truncate">{t("headerMenu.cell.update")}</span></button>
+          {!workspaceMember(team) && <button type="button" data-rail-menu-update="" title={t("selfUpdate.menu")} className={CELL} onClick={act(openSelfUpdate)}><CircleArrowUp className="h-4 w-4 shrink-0" aria-hidden /><span className="max-w-full truncate">{t("headerMenu.cell.update")}</span></button>}
         </div>
         <div data-header-menu-qr="" className={STILL}>
           <Icon icon={QrCode} />
@@ -244,7 +244,8 @@ function PhoneMenu({ title, project, nav, create = [], board, rules = [], onClos
   const team = teamMobileMenuEntry(t, nav);
   const update = selfUpdateMobileMenuEntry(t, close);
   const sectionCount = settingsSectionsOf(HEADER_LAYOUTS.phone).length;
-  const showYear = mayReadYear(useTeamView({ load: false }));
+  const viewOfTeam = useTeamView({ load: false });
+  const showYear = mayReadYear(viewOfTeam);
   const year: MobileMenuEntry = { kind: "row", key: "year", icon: glyph(CalendarDays), label: t("year.title"), onSelect: () => nav.leave("/year") };
   const helpItems = [guide, walk, showYear ? year : null].filter((entry): entry is Extract<MobileMenuEntry, { kind: "row" }> => entry?.kind === "row");
 
@@ -290,7 +291,7 @@ function PhoneMenu({ title, project, nav, create = [], board, rules = [], onClos
           <div role="group" aria-label={t("headerMenu.cells")} data-header-menu-cells="" className="grid grid-cols-3 gap-1 px-3 py-1">
             {cell(activity, t("headerMenu.cell.activity"))}
             {cell(team, t("headerMenu.cell.team"))}
-            {cell(update, t("headerMenu.cell.update"))}
+            {!workspaceMember(viewOfTeam) && cell(update, t("headerMenu.cell.update"))}
           </div>
         ),
       },

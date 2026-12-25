@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import type { LaneRow } from "@/lib/links/laneFeed";
 import type { BoardTask } from "@/lib/tasks/types";
 
+import { useOwnerReadsWithheld } from "../team/teamClient";
 import type { RemoteAgentView } from "./RemoteAgents";
 
 /*
@@ -40,7 +41,9 @@ const NO_HOSTS: RemoteHosts = {};
 /** The feed for `project`, or for every linked project when it is `null` (the
     Overview), refreshed every 15 s. Null until the first answer, and when none
     of this install's projects is linked. */
-export function useRemoteFeed(project: string | null, enabled = true): RemoteFeed | null {
+export function useRemoteFeed(project: string | null, active = true): RemoteFeed | null {
+  const withheld = useOwnerReadsWithheld();
+  const enabled = active && !withheld;
   const [held, setHeld] = useState<{ project: string | null; feed: RemoteFeed } | null>(null);
   useEffect(() => {
     if (!enabled || (project !== null && !/^repo-[0-9a-f]{32}$/.test(project))) return;

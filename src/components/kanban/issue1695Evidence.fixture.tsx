@@ -95,6 +95,7 @@ import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/li
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { YearDeck } from "@/components/activity/YearDeck";
+import { WORKSPACE_ROUTES } from "@/lib/team/workspaceRoutes";
 import { refreshTeamView } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
@@ -3722,13 +3723,14 @@ class StreamEventSource extends QuietEventSource {
   private heartbeatTimer: number | undefined;
   constructor(url: string | URL) {
     super(url);
+    if (memberBoard) boardRequests.push(new URL(url, location.origin).pathname);
     if (String(url).startsWith("/api/runtime/stream")) {
       openStream(this);
       setTimeout(() => this.onopen?.(), 0);
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || memberBoard) this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }
@@ -4651,6 +4653,19 @@ const HEADER_ROUTES = ["/api/telemetry", "/api/subscription-api-consent", "/api/
    projects (`&rail=1`) on a team install; `workspaces-team` and `workspaces-page` mount the Team page's
    Workspaces tab and one workspace's page. `&member=1` signs the member in, `&ws=client|research|long|all`
    is the browser's stored choice, `&create=1` opens New workspace. The routes answer in the page. */
+const memberBoard = SCENARIO === "workspaces-board";
+const boardRequests: string[] = [];
+if (memberBoard) {
+  const marker = document.createElement("meta");
+  marker.name = "llv-stream-mux";
+  marker.content = "1";
+  document.head.append(marker);
+  Object.assign(window, {
+    projectConnection: () => getRuntimeBus().getState().connection,
+    boardRequests,
+    ownerRequests: () => boardRequests.filter(route => WORKSPACE_ROUTES[route as keyof typeof WORKSPACE_ROUTES] === "owner"),
+  });
+}
 const WORKSPACE_PARAMS = new URLSearchParams(location.search);
 const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   uk: UK,
@@ -4663,7 +4678,7 @@ const WORKSPACES = SCENARIO?.startsWith("workspaces") ? workspacesFixture({
   noAccountList: (WORKSPACE_PARAMS.get("nopool") ?? "").split(",").filter(Boolean),
   refuseAccountList: (WORKSPACE_PARAMS.get("poolrefused") ?? "").split(",").filter(Boolean),
   projects: [{ project: PROJECT, displayName: "Atlas", smt: now - 20 * MIN }, ...railCatalog.map(({ project, displayName, smt }) => ({ project, displayName, smt }))],
-  placed: { client: [LEDGER, "harbor-docs"], research: [MESH], long: [RAIL_LONG] },
+  placed: { client: memberBoard ? [PROJECT] : [LEDGER, "harbor-docs"], research: [MESH], long: [RAIL_LONG] },
 }) : null;
 if (WORKSPACES) {
   const chosen = WORKSPACE_PARAMS.get("ws");
@@ -4957,6 +4972,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (memberBoard) boardRequests.push(url.pathname);
+  if (memberBoard && url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.get("view") === "storage-health" || url.searchParams.get("path") === "unavailable.jsonl")) {
+    return serverFetch(input, init);
+  }
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
@@ -5001,6 +5020,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (ALBUM && /^\/api\/tasks\/[^/]+\/files(?:\/content)?$/.test(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (WORKSPACES) {
     const answered = await WORKSPACES.answer(url, init);
+    if (memberBoard && answered && url.pathname === "/api/team/workspaces") {
+      // The board reader belongs to the client workspace alone.
+      const view = await answered.json() as { workspaces: { id: string }[] };
+      return json({ ...view, workspaces: view.workspaces.filter(row => row.id === FIXTURE_WORKSPACE_IDS.client) });
+    }
     if (answered) return answered;
   }
   if (PIPELINE_LINK && url.pathname === "/api/pipelines/preflight") return json({ ok: true, repoDir: "/project", gitCommonDir: "/project/.git", worktreeParent: "/" });
@@ -6462,7 +6486,7 @@ function RetiredReviewScene() {
 }
 
 /* The team view is read once the fetch double above answers it. */
-if (WORKSPACES) void refreshTeamView();
+if (WORKSPACES && !memberBoard) void refreshTeamView();
 if (SCENARIO === "accepted-creation") void refreshTeamView();
 if (HEADER_MENU && new URLSearchParams(location.search).has("member")) void refreshTeamView();
 const diskDensity = new URLSearchParams(location.search).get("disk-density");
