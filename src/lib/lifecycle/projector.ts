@@ -3,7 +3,8 @@ import type { HeldDelivery } from "@/lib/accounts/migration/contracts";
 import type { Pipeline, PipelineEdgeActivation, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 
-import { appendLifecycleEvents, deliveryEventKey, readLifecycleJournal, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
+import { advance, laneTransition, progress } from "./projectionProgress";
+import { projectJournal, appendLifecycleEvents, deliveryEventKey, readLifecycleJournal, type LifecycleEventInput, type LifecycleJournalFile } from "./journal";
 import type { AgentLivenessRecord } from "./liveness";
 import type { LifecycleEventType, LifecycleState } from "./vocabulary";
 
@@ -451,6 +452,32 @@ export function refreshLifecycleJournal(
   stamps[domain] = now;
   const observed = input.observed
     ?? (input.liveness?.length ? lastObservedAgentState(readLifecycleJournal()) : undefined);
-  const result = appendLifecycleEvents(projectLifecycleEvents({ ...input, observed }));
+  const events = projectLifecycleEvents({ ...input, observed });
+  // Callers holding explicit snapshots can replay any subset. Use the same
+  // source progress, without advancing an authoritative database cursor.
+  if (input.pipelines?.length || input.deliveries?.length) {
+    const appended = projectJournal(get => {
+      const checkpoints: Array<{ key: string; value: unknown }> = [];
+      const lanes = progress(get, "lane", checkpoints);
+      const deliveries = progress(get, "delivery", checkpoints);
+      const inputs: LifecycleEventInput[] = [];
+      for (const event of events) {
+        if (event.pipelineId && event.key.startsWith("pipeline:")) {
+          lanes.visit(event.pipelineId, state => { if (laneTransition(state, event)) inputs.push(event); });
+        } else if (event.key.startsWith("delivery:")) {
+          const id = event.key.slice("delivery:".length, event.key.lastIndexOf(":"));
+          const bit = event.type === "delivery_held" ? 1 : event.type === "delivery_expired" ? 2 : 4;
+          deliveries.visit(id, state => {
+            if (!(bit === 1 && state.states) && advance(state, "states", bit)) inputs.push(event);
+          });
+        } else inputs.push(event);
+      }
+      lanes.finish(false);
+      deliveries.finish(false);
+      return { inputs, checkpoints };
+    });
+    return { appended, skipped: events.length - appended, throttled: false };
+  }
+  const result = appendLifecycleEvents(events);
   return { appended: result.appended.length, skipped: result.skipped, throttled: false };
 }

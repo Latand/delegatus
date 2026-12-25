@@ -31,7 +31,8 @@ import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -1679,6 +1680,39 @@ export function laneRetentionFacts(options: { texts?: boolean } = {}): LaneReten
     ? readPipelineRetentionFacts(filename, options.texts === true) : null;
   if (rows === null) return loadPipelinesForList().map(lane => laneRetentionFactsOf(lane, options.texts === true));
   return rows as LaneRetentionFacts[];
+}
+
+/** The evidence index records a revision per changed lane, including
+ * deletions. Stream one row at a time from the same snapshot as its clock. */
+export function visitLifecyclePipelines(previous: { identity: string; seq: number } | undefined,
+  visit: (id: string, value: Pipeline | null) => void) {
+  const { filename } = pipelineStore();
+  const identity = databaseFileIdentity(filename);
+  if (!identity) throw new StateSnapshotChangedError();
+  const resolve = projectAliasResolver();
+  const db = sharedStateReadonlyDatabase(filename);
+  db.exec("BEGIN");
+  try {
+    const seq = db.query<{ revision: number }, []>("SELECT revision FROM pipeline_evidence_clock WHERE id=1").get()!.revision;
+    const full = !previous || previous.identity !== identity || previous.seq > seq;
+    const rows = full
+      ? db.query<{ row_key: string; value_json: string }, []>(
+        "SELECT row_key,value_json FROM state_rows WHERE collection='pipelines' ORDER BY row_order").iterate()
+      : db.query<{ row_key: string; value_json: string | null }, [number]>(`
+        SELECT e.row_key,r.value_json FROM pipeline_evidence_rows e INDEXED BY pipeline_evidence_changed
+        LEFT JOIN state_rows r ON r.collection=e.collection AND r.row_key=e.row_key
+        WHERE e.revision>? AND e.collection='pipelines' ORDER BY e.revision`).iterate(previous.seq);
+    for (const { row_key, value_json } of rows) {
+      if (value_json === null) visit(row_key, null);
+      else {
+        const value = JSON.parse(value_json);
+        if (isPipeline(value)) visit(row_key, reviveLoadedPipeline(value, resolve, true));
+        else pipelineRecordIssue(value);
+      }
+    }
+    if (identity !== databaseFileIdentity(filename)) throw new StateSnapshotChangedError();
+    return { full, cursor: { identity, seq } };
+  } finally { db.exec("ROLLBACK"); }
 }
 
 /** Bounded feed for consumers that need task membership changes without loading

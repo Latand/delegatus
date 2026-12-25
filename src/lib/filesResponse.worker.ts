@@ -39,6 +39,11 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function workerRequest(value: unknown): FilesResponseWorkerRequest | SeatSourceWorkerRequest | null {
+  if (record(value) && value.type === "lifecycle" && record(value.read) && Array.isArray(value.read.deployments)
+    && (value.read.mode === "refresh" || (value.read.mode === "query" && record(value.read.query))
+      || (value.read.mode === "digest" && record(value.read.request) && typeof value.read.request.subscriberId === "string"))) {
+    return value as unknown as SeatSourceWorkerRequest;
+  }
   if (record(value) && value.type === "seat-liveness" && record(value.query)
     && record(value.scan) && typeof value.scan.snapshotFile === "string" && typeof value.scan.epoch === "string" && Number.isInteger(value.scan.generation)
     && typeof value.query.stallAfterMs === "number" && Number.isFinite(value.query.stallAfterMs)
@@ -279,7 +284,17 @@ async function writeCensus(): Promise<void> {
 
 async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<string, string>> {
   let value: unknown = null;
-  if (request.type === "seat-liveness") {
+  if (request.type === "lifecycle") {
+    const { refreshLifecycleSources } = await import("@/lib/lifecycle/sourceProjection");
+    const { pollLifecycleDigest } = await import("@/lib/lifecycle/digest");
+    const { queryLifecycleEvents } = await import("@/lib/lifecycle/journal");
+    const { waitForStateLock } = await import("@/lib/state/lockWait");
+    const { read } = request;
+    const journaled = await waitForStateLock("lifecycle.project", () => refreshLifecycleSources(read.deployments));
+    const page = await waitForStateLock("lifecycle.read", () => read.mode === "digest" ? pollLifecycleDigest(read.request)
+      : read.mode === "query" ? queryLifecycleEvents(read.query) : {});
+    value = { journaled, ...page };
+  } else if (request.type === "seat-liveness") {
     if (path.dirname(path.resolve(request.scan.snapshotFile)) !== path.resolve(stateDir())) throw new Error("seat liveness inventory is outside its state directory");
     const persisted = JSON.parse(await fs.promises.readFile(request.scan.snapshotFile, "utf8"));
     if (persisted.epoch !== request.scan.epoch || persisted.generation !== request.scan.generation

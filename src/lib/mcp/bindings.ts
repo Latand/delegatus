@@ -172,6 +172,7 @@ import {
   type AgentLivenessRecord,
   type AgentLivenessSources,
 } from "@/lib/lifecycle/liveness";
+import { readLifecycleInWorker } from "@/lib/scanner/filesResponseWorker";
 import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
 import { isLifecycleEventType } from "@/lib/lifecycle/vocabulary";
 import { recordBridgeDirectiveAnswer, recordBridgeDirectivePendingAnswer, recordManagerReport } from "@/lib/bridge/service";
@@ -1101,6 +1102,7 @@ export interface ViewerMcpDomainDependencies {
   queryLifecycleEvents: typeof queryLifecycleEvents;
   pollLifecycleDigest: typeof pollLifecycleDigest;
   refreshLifecycleJournal: typeof refreshLifecycleJournal;
+  readLifecycle?: typeof readLifecycleInWorker;
   /** #688 D5: fold the live root session into the rollover chain, so a request
       references the root by an identity that survives the session it was raised
       from. Called on the raise path, which is the moment that identity matters. */
@@ -1710,6 +1712,7 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
   queryLifecycleEvents,
   pollLifecycleDigest,
   refreshLifecycleJournal,
+  readLifecycle: readLifecycleInWorker,
   adoptRootSession: () => { adoptLiveRootSession(rootSessionSource()); },
   raiseAttentionRequest,
   attentionAuthority: () => attentionCallerAuthority(attentionCallerSources()),
@@ -8648,13 +8651,13 @@ async function lifecycleEvents(
 ): Promise<McpToolPayload> {
   const mode = text(args.mode) || "query";
   if (mode !== "query" && mode !== "digest") throw new Error('mode must be "query" or "digest"');
-  const registry = dependencies.registrySnapshot();
   const deploymentProjection = await deploymentsForProjection(control);
-  const refreshed = dependencies.refreshLifecycleJournal({
-    pipelines: dependencies.getPipelines().pipelines,
-    deliveries: Object.values(registry.heldDeliveries),
-    deployments: deploymentProjection.deployments,
-  });
+  const { deployments } = deploymentProjection;
+  const refresh = () => dependencies.refreshLifecycleJournal({
+    pipelines: [],
+    deliveries: [],
+    deployments,
+  }).appended;
   const deploymentEvidence = deploymentProjection.error
     ? {
         deploymentsError: deploymentProjection.error,
@@ -8672,14 +8675,11 @@ async function lifecycleEvents(
       maxItems: typeof args.maxItems === "number" ? args.maxItems : undefined,
       acknowledge: args.acknowledge !== false,
     };
-    return redactPayload({
-      mode,
-      journaled: refreshed.appended,
-      ...deploymentEvidence,
-      ...dependencies.pollLifecycleDigest(request),
-    });
+    const result = dependencies.readLifecycle ? await dependencies.readLifecycle({ mode, deployments, request })
+      : { journaled: refresh(), ...dependencies.pollLifecycleDigest(request) };
+    return redactPayload({ mode, ...deploymentEvidence, ...result });
   }
-  const page = dependencies.queryLifecycleEvents({
+  const query: LifecycleEventQuery = {
     project: text(args.project) || undefined,
     pipelineId: text(args.pipelineId) || undefined,
     conversationId: text(args.conversationId) || undefined,
@@ -8687,8 +8687,10 @@ async function lifecycleEvents(
     type: lifecycleEventType(args.type),
     afterSeq: typeof args.afterSeq === "number" ? args.afterSeq : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
-  });
-  return redactPayload({ mode, journaled: refreshed.appended, ...deploymentEvidence, ...page });
+  };
+  const page = dependencies.readLifecycle ? await dependencies.readLifecycle({ mode, deployments, query })
+    : { journaled: refresh(), ...dependencies.queryLifecycleEvents(query) };
+  return redactPayload({ mode, ...deploymentEvidence, ...page });
 }
 
 /**

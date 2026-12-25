@@ -7790,30 +7790,20 @@ export class AgentRegistry {
       : project(this.readOnlySnapshot());
   }
 
-  /** What the lifecycle journal still has to learn: holds it has no event for,
-      the outcome of every hold it left open, read by key, and the newest rows.
-      Work follows the holds; settled history is never enumerated. */
-  lifecycleDeliveries(journaled: JournaledDeliveries): LifecycleDelivery[] {
-    const limit = 20, holdPage = 256;
+  /** Stream only changed deliveries out of the pinned registry read. A
+   * disappeared hold still needs the indexed owner lookup below. */
+  lifecycleDeliveryChanges(previous: { identity: string; seq: number } | undefined, journaled: JournaledDeliveries,
+    visit: (value: LifecycleDelivery, indexed: boolean) => void) {
     return this.readKeyed(file => {
-      const held = new Set<string>(), unrecorded: string[] = [];
-      for (let after = ""; unrecorded.length < holdPage;) {
-        const page = registryCollectionPage(file, "heldDeliveries", after, holdPage, { field: "state", value: "held" });
-        for (const key of page) {
-          held.add(key);
-          if (!journaled.recorded(key)) unrecorded.push(key);
-        }
-        if (page.length < holdPage) break;
-        after = page.at(-1)!;
+      const changes = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore.lifecycleDeliveryChanges(previous) : null;
+      if (changes) {
+        for (const { value_json } of changes.rows) visit(normalizeHeldDelivery(JSON.parse(value_json)), true);
+      } else {
+        for (const value of Object.values(file.heldDeliveries)) visit(value, false);
       }
-      const recent = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
-        ? this.sqliteStore.recentDeliveryKeys(limit)
-        : Object.keys(file.heldDeliveries).slice(-limit);
-      const rows = new Map<string, LifecycleDelivery>();
       for (const { id, conversationId } of journaled.open) {
-        if (held.has(id)) continue;
-        const row = file.heldDeliveries[id];
-        if (row) { if (row.state !== "held") rows.set(id, row); continue; }
+        if (file.heldDeliveries[id]) continue;
         /* The operation owner keeps the outcome of a compacted row. The bounded
            selection seeks the deliveryId index of the current rows, archived
            ones included; the archive itself has none. Its limit is all the
@@ -7823,14 +7813,12 @@ export class AgentRegistry {
         ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
         const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
         const at = owner?.settledAt ?? now();
-        rows.set(id, {
+        visit({
           id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,
           state: owner?.terminalState ?? "failed", createdAt: at, assignedAt: null, deliveredAt: null, ...(owner ? {} : { lost: true }),
-        });
+        }, true);
       }
-      for (const key of [...unrecorded, ...recent]) rows.set(key, file.heldDeliveries[key]!);
-      return [...rows.values()].map(({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }) =>
-        ({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }));
+      return changes?.cursor;
     }, { skipColdKeyInitialization: true });
   }
 

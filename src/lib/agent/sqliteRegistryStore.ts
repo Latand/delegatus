@@ -141,10 +141,40 @@ const LIVENESS_PROJECTION_OBJECTS = [
   "registry_liveness_insert", "registry_liveness_update", "registry_liveness_delete",
 ] as const;
 
+/** One change position and three bits on a current delivery. Old rows
+ * need no backfill. On first edit OLD supplies the pre-upgrade state. The
+ * ordinal is independent of wall time, archive moves and log retention. */
+function installLifecycleDeliveryIndex(db: BunDatabase): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_deliveries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, row_key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL
+  )`);
+  const bit = (row: string) => `CASE COALESCE(json_extract(${row}.value_json,'$.state'),'held')
+    WHEN 'held' THEN 1 WHEN 'failed' THEN 2 WHEN 'delivered' THEN 4 ELSE 0 END`;
+  for (const action of ["INSERT", "UPDATE"]) {
+    const before = action === "UPDATE" ? bit("OLD") : "0";
+    // A requeue never puts a hold after an outcome. A failed delivery
+    // can still succeed, which advances its position exactly once.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_${action.toLowerCase()}
+      AFTER ${action} ON registry_rows WHEN NEW.collection='heldDeliveries'
+        AND ${bit("NEW")} != 0 AND ${before} != ${bit("NEW")}
+        AND (${bit("NEW")} != 1 OR ${before}=0)
+      BEGIN
+        INSERT INTO registry_lifecycle_deliveries(row_key,seen) VALUES(NEW.row_key,${before} | ${bit("NEW")})
+          ON CONFLICT(row_key) DO UPDATE SET seq=excluded.seq, seen=seen | excluded.seen
+            WHERE (seen & ${bit("NEW")})=0 AND ${bit("NEW")} != 1;
+      END`);
+  }
+  db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_delete AFTER DELETE ON registry_rows
+    WHEN OLD.collection='heldDeliveries' BEGIN
+      DELETE FROM registry_lifecycle_deliveries WHERE row_key=OLD.row_key;
+    END`);
+}
+
 /** The archive schema and the triggers installed with it, in one startup transaction. */
 function installRegistryArchiveSchema(db: BunDatabase): void {
   installRegistryArchive(db);
   installDeliveryVersions(db);
+  installLifecycleDeliveryIndex(db);
   // Older normalizers omit this field. Keep active namespace authority
   // until a current writer has proved and recorded its retirement.
   db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_update BEFORE UPDATE ON registry_rows
@@ -6676,12 +6706,22 @@ export class SqliteAgentRegistryStore {
       ORDER BY d.row_key`).all(MISSING_DELIVERY_TRANSCRIPT, ...keys);
   }
 
-  /** Seek the insertion tail independently of the held-state page. A long
-      history of settled sends must neither hide a stuck send nor be decoded. */
-  recentDeliveryKeys(limit: number): string[] {
-    return this.db.query<{ row_key: string }, [number]>(
-      "SELECT row_key FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order DESC LIMIT ?",
-    ).all(limit).map(row => row.row_key);
+  /** Pin the cursor with the values. A later commit has a larger seq,
+   * even when it edits an older delivery or the change log was pruned. */
+  lifecycleDeliveryChanges(previous?: { identity: string; seq: number }) {
+    const identity = databaseFileIdentity(this.filename);
+    if (!identity || !this.db.inTransaction) throw new Error("missing registry snapshot for lifecycle projection");
+    const seq = this.db.query<{ seq: number }, []>(
+      "SELECT seq FROM sqlite_sequence WHERE name='registry_lifecycle_deliveries'").get()?.seq ?? 0;
+    const full = !previous || previous.identity !== identity || previous.seq > seq;
+    const rows = full
+      ? this.db.query<{ value_json: string }, []>(
+        "SELECT value_json FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order").iterate()
+      : this.db.query<{ value_json: string }, [number]>(`
+        SELECT d.value_json FROM registry_lifecycle_deliveries c
+        CROSS JOIN registry_rows d ON d.collection='heldDeliveries' AND d.row_key=c.row_key
+        WHERE c.seq>? ORDER BY c.seq`).iterate(previous.seq);
+    return { cursor: { identity, seq }, rows };
   }
 
   /** One seek per filter value; limit before merging, decoding or sorting.
