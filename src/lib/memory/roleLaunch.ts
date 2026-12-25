@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import type { LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { statePath } from "@/lib/configDir";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -15,8 +14,6 @@ import { memorySelection, prepareRoleSelection, selectionCandidate, frozenSelect
 import { MEMORY_SELECTION_DEADLINE_MS, selectRoleMemory, SHADOW_BLOCK_MAX_BYTES } from "./roleSelect";
 import { stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
 import { emptySelectionEvidence } from "./roleSelectionProvider";
-
-const hashRule = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Rebuild the text-free selector only after durable seat membership proves
     adoption. A stage can use a seat role name and still retain its own clean
@@ -118,13 +115,13 @@ async function launchMemory(profile: Parameters<typeof learnedRulesForLaunchProf
     const delivery = () => {
       if (!roleMemoryEnabled() || (marker.reader === "operator" && !operatorMemoryEnabled())) return undefined;
       // Selection can take long enough for the operator to withdraw a rule.
-      // Re-read the current scoped view under delivery admission, then retain
-      // only the exact selected text that is still eligible for this launch.
+      // Revalidate ranked lines by exact text. selectedSnapshot also reserves
+      // the current always-on set, including promotions since scoring.
       const current = learnedRulesSnapshot(marker.project, marker.roleId, Infinity, marker.reader === "operator" ? "operator" : undefined);
-      const eligible = new Set(current.candidates.flatMap(scope => scope.rules.map(rule => `${rule.id}:${hashRule(rule.rule)}`)));
-      const survivingIds = new Set([...projected.rules].filter(rule => eligible.has(`${rule.id}:${rule.hash}`)).map(rule => rule.id));
+      const eligible = new Set(current.rules.map(rule => `${rule.id}:${rule.hash}`));
+      const survivingIds = new Set(projected.rules.filter(rule => eligible.has(`${rule.id}:${rule.hash}`)).map(rule => rule.id));
       const validated = selectedSnapshot(current, { ...selection, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)) }, marker.reader, maxBytes);
-      return { ...validated, reason: selection.reason, shadowIds: selection.shadowIds.filter(id => survivingIds.has(id)), evidence: selection.evidence };
+      return { ...validated, reason: selection.reason, shadowIds: selection.selector === "whole" ? [] : validated.rules.map(rule => rule.id), evidence: selection.evidence };
     };
     return start ? record(delivery) : delivery()?.block;
   }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { initializeStateCollectionsAsync, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
-import { storedLeftOutLine } from "./leftOutRules";
+import { localLeftOutLine, storedLeftOutLine } from "./leftOutRules";
 import { roleMemoryCollection, type learnedRulesSnapshot } from "./roleStore";
 import type { MemoryEngineStart } from "./deliveryLedger";
 import type { RoleMemoryRule } from "./roleTypes";
@@ -78,7 +78,7 @@ export function selectionCandidate(attempt: Attempt, snapshot: Snapshot): RoleMe
 export function selectedSnapshot(snapshot: Snapshot, selection: Pick<ShadowSelection, "selector" | "shadowIds" | "scores"> & Partial<ShadowSelection>, reader?: "operator", maxBytes = SHADOW_BLOCK_MAX_BYTES) {
   const protectedIds = alwaysOn(snapshot.candidates.flatMap(scope => [...scope.rules]));
   const scopes = snapshot.candidates.map(scope => ({ ...scope, rules: scope.rules
-    .filter(rule => selection.selector === "whole" || selection.shadowIds.includes(rule.id))
+    .filter(rule => selection.selector === "whole" || protectedIds.has(rule.id) || selection.shadowIds.includes(rule.id))
     .sort((a, b) => Number(protectedIds.has(b.id)) - Number(protectedIds.has(a.id))) }));
   const rendered = renderLearnedRulesSelection(scopes, maxBytes, { reader, engineMemoryOff: engineMemoryOff() }, protectedIds, snapshot.candidates.flatMap(scope => [...scope.rules]));
   const rules = rendered.rules.map(rule => ({ id: rule.id, hash: hash(rule.rule) }));
@@ -144,7 +144,7 @@ export function frozenSelection(candidate: RoleMemorySelection, snapshot?: Snaps
       return next < 0 ? [] : [[next, id, digest] as [number, string, string]];
     });
     const delivered = { scopes: visible.map(scope => scope.scope), entries,
-      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }, undefined, [], storedLeftOutLine(row.block)).block };
+      block: visible.length === scopes.length ? row.block : renderLearnedRulesSelection(visible, Infinity, { engineMemoryOff: engineMemoryOff() }, undefined, [], localLeftOutLine(row.block)).block };
     return { block: delivered.block, scopes: !existing && snapshot ? snapshot.scopes.filter(scope => delivered.scopes.includes(scope.scope)) : delivered.scopes.map(scope => ({ scope, revisions: [] })),
       rules: delivered.entries.map(([, id, hash]) => ({ id, hash })), entries: delivered.entries,
       reason: existing ? "frozen" : row.reason, shadowIds: row.shadowIds, removed: row.removed, evidence: row.evidence };

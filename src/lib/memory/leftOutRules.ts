@@ -6,6 +6,7 @@ import type { RoleMemoryRule } from "./roleTypes";
    that says how many more there are, what they speak of and how to read them. */
 
 const OPENING = "Left out of this block: ";
+const NOTICE = /^Left out of this block: (\d+) more active rules?(?: \(([^)]+)\))?(?:, (\d+) of them swarm rules that search does not hold)?/;
 const SUBJECTS = 5;
 export const LINE_MAX_BYTES = 400;
 /** Words nearly every instruction holds, whatever it is about. */
@@ -63,7 +64,7 @@ const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 export function leftOutLine(rules: readonly RoleMemoryRule[], scopes: readonly { scope: string }[], prior = ""): string {
   if (!rules.length) return prior;
   const left = [...new Map(rules.map(rule => [rule.id, rule])).values()];
-  const saved = /^Left out of this block: (\d+) more active rules?(?: \(([^)]+)\))?(?:, (\d+) of them swarm rules)?/.exec(prior);
+  const saved = NOTICE.exec(prior);
   const count = Number(saved?.[1] ?? 0) + left.length;
   // Rules shipped with Delegatus are not in the searched store.
   const shipped = Number(saved?.[3] ?? 0) + left.filter(rule => scopeKind(rule.scope) === "swarm").length;
@@ -79,3 +80,13 @@ export function leftOutLine(rules: readonly RoleMemoryRule[], scopes: readonly {
 
 /** The line a stored block gave, for a later rendering of the same start. */
 export const storedLeftOutLine = (block: string) => block.split("\n").find(line => line.startsWith(OPENING)) ?? "";
+
+/** Frozen subjects have no scope labels. When some omissions came from the
+ * pack, keep only the local count and search instructions on opt-out. */
+export function localLeftOutLine(block: string): string {
+  const line = storedLeftOutLine(block);
+  const saved = NOTICE.exec(line);
+  if (!saved?.[3]) return line;
+  const count = Number(saved[1]) - Number(saved[3]);
+  return count > 0 ? `${OPENING}${count} more active rule${count === 1 ? "" : "s"}${line.slice(saved[0].length)}` : "";
+}

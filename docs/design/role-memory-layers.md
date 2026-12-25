@@ -72,11 +72,18 @@ the layer and the parent; rule ids and texts are the same through both.
   main. A frozen start preserves the original notice from #5508 and rebuilds
   the original nesting from #5426 when a delivered rule is withdrawn.
   If a section placeholder grows enough to force another cut, the same
-  notice adds those omissions to its saved count.
+  notice adds those omissions to its saved count. Turning off swarm hides
+  its omissions too. Mixed notices keep the local count and search hint,
+  since the frozen subjects have no scope labels. Turning receiving back on
+  restores the saved notice.
 - `src/lib/memory/roleLaunch.ts` keeps the complete standing orders from
   main under their own limit. The learned block and any form guidance share
   the 24 000 bytes. `roleSelect.ts` runs BM25 locally for launches even when
-  a provider is configured. Historical provider selections remain readable.
+  a provider is configured. Outside a pipeline, delivery rechecks ranked
+  text and includes any principles promoted during selection. Historical
+  provider selections remain readable.
+- `src/lib/memory/curation/read.ts` reserves space for the next rule and
+  its cursor before adding parent principles to a 24 000-byte scope page.
 - `src/lib/memory/rolePanel.ts`, `src/components/roleMemory/LearnedRules.tsx`
   and its render test keep the paged reads and counts from main. Each
   level uses the target from #5426. `src/lib/memory/roleTypes.ts` and

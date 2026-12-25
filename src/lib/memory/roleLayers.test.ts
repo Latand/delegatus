@@ -1,8 +1,11 @@
-import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ruleLine } from "./roleConsolidate";
+import { ruleLine, scopeChars } from "./roleConsolidate";
+import { claimPass } from "./curation/store";
+import { readCuration } from "./curation/read";
+import { applyCuration } from "./curation/apply";
 import { confirmMemoryDelivery, deliveredRuleIds, memoryDeliveries, type MemoryDeliveryReceipt, type MemoryEngineStart } from "./deliveryLedger";
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { blockLayout, learnedRulesByteCounter, omissionNoticeBytes, renderLearnedRulesSelection } from "./roleRender";
@@ -77,6 +80,65 @@ test("a stored principle that is too long or sits in a project scope is selected
     rule(3, "machine", { layer: "practice" }), rule(4, "machine"),
   ])).toEqual(new Set());
   expect(alwaysOn([rule(5, "machine", { layer: "principle", rule: "p".repeat(200) })])).toEqual(new Set([ruleId(5)]));
+});
+
+test("parent principles leave room for every maintainer rule through the final cursor", async () => {
+  const scope = `role:${LAYERED_PROJECT}:maintainer`;
+  const parents = Array.from({ length: 14 }, (_, i) => rule(i, "machine", {
+    layer: "principle", rule: `Підтверджуй власника кожної зміни ${i} перед записом і перевіряй чинність підтвердження після повторного запуску, особливо коли наступний крок залежить від успішного виконання попереднього.`,
+  }));
+  const local = Array.from({ length: 8 }, (_, i) => rule(i + 100, scope, {
+    source: { ...source, roleId: "maintainer" }, rule: `Запис ${i}. ${"Перевіряй результат перед запуском. ".repeat(8)}`.slice(0, 265),
+  }));
+  expect(scopeChars(parents)).toBe(2_943);
+  store([...parents, ...local]);
+  const now = Date.parse(NOW);
+  const pass = claimPass({ project: LAYERED_PROJECT, repoDir: root, now })!;
+  const seen: unknown[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await readCuration(pass, scope, cursor, now);
+    if (!("rules" in page)) throw Error("expected a scope page");
+    expect(bytes(JSON.stringify(page))).toBeLessThanOrEqual(24_000);
+    expect(page.rules.length).toBeGreaterThan(0);
+    expect(page.principles.length).toBeGreaterThan(0);
+    seen.push(...page.rules.map(row => row.id));
+    expect(seen.length).toBeLessThanOrEqual(local.length);
+    expect(page.reviewComplete).toBe(page.cursor === null);
+    cursor = page.cursor ?? undefined;
+  } while (cursor);
+  expect(seen).toEqual(local.map(row => row.id));
+});
+
+test("a non-pipeline delivery includes a principle promoted after scoring and excludes a withdrawal", async () => {
+  const local = Array.from({ length: 36 }, (_, i) => rule(i, HERE, { rule: `Check ledger record ${i} `.padEnd(226, "x") }));
+  const promoted = rule(42, "machine", { rule: "Inspect every telescope before opening observatory windows." });
+  store([...local, promoted]);
+  const now = Date.parse(NOW);
+  const pass = claimPass({ project: LAYERED_PROJECT, repoDir: root, now })!;
+  const selector = await import("./roleSelect");
+  const select = selector.selectRoleMemory;
+  const stub = spyOn(selector, "selectRoleMemory").mockImplementation(async (...args) => {
+    const selection = await select(...args);
+    expect(selection.shadowIds).toEqual(local.map(row => row.id));
+    applyCuration(pass, { scopes: [{ scope: promoted.scope, revision: 1, order: [promoted.id] }],
+      layer: [{ id: promoted.id, layer: "principle" }] }, NOW, { refreshKnownValues: false });
+    deleteRule(local[0].id, NOW);
+    return selection;
+  });
+  try {
+    const profile = { learnedRules: { project: LAYERED_PROJECT, roleId: "builder" } };
+    const block = (await learnedRulesForLaunchProfile(profile, { ...attempt(), attempt: undefined }))!;
+    const ids = [...local.slice(1), promoted].map(row => row.id);
+    expect(stub).toHaveBeenCalledTimes(1);
+    expect(ruleLines(block)).toEqual(ids);
+    expect(block).toContain(promoted.rule);
+    expect(block).not.toContain(local[0].rule);
+    expect(blockLayout(block).omitted).toBe(0);
+    expect(bytes(block)).toBeLessThanOrEqual(24_000);
+    expect(memoryDeliveries()[0].delivery.rules.map(row => row.id)).toEqual(ids);
+    expect(memoryDeliveries()[0].delivery.shadowIds).toEqual(ids);
+  } finally { stub.mockRestore(); }
 });
 
 test("a rule stands under its principle from any level, and alone when the principle is not delivered", () => {
