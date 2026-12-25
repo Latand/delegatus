@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AccountContext } from "@/lib/accounts/contracts";
+import { cloudModelUsage, type CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import { claudeManagedEnvironment } from "@/lib/accounts/claude";
 import { resolveBinary } from "@/lib/agent/cli";
 import { prepareClaudeCloudTask, ClaudeTaskError, CLAUDE_TASK_REASONS, claudeTaskStep, type ClaudeTaskProvider } from "@/lib/projects/claudeCloudTasks";
@@ -53,8 +54,7 @@ export type ClaudeCloudDependencies = {
   /** Test seam; production admission queues the complete allowed project pool. */
   queueTaskPreparation?: (project: string, assertCurrent: () => void) => void;
 };
-type Access = Pick<CloudTaskAccess, "account" | "signal" | "assertCurrent">;
-type Event = { sequence: number; type: string; payload: Row };
+type Event = { sequence: number; type: string; payload: Row; at?: number };
 
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -151,6 +151,18 @@ function ownResult(events: Event[], start: number): number {
 
 /** Binds a follow-up: the receipt token appears only in the header this client generated. */
 const carriesPart = (event: Event, token: string) => event.type === "user" && (userText(event)?.slice(0, 400).includes(`token ${token},`) ?? false);
+
+/** The session's running totals, from its newest `result` that reports any: a
+ * later turn can report more than the one bound to the receipt, and a crashed
+ * one can report nothing. */
+function sessionUsage(events: Event[], now: number): CloudSessionUsage | undefined {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index]!;
+    if (event.type !== "result") continue;
+    const models = cloudModelUsage(event.payload.modelUsage);
+    if (models.length) return { at: Number.isFinite(event.at) ? event.at! : now, models };
+  }
+}
 
 const partHeader = (lead: string, nonce: string, token: string, text: string) => `${lead}, nonce ${nonce}, token ${token}, sha256 ${sha256(text)}`;
 
@@ -251,7 +263,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
         const payload = record(record(row).payload);
         const sequence = Number(record(row).sequence_num);
         if (!Number.isFinite(sequence) || typeof payload.type !== "string") continue;
-        seen.push({ sequence, type: payload.type, payload });
+        seen.push({ sequence, type: payload.type, payload, at: Date.parse(String(record(row).created_at)) });
       }
       seen.sort((left, right) => left.sequence - right.sequence);
       cursor = typeof body.next_cursor === "string" && body.next_cursor ? body.next_cursor : null;
@@ -395,13 +407,14 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       const { sessionId, token } = sessionOf(input);
       input.assertCurrent();
       const events = await eventsBack(input.account, input.signal, sessionId, found => !found.some(event => event.type === "result") || found.some(event => carriesPart(event, token)));
-      const bound = boundTurn(events, token);
-      if (bound.state === "completed") return { state: "completed", model: bound.model };
-      if (bound.state === "failed") return { state: "failed", error: bound.error, model: null };
+      const bound = boundTurn(events, token), usage = sessionUsage(events, dependencies.now());
+      const spent = usage ? { usage } : {};
+      if (bound.state === "completed") return { state: "completed", model: bound.model, ...spent };
+      if (bound.state === "failed") return { state: "failed", error: bound.error, model: null, ...spent };
       input.assertCurrent();
       const answer = await read(input.account, input.signal, `/v1/code/sessions/${encodeURIComponent(sessionId)}`);
       const session = record(answer.response_shape ?? answer);
-      if (TERMINAL_STATUSES.has(String(session.status).toLowerCase())) return { state: "failed", error: `Claude Cloud session ended as ${String(session.status)} before its result`, model: null };
+      if (TERMINAL_STATUSES.has(String(session.status).toLowerCase())) return { state: "failed", error: `Claude Cloud session ended as ${String(session.status)} before its result`, model: null, ...spent };
       return { state: "pending", model: null };
     },
     readFinalMessage: async input => {
@@ -507,10 +520,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     return receipt();
   }
 
-  async function boundFinal(input: Access & CloudTaskAccess) {
+  async function boundFinal(input: CloudTaskAccess) {
     const { sessionId, token } = sessionOf(input);
     input.assertCurrent();
     const events = await eventsBack(input.account, input.signal, sessionId, found => found.some(event => carriesPart(event, token)));
+    // A turn can have ended since the poll, so its totals can be larger.
+    const usage = sessionUsage(events, dependencies.now());
+    if (usage) input.onUsage?.(usage);
     const bound = boundTurn(events, token);
     if (bound.state !== "completed") throw new HostedCloudError("Claude Cloud final message is not bound to the last input part", "invalid");
     return bound;

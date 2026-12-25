@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
-import { CodexPinnedProtocol, installedCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
+import { CodexPinnedProtocol, probeCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
 import { paidCredits } from "./creditGuard";
 
 import {
@@ -48,7 +48,7 @@ export interface CodexAppServerOptions {
   shutdownGraceMs?: number;
   maxStdoutBufferBytes?: number;
   signalProcess?: ProcessSignal;
-  readProtocolVersion?: typeof installedCodexVersion;
+  readProtocolVersion?: (binary: string, env: NodeJS.ProcessEnv) => string | Promise<string>;
   /** Schema generation for an unpinned executable's additive admission. */
   generateProtocolSchemas?: CodexSchemaGenerator;
   /** Thread migration and voice declare the methods and fields they need.
@@ -211,6 +211,12 @@ function requiredString(value: Record<string, unknown>, key: string, method: str
   return value[key] as string;
 }
 
+/** `YYYY-MM-DD` of a day that exists: `Date` rolls the 31st of a short month into the next one. */
+function isCalendarDate(value: string): boolean {
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(value) ? Date.parse(`${value}T00:00:00Z`) : NaN;
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value;
+}
+
 function optionalWindow(value: unknown, method: string): AppServerRateLimitWindow | null {
   if (value === null || value === undefined) return null;
   if (!isRecord(value) || typeof value.usedPercent !== "number" || !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100) throw protocolError(`${method} response has an invalid rate-limit window`);
@@ -309,7 +315,7 @@ export class CodexAppServerClient {
 
   private static async startWithCliGuard(options: CodexAppServerOptions): Promise<CodexAppServerClient> {
     const binary = options.launchBinary ?? codexAccountBinary();
-    const protocol = await resolveCodexProtocol((options.readProtocolVersion ?? installedCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
+    const protocol = await resolveCodexProtocol(await (options.readProtocolVersion ?? probeCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
     const capabilities = options.protocolProfile === "thread-control"
       ? protocol.initializeCapabilities(["thread/fork", "thread/resume", "thread/read", "thread/name/set", "thread/goal/set"], [{ method: "thread/resume", field: "path" }])
       : options.protocolProfile === "voice"
@@ -411,6 +417,26 @@ export class CodexAppServerClient {
       ...(typeof snapshot.rateLimitReachedType === "string" || snapshot.rateLimitReachedType === null
         ? { limitReached: typeof snapshot.rateLimitReachedType === "string" && snapshot.rateLimitReachedType.length > 0 } : {}),
     };
+  }
+
+  /** The account's own token totals per UTC day (`account/usage/read` without
+      a thread id). It starts no turn. Null when the backend sent no daily
+      figures, which is not the same as no usage. */
+  async readDailyUsage(): Promise<Map<string, number> | null> {
+    const response = await this.request("account/usage/read");
+    if (!isRecord(response) || !isRecord(response.summary)) throw protocolError("account/usage/read response is malformed");
+    const buckets = response.dailyUsageBuckets;
+    if (buckets === null || buckets === undefined) return null;
+    if (!Array.isArray(buckets)) throw protocolError("account/usage/read response has invalid daily buckets");
+    const days = new Map<string, number>();
+    for (const bucket of buckets) {
+      if (!isRecord(bucket) || typeof bucket.startDate !== "string" || !isCalendarDate(bucket.startDate)
+        || typeof bucket.tokens !== "number" || !Number.isSafeInteger(bucket.tokens) || bucket.tokens < 0) {
+        throw protocolError("account/usage/read response has an invalid daily bucket");
+      }
+      days.set(bucket.startDate, (days.get(bucket.startDate) ?? 0) + bucket.tokens);
+    }
+    return days;
   }
 
   /** Redeems one usage-limit reset credit (issue #1373) — the spend the Codex

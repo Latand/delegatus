@@ -37,6 +37,8 @@ import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelecte
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
 import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { recordCloudSessionUsage } from "@/lib/activity/cloudUsage";
+import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
@@ -12169,7 +12171,19 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       } else {
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
           environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
+        // The session has spent these whatever this job decides next.
+        const spent = async (usage: CloudSessionUsage | undefined) => {
+          if (usage) await recordCloudSessionUsage({ pipeline, stageId: stage.id, role: attempt.effectiveRole.roleId ?? "agent",
+            accountId: account.accountId, sessionId: access.taskId }, usage, unixMs(ports.now()));
+        };
+        /* The final message and diff reads see the session again, possibly after a later turn. */
+        const readCounted = async <T>(read: (counted: CloudTaskAccess) => Promise<T>): Promise<T> => {
+          let usage: CloudSessionUsage | undefined;
+          try { return await boundedCloudCall(() => { assertCurrent(); return read({ ...access, onUsage: seen => { usage = seen; } }); }, abort.signal); }
+          finally { await spent(usage); }
+        };
         const observed = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.poll(access); }, abort.signal));
+        await spent(observed.usage);
         assertCurrent();
         if (runtime === "codex-cloud") cloud.observed = { state: observed.state, at: ports.now() };
         cloud.model = observed.model ?? cloud.model;
@@ -12206,7 +12220,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           const held = cloud.result;
           let final: Awaited<ReturnType<CloudStageClient["readFinalMessage"]>> | undefined;
           if (!held) {
-            final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
+            final = await performanceSpans.wait("controller.job-wait", () => readCounted(counted => client.readFinalMessage(counted)));
             assertCurrent();
             cloud.model = final.model;
             if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
@@ -12232,7 +12246,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
               throw new Error(`Codex Cloud task ${cloud.taskId}: incomplete provider record, reconcile the changes manually. ${cloud.save?.ended ?? ""}`);
             }
             if (saves) throw unsavedCloudDiff(cloud.taskId!, unsaved);
-            const patch = await boundedCloudCall(() => { assertCurrent(); return client.readDiff(access); }, abort.signal);
+            const patch = await readCounted(counted => client.readDiff(counted));
             assertCurrent();
             cloud.patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), patch, cloud.headSha,
               pipeline.worktreeDir, execute, assertCurrent, label);
