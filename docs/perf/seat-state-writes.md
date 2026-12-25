@@ -29,14 +29,18 @@ Counted on production by reading the change log of each collection (its last
    memory and written in one transaction before the check decides anything from
    them (`openPass` and `commitPass` in
    `src/lib/monitor/seatTickAccounting.ts`). A check commits earlier once a
-   move has waited a second or the pass holds 1,024 rows. So a check cut by its
+   move has waited a second or the pass holds 256 rows. So a check cut by its
    deadline, or a stopped process, repeats only that much reading, and a long
-   catch-up still fits the store's 4,096 operations per transaction.
-2. **Another writer is never overwritten.** The commit compares the queue's
-   sequence number and every row it replaces with what the check first read. If
-   either moved, nothing of the pass is written and the check reports that its
-   ledgers are still to be read. The wake state is taken from the stored row,
-   never from memory.
+   catch-up lets the other writers of the database in between its commits. One
+   child's outcomes, its cursor and its place in the queue are never split.
+2. **Another writer is never overwritten.** A pass notes the project's revision
+   before it reads anything, and every writer moves that revision in the
+   transaction that changes any row of the project. If it moved by the commit,
+   nothing of the pass is written, whether the other writer polled a child,
+   landed a wake or added a row the pass had found absent. The check then stops
+   its visits, because the tickets it read may since belong to other children,
+   and reports that its ledgers are still to be read. A ticket is moved or
+   dropped only while the stored one still names the same child.
 3. **A write that changes nothing is skipped.** A project write is compared,
    inside its transaction, with the row that transaction read. A seat-channel
    row is compared with the stored row, revision included.
@@ -50,36 +54,44 @@ all of them.
 Measured on 2026-12-25 on a test machine, on generated data only: a 3.3 GB
 state database, 60 children, a 395 KB project row and one stuck seat-channel
 message. Base and change ran in the same job in the order base, change, change,
-base, base, change. Each run made 10 checks, with 3, 5, 5, 5 and 24 ledgers
-moved in turn (production: 5 at the median, 37 at the 90th percentile), and 20
-channel passes. Both sides recorded the same 76 outcomes.
+base, base, change. Each run made 40 checks, with 3, 5, 5, 5 and 24 ledgers
+moved in turn (production: 5 at the median, 37 at the 90th percentile), and 60
+channel passes. All six runs recorded the same 327 outcomes.
 
 | | Base, three runs | Change, three runs | Medians |
 |---|---|---|---|
-| Commits per seat check | 14.6, 14.6, 14.6 | 5, 5, 5 | −66 % |
-| Time in seat accounting per check, ms | 115, 179, 174 | 116, 98, 118 | 174 → 116 |
-| Written per seat check, KB | 302, 366, 346 | 146, 149, 183 | 346 → 149 |
+| Commits per seat check | 15.2, 15.2, 15.2 | 5, 5, 5 | −67 % |
+| Time in seat accounting per check, ms | 80, 85, 75 | 48, 51, 51 | 80 → 51 |
+| Writer lock held per check, ms | 71, 76, 67 | 37, 39, 39 | 71 → 39 |
+| Longest single hold of the writer lock, ms | 17, 19, 13 | 19, 18, 19 | 17 → 19 |
+| Written per seat check, KB | 434, 393, 423 | 203, 206, 205 | 423 → 205 |
 | Commits per channel pass | 2, 2, 2 | 0, 0, 0 | none left |
-| One channel pass, ms | 62, 84, 79 | 75, 44, 65 | 79 → 65 |
-| Written per channel pass, KB | 137, 137, 137 | 0, 0, 0 | none left |
+| One channel pass, ms | 35, 39, 32 | 16, 19, 20 | 35 → 19 |
+| Written per channel pass, KB | 138, 138, 138 | 0, 0, 0 | none left |
 
-The machine was shared, so the times are noisy: the first pair shows no gain.
-The commit counts do not vary. A second job with a smaller database (1.7 GB)
-split the time by call, twice on each side. The time per check went from 96 and
-92 ms to 73 and 78 ms. Recording one poll fell from 4.8 ms to 0.2 ms, and the
-one commit that replaces them took 21 ms. What remains is mostly the wake
-writes and reads of the large project row, which this change does not touch.
+A second load asks how long other writers wait during a catch-up: 20 children
+with 26 new turns each, read in one pass. The table gives the longest time one
+transaction held the writer lock, in milliseconds. Every run recorded all 520
+outcomes. The median is 1.1 times the base.
+
+| | Base, three runs | Change, three runs | Medians |
+|---|---|---|---|
+| Longest hold | 28, 28, 28 | 32, 28, 34 | 28 → 32 |
+| All holds together | 329, 298, 339 | 116, 104, 129 | 329 → 116 |
+
+What remains is mostly the wake writes and reads of the large project row,
+which this change does not touch.
 
 At the production rates above these figures give the following. This is
-arithmetic, not a measurement on production. It assumes 0.096 checks a second
-(1.4 commits at 14.6 a check) and 0.33 channel passes a second.
+arithmetic, not a measurement on production. It assumes 0.092 checks a second
+(1.4 commits at 15.2 a check) and 0.33 channel passes a second.
 
 | Seat tick, seat channel and run journal | Before | After |
 |---|---|---|
-| Commits a second | 2.15 | 0.58 |
-| Main thread, seat accounting | 1.7 % | 1.1 % |
-| Main thread, channel passes | 2.6 % | 2.1 % |
-| Written an hour, without the run journal | 274 MB | 50 MB |
+| Commits a second | 2.15 | 0.56 |
+| Main thread, seat accounting | 0.7 % | 0.5 % |
+| Main thread, channel passes | 1.2 % | 0.6 % |
+| Written an hour, without the run journal | 296 MB | 66 MB |
 
 A channel pass is timed from start to end, so its share is an upper bound.
 Production waits longer for its disk than the test machine did, and each of the

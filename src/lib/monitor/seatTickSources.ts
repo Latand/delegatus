@@ -2805,15 +2805,18 @@ async function childWork(
   };
   /* The queue moves of this check are written together: once the polls are
      done, once more for what the ready page moved, and earlier only when the
-     pass is due by its age or its size. A pass another controller overtook is
-     dropped whole and the check says its ledgers are still to be read. */
+     pass is due by its age or its size. A pass another writer overtook is
+     dropped whole. The tickets and children read from it are void with it, so
+     the visits end there and the check says its ledgers are still to be read. */
   queues.openPass();
+  let overtaken = false;
   const commitPass = async (when: "now" | "due" = "now") => {
     // Asked before every visit, so outside the port that times each call.
-    if (when === "due" ? !queues.passDue() : queues.passAge() === null) return;
+    if (when === "due" && !queues.passDue()) return;
     try { await seatTickMutation("children", () => accounting.commitPass()); }
     catch (error) {
       if (!(error instanceof SeatTickPassConflictError)) throw error;
+      overtaken = true;
       gaps.add("ledger-pending");
     }
   };
@@ -2976,6 +2979,7 @@ async function childWork(
     for (const ticket of running) {
       await yieldToRuntime();
       await commitPass("due");
+      if (overtaken) break;
       if (ticket.kind !== "running") continue;
       const child = accounting.get(ticket.target);
       if (!child || child.kind !== "child") throw new Error("missing running child");
@@ -3002,11 +3006,12 @@ async function childWork(
       children.push(input);
       observedRunning.add(child.key);
     }
-    await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
+    if (!overtaken) await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
     let unvisited = catchingUp ? accounting.page("poll", POLL_VISITS + 1).length : 0;
-    for (const ticket of accounting.pollPage(POLL_VISITS)) {
+    for (const ticket of overtaken ? [] : accounting.pollPage(POLL_VISITS)) {
       await yieldToRuntime();
       await commitPass("due");
+      if (overtaken) break;
       if (bytesLeft <= 0) break;
       if (ticket.kind !== "poll") throw new Error("invalid poll ticket");
       let child = accounting.get(ticket.target);
@@ -3029,7 +3034,7 @@ async function childWork(
         observedRunning.add(child.key);
       }
     }
-    await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
+    if (!overtaken) await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
     // An outcome is on disk before the decision below can name it.
     await commitPass();
     // One page of the persisted ready queue. Deliveries acknowledge its exact

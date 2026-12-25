@@ -47,21 +47,24 @@ type Transaction = Pick<Parameters<Parameters<SqliteStateCollection<AccountingRo
     part of it, so a queue move can never carry a stale wake over a newer one. */
 type QueueRow = Pick<AccountingProject, "sequence" | "ownerScan"> & { readonly revision: number };
 /** One check's queue moves, held in memory until {@link SeatTickAccounting.commitPass}.
-    `base` is the stored row as this pass first saw it, `value` what it becomes. */
-type QueuePass = { opened: QueueRow; queue: QueueRow; rows: Map<string, { base: string | null; value: AccountingRow | null }>; since: number | null };
-/** Another controller moved the same queues while a pass was open. Nothing of
-    the pass was written; the queues are as that controller left them. */
+    `queue.revision` is the project's revision from before the pass read
+    anything, `base` a stored row as read when it was first moved, `value` what
+    it becomes. */
+type QueuePass = { queue: QueueRow; rows: Map<string, { base: string | null; value: AccountingRow | null }>; since: number | null };
+/** Another writer changed this project while a pass was open. Nothing of the
+    pass was written, and every ticket and row it handed out may name what no
+    longer exists: a caller drops them and reads again. */
 export class SeatTickPassConflictError extends Error {
-  constructor() { super("seat tick queues moved during this pass"); this.name = "SeatTickPassConflictError"; }
+  constructor() { super("seat tick rows changed during this pass"); this.name = "SeatTickPassConflictError"; }
 }
 /** How long a pass may hold a move before the check commits it, so a check cut
     by its deadline or a stopped process repeats at most this much work. */
 export const PASS_HOLD_MS = 1000;
-/** How many rows a pass may hold before the check commits it. The commit reads
-    and writes each one within the 4,096 operations of a patch, and the visit
-    that crosses this line may still add a full ledger page: 256 outcomes with
-    their tickets. */
-export const PASS_ROWS = 1024;
+/** How many rows a pass may hold before the check commits it. The commit keeps
+    every other writer of the database waiting for as long as it writes them.
+    An ordinary check stays below this line; the visit that crosses it is not
+    split and may add a full ledger page: 256 outcomes with their tickets. */
+export const PASS_ROWS = 256;
 /** How a prepared attempt ends (#1465). `landed` acknowledges what it named
     and stamps the wake; `unsent` is proven non-delivery and releases it with
     no stamp, so the next check may raise it again. Nothing else ends one. */
@@ -300,12 +303,25 @@ export class SeatTickAccounting {
     collections.set(filename, { identity: databaseIdentity(filename), collection: this.collection });
   }
   private base(kind: string, id = ""): Base { return { key: key(kind, this.project, id), project: this.project, schemaVersion: 1 }; }
+  /** Note the project's revision before the first read of a pass. Every writer
+      moves it in the transaction that changes any row of the project, so an
+      unmoved one at the commit proves that all the pass read still stands,
+      rows it found absent included. */
+  private open(): QueuePass {
+    if (this.pass) return this.pass;
+    const row = this.collection.get(key("project", this.project));
+    if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
+    const { sequence, ownerScan, revision } = row;
+    return this.pass = { queue: { sequence, ownerScan, revision }, rows: new Map(), since: null };
+  }
   get(id: string): AccountingRow | null {
+    if (this.passes) this.open();
     const held = this.pass?.rows.get(id);
     return held ? structuredClone(held.value) : this.collection.get(id);
   }
   /** Ordered rows of a key range as this pass left them. */
   private range(after: string, through: string, limit: number): AccountingRow[] {
+    if (this.passes) this.open();
     const held = [...this.pass?.rows ?? []].filter(([id]) => id > after && id <= through);
     if (!held.length) return this.collection.keyRange(after, through, limit);
     // Only a held deletion can shorten the stored page; the store refuses one over 512 rows.
@@ -339,6 +355,13 @@ export class SeatTickAccounting {
     tx.put(ticket);
     return ticket.key;
   }
+  /** Whether the ticket stands and is still this target's. A key alone does not
+      say so: a pass that was refused handed out keys another writer has since
+      given to other rows. */
+  private holds(tx: Transaction, kind: Ticket["kind"], ticketKey: string | null, target: string): boolean {
+    const ticket = ticketKey ? tx.get(ticketKey) : null;
+    return ticket?.kind === kind && ticket.target === target;
+  }
   private atHead(ticketKey: string, kind: Ticket["kind"]): boolean {
     return ticketKey.startsWith(key(kind, this.project, "!"));
   }
@@ -354,6 +377,7 @@ export class SeatTickAccounting {
   }
   private mutate<R>(operation: (tx: Transaction, project: AccountingProject) => R): R {
     if (this.pass && this.pass.since !== null) throw new Error("commit the open queue pass before another accounting write");
+    this.pass = null;
     return this.collection.boundedPatch(4096, (stored) => {
       const row = stored.get(key("project", this.project));
       if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
@@ -397,11 +421,10 @@ export class SeatTickAccounting {
   /**
    * Write the held moves in one transaction, or refuse them whole.
    *
-   * Every ticket takes a sequence number and every poll moves a ticket, so an
-   * unmoved sequence and unmoved rows under the ones written here prove no
-   * other controller touched these queues since they were read. The wake state
-   * is taken from the row as it stands now, never from the pass. A busy
-   * database leaves the pass in place for the caller's retry.
+   * They are refused when the project moved past the revision the pass opened
+   * on ({@link open}). That one comparison is all this transaction reads: other
+   * writers of the database wait while it is open. A busy database leaves the
+   * pass in place for the caller's retry.
    */
   commitPass(): void {
     const pass = this.pass;
@@ -409,12 +432,7 @@ export class SeatTickAccounting {
     if (pass.since !== null) this.collection.boundedPatch(4096, (tx) => {
       const row = tx.get(key("project", this.project));
       if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
-      const conflict = () => { this.pass = null; return new SeatTickPassConflictError(); };
-      if (row.sequence !== pass.opened.sequence || JSON.stringify(row.ownerScan) !== JSON.stringify(pass.opened.ownerScan)) throw conflict();
-      for (const [id, { base }] of pass.rows) {
-        const current = tx.get(id);
-        if ((current ? JSON.stringify(current) : null) !== base) throw conflict();
-      }
+      if (row.revision !== pass.queue.revision) { this.pass = null; throw new SeatTickPassConflictError(); }
       for (const [id, { base, value }] of pass.rows) {
         if (value) { if (JSON.stringify(value) !== base) tx.put(value); }
         else if (base !== null) tx.delete(id);
@@ -427,13 +445,7 @@ export class SeatTickAccounting {
   /** A move of the queues: held while a pass is open, written at once otherwise. */
   private queue<R>(operation: (tx: Transaction, project: QueueRow) => R): R {
     if (!this.passes) return this.mutate(operation);
-    if (!this.pass) {
-      const row = this.row();
-      if (!row) throw new Error("accounting migration has not completed");
-      const { sequence, ownerScan, revision } = row;
-      this.pass = { opened: { sequence, ownerScan, revision }, queue: { sequence, ownerScan, revision }, rows: new Map(), since: null };
-    }
-    const pass = this.pass;
+    const pass = this.open();
     // An operation that throws leaves the pass as it was before it.
     const staged = new Map<string, { base: string | null; value: AccountingRow | null }>();
     const queue = { ...pass.queue };
@@ -624,7 +636,7 @@ export class SeatTickAccounting {
       child before it. A turn another controller already took is skipped. */
   discovery(owner: AccountingOwner, children: readonly { child: AccountingChild; position?: TicketPosition }[]): void {
     this.queue((tx, row) => {
-      if (!tx.get(owner.pollKey)) return;
+      if (!this.holds(tx, "owner-poll", owner.pollKey, owner.key)) return;
       for (const { child, position } of children) {
         const existing = tx.get(child.key);
         if (existing) {
@@ -672,7 +684,7 @@ export class SeatTickAccounting {
       controller already recorded is skipped. */
   ingest(child: AccountingChild, source: AccountingSource | null, outcomes: LedgerOutcome[], failure: boolean | "launch-unmaterialized" | "host-gone-no-transcript" = false, position: TicketPosition = "tail"): void {
     this.queue((tx, row) => {
-      if (!child.pollKey || !tx.get(child.pollKey)) return;
+      if (!this.holds(tx, "poll", child.pollKey, child.key)) return;
       if (source?.cursor.identity && source.legacyBoundary?.identity !== source.cursor.identity) {
         source.legacyBoundary = { identity: source.cursor.identity, bytes: source.cursor.initialSize };
       }
@@ -709,7 +721,7 @@ export class SeatTickAccounting {
   promote(child: AccountingChild): void {
     if (!child.pollKey || this.atHead(child.pollKey, "poll")) return;
     this.queue((tx, row) => {
-      if (!tx.get(child.pollKey!)) return;
+      if (!this.holds(tx, "poll", child.pollKey, child.key)) return;
       tx.delete(child.pollKey!);
       child.pollKey = this.ticket(tx, row, "poll", child.key, "head");
       tx.put(child);
@@ -722,16 +734,23 @@ export class SeatTickAccounting {
     this.queue((tx, row) => {
       for (const child of children) {
         const current = tx.get(child.key);
-        if (current?.kind !== "child" || !child.pollKey || current.pollKey !== child.pollKey || !tx.get(child.pollKey)) continue;
+        if (current?.kind !== "child" || !child.pollKey || current.pollKey !== child.pollKey || !this.holds(tx, "poll", child.pollKey, child.key)) continue;
         tx.delete(child.pollKey);
         tx.put({ ...current, pollKey: this.ticket(tx, row, "poll", child.key) });
       }
     });
   }
-  /** Remove a ticket its target no longer claims, so a stale one cannot be
-      re-queued for ever beside the ticket the row does claim. */
+  /** Remove a poll ticket its target no longer claims, so a stale one cannot
+      be re-queued for ever beside the ticket the row does claim. The stored
+      ticket and target decide, not the caller's copy: a claimed ticket stays. */
   drop(ticket: AccountingRow): void {
-    this.queue((tx) => { if (tx.get(ticket.key)) tx.delete(ticket.key); });
+    if (ticket.kind !== "poll" && ticket.kind !== "owner-poll") throw new Error("invalid poll ticket");
+    this.queue((tx) => {
+      if (!this.holds(tx, ticket.kind, ticket.key, ticket.target)) return;
+      const target = tx.get(ticket.target);
+      if ((target?.kind === "child" || target?.kind === "owner") && target.pollKey === ticket.key) return;
+      tx.delete(ticket.key);
+    });
   }
   /** Move observed running tickets to the tail of their queue, so the next
       check observes the children behind them. A ticket its child no longer
@@ -740,7 +759,7 @@ export class SeatTickAccounting {
     if (tickets.length === 0) return;
     this.queue((tx, row) => {
       for (const ticket of tickets) {
-        if (ticket.kind !== "running" || !tx.get(ticket.key)) continue;
+        if (ticket.kind !== "running" || !this.holds(tx, "running", ticket.key, ticket.target)) continue;
         tx.delete(ticket.key);
         const child = tx.get(ticket.target);
         if (!child || child.kind !== "child" || child.runningKey !== ticket.key) continue;
