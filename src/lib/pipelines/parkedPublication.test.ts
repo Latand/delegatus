@@ -1376,10 +1376,15 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     LLV_DOCKER_NSENTER_SHIMS: "1" });
   // Viewer controls are removed while the container's host-user lookup shim
   // remains available to the isolated native-tool admission path.
-  const { BUN_INSTALL_CACHE_DIR, UV_CACHE_DIR, GOMODCACHE, LLV_DOCKER_NSENTER_SHIMS, ...removed } = env;
+  const { BUN_INSTALL_CACHE_DIR, UV_CACHE_DIR, PIP_CACHE_DIR, GOMODCACHE, GOCACHE, GOTOOLCHAIN, LLV_DOCKER_NSENTER_SHIMS, ...removed } = env;
   expect(BUN_INSTALL_CACHE_DIR).toBe(path.join("/sandbox/home", ".bun", "install", "cache"));
   expect(UV_CACHE_DIR).toBe(path.join("/sandbox/home", ".cache", "uv"));
+  // pip and Go keep their caches under Library on macOS.
+  const caches = path.join("/sandbox/home", ...(process.platform === "darwin" ? ["Library", "Caches"] : [".cache"]));
+  expect(PIP_CACHE_DIR).toBe(path.join(caches, "pip"));
   expect(GOMODCACHE).toBe(path.join("/sandbox/home", "go", "pkg", "mod"));
+  expect(GOCACHE).toBe(path.join(caches, "go-build"));
+  expect(GOTOOLCHAIN).toBe("auto");
   expect(LLV_DOCKER_NSENTER_SHIMS).toBe("1");
   expect(Object.values(removed).every(value => value === undefined)).toBe(true);
   expect(Object.keys(removed).sort()).toEqual(["DELEGATUS_DEBUG", "LLV_LANG", "LLV_LAUNCHER_CHECKOUT", "LLV_LAUNCHER_REEXEC", "LLV_SKIP_HOOKS", "LLV_STATE_OWNER", "LLV_TOKEN", "NEXT_RUNTIME", "NODE_ENV"]);
