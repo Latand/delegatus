@@ -82,6 +82,8 @@ for (const engine of ["codex", "claude"] as const) {
       } });
       h.ports.stageHostResident = ports.stageHostResident;
       h.ports.stopStageAgent = ports.stopStageAgent;
+      // The registry proves the exit of the host this pause ends.
+      h.ports.pausedStageHostExit = () => ({ detail: "stage host exit confirmed on resume; signal SIGKILL", custodyClear: true });
       h.ports.conversationAgentActive = async () => { sequence.push("runtime-read"); return true; };
       h.ports.invalidateProviderContinuation = async () => { sequence.push("withdraw"); };
       const target = { stageId: "build", attempt: 1, launchId, conversationId, agentPath: artifactPath, paneId: null };
@@ -96,7 +98,7 @@ for (const engine of ["codex", "claude"] as const) {
       expect(processIdentityMayRun(tool)).toBeTrue();
       const paused = await patchPipeline(lane.id, { action: "pause" }, h.ports);
       expect(paused.pipeline?.stateDetail).toContain("host stopped");
-      expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension?.stoppedAt).toBeDefined();
+      expect(paused.pipeline?.runs[0]!.attempts[0]!.suspension).toMatchObject({ hostResident: true, stoppedAt: expect.any(String) });
       expect(sequence).toEqual(["terminate", "scope", "withdraw"]);
       expect(processIdentityMayRun(identity)).toBeFalse();
       expect(processIdentityMayRun(tool)).toBeFalse();
