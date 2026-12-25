@@ -11758,17 +11758,29 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
   }, async () => controllerPipelineVersionNow(id), "cloud-export");
 }
 
-/** A busy task store never stops the pass; the next one applies the rule. */
-async function syncCloudStageTasks(pipeline: Pipeline): Promise<boolean> {
-  const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
-  if (!attempt) return false;
-  try {
-    return await syncCloudTaskStart(pipeline, pipeline.cursor!.stageId, attempt, taskNoteAuthority.get(pipeline));
-  } catch (error) {
-    if (error instanceof StateSnapshotChangedError) throw error;
-    console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
-    return false;
+/** Applies the task rule to the cloud attempt at the cursor and to those the
+ * lane has left: a close, a skip or a retry can move the cursor before a start
+ * that never ran is taken back. A busy task store never stops the pass: the
+ * attempt stays `owed`, and the tick asked for here keeps the lane in the walk. */
+async function syncCloudStageTasks(pipeline: Pipeline, ports: PipelinePorts, runs = controllerRuns(pipeline)): Promise<{ changed: boolean; owed: boolean }> {
+  const stageId = pipeline.cursor?.stageId;
+  const current = stageId ? currentAttempt(pipeline, stageId) : null;
+  const attempts = runs.flatMap(run => run.attempts.map(attempt => ({ stageId: run.stageId, attempt })));
+  // An attempt created during this pass is not in its window yet.
+  if (current && !attempts.some(item => item.attempt === current)) attempts.push({ stageId: stageId!, attempt: current });
+  const result = { changed: false, owed: false };
+  for (const item of attempts) {
+    try {
+      result.changed = await syncCloudTaskStart(pipeline, item.stageId, item.attempt, item.attempt === current, taskNoteAuthority.get(pipeline)) || result.changed;
+    } catch (error) {
+      if (error instanceof StateSnapshotChangedError) throw error;
+      console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
+      result.owed = true;
+      ports.scheduleTick?.(1_000);
+      break; // The next attempt would wait for the same store.
+    }
   }
+  return result;
 }
 
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
@@ -11980,7 +11992,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
            now, as a launch's do. A refused write is left to the next pass. */
         await withControllerPipelineScope([id], () => withAllPipelineControllerMutation(async (lanes, persist) => {
           const lane = lanes.find(item => item.id === id);
-          if (lane && await syncCloudStageTasks(lane)) await persist([lane]);
+          if (lane && (await syncCloudStageTasks(lane, ports)).changed) await persist([lane]);
         }, undefined, true)).catch(error => console.warn("[pipelines] cloud stage start not recorded on the lane", id, error));
         const head = await currentPipelineBranchHead(pipeline, execute);
         let remote = await currentPipelineRemoteBranchHead(pipeline, execute);
@@ -16886,7 +16898,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         // The delivery request owns this boundary until its durable outcome.
         // A comparison must not finish locally while takeover is pending.
         if (pipeline.remoteAction?.state === "pending" && pipeline.remoteAction.action === "takeover") return;
-        if (await syncCloudStageTasks(pipeline)) {
+        if ((await syncCloudStageTasks(pipeline, lanePorts)).changed) {
           changed = true;
           await persistPipeline();
         }
@@ -18786,7 +18798,10 @@ async function drainPipelineCloses(ports: PipelinePorts): Promise<void> {
         report.pending = report.pending.filter(item => item !== target);
         await checkpoint(candidate);
       }
-      if (report.pending.length || report.pendingContinuations?.length) {
+      // A settled close leaves the controller schedule, so it first gives back the
+      // tasks of every cloud submission that proved it never started.
+      const { owed } = await syncCloudStageTasks(claimed, ports, claimed.runs);
+      if (owed || report.pending.length || report.pendingContinuations?.length) {
         plan.phase = "pending";
         delete plan.owner;
         await checkpoint();

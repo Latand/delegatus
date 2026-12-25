@@ -6,6 +6,8 @@ import { admitReservedLaunch, settleFailedLaunch } from "@/lib/tasks/launchMembe
 import { mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
+import { settlePipelineControllerJobs } from "./controllerJobs";
+import { tickPipelinesController } from "./controllerPass";
 import { attempt, fixture, lane, provisionBeforeDispatch, stage, step, submitted } from "./engine.cloud.fixture";
 import type { PipelineStageInput } from "./types";
 
@@ -44,6 +46,27 @@ async function passes(h: Harness, count = 3) {
 async function passUntil(h: Harness, done: () => boolean) {
   for (let i = 0; i < 8 && !done(); i++) await passes(h, 1);
   expect(done()).toBe(true);
+}
+
+/** The same passes through the scheduled controller, which reads only the lanes
+    its durable schedule selects. */
+async function scheduledPasses(h: Harness, count = 3) {
+  h.ports.scheduleTick ??= () => {}; // The shipped ports have one; the pass reads a call as a retry.
+  for (let i = 0; i < count; i++) {
+    h.advanceWallClock!(60_000);
+    await tickPipelinesController([], h.ports);
+    await settlePipelineControllerJobs();
+  }
+}
+const controllers = { "every-lane pass": passes, "scheduled controller": scheduledPasses } as const;
+const controllerNames = [["every-lane pass"], ["scheduled controller"]] as const;
+
+/** Drives the lane to the wait after an outage that proved nothing started. */
+async function waitingForRetry(h: Harness, client: Awaited<ReturnType<typeof fixture>>["client"]) {
+  client.submit = async () => { throw new CloudSubmissionNotStartedError("the provider is unavailable", "unavailable"); };
+  await passUntil(h, () => attempt()?.cloud?.failures === 1);
+  expect(attempt().cloud).toMatchObject({ phase: "reserved", submissionUnresolved: false });
+  expect(task("task-a").status).toBe("assigned");
 }
 
 function edit(id: string, input: Parameters<typeof patchTask>[2], at: string) {
@@ -89,6 +112,22 @@ async function collidingAfterTaskMoves(run: () => Promise<void>, limit = Infinit
   };
   try { await run(); } finally { leasePort.acquireLease = acquireLease; }
   return collisions;
+}
+
+/** Every status write is refused while `run` works, as after a lock wait that ran
+    out. A task's own note still saves, so the lane itself can park. */
+type TaskStorePort = { options: { collection: string }; patchSync(...args: unknown[]): unknown };
+const taskStorePort = SqliteStateCollection.prototype as unknown as TaskStorePort;
+const patchSync = taskStorePort.patchSync;
+async function withoutTaskStore(run: () => Promise<void>): Promise<number> {
+  let refused = 0;
+  taskStorePort.patchSync = function (this: TaskStorePort, ...args) {
+    if (this.options.collection !== "tasks") return patchSync.apply(this, args);
+    refused++;
+    throw new Error("the fixture holds the task store");
+  };
+  try { await run(); } finally { taskStorePort.patchSync = patchSync; }
+  return refused;
 }
 
 /** The harness spawn is a fake; this adds the launch admission the registry runs
@@ -403,4 +442,88 @@ test.each(["inbox", "assigned"] as const)("a person's return of a task that star
   expect(await collidingAfterTaskMoves(() => submitted(h), 1)).toBe(1);
   await passes(h);
   expect(statuses()).toEqual({ "task-a": "inbox", "task-b": "assigned" });
+});
+
+const providers = ["codex-cloud", "claude-cloud"] as const;
+
+test.each(providers.flatMap(runtime => controllerNames.map(([controller]) => [runtime, controller] as const)))(
+  "closing a lane while its %s submission waits for a retry puts the task back (%s)", async (runtime, controller) => {
+    const { h, client } = await cloudLane(runtime, [{ id: "task-a" }, { id: "task-b", status: "assigned" }]);
+    await waitingForRetry(h, client);
+    await act(h, { action: "close" });
+    await controllers[controller](h);
+    expect(statuses()).toEqual({ "task-a": "inbox", "task-b": "assigned" });
+    expect(loadTasks().flatMap(row => row.cloudStarts ?? [])).toEqual([]);
+    expect(lane()).toMatchObject({ state: "closed", closeReport: { status: "settled" } });
+    const settled = loadTasks();
+    await controllers[controller](h);
+    expect(loadTasks()).toEqual(settled);
+  });
+
+test("closing a lane during a retry wait leaves a task another launch holds in Assigned", async () => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  await waitingForRetry(h, client);
+  admitReservedLaunch({ engine: "codex", cwd: "/repo", explicitProject: lane().project, taskIds: ["task-a"] },
+    { launchId: "launch-local", conversationId: "conversation_local" }, () => {});
+  await act(h, { action: "close" });
+  await scheduledPasses(h);
+  expect(task("task-a").status).toBe("assigned");
+  expect(task("task-a").cloudStarts).toBeUndefined();
+});
+
+test.each(providers.flatMap(runtime => (["runs", "has an unknown outcome"] as const).map(submission => [runtime, submission] as const)))(
+  "closing a lane whose %s submission %s leaves the task assigned", async (runtime, submission) => {
+    const { h, client } = await cloudLane(runtime, [{ id: "task-a" }]);
+    if (submission === "runs") await submitted(h);
+    else {
+      client.submit = async () => { throw new Error("the socket closed before the answer"); };
+      await passUntil(h, () => attempt()?.cloud?.submissionUnresolved === true);
+    }
+    const started = task("task-a");
+    expect(started.status).toBe("assigned");
+    await act(h, { action: "close" });
+    await scheduledPasses(h);
+    expect(lane()).toMatchObject({ state: "closed", closeReport: { status: "settled" } });
+    expect(task("task-a")).toMatchObject({ status: "assigned", cloudStarts: started.cloudStarts! });
+  });
+
+test.each(controllerNames)("a close keeps its obligation while the task store is busy, then puts the task back (%s)", async controller => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  await waitingForRetry(h, client);
+  await act(h, { action: "close" });
+  expect(await withoutTaskStore(() => controllers[controller](h, 2))).toBeGreaterThan(0);
+  expect(task("task-a").status).toBe("assigned");
+  expect(lane()).toMatchObject({ state: "closed", closeTeardown: { phase: "pending" }, closeReport: { status: "pending" } });
+  await controllers[controller](h);
+  expect(task("task-a").status).toBe("inbox");
+  expect(lane()).toMatchObject({ closeTeardown: { phase: "settled" }, closeReport: { status: "settled" } });
+});
+
+test("a lane that parked while the task store was busy puts the task back on its next scheduled passes", async () => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  client.submit = async () => { throw new CloudSubmissionNotStartedError("Codex Cloud refused the task", "cloud-limit"); };
+  await passUntil(h, () => attempt()?.cloud?.phase === "failed");
+  expect(await withoutTaskStore(() => scheduledPasses(h))).toBeGreaterThan(0);
+  expect(lane().state).toBe("needs_decision");
+  expect(task("task-a").status).toBe("assigned");
+  // Two minutes, far below the recheck of a parked lane that owes nothing.
+  await scheduledPasses(h, 2);
+  expect(task("task-a").status).toBe("inbox");
+});
+
+test.each(controllerNames)("a skip while the task store was busy does not leave the task of a refused submission assigned (%s)", async controller => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  client.submit = async () => { throw new CloudSubmissionNotStartedError("Codex Cloud refused the task", "cloud-limit"); };
+  await passUntil(h, () => attempt()?.cloud?.phase === "failed");
+  expect(await withoutTaskStore(async () => {
+    await passUntil(h, () => lane().state === "needs_decision");
+    await act(h, { action: "skip-stage" });
+    for (let i = 0; i < 5 && lane().state !== "completed"; i++) await controllers[controller](h, 1);
+  })).toBeGreaterThan(0);
+  // No cursor names the attempt now, and its task still waits.
+  expect(lane()).toMatchObject({ state: "completed", cursor: null });
+  expect(task("task-a").status).toBe("assigned");
+  await controllers[controller](h);
+  expect(task("task-a").status).toBe("inbox");
+  expect(task("task-a").cloudStarts).toBeUndefined();
 });
