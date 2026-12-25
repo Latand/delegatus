@@ -365,8 +365,9 @@ test.each(["publish", "takeover", "stale"] as const)("an unpublished final pass 
   } finally { f.close(); }
 });
 
-test.each([false, true])("delivery recovery respects an independent decision (%s)", async held => {
-  pinIds("report-during-claim");
+test.each(["running", "held"])("delivery recovery respects an independent decision (%s)", async mode => {
+  const held = mode === "held";
+  pinIds("report-during-claim-" + mode);
   const f = await fixture();
   try {
     const prior = loadPipelines()[0]!;

@@ -16809,7 +16809,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
         if (!current || current.remoteAction?.id !== action.id || current.remoteAction.state !== "pending") return;
         const superseded = remoteActionFence(current, action.acceptedSha, action.action === "takeover") !== action.fence;
         current.remoteAction = { ...action, state: "settled", settledAt: ports.now(), error: detail };
-        if (!superseded && action.action !== "takeover") current.stateDetail = detail;
+        if (!superseded && (action.action !== "takeover" || current.stateDetail === null)) current.stateDetail = detail;
         parkFailedTakeover(current, superseded);
         if (current.delivery) deliveryJournal(current, "recovery", `${action.action} remote verification refused: ${detail}`, action.actor?.kind === "agent" ? action.actor.conversationId : null);
         await persist();

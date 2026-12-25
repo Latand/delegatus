@@ -276,8 +276,9 @@ test("an owner publishes a review-fix commit before the passing review starts", 
 });
 
 
-test.each([false, true])("terminal read-only outputs follow a persisted takeover (%s)", async takeover => {
-  const fixture = await realWorktreeLane("owner-review-output", [
+test.each(["ordinary", "takeover"])("terminal read-only outputs follow a persisted takeover (%s)", async mode => {
+  const takeover = mode === "takeover";
+  const fixture = await realWorktreeLane("owner-review-output-" + mode, [
     { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: "review" },
     { id: "review", kind: "run", role: { roleId: "reviewer" }, access: "read-only", outputs: ["review.md"], prompt: "Review", next: null },
   ], undefined, false, true);
