@@ -11,7 +11,7 @@ import { PIPELINE_CONTROLLER_MAX_JOBS, settlePipelineControllerJobs, startPipeli
 import { cloudStageRunning } from "@/components/kanban/stageIdentity";
 import { tickPipelinesController } from "./controllerPass";
 import { codexCloudEnvironmentId, setCodexCloudEnvironmentId, resetProjectSettingsForTests } from "@/lib/projects/settings";
-import { stageExecution, CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { stageExecution, CLOUD_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 
 import { createHostedCloudStageClient } from "./cloudHostedClient";
 import { EventEmitter } from "node:events";
@@ -555,7 +555,7 @@ test("polling has durable bounded backoff and expiry retains remote custody", as
   const child = spawnSync(process.execPath, [script, lane().id], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect(child.status).toBe(0);
   expect(JSON.parse(child.stdout)).toMatchObject({ polls: 6, deadlineAt: attempt().cloud!.deadlineAt, taskId });
-  h.advanceWallClock(CLOUD_CODEX_TURN_LIMIT_MS);
+  h.advanceWallClock(CLOUD_TURN_LIMIT_MS);
   // One read past the limit: still pending, so the lane parks.
   await step(h); await step(h);
   expect(lane().state).toBe("needs_decision");

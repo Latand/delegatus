@@ -264,7 +264,7 @@ test("a store conflict during recovery of an unknown run leaves it unresolved an
 test.each([
   ["a refused login", "Claude Cloud login was refused", MINUTE, () => new Response("{}", { status: 401 })],
   ["an invalid answer", "Claude Cloud read answered 404", MINUTE, () => new Response("{}", { status: 404 })],
-  ["the stage limit", "Claude Cloud stage timed out", 30 * MINUTE, null],
+  ["the observation limit", "Claude Cloud stage reached its observation limit", 4 * 60 * MINUTE, null],
 ])("%s still fails the attempt at once and keeps the session", async (_name, reason, wait, answer) => {
   const f = await held();
   try {

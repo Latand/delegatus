@@ -18,6 +18,7 @@ import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import type { AgentLivenessRecord, AgentLivenessSnapshot } from "@/lib/lifecycle/liveness";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { cloudTurnLimitMinutes, isCloudRuntime } from "@/lib/pipelines/cloudStage";
 import { boundedStageExecution, clampChars, clampLine, cloudAttemptRead } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { attemptAccountPin, currentRuntimeSeat } from "@/lib/pipelines/runtimeSwitch";
@@ -234,6 +235,9 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         preferredServiceTier: role?.preferredServiceTier ?? stage.preferredServiceTier ?? null,
       },
       roleParams: stage.role?.params ?? null,
+      // What the stage's next cloud attempt is observed for; the running one's is attempt.remoteTurn.
+      ...(isCloudRuntime(stage.runtime) ? { cloudLimit: { minutes: cloudTurnLimitMinutes(stage.cloudLimitMinutes),
+        source: stage.cloudLimitMinutes == null ? "default" : "stage" } } : {}),
       access: role?.access ?? stage.access ?? null,
       promptMetadata: promptMetadata(stage.prompt),
       next: stage.next,

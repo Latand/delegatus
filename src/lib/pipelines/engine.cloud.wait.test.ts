@@ -2,7 +2,7 @@ import { expect, test, patchPipeline, path } from "./engine.fixture";
 import { spawnSync } from "node:child_process";
 import { pipelineStageRead } from "@/lib/mcp/compactAnswers";
 import { StateSnapshotChangedError, injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
-import { CLOUD_CODEX_TURN_LIMIT_MS, isCloudStageAttempt, type CloudTaskObservation } from "./cloudStage";
+import { CLOUD_TURN_LIMIT_MS, isCloudStageAttempt, type CloudTaskObservation } from "./cloudStage";
 import { createHostedCloudStageClient } from "./cloudHostedClient";
 import { HostedCloudError, HostedSessionTimeout } from "./cloudHostedErrors";
 import { armedDeadlines, type Deadlines, taskId, taskUrl, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
@@ -66,19 +66,19 @@ test("a turn that ends after thirty minutes settles without a park", async () =>
 test("a turn that never ends parks at the observation limit and says the task may still run", async () => {
   const f = await held();
   // The limit is counted from the receipt and is durable.
-  expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_CODEX_TURN_LIMIT_MS, f.receivedAt));
-  await f.stepAfter(CLOUD_CODEX_TURN_LIMIT_MS - 1);
+  expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_TURN_LIMIT_MS, f.receivedAt));
+  await f.stepAfter(CLOUD_TURN_LIMIT_MS - 1);
   expectRunning(f);
   await f.stepAfter(MINUTE);
   await step(f.h);
   expectParked(f, `the remote task ${taskId} may still be running`);
-  expect(attempt().error).toContain(`observation limit at ${after(CLOUD_CODEX_TURN_LIMIT_MS, f.receivedAt)}`);
+  expect(attempt().error).toContain(`observation limit at ${after(CLOUD_TURN_LIMIT_MS, f.receivedAt)}`);
   const reads = f.state.reads;
   await f.stepAfter(MINUTE);
   expect(f.state.reads).toBe(reads);
   // A manual retry observes the same task for a full limit again.
   expect((await patchPipeline(lane().id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
-  expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_CODEX_TURN_LIMIT_MS, f.h.ports.now()));
+  expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_TURN_LIMIT_MS, f.h.ports.now()));
   await f.collect();
   expectPassed(f);
 });
@@ -86,7 +86,7 @@ test("a turn that never ends parks at the observation limit and says the task ma
 test("a turn that completed while nothing was reading it is collected past the limit", async () => {
   const f = await held();
   f.state.answer = "completed";
-  await f.stepAfter(3 * CLOUD_CODEX_TURN_LIMIT_MS);
+  await f.stepAfter(3 * CLOUD_TURN_LIMIT_MS);
   await step(f.h);
   expectPassed(f);
 });
@@ -95,7 +95,7 @@ test("a completion answered after the limit passed during the read is collected"
   const f = await held();
   f.state.answer = "completed";
   f.state.fault = () => { f.h.advanceWallClock(MINUTE); };
-  await f.stepAfter(CLOUD_CODEX_TURN_LIMIT_MS - 1);
+  await f.stepAfter(CLOUD_TURN_LIMIT_MS - 1);
   await step(f.h);
   expectPassed(f);
 });
@@ -103,7 +103,7 @@ test("a completion answered after the limit passed during the read is collected"
 test("a remote failure past the limit keeps its own reason", async () => {
   const f = await held();
   f.state.answer = "failed";
-  await f.stepAfter(2 * CLOUD_CODEX_TURN_LIMIT_MS);
+  await f.stepAfter(2 * CLOUD_TURN_LIMIT_MS);
   await step(f.h);
   expectParked(f, "Cloud environment setup failed");
   expect(attempt().cloud!.failureConfirmed).toBe(true);
@@ -196,7 +196,7 @@ test("a moved store snapshot while saving the receipt keeps the task and submits
   try {
     for (let i = 0; i < 4 && !f.submits.length; i++) await step(f.h);
     expect(attempt().cloud).toMatchObject({ phase: "polling", taskId, failures: 1, submissionUnresolved: false });
-    expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_CODEX_TURN_LIMIT_MS, f.h.ports.now()));
+    expect(attempt().cloud!.deadlineAt).toBe(after(CLOUD_TURN_LIMIT_MS, f.h.ports.now()));
     f.h.advanceWallClock(30_000);
     await step(f.h); await step(f.h);
     expect(attempt().state).toBe("passed");
@@ -228,7 +228,7 @@ test("a restarted controller resumes observing from the durable record", async (
     expect(attempt().cloud!.nextPollAt).toBe(after(delay, f.h.ports.now()));
   }
   // Down past the limit: the new process still collects the finished turn.
-  f.h.advanceWallClock(2 * CLOUD_CODEX_TURN_LIMIT_MS);
+  f.h.advanceWallClock(2 * CLOUD_TURN_LIMIT_MS);
   expect(restartedRead(f, "completed")).toEqual({ reads: 1, submissions: 0 });
   expect(attempt().cloud).toMatchObject({ phase: "completed", taskId });
   await step(f.h);
@@ -239,14 +239,14 @@ test("the stage read tells a running turn from one that is not being read", asyn
   const f = await held();
   const read = () => pipelineStageRead(lane(), "review").attempt as { remoteTurn?: unknown };
   const limitAt = attempt().cloud!.deadlineAt;
-  expect(read().remoteTurn).toEqual({ state: null, readAt: null, limitAt });
+  expect(read().remoteTurn).toEqual({ state: null, readAt: null, limitAt, limitMinutes: 240 });
   await f.stepAfter(MINUTE);
   const readAt = f.h.ports.now();
-  expect(read().remoteTurn).toEqual({ state: "pending", readAt, limitAt });
+  expect(read().remoteTurn).toEqual({ state: "pending", readAt, limitAt, limitMinutes: 240 });
   f.state.fault = () => { throw new HostedCloudError("Codex Cloud handshake failed", "unavailable"); };
   await f.stepAfter(MINUTE);
   // A failed read leaves the last answer and its time in place.
-  expect(read().remoteTurn).toEqual({ state: "pending", readAt, limitAt });
+  expect(read().remoteTurn).toEqual({ state: "pending", readAt, limitAt, limitMinutes: 240 });
   await f.collect();
   expect(read().remoteTurn).toBeUndefined();
 });

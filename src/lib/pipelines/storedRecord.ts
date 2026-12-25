@@ -3,7 +3,7 @@ import { isHostTerminationProgress } from "./hostTerminationProof";
 import { attemptAccountingSchema, laneClassSchema, repeatReasonSchema } from "./accounting";
 import { isTaskSummaryContent } from "@/lib/tasks/summary";
 import { isStagePromptContext } from "./prompts";
-import { cloudStageConfigurationError, isCloudRuntime, isCloudStageAttempt } from "./cloudStage";
+import { cloudStageConfigurationError, isCloudRuntime, isCloudStageAttempt, validCloudLimitMinutes } from "./cloudStage";
 import { isPublicationRecovery } from "./publicationHistory";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
 import path from "node:path";
@@ -540,6 +540,7 @@ function isAttemptDefinition(value: unknown): boolean {
   const role = definition.role;
   return (definition.runtime === undefined || definition.runtime === "local" || isCloudRuntime(definition.runtime))
     && validAgentMemoryMax(definition.agentMemoryMaxBytes)
+    && validCloudLimitMinutes(definition.cloudLimitMinutes)
     && typeof definition.boundAt === "string"
     && typeof definition.stageDigest === "string"
     && typeof definition.prompt === "string"
@@ -789,6 +790,7 @@ function isStage(value: unknown): value is PipelineStage {
     (stage.serviceTier == null || typeof stage.serviceTier === "string") &&
     (stage.preferredServiceTier === undefined || (typeof stage.preferredServiceTier === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(stage.preferredServiceTier))) &&
     validAgentMemoryMax(stage.agentMemoryMaxBytes) &&
+    validCloudLimitMinutes(stage.cloudLimitMinutes) &&
     (stage.access === undefined || stage.access === "read-only" || stage.access === "read-write") &&
     (stage.sandbox === undefined || stage.sandbox === "full" || stage.sandbox === "restricted") &&
     (stage.outputs === undefined || (

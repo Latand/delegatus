@@ -120,6 +120,9 @@ export type PipelineStageInput = {
       fall back through the allowed pool's currently available catalog tiers. */
   preferredServiceTier?: string;
   agentMemoryMaxBytes?: number | null;
+  /** How long a submitted cloud turn of this stage is observed, in minutes.
+      Omitted or null takes the default; a local run ignores it. */
+  cloudLimitMinutes?: number | null;
   /** Repository mutation policy, enforced when the stage settles. It does not
       select the engine's tool/network sandbox. */
   access?: PipelineAccess;
@@ -268,6 +271,7 @@ export type PipelineBoundedWait = {
     stage: an edit accepted after it is bound applies from the next attempt. */
 export type PipelineAttemptDefinition = {
   agentMemoryMaxBytes?: number | null;
+  cloudLimitMinutes?: number | null;
   boundAt: string;
   runtime?: PipelineStageRuntime;
   /** `stageDigest` of the stage as it was bound. */
@@ -1770,6 +1774,8 @@ export type PatchPipelineRequest = {
   /** Explicit authorization to replace existing creator lineage. */
   overwrite?: boolean;
   agentMemoryMaxBytes?: number | null;
+  /** for override-stage: the stage's cloud observation limit; null returns to the default. */
+  cloudLimitMinutes?: number | null;
   /** for override-stage: the not-yet-started stage to re-configure (issue #118
       on-canvas stage controls). Only fields present are changed; a stage that
       already ran an attempt is rejected so the override always targets the future.

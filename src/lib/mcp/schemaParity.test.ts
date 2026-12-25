@@ -794,6 +794,28 @@ test.each(["other", "constructor", "__proto__", null, 3])("invalid stage runtime
   expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ clientRequestId: "bad-runtime", pipelineId: "fixture", action: "override-stage", stageId: "build", runtime }).success).toBe(false);
 });
 
+test.each([10, 240, 1440, null])("a cloud limit of %s minutes reaches create, add-stage and override-stage", cloudLimitMinutes => {
+  const stage = { id: "build", kind: "run", runtime: "claude-cloud", prompt: "Implement", next: null, cloudLimitMinutes };
+  const parsed = TOOL_INPUT_SCHEMAS.create_pipeline.parse({ clientRequestId: "limit", task: "Limit fixture", repoDir: "/workspace/project", stages: [stage] });
+  expect((parsed as { stages: { cloudLimitMinutes?: number | null }[] }).stages[0]!.cloudLimitMinutes).toBe(cloudLimitMinutes);
+  for (const request of [{ action: "add-stage", stage }, { action: "override-stage", stageId: "build", cloudLimitMinutes }]) {
+    expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ clientRequestId: "limit", pipelineId: "fixture", ...request }).success).toBe(true);
+  }
+});
+
+test.each([0, 9, 1441, 10.5, "60", true])("a cloud limit of %s is refused by both MCP schemas with the field named", cloudLimitMinutes => {
+  const stage = { id: "build", kind: "run", runtime: "claude-cloud", prompt: "Implement", next: null, cloudLimitMinutes };
+  for (const [schema, request] of [
+    [TOOL_INPUT_SCHEMAS.create_pipeline, { task: "Limit fixture", repoDir: "/workspace/project", stages: [stage] }],
+    [TOOL_INPUT_SCHEMAS.pipeline_action, { pipelineId: "fixture", action: "add-stage", stage }],
+    [TOOL_INPUT_SCHEMAS.pipeline_action, { pipelineId: "fixture", action: "override-stage", stageId: "build", cloudLimitMinutes }],
+  ] as const) {
+    const parsed = schema.safeParse({ clientRequestId: "bad-limit", ...request });
+    expect(parsed.success).toBe(false);
+    expect(parsed.error!.issues.map(issue => issue.path.at(-1))).toContain("cloudLimitMinutes");
+  }
+});
+
 test("create_pipeline publishes the stage contract in its tool definition", async () => {
   await withProtocolClient(inertBindings(), async (client) => {
     const listed = await client.listTools();
@@ -804,7 +826,7 @@ test("create_pipeline publishes the stage contract in its tool definition", asyn
     const stage = stages?.items?.properties;
 
     expect(Object.keys(stage ?? {}).sort()).toEqual([
-      "access", "account", "agentMemoryMaxBytes", "effort", "engine", "id", "kind", "model", "next", "onFail", "outputs", "prompt", "role", "runtime", "sandbox", "serviceTier",
+      "access", "account", "agentMemoryMaxBytes", "cloudLimitMinutes", "effort", "engine", "id", "kind", "model", "next", "onFail", "outputs", "prompt", "role", "runtime", "sandbox", "serviceTier",
     ]);
     expect(stage?.kind?.enum).toEqual(["run", "review-loop"]);
     expect(stage?.engine?.enum).toEqual(["claude", "codex", "antigravity"]);

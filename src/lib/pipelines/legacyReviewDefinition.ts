@@ -270,6 +270,7 @@ export function previewLegacyReviewConversion(
     ...fixerInput,
     ...(source.sandbox !== undefined ? { sandbox: source.sandbox } : {}),
     ...(source.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: source.agentMemoryMaxBytes } : {}),
+    ...(source.cloudLimitMinutes !== undefined ? { cloudLimitMinutes: source.cloudLimitMinutes } : {}),
     ...(source.account !== undefined && resolved.role.engine === source.effectiveRole.engine ? { account: source.account } : {}),
     "prompt": fixerPrompt(stageId),
     next: stageId,
