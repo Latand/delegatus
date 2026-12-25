@@ -454,13 +454,18 @@ the whole board.
 
 ChatGPT and local transcription use a temporary file with an extension chosen
 from the resolved audio MIME type. The composer records PCM16 WAV, which gets
-a `.wav` file. The server removes the file after the attempt.
+a `.wav` file. If the multipart parser drops the type, the server looks up
+the filename extension among known audio formats. It removes the temporary
+file after the attempt.
 
 The batch route keeps provider diagnostics private. On failure, the composer
 shows a localized reason or HTTP status, keeps the displayed words in the draft
 and cancels voice send. The newest saved recording is offered first. Retry
 replaces an unchanged partial at its original position. If the position is
-unknown or the words have changed, it appends the recovered text.
+unknown or an edit disturbed the original span, it appends the recovered text.
+While a partial still awaits review, a later voice send adds the new words to
+the draft and leaves it for manual sending. If the browser cannot read saved
+audio, the notice explains the read failure and keeps retry and delete available.
 
 The server's bounded
 [diagnostic records](design/dictation-recovery.md) distinguish token, connection,

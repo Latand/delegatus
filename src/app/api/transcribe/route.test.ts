@@ -15,6 +15,9 @@ import * as backend from "@/lib/transcribeBackend";
 import { POST } from "./route";
 
 const payload = "recorded audio fixture";
+const supplementalAudio = [
+  ["ac3", "audio/ac3"], ["awb", "audio/amr-wb"], ["l16", "audio/l16"], ["gsm", "audio/x-gsm"],
+] as const;
 const restores: Array<() => void> = [];
 
 afterEach(() => {
@@ -52,6 +55,7 @@ describe("transcription multipart media guard", () => {
     ["dictation.mka", "audio/x-matroska", "audio/x-matroska", "audio/x-matroska", ".mka"],
     ["dictation.wma", "audio/x-ms-wma", "audio/x-ms-wma", "audio/x-ms-wma", ".wma"],
     ["dictation", "audio/webm", "", "audio/webm", ".webm"],
+    ...supplementalAudio.map(([ext, mime]) => [`clip.${ext}`, mime, "", mime, `.${ext}`]),
   ])("transcribes %s through the ChatGPT branch", async (filename, type, parsedType, upstreamType, suffix) => {
     backend.writeTranscribeBackend("chatgpt");
 
@@ -102,7 +106,13 @@ describe("transcription multipart media guard", () => {
       : { error: "transcription backend: HTTP 500" });
   });
 
-  test.each([{ error: "failure", text: "private diagnostic" }, { error: "private diagnostic" }, {}, { text: 42 }])(
+  test.each([
+    { error: "failure", text: "private diagnostic" }, { error: "private diagnostic" }, {}, { text: 42 },
+    { status: "error", error_message: "private diagnostic", text: "private diagnostic" },
+    { status: "FAILED", text: "private diagnostic" }, { status: 500, text: "private diagnostic" },
+    { error_message: "private diagnostic", text: "private diagnostic" },
+    { error_code: 503, text: "private diagnostic" },
+  ])(
     "rejects a malformed ChatGPT success %j before normalizing it", async body => {
       backend.writeTranscribeBackend("chatgpt");
       const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
@@ -116,6 +126,7 @@ describe("transcription multipart media guard", () => {
   );
 
   test.each([
+    ...supplementalAudio,
     ["wav", "audio/wav"], ["caf", "audio/x-caf"], ["au", "audio/basic"], ["mka", "audio/x-matroska"], ["wma", "audio/x-ms-wma"],
   ])("local transcription gets the .%s suffix and cleans up on failure", async (extension, mime) => {
     backend.writeTranscribeBackend("local");
@@ -146,21 +157,34 @@ describe("transcription multipart media guard", () => {
     }
   });
 
-  test("an unknown audio subtype gets a neutral suffix regardless of the supplied filename", async () => {
-    backend.writeTranscribeBackend("chatgpt");
-    const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
-    const send = spyOn(chatgpt, "callTranscribe").mockResolvedValue({ status: 200, body: JSON.stringify({ text: "words" }) });
-    restores.push(() => auth.mockRestore(), () => send.mockRestore());
-    // Supply the MIME directly because Bun infers a known type from this filename.
+  test.each([...supplementalAudio, ["bin", "audio/x-unknown"]] as const)(
+    "uses the resolved %s format even with a misleading filename", async (suffix, type) => {
+      backend.writeTranscribeBackend("chatgpt");
+      const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
+      const send = spyOn(chatgpt, "callTranscribe").mockResolvedValue({ status: 200, body: JSON.stringify({ text: "words" }) });
+      restores.push(() => auth.mockRestore(), () => send.mockRestore());
+      // Supply the MIME directly because Bun infers a known type from this filename.
+      const form = new FormData();
+      form.append("file", new File([payload], "misleading.wav", { type: type.toUpperCase() + "; parameters" }));
+      const request = new NextRequest("http://127.0.0.1/api/transcribe", { method: "POST", headers: { host: "127.0.0.1" } });
+      request.formData = async () => form;
+      expect((await POST(request)).status).toBe(200);
+      const [, audioPath, mime] = send.mock.calls[0];
+      expect(mime).toBe(type);
+      expect(path.extname(audioPath)).toBe(`.${suffix}`);
+      expect(fs.existsSync(audioPath)).toBe(false);
+    },
+  );
+
+  test.each(["text/plain", "audio/invalid type"])("a known filename cannot override a rejected type %s", async type => {
+    const select = spyOn(policy, "resolveService");
+    restores.push(() => select.mockRestore());
     const form = new FormData();
-    form.append("file", new File([payload], "misleading.wav", { type: "audio/x-unknown" }));
+    form.append("file", new File([payload], "clip.awb", { type }));
     const request = new NextRequest("http://127.0.0.1/api/transcribe", { method: "POST", headers: { host: "127.0.0.1" } });
     request.formData = async () => form;
-    expect((await POST(request)).status).toBe(200);
-    const [, audioPath, mime] = send.mock.calls[0];
-    expect(mime).toBe("audio/x-unknown");
-    expect(path.extname(audioPath)).toBe(".bin");
-    expect(fs.existsSync(audioPath)).toBe(false);
+    expect((await POST(request)).status).toBe(415);
+    expect(select).not.toHaveBeenCalled();
   });
 
   test("a missing or expired ChatGPT session gives a fixed sign-in reason", async () => {

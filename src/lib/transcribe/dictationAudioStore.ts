@@ -220,6 +220,20 @@ export class DictationAudioStore {
     return (await saving) && !this.broken;
   }
 
+  /** A later edit invalidated the original position. Queue this after fail()
+   * even when its write is still pending. Never recreate a deleted recording. */
+  forgetPosition(id: string): Promise<boolean> {
+    return this.write(async db => {
+      const tx = db.transaction(RECORDINGS, "readwrite");
+      const store = tx.objectStore(RECORDINGS);
+      const row = await request(store.get([id]) as IDBRequest<unknown>);
+      if (validMeta(row) && row.status === "failed" && row.shownStart !== undefined) {
+        store.put({ ...row, shownStart: undefined });
+      }
+      await done(tx);
+    });
+  }
+
   /** Forgets a recording and every chunk of it. */
   remove(id: string): Promise<boolean> {
     const active = this.active.get(id);

@@ -20,8 +20,19 @@ export function transcriptionLanguage(value?: unknown): TranscriptionLanguage {
 
 /** Check before normalization. A successful HTTP status can still carry a
  * provider error, whose text may contain private diagnostics. */
+export function hasProviderFailure(body: object): boolean {
+  const { status, error_code, error_message } = body as {
+    status?: unknown; error_code?: unknown; error_message?: unknown;
+  };
+  return "error" in body
+    || (typeof status === "number" && status >= 400)
+    || (typeof status === "string" && /^(error|failed|failure|cancelled|canceled|rejected|incomplete|[45]\d{2})$/i.test(status.trim()))
+    || (error_code != null && error_code !== 0 && error_code !== "")
+    || (error_message != null && error_message !== "");
+}
+
 export function hasTranscript<T>(body: T): body is T & { text: string } {
-  return typeof body === "object" && body !== null && !("error" in body)
+  return typeof body === "object" && body !== null && !hasProviderFailure(body)
     && "text" in body && typeof body.text === "string";
 }
 

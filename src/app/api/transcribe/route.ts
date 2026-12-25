@@ -41,9 +41,54 @@ const AUDIO_SUFFIXES = new Map([
   ["audio/x-aiff", ".aiff"],
   ["audio/3gpp", ".3gp"],
   ["audio/3gpp2", ".3g2"],
+  // Additional audio extensions listed in the system MIME table but missing in mime-db.
+  ["audio/32kadpcm", ".726"],
+  ["audio/ac3", ".ac3"],
+  ["audio/amr-wb", ".awb"],
+  ["audio/annodex", ".axa"],
+  ["audio/asc", ".acn"],
+  ["audio/atrac-advanced-lossless", ".aal"],
+  ["audio/atrac-x", ".atx"],
+  ["audio/atrac3", ".at3"],
+  ["audio/csound", ".csd"],
+  ["audio/dls", ".dls"],
+  ["audio/evrc", ".evc"],
+  ["audio/evrc-qcp", ".qcp"],
+  ["audio/evrcb", ".evb"],
+  ["audio/evrcnw", ".enw"],
+  ["audio/evrcwb", ".evw"],
+  ["audio/ilbc", ".lbc"],
+  ["audio/l16", ".l16"],
+  ["audio/mhas", ".mhas"],
+  ["audio/mpegurl", ".m3u"],
+  ["audio/prs.sid", ".sid"],
+  ["audio/smv", ".smv"],
+  ["audio/sofa", ".sofa"],
+  ["audio/sp-midi", ".mid"],
+  ["audio/usac", ".loas"],
+  ["audio/vnd.audiokoz", ".koz"],
+  ["audio/vnd.dolby.mlp", ".mlp"],
+  ["audio/vnd.everad.plj", ".plj"],
+  ["audio/vnd.nortel.vbk", ".vbk"],
+  ["audio/vnd.presonus.multitrack", ".multitrack"],
+  ["audio/vnd.sealedmedia.softseal.mpeg", ".smp3"],
+  ["audio/x-gsm", ".gsm"],
+  ["audio/x-scpls", ".pls"],
+  ["audio/x-sd2", ".sd2"],
 ]);
 
 const formats = mediaTypes as Record<string, { extensions?: string[] }>;
+
+// Bun can drop the part type for extensions it does not recognize. Only
+// look up known audio formats, and never use the supplied suffix as a path.
+const audioBySuffix = new Map<string, string>();
+for (const [mime, format] of Object.entries(formats)) {
+  if (!mime.startsWith("audio/")) continue;
+  for (const ext of format.extensions ?? []) audioBySuffix.set(`.${ext}`, mime);
+}
+for (const [mime, suffix] of AUDIO_SUFFIXES) {
+  if (!audioBySuffix.has(suffix)) audioBySuffix.set(suffix, mime);
+}
 
 function audioSuffix(mime: string): string {
   const preferred = AUDIO_SUFFIXES.get(mime);
@@ -77,10 +122,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<TranscribeRes
     ["video/ogg", "audio/ogg"],
     ["video/mp4", "audio/mp4"],
   ]).get(type);
-  if (type && !type.startsWith("audio/") && !containerAudioType) {
+  if (type && !/^audio\/[a-z0-9!#$&^_.+-]+$/.test(type) && !containerAudioType) {
     return NextResponse.json({ error: "expected audio" }, { status: 415 });
   }
-  const mime = containerAudioType || type || "audio/webm";
+  const mime = containerAudioType || type || audioBySuffix.get(path.extname(file.name).toLowerCase()) || "audio/webm";
   const rawLanguage = form.get("language");
   const language = transcriptionLanguage(rawLanguage);
   const resolution = resolveService("dictation");

@@ -40,8 +40,8 @@ test.each(choices)("ElevenLabs batch sends an allowed explicit language for %j",
   expect(result).toEqual({ text: "speech", language: expected });
 });
 
-test("ElevenLabs rejects an error alongside transcript text", async () => {
-  globalThis.fetch = (async () => Response.json({ error: "failure", text: "private diagnostic" })) as unknown as typeof fetch;
+test.each([{ error: "failure" }, { status: "error" }, { error_message: "failure" }])("ElevenLabs rejects %j alongside transcript text", async failure => {
+  globalThis.fetch = (async () => Response.json({ ...failure, text: "private diagnostic" })) as unknown as typeof fetch;
   await expect(elevenLabsTranscribe("fixture", new File(["audio"], "audio.wav"), "uk")).rejects.toThrow("Invalid transcript");
 });
 
@@ -56,6 +56,16 @@ test.each(choices)("local Whisper gets an allowed explicit language for %j", asy
   restores.push(() => run.mockRestore());
   expect(await localTranscribe("audio.webm", input!)).toEqual({ text: "speech", language: expected });
   expect(argv.at(-1)).toBe(expected);
+});
+
+test("local transcription rejects failure markers before normalizing the language", async () => {
+  const run = spyOn(lease, "spawnLeasedHelper").mockImplementation((() => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough() });
+    queueMicrotask(() => { child.stdout.end('{"text":"private diagnostic","status":"failed"}'); child.emit("close", 0, null); });
+    return child;
+  }) as unknown as typeof lease.spawnLeasedHelper);
+  restores.push(() => run.mockRestore());
+  await expect(localTranscribe("audio.wav", "uk")).rejects.toThrow("local STT returned invalid output");
 });
 
 const roots: string[] = [];

@@ -4687,6 +4687,7 @@ export const en = {
   "dictation.audioNotSaved": "The audio was not saved, so the transcription cannot be retried.",
   "dictation.retry": "Retry transcription",
   "dictation.retrying": "Transcribing…",
+  "dictation.readFailed": "Could not read the saved audio. Try again.",
   "dictation.retryFailed": "The transcription retry failed (HTTP {status}).",
   "dictation.discardStored": "Delete saved audio",
   "dictation.offline": "The connection has been gone for a while. Recording continues and is saved in this browser; the text is transcribed after you stop.",

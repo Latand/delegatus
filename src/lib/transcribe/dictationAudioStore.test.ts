@@ -56,6 +56,22 @@ test("a failed recording keeps its audio and shown words for its own scope only;
   expect((await audio.load("rec-2"))!.pcm.length).toBe(4_000);
 });
 
+test("losing a position during save survives reopening without losing audio or reviving deleted rows", async () => {
+  const audio = store();
+  await audio.begin(meta("rec-1"));
+  audio.append("rec-1", pcm(1600), 0);
+  const saving = audio.fail("rec-1", "Alice", "failed", 5);
+  await audio.forgetPosition("rec-1");
+  expect(await saving).toBe(true);
+  const reopened = store();
+  const loaded = await reopened.load("rec-1");
+  expect(loaded?.meta.shownStart).toBeUndefined();
+  expect(loaded?.pcm).toEqual(pcm(1600));
+  await reopened.remove("rec-1");
+  await audio.forgetPosition("rec-1");
+  expect(await reopened.load("rec-1")).toBeNull();
+});
+
 test("a recording whose page closed mid-recording is adopted exactly once, after it stops being refreshed", async () => {
   const writer = store();
   await writer.begin(meta("rec-1"));
@@ -148,6 +164,8 @@ test("silent segments can surround words, while silence alone and mixed errors c
     expect(await transcribeStoredAudio(pcm, 1, "uk")).toBe("words");
     responses = [{ text: "" }, { text: " " }, { text: "" }];
     expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "noSpeech" });
+    responses = [{ text: "first" }, { text: "private diagnostic", error_code: 500 }];
+    expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "invalid" });
     responses = [{ text: "first" }, { text: "private diagnostic", error: "failure" }];
     expect(await transcribeStoredAudio(pcm, 1, "uk")).toEqual({ failure: "invalid" });
   } finally { globalThis.fetch = realFetch; }

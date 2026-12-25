@@ -108,8 +108,8 @@ function Harness() {
 /* The real composer bar, so an edit goes through the field the operator types in. With a
    scope, the composer keeps its dictation audio in IndexedDB under that draft key. */
 let scope: string | undefined;
-function BarHarness() {
-  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope });
+function BarHarness({ initial = "" }: { initial?: string }) {
+  const result = useComposer({ initialText: () => initial, persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope });
   useLayoutEffect(() => { composer = result; });
   return (
     <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
@@ -407,11 +407,7 @@ test("after a reload the stored recording is offered again, and its retry still 
   expect(await composer.dictation.stop()).toBeNull(); await settleAll();
   expect(notice()).not.toBeNull();
   // The page reloads: a new composer over the same draft key (the draft itself came back from storage).
-  flushSync(() => root!.unmount()); dom.document.body.replaceChildren();
-  const host = dom.document.createElement("div"); dom.document.body.append(host);
-  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<BarHarness />));
-  flushSync(() => composer.setText("words before the reload"));
-  await settleAll();
+  await reloadDraft();
   expect(notice()!.textContent).toContain(lost(1, true, true));
   batchAnswer = () => Response.json({ text: "words recovered after the reload." });
   flushSync(() => retryButton()!.click()); await settleAll();
@@ -618,4 +614,132 @@ test("an older saved recording without an insertion position cannot replace matc
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(draft()).toBe("Call Alice tomorrow. Robert");
   expect(await store.pending(scope)).toEqual([]);
+});
+
+async function failPartial() {
+  storage = installComposerStorageForTests(); scope = "draft-partial";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); audio(); final(ws, "Call", 100); soniox(ws, "Alice"); await settleReact();
+  const sending = composer.stopAndSend(); await tick(); ws.drop();
+  await sending; await settleAll();
+  expect(draft()).toBe("Call Alice");
+  expect(submitted).toEqual([]);
+  expect(notice()?.textContent).toContain("HTTP 503");
+  await advance(1000);
+}
+
+async function confirmAndSend(words: string) {
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); audio(); final(ws, words, 200); await settleReact();
+  const sending = composer.stopAndSend(); await tick(); ws.emit({ finished: true });
+  await sending; await settleAll();
+}
+
+async function reloadDraft(duringRead?: () => void) {
+  const savedDraft = draft();
+  flushSync(() => root!.unmount()); dom.document.body.replaceChildren();
+  const host = dom.document.createElement("div"); dom.document.body.append(host);
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<BarHarness initial={savedDraft} />));
+  duringRead?.();
+  await settleAll();
+}
+
+test.each([false, true])("a later confirmation survives retry after deleting the original partial (reload %s)", async reload => {
+  await failPartial();
+  type("Call");
+  await confirmAndSend("Alice tomorrow.");
+  expect(draft()).toBe("Call Alice tomorrow.");
+  if (reload) await reloadDraft();
+  batchAnswer = () => Response.json({ text: "Robert" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(field().value).toBe("Call Alice tomorrow. Robert");
+  expect(notice()).toBeNull();
+  expect(submitted).toEqual([]);
+});
+
+test.each([false, true])("voice send keeps later words for review until the partial is resolved (reload %s)", async reload => {
+  await failPartial();
+  if (reload) await reloadDraft();
+  await confirmAndSend("tomorrow.");
+  expect(field().value).toBe("Call Alice tomorrow.");
+  expect(submitted).toEqual([]);
+  batchAnswer = () => Response.json({ text: "Robert" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(draft()).toBe("Call Robert tomorrow.");
+  expect(notice()).toBeNull();
+  await advance(1000); await confirmAndSend("Please.");
+  expect(submitted).toEqual(["Call Robert tomorrow. Please."]);
+});
+
+test("edits during the initial recording read cannot give new words to a saved retry", async () => {
+  await failPartial();
+  await reloadDraft(() => { type("Call"); type("Call Alice tomorrow."); });
+  await reloadDraft();
+  batchAnswer = () => Response.json({ text: "Robert" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(field().value).toBe("Call Alice tomorrow. Robert");
+});
+
+test("editing while a retry awaits its response revokes the original position", async () => {
+  await failPartial();
+  let resolve!: (body: unknown) => void;
+  batchAnswer = () => {
+    const response = Response.json({});
+    response.json = () => new Promise(r => { resolve = r; });
+    return response;
+  };
+  flushSync(() => retryButton()!.click()); await settleAll();
+  type("Call"); type("Call Alice tomorrow.");
+  resolve({ text: "Robert" }); await settleAll();
+  expect(field().value).toBe("Call Alice tomorrow. Robert");
+  expect(notice()).toBeNull();
+});
+
+test.each(["en", "uk"] as const)("a failed audio read gives a safe reason and leaves retry and delete available in %s", async locale => {
+  const previous = getLocale(); setLocale(locale);
+  try {
+    await failPartial();
+    const store = dictationAudioStore()!;
+    const read = store.load;
+    store.load = async () => { throw new Error("private diagnostic"); };
+    try {
+      flushSync(() => retryButton()!.click()); await settleAll();
+      expect(uploads).toHaveLength(1);
+      expect(notice()?.textContent).toContain(translate(locale, "dictation.readFailed"));
+      expect(notice()?.textContent).not.toContain("private diagnostic");
+      expect(notice()?.textContent).not.toContain("HTTP 503");
+      expect(field().value).toBe("Call Alice");
+      expect(retryButton()?.disabled).toBe(false);
+      expect(notice()?.querySelector<HTMLButtonElement>("button[aria-label]")?.disabled).toBe(false);
+    } finally { store.load = read; }
+    batchAnswer = () => Response.json({ text: "Robert" });
+    flushSync(() => retryButton()!.click()); await settleAll();
+    expect(field().value).toBe("Call Robert");
+    expect(notice()).toBeNull();
+    expect(uploads).toHaveLength(2);
+    expect(submitted).toEqual([]);
+  } finally { flushSync(() => setLocale(previous)); }
+});
+
+test("failure markers alongside text cannot complete Stop or a retry", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-diagnostic";
+  mount("soniox", true, true); type("Typed");
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); audio(); final(ws, "confirmed", 100); await settleReact();
+  batchAnswer = () => Response.json({ status: "error", error_message: "private diagnostic", text: "private diagnostic" });
+  const sending = composer.stopAndSend(); await tick(); ws.drop();
+  await sending; await settleAll();
+  const store = dictationAudioStore()!;
+  for (const attempt of ["stop", "retry"]) {
+    if (attempt === "retry") {
+      batchAnswer = () => Response.json({ error_message: "private diagnostic", text: "private diagnostic" });
+      flushSync(() => retryButton()!.click()); await settleAll();
+    }
+    expect(notice()?.textContent).toContain(en["dictation.batch.invalid"]);
+    expect(notice()?.textContent).not.toContain("private diagnostic");
+    expect(field().value).toBe("Typed confirmed");
+    expect(submitted).toEqual([]);
+    expect(await store.pending(scope)).toHaveLength(1);
+  }
 });

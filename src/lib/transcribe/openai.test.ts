@@ -44,12 +44,13 @@ test("actual upload dispatch sends normalized MIME, original file extension and 
   const form = new FormData(); form.append("file", new File([new Uint8Array([1, 2, 3])], "dictation.webm", { type: "video/webm" })); form.append("language", "uk");
   expect(await (await UPLOAD(req(form))).json()).toEqual({ text: "Тест", language: "uk" }); expect(calls).toBe(1);
 });
-test.each(["http", "network", "json", "shape", "mixed"])("recorded %s failure is sanitized", async kind => {
+test.each(["http", "network", "json", "shape", "mixed", "status"])("recorded %s failure is sanitized", async kind => {
   const file = new File(["audio-fixture"], "recording.wav", { type: "audio/wav" });
   const fetcher = (async () => {
     if (kind === "network") throw Error(credential);
     if (kind === "http") return new Response(credential, { status: 401 });
     if (kind === "json") return new Response(credential);
+    if (kind === "status") return Response.json({ status: "failed", error_message: "failure", text: "private diagnostic" });
     if (kind === "mixed") return Response.json({ error: "failure", text: "private diagnostic" });
     return Response.json({ text: 7 });
   }) as unknown as typeof fetch;

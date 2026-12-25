@@ -4656,6 +4656,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "dictation.audioNotSaved": "Аудіо не збережено, тож повторити транскрипцію не вийде.",
   "dictation.retry": "Повторити транскрипцію",
   "dictation.retrying": "Розпізнаю…",
+  "dictation.readFailed": "Не вдалося прочитати збережений аудіозапис. Спробуйте ще раз.",
   "dictation.retryFailed": "Повторна транскрипція не вдалася (HTTP {status}).",
   "dictation.discardStored": "Видалити збережене аудіо",
   "dictation.offline": "Зʼєднання немає вже довго. Запис триває і зберігається в цьому браузері; текст розпізнається після зупинки.",
