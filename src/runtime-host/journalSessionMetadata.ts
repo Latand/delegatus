@@ -173,7 +173,20 @@ export const SESSION_HOST_INACTIVE_FROM = `FROM session_host_metadata AS metadat
   WHERE metadata.inactive = 1 ORDER BY metadata.checkpoint_seq DESC, metadata.id DESC LIMIT ?`;
 export const SESSION_HOST_TERMINAL = `SELECT id, updated_at AS last_changed_at
   FROM session_host_metadata INDEXED BY session_host_activity WHERE inactive = 1`;
+// The compact inactive sessions drive the loop and each asks the edge child
+// index (entities_edge_child) for a child. Driving it from the edges fetched
+// every edge row by rowid: 190 MB of page reads per snapshot rebuild on a
+// long-lived journal. Without that index each session would scan every edge,
+// so a journal that lacks it keeps SESSION_HOST_EXPIRY_BY_EDGE. The unary +
+// drops the column's TEXT affinity: the index column has none, and SQLite
+// seeks an expression index only when the comparison's affinity matches.
+// A conversation id is always a JSON string, so the match is unchanged.
 export const SESSION_HOST_EXPIRY = `SELECT MIN(session.updated_at + ? + 1) AS expires_at
+  FROM session_host_metadata AS session INDEXED BY session_host_activity
+  WHERE session.inactive = 1 AND session.updated_at + ? >= ?
+    AND EXISTS (SELECT 1 FROM entities AS edge
+      WHERE edge.kind = 'edge' AND json_extract(edge.state_json, '$.childConversationId') = +session.id)`;
+export const SESSION_HOST_EXPIRY_BY_EDGE = `SELECT MIN(session.updated_at + ? + 1) AS expires_at
   FROM entities AS edge
   JOIN session_host_metadata AS session ON session.id = json_extract(edge.state_json, '$.childConversationId')
   WHERE edge.kind = 'edge' AND session.inactive = 1 AND session.updated_at + ? >= ?`;

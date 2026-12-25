@@ -3,6 +3,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
+import { readStateRowProjections, type StateRowProjection } from "@/lib/state/sqliteStateStore";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
@@ -20,6 +21,8 @@ const owner = globalThis as typeof globalThis & {
   __llvProfileBasisReader?: { file: string; db: Database; generation: number };
   __llvPrivacyRevisionReader?: { file: string; db: Database; generation: number };
   __llvRoleViewGeneration?: number;
+  /** Owned by roleProblemRowKeys; bounded by MAX_STATE_ROW_PROJECTION keys. */
+  __llvRoleProblemRows?: { identity: string; projection: StateRowProjection | null };
   __llvCurationRules?: { file: string; identity: string | null; bytes: number;
     rows: Map<string, { revision: number; row: CurationRuleInput | null; bytes: number }> };
   __llvCurationInputs?: { file: string; identity: string | null; bytes: number;
@@ -1246,8 +1249,25 @@ export function scopeMembershipRows(scopes: readonly string[]): Pick<RoleMemoryS
   });
 }
 /** Keys of the rule and request rows that carry a reported problem. */
+const PROBLEM_PREFIXES = ["q:", "r:"] as const;
+const REPORTED_PROBLEM = "json_type(value_json, '$.problem') IS NOT NULL";
+
+/** Request and rule rows that carry a problem report, requests first, each in
+ * collection order. A seat tick asks on every pass; the predicate parses each
+ * stored rule, 160 MB of reads on a long-lived installation, so the matching
+ * keys are carried forward from the change log and a pass reads only the
+ * rows written since the previous one. */
 export function roleProblemRowKeys(): string[] {
   if (!roleMemoryCollection()) return [];
-  const reported = "json_type(value_json, '$.problem') IS NOT NULL";
-  return [...keys("q:", reported, [], "__llvCurationVersionReader"), ...keys("r:", reported, [], "__llvCurationVersionReader")];
+  const file = statePath("state.sqlite");
+  const identity = `${file}:${databaseFileIdentity(file)}`;
+  const held = owner.__llvRoleProblemRows?.identity === identity ? owner.__llvRoleProblemRows.projection : null;
+  const [projection] = readStateRowProjections(file, [{ collection: "role_memory", prefixes: PROBLEM_PREFIXES,
+    expression: `CASE WHEN ${REPORTED_PROBLEM} THEN row_order END`, prior: held }]);
+  owner.__llvRoleProblemRows = { identity, projection };
+  if (!projection) return [];
+  if (!projection.rows) return PROBLEM_PREFIXES.flatMap(prefix => keys(prefix, REPORTED_PROBLEM, [], "__llvCurationVersionReader"));
+  const rows = [...projection.rows].map(([key, order]) => ({ key, order: Number(order) }));
+  return PROBLEM_PREFIXES.flatMap(prefix => rows.filter(row => row.key.startsWith(prefix))
+    .sort((a, b) => a.order - b.order || Buffer.compare(Buffer.from(a.key), Buffer.from(b.key))).map(row => row.key));
 }
