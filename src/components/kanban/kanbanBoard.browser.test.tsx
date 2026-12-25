@@ -3288,7 +3288,7 @@ describe("project default stage runtime", () => {
 
 /* docs/design/lane-diff-comments.md: the lane review sheet, entered from the
    card's ⋯, in every state at 1440, 1024 and 640 px, both languages and themes. */
-describe("lane diff comments", () => {
+describe("lane changes", () => {
   browserTest("the review sheet's states, pinned to a real repository, in both languages and themes", async () => {
     const out = path.resolve(".artifacts/lane-diff-comments/desktop");
     fs.rmSync(out, { recursive: true, force: true });
@@ -3296,8 +3296,20 @@ describe("lane diff comments", () => {
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
     const result = await captureLaneReviewFrames(browser, out, false);
     expect(result.failures).toEqual([]);
-    expect(result.readings.length).toBe(3 * 2 * 2 * 10);
+    expect(result.readings.length).toBe(3 * 2 * 2 * 4);
   }, 600_000);
+});
+
+describe("what an agent made", () => {
+  for (const surface of ["review", "preview"] as const) {
+    browserTest(`${surface} on a computer and on a phone`, async () => {
+      const { captureMadeFiles } = await import("@/components/laneReview/madeFiles.fixture");
+      const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "made-files");
+      fs.mkdirSync(out, { recursive: true });
+      const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+      expect(await captureMadeFiles(browser, out, surface)).toEqual([]);
+    }, 900_000);
+  }
 });
 
 describe("retained worktree drilldown", () => {
@@ -46409,7 +46421,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           else {
             await page.click('.card[data-id="task:t-search"] [data-open-stages]');
             await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
-            await page.click('.gsheet .gs-graph .pnode[data-stage="verify"]');
+            await page.click('.gsheet [role="tab"][data-tab-stage="verify"]');
           }
           const hostSelector = host === "window" ? "[data-agent-window]" : ".gsheet";
           await page.waitForSelector(`${hostSelector} [data-runtime-pill]`, { timeout: 15_000 });
@@ -46434,7 +46446,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           for (let row = 0; row < models; row++) await expectOnTop(page, '[data-runtime-popover] [data-runtime-row="model"]', `${tag} model row ${row}`, row);
           await frame("runtime-models");
           /* A real click on a model that is not the current one changes the chip. */
-          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet$/ }).click();
+          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet\b/ }).click();
           await page.waitForFunction(({ selector, text }) => {
             const chip = [...document.querySelectorAll<HTMLElement>(selector)].find((element) => element.offsetParent !== null);
             return chip !== undefined && chip.textContent?.replace(/\s+/g, " ").trim() !== text;
@@ -46473,7 +46485,12 @@ describe("overlays opened from a conversation draw above the full-screen view th
             expect(state, `${tag} ${name} preview state`).toBe(name === "gone" ? "missing" : "ready");
             await expectOnTop(page, "[data-artifact-preview]", `${tag} ${name} preview`);
             await expectOnTop(page, `[data-artifact-preview] button[aria-label="${translate(lang, "preview.close")}"]`, `${tag} ${name} close`);
-            await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+            if (name !== "gone") {
+              /* What can be done with the file opens from its name, and closes the same way. */
+              await page.click("[data-artifact-preview] [data-preview-about]");
+              await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+              await page.click("[data-artifact-preview] [data-preview-about]");
+            }
             const body = await page.evaluate(() => {
               const root = document.querySelector<HTMLElement>("[data-artifact-preview]")!;
               const scroller = [...root.querySelectorAll<HTMLElement>("*")].find((element) => element.scrollHeight > element.clientHeight + 8 && /auto|scroll/.test(getComputedStyle(element).overflowY));

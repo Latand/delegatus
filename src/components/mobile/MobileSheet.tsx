@@ -113,6 +113,7 @@ export function MobileSheet({
   expandable = false,
   full = false,
   tall = false,
+  toEdge = false,
   titleHidden = false,
   titleWraps = false,
   onClose,
@@ -133,6 +134,9 @@ export function MobileSheet({
   full?: boolean;
   /** Caps at the expanded height rather than 88 %, under a 44 px header; a short body still draws a short sheet. */
   tall?: boolean;
+  /** The body runs to the screen's lower edge, and keeps clear of the home
+      indicator inside what it scrolls. */
+  toEdge?: boolean;
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
   /** The title is a sentence: it wraps instead of ending in dots. */
@@ -298,7 +302,7 @@ export function MobileSheet({
         data-mobile2-detent={expandable ? detent : undefined}
         className={`flex flex-col bg-raised shadow-2 outline-none transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.2,0,0,1)] starting:translate-y-6 starting:opacity-0 motion-reduce:transition-none ${
           full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : `${tall ? TALL_CLASS : "max-h-[88%]"} rounded-t-[16px]`
-        } pb-[calc(6px+env(safe-area-inset-bottom))]`}
+        } ${toEdge ? "" : "pb-[calc(6px+env(safe-area-inset-bottom))]"}`}
       >
         {full ? null : expandable ? (
           <button
@@ -328,10 +332,12 @@ export function MobileSheet({
         {pinned}
         {/* A full sheet's body takes the height the header and the footer leave,
             so the footer stands at the foot of the screen whatever the body holds. */}
-        <div className={`min-h-0 overflow-y-auto overflow-x-hidden pb-1 ${full || detent === "expanded" ? "flex-1" : ""}`} data-mobile2-sheet-body>
+        <div className={`min-h-0 overflow-y-auto overflow-x-hidden ${toEdge ? "" : "pb-1"} ${full || detent === "expanded" ? "flex-1" : ""}`} data-mobile2-sheet-body>
           {children}
         </div>
-        <MobileReceipt store={receiptStore} placement="sheet" />
+        {toEdge
+          ? <div className="shrink-0 pb-[calc(6px+env(safe-area-inset-bottom))] empty:hidden"><MobileReceipt store={receiptStore} placement="sheet" /></div>
+          : <MobileReceipt store={receiptStore} placement="sheet" />}
         {footer ? <div className="flex shrink-0 gap-2 px-4 pt-2.5">{footer}</div> : null}
       </div>
     </div>
