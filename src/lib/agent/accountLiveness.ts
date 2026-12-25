@@ -1,4 +1,4 @@
-import { registryLivenessRows, registryRowProjection, type RegistryRowProjector } from "./sqliteRegistryStore";
+import { hotRegistryRows, registryLivenessRows, registryRowProjection, type RegistryRowProjector } from "./sqliteRegistryStore";
 import { procBackend } from "@/lib/proc";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
@@ -207,7 +207,7 @@ export interface ConversationLivenessWitnesses {
     did not already answer. Retained history can contain thousands of rows. */
 function deliveryLivenessIndex(file: RegistryFile): NonNullable<ConversationLivenessIndex["deliveries"]> {
   const deliveries: NonNullable<ConversationLivenessIndex["deliveries"]> = new Map();
-  for (const delivery of Object.values(file.heldDeliveries)) {
+  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
     if (!UNDELIVERED_DELIVERY_STATES.has(delivery.state)) continue;
     const ids = new Set([canonicalId(file, delivery.conversationId), canonicalId(file, delivery.runtimeConversationId)]);
     for (const id of ids) {
@@ -260,7 +260,7 @@ export function conversationIsLive(
   if (conversation.migration && !settled.has(conversation.migration.phase)) return true;
   const owns = (id: ViewerConversationId) => canonicalId(file, id) === conversation.id;
   const deliveries = witnesses ? witnesses.deliveries()
-    : index ? (index.deliveries ??= deliveryLivenessIndex(file)).get(conversation.id) ?? [] : Object.values(file.heldDeliveries);
+    : index ? (index.deliveries ??= deliveryLivenessIndex(file)).get(conversation.id) ?? [] : hotRegistryRows(file, "heldDeliveries").map(([, row]) => row);
   for (const delivery of deliveries) {
     if (!UNDELIVERED_DELIVERY_STATES.has(delivery.state)) continue;
     if (!witnesses && !owns(delivery.conversationId) && !owns(delivery.runtimeConversationId)) continue;
@@ -307,14 +307,6 @@ function liveEntryPaths(file: RegistryFile, engine: AgentEngine, probe: Liveness
 const HOSTED_ENTRIES: RegistryRowProjector<"entries", boolean> = {
   id: "liveness-hosted-entries-v1", collection: "entries",
   project: entry => HOSTED_ENTRY_STATUSES.has(entry.status),
-};
-
-/* An uncertain delivery is a handful of rows among the whole delivery history.
-   The projection keeps an archived row's answer, so a pass reads no archive. */
-const UNCERTAIN_DELIVERIES: RegistryRowProjector<"heldDeliveries", { id: string; conversationId: ViewerConversationId; createdAt: string } | null> = {
-  id: "liveness-uncertain-deliveries-v1", collection: "heldDeliveries",
-  project: delivery => delivery.state === "delivery-uncertain"
-    ? { id: delivery.id, conversationId: delivery.conversationId, createdAt: delivery.createdAt } : null,
 };
 
 /** What keeps the account live, for the removal dialog (issue #1857):
@@ -388,8 +380,8 @@ export function staleUndeliverableHeldDeliveryIds(
     return paths;
   };
   const ids: string[] = [];
-  for (const [, delivery] of registryRowProjection(file, UNCERTAIN_DELIVERIES)) {
-    if (!delivery) continue;
+  for (const [, delivery] of hotRegistryRows(file, "heldDeliveries")) {
+    if (delivery.state !== "delivery-uncertain") continue;
     if (withinGrace(delivery.createdAt, probe)) continue;
     const conversation = file.conversations[canonicalId(file, delivery.conversationId)];
     if (!conversation) continue;

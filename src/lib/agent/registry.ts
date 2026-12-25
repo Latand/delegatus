@@ -139,10 +139,10 @@ import {
   type AntigravityAgentStatesView,
   SqliteAgentRegistryStore,
   registryCollectionPage, type RowCollection,
-  registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex, registryKeysMentioning,
+  registryRowKeys, registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex, registryKeysMentioning,
   registryConversationsForEntryKey, registryConversationKeysForEntryKey, registryHasEntryKeyIndex,
-  sqliteRegistryStoreImported, registryLivenessRows, registryRowProjection, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
-  type RegistryDeliveryCompactionChanges, type RegistryRowProjector,
+  sqliteRegistryStoreImported, registryLivenessRows, hotRegistryRows, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
+  type RegistryDeliveryCompactionChanges,
   type RegistrySnapshotPreparationOptions, type NativeCallerArtifactPreparationOptions,
   type SqliteRegistryReplacement,
   type SqliteRegistrySnapshot,
@@ -1404,7 +1404,8 @@ interface MigrationReadinessIndex {
 function migrationReadinessIndex(file: RegistryFile): MigrationReadinessIndex {
   const uncertainDeliveryConversationIds = new Set<ViewerConversationId>();
   const pendingDeliveryConversationIds = new Set<ViewerConversationId>();
-  for (const delivery of Object.values(file.heldDeliveries)) {
+  for (const key of registryRowKeys(file.heldDeliveries)) {
+    const delivery = file.heldDeliveries[key]!;
     if (delivery.state === "delivery-uncertain") uncertainDeliveryConversationIds.add(delivery.conversationId);
     if (delivery.state !== "delivered") pendingDeliveryConversationIds.add(delivery.conversationId);
   }
@@ -3940,7 +3941,10 @@ export function conversationRegistryEntries<C extends "heldDeliveries" | "delive
 ): Array<[string, RegistryFile[C][string]]> {
   const rows = file[collection] as Record<string, RegistryFile[C][string]>;
   return registryKeysMatching(file, collection, "conversationId", conversationIdentities(file, id))
-    .flatMap((key) => rows[key] ? [[key, rows[key]!] as [string, RegistryFile[C][string]]] : []);
+    .flatMap((key) => {
+      const row = rows[key];
+      return row ? [[key, row] as [string, RegistryFile[C][string]]] : [];
+    });
 }
 
 /** Recovery hydrates only this message key and recipient. The bound refuses
@@ -3961,7 +3965,10 @@ export function deliveryRegistryEntriesForKey<C extends "heldDeliveries" | "deli
     const keys = registryKeysMatchingBounded(file, collection, filters, DELIVERY_KEY_ROW_LIMIT + 1);
     if (keys.length > DELIVERY_KEY_ROW_LIMIT) throw new Error("delivery key recovery exceeds its row budget");
     const rows = file[collection] as Record<string, RegistryFile[C][string]>;
-    return keys.flatMap(key => rows[key] ? [[key, rows[key]!] as [string, RegistryFile[C][string]]] : []);
+    return keys.flatMap(key => {
+      const row = rows[key];
+      return row ? [[key, row] as [string, RegistryFile[C][string]]] : [];
+    });
   }));
 }
 
@@ -4234,22 +4241,6 @@ function initialSpawnReceiptOf(file: RegistryFile, delivery: HeldDelivery): Spaw
     || resolveConversationAlias(file, receipt.conversationId) !== resolveConversationAlias(file, delivery.conversationId)) return null;
   return receipt;
 }
-
-/* What the failed-launch convergence can tell from a delivery alone: whose
-   first message it is, and which side of the join it could still owe. A
-   settled first message owes nothing, so its receipt is never read. */
-const INITIAL_SPAWN_DELIVERIES: RegistryRowProjector<"heldDeliveries", { launchId: string; failed: boolean } | null> = {
-  id: "initial-spawn-deliveries-v1", collection: "heldDeliveries",
-  project: (delivery) => {
-    const clientMessageId = delivery.clientMessageId;
-    if (!clientMessageId || !clientMessageId.startsWith("spawn_")) return null;
-    const launchId = clientMessageId.slice("spawn_".length);
-    if (delivery.command.operationId !== `spawn_message_${launchId}`) return null;
-    if (delivery.state === "failed") return { launchId, failed: true };
-    return delivery.attempts === 0 && (delivery.state === "held" || delivery.state === "assigned")
-      ? { launchId, failed: false } : null;
-  },
-};
 
 /** A terminal first-message delivery failure makes its launch receipt terminal
     too. Leaving the receipt path-pending would keep the operator card live
@@ -11366,30 +11357,22 @@ export class AgentRegistry {
   /** The read half of {@link terminalizeFailedSpawnDeliveries}. */
   failedSpawnDeliveryCandidates(): boolean {
     const snapshot = this.readOnlySnapshot();
-    /* A failed first message is a candidate only while its launch is open, and
-       an open launch is always among the liveness rows. That keeps the pass
-       from reading the receipt of every launch that ever failed. */
-    let openLaunches: Set<string> | null = null;
-    const hasCandidate = registryRowProjection(snapshot, INITIAL_SPAWN_DELIVERIES).some(
-      ([key, initial]) => {
-        if (!initial) return false;
-        if (initial.failed) {
-          openLaunches ??= new Set(registryLivenessRows(snapshot).receipts.map((receipt) => receipt.launchId));
-          if (!openLaunches.has(initial.launchId)) return false;
-        }
+    // Either an unattempted delivery or its launch must still be open.
+    // Probe the other side by its durable key, even before archival.
+    for (const [, delivery] of hotRegistryRows(snapshot, "heldDeliveries")) {
+      if (delivery.attempts || (delivery.state !== "held" && delivery.state !== "assigned")) continue;
+      const receipt = initialSpawnReceiptOf(snapshot, delivery);
+      if (receipt?.state === "failed" || receipt?.state === "conflicted") return true;
+    }
+    for (const [, receipt] of hotRegistryRows(snapshot, "receipts")) {
+      if (receipt.purpose !== "launch" || ["completed", "failed", "conflicted"].includes(receipt.state)) continue;
+      const keys = registryKeysMatching(snapshot, "heldDeliveries", "command.operationId", `spawn_message_${receipt.launchId}`);
+      for (const key of keys) {
         const delivery = snapshot.heldDeliveries[key];
-        if (!delivery) return false;
-        const receipt = initialSpawnReceiptOf(snapshot, delivery);
-        if (!receipt) return false;
-        if (delivery.state === "failed") {
-          return !["completed", "failed", "conflicted"].includes(receipt.state);
-        }
-        return (receipt.state === "failed" || receipt.state === "conflicted")
-          && delivery.attempts === 0
-          && (delivery.state === "held" || delivery.state === "assigned");
-      },
-    );
-    return hasCandidate;
+        if (delivery?.state === "failed" && initialSpawnReceiptOf(snapshot, delivery)) return true;
+      }
+    }
+    return false;
   }
 
   /** Atomically claims terminal failure and returns only the host identity this
@@ -11950,18 +11933,21 @@ export class AgentRegistry {
    * would put a second writer on the same session.
    */
   repairHostlessSpawnMarkers(isRunning: (launchId: string) => boolean): number {
-    const candidates = (file: RegistryFile) => Object.values(file.receipts)
-      .filter((receipt) => receipt.purpose === "launch" && receipt.transport === null)
-      .map((receipt) => receipt.launchId)
-      .filter((launchId) => this.hostlessSpawnMarker(file, launchId) !== null);
-    const pending = candidates(this.readOnlySnapshot()).filter((launchId) => !isRunning(launchId));
+    const file = this.readOnlySnapshot();
+    const pending = registryLivenessRows(file).entries.flatMap(entry => {
+      if (entry.pendingAction !== "spawn") return [];
+      return registryRowsMatching(file, "receipts", "key.sessionId", entry.key.sessionId)
+        .filter(receipt => receipt.purpose === "launch" && this.hostlessSpawnMarker(file, receipt.launchId) === entry)
+        .map(receipt => receipt.launchId);
+    }).filter(launchId => !isRunning(launchId));
     if (pending.length === 0) return 0;
     const ended = new Set(pending);
     return this.mutate((file) => {
       let repaired = 0;
-      for (const launchId of candidates(file)) {
-        if (!ended.has(launchId)) continue;
-        this.clearHostlessSpawnMarker(file, this.hostlessSpawnMarker(file, launchId)!);
+      for (const launchId of ended) {
+        const marker = this.hostlessSpawnMarker(file, launchId);
+        if (!marker || file.receipts[launchId]?.purpose !== "launch") continue;
+        this.clearHostlessSpawnMarker(file, marker);
         repaired += 1;
       }
       return repaired;

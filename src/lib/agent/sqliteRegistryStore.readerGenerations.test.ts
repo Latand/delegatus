@@ -397,10 +397,10 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
   const writer = open(false);
   const wholeLoad = async (key: string) => {
     const judge = open(false);
-    const file = (await judge.prepareReadOnlySnapshot()).file;
+    const receipt = (await judge.prepareReadOnlySnapshot()).file.receipts[key];
     judge.close();
     stores.splice(stores.indexOf(judge), 1);
-    return file.receipts[key];
+    return receipt;
   };
   const first = (await reader.prepareReadOnlySnapshot()).file;
   /* Hot rows only: writing an archived row moves its archive version, which

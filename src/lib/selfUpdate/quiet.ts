@@ -579,11 +579,14 @@ export async function probeQuiet(snapshot: Snapshot, ports: QuietPorts, now: num
 export function registryAdmissionEvidence(registry: RegistryFile): [records: NonNullable<ReturnType<typeof admittedRecords>>, receiptOwners: unknown[][]] {
   const records = admittedRecords(registry);
   if (!records) throw new Error("Runtime admission evidence is unavailable");
-  const receiptOwners = Object.values(registry.receipts).map((receipt) => [
-    receipt.launchId, receipt.conversationId, receipt.state, receipt.artifactPath,
-    receipt.admissionOwner, receipt.verifiedHost?.agent, receipt.pane?.panePid,
-    receipt.hostSetup,
-  ]).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+  const receiptOwners = Object.keys(registry.receipts).map(key => {
+    const receipt = registry.receipts[key]!;
+    return [
+      receipt.launchId, receipt.conversationId, receipt.state, receipt.artifactPath,
+      receipt.admissionOwner, receipt.verifiedHost?.agent, receipt.pane?.panePid,
+      receipt.hostSetup,
+    ];
+  }).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
   return [records, receiptOwners];
 }
 
