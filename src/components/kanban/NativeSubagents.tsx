@@ -145,17 +145,67 @@ export function NativeSubagentList({ families, onOpen }: {
   ));
 }
 
-/** What the list may end on while more follows; a heading alone would announce nothing. */
-const WHOLE_LINES = ".subagent-row, .pop-row, .pop-sub, .pop-note";
+/** What the open list never parts: a row with the agent's name above it, an engine's tokens with their models. */
+interface ListUnit {
+  /** Where a page that starts here is scrolled to. */
+  first: HTMLElement;
+  last: HTMLElement;
+  top: number;
+  /** Its last line's lower edge. */
+  end: number;
+  /** The room it still needs above the footer: a row brings its own, a line of numbers has none. */
+  tail: number;
+}
+
+/** A row's own padding, which a line of numbers gets too. */
+const LINE_TAIL = 6;
+
+/** The list cut into units, measured from the start of its content. An engine's block higher than `room` is cut into its lines. */
+function listUnits(body: HTMLElement, room: number): ListUnit[] {
+  const from = body.getBoundingClientRect().top - body.scrollTop;
+  const units: ListUnit[] = [];
+  let lead: HTMLElement | null = null;
+  const add = (first: HTMLElement, last: HTMLElement, tail: number) => {
+    const start = lead ?? first;
+    lead = null;
+    units.push({ first: start, last, top: start.getBoundingClientRect().top - from, end: last.getBoundingClientRect().bottom - from, tail });
+  };
+  for (const part of body.querySelectorAll<HTMLElement>(".subagents-parent, .subagent-row, .pop-title, .pop-block, .pop-note")) {
+    if (part.matches(".subagents-parent, .pop-title")) lead = part;
+    else if (part.matches(".subagent-row")) add(part, part, 0);
+    else if (part.matches(".pop-block") && part.getBoundingClientRect().height + LINE_TAIL > room) {
+      const [amount, ...models] = [...part.children] as HTMLElement[];
+      add(amount!, models.shift() ?? amount!, LINE_TAIL);
+      for (const line of models) add(line, line, LINE_TAIL);
+    } else add(part, part, LINE_TAIL);
+  }
+  return units;
+}
+
+/** The list as it is paged: one height for as long as it is open, and the unit its last page starts with. */
+interface ListPages { units: ListUnit[]; height: number; last: number; footer: number }
+
+/** The last unit that is whole on a page starting with `start`. */
+const lastShown = ({ units, height }: Pick<ListPages, "units" | "height">, start: number) => {
+  let shown = start;
+  while (shown + 1 < units.length && units[shown + 1]!.end + units[shown + 1]!.tail - units[start]!.top <= height + 0.5) shown += 1;
+  return shown;
+};
 
 /**
- * The scrolling part of the popover. A list taller than the popover ends on a
- * whole row or line, and the line under it says what follows.
+ * The scrolling part of the popover. A list taller than the popover is read in
+ * pages: each starts and ends on a whole unit, by the line under the list, the
+ * keyboard, the wheel or a finger alike. The line under it says what follows
+ * and grows into the room a page leaves, so it stays right under the text and
+ * the popover keeps its size.
  */
 function SubagentsFrame({ anchor, children }: { anchor: HTMLElement; children: ReactNode }) {
   const { t } = useLocale();
   const bodyRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
+  /** Null while the whole list fits. */
+  const pages = useRef<ListPages | null>(null);
+  const start = useRef(0);
   /** Rows below the edge; zero while only the numbers are, null at the end of the list. */
   const [below, setBelow] = useState<number | null>(null);
   const read = () => {
@@ -165,22 +215,80 @@ function SubagentsFrame({ anchor, children }: { anchor: HTMLElement; children: R
     const ended = body.scrollTop + body.clientHeight >= body.scrollHeight - 1;
     setBelow(ended ? null : [...body.querySelectorAll(".subagent-row")].filter((row) => row.getBoundingClientRect().bottom > edge).length);
   };
+  /** Show the page that starts with this unit, or the last page when that comes first. */
+  const turnTo = (unit: number) => {
+    const body = bodyRef.current;
+    const more = moreRef.current;
+    const list = pages.current;
+    if (!body || !more || !list) return;
+    const at = Math.max(0, Math.min(unit, list.last));
+    const shown = list.units[lastShown(list, at)]!;
+    const { top } = list.units[at]!;
+    /* The whole height first: a shorter one changes how far the list can scroll. */
+    body.style.maxHeight = `${list.height}px`;
+    if (Math.abs(body.scrollTop - top) > 0.5) body.scrollTop = top;
+    const height = at === list.last ? list.height : Math.min(list.height, Math.ceil(shown.end - top));
+    const tail = at === list.last ? 0 : Math.min(shown.tail, list.height - height);
+    body.style.maxHeight = `${height}px`;
+    more.style.marginTop = `${tail}px`;
+    more.style.minHeight = `${list.footer + list.height - height - tail}px`;
+    start.current = at;
+    read();
+  };
+  /** The page nearest to where the list was scrolled. */
+  const settle = () => {
+    const at = bodyRef.current?.scrollTop ?? 0;
+    const units = pages.current?.units ?? [];
+    turnTo(units.reduce((best, unit, index) => (Math.abs(unit.top - at) < Math.abs(units[best]!.top - at) ? index : best), 0));
+  };
+  /** Bring a focused row onto the page, moving no further than it takes. */
+  const reveal = (row: Element | null) => {
+    const list = pages.current;
+    const unit = list && row ? list.units.findIndex(({ last }) => last === row) : -1;
+    if (!list || unit < 0) return;
+    const at = start.current;
+    if (unit < at) turnTo(unit);
+    else if (unit <= lastShown(list, at)) turnTo(at);
+    else turnTo(list.units.findIndex((_, from) => lastShown(list, from) >= unit));
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step && event.key !== "Home" && event.key !== "End") return;
+    const rows = [...event.currentTarget.querySelectorAll<HTMLElement>(".subagent-row:not(:disabled)")];
+    if (!rows.length) return;
+    event.preventDefault();
+    const at = rows.indexOf(document.activeElement as HTMLElement);
+    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : (at + step! + rows.length) % rows.length;
+    rows[next]!.focus({ preventScroll: true });
+    /* The row may have had the focus already, on a page scrolled away since. */
+    reveal(rows[next]!);
+  };
   const fit = () => {
     const body = bodyRef.current;
     const more = moreRef.current;
     if (!body || !more) return;
     const scrolled = body.scrollTop;
+    for (const unit of pages.current?.units ?? []) unit.first.style.scrollSnapAlign = "";
+    pages.current = null;
     more.hidden = true;
-    body.style.maxHeight = "";
-    if (body.scrollHeight > body.clientHeight + 1) {
-      more.hidden = false;
-      const top = body.getBoundingClientRect().top - body.scrollTop;
-      const ends = [...body.querySelectorAll(WHOLE_LINES)].map((line) => line.getBoundingClientRect().bottom - top);
-      const last = Math.max(0, ...ends.filter((end) => end <= body.clientHeight + 0.5));
-      if (last) body.style.maxHeight = `${Math.ceil(last)}px`;
-      body.scrollTop = scrolled;
-    }
-    read();
+    body.style.maxHeight = body.style.paddingBottom = more.style.marginTop = more.style.minHeight = "";
+    if (body.scrollHeight <= body.clientHeight + 1) { read(); return; }
+    more.hidden = false;
+    const room = body.clientHeight;
+    const units = listUnits(body, room);
+    if (!units.length) { read(); return; }
+    const opening = units[lastShown({ units, height: room - units[0]!.top }, 0)]!;
+    const height = Math.min(room, Math.ceil(opening.end + opening.tail));
+    const list: ListPages = { units, height, last: units.length - 1, footer: more.offsetHeight };
+    list.last = units.findIndex((_, from) => lastShown(list, from) === units.length - 1);
+    /* Room under the last line, so that the last page starts on a whole unit too. */
+    body.style.paddingBottom = "0px";
+    body.style.paddingBottom = `${Math.max(0, units[list.last]!.top + height - body.scrollHeight)}px`;
+    for (const unit of units) unit.first.style.scrollSnapAlign = "start";
+    pages.current = list;
+    body.style.maxHeight = `${height}px`;
+    body.scrollTop = scrolled;
+    settle();
   };
   /* A low window has no side of the icon for the whole popover, which would then cover the icon that closes it:
      it takes the roomier side's height instead. `place` keeps 6 px to the anchor and 8 px to the window. */
@@ -189,15 +297,17 @@ function SubagentsFrame({ anchor, children }: { anchor: HTMLElement; children: R
     const room = Math.floor(Math.max(box.top, window.innerHeight - box.bottom)) - 14;
     bodyRef.current?.closest<HTMLElement>(".popover")?.style.setProperty("--subagents-room", `${room}px`);
   }, [anchor]);
-  /* Before the popover places itself, and again whenever its rows or numbers change. */
-  useLayoutEffect(fit);
+  /* Before the popover places itself, and again when its rows or numbers change; never for its own count of what is
+     below, which changes while the list scrolls. */
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useLayoutEffect(fit, [anchor, children, t]);
   useEffect(() => {
     window.addEventListener("resize", fit);
     return () => window.removeEventListener("resize", fit);
   });
   return (
     <>
-      <div ref={bodyRef} className="subagents-body" onScroll={read}>{children}</div>
+      <div ref={bodyRef} className="subagents-body" onScroll={read} onScrollEnd={settle} onKeyDown={onKeyDown} onFocus={(event) => reveal(event.target.closest(".subagent-row"))}>{children}</div>
       {/* For the mouse and the finger; the keyboard walks the rows themselves. */}
       <button
         ref={moreRef}
@@ -206,7 +316,7 @@ function SubagentsFrame({ anchor, children }: { anchor: HTMLElement; children: R
         tabIndex={-1}
         data-end={below === null ? "" : undefined}
         onMouseDown={(event) => event.preventDefault()}
-        onClick={() => bodyRef.current?.scrollBy({ top: bodyRef.current.clientHeight / 2 })}
+        onClick={() => { if (pages.current) turnTo(lastShown(pages.current, start.current) + 1); }}
       >
         <ChevronDown />
         <span>{below ? t("nativeSubagents.more", { count: below }) : t("nativeSubagents.moreUsage")}</span>
@@ -228,17 +338,6 @@ export function NativeSubagentsPopover({ anchor, families, onClose, children }: 
      would position a fixed popover inside them. */
   const host = anchor.closest<HTMLElement>(".kb");
   if (!host) return null;
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    event.stopPropagation();
-    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    if (!step && event.key !== "Home" && event.key !== "End") return;
-    const rows = [...event.currentTarget.querySelectorAll<HTMLElement>(".subagent-row:not(:disabled)")];
-    if (!rows.length) return;
-    event.preventDefault();
-    const at = rows.indexOf(document.activeElement as HTMLElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : (at + step! + rows.length) % rows.length;
-    rows[next]!.focus();
-  };
   const count = countOf(families);
   return createPortal(
     <KanbanPopover
@@ -252,9 +351,9 @@ export function NativeSubagentsPopover({ anchor, families, onClose, children }: 
       holdsFocus
     >
       {/* A portal's events still reach the card that opened it, which would drag or fold under them. */}
-      <div className="subagents-frame" data-native-subagents-popover="" onKeyDown={onKeyDown} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+      <div className="subagents-frame" data-native-subagents-popover="" onKeyDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+        <div className="head">{t("nativeSubagents.title")} <span className="n">{count}</span></div>
         <SubagentsFrame anchor={anchor}>
-          <div className="head">{t("nativeSubagents.title")} <span className="n">{count}</span></div>
           <NativeSubagentList
             families={families}
             onOpen={(path) => {

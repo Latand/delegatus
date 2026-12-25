@@ -56414,13 +56414,13 @@ describe("native subagents behind the engine icon", () => {
     const shown = more.getBoundingClientRect();
     const resting = { cut, scrolls: body.scrollHeight > body.clientHeight + 1, follows: getComputedStyle(more).visibility === "visible" && shown.height > 0 && shown.bottom <= box.bottom + 0.5 ? more.innerText.trim() : null };
     const rows = [...pop.querySelectorAll<HTMLButtonElement>(".subagent-row")].map((row) => {
-      row.scrollIntoView({ block: "nearest" });
+      row.focus({ preventScroll: true });
       const at = row.getBoundingClientRect();
       const top = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
       return { state: row.dataset.state, text: row.innerText.replace(/\s+/g, " ").trim(), height: Math.round(at.height), reached: Boolean(top && row.contains(top)),
         inside: at.left >= box.left - 0.5 && at.right <= box.right + 0.5 && at.top >= box.top - 0.5 && at.bottom <= box.bottom + 0.5 };
     });
-    body.scrollTop = 0;
+    pop.querySelector<HTMLElement>(".subagent-row")!.focus({ preventScroll: true });
     return {
       rows, resting, parents: pop.querySelectorAll(".subagents-parent").length, spend: pop.querySelectorAll("[data-spend-pop]").length,
       sideways: body.scrollWidth > body.clientWidth + 1,
@@ -56428,6 +56428,69 @@ describe("native subagents behind the engine icon", () => {
       coversTrigger: box.left < own.right - 0.5 && own.left < box.right - 0.5 && box.top < own.bottom - 0.5 && own.top < box.bottom - 0.5,
     };
   }, dialog);
+  /** The page of the list on screen, by the boxes of its text: what an edge runs through, and the room above the line under it. */
+  const readPage = (page: Page) => page.evaluate((dialog) => {
+    const pop = document.querySelector<HTMLElement>(dialog)!;
+    const body = pop.querySelector<HTMLElement>(".subagents-body")!;
+    const more = pop.querySelector<HTMLElement>(".subagents-more")!;
+    const follows = getComputedStyle(more).visibility === "visible" && more.offsetHeight > 0;
+    const upper = Math.max(body.getBoundingClientRect().top, pop.querySelector(".head")!.getBoundingClientRect().bottom);
+    const clip = body.getBoundingClientRect().bottom;
+    const divider = more.offsetHeight > 0 ? more.getBoundingClientRect().top : pop.getBoundingClientRect().bottom;
+    const lines: { text: string; top: number; bottom: number; owner: Element | null; amount: boolean }[] = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const box of range.getClientRects()) lines.push({ text: node.textContent, top: box.top, bottom: box.bottom, owner: node.parentElement!.closest(".pop-block"), amount: Boolean(node.parentElement!.closest(".pop-row")) });
+    }
+    const whole = (line: { top: number; bottom: number }) => line.top >= upper - 0.1 && line.bottom <= clip + 0.1;
+    const seen = lines.filter(whole);
+    const last = Math.max(...seen.map((line) => line.bottom));
+    const box = pop.getBoundingClientRect();
+    return {
+      cut: lines.filter((line) => !whole(line) && line.top < clip - 0.1 && line.bottom > upper + 0.1).map((line) => line.text),
+      /* An engine's amount on screen with a line of its block that is not. */
+      parted: lines.filter((line) => line.owner && seen.some((other) => other.amount && other.owner === line.owner) && !whole(line)).map((line) => line.text),
+      follows: follows ? more.innerText.trim() : null, gap: Math.round((divider - last) * 10) / 10, scrollTop: body.scrollTop,
+      atEnd: body.scrollTop + body.clientHeight >= body.scrollHeight - 1,
+      names: seen.map((line) => line.text).filter((_, index) => index < 40), size: [Math.round(box.top), Math.round(box.height)],
+    };
+  }, dialog);
+  /** Read an open list to its end three ways: its own line, the End key and the wheel. */
+  const readToTheEnd = async (page: Page, frame: (name: string) => Promise<unknown>) => {
+    const pages: Record<string, Awaited<ReturnType<typeof readPage>>> = { opened: await readPage(page) };
+    const more = page.locator(`${dialog} .subagents-more`);
+    for (let press = 1; pages[press === 1 ? "opened" : `press-${press - 1}`]!.follows && press < 20; press += 1) {
+      await more.click();
+      pages[`press-${press}`] = await readPage(page);
+      await frame(`more-${press}`);
+    }
+    await page.keyboard.press("Home");
+    pages.home = await readPage(page);
+    await page.keyboard.press("End");
+    pages.end = await readPage(page);
+    await frame("end-key");
+    await page.keyboard.press("Home");
+    const box = (await page.locator(`${dialog} .subagents-body`).boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    /* A notch that stops between two rows, then all the way down. */
+    for (const [name, by] of [["wheel-notch", 70], ["wheel-end", 4_000]] as const) {
+      await page.mouse.wheel(0, by);
+      let before = -1;
+      for (let still = 0; still < 4;) {
+        await page.waitForTimeout(60);
+        const at = (await readPage(page)).scrollTop;
+        still = at === before ? still + 1 : 0;
+        before = at;
+      }
+      pages[name] = await readPage(page);
+    }
+    await frame("wheel-end");
+    return pages;
+  };
   const dot = (mark: Locator) => mark.evaluate((element) => {
     const style = getComputedStyle(element, "::after");
     return style.content === "none" ? null : { width: style.width, colour: style.backgroundColor };
@@ -56477,6 +56540,7 @@ describe("native subagents behind the engine icon", () => {
             expect(both.rows.map((row) => row.text.split(" · ").at(-1))).toEqual(["Haiku 5.5", "Haiku 5.5", "GPT-6.3 Astra", "GPT-6.3 Astra"]);
             expect([both.parents, both.spend]).toEqual([2, 1]);
             await frame("card-both-engines");
+            const bothPages = await readToTheEnd(page, (name) => frame(`card-both-engines-${name}`));
             await marks("t-export").click();
             await closed();
 
@@ -56491,6 +56555,7 @@ describe("native subagents behind the engine icon", () => {
             expect(many.rows.slice(3).every((row) => row.text.includes(word("closed")))).toBe(true);
             expect(many.resting.follows).toMatch(/[1-9]/);
             await frame("card-twelve");
+            const manyPages = await readToTheEnd(page, (name) => frame(`card-twelve-${name}`));
             await page.keyboard.press("Escape");
             await closed();
 
@@ -56552,6 +56617,17 @@ describe("native subagents behind the engine icon", () => {
               expect([name, list.resting.cut, list.resting.follows !== null]).toEqual([name, [], list.resting.scrolls]);
               expect([name, list.sideways, list.inWindow, list.coversTrigger, list.rows.every((row) => row.reached && row.inside)]).toEqual([name, false, true, false, true]);
             }
+            for (const [name, pages] of Object.entries({ bothPages, manyPages })) {
+              readings[`${label}-${name}`] = pages;
+              for (const [step, at] of Object.entries(pages)) {
+                /* No line under the heading or the footer, an engine's amount with its models, and the popover where it was. */
+                expect([name, step, at.cut, at.parted, at.size]).toEqual([name, step, [], [], pages.opened!.size]);
+                /* One gap above the divider, whatever line a page ends on. */
+                if (at.follows) expect([name, step, at.gap >= 6 && at.gap <= 10 ? "one gap" : at.gap]).toEqual([name, step, "one gap"]);
+              }
+              expect([name, pages.home!.scrollTop, pages["wheel-end"]!.atEnd, pages["wheel-end"]!.follows]).toEqual([name, 0, true, null]);
+            }
+            expect(manyPages["press-1"]).toBeDefined();
             expect(pageErrors).toEqual([]);
           } catch (error) {
             await frame("failure").catch(() => undefined);

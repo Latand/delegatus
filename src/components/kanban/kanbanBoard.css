@@ -2358,15 +2358,16 @@
 /* Padding and scrolling are the body's, so a press anywhere on the popover stays in it and never reaches the card. */
 .kb .popover.subagents-pop { display: flex; width: 320px; max-height: min(464px, 60vh, var(--subagents-room, 100vh)); padding: 0; overflow: hidden; }
 .subagents-frame { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
-.subagents-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-top: 40px; padding: 0 6px 6px; }
-/* Under a list that ends on a whole row with more to follow. At the end of the list its room stays, so nothing jumps. */
+/* The list marks what may start a page (NativeSubagents.tsx); a wheel or a finger comes to rest on one of those. */
+.subagents-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-snap-type: y mandatory; padding: 0 6px 6px; }
+/* Under a page that ends on a whole row with more to follow. At the end of the list its room stays, so nothing jumps. */
 .kb .subagents-more { position: relative; display: flex; flex: none; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border-top: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); text-align: left; }
 .kb .subagents-more:hover { color: var(--color-primary); }
 .kb .subagents-more[hidden] { display: none; }
 .kb .subagents-more[data-end] { visibility: hidden; }
 .kb .subagents-more svg { width: 14px; height: 14px; flex: none; }
-.kb .subagents-body .head { position: sticky; top: 0; z-index: 1; gap: 6px; padding: 12px 8px 6px; background: var(--surface-raised); }
-.subagents-parent { display: flex; align-items: center; gap: 6px; padding: 8px 8px 4px; font-size: var(--text-label); font-weight: 600; color: var(--color-muted); }
+.kb .subagents-frame > .head { flex: none; gap: 6px; padding: 12px 14px 6px; }
+.subagents-parent { display: flex; align-items: center; gap: 6px; padding: 8px 8px 4px; font-size: var(--text-label); line-height: 16px; font-weight: 600; color: var(--color-muted); }
 .subagents-parent > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .subagent-row { display: grid; grid-template-columns: 8px minmax(0, 1fr); column-gap: 8px; align-items: center; align-content: center; width: 100%; padding: 6px 8px; border-radius: var(--radius-control); text-align: left; }
 .subagent-row:hover:not(:disabled) { background: var(--surface-well); }
@@ -2376,8 +2377,8 @@
 .subagent-row:is([data-state="running"], [data-state="live"]) > i { background: var(--color-success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 22%, transparent); }
 .subagent-row[data-state="silent"] > i { background: transparent; border: 2px solid var(--color-success); }
 .subagent-row[data-state="dead"] > i { background: transparent; border: 1px solid var(--border-strong); }
-.subagent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-ui); font-weight: 600; color: var(--color-primary); }
-.subagent-meta { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-label); color: var(--color-muted); }
+.subagent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-ui); line-height: 17px; font-weight: 600; color: var(--color-primary); }
+.subagent-meta { grid-column: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-label); line-height: 16px; color: var(--color-muted); }
 .subagent-row:is([data-state="running"], [data-state="live"]) .subagent-state { color: var(--color-success); font-weight: 600; }
 .subagent-row:disabled .subagent-name { color: var(--color-muted); font-weight: 400; }
 /* The numbers the same icon has always given, under the list. */

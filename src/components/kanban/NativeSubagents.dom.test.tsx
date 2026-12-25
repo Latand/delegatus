@@ -122,34 +122,86 @@ test("Ukrainian says the same in the interface's own words", () => {
   expect(rows().map((row) => row.querySelector(".subagent-state")!.textContent)).toEqual(["працює", "готово"]);
 });
 
-test("a list taller than its popover ends on a whole row and counts the rows below it", () => {
-  /* happy-dom lays nothing out: rows of 45 px under a 40 px heading, in a popover with room for 300 px, 268 of them once the line under the list is there. */
-  const layout = (element: HTMLElement): { top: number; bottom: number } => {
-    if (element.classList.contains("subagents-body")) return { top: 0, bottom: element.clientHeight };
-    const at = rows().indexOf(element as HTMLButtonElement);
-    return { top: 40 + at * 45, bottom: 85 + at * 45 };
+/* happy-dom lays nothing out: rows of 45 px, a 28 px agent's name, 16 px lines of numbers 8 px apart, in a popover with
+   room for 300 px, 268 of them once the line under the list is there. `read` answers inside that layout. */
+function laidOut(read: (body: HTMLElement, more: HTMLButtonElement) => void, files: FileEntry[], agent: FileEntry | null = parent) {
+  const parts = (body: HTMLElement) => {
+    let top = 0;
+    return [...body.querySelectorAll<HTMLElement>(".subagents-parent, .subagent-row")].map((element) => {
+      const at = { element, top, bottom: top + (element.classList.contains("subagent-row") ? 45 : 28) };
+      top = at.bottom;
+      return at;
+    });
   };
+  const bodyOf = () => document.querySelector<HTMLElement>(".subagents-body")!;
+  const more = () => document.querySelector<HTMLButtonElement>(".subagents-more")!;
   const own = (name: string, get: (element: HTMLElement) => number) => {
     const before = Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, name);
     Object.defineProperty(dom.HTMLElement.prototype, name, { configurable: true, get() { return get(this as HTMLElement); } });
     return () => { if (before) Object.defineProperty(dom.HTMLElement.prototype, name, before); else delete (dom.HTMLElement.prototype as unknown as Record<string, unknown>)[name]; };
   };
-  const more = () => document.querySelector<HTMLButtonElement>(".subagents-more")!;
+  const contentHeight = (body: HTMLElement) => (parts(body).at(-1)?.bottom ?? 0) + (parseFloat(body.style.paddingBottom) || 0);
   const rect = dom.HTMLElement.prototype.getBoundingClientRect;
   const restore = [
-    own("scrollHeight", () => 40 + rows().length * 45),
-    own("clientHeight", (element) => Math.min(parseFloat(element.style.maxHeight) || Infinity, more().hidden ? 300 : 268, 40 + rows().length * 45)),
+    own("scrollHeight", contentHeight),
+    own("offsetHeight", (element) => (element.classList.contains("subagents-more") ? 32 : 0)),
+    own("clientHeight", (element) => Math.min(parseFloat(element.style.maxHeight) || Infinity, more().hidden ? 300 : 268, contentHeight(element))),
   ];
-  dom.HTMLElement.prototype.getBoundingClientRect = function (this: unknown) { return layout(this as HTMLElement) as never; };
+  dom.HTMLElement.prototype.getBoundingClientRect = function (this: unknown) {
+    const element = this as HTMLElement;
+    const body = bodyOf();
+    if (element === body) return { top: 0, bottom: body.clientHeight, height: body.clientHeight } as never;
+    const at = parts(body).find((part) => part.element === element) ?? { top: 0, bottom: 0 };
+    return { top: at.top - body.scrollTop, bottom: at.bottom - body.scrollTop, height: at.bottom - at.top } as never;
+  };
   try {
-    const many = Array.from({ length: 12 }, (_, index) => child(`Compare shard ${index + 1}`, { authoritativeTurn: ended(`2026-12-24T09:${10 + index}:00Z`) }));
-    render([parent, ...many]);
+    render(files, agent);
     click(trigger());
-    expect([document.querySelector<HTMLElement>(".subagents-body")!.style.maxHeight, more().hidden, more().textContent]).toEqual(["265px", false, "7 more below"]);
-    render([parent, ...many.slice(0, 3)]);
-    expect([document.querySelector<HTMLElement>(".subagents-body")!.style.maxHeight, more().hidden]).toEqual(["", true]);
+    read(bodyOf(), more());
   } finally {
     dom.HTMLElement.prototype.getBoundingClientRect = rect;
     restore.forEach((undo) => undo());
   }
+}
+const shards = (count: number) => Array.from({ length: count }, (_, index) => child(`Compare shard ${index + 1}`, { authoritativeTurn: ended(`2026-12-24T09:${10 + index}:00Z`) }));
+
+test("a list taller than its popover turns in whole pages, and the line under it counts what follows", () => {
+  laidOut((body, more) => {
+    /* Five rows of twelve are whole in 268 px. */
+    expect([body.style.maxHeight, more.hidden, more.textContent]).toEqual(["225px", false, "7 more below"]);
+    click(more);
+    expect([body.scrollTop, more.textContent]).toEqual([5 * 45, "2 more below"]);
+    /* The last page starts on a whole row as well, and says nothing follows. */
+    click(more);
+    expect([body.scrollTop, body.style.maxHeight, more.dataset.end]).toEqual([7 * 45, "225px", ""]);
+  }, [parent, ...shards(12)]);
+});
+
+test("the keys bring a row onto a whole page, moving no further than it takes", () => {
+  laidOut((body, more) => {
+    /* Home comes back to the first row though it kept the focus while the list was turned. */
+    click(more);
+    expect([focusedRow(), body.scrollTop]).toEqual(["Compare shard 12", 5 * 45]);
+    key("Home");
+    expect(body.scrollTop).toBe(0);
+    for (let step = 0; step < 5; step += 1) key("ArrowDown");
+    expect([focusedRow(), body.scrollTop]).toEqual(["Compare shard 7", 45]);
+    key("End");
+    expect([focusedRow(), body.scrollTop]).toEqual(["Compare shard 1", 7 * 45]);
+    key("ArrowUp");
+    expect(body.scrollTop).toBe(7 * 45);
+    key("Home");
+    expect(body.scrollTop).toBe(0);
+  }, [parent, ...shards(12)]);
+});
+
+test("a list left between two rows settles on the nearer one, and one that fits has no line under it", () => {
+  laidOut((body) => {
+    body.scrollTop = 100;
+    act(() => { body.dispatchEvent(new dom.Event("scrollend") as unknown as Event); });
+    expect(body.scrollTop).toBe(90);
+  }, [parent, ...shards(12)]);
+  act(() => root.unmount());
+  root = createRoot(document.querySelector(".kb")!);
+  laidOut((body, more) => expect([body.style.maxHeight, more.hidden]).toEqual(["", true]), [parent, ...shards(3)]);
 });

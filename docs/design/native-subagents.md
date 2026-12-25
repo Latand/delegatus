@@ -20,9 +20,12 @@ This note says where the board shows them, and where their parent comes from.
   then silent, then finished with the newest first, then unavailable. A press
   opens the transcript in the board's agent window; closing it returns focus to
   the icon.
-- **A long list** ends on a whole row or line, and the line under it says how
-  many rows are below ("5 more below"). A press on it scrolls the list. In a low
-  window the popover takes the roomier side of the icon and never covers it.
+- **A long list** is read in pages. Each starts and ends on a whole row or
+  line, whether the line under it ("5 more below"), a key, the wheel or a finger
+  turned it, and an engine's tokens stay with their models. The line under the
+  list says how many rows are below and stays right under the text; the popover
+  keeps its size until it closes. In a low window the popover takes the roomier
+  side of the icon and never covers it.
 - **States** use the words of `subagentTray.state.*`. A subagent has no process
   of its own, so one that is writing reads "working" whether or not a host is
   known. A finished one reads "done", the word its own window's header uses.
