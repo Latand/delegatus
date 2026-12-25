@@ -1018,3 +1018,32 @@ test("a refreshed release is blocked when product changes arrive after its cut a
   expect((await changesSinceRelease(root, "v1.0.0", merged!, undefined, tag.boundary)).map(change => change.subject))
     .toContain("main advances after review (#82)");
 });
+
+test.each([false, true])("legacy publisher restores capture proof across restart (bound %s)", async bound => {
+  const h = publishFixture();
+  await productionReleaseController(h.ports).reconcile(h.project);
+  const original = h.requests.pop()!;
+  for (const stage of original.request.stages) stage.prompt = stage.prompt?.replace(/ --capture-seal \S+/g, "");
+  mutateReleaseProject(h.project, row => ({ ...row, live: { ...row.live!, request: original.request, verifiedCapture: undefined,
+    pipelineId: bound ? "publish" : null } }));
+  const observe = h.ports.observe;
+  const reconcile = () => productionReleaseController(h.ports).reconcile(h.project);
+  h.ports.observe = async (...args) => ({ ...(await observe(...args))!, captureSeal: undefined });
+  await reconcile();
+  expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+  expect(h.requests).toHaveLength(0);
+  h.ports.observe = async (...args) => ({ ...(await observe(...args))!, recoveryForPipeline: "other" });
+  if (bound) {
+    await reconcile();
+    expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+    h.ports.observe = async (...args) => ({ ...(await observe(...args))!,
+      recovery: { commit: "c".repeat(40), pr: 7, cut: "one" } });
+    await reconcile();
+    expect(readReleaseProject(h.project).live?.verifiedCapture).toBeUndefined();
+  }
+  h.ports.observe = observe;
+  await reconcile();
+  await reconcile();
+  expect(readReleaseProject(h.project).live?.verifiedCapture).toEqual({ commit: h.commit, seal: "llv-readme-test:" + "a".repeat(64) });
+  expect(h.requests).toEqual(bound ? [] : [original]);
+});

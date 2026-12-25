@@ -46,6 +46,32 @@ function serialized(project: string, work: () => Promise<string | null>): Promis
   }).finally(() => { if (locks.get(project) === next) locks.delete(project); });
   locks.set(project, next); return next;
 }
+type Observation = NonNullable<Awaited<ReturnType<ReleasePorts["observe"]>>>;
+
+function matchesPublisher(run: ReleaseRun, observed: Observation) {
+  const candidate = observed.recovery;
+  return !!candidate && candidate.commit === run.request?.baseRef
+    && candidate.cut === run.cut
+    // Older standalone recovery requests did not save a preparation ID.
+    && (!run.releasePipelineId || observed.recoveryForPipeline === run.releasePipelineId)
+    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(` for release PR ${candidate.pr}.`));
+}
+
+// Backfill only controller metadata. The frozen request may already have reached create.
+function restorePublisherCapture(project: string, claim: ReleaseRun, observed: Observation) {
+  const seal = observed.captureSeal;
+  if (!seal || !capturePattern.test(seal) || !observed.recovery || observed.policy.lastTag.name !== claim.lastTag
+    || !matchesPublisher(claim, observed)) return null;
+  const verifiedCapture = { commit: observed.recovery.commit, seal };
+  return mutateReleaseProject(project, row => {
+    const live = row.live;
+    if (!live || live.phase !== "publish" || live.key !== claim.key || live.pipelineId !== claim.pipelineId
+      || live.taskId !== claim.taskId || live.cut !== claim.cut || live.lastTag !== claim.lastTag
+      || live.verifiedCapture || !matchesPublisher(live, observed)) return row;
+    return { ...row, live: { ...live, verifiedCapture } };
+  }).live?.verifiedCapture;
+}
+
 /** Records the exact create payload before dispatch. The engine owns its durable replay key. */
 async function admit(project: string, ports: ReleasePorts): Promise<string | null> {
   let row = readReleaseProject(project); let run = row.live;
@@ -66,11 +92,7 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
   run = row.live;
   if (!run || run.key !== claim.key || run.cut !== claim.cut || run.pipelineId || !run.request) return null;
   const candidate = observed.recovery;
-  const releasePrMerged = !!candidate && candidate.commit === run.request.baseRef
-    && candidate.cut === run.cut
-    // Older standalone recovery requests did not save a preparation ID.
-    && (!run.releasePipelineId || observed.recoveryForPipeline === run.releasePipelineId)
-    && run.request.stages.some(stage => stage.id === "review" && stage.prompt?.includes(` for release PR ${candidate.pr}.`));
+  const releasePrMerged = matchesPublisher(run, observed);
   if (run.phase === "publish") {
     // A tag may arrive between handoff and admission or while recovering a
     // saved publisher request. Reconciliation owns settlement once npm agrees.
@@ -82,8 +104,9 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
       if (ports.lookup?.(run.key)) return "release: release-in-flight";
       return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
     }
-    if (releasePrMerged && (!run.verifiedCapture || run.verifiedCapture.commit !== candidate.commit
-      || run.verifiedCapture.seal !== observed.captureSeal)) return "release: awaiting verified README capture";
+    const capture = run.verifiedCapture ?? restorePublisherCapture(project, run, observed);
+    if (releasePrMerged && (!capture || capture.commit !== candidate?.commit
+      || capture.seal !== observed.captureSeal)) return "release: awaiting verified README capture";
     if (!releasePrMerged) {
       return settle(project, ports, run, "failed", "release-recovery-evidence-changed") ? "release: recovery-candidate-changed" : null;
     }
@@ -214,6 +237,11 @@ async function reconcileRun(project: string, ports: ReleasePorts): Promise<strin
   const outcome = lane?.state === "completed" && run.phase === "publish" ? "published"
     : lane?.state === "closed" ? lane.declined ? "declined" : "failed" : null;
   if (outcome) return settle(project, ports, run, outcome) ? `release: ${outcome}` : null;
+  if (run.pipelineId && lane && run.phase === "publish" && !run.verifiedCapture && ports.settings(project)?.enabled) {
+    const observed = await ports.observe(project, run.cut);
+    if (!observed || !ports.settings(project)?.enabled || !restorePublisherCapture(project, run, observed))
+      return "release: awaiting verified README capture";
+  }
   // A bound run still needs its pipeline lifecycle. Task completion cannot prove it.
   if (run.pipelineId) return lane ? null : "release: pipeline unreadable";
   if (run.phase !== "publish" && run.taskId && ports.taskDone(project, run.taskId)) {
