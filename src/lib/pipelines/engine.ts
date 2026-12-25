@@ -85,7 +85,8 @@ import { activeDrain, type DrainLease } from "@/lib/selfUpdate/drain";
 import { tryConversationActuation, withConversationActuation } from "@/lib/deliveryActuation";
 import { codexServiceTierRefusal, hiddenAccountsTierRefusal, tierOffers, CodexServiceTierUnavailableError } from "@/lib/accounts/codexServiceTiers";
 import { codexSessionRoots, listCodexAccounts } from "@/lib/accounts/codex";
-import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { antigravitySessionRoots, listAntigravityAccounts } from "@/lib/accounts/antigravity";
+import { isAntigravityTranscriptPath } from "@/lib/scanner/antigravityNative";
 import { accountManager, AccountAuthenticationRequiredError, ProjectAccountRefusedError, resolveProjectSpawnAfterLiveRead } from "@/lib/accounts/manager";
 import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot";
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
@@ -3526,7 +3527,20 @@ export function defaultPipelinePorts(
       return remaining !== null && remaining.percent > 0;
     },
     sleep: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
-    durableTurnEvidence: durableStageTurnEvidence,
+    durableTurnEvidence: async (engine, pathname, ...options) => {
+      // Check the native path on both the early report read and the later
+      // recovery read. Spawn parent admission keeps its own source policy.
+      if (engine === "antigravity") {
+        try {
+          const real = await fs.promises.realpath(pathname);
+          const roots = await Promise.all(antigravitySessionRoots().map(root => fs.promises.realpath(root).catch(() => null)));
+          if (!roots.some(root => root && isAntigravityTranscriptPath(root, real))
+            || !(await fs.promises.stat(real)).isFile()) return null;
+          pathname = real;
+        } catch { return null; }
+      }
+      return durableStageTurnEvidence(engine, pathname, ...options);
+    },
     headCwd: (transcriptPath) => headCwd(transcriptPath),
     lastMessage: lastAssistantMessage,
     pathForConversation: (conversationId) => conversationId.startsWith("conversation_")
@@ -4590,7 +4604,7 @@ function reportTurnFinished(attempt: PipelineStageAttempt, durable: StageTurnEvi
   const report = attempt.report;
   return Boolean(report && reportBelongsToTurn(attempt, durable)
     && durable?.turn === "terminal"
-    && (durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(report.at));
+    && (durable.terminalAt ?? durable.lastRecordAt ?? durable.terminalProviderMessage?.ts ?? durable.message?.ts ?? 0) >= unixMs(report.at));
 }
 
 function stageRestartSurvivor(attempt: PipelineStageAttempt, ports: PipelinePorts): boolean {
@@ -4700,26 +4714,38 @@ async function settleOnRecordedReport(
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const pathname = attempt.agentPath ?? (attempt.conversationId ? ports.pathForConversation(attempt.conversationId) : null)
     ?? receipt?.transcript ?? receipt?.stagedTranscript ?? null;
-  const durable = evidence === undefined && pathname && ports.sourcePathAllowed(pathname)
+  const durable = evidence === undefined && pathname
+    && (attempt.effectiveRole.engine === "antigravity" || ports.sourcePathAllowed(pathname))
     ? await ports.durableTurnEvidence(attempt.effectiveRole.engine, pathname, attempt.report.at, attemptEvidenceFloor(attempt))
     : evidence;
+  if (!reportBelongsToTurn(attempt, durable)) return false;
   const reportedActive = attempt.paneId ? await ports.paneAgentAlive(attempt.paneId)
     : attempt.conversationId ? await ports.conversationAgentActive(attempt.conversationId) : null;
-  const projectedActive = reportedActive === false && stageRestartSurvivor(attempt, ports) ? null : reportedActive;
-  /* No turn of a process proven gone will ever finish, so a report on record
-     settles as it stands however the transcript was left. */
-  const active = projectedActive === null && !reportTurnFinished(attempt, durable) && await stageHostProvenGone(attempt, ports)
-    ? false : projectedActive;
+  const active = reportedActive === false && stageRestartSurvivor(attempt, ports) ? null : reportedActive;
   const recovery = stagedLaunchRecovery(receipt);
   const stopped = recovery && (recovery.stopped || unixMs(ports.now()) - recovery.startedAt >= STAGED_RECOVERY_BUDGET_MS);
-  if (!reportBelongsToTurn(attempt, durable)) return false;
-  if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) return false;
+  if (!reportTurnFinished(attempt, durable) && active !== false && !(stopped && active !== true)) {
+    // A session projection can outlive its process. Recheck a launch exit
+    // after probing for a successor, including one adopted during restart.
+    if (attempt.paneId || !attempt.conversationId) return false;
+    const exited = attempt.launchId && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
+    const host = await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true });
+    if (host?.state === "alive") return false;
+    if (host?.state !== "gone" && (!exited || stageRestartSurvivor(attempt, ports)
+      || !ports.conversationHostExited?.(attempt.conversationId, attempt.launchId))) return false;
+  }
   if (durable?.backgroundTasks?.length) {
+    // A command can outlive the host that owned its notification.
     const work = await stageBackgroundWork(attempt, durable.backgroundTasks, ports);
     if (work.running.length || active !== false && work.live.length) return false;
   }
+  // A new turn raced a lookup. Keep the fenced fallback off the old snapshot.
+  if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse, durable);
   if (!parsed) return false;
+  // Early report settlement bypasses holdForBackgroundTasks, which normally
+  // clears this wait after the last task notification.
+  delete attempt.backgroundWait;
   if (pathname && durable && !durable.launchOnly && durable.turn !== "unknown"
     && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(attemptEvidenceFloor(attempt))) attempt.agentPath = pathname;
   attempt.completedAt = null;

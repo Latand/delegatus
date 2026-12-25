@@ -29,6 +29,8 @@ export type StageTurnEvidence = {
   /** Native snapshot used to fence an awaited control lookup before launch. */
   snapshot?: { path: string; signature: string };
   turn: "terminal" | "busy" | "unknown";
+  /** Native end time when later bookkeeping can follow the terminal event. */
+  terminalAt?: number;
   message: { text: string; ts: number } | null;
   /** Prose written before this attempt's stage_report call, when the agent
       followed its detailed answer with a shorter closing message. */
@@ -739,6 +741,29 @@ export async function durableStageTurnEvidence(
   }
   const reportTime = reportAt ? Date.parse(reportAt) : NaN;
   const startedTime = attemptStartedAt ? Date.parse(attemptStartedAt) : NaN;
+  if (engine === "antigravity") {
+    // ACP writes a separate lifecycle event after flushing assistant prose.
+    // Neither prose nor a later metadata record dates the end of the turn.
+    const turn = turnStateFromRecords(read.records, engine);
+    let message: StageTurnEvidence["message"] = null;
+    let reportProse: string | null = null;
+    for (const record of read.records) {
+      if (record.type !== "assistant.message") continue;
+      const text = stringValue(recordValue(record.data)?.content)?.trim();
+      const ts = recordTs(record, 0);
+      if (!text || ts <= startedTime) continue;
+      message = { text, ts };
+      if (ts <= reportTime) reportProse = text;
+    }
+    if (snapshot === null || transcriptSnapshot(transcriptPath) !== snapshot) return null;
+    return {
+      snapshot: { path: transcriptPath, signature: snapshot },
+      turn: turn.state === "idle" ? "unknown" : turn.state,
+      ...(turn.state === "terminal" ? { terminalAt: Date.parse(turn.terminalAt ?? "") || 0 } : {}),
+      lastRecordAt: recordTs(read.records.at(-1) ?? {}, 0) || null,
+      message, reportProse,
+    };
+  }
   const cutTime = afterCutAt && afterCutAt > 0 ? afterCutAt : NaN;
   let promptBoundary = afterCutAt === 0 && Number.isFinite(startedTime) ? startedTime : cutTime;
   let evidenceRead = read;
