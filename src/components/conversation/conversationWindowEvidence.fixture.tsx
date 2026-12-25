@@ -2400,7 +2400,7 @@ function mountTimeline(root: HTMLElement): void {
   const pictures = [inventedFrame(390, 640, 210, "184.20"), inventedFrame(1280, 800, 150, "184.19")];
   /* Every message of the conversation went through Delegatus and has a sender,
      as an installation with members records it. */
-  const steps = (scene === "kinds" ? kindSteps(lang, pictures[0]!) : scene === "people" ? peopleSteps(lang, pictures[1]!)
+  const steps = (scene === "kinds" ? kindSteps(lang, pictures[0]!) : scene === "people" ? peopleSteps(lang, pictures)
     : timelineSteps(lang, scene === "done" ? "done" : "work", pictures))
     .map((step, n) => "ask" in step ? { ...step, sent: deliveryDedupToken(`timeline-${n}`) } : step);
   /* The last step began a few seconds ago. */

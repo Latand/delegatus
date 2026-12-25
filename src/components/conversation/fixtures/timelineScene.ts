@@ -133,10 +133,10 @@ const PEOPLE = {
 } as const;
 
 /** Every kind of message a conversation gets, each with a short answer after it. */
-export function peopleSteps(lang: Lang, picture: string): Step[] {
+export function peopleSteps(lang: Lang, pictures: readonly string[]): Step[] {
   const text = PEOPLE[lang];
   return [
-    { ask: text.short }, { ask: text.seen, pictures: [picture] }, { ask: "", pictures: [picture] }, { ask: text.long }, { ask: text.lines }, { ask: text.form },
+    { ask: text.short }, { ask: text.seen, pictures: pictures.slice(1) }, { ask: "", pictures: pictures.slice(0, 1) }, { ask: text.long }, { ask: text.lines }, { ask: text.form },
     { ask: text.agent, by: "reviewer" }, { ask: text.tick, by: "seat-tick" },
   ].flatMap((step): Step[] => [step, { say: text.reply }]);
 }
