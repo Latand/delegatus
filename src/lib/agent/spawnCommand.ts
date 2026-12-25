@@ -1086,6 +1086,21 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    /* Only the operator's own named choice passes their account reserve:
+       not an agent's, a service's or a team member's. */
+    const operatorChoice = !agentInitiated && internalServiceClaim(req).claim !== "valid" && !workspacePrincipal;
+    /* Admission reads the selected account again under the account lock: a
+       reserve may have closed on it since it was picked. */
+    const assertSelectedAccount = (accountId: string): void => {
+      if (engine !== "claude" && engine !== "codex") return;
+      const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
+        accounts: [{ id: accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+        bindings: ranking ? accountProjectBindings() : [], requestedId: accountId,
+        ...(ranking ? { requireCapacity: true, ranking } : { reserveExempt: operatorChoice && accountId === requestedAccountId }) });
+      if (selection.kind !== "available" && (ranking || (selection.kind === "exhausted" && selection.reserve))) {
+        throw new ProjectAccountRefusedError(selection, engine, spawnProject);
+      }
+    };
     /* Operator decision, 2026-12-19: a launch that names a Claude account which
        cannot start is refused, never started on another Claude account, and
        the operator is asked in a decision form (one per project and account
@@ -1104,9 +1119,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
           launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking,
-          /* Only the operator's own named choice passes their account reserve:
-             not an agent's, a service's or a team member's. */
-          { reserveExempt: !agentInitiated && internalServiceClaim(req).claim !== "valid" && !workspacePrincipal });
+          { reserveExempt: operatorChoice });
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1308,12 +1321,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           || current.home !== account.home || current.transcriptRoot !== account.transcriptRoot) {
           throw new AccountAdmissionChangedError();
         }
-        if (ranking && (engine === "claude" || engine === "codex")) {
-          const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-            bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
-          if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
-        }
+        assertSelectedAccount(account.accountId);
         dependencies.assertAccountAdmission?.(account.accountId);
         commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
@@ -1642,12 +1650,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (!latest || !fromScratch(latest)) return;
           if (!fromScratch(current)) throw new AccountAdmissionChangedError();
           dependencies.assertLaunchReservation?.();
-          if (ranking && (engine === "claude" || engine === "codex")) {
-            const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
-              bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
-            if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
-          }
+          assertSelectedAccount(account.accountId);
           dependencies.assertAccountAdmission?.(account.accountId);
           commitReplayAdmission?.();
         };

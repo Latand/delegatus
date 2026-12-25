@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,9 +30,12 @@ process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 const { createManagedCodexAccount, listCodexAccounts } = await import("./codex");
 const { setCodexAccountSpendCredits } = await import("./codex");
 const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
-const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
+const { accountManager, ProjectAccountRefusedError, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
 const { codexObservationFromProbe } = await import("./migration/quotaController");
+const spawnHealth = await import("./spawnHealth");
+const claudeOauth = await import("./claudeOauth");
+const { setAccountReserve } = await import("./accountReserve");
 const { AccountProjectBindingsUnreadableError } = await import("./projectBindings");
 const { AgentRegistry, agentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { resetProjectAliasesForTests } = await import("@/lib/projects/aliases");
@@ -913,3 +916,43 @@ for (const removal of ["hidden Main", "retired account"] as const) {
     if (project.kind === "available") expect(listed).toContain(project.account.accountId);
   });
 }
+
+/** Runs the direct launch with every credential current and `failing` refused by its live probe. */
+async function launchClaude(failing: readonly string[], used: Record<string, number>, requested?: string, reserveExempt?: boolean) {
+  const registry = agentRegistry();
+  const reads = spyOn(registry, "quotaObservations").mockReturnValue(Object.entries(used).map(([accountId, usedPercent]) => {
+    const row = observation(accountId, 10);
+    return { ...row, engine: "claude" as const, limits: { ...row.limits, weekly: { usedPercent, resetsAt: Math.floor(NOW / 1_000) + 86_400 } } };
+  }) as never);
+  const expiry = spyOn(claudeOauth, "claudeOauthMetadataAsync").mockImplementation(async account => (account.authPresent ? { expiresAt: NOW + 3_600_000, refreshable: false } : null));
+  const select = spawnHealth.selectHealthyClaudeAccount;
+  const health = spyOn(spawnHealth, "selectHealthyClaudeAccount").mockImplementation((accounts, preferred, _production, ...rest) =>
+    select(accounts, preferred, { now: () => NOW, probe: async (account: { id: string }) => failing.includes(account.id)
+      ? { kind: "unavailable", reason: "auth-failed" } : { kind: "admissible", basis: "current" } } as never, ...rest));
+  try { return await resolveHealthySpawnAccount("claude", requested, ATLAS, null, undefined, undefined, { reserveExempt }); }
+  finally { reads.mockRestore(); expiry.mockRestore(); health.mockRestore(); }
+}
+
+test.each(["bound", "unbound"] as const)("a failed health check never starts the launch on an account the reserve holds (%s)", async scope => {
+  const third = createManagedClaudeAccount("Third reviewer");
+  for (const home of listClaudeAccounts().filter(account => account.kind === "managed").map(account => account.home)) {
+    fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { ["access" + "Token"]: crypto.randomUUID(), expiresAt: NOW + 3_600_000 } }), { mode: 0o600 });
+  }
+  registryWith(spare, [], claudeSpare);
+  if (scope === "bound") bind([claudeSpare, claudeReserved, third.id], ATLAS, "claude");
+  setAccountReserve("claude", claudeReserved, { shape: "ceiling", percent: 85, daytime: null });
+  const used = { [claudeSpare]: 15, [claudeReserved]: 90, [third.id]: 40 };
+
+  expect((await launchClaude([], used)).accountId).toBe(claudeSpare);
+  // The next account comes from the project's own order, never the reserve.
+  expect((await launchClaude([claudeSpare], used)).accountId).toBe(third.id);
+  const held = await launchClaude([claudeSpare, third.id], used).then(() => null, (error: unknown) => error as InstanceType<typeof ProjectAccountRefusedError>);
+  expect(held).toBeInstanceOf(ProjectAccountRefusedError);
+  expect(held!.resolution).toMatchObject({ kind: "exhausted", reserve: expect.anything() });
+  // Naming it is the operator's own choice; anyone else is refused.
+  expect((await launchClaude([], used, claudeReserved, true)).accountId).toBe(claudeReserved);
+  await expect(launchClaude([], used, claudeReserved)).rejects.toBeInstanceOf(ProjectAccountRefusedError);
+  // Lifting the reserve makes it an ordinary substitute again.
+  setAccountReserve("claude", claudeReserved, null);
+  expect((await launchClaude([claudeSpare, third.id], used)).accountId).toBe(claudeReserved);
+});

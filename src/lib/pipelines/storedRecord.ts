@@ -215,14 +215,6 @@ function isStageSuspension(value: unknown): boolean {
     && (suspension.hold === undefined || isSuspensionHold(suspension.hold));
 }
 
-function isSuspensionHold(value: unknown): boolean {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const hold = value as Record<string, unknown>;
-  return typeof hold.accountId === "string" && hold.accountId.length > 0
-    && (hold.resetsAt === null || Number.isSafeInteger(hold.resetsAt) && (hold.resetsAt as number) >= 0)
-    && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
-}
-
 /** A park the operator's account reserve caused (`PipelineStageAttempt.accountReserveHold`). */
 function isAccountReserveHold(value: unknown): boolean {
   if (value === undefined) return true;
@@ -233,6 +225,14 @@ function isAccountReserveHold(value: unknown): boolean {
     && Array.isArray(hold.accountIds) && hold.accountIds.every(id => typeof id === "string" && id.length > 0)
     && (hold.move === undefined || !!hold.move && typeof hold.move === "object" && (hold.move as Record<string, unknown>).engine === "claude"
       && typeof (hold.move as Record<string, unknown>).detail === "string");
+}
+
+function isSuspensionHold(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const hold = value as Record<string, unknown>;
+  return typeof hold.accountId === "string" && hold.accountId.length > 0
+    && (hold.resetsAt === null || Number.isSafeInteger(hold.resetsAt) && (hold.resetsAt as number) >= 0)
+    && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
 }
 
 /** New optional cleanup checkpoints keep legacy repair rows readable. */

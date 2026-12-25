@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 import type { RuntimeHostClient } from "@/lib/runtime/client";
@@ -454,4 +454,35 @@ test("spawn admission grants only fresh deployers with a verified launcher, proj
     if (previous === undefined) delete process.env.LLV_VIEWER_CANONICAL_REMOTE;
     else process.env.LLV_VIEWER_CANONICAL_REMOTE = previous;
   }
+});
+
+test.each(["operator", "agent", "operator naming it"] as const)("a reserve that closes after the account was picked stops the launch at admission (%s)", async who => {
+  const { setAccountReserve } = await import("@/lib/accounts/accountReserve");
+  const cwd = fs.mkdtempSync(path.join(sandbox, "late-reserve-"));
+  const store = agentRegistry(), reset = Math.floor(Date.now() / 1_000) + 86_400, at = new Date(Date.now() - 1_000).toISOString();
+  const reads = spyOn(store, "quotaObservations").mockReturnValue([{ engine: "claude", accountId: "claude-test", authenticated: true, authCheckedAt: at, observedAt: at,
+    bootId: "boot-late-reserve", provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: { usedPercent: 10, resetsAt: reset }, weekly: { usedPercent: 90, resetsAt: reset }, plan: "max", capturedAt: reset - 86_401 } }] as never);
+  const base = dependencies(cwd);
+  const clientAttemptId = `late-reserve-${who.replaceAll(" ", "-")}`;
+  const body = { cwd, engine: "claude", ["prompt"]: "Inspect the checkout", clientAttemptId, ...(who === "operator naming it" ? { accountId: "claude-test" } : {}) };
+  const request = who === "agent" ? agentRequest(seedCaller("builder").capability, { ...body, role: "builder", model: "opus" }) : new NextRequest("http://127.0.0.1:8898/api/spawn", {
+    method: "POST", headers: { host: "127.0.0.1:8898", origin: "http://127.0.0.1:8898", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ title: "Exercise spawn route admission", mcpServers: [], ...body }),
+  });
+  try {
+    const response = await POST.withDependencies(request, { ...base,
+      resolveHealthySpawnAccount: async (...args) => {
+        const picked = await base.resolveHealthySpawnAccount!(...args);
+        setAccountReserve("claude", "claude-test", { shape: "ceiling", percent: 85, daytime: null });
+        return picked;
+      } });
+    const answer = await response.json() as { error?: string };
+    expect({ status: response.status, answer }).toMatchObject({ status: who === "operator naming it" ? 202 : 409 });
+    if (who === "operator naming it") expect(store.spawnReceiptForClientAttempt(clientAttemptId)).not.toBeNull();
+    else {
+      expect(answer.error).toContain("85%");
+      expect(store.spawnReceiptForClientAttempt(clientAttemptId)).toBeNull();
+    }
+  } finally { reads.mockRestore(); setAccountReserve("claude", "claude-test", null); }
 });

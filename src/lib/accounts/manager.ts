@@ -293,12 +293,29 @@ export async function resolveHealthySpawnAccount(
   const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
     accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
   const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
-  const accounts = named === null ? claudeAccounts.filter(account => {
+  /* The health pass may start this launch on another account than the one
+     picked above, so every substitute passes the project's own selection:
+     repeating it without the accounts already picked gives the order to try
+     them in, and leaves out the hidden ones and those past the operator's
+     reserve. One without a readable sign-in cannot start and stays, so that a
+     failed launch can name it. */
+  const substitutes: string[] = [];
+  const overCeiling = new Set<string>();
+  while (hasAutomatic && substitutes.length < claudeAccounts.length) {
+    const next = selectProjectAccount({ ...selectionInput, accounts: claudeAccounts, unavailableIds: substitutes, now: selectionTime });
+    if (next.kind !== "available" || next.accountId === null || substitutes.includes(next.accountId)) break;
+    substitutes.push(next.accountId);
+    if (next.ceilingsIgnored) overCeiling.add(next.accountId);
+  }
+  const accounts = claudeAccounts.filter(account => {
+    if (account.id === named) return true;
+    if (!substitutes.includes(account.id) && account.authPresent) return false;
+    if (named !== null) return true;
     const capacity = claudeCapacity.get(account.id);
     return ranking
       ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
       : capacity !== "exhausted";
-  }) : claudeAccounts;
+  });
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -317,7 +334,8 @@ export async function resolveHealthySpawnAccount(
       named !== null && requestedExists,
       active,
       model,
-      fallbackAccountIdsForProject(project, engine, bindings),
+      [...fallbackAccountIdsForProject(project, engine, bindings), ...overCeiling],
+      substitutes,
     );
     return {
       ...contextForSpawn(engine, selected.account.id, project),
@@ -328,6 +346,14 @@ export async function resolveHealthySpawnAccount(
     };
   } catch (error) {
     if (isAccountAdmissionRetryable(error)) throw error;
+    /* Only accounts the operator's reserve holds are left: the launch waits
+       for the reserve, and the refusal names it with the time it lifts. */
+    if (named === null) {
+      const held = selectProjectAccount({ ...selectionInput, accounts: claudeAccounts, unavailableIds: accounts.map(account => account.id), now: selectionTime });
+      if (held.kind === "exhausted" && held.reserve) {
+        throw new ProjectAccountRefusedError(held, engine, project, error instanceof Error ? error.message : String(error));
+      }
+    }
     /* A bound project whose pool produced no launchable account. Nothing was
        named, so there is no pin to degrade and nothing outside the pool to
        reach for — what is left is to REPORT, in the one wording every other

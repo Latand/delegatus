@@ -271,8 +271,9 @@ const productionDependencies: ClaudeSpawnHealthDependencies = {
  * A current OAuth expiry is required before the live usage probe runs. Live
  * validation outranks a transient probe failure within each binding tier.
  * Primary accounts, including refreshable credentials, precede fallback
- * accounts. An explicit admissible pin keeps its account; the active account
- * breaks ties inside the same binding and health tier for unpinned work.
+ * accounts. An explicit admissible pin keeps its account; `order` (the project's
+ * selection order), then the active account, breaks ties inside the same binding
+ * and health tier for unpinned work.
  */
 export async function selectHealthyClaudeAccount(
   accounts: ClaudeAccount[],
@@ -282,8 +283,11 @@ export async function selectHealthyClaudeAccount(
   fallbackPreferredId: string | null | undefined = preferredId,
   model?: string | null,
   fallbackAccountIds: readonly string[] = [],
+  order?: readonly string[],
 ): Promise<ClaudeSpawnAccountSelection> {
   const fallbackIds = new Set(fallbackAccountIds);
+  const places = new Map(order?.map((id, index) => [id, index]));
+  const place = (id: string) => places.get(id) ?? places.size;
   const now = dependencies.now();
   const forModel = (result: ClaudeValidityProbeResult): SpawnAccountAdmission => result.limitRead
     ? claudeValidityFromLimitRead(result.limitRead, now, model)
@@ -324,9 +328,12 @@ export async function selectHealthyClaudeAccount(
     ? admission.basis === "current" ? 2 : 1
     : 0;
   const select = (candidates: Evaluated[]) => candidates
-    .filter((candidate) => rank(candidate.admission) > 0)
+    // A missing credential at discovery can become readable during the probe.
+    // Diagnostic candidates outside the project order cannot become substitutes.
+    .filter((candidate) => rank(candidate.admission) > 0 && (!order || places.has(candidate.account.id)))
     .sort((left, right) => Number(fallbackIds.has(left.account.id)) - Number(fallbackIds.has(right.account.id))
       || rank(right.admission) - rank(left.admission)
+      || place(left.account.id) - place(right.account.id)
       || Number(right.account.id === fallbackPreferredId) - Number(left.account.id === fallbackPreferredId)
       || left.account.id.localeCompare(right.account.id))[0];
   const result = (selected: Evaluated, requested?: Evaluated | null): ClaudeSpawnAccountSelection => ({
