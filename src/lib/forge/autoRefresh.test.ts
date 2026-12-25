@@ -4164,14 +4164,19 @@ test.each(["confirmed", "missing", "changed", "conflict"])("legacy integration r
   });
 });
 
-test.each(["owner", "policy", "head"])("retry after failed integration readback refuses a changed %s", async change => {
+test.each(["owner", "policy", "revision", "head", "branch", "fork", "base branch"])("retry after failed integration readback refuses a changed %s", async change => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   const store = await storedIntegration(h, true);
   await h.sweep();
   expect(store.current().merge?.state).toBe("blocked");
   h.advance(2 * MERGE_POLL_MS);
   expect((await store.retry()).error).toBeUndefined();
+  h.setBase(MAIN_2);
   if (change === "head") h.prs.get(11)!.head = HEAD_B;
+  if (change === "branch") h.prs.get(11)!.branch = "renamed";
+  if (change === "base branch") h.prs.get(11)!.base = "other";
+  if (change === "fork") Object.assign(h.prs.get(11)!, { branch: "topic", fork: true });
+  if (change === "revision") h.setSetting({ changedAt: iso(h.now()) });
   if (change === "policy") h.setSetting({ enabled: false });
   if (change === "owner") {
     const current = store.current();
@@ -4181,10 +4186,12 @@ test.each(["owner", "policy", "head"])("retry after failed integration readback 
   await h.sweep();
   expect(store.current().delivery!.active).toBe(false);
   expect(store.current().merge!.integration!.cycles).toBe(0);
+  expect(store.current().merge!.refresh!.base).toBe(MAIN_1);
+  expect(store.probes()).toBe(1);
   expect(h.merges()).toHaveLength(0);
 });
 
-test.each(["denied", "granted", "revoked", "policy", "replay", "replay-revoked"])("CLEAN base movement checks workspace and policy before updating: %s", async mode => {
+test.each(["denied", "granted", "revoked", "recorded", "policy", "replay", "replay-revoked"])("CLEAN base movement checks workspace and policy before updating: %s", async mode => {
   const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
   const { createWorkspace } = await import("@/lib/team/workspaces");
   const { h, git, plans, pushes } = behindQueue(1, { mergeBase: MAIN_1, pr: { mergeStateStatus: "CLEAN" } });
@@ -4211,6 +4218,14 @@ test.each(["denied", "granted", "revoked", "policy", "replay", "replay-revoked"]
       plans.length = 0;
       h.advance(2 * MERGE_POLL_MS);
       if (mode === "replay") revoke();
+    }
+    if (mode === "recorded") {
+      const mutate = h.ports.mutate;
+      h.ports.mutate = async (id, change) => {
+        const saved = await mutate(id, change);
+        if (saved && h.merge(id)?.state === "updating") revoke();
+        return saved;
+      };
     }
     if (mode.endsWith("revoked")) git.planned = revoke;
     if (mode === "policy") git.planned = () => h.setSetting({ changedAt: iso(T0) });
@@ -4313,6 +4328,8 @@ test("expiry cannot release an unsettled peer's batch effect", async () => {
   await h.sweep();
   const stopped = store.current(), peer = structuredClone(stopped);
   peer.id = "peer";
+  peer.worktreeDir = stopped.worktreeDir.slice(0, -stopped.id.length) + peer.id;
+  peer.branch = stopped.branch.slice(0, -stopped.id.length) + peer.id;
   peer.delivery!.ownerId = peer.id;
   Object.assign(peer.delivery!.target, { branch: "refs/heads/peer", pr: 12 });
   Object.assign(peer.merge!, { prNumber: 12, state: "merging", effectUncertain: true });

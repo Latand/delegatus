@@ -1484,13 +1484,15 @@ export function initializeStateCollections(
   for (const seed of seeds) checkPipelineReader(filename, seed);
   ensureFirstSqliteCutover(filename, seeds);
   const allowFencedExisting = !options.reimportExisting && stateCollectionsInitialized(filename, seeds);
-  // Hooks and other readers may use committed collections while a newer
-  // release still owes derived indexes. Only the startup owner repairs them.
-  if (allowFencedExisting && !mayRunStateStartupMutation(path.dirname(filename))) {
+  // A strict reader inspecting a restored five snapshot needs no schema
+  // repair, even though VACUUM INTO leaves its journal in DELETE mode.
+  const hotImport = seeds.some(seed => pipelineMigrations.has(seed.collection));
+  const promotePipelines = !hotImport || declaresPipelineUpgrade(seeds);
+  if (allowFencedExisting && (!promotePipelines || !mayRunStateStartupMutation(path.dirname(filename)))) {
     assertSqliteInitializationAuthority(filename, true);
     return;
   }
-  const db = openDatabase(filename, !seeds.some(seed => pipelineMigrations.has(seed.collection)) || declaresPipelineUpgrade(seeds));
+  const db = openDatabase(filename, promotePipelines);
   try {
     if (!options.reimportExisting && collectionMarkersMatch(db, seeds)) {
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
@@ -1500,8 +1502,7 @@ export function initializeStateCollections(
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
       // A promotion decision can predate another writer's committed import.
       // Keep every existing hot collection and seed only the missing ones.
-      const hotImport = seeds.some(seed => pipelineMigrations.has(seed.collection));
-      if (declaresPipelineUpgrade(seeds)) upgradePipelineCollectionsToSix(db, filename);
+      if (hotImport && promotePipelines) upgradePipelineCollectionsToSix(db, filename);
       if (options.reimportExisting && !hotImport && !collectionMarkersMatch(db, seeds)) {
         const removeLease = db.query("DELETE FROM state_leases WHERE collection = ?");
         const removeCollection = db.query("DELETE FROM state_collections WHERE collection = ?");

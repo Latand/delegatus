@@ -81,7 +81,10 @@ for (const boundary of boundaries) {
       expect((await startPipelineIntegration(p, h.ports)).error).toBeUndefined();
       expect(current(box).cursor?.stageId).toBe(resolving ? "integration-resolve" : "integration-review");
       expect(mergeEligible(current(box))).toBe(false);
-      if (boundary === "divergent") await git(worktree, "commit", "--allow-empty", "-m", "Private local work");
+      if (boundary === "divergent") {
+        const privateTip = await git(repo, "commit-tree", `${featureHead}^{tree}`, "-p", featureHead, "-m", "Private local work");
+        await git(repo, "update-ref", p.delivery!.target.branch, privateTip, featureHead);
+      }
       const local = await git(worktree, "rev-parse", "HEAD");
       if (boundary === "dirty") fs.writeFileSync(path.join(worktree, "feature.ts"), "operator draft\n");
       if (boundary === "ignored") {

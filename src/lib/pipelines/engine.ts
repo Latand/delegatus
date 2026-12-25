@@ -20739,7 +20739,7 @@ export async function startPipelineIntegration(expected: Pipeline, ports: Pipeli
     || source === expected.delivery?.target.branch.replace(/^refs\/heads\//, "")) return { error: "integration base branch is unconfirmed" };
   // Build stages against the proposed tuple. Its replacement, receipt and
   // owner claim commit together only after the remote and old tuple agree.
-  const proposal = structuredClone(expected);
+  const proposal = retryBase ? structuredClone(expected) : expected;
   if (retryBase) {
     const merge = proposal.merge!, item = merge.integration;
     if (!item || reservation.attempt >= merge.attempts || !/^[0-9a-f]{40}$/i.test(retryBase)

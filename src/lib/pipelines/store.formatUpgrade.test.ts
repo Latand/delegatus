@@ -459,10 +459,12 @@ test.each([
   ["import", "UPDATE state_imports SET mirror_revision=16"],
   ["unknown table", "UPDATE other_history SET stamp=9007199254740993"],
 ])("a divergent %s refuses restore before schema repair", async (_kind, change) => isolated(root => {
-  oldState(root);
+  // The flow must predate the retained pair. A subsequent flow initializer
+  // would itself complete the upgrade before this simulated interruption.
   const filename = path.join(root, "state.sqlite");
   initializeStateCollections(filename, [{ collection: "flows", schemaVersion: 3, migrationId: "flows-json-v1",
     loadRecords: () => [{ id: "flow" }], key: () => "flow" }]);
+  oldState(root);
   const db = new Database(filename);
   try {
     db.exec("CREATE TABLE other_history(stamp INTEGER); INSERT INTO other_history VALUES(9007199254740992)");
