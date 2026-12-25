@@ -173,6 +173,7 @@ test.each(["stale", "changed"] as const)("a %s SHA directs a failed Cloud builde
     expect(await f.remoteHead()).toBe(head);
     expect((await f.publish("f".repeat(40))).error).toContain("use retry-stage");
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+    await step(f.h);
     await submitted(f.h);
     expect(attempt().n).toBe(2);
     expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
@@ -463,7 +464,9 @@ test.each(["success", "admission", "reservation", "transport"] as const)(
       if (boundary === "success") {
         expect(publicationChallenge(lane())).toBeUndefined();
         expect((await patchPipeline(id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+        await step(f.h);
         await submitted(f.h);
+        expect(attempt().n).toBe(2);
         expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
         expect(pushes).toBe(2);
       }
