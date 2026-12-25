@@ -3607,6 +3607,24 @@ test("a Viewer root with three engine-native children projects viewer/engine pro
   expect(children.map((child) => child?.parent)).toEqual([parentPath, parentPath, parentPath]);
 });
 
+test("subagents the registry holds no edge for still arrive with their engine provenance, parent and project", async () => {
+  /* What an install whose inventory does not run sends: transcripts alone. */
+  const thread = (serial: number) => ["01a00000", "0000", "7000", "8000", String(serial).padStart(12, "0")].join("-");
+  const parent = file(`/sessions/rollout-2026-12-24-${thread(1)}.jsonl`);
+  const child = { ...file(`/sessions/rollout-2026-12-24-${thread(2)}.jsonl`), nativeParentThreadId: thread(1), project: "folder-the-tool-moved-to" };
+  const claude = (name: string, kind: string) => ({ ...file(`/homes/account-b/projects/${name}`), name, kind, root: "claude-projects" as const, engine: "claude" as const, fmt: "claude" as const });
+  const session = claude("-repo/session-one.jsonl", "session");
+  const subagent = claude("-repo/session-one/subagents/agent-a1.jsonl", "subagent");
+  scannedFiles = [parent, child, session, subagent];
+
+  const body = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { files: FileEntry[] };
+  const answer = (pathname: string) => body.files.find((entry) => entry.path === pathname)!;
+
+  expect([child, subagent].map(({ path }) => [answer(path).spawnOrigin, answer(path).parent])).toEqual([["engine", parent.path], ["engine", session.path]]);
+  expect(answer(child.path).project).toBe(answer(parent.path).project);
+  expect([parent, session].map(({ path }) => answer(path).spawnOrigin)).toEqual([undefined, undefined]);
+});
+
 test("a custom session title (issue #33) overrides the derived title and keeps it as autoTitle", async () => {
   const sessionUuid = "019f4906-3f67-\x37b72-9fbc-9ec3b5ad1399";
   const sessionPath = `/sessions/rollout-2026-07-12T00-00-00-${sessionUuid}.jsonl`;

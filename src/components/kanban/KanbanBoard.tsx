@@ -59,6 +59,7 @@ import { reuseKanbanModel } from "./reuseKanbanModel";
 import { useStableCallback } from "./useStableCallback";
 import { BoardMenu } from "./compactMenu";
 import { KanbanPopover, useOverlay, type KanbanMenuItem } from "./kanbanMenus";
+import { NativeSubagentsProvider } from "./NativeSubagents";
 import { WorkLinksPanel } from "@/components/workLinks/WorkLinkChips";
 import { useWorkLinks, type WorkLinkTarget } from "@/components/workLinks/workLinksContext";
 import { KanbanReceipts, useReceipts } from "./KanbanReceipts";
@@ -2487,6 +2488,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
     recordFocusNavigation(file, props.overview ? file.project : project);
     openReaderFor(file);
   });
+  /* A subagent's row opens its transcript as a tile opens its own; the engine
+     icon that listed it gets the keyboard back when the window closes. */
+  const openSubagent = useStableCallback((path: string, from: HTMLElement | null) => {
+    const file = filesByPath.get(path);
+    if (!file) { openRecorded({ path, conversationId: null }); return; }
+    cardOpenMember(file);
+    openedFrom.current = from;
+  });
   /* «Answer» on a closed card (§4.3) goes where the answer is given: the
      decision form, the asking conversation, or the lane's menu. */
   const answerCard = useCallback((card: KanbanCardModel, state: CardState, anchor: HTMLElement) => {
@@ -3357,6 +3366,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
   return (
     <AccountChoiceContext.Provider value={accountChoice}>
     <KanbanDraftContext.Provider value={draftActions}>
+    <NativeSubagentsProvider files={files} now={modelNow} onOpen={openSubagent}>
     <div ref={rootRef} className="kb" data-kanban-board="" data-mode={mode} data-agent-window-open={shown || incoming ? "" : undefined} data-bar-menu={menu.open?.value.kind === "create" || menu.open?.value.kind === "tray" ? "" : undefined}>
       <CardFlights placements={placements} rootRef={rootRef} />
       {props.overview ? null : <SeatActionWires rootRef={rootRef} phone={false} seatRefs={seatRefs} tasks={storedTasks} pipelines={pipelines} files={files} onJump={jumpToWiredCard} />}
@@ -3655,6 +3665,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
         />
       ) : null}
     </div>
+    </NativeSubagentsProvider>
     </KanbanDraftContext.Provider>
     </AccountChoiceContext.Provider>
   );

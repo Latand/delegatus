@@ -87,6 +87,13 @@ export function isSubagent(file: FileEntry): boolean {
   return file.root === "claude-projects" && file.kind === "subagent";
 }
 
+/** A subagent its engine started inside a running turn, of either engine. It
+    belongs to its parent's conversation: no card, no project and no place in a
+    count of agents. */
+export function isNativeSubagent(file: FileEntry): boolean {
+  return file.spawnOrigin === "engine" || isSubagent(file);
+}
+
 /**
  * Child conversation inside a tree: a claude subagent or a codex session
  * spawned by a job. These are conversations, never finished technical items —

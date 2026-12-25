@@ -56394,6 +56394,318 @@ describe("the model mark says what a stage runs on next", () => {
   }, 1_200_000);
 });
 
+/* docs/design/native-subagents.md: what an engine started with its own tool, behind the engine icon of the agent
+   that started it. */
+describe("native subagents behind the engine icon", () => {
+  const card = (id: string) => `.card[data-id="task:${id}"]`;
+  const POPOVER = "[data-native-subagents-popover]";
+  const dialog = `[role="dialog"]:has(> ${POPOVER})`;
+  /** What the open list shows, and whether every row of it can be read and pressed. */
+  const readList = (page: Page, trigger: Locator) => trigger.evaluate((anchor, dialog) => {
+    const pop = document.querySelector<HTMLElement>(dialog)!;
+    const body = pop.querySelector<HTMLElement>(".subagents-body")!;
+    const more = pop.querySelector<HTMLElement>(".subagents-more")!;
+    const box = pop.getBoundingClientRect();
+    const own = anchor.getBoundingClientRect();
+    /* As it opened: every line of text the scroller's edge runs through, and what the line under it says follows. */
+    const edge = body.getBoundingClientRect().bottom;
+    const cut = [...body.querySelectorAll<HTMLElement>(".subagents-parent, .subagent-name, .subagent-meta, .pop-title, .pop-row, .pop-sub, .pop-note")]
+      .filter((line) => { const at = line.getBoundingClientRect(); return at.top < edge - 0.5 && at.bottom > edge + 0.5; }).map((line) => line.innerText);
+    const shown = more.getBoundingClientRect();
+    const resting = { cut, scrolls: body.scrollHeight > body.clientHeight + 1, follows: getComputedStyle(more).visibility === "visible" && shown.height > 0 && shown.bottom <= box.bottom + 0.5 ? more.innerText.trim() : null };
+    const rows = [...pop.querySelectorAll<HTMLButtonElement>(".subagent-row")].map((row) => {
+      row.focus({ preventScroll: true });
+      const at = row.getBoundingClientRect();
+      const top = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
+      return { state: row.dataset.state, text: row.innerText.replace(/\s+/g, " ").trim(), height: Math.round(at.height), reached: Boolean(top && row.contains(top)),
+        inside: at.left >= box.left - 0.5 && at.right <= box.right + 0.5 && at.top >= box.top - 0.5 && at.bottom <= box.bottom + 0.5 };
+    });
+    pop.querySelector<HTMLElement>(".subagent-row")!.focus({ preventScroll: true });
+    return {
+      rows, resting, parents: pop.querySelectorAll(".subagents-parent").length, spend: pop.querySelectorAll("[data-spend-pop]").length,
+      sideways: body.scrollWidth > body.clientWidth + 1,
+      inWindow: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+      coversTrigger: box.left < own.right - 0.5 && own.left < box.right - 0.5 && box.top < own.bottom - 0.5 && own.top < box.bottom - 0.5,
+    };
+  }, dialog);
+  /** The page of the list on screen, by the boxes of its text: what an edge runs through, and the room above the line under it. */
+  const readPage = (page: Page) => page.evaluate((dialog) => {
+    const pop = document.querySelector<HTMLElement>(dialog)!;
+    const body = pop.querySelector<HTMLElement>(".subagents-body")!;
+    const more = pop.querySelector<HTMLElement>(".subagents-more")!;
+    const follows = getComputedStyle(more).visibility === "visible" && more.offsetHeight > 0;
+    const upper = Math.max(body.getBoundingClientRect().top, pop.querySelector(".head")!.getBoundingClientRect().bottom);
+    const clip = body.getBoundingClientRect().bottom;
+    const divider = more.offsetHeight > 0 ? more.getBoundingClientRect().top : pop.getBoundingClientRect().bottom;
+    const lines: { text: string; top: number; bottom: number; owner: Element | null; amount: boolean }[] = [];
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.textContent?.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const box of range.getClientRects()) lines.push({ text: node.textContent, top: box.top, bottom: box.bottom, owner: node.parentElement!.closest(".pop-block"), amount: Boolean(node.parentElement!.closest(".pop-row")) });
+    }
+    const whole = (line: { top: number; bottom: number }) => line.top >= upper - 0.1 && line.bottom <= clip + 0.1;
+    const seen = lines.filter(whole);
+    const last = Math.max(...seen.map((line) => line.bottom));
+    const box = pop.getBoundingClientRect();
+    return {
+      cut: lines.filter((line) => !whole(line) && line.top < clip - 0.1 && line.bottom > upper + 0.1).map((line) => line.text),
+      /* An engine's amount on screen with a line of its block that is not. */
+      parted: lines.filter((line) => line.owner && seen.some((other) => other.amount && other.owner === line.owner) && !whole(line)).map((line) => line.text),
+      follows: follows ? more.innerText.trim() : null, gap: Math.round((divider - last) * 10) / 10, scrollTop: body.scrollTop,
+      atEnd: body.scrollTop + body.clientHeight >= body.scrollHeight - 1,
+      names: seen.map((line) => line.text).filter((_, index) => index < 40), size: [Math.round(box.top), Math.round(box.height)],
+    };
+  }, dialog);
+  /** Read an open list to its end three ways: its own line, the End key and the wheel. */
+  const readToTheEnd = async (page: Page, frame: (name: string) => Promise<unknown>) => {
+    const pages: Record<string, Awaited<ReturnType<typeof readPage>>> = { opened: await readPage(page) };
+    const more = page.locator(`${dialog} .subagents-more`);
+    for (let press = 1; pages[press === 1 ? "opened" : `press-${press - 1}`]!.follows && press < 20; press += 1) {
+      await more.click();
+      pages[`press-${press}`] = await readPage(page);
+      await frame(`more-${press}`);
+    }
+    await page.keyboard.press("Home");
+    pages.home = await readPage(page);
+    await page.keyboard.press("End");
+    pages.end = await readPage(page);
+    await frame("end-key");
+    await page.keyboard.press("Home");
+    const box = (await page.locator(`${dialog} .subagents-body`).boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    /* A notch that stops between two rows, then all the way down. */
+    for (const [name, by] of [["wheel-notch", 70], ["wheel-end", 4_000]] as const) {
+      await page.mouse.wheel(0, by);
+      let before = -1;
+      for (let still = 0; still < 4;) {
+        await page.waitForTimeout(60);
+        const at = (await readPage(page)).scrollTop;
+        still = at === before ? still + 1 : 0;
+        before = at;
+      }
+      pages[name] = await readPage(page);
+    }
+    await frame("wheel-end");
+    return pages;
+  };
+  const dot = (mark: Locator) => mark.evaluate((element) => {
+    const style = getComputedStyle(element, "::after");
+    return style.content === "none" ? null : { width: style.width, colour: style.backgroundColor };
+  });
+
+  browserTest("the card, the orchestrator and the conversation window open the list, by mouse, keyboard and touch", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "native-subagents");
+    const bundle = path.join(out, "bundle-server");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(bundle);
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    try {
+      await Promise.all(([[1440, 900], [1024, 900], [1000, 700]] as const).map(async ([width, height]) => {
+        for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+          const label = `${width}-${lang}-${theme}`;
+          const word = (state: "running" | "silent" | "closed") => translate(lang, state === "closed" ? "kanban.memberState.done" : `subagentTray.state.${state}`);
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1&subagents=1&cards=closed`, { width, height }, theme, lang, "reduce");
+          const frame = (name: string) => page.screenshot({ path: path.join(out, `${label}-${name}.png`) });
+          const marks = (id: string) => page.locator(`${card(id)} [data-spend="${id}"]`);
+          const show = async (id: string) => {
+            if (!await page.locator(card(id)).isVisible()) await page.locator('.tabs-nav [data-tab="assigned"]').first().click();
+            await page.locator(card(id)).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await marks(id).waitFor({ timeout: 30_000 });
+          };
+          const closed = () => page.locator(dialog).waitFor({ state: "detached", timeout: 5_000 });
+          try {
+            await page.locator(card("t-export")).waitFor({ state: "attached", timeout: 30_000 });
+            await show("t-export");
+            /* Not one of them has a card, a row on a card or a share of a card's agents. */
+            expect(await page.locator('[data-kanban-card*="/repo/sub-"], [data-kanban-card*="conversation_sub-"], [data-member^="/repo/sub-"]').count()).toBe(0);
+            /* Closed, the icon is where it was, with the board's working dot on the engine whose subagent works. */
+            for (const engine of ["claude", "codex"]) {
+              const mark = marks("t-export").locator(`[data-engine-mark="${engine}"]`);
+              expect(await dot(mark)).toMatchObject({ width: "6px" });
+            }
+            await page.mouse.move(2, 2);
+            await frame("closed");
+
+            /* Both engines on one card. */
+            await marks("t-export").click();
+            const both = await readList(page, marks("t-export"));
+            expect(both.rows.map((row) => row.state)).toEqual(["live", "closed", "live", "closed"]);
+            expect(both.rows.map((row) => row.text.includes(word("running")))).toEqual([true, false, true, false]);
+            expect(both.rows.map((row) => row.text.includes(word("closed")))).toEqual([false, true, false, true]);
+            /* A model reads the same in a row and in the numbers under it. */
+            expect(both.rows.map((row) => row.text.split(" · ").at(-1))).toEqual(["Haiku 5.5", "Haiku 5.5", "GPT-6.3 Astra", "GPT-6.3 Astra"]);
+            expect([both.parents, both.spend]).toEqual([2, 1]);
+            await frame("card-both-engines");
+            const bothPages = await readToTheEnd(page, (name) => frame(`card-both-engines-${name}`));
+            await marks("t-export").click();
+            await closed();
+
+            /* More than ten: the list scrolls inside itself. */
+            await show("t-search");
+            await marks("t-search").click();
+            const many = await readList(page, marks("t-search"));
+            expect(many.rows).toHaveLength(12);
+            expect(many.rows.slice(0, 3).map((row) => row.text.includes(word("silent")))).toEqual([false, false, true]);
+            /* The one that ended last leads the finished ones, and the line under the list counts what is below it. */
+            expect(many.rows.slice(3).map((row) => /\d+/.exec(row.text)?.[0])).toEqual(["9", "8", "7", "6", "5", "4", "3", "2", "1"]);
+            expect(many.rows.slice(3).every((row) => row.text.includes(word("closed")))).toBe(true);
+            expect(many.resting.follows).toMatch(/[1-9]/);
+            await frame("card-twelve");
+            const manyPages = await readToTheEnd(page, (name) => frame(`card-twelve-${name}`));
+            await page.keyboard.press("Escape");
+            await closed();
+
+            /* The card draws no mark for the engine whose subagent works there: its one mark says what it said, and opens no list. */
+            await show("t-links");
+            await marks("t-links").hover();
+            await page.locator('[data-spend-pop="t-links"]').waitFor({ timeout: 5_000 });
+            await marks("t-links").click();
+            expect([await page.locator(dialog).count(), await marks("t-links").getAttribute("aria-haspopup"), await marks("t-links").locator("[data-engine-mark], [data-working]").count()]).toEqual([0, null, 1]);
+            await frame("card-none");
+            await page.mouse.move(2, 2);
+
+            /* The orchestrator's header. */
+            const seat = page.locator("[data-orchestrator-incumbent] .subagents-trigger");
+            /* A low window folds the seat to one line. */
+            const folded = page.locator('[data-orchestrator-toggle][aria-pressed="false"]');
+            if (await folded.count()) await folded.click();
+            await seat.scrollIntoViewIfNeeded();
+            await seat.click();
+            const ofSeat = await readList(page, seat);
+            expect(ofSeat.rows.map((row) => row.state)).toEqual(["live", "closed"]);
+            await frame("orchestrator");
+            await page.keyboard.press("Escape");
+            await closed();
+            expect(await seat.evaluate((element) => element === document.activeElement)).toBe(true);
+
+            /* By keyboard, a finished subagent opens from its parent's card in the board's window. */
+            await show("t-search");
+            await marks("t-search").focus();
+            await page.keyboard.press("Enter");
+            await page.locator(dialog).waitFor();
+            await page.keyboard.press("End");
+            await page.keyboard.press("Enter");
+            const transcript = page.locator('[data-agent-window] [data-link-path^="/repo/sub-shard-"]').first();
+            await transcript.waitFor({ timeout: 10_000 });
+            await frame("transcript");
+            await page.keyboard.press("Escape");
+            await page.locator("[data-agent-window]").waitFor({ state: "detached", timeout: 10_000 });
+            expect(await marks("t-search").evaluate((element) => element === document.activeElement)).toBe(true);
+            await page.keyboard.press("Escape");
+
+            /* The conversation window's own engine mark: the parent is opened from its card, then its subagent. */
+            await show("t-export");
+            await page.locator(`${card("t-export")} .fold`).click();
+            const tile = page.locator(`${card("t-export")} [data-member="/repo/export-explore.jsonl"]`);
+            await tile.waitFor({ timeout: 10_000 });
+            await tile.click();
+            const header = page.locator('[data-agent-window] [data-kanban-reader] .subagents-trigger').first();
+            await header.waitFor({ timeout: 10_000 });
+            await header.click();
+            const ofWindow = await readList(page, header);
+            expect(ofWindow.rows.map((row) => row.state)).toEqual(["live", "closed"]);
+            await frame("window");
+            await page.locator(`${dialog} .subagent-row`).nth(1).click();
+            await page.locator('[data-agent-window] [data-link-path="/repo/sub-callers.jsonl"]').first().waitFor({ timeout: 10_000 });
+
+            for (const [name, list] of Object.entries({ both, many, ofSeat, ofWindow })) {
+              readings[`${label}-${name}`] = list;
+              expect([name, list.resting.cut, list.resting.follows !== null]).toEqual([name, [], list.resting.scrolls]);
+              expect([name, list.sideways, list.inWindow, list.coversTrigger, list.rows.every((row) => row.reached && row.inside)]).toEqual([name, false, true, false, true]);
+            }
+            for (const [name, pages] of Object.entries({ bothPages, manyPages })) {
+              readings[`${label}-${name}`] = pages;
+              for (const [step, at] of Object.entries(pages)) {
+                /* No line under the heading or the footer, an engine's amount with its models, and the popover where it was. */
+                expect([name, step, at.cut, at.parted, at.size]).toEqual([name, step, [], [], pages.opened!.size]);
+                /* One gap above the divider, whatever line a page ends on. */
+                if (at.follows) expect([name, step, at.gap >= 6 && at.gap <= 10 ? "one gap" : at.gap]).toEqual([name, step, "one gap"]);
+              }
+              expect([name, pages.home!.scrollTop, pages["wheel-end"]!.atEnd, pages["wheel-end"]!.follows]).toEqual([name, 0, true, null]);
+            }
+            expect(manyPages["press-1"]).toBeDefined();
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await frame("failure").catch(() => undefined);
+            throw new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+          } finally { await context.close(); }
+        }
+      }));
+
+      /* The closed cards draw the marks they draw with no subagent anywhere, with counted tokens and without. */
+      for (const spend of ["&spend=1", ""]) {
+        const drawn: unknown[] = [];
+        for (const subagents of ["", "&subagents=1"]) {
+          const { context, page } = await openFixture(browser, `${server.base}?cards=closed${spend}${subagents}`, { width: 1440, height: 900 }, "light", "en", "reduce");
+          await page.locator(card("t-links")).waitFor({ state: "attached", timeout: 30_000 });
+          if (spend) await page.locator(`${card("t-links")} [data-spend]`).waitFor({ state: "attached", timeout: 30_000 });
+          drawn.push(await page.locator("[data-kanban-card]").evaluateAll((cards) => cards.map((element) => [element.getAttribute("data-id"), element.querySelectorAll("[data-engine-mark]").length, Math.round(element.getBoundingClientRect().height)])));
+          if (subagents) {
+            await page.locator(card("t-links")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await page.screenshot({ path: path.join(out, `1440-en-light-marks${spend ? "" : "-no-tokens"}.png`) });
+            /* What the card has no mark for is behind the engine icon of that agent's own window. */
+            await page.locator(`${card("t-links")} .pb-pills [data-stage="implement"]`).click();
+            const header = page.locator("[data-agent-window] [data-kanban-reader] .subagents-trigger").first();
+            await header.waitFor({ timeout: 10_000 });
+            await header.click();
+            expect((await readList(page, header)).rows.map((row) => row.state)).toEqual(["live"]);
+          }
+          await context.close();
+        }
+        expect(drawn[1]).toEqual(drawn[0]);
+      }
+
+      /* A tablet's finger: every row and every engine mark that opens the list takes 44 px, and the card's menu button keeps its own. */
+      const context = await browser.newContext({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true, colorScheme: "light", reducedMotion: "reduce" });
+      const page = await context.newPage();
+      await page.goto(`${server.base}?spend=1&subagents=1&cards=closed`);
+      /** How far a tap still lands on the control, straight up and down and straight across its middle. */
+      const reach = (control: Locator) => control.evaluate((element) => {
+        const box = element.getBoundingClientRect();
+        const x = box.left + box.width / 2, y = box.top + box.height / 2;
+        const along = (dx: number, dy: number) => { let step = 0; while (step < 60 && element.contains(document.elementFromPoint(x + dx * (step + 1), y + dy * (step + 1)))) step += 1; return step; };
+        return { height: along(0, -1) + along(0, 1) + 1, width: along(-1, 0) + along(1, 0) + 1 };
+      });
+      const touch: Record<string, { height: number; width: number }> = {};
+      const listed = async (name: string, control: Locator) => {
+        touch[name] = await reach(control);
+        await control.tap();
+        const list = await readList(page, control);
+        readings[`1180-touch-${name}`] = { reach: touch[name], list };
+        await page.screenshot({ path: path.join(out, `1180-en-light-touch-${name}.png`) });
+        return list.rows.map((row) => row.height >= 44 && row.reached);
+      };
+      const seat = page.locator("[data-orchestrator-incumbent] .subagents-trigger");
+      await seat.waitFor({ timeout: 30_000 });
+      expect(await listed("orchestrator", seat)).toEqual([true, true]);
+      await page.keyboard.press("Escape");
+      if (!await page.locator(card("t-export")).isVisible()) await page.locator('.tabs-nav [data-tab="assigned"]').first().tap();
+      const marks = page.locator(`${card("t-export")} [data-spend="t-export"]`);
+      await marks.waitFor({ timeout: 30_000 });
+      await page.locator(card("t-export")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+      touch.menu = await reach(page.locator(`${card("t-export")} [data-menu="task:t-export"]`));
+      expect(await listed("card", marks)).toEqual([true, true, true, true]);
+      await page.keyboard.press("Escape");
+      await page.locator(`${card("t-export")} .fold`).tap();
+      await page.locator(`${card("t-export")} [data-member="/repo/export-explore.jsonl"]`).tap();
+      const header = page.locator("[data-agent-window] [data-kanban-reader] .subagents-trigger").first();
+      await header.waitFor({ timeout: 10_000 });
+      expect(await listed("window", header)).toEqual([true, true]);
+      expect(Object.entries(touch).filter(([, area]) => area.height < 44 || area.width < 44)).toEqual([]);
+      await context.close();
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      await browser.close();
+      server.stop();
+      fs.rmSync(bundle, { recursive: true, force: true });
+    }
+  }, 600_000);
+});
+
 describe("Year in Delegatus", () => {
   browserTest("owner Help, one local snapshot, every step and the downloadable year", async () => {
     const { ActivityStore } = await import("@/lib/activity/store");

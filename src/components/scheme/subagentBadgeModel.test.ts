@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { FileEntry } from "@/lib/types";
 
-import { subagentsOf } from "./subagentBadgeModel";
+import { nativeSubagentFamilies, subagentsOf } from "./subagentBadgeModel";
 
 function entry(overrides: Partial<FileEntry> & { path: string; conversationId: string }): FileEntry {
   return {
@@ -253,4 +253,50 @@ test("subagentsOf ranks a writing child above a silent-but-alive one above a fin
     ["wedged", "silent"],
     ["finished", "closed"],
   ]);
+});
+
+test("nativeSubagentFamilies lists what an engine started under its parent conversation, and the phone's list holds the same rows", () => {
+  const parent = entry({ path: "/parent", conversationId: "parent", title: "Fix the store", engine: "claude" });
+  const child = (name: string, overrides: Partial<FileEntry> = {}) => entry({ path: `/${name}`, conversationId: name, parent: parent.path, spawnOrigin: "engine", ...overrides });
+  const files = [
+    parent,
+    child("done", { proc: "done", model: "claude-haiku-5-5", engine: "claude" }),
+    child("working", { activity: "live", proc: "running", engine: "claude" }),
+    /* An earlier transcript of a subagent that was moved is not a second one. */
+    child("done-before", { conversationId: "done", migratedTo: "/done" }),
+    /* A worker launched through Delegatus has a card of its own. */
+    child("worker", { spawnOrigin: "viewer" }),
+    child("nested", { parent: "/working" }),
+    entry({ path: "/quiet", conversationId: "quiet" }),
+  ];
+  const families = nativeSubagentFamilies(files);
+  expect([...families.values()].map((family) => [family.id, family.title, family.engine, family.subagents.map((row) => row.id)])).toEqual([
+    ["parent", "Fix the store", "claude", ["working", "done"]],
+    ["working", "working", "claude", ["nested"]],
+  ]);
+  const phone = subagentsOf("parent", files).filter((row) => row.id !== "worker");
+  expect(families.get("parent")!.subagents).toEqual(phone);
+});
+
+test("a family lists the finished newest first and the unavailable last, while the phone keeps the order they were started in", () => {
+  const parent = entry({ path: "/parent", conversationId: "parent" });
+  const child = (name: string, startedAt: string, overrides: Partial<FileEntry> = {}) => entry({ path: `/${name}`, conversationId: name, parent: parent.path, spawnOrigin: "engine", sessionStartedAt: `2026-07-19T${startedAt}:00Z`, ...overrides });
+  const ended = (at: string) => ({ authoritativeTurn: { state: "terminal", source: "lifecycle", terminalAt: `2026-07-19T${at}:00Z` } }) as const;
+  const files = [
+    parent,
+    child("lost", "07:00", { path: "spawn:lost" }),
+    child("long", "08:00", ended("12:00")),
+    child("short", "09:00", ended("09:30")),
+    /* No turn record: its last write is when it ended. */
+    child("untold", "09:10", { proc: "done", mtime: Date.parse("2026-07-19T11:00:00Z") / 1_000 }),
+    child("working", "10:00", { activity: "live", proc: "running" }),
+  ];
+  expect(nativeSubagentFamilies(files).get("parent")!.subagents.map((row) => row.id)).toEqual(["working", "long", "untold", "short", "lost"]);
+  expect(subagentsOf("parent", files).map((row) => row.id)).toEqual(["working", "lost", "long", "short", "untold"]);
+});
+
+test("a family whose parent is outside the scan is still named by its conversation", () => {
+  const orphan = entry({ path: "/orphan", conversationId: "orphan", spawnOrigin: "engine",
+    durableLineage: { kind: "spawn", role: null, parentConversationId: "elsewhere", reviewsConversationId: null, memberships: [] } });
+  expect([...nativeSubagentFamilies([orphan]).values()].map((family) => [family.id, family.title, family.engine])).toEqual([["elsewhere", null, "codex"]]);
 });

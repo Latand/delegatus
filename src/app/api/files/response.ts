@@ -53,6 +53,7 @@ import { reportRunIdFromAttemptId, TELEGRAM_REPORT_PROJECT } from "@/lib/telegra
 import { projectRateLimitReadModel } from "@/lib/rateLimit";
 import { readAuthorshipEvidence } from "@/lib/reaperAuthorship";
 import { projectStructuredFileLiveness } from "@/lib/runtime/livenessProjection";
+import { attachParentConversation, overlayNativeSubagentLineage, overlayNativeSubagentProjects } from "@/lib/session/nativeSubagentLineage";
 import { overlayLineageProjectAffinity } from "@/lib/session/projectAffinity";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import { overlayRoleSessionTitles } from "@/lib/session/roleTitles";
@@ -646,13 +647,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       if (parentConversationId) {
         const canonicalParentId = conversationLookup.canonicalConversationId(parentConversationId);
         const parentPath = registrySnapshot.conversations[canonicalParentId]?.generations.at(-1)?.path ?? null;
-        if (parentPath && scannedPaths.has(parentPath)) {
-          file.parent = parentPath;
-          delete file.parentRemoved;
-        } else if (!parentPath || !fs.existsSync(parentPath)) {
-          file.parent = null;
-          file.parentRemoved = { conversationId: canonicalParentId, path: parentPath };
-        }
+        attachParentConversation(file, canonicalParentId, parentPath, scannedPaths);
       }
     }
     /* The reservation follows the logical message across explicit retry, so
@@ -689,6 +684,10 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       };
     }
   }
+  /* A subagent the registry holds no edge for still names its parent in its
+     own transcript. */
+  overlayNativeSubagentLineage(files, registrySnapshot, conversationLookup, receiptOwnedConversationIds);
+  traceStep("native-subagents");
   await projectStructuredFileLiveness(files, registry, registrySnapshot, undefined, dependencies.liveness);
   traceStep("file-turn-liveness");
   traceStep("file-registry-overlay");
@@ -713,6 +712,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      grouping survives every refresh without rewriting transcripts; sessions
      with no such lineage are untouched. */
   overlayLineageProjectAffinity(files);
+  overlayNativeSubagentProjects(files);
   markTiming("files-project-affinity");
   const storedFlows = routeDependencies.loadFlows();
   markTiming("files-flow-store");

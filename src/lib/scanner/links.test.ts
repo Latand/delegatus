@@ -323,6 +323,43 @@ describe("linkEntries", () => {
     expect(nativeCodexParentThreadId(forkPath, fs.statSync(forkPath).size, fs.statSync(forkPath).mtimeMs)).toBeNull();
   });
 
+  /* A subagent of each account home the scanner reads: the default one, an
+     account of Delegatus's own, and that account on a macOS install. */
+  const claudeSubagent = (root: string, session: string, agent = "agent-a1") => {
+    const slug = "-Users-user-Projects-shop";
+    const parentName = path.join(slug, `${session}.jsonl`);
+    const childName = path.join(slug, session, "subagents", `${agent}.jsonl`);
+    writeJsonl(path.join(root, childName), [{ type: "user", isSidechain: true, sessionId: session, message: { role: "user", content: "look around" } }]);
+    return { parentName, child: entry(path.join(root, childName), { name: childName, kind: "subagent" }) };
+  };
+
+  test.each([
+    ["the default home", [".claude", "projects"]],
+    ["a managed account's home", [".config", "delegatus", "accounts", "claude", "account-b", "projects"]],
+    ["a managed account's home on macOS", ["Users", "user", "Library", "Application Support", "delegatus", "accounts", "claude", "account-b", "projects"]],
+  ])("links a Claude subagent to its session under %s", async (label, segments) => {
+    const root = path.join(SANDBOX, "homes", label.replace(/\W+/g, "-"), ...segments);
+    const { parentName, child } = claudeSubagent(root, "session-home");
+    writeJsonl(path.join(root, parentName), [{ type: "user", cwd: "/Users/user/Projects/shop", message: { role: "user", content: "go" } }]);
+    const parent = entry(path.join(root, parentName), { name: parentName });
+
+    await linkEntries([child, parent]);
+
+    expect(child.parent as string | null).toBe(parent.path);
+  });
+
+  test("a Claude subagent follows its session to the account it was moved to", async () => {
+    const before = path.join(SANDBOX, "switch", "account-a", "projects");
+    const after = path.join(SANDBOX, "switch", "account-b", "projects");
+    const { parentName, child } = claudeSubagent(before, "session-moved");
+    writeJsonl(path.join(after, parentName), [{ type: "user", cwd: "/repo", message: { role: "user", content: "go" } }]);
+    const parent = entry(path.join(after, parentName), { name: parentName });
+
+    await linkEntries([child, parent]);
+
+    expect(child.parent as string | null).toBe(parent.path);
+  });
+
   test("a larger native Codex transcript rewrite refreshes its parent identity", () => {
     const firstParentId = "019f421e-02e1-\x373e0-9b77-bebde063f10c";
     const secondParentId = "019f421e-02e1-\x373e0-9b77-bebde063f10d";

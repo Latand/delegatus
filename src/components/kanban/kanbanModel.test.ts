@@ -2019,3 +2019,25 @@ test("the chart's group is the kanban's own working count, then the operator's q
   expect(timelineGroup(card(0, "stopped", null, nowMs - span - 1), nowMs)).toBe("still-long");
   expect(timelineGroup(card(0, "waiting", null, 0), nowMs)).toBe("still-long");
 });
+
+test("a subagent its engine started is on no card and in no count, and what it launched keeps the card of the agent above it", () => {
+  const live = { activity: "live", proc: "running", mtime: NOW, lastTurn: { startedAt: (NOW - 60) * 1000, endedAt: null } } as const;
+  const parent = file(1);
+  const codex = file(2, { ...live, root: "codex-sessions", engine: "codex", fmt: "codex", spawnOrigin: "engine", parent: parent.path });
+  const claude = file(3, { ...live, kind: "subagent", parent: parent.path });
+  const launchedByCodex = file(4, { spawnOrigin: "viewer", parent: codex.path });
+  /* The parent of these two is on no board this one reads. */
+  const orphan = file(5, { ...live, spawnOrigin: "engine" });
+  const launchedByOrphan = file(6, { spawnOrigin: "viewer", parent: orphan.path });
+  const files = [parent, codex, claude, launchedByCodex, orphan, launchedByOrphan];
+  const tasks = [task("1", "assigned", [parent.path, codex.path, claude.path])];
+  const projection = projectTaskWorkflows(tasks, [], [], files);
+  const base = { ...layout(files), edges: [[parent, codex], [parent, claude], [codex, launchedByCodex], [orphan, launchedByOrphan]]
+    .map(([from, to]) => ({ key: to!.path, from: from!.path, to: to!.path })) } as unknown as SchemeLayout;
+  const bands = buildTaskBands(base, { tasks, projection, untitled: "Untitled task" });
+  const board = buildKanbanModel({ bands, tasks, pipelines: [], projection, files, now: NOW });
+  const cards = [...KANBAN_STATUSES.flatMap((status) => board.columns[status].cards), ...board.unlinked];
+  expect(cards.map((card) => card.members.map((member) => member.file.path))).toEqual([[parent.path, launchedByCodex.path], [launchedByOrphan.path]]);
+  expect(cards.map((card) => [card.working, card.notLoadedRefs.length])).toEqual([[0, 0], [0, 0]]);
+  expect(board.totals.working).toBe(0);
+});

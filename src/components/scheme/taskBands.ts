@@ -11,6 +11,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { taskTitle } from "@/components/tasks/taskModel";
 import type { TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
+import { isNativeSubagent } from "@/components/projectModel";
 import { cleanTitle } from "@/components/utils";
 
 import { hueFromId } from "./agentLinks";
@@ -155,7 +156,10 @@ function fileIdentity(file: FileEntry): string {
  * Project recorded task membership, pipeline/flow containers and remaining
  * lineage roots onto bands. Every node of `base` ends up in exactly one band as
  * a member; a conversation linked to several tasks is a member of the earliest
- * created task and a mirror in the others. Order of the result is the claim
+ * created task and a mirror in the others. A subagent its engine started
+ * inside a turn is the one exception: it is on no band, because it belongs to
+ * its parent's conversation and is listed behind that agent's engine icon
+ * (docs/design/native-subagents.md). Order of the result is the claim
  * order, not the activity rank — see {@link rankBands}.
  */
 export function buildTaskBands(base: SchemeLayout, sources: BandSources): TaskBand[] {
@@ -194,6 +198,7 @@ export function buildTaskBands(base: SchemeLayout, sources: BandSources): TaskBa
     if (!kind) return;
     if (kind === "node") {
       const node = nodeByKey.get(key)!;
+      if (isNativeSubagent(node.file)) return;
       const identity = fileIdentity(node.file);
       const owner = claims.primary.get(identity);
       if (owner && owner.bandId !== band.id) {
@@ -348,20 +353,24 @@ export function buildTaskBands(base: SchemeLayout, sources: BandSources): TaskBa
         prompt, pending a recorded task. */
   const parentOf = new Map<string, string>();
   for (const edge of base.edges) if (edge.from && nodeByKey.has(edge.from) && nodeByKey.has(edge.to)) parentOf.set(edge.to, edge.from);
+  /* A lineage passes through a native subagent and never ends on one: what
+     such a subagent spawned roots at the nearest agent that can hold a band. */
   const rootOf = (key: string): string => {
     let current = key;
+    let root = key;
     const seen = new Set<string>();
     while (!claims.nodes.has(current)) {
       const parent = parentOf.get(current);
-      if (!parent || seen.has(parent)) return current;
+      if (!parent || seen.has(parent)) return root;
       seen.add(parent);
       current = parent;
+      if (!isNativeSubagent(nodeByKey.get(parent)!.file)) root = parent;
     }
     return current;
   };
   const orderedNodes = [...base.nodes].sort((a, b) => (a.lineageOrderKey ?? "").localeCompare(b.lineageOrderKey ?? "") || a.file.path.localeCompare(b.file.path));
   for (const node of orderedNodes) {
-    if (claims.nodes.has(node.file.path)) continue;
+    if (claims.nodes.has(node.file.path) || isNativeSubagent(node.file)) continue;
     const root = rootOf(node.file.path);
     const owner = bandOfKey.get(root);
     if (owner) {

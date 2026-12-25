@@ -2375,3 +2375,104 @@ test("discovery hides persistent relay transcripts while keeping ordinary neighb
     expect(entries.some((entry) => entry.path === ordinary)).toBe(true);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+/* ── Engine-native families across the scheme window ───────────────────── */
+
+const threadId = (serial: number) => ["01a00000", "0000", "7000", "8000", String(serial).padStart(12, "0")].join("-");
+
+/** A window filled by newer conversations, so nothing older is in it by recency. */
+async function crowdedWindow(run: (home: { roots: Record<RootKey, string>; managed: string; older: number }) => Promise<void>): Promise<void> {
+  const base = await mkdtemp(path.join(os.tmpdir(), "llv-discover-family-"));
+  const previousStateDir = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(base, "state");
+  try {
+    const roots: Record<RootKey, string> = {
+      "codex-sessions": path.join(base, "codex-sessions"),
+      "claude-projects": path.join(base, "claude-projects"),
+      "claude-tasks": path.join(base, "claude-tasks"),
+      "openclaw-sessions": path.join(base, "openclaw"),
+      "copilot-sessions": path.join(base, "copilot-sessions"),
+      "antigravity-sessions": path.join(base, "antigravity-sessions"),
+    };
+    await Promise.all([...Object.values(roots), process.env.LLV_STATE_DIR].map((root) => mkdir(root, { recursive: true })));
+    const startedAt = 1_700_030_000;
+    for (let index = 0; index < DEFAULT_SCHEME_CARDS_PER_PROJECT; index += 1) {
+      await writeFixture(path.join(roots["codex-sessions"], `newer-${String(index).padStart(3, "0")}.jsonl`), codexHeader({}), startedAt + 1_000 + index);
+    }
+    await run({ roots, managed: path.join(base, "accounts", "account-b", "projects"), older: startedAt });
+  } finally {
+    closeAgentRegistryForTests();
+    if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousStateDir;
+    await rm(base, { recursive: true, force: true });
+  }
+}
+
+const codexHeader = (payload: Record<string, unknown>) => JSON.stringify({ type: "session_meta", payload: { cwd: "/repo", ...payload } }) + "\n";
+const claudeRow = (text: string) => JSON.stringify({ type: "user", cwd: "/repo", message: { role: "user", content: text } }) + "\n";
+const scannedPaths = async (roots: Parameters<typeof discoverFiles>[0]) => {
+  /* The first scan writes the header summaries; the window is built from them. */
+  await discoverFilesWithProjectCatalog(roots);
+  return new Set((await discoverFilesWithProjectCatalog(roots)).files.map((entry) => entry.path));
+};
+
+test("finished Codex subagents stay beside their parent when the window has moved past them, within a bound", async () => {
+  await crowdedWindow(async ({ roots, older }) => {
+    const sessions = roots["codex-sessions"];
+    const parent = path.join(sessions, `rollout-${threadId(1)}.jsonl`);
+    await writeFixture(parent, codexHeader({ id: threadId(1) }), older + 5_000);
+    const children = Array.from({ length: 45 }, (_, index) => path.join(sessions, `rollout-${threadId(100 + index)}.jsonl`));
+    for (const [index, child] of children.entries()) {
+      await writeFixture(child, codexHeader({ id: threadId(100 + index), parent_thread_id: threadId(1) }), older + index);
+    }
+    /* Its parent is as old as it is: neither is in the window. */
+    const stranger = path.join(sessions, `rollout-${threadId(900)}.jsonl`);
+    await writeFixture(stranger, codexHeader({ id: threadId(900), parent_thread_id: threadId(901) }), older);
+
+    const paths = await scannedPaths(roots);
+    expect(paths.has(parent)).toBe(true);
+    /* The newest forty. */
+    expect(children.map((child) => paths.has(child))).toEqual(children.map((_, index) => index >= 5));
+    expect(paths.has(stranger)).toBe(false);
+  });
+});
+
+test("a Codex parent resumed as a fork keeps the subagents its earlier thread started", async () => {
+  await crowdedWindow(async ({ roots, older }) => {
+    const sessions = roots["codex-sessions"];
+    const source = path.join(sessions, `rollout-${threadId(1)}.jsonl`);
+    const fork = path.join(sessions, `rollout-${threadId(2)}.jsonl`);
+    const child = path.join(sessions, `rollout-${threadId(3)}.jsonl`);
+    await writeFixture(source, codexHeader({ id: threadId(1) }), older);
+    await writeFixture(fork, codexHeader({ id: threadId(2), forked_from_id: threadId(1) }), older + 5_000);
+    await writeFixture(child, codexHeader({ id: threadId(3), parent_thread_id: threadId(1) }), older);
+    const paths = await scannedPaths(roots);
+    expect([fork, child].map((pathname) => paths.has(pathname))).toEqual([true, true]);
+  });
+});
+
+test("a Claude session and its subagents stay together in either direction, also across two account homes", async () => {
+  await crowdedWindow(async ({ roots, managed, older }) => {
+    const home = roots["claude-projects"];
+    const subagent = (root: string, session: string) => path.join(root, "-repo", session, "subagents", "agent-a1.jsonl");
+    const session = (root: string, id: string) => path.join(root, "-repo", `${id}.jsonl`);
+    /* The session is recent and its subagent finished long ago. */
+    await writeFixture(session(managed, "recent"), claudeRow("go"), older + 5_000);
+    await writeFixture(subagent(managed, "recent"), claudeRow("look"), older);
+    /* The subagent is recent and its session went quiet. */
+    await writeFixture(session(managed, "quiet"), claudeRow("go"), older);
+    await writeFixture(subagent(managed, "quiet"), claudeRow("look"), older + 5_000);
+    /* The session continued under another account; the subagent's file stayed. */
+    await writeFixture(session(managed, "moved"), claudeRow("go"), older + 5_000);
+    await writeFixture(subagent(home, "moved"), claudeRow("look"), older);
+    /* Bookkeeping beside a subagent is no conversation in any account's home. */
+    const journal = path.join(managed, "-repo", "recent", "subagents", "workflows", "wf_1", "journal.jsonl");
+    await writeFixture(journal, claudeRow("journal"), older + 5_000);
+
+    const paths = await scannedPaths([...Object.entries(roots) as [RootKey, string][], ["claude-projects", managed]]);
+    for (const pathname of [session(managed, "recent"), subagent(managed, "recent"), session(managed, "quiet"), subagent(managed, "quiet"), session(managed, "moved"), subagent(home, "moved")]) {
+      expect([pathname, paths.has(pathname)]).toEqual([pathname, true]);
+    }
+    expect(paths.has(journal)).toBe(false);
+  });
+});

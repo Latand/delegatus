@@ -26,6 +26,7 @@ import { engineWord } from "./identityMarks";
 import { isLaunchedConversation } from "../launchedConversations";
 import { BranchGlyph, CloseGlyph, MoreGlyph } from "./kanbanGlyphs";
 import { KanbanPopover } from "./kanbanMenus";
+import { NativeSubagentsTrigger } from "./NativeSubagents";
 import { pipelineActionOptions } from "./stagesModel";
 
 /**
@@ -295,10 +296,12 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
   const identity = (
     <>
       {engine ? (
-        <span className="ch-engine" data-engine={engine}>
-          <EngineMark engine={engine} size={12} working={working} />
-          <span>{engineWord(engine)}</span>
-        </span>
+        <NativeSubagentsTrigger agent={file} name={engineWord(engine)}>
+          <span className="ch-engine" data-engine={engine}>
+            <EngineMark engine={engine} size={12} working={working} />
+            <span>{engineWord(engine)}</span>
+          </span>
+        </NativeSubagentsTrigger>
       ) : null}
       {conversationModelLabel(file) ? (
         <span className="ch-model" title={t("kanban.readerModelTitle")}>

@@ -8,7 +8,9 @@ import type { ReactNode } from "react";
 
 import { Badge } from "@/components/ui/Badge";
 import { EngineBadge } from "@/components/EngineMark";
+import { NativeSubagentsTrigger } from "@/components/kanban/NativeSubagents";
 import { reasoningTierLabel } from "@/components/RuntimePill";
+import { engineBadgeFor } from "@/components/utils";
 import { modelDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -112,7 +114,11 @@ export function IncumbentHeader({
         data-orchestrator-identity
         className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 ${inline ? "flex-1" : ""}`}
       >
-        {engine ? <EngineBadge engine={engine} className="min-h-5 px-2 py-0.5 text-caption font-semibold leading-none" working={working} /> : null}
+        {engine ? (
+          <NativeSubagentsTrigger agent={file} name={engineBadgeFor(engine).label}>
+            <EngineBadge engine={engine} className="min-h-5 px-2 py-0.5 text-caption font-semibold leading-none" working={working} />
+          </NativeSubagentsTrigger>
+        ) : null}
         {model ? (
           /* A product name, so sans (design system §1.1 mono rule) — the tier
              rides with it because «opus» and «opus at high» are one answer to

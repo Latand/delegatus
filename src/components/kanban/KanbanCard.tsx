@@ -4,7 +4,7 @@ import { CardStatusBadge } from "@/components/CardStatusBadge";
 import { rowStateWord } from "@/components/mobile/mobileBoardModel";
 
 import { Bot, Flag } from "lucide-react";
-import { memo, useRef, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -52,6 +52,7 @@ import { cardAnswers, cardCheckLane, cardState, laneState, type CardState } from
 import { laneAnswerItems, stopLinkAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
 import { CardStateLine, PriorityMark } from "./CardStateLine";
 import { TaskSpendMarks } from "./TaskSpend";
+import type { AgentRef } from "./NativeSubagents";
 import { TaskChronology } from "./TaskChronology";
 import { hasTaskMeta, TaskMeta } from "./TaskMeta";
 import { taskChronology } from "./taskChronologyModel";
@@ -466,6 +467,14 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* A pipeline stage's conversation is reached through its stage chip, as in
      the prototype; tiles are the conversations that run outside a pipeline. */
   const tiles = card.members.filter((member) => member.stage === null);
+  /* Every agent the card stands for, a finished stage's included: their native subagents are behind its engine marks. */
+  const agents = useMemo<AgentRef[]>(() => [
+    ...card.members.map((member) => member.file),
+    ...card.mirrors.map((mirror) => mirror.file),
+    ...card.pipelines.flatMap((summary) => summary.pipeline.runs.flatMap((run) => run.attempts.map((attempt) => ({ conversationId: attempt.conversationId, path: attempt.agentPath })))),
+    ...card.past.map((past) => past.conversation),
+    ...card.notLoadedRefs,
+  ], [card]);
   const readerKeys = props.readerKeys ? props.readerKeys.split("\n") : [];
   const openDrafts = parseOpenDrafts(props.openDrafts);
   const acting = parseActing(props.acting);
@@ -734,7 +743,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
           title={title}
           motion={motionLine(!motionLinks)}
           priority={card.task ? card.priority : undefined}
-          spend={card.task && !remote ? <TaskSpendMarks taskId={card.task.id} interactive /> : undefined}
+          spend={card.task && !remote ? <TaskSpendMarks taskId={card.task.id} agents={agents} interactive /> : undefined}
           onToggle={motionLinks ? undefined : () => props.onToggleCollapsed(card.id)}
           expanded={!collapsed}
           progress={card.task?.progress ? { progress: card.task.progress, running: card.workingSinceMs !== null, color: hex } : undefined}

@@ -430,6 +430,21 @@ test("a child is planned only once its parent is covered, follows a parent plann
   expect(planAdmissions([grandchild, child, orphan, root], tasks, [])).toEqual([]);
 });
 
+test("a subagent an engine started joins its parent's task and never gets one of its own", () => {
+  const root = entry(30, { root: "codex-sessions", engine: "codex", fmt: "codex" });
+  const codexThread = { root: "codex-sessions", engine: "codex", fmt: "codex", nativeParentThreadId: "thread-of-the-parent" } as const;
+  const claudeName = (session: string) => `-repo/${session}/subagents/agent-a1.jsonl`;
+  const linked = entry(31, { ...codexThread, parent: root.path });
+  /* Its parent is outside this scan, whether the scan still names it or not. */
+  const beyondWindow = entry(32, { ...codexThread, parent: "/fixture/projects/root/elsewhere.jsonl" });
+  const unlinked = entry(33, codexThread);
+  const claude = entry(34, { kind: "subagent", name: claudeName("session-gone") });
+  const plans = planAdmissions([beyondWindow, unlinked, claude, linked, root], [], []);
+  expect(plans.map((plan) => plan.identity.conversationId)).toEqual(["conversation_fixture_30", "conversation_fixture_31"]);
+  const { tasks } = admitConversations([], plans, deps);
+  expect(tasks.map((task) => task.assignments.map((assignment) => assignment.conversationId))).toEqual([["conversation_fixture_30", "conversation_fixture_31"]]);
+});
+
 test("a rotation's handoff digest and a reply-with-ok probe mint no task; ordinary work beside them does", () => {
   const digest = entry(901, { cwd: "/srv/installation/.config/agent-log-viewer/state/orchestrator/handoff-digests/seat3-rotate-to-4/cwd", title: "You are compacting the rotation history of a project manager agent's mandate. Write a digest", root: "codex-sessions", engine: "codex", fmt: "codex" });
   const probe = entry(902, { cwd: "/var/tmp/llv-probe", title: "Reply with exactly: ok" });

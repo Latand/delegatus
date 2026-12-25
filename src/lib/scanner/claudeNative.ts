@@ -60,6 +60,22 @@ export function claudeSubagentLineage(relativeName: string): ClaudeSubagentLinea
   };
 }
 
+/** The session id of a top-level Claude transcript, `<slug>/<sid>.jsonl`, or
+    null for anything nested below it. */
+export function claudeSessionIdFromName(relativeName: string): string | null {
+  const parts = splitRelative(relativeName);
+  const leaf = parts?.length === 2 ? parts[1]! : "";
+  return leaf.endsWith(".jsonl") ? leaf.slice(0, -".jsonl".length) || null : null;
+}
+
+/** The scan root a transcript was found under: its path without its own
+    root-relative name. Every account home is a root of its own. */
+export function transcriptRootOf(entry: { path: string; name: string }): string {
+  return entry.name && entry.path.endsWith(path.sep + entry.name)
+    ? entry.path.slice(0, -(entry.name.length + path.sep.length))
+    : path.dirname(entry.path);
+}
+
 /**
  * Absolute-path convenience: resolves a subagent transcript to its absolute
  * root-parent transcript path under `root`, or null when `pathname` is not a

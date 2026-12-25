@@ -2,7 +2,7 @@ import { fileAgentActivity } from "@/lib/lifecycle/agentActivity";
 import type { FileEntry } from "@/lib/types";
 
 import { mobileRowState } from "./mobile/mobileBoardModel";
-import { isSubagent, projectKey, type ProjectSummary } from "./projectModel";
+import { isNativeSubagent, projectKey, type ProjectSummary } from "./projectModel";
 import { turnIsRunning } from "./turnDuration";
 
 /**
@@ -30,7 +30,7 @@ export function isWorkingAgent(file: FileEntry, now: number): boolean {
   // Both working and held rows require a running turn whose host is not killed.
   // Most retained history cannot qualify, so it needs no attention/activity projection.
   if (file.proc === "killed" || file.proc === "done" || !turnIsRunning(file, workingClock(now))) return false;
-  if (file.engine === "shell" || isSubagent(file) || file.spawnOrigin === "engine") return false;
+  if (file.engine === "shell" || isNativeSubagent(file)) return false;
   if (file.agentActivity && fileAgentActivity(file, workingClock(now) * 1000).state === "idle") return false;
   const row = mobileRowState(file, workingClock(now));
   if (row.key === "working") return true;
