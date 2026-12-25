@@ -1357,7 +1357,7 @@ test("one published host failing its health probe does not cut short the other h
   }
 });
 
-test("a submitted continuation whose reservation was compacted away is resolved, and no later boot sends it again", async () => {
+test.each(["delivered", "missing", "foreign", "wrong key", "owed"])("compacted continuation needs destination proof and never repeats (%s)", async mode => {
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   try {
     const cut = incumbentConversation("claude", cutSessionId(18), deadEngine(2_000_001_118));
@@ -1371,12 +1371,23 @@ test("a submitted continuation whose reservation was compacted away is resolved,
     expect(submitted?.state).toBe("submitted");
     await bindStructuredDeliveryQueue([], { registry: new AgentRegistry(cut.registryFile), client: null });
 
+    if (mode === "owed") {
+      // Simulate a cut after the queue wrote its owner but before the
+      // obligation recorded the admission.
+      interruptionObligationStore(interruptionObligationDirectory(cut.registryFile)).update(submitted!.id, {
+        state: "owed", operationId: null, attempts: 0,
+      });
+    }
     /* Later sends push the settled reservation out of the per-conversation
        window, and compaction drops it. */
     const registry = new AgentRegistry(cut.registryFile) as unknown as {
-      mutate<T>(fn: (file: { heldDeliveries: Record<string, { clientMessageId: string | null }> }) => T): T;
+      mutate<T>(fn: (file: import("@/lib/agent/registry").RegistryFile) => T): T;
     };
     registry.mutate((file) => {
+      const owner = file.deliveryOperationOwners[submitted!.operationId!]!;
+      if (mode === "missing") delete file.deliveryOperationOwners[submitted!.operationId!];
+      if (mode === "foreign") owner.conversationId = "conversation_another";
+      if (mode === "wrong key") owner.clientMessageId = "other-request";
       for (const [id, delivery] of Object.entries(file.heldDeliveries)) {
         if (delivery.clientMessageId === submitted!.id) delete file.heldDeliveries[id];
       }
@@ -1387,7 +1398,10 @@ test("a submitted continuation whose reservation was compacted away is resolved,
     expect(next.error).toBeNull();
     await settle(() => again.writes.length > 0, 150);
     expect(again.writes).toEqual([]);
-    expect(obligationsFor(cut.registryFile)[0]).toMatchObject({ id: submitted!.id, state: "delivered" });
+    expect(obligationsFor(cut.registryFile)[0]).toMatchObject({
+      id: submitted!.id, state: mode === "delivered" || mode === "owed" ? "delivered" : "failed",
+    });
+    if (mode === "owed" || mode === "missing") expect((await bootDirectChild(cut)).writes).toEqual([]);
   } finally {
     journal.close();
   }
@@ -2050,7 +2064,7 @@ test("an orderly release resumes an idle Claude agent waiting on background work
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
     expect(new AgentRegistry(cut.registryFile).readOnlySnapshot().entries[cut.hostKey]!.status).toBe("unhosted");
-    expect(obligationsFor(cut.registryFile)).toMatchObject([{
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject([{
       conversationId: cut.conversationId, reason: "viewer-release", state: "owed", turnRef: null,
       checkpoint: { lastEventKind: "assistant-message", backgroundTasks: ["background task gatetask1"] },
     }]);
@@ -2084,7 +2098,7 @@ test("an orderly release of an idle Claude agent with nothing in the background 
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toEqual([]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toEqual([]);
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger)).error).toBeNull();
     await settle(() => ledger.writes.length > 0, 150);
@@ -2728,7 +2742,7 @@ test.each([{ followUp: "open", records: 1 }, { followUp: "finished", records: 0 
       await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
       await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
       await bindStructuredDeliveryQueue([], { registry, client: null });
-      expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
+      expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
 
       const ledger = createFakeDeliveryLedger();
       for (const index of [1, 2]) {
@@ -3037,7 +3051,7 @@ test.each([
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{
       reason: "viewer-release", state: "owed", checkpoint: { backgroundTasks: ["background task gatetask1"] },
     }]);
 
@@ -3214,7 +3228,7 @@ test("an orderly release of an idle Claude host whose background records read co
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toEqual([]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toEqual([]);
   });
 });
 
@@ -3382,7 +3396,7 @@ test.each([
     }
     await bindStructuredDeliveryQueue([], { registry, client: null });
     expect(transcriptOpens).toBeGreaterThanOrEqual(2);
-    expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger, { viewer: OTHER_VIEWER(243) })).error).toBeNull();
     await settle(() => ledger.writes.length > 0, expected > 0 ? 400 : 150);
@@ -3715,23 +3729,7 @@ test.each([
   const entry = registry.readOnlySnapshot().entries[cut.hostKey];
   registry.upsert({ ...entry, status, structuredHost: { ...entry.structuredHost!, process: null } });
   registry.close();
-  const fixtureFile = path.join(directory, "direct-cut-fixture.json");
-  const resultFile = path.join(directory, "direct-cut-result.json");
-  fs.writeFileSync(fixtureFile, JSON.stringify({ registryFile: cut.registryFile,
-    journalFile: path.join(directory, "runtime.sqlite"), state: process.env.LLV_STATE_DIR, result: resultFile }));
-  const bootChild = async () => {
-    const child = Bun.spawn([process.execPath, "test", "--timeout=20000", "--test-name-pattern", "^direct deploy cut subprocess boot$", import.meta.path], {
-      env: { ...process.env, LLV_DIRECT_CUT_FIXTURE: fixtureFile }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
-    });
-    const errors = new Response(child.stderr).text();
-    const timer = setTimeout(() => child.kill("SIGTERM"), 25_000);
-    try {
-      const code = await child.exited;
-      const stderr = await errors;
-      expect({ code, error: code === 0 ? "" : stderr }).toEqual({ code: 0, error: "" });
-      return JSON.parse(fs.readFileSync(resultFile, "utf8")) as { writes: string[]; cuts: string[] };
-    } finally { clearTimeout(timer); }
-  };
+  const bootChild = () => bootDirectChild(cut);
   const first = await bootChild();
   expect(first.writes).toHaveLength(1);
   expect(first.writes[0]).toContain("Viewer restarted and severed your structured host mid-turn.");
@@ -3802,3 +3800,21 @@ test.each(["idle", "active", "stopped", "paused stage", "recent failure"])("stan
     }
   });
 });
+
+async function bootDirectChild(cut: CutConversation) {
+  const fixtureFile = path.join(directory, "direct-cut-fixture.json");
+  const resultFile = path.join(directory, "direct-cut-result.json");
+  fs.writeFileSync(fixtureFile, JSON.stringify({ registryFile: cut.registryFile,
+    journalFile: path.join(directory, "runtime.sqlite"), state: process.env.LLV_STATE_DIR, result: resultFile }));
+  const child = Bun.spawn([process.execPath, "test", "--timeout=20000", "--test-name-pattern", "^direct deploy cut subprocess boot$", import.meta.path], {
+    env: { ...process.env, LLV_DIRECT_CUT_FIXTURE: fixtureFile }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
+  const errors = new Response(child.stderr).text();
+  const timer = setTimeout(() => child.kill("SIGTERM"), 25_000);
+  try {
+    const code = await child.exited;
+    const stderr = await errors;
+    expect({ code, error: code === 0 ? "" : stderr }).toEqual({ code: 0, error: "" });
+    return JSON.parse(fs.readFileSync(resultFile, "utf8")) as { writes: string[]; cuts: string[] };
+  } finally { clearTimeout(timer); }
+}

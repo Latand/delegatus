@@ -90,7 +90,7 @@ import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { INTERRUPTED_CODEX_CONTINUATION_OPERATION_PREFIX, INTERRUPTED_CODEX_CONTINUATION_TEXT, RECOVERY_NOTICE_ORIGIN } from "./recoveryNotices";
 import { ownedDeliveryProgressStore, type DeliveryProgressRecord } from "./deliveryProgress";
 import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord } from "./recordWait";
-import { sendReceiptFor } from "./sendSettlement";
+import { lookupOriginalSend, sendReceiptFor } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
@@ -1285,8 +1285,7 @@ function interruptionObligationDischarge(
   const recordedAt = Date.parse(obligation.recordedAt);
   const maxAge = obligation.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY) ? CHECKOUT_MERGER_WINDOW_MS : INTERRUPTION_OBLIGATION_MAX_AGE_MS;
   if (now - recordedAt > maxAge) return "the interruption is too old to resume unattended";
-  /* An admitted continuation is replayed under its own key until it reports
-     arrival; a later message cannot un-send it. */
+  /* The queue owns an admitted continuation until settlement. */
   if (obligation.state !== "owed") return null;
   if (obligation.reason === "account-guard") return null; // The live credit guard owns its migration and continuation.
   /* A stage's cut is its controller's to answer with one fresh attempt,
@@ -1361,11 +1360,8 @@ function newerInterruptionMessages(
  * admitted as: arrival or refusal of that reservation is the obligation's own.
  *
  * The queue reports a first admission as queued; nothing in that send comes
- * back to say it arrived, so a later boot is where it is read. A reservation
- * whose row is gone was compacted after it settled — compaction drops only
- * settled rows — so the continuation went out and is never sent again: a
- * replay under its key would find no reservation to answer it and mint a
- * second one. Returns what stays unresolved.
+ * back to say it arrived. If a pass stopped after admission and before
+ * recording it, recover the original operation by recipient and key.
  */
 function settleSubmittedInterruptionObligations(
   registry: AgentRegistry,
@@ -1373,9 +1369,25 @@ function settleSubmittedInterruptionObligations(
   obligations: readonly InterruptionObligation[],
 ): InterruptionObligation[] {
   const unresolved: InterruptionObligation[] = [];
-  for (const obligation of obligations) {
-    const snapshot = typeof registry.livenessConversationSnapshot === "function"
-      ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+  for (const row of obligations) {
+    let obligation = row;
+    const snapshot = typeof registry.deliverySnapshotForMessageKey === "function"
+      ? registry.deliverySnapshotForMessageKey(row.conversationId, row.id) : startupSnapshot(registry);
+    if (row.state === "owed" && row.reason !== "account-guard" && !row.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY)) {
+      const prior = lookupOriginalSend(snapshot, { conversationId: row.conversationId, clientMessageId: row.id });
+      if (prior.kind === "found") {
+        // A live reservation can precede command admission. Let the queue
+        // reconcile or retry it under its original operation and key.
+        if (prior.reservationState === null || prior.reservationState === "delivered" || prior.reservationState === "failed") {
+          obligation = store.update(row.id, { state: "submitted", operationId: prior.operationId, attempts: row.attempts + 1 }) ?? row;
+        }
+      } else if (prior.kind !== "absent" || Object.values(snapshot.deliveryEvidenceCompactions).some(record =>
+        Date.parse(record.lastAt) >= Date.parse(row.recordedAt))) {
+        store.update(row.id, { state: "failed", resolvedAt: new Date().toISOString(),
+          resolution: "continuation admission unverified: missing or conflicting delivery evidence" });
+        continue;
+      }
+    }
     const outcome = obligation.state === "submitted"
       ? submittedContinuationOutcome(obligation, snapshot, (id) => registry.canonicalConversationId(id))
       : null;
@@ -1459,7 +1471,7 @@ export async function deliverInterruptionContinuations(
     const update = (patch: Parameters<InterruptionObligationStore["update"]>[1]) => admit(store => {
       store.update(obligation.id, patch, current => current.state === obligation.state && current.attempts === obligation.attempts);
     });
-    if (obligation.reason === "account-guard") return;
+    if (obligation.state !== "owed" || obligation.reason === "account-guard") return;
     const checkout = checkoutMergers.get(obligation.hostKey);
     const merger = obligation.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY);
     if (merger ? checkout?.boundary !== obligation.boundary : !publishedHostKeys.has(obligation.hostKey)) return;
@@ -3700,7 +3712,7 @@ async function adoptStructuredHostsPass(
   };
   const settleInterruptions = async (include: (row: InterruptionObligation) => boolean = interruptionObligationUnresolved) => {
     const rows = (await readInterruptions()).filter(include);
-    if (!rows.some(row => row.state === "submitted")) return rows;
+    if (!rows.length) return rows;
     return admitInterruptions(store => settleSubmittedInterruptionObligations(registry, store, store.list().filter(include)));
   };
   const addConversationWork = (snapshot: RegistryFile, id: string) => {
