@@ -127,7 +127,7 @@ export interface StructuredRecoveryRequest {
   admittedAt?: string;
 }
 
-/** No successor receipt exists yet; callers keep the original message queued. */
+/** Recovery is held before dispatch. Callers keep the original message queued. */
 export class StructuredRecoveryHeldForUpdateError extends Error {
   /** What the message waits for, as its record and its bubble name it. */
   readonly waitReason: Extract<DeliveryWaitReason, "update-handoff" | "restart-check" | "startup">;
@@ -1054,8 +1054,9 @@ async function recoverCandidate(
         && (!entry?.structuredHostOperationId || entry.structuredHostOperationId === launchId || entry.structuredHostOperationId === predecessorOperation)
         && !entry?.host && !entry?.claimOwner && !entry?.structuredHost?.process
         && !entry?.pendingAction && !(entry?.structuredTerminationSurvivors?.length)) {
-        /* The attempt settled after the check above: the same answer, by name. */
-        if (error instanceof StageAttemptSettledError) throw error;
+        /* The failed receipt ends this launch. A startup guard can still be
+           holding the original send while the interruption journal is busy. */
+        if (error instanceof StageAttemptSettledError || error instanceof StructuredRecoveryHeldForUpdateError) throw error;
         throw new StructuredResumeUnpublishedError(receipt.error ?? (error instanceof Error ? error.message : "host resume did not publish"));
       }
       throw error;

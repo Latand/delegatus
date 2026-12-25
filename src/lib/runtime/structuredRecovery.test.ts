@@ -20,7 +20,7 @@ import { RuntimeJournal } from "@/runtime-host/journal";
 import { UNKNOWN_RESET_RECHECK_MS } from "./accountPark";
 import type { RuntimeHostClient } from "./client";
 import { reconcileDeadStructuredRegistryHost, stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
-import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredResumeUnpublishedError } from "./structuredRecovery";
+import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS } from "./orphanedHost";
 import { FileRuntimeEventStore } from "./eventStore";
 import type { RuntimeEvent } from "./engineHost";
@@ -250,8 +250,9 @@ test("recovery authorization waits outside admission and a racing revocation res
   }
 });
 
-test.each(["settled", "unsettled", "retained host", "authority refusal"] as const)("an immediate resume error with %s evidence retains its recovery meaning", async evidence => {
-  const sessionId = crypto.randomUUID();
+const resumeOutcomes = ["settled", "unsettled", "retained host", "authority refusal", "startup", "restart-check", "same text"] as const;
+test.each(resumeOutcomes)("an immediate resume error with %s evidence retains its recovery meaning", async evidence => {
+  const sessionId = ["54530000", "0000", "4000", "8000", String(resumeOutcomes.indexOf(evidence) + 1).padStart(12, "0")].join("-");
   const cwd = path.join(sandbox, `terminal-resume-${sessionId}`);
   const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
   fs.mkdirSync(cwd, { recursive: true }); fs.writeFileSync(artifactPath, "");
@@ -261,8 +262,10 @@ test.each(["settled", "unsettled", "retained host", "authority refusal"] as cons
     launchProfile: emptyLaunchProfile({ cwd }), status: "dead" as const, host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null };
   registry.upsert(entry);
+  const busy = "recipient interruption evidence is unavailable or incomplete (journal lock busy)";
   const original = evidence === "authority refusal" ? new DeliveryAdmissionRefusedError("seat-rotated")
-    : new Error("No conversation found with session ID");
+    : evidence === "startup" || evidence === "restart-check" ? new StructuredRecoveryHeldForUpdateError(busy, { waitReason: evidence })
+    : new Error(evidence === "same text" ? busy : "No conversation found with session ID");
   let attempts = 0;
   const error = await recoverDeadStructuredConversation({ path: artifactPath, conversationId: conversation.id }, {
     registry, client: {} as RuntimeHostClient, transportAvailable: () => true, park: () => null,
@@ -277,7 +280,7 @@ test.each(["settled", "unsettled", "retained host", "authority refusal"] as cons
     }, requestDeliveryDrain: () => {},
   }).then(() => null, (error: unknown) => error);
   expect(attempts).toBe(1);
-  if (evidence === "settled") {
+  if (evidence === "settled" || evidence === "same text") {
     expect(error).toBeInstanceOf(StructuredResumeUnpublishedError);
     expect((error as Error).message).toBe(original.message);
   } else expect(error).toBe(original);
