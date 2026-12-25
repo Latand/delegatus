@@ -1,5 +1,6 @@
 import "./engineEnvironment.fixture";
 import { expect, spyOn, test, spawn, fs, path, accountManager, realExec, engineModule, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines } from "./engine.fixture";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { detachedAttemptFixture } from "./engine.attemptGit.fixture";
 
@@ -24,6 +25,52 @@ test("attempt Git custody rechecks activation after preparing the native guard",
     expect(reservations).toBe(2);
     expect(spawn).not.toHaveBeenCalled();
     expect(registry.spawnReceipt(launchId!)?.state).toBe("failed");
+  } finally {
+    resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); setAgentRegistryForTests(null);
+    savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([1, 2, 3])("a snapshot conflict at launch checkpoint %i is retried without a person", async conflictAt => {
+  const f = await detachedAttemptFixture(`attempt-snapshot-conflict-${conflictAt}`);
+  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `snapshot-conflict-${conflictAt}.json`));
+  setAgentRegistryForTests(registry);
+  const clientModule = await import("@/lib/runtime/client");
+  const spawnModule = await import("@/lib/runtime/structuredSpawn");
+  const account = { kind: "available" as const, account: {
+    engine: "codex" as const, accountId: "guard-account", kind: "managed" as const, home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" as const },
+  }};
+  const resolve = spyOn(accountManager, "resolveProjectSpawn").mockImplementation(() => account);
+  const client = spyOn(clientModule, "runtimeHostClient").mockReturnValue({} as never);
+  const spawn = spyOn(spawnModule, "spawnStructuredConversation").mockResolvedValue({ path: path.join(f.root, "review.jsonl") } as never);
+  const production = defaultPipelinePorts();
+  const launches: string[] = [];
+  let checkpoints = 0, conflicts = 0;
+  try {
+    f.h.ports.resolveProjectSpawn = () => account;
+    f.h.ports.spawnReceipt = production.spawnReceipt;
+    f.h.ports.claimSpawnRetry = production.claimSpawnRetry;
+    f.h.ports.spawnAgent = (input, reserved, ...rest) => {
+      launches.push(input.clientAttemptId);
+      return production.spawnAgent(input, async reservation => {
+        if (!conflicts && ++checkpoints === conflictAt) { conflicts++; throw new StateSnapshotChangedError(); }
+        await reserved(reservation);
+      }, ...rest);
+    };
+    await f.finish();
+    for (let pass = 0; pass < 8 && !spawn.mock.calls.length; pass++) {
+      await tickPipelines([], f.h.ports);
+      f.h.advanceWallClock(60_000);
+    }
+    const lane = loadPipelines().find(p => p.id === f.id)!;
+    const attempts = lane.runs.find(run => run.stageId === "review")!.attempts;
+    expect(conflicts).toBe(1);
+    expect(lane.state, lane.stateDetail ?? "").toBe("running");
+    expect(attempts).toHaveLength(1);
+    // One conversation was dispatched, under a key of its own.
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(new Set(launches).size).toBe(2);
+    expect(registry.spawnReceiptForClientAttempt(launches[0]!)?.state).toBe("failed");
   } finally {
     resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); setAgentRegistryForTests(null);
     savePipelines([]); fs.rmSync(f.root, { recursive: true, force: true });
