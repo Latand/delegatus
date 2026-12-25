@@ -219,7 +219,7 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, tookOverRemoteDelivery, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -8565,7 +8565,7 @@ async function commitPassedStage(
     && result.sha !== pipeline.lastPassedCommit) {
     attempt.outputBaseHead = pipeline.lastPassedCommit;
   }
-  const terminalLocalOutput = pipeline.publication === undefined && stage.kind === "run" && !allowCommit
+  const terminalLocalOutput = pipeline.publication === undefined && !tookOverRemoteDelivery(pipeline) && stage.kind === "run" && !allowCommit
     && stage.next === null && !!attemptStage(stage, attempt).outputs?.length;
   if (terminalLocalOutput && publishesRemoteBranch(pipeline)) {
     const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () =>
@@ -16753,7 +16753,7 @@ function parkFailedTakeover(pipeline: Pipeline, superseded: boolean): void {
   // A newer pause, close or decision remains authoritative. Its refusal is
   // still visible in the remote receipt, delivery journal and lifecycle event.
   if (pipeline.state !== "provisioning" && pipeline.state !== "running" && pipeline.state !== "completed"
-    && !(pipeline.state === "needs_decision" && !superseded)) return;
+    && !(parkedOnTakeover(pipeline) && !superseded)) return;
   const stage = completedComparisonPass(pipeline);
   if (stage) {
     pipeline.cursor = { stageId: stage, state: "committing", input: null, activatedBy: null };
@@ -16781,7 +16781,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
         if (!current || current.remoteAction?.id !== action.id || current.remoteAction.state !== "pending") return;
         const superseded = remoteActionFence(current, action.acceptedSha, action.action === "takeover") !== action.fence;
         current.remoteAction = { ...action, state: "settled", settledAt: ports.now(), error: detail };
-        if (!superseded) current.stateDetail = detail;
+        if (!superseded && action.action !== "takeover") current.stateDetail = detail;
         parkFailedTakeover(current, superseded);
         if (current.delivery) deliveryJournal(current, "recovery", `${action.action} remote verification refused: ${detail}`, action.actor?.kind === "agent" ? action.actor.conversationId : null);
         await persist();
@@ -20666,7 +20666,7 @@ async function applyPipelinePatch(
       pipeline.remoteAction = { id: crypto.randomUUID(), action: "takeover", state: "pending",
         fence: remoteActionFence(pipeline, undefined, true), at: ports.now(), actor,
         takeover: { expectedOwner: req.expectedOwner!, expectedEpoch: req.expectedEpoch!, reason: req.reason! } };
-      if (pipeline.stateDetail === null) pipeline.stateDetail = "delivery takeover accepted; remote reconciliation pending";
+      if (pipeline.state !== "needs_decision" && pipeline.stateDetail === null) pipeline.stateDetail = "delivery takeover accepted; remote reconciliation pending";
       if (pipeline.delivery) deliveryJournal(pipeline, "recovery", "takeover accepted; remote reconciliation pending", actor?.kind === "agent" ? actor.conversationId : null);
       await persist();
       requestPipelineTick();

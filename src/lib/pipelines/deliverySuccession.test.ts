@@ -365,7 +365,7 @@ test.each(["publish", "takeover", "stale"] as const)("an unpublished final pass 
   } finally { f.close(); }
 });
 
-test("delivery recovery accepts a report from the same running attempt while a second claim settles", async () => {
+test.each([false, true])("delivery recovery respects an independent decision (%s)", async held => {
   pinIds("report-during-claim");
   const f = await fixture();
   try {
@@ -378,11 +378,18 @@ test("delivery recovery accepts a report from the same running attempt while a s
     const read = () => findPipelineRecord(id)!;
     await tickPipelines([], ports);
     await tickPipelines([], ports);
+    if (held) {
+      const lane = read();
+      lane.state = "needs_decision";
+      lane.stateDetail = "Confirm the proposed change";
+      lane.cursor!.state = "pending";
+      savePipelines([prior, lane]);
+    }
     for (const epoch of [2, 1]) {
       const result = await rawPatchPipeline(id, { action: "takeover", expectedOwner: prior.id,
         expectedEpoch: epoch, reason: "Verify ownership" }, ports);
       expect(result.error).toBeUndefined();
-      if (epoch === 1) {
+      if (epoch === 1 && !held) {
         const { reportStageCompletion } = await import("./engine");
         const actor = read().runs[0]!.attempts[0]!;
         await f.commit("delivery ready");
@@ -394,6 +401,11 @@ test("delivery recovery accepts a report from the same running attempt while a s
       if (epoch === 2) expect(read().state).toBe("needs_decision");
     }
     expect(read().remoteAction?.error).toBeUndefined();
+    if (held) {
+      expect(read()).toMatchObject({ state: "needs_decision", stateDetail: "Confirm the proposed change",
+        cursor: { state: "pending" }, delivery: { ownerId: id } });
+      return;
+    }
     expect(read()).toMatchObject({ state: "running", stateDetail: null, delivery: { ownerId: id } });
     expect(read().runs[0]!.attempts[0]!.report?.verdict.status).toBe("pass");
   } finally { f.close(); }

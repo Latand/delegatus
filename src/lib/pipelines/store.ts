@@ -1374,14 +1374,19 @@ export function parkedOnTakeover(pipeline: Pipeline): boolean {
   return pipeline.state === "needs_decision" && /^(publishing the passed stage: )?delivery takeover failed: /.test(pipeline.stateDetail ?? "");
 }
 
+export function tookOverRemoteDelivery(pipeline: Pipeline): boolean {
+  const d = pipeline.delivery;
+  return !!d?.target.remote && d.ownerId === pipeline.id && d.disposition === "owner"
+    && d.journal.some(entry => entry.kind === "takeover" && entry.ownerId === pipeline.id && entry.epoch === d.epoch);
+}
+
 function unpublishedOwnerStage(pipeline: Pipeline): string | null {
   const d = pipeline.delivery;
   if (!d?.target.remote || d.ownerId !== pipeline.id || d.disposition !== "owner"
     || pipeline.publication === "internal" || pipeline.publicationRetryGate?.after
     || pipeline.baseRef === pipeline.lastPassedCommit || pipeline.lastPassedCommit === pipeline.publishedCommit
     || d.operation?.state === "pending" || d.operation?.state === "running") return null;
-  if (pipeline.publication !== "remote-branch" && !d.journal.some(entry =>
-    entry.kind === "takeover" && entry.ownerId === pipeline.id && entry.epoch === d.epoch)) return null;
+  if (pipeline.publication !== "remote-branch" && !tookOverRemoteDelivery(pipeline)) return null;
   return finalDeliveryStage(pipeline);
 }
 
