@@ -5,7 +5,6 @@ import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { DeploymentWorkItem, DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 
 export const PROTECTED_WORK_BUDGET_MS = 5 * 60_000;
-const SAMPLE_ITEMS = 4;
 export type CutIdentity = Pick<DeploymentWorkItem, "conversationId" | "hostKey" | "stage" | "owner"> & {
   process?: ProcessIdentity | null;
   reviewer?: { flowId: string; round: number | null };
@@ -67,14 +66,13 @@ export function summarizeInventory(report: WorkInventory): DeploymentWorkVerdict
   const recovered = members.filter(row => row.state === "recovered").length;
   const givenUp = members.filter(row => row.state === "given_up").length;
   const owed = members.length - recovered - givenUp;
-  const sample = members.filter(row => row.state !== "recovered").slice(0, SAMPLE_ITEMS);
-  if (sample.length < SAMPLE_ITEMS) sample.push(...members.filter(row => row.state === "recovered").slice(0, SAMPLE_ITEMS - sample.length));
   return compactWorkVerdict({
     ...(report.noRestart ? { noRestart: true } : {}),
     state: !report.settledAt ? "observing" : owed || givenUp || report.inventoryError ? "needs_decision" : "recovered",
     cutAt: report.cutAt, deadlineAt: report.deadlineAt, settledAt: report.settledAt,
     recovered, owed, givenUp, ...(report.inventoryError ? { inventoryError: report.inventoryError } : {}),
-    items: sample.map(({ conversationId, hostKey, stage, owner, state, reason }) => ({ conversationId, hostKey, stage, owner, state, reason })),
+    items: [...members.filter(row => row.state !== "recovered"), ...members.filter(row => row.state === "recovered")]
+      .map(({ conversationId, hostKey, stage, owner, state, reason }) => ({ conversationId, hostKey, stage, owner, state, reason })),
     inventory: `self-update/${inventoryName(report.deploymentId)}`,
   });
 }

@@ -14,14 +14,17 @@ function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] 
   return rows;
 }
 function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdict, now: number | null) {
-  if (cut.state !== "observing") return compactWorkVerdict(cut);
-  let latest = readCompact(directory, id);
-  if (!latest) {
-    // Includes receipts written before the per-deployment compact files.
-    try { latest = summarizeInventory(readInventory(directory, id)); }
-    catch { /* The admission receipt still owns the deadline. */ }
+  if (cut.noRestart) return compactWorkVerdict(cut);
+  const latest = readCompact(directory, id);
+  let work = latest?.cutAt === cut.cutAt ? latest : cut;
+  // Older receipts kept only four examples. Expand a returned receipt from
+  // its own inventory, without reading the inventories of the other deployments.
+  if (!latest || work.items.length < work.owed + work.givenUp + work.recovered) {
+    try {
+      const report = readInventory(directory, id);
+      if (report.cutAt === cut.cutAt && (!work.settledAt || report.settledAt === work.settledAt)) work = summarizeInventory(report);
+    } catch { /* The last durable receipt still owns the deadline. */ }
   }
-  const work = latest?.cutAt === cut.cutAt ? latest : cut;
   return compactWorkVerdict(work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)
     ? workAtDeadline(directory, id, work) : work);
 }

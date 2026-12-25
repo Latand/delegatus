@@ -14,7 +14,7 @@ import type { LauncherRecord } from "./launcher";
 import { CheckoutWorkObserver, deploymentHandoff, type WorkEvidence } from "./protectedWork";
 import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 import { compactFile, pendingDirectory, pendingFile } from "./protectedWorkStore";
-import { checkoutWorkEvidence, hostTurnCompleted } from "./protectedWorkEvidence";
+import { checkoutWorkEvidence, hostTurnCompleted, nativeWorkProgress, protectedDelivery } from "./protectedWorkEvidence";
 
 const start = Date.parse("2026-12-01T10:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -212,7 +212,7 @@ test("several agents recover through their own delivered obligations and same-ke
   expect(f.inventory(id).rows.map(row => row.obligationId)).toEqual([first.id, second.id, third.id]);
 });
 
-test("seven pending hosts share one deadline, with a bounded receipt and every identity retained", async () => {
+test("seven pending hosts share one deadline, with every identity in the receipt", async () => {
   const f = fixture(Array.from({ length: 8 }, (_, n) => host(n)));
   const id = "checkout-census";
   f.deploy(id);
@@ -235,7 +235,8 @@ test("seven pending hosts share one deadline, with a bounded receipt and every i
     protectedWork: { recovered: 1, owed: 7, givenUp: 0, settledAt: iso(f.clock.now) } });
   expect(f.status(id).protectedWork).toEqual(deadlineRead.protectedWork);
   expect(reads).toBe(8);
-  expect(f.status(id).protectedWork?.items).toHaveLength(4);
+  expect(f.status(id).protectedWork?.items).toHaveLength(8);
+  expect(compactDeployment(f.status(id)).protectedWork?.items).toEqual(viewerDeploymentSummary(f.status(id)).protectedWork?.items);
   expect(f.inventory(id).rows.map(row => row.conversationId)).toEqual(f.hosts.map(row => row.conversationId));
   expect(f.inventory(id).rows.slice(1).every(row => row.state === "owed" && row.reason === "Continuation still owed")).toBe(true);
 });
@@ -271,6 +272,9 @@ test("an agent and a pending replacement remain named with reasons and recovery 
   f.deliver(replacement.conversationId, "spawn_successor");
   await observer.sample();
   expect(f.status("checkout-owed").protectedWork?.owed).toBe(2);
+  f.clock.now++;
+  await observer.sample();
+  expect(f.status("checkout-owed").protectedWork).toMatchObject({ owed: 1, recovered: 1, settledAt: iso(start + PROTECTED_WORK_BUDGET_MS) });
 });
 
 test("a later switch cannot claim the earlier cut or donate its replacement to the first inventory", async () => {
@@ -631,4 +635,201 @@ test.each(["fresh attempt", "verdict", "withdrawn record and restart replacement
     expect(f.inventory(id).rows[0]!.reason).toBe(shape === "verdict" ? "The interrupted attempt settled its verdict"
       : shape === "fresh attempt" ? "Fresh attempt 2 received its turn" : "Replacement attempt 2 received its turn");
   }
+});
+
+test("the deployment answer names all six outstanding owners and reasons", async () => {
+  const f = fixture(Array.from({ length: 6 }, (_, index) => ({ ...host(index), turnRef: index < 4 ? null : host(index).turnRef })));
+  const id = "checkout-six";
+  f.deploy(id);
+  f.record(4);
+  f.record(5);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.writer.start();
+  await f.writer.sample();
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const verdict = f.status(id).protectedWork!;
+  expect(verdict.owed).toBe(6);
+  expect(verdict.items).toMatchObject(f.hosts.map((row, i) => ({ conversationId: row.conversationId,
+    owner: row.owner, state: "owed", reason: i < 4 ? "No recovery evidence for the captured turn" : "Continuation still owed" })));
+  writeFileSync(compactFile(f.dir, id), JSON.stringify({ ...verdict, items: verdict.items.slice(0, 4) }));
+  expect(compactDeployment(f.status(id)).protectedWork).toEqual(verdict);
+});
+
+test("twelve unbound sessions of superseded attempts leave sixteen protected identities", () => {
+  const f = fixture(Array.from({ length: 28 }, (_, index) => index < 12
+    ? { ...host(index), conversationId: null, turnRef: null } : host(index)));
+  for (let index = 0; index < 12; index++) {
+    f.stages.push({ id: `lane-${index}`, state: index % 2 ? "running" : "completed", runs: [{ stageId: "build", attempts: [
+      { n: 1, sessionId: `host-${index}`, effectiveRole: { engine: "codex" }, state: "failed" },
+      { n: 2, sessionId: `replacement-${index}`, effectiveRole: { engine: "codex" }, state: "running" },
+    ] }] } as unknown as Pipeline);
+  }
+  expect(f.evidence.capture().identities.map(row => row.hostKey).sort()).toEqual(f.hosts.slice(12).map(row => row.hostKey).sort());
+});
+
+test("a late report repairs a settled receipt across an observer restart without changing serving or the deadline", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-late-report";
+  const attempt = { n: 1, state: "running", conversationId: host(1).conversationId } as PipelineStageAttempt;
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" },
+    runs: [{ stageId: "build", attempts: [attempt] }] } as Pipeline);
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  const original = f.status(id);
+  expect(original.protectedWork).toMatchObject({ state: "needs_decision", owed: 1 });
+  f.clock.now += 6 * 60_000;
+  attempt.report = { at: iso(f.clock.now) } as PipelineStageAttempt["report"];
+  const reader = f.reader();
+  reader.start();
+  await reader.sample();
+  expect(f.status(id)).toMatchObject({ phase: original.phase, updatedAt: original.updatedAt,
+    protectedWork: { state: "recovered", owed: 0, recovered: 1, settledAt: original.protectedWork!.deadlineAt } });
+  expect(f.inventory(id).rows[0].reason).toBe("The interrupted attempt reported its outcome");
+});
+
+test("after restart a new turn and agent records count while resume metadata and silent turns stay owed", async () => {
+  const f = fixture(Array.from({ length: 6 }, (_, index) => ({ ...host(index), hostKey: `claude:host-${index}`,
+    turnRef: index < 4 ? null : host(index).turnRef })));
+  const id = "checkout-progress";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const ledgers = join(f.root, "structured-host-events");
+  mkdirSync(ledgers);
+  const at = start + 80_000;
+  const write = (file: string, value: unknown) => writeFileSync(file, JSON.stringify(value) + "\n");
+  const path = (n: number) => join(f.root, `host-${n}.jsonl`);
+  const answer = { type: "assistant", message: { content: [{ type: "tool_use", name: "read" }] }, timestamp: iso(at) };
+  write(path(0), answer);
+  write(path(1), { ...answer, message: { content: "Done" } });
+  write(join(ledgers, "host-2.jsonl"), { kind: "turn-started", turnId: "fresh", seq: 1, accountingAt: iso(at) });
+  write(path(3), { type: "system", subtype: "turn_duration", timestamp: iso(at) });
+  write(path(4), { ...answer, timestamp: iso(start + 1) });
+  write(join(ledgers, "host-5.jsonl"), { kind: "turn-started", turnId: "turn-5", seq: 1, accountingAt: iso(at) });
+  const observer = f.reader({ ...f.evidence, progress: (row, from, until) =>
+    nativeWorkProgress(row, from, until, path(Number(row.hostKey!.split("-").at(-1))), ledgers) });
+  const handoff = join(f.dir, "protected-work", "handoffs", `deployment-${id}`);
+  write(join(handoff, "successor"), { generation: "next", startedAt: start + 60_000 });
+  f.clock.now = at;
+  observer.start();
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ recovered: 3, owed: 3 });
+  expect(f.inventory(id).rows.slice(0, 3).map(row => row.reason)).toEqual([
+    "The agent wrote new work after restart", "The agent wrote new work after restart", "A new turn started after restart",
+  ]);
+  f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+  expect(f.status(id).protectedWork?.state).toBe("needs_decision");
+  f.clock.now += 6 * 60_000;
+  write(path(3), { ...answer, timestamp: iso(f.clock.now) });
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ recovered: 4, owed: 2, settledAt: iso(start + PROTECTED_WORK_BUDGET_MS) });
+});
+
+test("delivery proof follows a dated destination receipt for the exact generation, key and launch", () => {
+  const f = fixture([]);
+  const { registry, sessionId, conversation } = structuredRestartFixture(f.root, "codex");
+  try {
+    const key = "spawn_worker";
+    const bounds = { from: start, until: start + 10, session: sessionId, launchId: "worker" };
+    const receipt = registry.holdDelivery(conversation.id, "continue", key, "text", [], null, { operationId: "spawn_message_worker" });
+    registry.beginDeliveryAttempt(receipt.id, sessionId);
+    expect(protectedDelivery(registry, conversation.id, key, bounds)).toBe(false);
+    registry.recordDeliveryOutcome(receipt.id, "delivered");
+    expect(protectedDelivery(registry, conversation.id, key, bounds)).toBe(true);
+    for (const change of [{ from: start + 1 }, { until: start }, { session: "prior" }, { launchId: "different" }]) {
+      expect(protectedDelivery(registry, conversation.id, key, { ...bounds, ...change })).toBe(false);
+    }
+    expect(protectedDelivery(registry, conversation.id, "another-key", bounds)).toBe(false);
+  } finally { registry.close(); }
+});
+
+test("orphaned attempts require matching session and engine, with no current use or unknown archive", () => {
+  const hosts = Array.from({ length: 4 }, (_, n) => ({ ...host(n), conversationId: null, turnRef: null }));
+  const lane = (id: string, engine: string, sessionId: string, state: string) => ({
+    id, state, runs: [{ stageId: "build", attempts: [{ n: 1, sessionId, effectiveRole: { engine }, state: "running" }] }],
+  }) as unknown as Pipeline;
+  const evidence = (unavailable: boolean) => checkoutWorkEvidence({
+    hosts: () => hosts, pipelines: () => [lane("current", "codex", "host-2", "running")], pipeline: () => null,
+    cuts: () => [], delivered: () => false, recognitionComplete: () => true,
+    archived: sessions => {
+      if (unavailable) throw Error("unavailable");
+      expect(sessions).toContain("host-0");
+      return [lane("closed", "codex", "host-0", "closed"), lane("other", "claude", "host-1", "completed"),
+        lane("reused", "codex", "host-2", "completed")];
+    },
+  });
+  expect(evidence(false).capture()).toEqual({ identities: hosts.slice(1) });
+  expect(evidence(true).capture()).toEqual({ identities: hosts, inventoryError: "Stage cut inventory is unreadable" });
+});
+
+test("a later switch fences a late native read before it can rewrite the earlier receipt", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-fence";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  writeFileSync(join(f.dir, "protected-work", "handoffs", `deployment-${id}`, "successor"),
+    JSON.stringify({ generation: "next", startedAt: start }));
+  f.clock.now += PROTECTED_WORK_BUDGET_MS + 1;
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+  let reads = 0;
+  const reader = f.reader({ ...f.evidence, progress: async () => {
+    reads++;
+    f.deploy("checkout-fence-next");
+    return { state: "recovered", reason: "A new turn started after restart" };
+  } });
+  reader.start();
+  await reader.sample();
+  expect(reads).toBe(1);
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+});
+
+test("Codex resume replay, tool output, stale records and a torn tail cannot prove recovery", async () => {
+  const f = fixture([]);
+  const file = join(f.root, "work.jsonl");
+  const row = { ...host(1), obligationId: null, state: "owed" as const, reason: "pending" };
+  const progress = () => nativeWorkProgress(row, start, start + 10, file, f.root);
+  const event = (type: string, ms = start) => JSON.stringify({ type: "response_item", timestamp: iso(ms), payload: { type } });
+  writeFileSync(file, [event("thread_settings_applied"), event("function_call_output"),
+    event("reasoning", start - 1), event("function_call", start + 10)].join("\n") + "\n");
+  expect(await progress()).toBeUndefined();
+  writeFileSync(file, event("reasoning") + "\n{");
+  expect(await progress()).toBeUndefined();
+  writeFileSync(file, event("function_call") + "\n");
+  expect(await progress()).toMatchObject({ state: "recovered" });
+});
+
+test("a cold successor reads a late reply through the captured registry generation", () => {
+  const f = fixture([]);
+  const { registry, sessionId, artifactPath, conversation } = structuredRestartFixture(f.root, "claude");
+  registry.close();
+  f.hosts.push({ ...host(1), conversationId: conversation.id, hostKey: `claude:${sessionId}`, turnRef: null });
+  const id = "checkout-cold-reply";
+  f.deploy(id);
+  const run = (now: number) => {
+    const child = Bun.spawnSync([process.execPath, "-e", `
+      const { CheckoutWorkObserver, deploymentHandoff } = await import("./src/lib/selfUpdate/protectedWork");
+      const { checkoutWorkEvidence } = await import("./src/lib/selfUpdate/protectedWorkEvidence");
+      const { AgentRegistry, setAgentRegistryForTests } = await import("./src/lib/agent/registry");
+      const dir = process.argv[1], now = Number(process.argv[2]);
+      const registry = new AgentRegistry(process.env.LLV_STATE_DIR + "/agent-registry.json");
+      setAgentRegistryForTests(registry);
+      Date.now = () => now;
+      deploymentHandoff(dir, "successor")?.close(true);
+      const observer = new CheckoutWorkObserver(dir, {
+        capture: () => ({ identities: [] }), read: () => ({}), progress: checkoutWorkEvidence().progress,
+      }, () => now);
+      observer.start(); await observer.sample(); observer.stop();
+      registry.close();
+    `, f.dir, String(now)], { cwd: join(import.meta.dir, "../../.."),
+      env: { ...process.env, HOME: f.root, XDG_CONFIG_HOME: f.root, LLV_STATE_DIR: f.root, TMPDIR: f.root }, timeout: 10_000 });
+    expect(child.stderr.toString()).toBe("");
+    expect(child.exitCode).toBe(0);
+  };
+  run(start + 100);
+  f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+  writeFileSync(artifactPath, JSON.stringify({ type: "assistant", sessionId, timestamp: iso(f.clock.now + 1),
+    message: { content: "Finished" } }) + "\n");
+  run(f.clock.now + 2);
+  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", recovered: 1, owed: 0 });
 });

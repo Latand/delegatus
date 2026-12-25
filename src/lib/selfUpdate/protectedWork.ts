@@ -14,12 +14,28 @@ import { PROTECTED_WORK_BUDGET_MS, inventoryName, prepareWorkInventory, readInve
   type CutIdentity, type WorkCutMode, type WorkInventory, type WorkRow } from "./protectedWorkInventory";
 
 const SAMPLE_MS = 10_000;
+const LATE_SAMPLE_MS = 60_000;
+const latestSwitch = (dir: string) => join(dir, "protected-work", "latest-switch.json");
+
+function successorStart(dir: string, report: WorkInventory) {
+  const file = join(handoffDirectory(dir, report.deploymentId), "successor");
+  if (existsSync(file)) {
+    const owner = JSON.parse(readFileSync(file, "utf8"));
+    if (owner?.generation && owner.generation !== report.generation && Number.isFinite(owner.startedAt)) {
+      return Math.max(Date.parse(report.cutAt), owner.startedAt);
+    }
+  }
+  // Older successors recorded only the generation. Never credit work
+  // done during preparation, before the next Viewer was running.
+  return report.generation === generation ? null : Math.max(Date.parse(report.cutAt), performance.timeOrigin);
+}
 const processState = process as typeof process & { __llvCheckoutWorkGeneration?: string };
 const generation = processState.__llvCheckoutWorkGeneration ??= randomUUID();
 export interface WorkEvidence {
   capture(): { identities: CutIdentity[]; inventoryError?: string };
   prepare?(file: string, id: string, generation: string, now: number): Promise<DeploymentWorkVerdict>;
   read(row: Readonly<WorkRow>, cutAt: number, nextCutAt: number, successor: boolean): WorkObservation;
+  progress?(row: Readonly<WorkRow>, from: number, until: number): Promise<WorkObservation | undefined>;
   /** False while structured startup can still find evidence moved under a row
       it decided. The seal lets rows settle; the verdict waits for this. */
   cutsFinal?(): boolean;
@@ -47,10 +63,15 @@ export function deploymentHandoff(dir: string, side: "predecessor" | "successor"
     if (side === "successor") {
       const file = join(handoffDirectory(dir, id), "successor");
       const owner = withFileTransactionAttempt(file, "deployment successor is busy", () => {
-        if (!existsSync(file)) writeJsonDurably(file, generation);
-        return JSON.parse(readFileSync(file, "utf8"));
+        if (!existsSync(file)) writeJsonDurably(file, { generation, startedAt: Date.now() });
+        const saved = JSON.parse(readFileSync(file, "utf8"));
+        return typeof saved === "string" ? saved : saved.generation;
       });
       if (owner !== generation) return;
+      // The switch may have been prepared by a release without late tracking.
+      if (!existsSync(latestSwitch(dir)) && binding === fileToken(pendingFile(dir, id))) {
+        writeJsonDurably(latestSwitch(dir), { id, cutAt: marker.verdict.cutAt });
+      }
     }
   } catch { return; }
   const path = handoffDirectory(dir, id);
@@ -169,6 +190,7 @@ export class CheckoutWorkObserver {
         verdict = summarizeInventory(report);
       }
       if (!verdict.settledAt) {
+        writeJsonDurably(latestSwitch(this.dir), { id, cutAt: verdict.cutAt });
         for (const prior of pendingIds(this.dir)) {
           const marker = readPending(this.dir, prior);
           if (!marker.nextCutAt) writeJsonDurably(pendingFile(this.dir, prior), { ...marker, nextCutAt: Date.parse(verdict.cutAt) });
@@ -176,6 +198,8 @@ export class CheckoutWorkObserver {
         writeJsonDurably(pendingFile(this.dir, id), { generation, verdict }, { space: 0 });
       }
       writeJsonDurably(compactFile(this.dir, id), verdict, { space: 0 });
+      clearTimeout(this.timer);
+      this.timer = undefined;
       this.schedule(0);
       return verdict;
     } catch (error) {
@@ -220,10 +244,78 @@ export class CheckoutWorkObserver {
           console.error("[protected work] observation deferred", { deploymentId: id, error });
         }
       }
+      try {
+        if (await this.reconcileLatest()) delay = Math.min(delay, LATE_SAMPLE_MS);
+      } catch (error) {
+        console.error("[protected work] late recovery evidence unavailable", error);
+        delay = Math.min(delay, LATE_SAMPLE_MS);
+      }
     } finally {
       this.running = false;
-      if (Number.isFinite(delay) || pendingIds(this.dir).length) this.schedule(Math.min(delay, SAMPLE_MS));
+      if (pendingIds(this.dir).length) delay = Math.min(delay, SAMPLE_MS);
+      if (Number.isFinite(delay)) this.schedule(delay);
     }
+  }
+
+  private recovery(row: WorkRow, report: WorkInventory, next: number, from: number | null, budgetEnd: number): WorkObservation | Promise<WorkObservation> {
+    let observation: WorkObservation;
+    try {
+      observation = this.evidence.read(row, Date.parse(report.cutAt), next, report.generation !== generation);
+    } catch { observation = { reason: "Recovery evidence is unavailable" }; }
+    if (observation.state || row.watching && !observation.obligationId || from === null || !this.evidence.progress) return observation;
+    const until = Math.min(next, this.now() + 1);
+    const remaining = Math.min(SAMPLE_MS, budgetEnd - this.now());
+    if (remaining <= 0 || from >= until) return observation;
+    return this.readProgress(row, from, until, remaining, observation);
+  }
+
+  private async readProgress(row: WorkRow, from: number, until: number, remaining: number, observation: WorkObservation) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), remaining);
+      });
+      const progress = await Promise.race([this.evidence.progress!(row, from, until), timeout]);
+      return progress ? { ...observation, ...progress } : observation;
+    } catch { return observation; }
+    finally { clearTimeout(timer); }
+  }
+
+  /** A settled cut leaves the pending queue. Only the most recent switch
+      can still receive late evidence, and only its unresolved rows change. */
+  private async reconcileLatest() {
+    const marker = latestSwitch(this.dir);
+    const binding = fileToken(marker);
+    if (!binding) return false;
+    const { id, cutAt } = JSON.parse(readFileSync(marker, "utf8"));
+    if (typeof id !== "string" || existsSync(pendingFile(this.dir, id))) return false;
+    const current = readCompact(this.dir, id);
+    if (!current?.settledAt || current.cutAt !== cutAt || !current.owed) return false;
+    if (this.now() <= Date.parse(current.deadlineAt)) return true;
+    const file = join(this.dir, inventoryName(id));
+    const version = fileToken(file);
+    const report = readInventory(this.dir, id);
+    if (report.cutAt !== cutAt || !report.settledAt) return false;
+    const from = successorStart(this.dir, report);
+    const budgetEnd = this.now() + SAMPLE_MS;
+    // A crash between the detail and receipt writes leaves the count behind.
+    let changed = current.owed !== report.rows.filter(row => row.state === "owed").length;
+    for (const [index, row] of report.rows.entries()) {
+      if (row.state !== "owed") continue;
+      if (index && index % 8 === 0) await yieldTurn();
+      if (!this.active || binding !== fileToken(marker)) return false;
+      const evidence = await this.recovery(row, report, this.now() + 1, from, budgetEnd);
+      if (evidence.state === "recovered") {
+        Object.assign(row, evidence);
+        changed = true;
+      }
+    }
+    if (changed && this.active) {
+      withFileTransactionAttempt(compactFile(this.dir, id), "deployment work receipt is busy", () => {
+        if (binding === fileToken(marker) && version === fileToken(file)) saveObservation(this.dir, id, report);
+      });
+    }
+    return report.rows.some(row => row.state === "owed");
   }
 
   private async observe(id: string) {
@@ -240,16 +332,19 @@ export class CheckoutWorkObserver {
     const before = JSON.stringify(report);
     mergeHandoff(this.dir, report);
     if (!report.settledAt) {
-      const cutAt = Date.parse(report.cutAt);
+      const from = successorStart(this.dir, report);
+      const budgetEnd = Math.min(deadline, this.now() + SAMPLE_MS);
       for (const [index, row] of report.rows.entries()) {
         if (index && index % 8 === 0) await yieldTurn();
         if (!this.active) return null;
         if (this.now() >= deadline) return expire();
         if (row.state !== "owed") continue;
-        try {
-          const evidence = this.evidence.read(row, cutAt, nextCutAt ?? Infinity, report.generation !== generation);
+        const result = this.recovery(row, report, Math.min(nextCutAt ?? Infinity, deadline), from, budgetEnd);
+        if (result instanceof Promise) {
+          const evidence = await result;
+          if (!this.active || fileToken(marker) !== markerVersion) return null;
           Object.assign(row, evidence);
-        } catch { row.reason = "Recovery evidence is unavailable"; }
+        } else Object.assign(row, result);
       }
       if (!report.discoveryOpen && report.rows.every(row => row.state !== "owed") && (this.evidence.cutsFinal?.() ?? true)) report.settledAt = new Date(this.now()).toISOString();
     }
