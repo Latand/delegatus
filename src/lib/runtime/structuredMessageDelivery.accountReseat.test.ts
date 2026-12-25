@@ -710,8 +710,8 @@ test.each(["first", "shared"] as const)("a dead seat resumes once and receives i
   const restarted = new AgentRegistry(registry.filename);
   try {
     expect(restarted.conversation(id)?.turn.state).toBe("terminal");
-    const resumes: string[] = [];
-    const commands: string[] = [];
+    const resumes: Array<string | undefined> = [];
+    const commands: Array<string | undefined> = [];
     const client = deliveredClient(id, () => {});
     client.readSession = sessionReader(async () => snapshot(id, "codex", resumes.length ? "hosted" : "dead"));
     client.operationStatus = async () => null;
@@ -725,7 +725,7 @@ test.each(["first", "shared"] as const)("a dead seat resumes once and receives i
       structuredDelivery: request => deliverHeldStructuredMessage(request, {
         enabled: () => true, registry: () => restarted, client: () => client, kick: () => {}, progress: null,
         recover: async input => {
-          resumes.push(input.operationId!);
+          resumes.push(input.operationId);
           recordStructuredOwner(restarted, conversation);
           return { target: null, path: artifactPath, conversationId: id, spawned: true };
         },
