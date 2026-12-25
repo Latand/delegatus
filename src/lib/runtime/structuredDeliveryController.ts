@@ -669,7 +669,8 @@ async function reconcileTerminalDeliveries(
     if (!page.length) break;
     const progress = deferred ? undefined : await history.startup?.page(client);
     authorize();
-    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
+    const codexAbsent = new Set<string>();
+    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map(), codexAbsent };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       const { operationId } = delivery;
       try {
@@ -709,7 +710,7 @@ async function reconcileTerminalDeliveries(
         });
         if (!outcome) return null;
         if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) {
-          saved?.finish();
+          saved?.finish(codexAbsent.has(operationId));
           return null;
         }
         return outcome;

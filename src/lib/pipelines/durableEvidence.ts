@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { claudeQueuedPromptUser, claudeUserText, isClaudeInterruptSentinelText, isClaudeTurnWindowMeta } from "@/lib/claudeProtocolUser";
+import { claudeQueuedPromptUser, claudeUserText, isClaudeInterruptSentinelText, isClaudeTranscriptOnlyTaskNotice, isClaudeTurnWindowMeta } from "@/lib/claudeProtocolUser";
 import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { readStructuredUserMetadata } from "@/lib/selection/structuredUserMetadata";
@@ -28,6 +28,9 @@ type RecordLike = Record<string, unknown>;
 export type StageTurnEvidence = {
   /** Native snapshot used to fence an awaited control lookup before launch. */
   snapshot?: { path: string; signature: string };
+  /** The native completion itself supplied this fenced answer and belongs
+      to the attempt. Only this proof can override an open-turn projection. */
+  nativeFinalAnswer?: true;
   turn: "terminal" | "busy" | "unknown";
   message: { text: string; ts: number } | null;
   /** Prose written before this attempt's stage_report call, when the agent
@@ -327,7 +330,8 @@ function nativeTurnStartedAt(records: RecordLike[], codex: boolean): number | nu
       if (!payload || !(CODEX_TURN_START_TYPES.has(String(payload.type))
         || payload.type === "message" && payload.role === "user")) continue;
     } else {
-      if (record.type !== "user" || record.isMeta === true || record.interruptedByShutdown === true || "interruptedMessageId" in record) continue;
+      if (record.type !== "user" || record.isMeta === true || isClaudeTranscriptOnlyTaskNotice(record)
+        || record.interruptedByShutdown === true || "interruptedMessageId" in record) continue;
       const content = recordValue(record.message)?.content;
       if (recordsValue(content).some(part => part.type === "tool_result")) continue;
       const text = typeof content === "string" ? content : recordsValue(content).filter(part => part.type === "text").map(part => stringValue(part.text) ?? "").join("\n");
@@ -342,7 +346,8 @@ function nativeTurnStartedAt(records: RecordLike[], codex: boolean): number | nu
 /** Recover a continuation boundary without retaining intervening tool output.
  * Backward reads hold one small native record; oversized records are skipped.
  * The descriptor and pathname must still match the snapshot preceding the tail. */
-async function recoverNativeTurnStart(pathname: string, codex: boolean, after: number, baseline: fs.BigIntStats): Promise<number | null> {
+async function recoverNativeTurnStart(pathname: string, codex: boolean, after: number, baseline: fs.BigIntStats,
+  boundary = (record: RecordLike) => nativeTurnStartedAt([record], codex)): Promise<number | null> {
   let handle: fs.promises.FileHandle | null = null;
   const same = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
     && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
@@ -367,7 +372,7 @@ async function recoverNativeTurnStart(pathname: string, codex: boolean, after: n
         try {
           const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pending));
           const record = recordValue(value);
-          const timestamp = record ? nativeTurnStartedAt([record], codex) : null;
+          const timestamp = record ? boundary(record) : null;
           if (timestamp !== null) { found = timestamp >= after ? timestamp : null; done = true; }
         } catch { /* A non-native or oversized historical line supplies no witness. */ }
       }
@@ -483,7 +488,7 @@ export function lastAgentWorkIndex(records: RecordLike[], codex: boolean, pipeli
     if (record.type !== "user" && record.type !== "assistant") continue;
     const message = recordValue(record.message);
     if (record.isMeta === true || message?.model === "<synthetic>") continue;
-    if (claudeInterruptMarker(record) || pipeline && claudeNativeTaskNotification(record)) continue;
+    if (claudeInterruptMarker(record) || isClaudeTranscriptOnlyTaskNotice(record) || pipeline && claudeNativeTaskNotification(record)) continue;
     return index;
   }
   return -1;
@@ -717,6 +722,50 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
   finally { await handle?.close().catch(() => undefined); }
 }
 
+/** Overriding a live scan requires the native closing record itself to
+ * carry the answer. Never search backwards for prose when it is empty.
+ * For a long Codex turn recover the matching start beyond the tail without
+ * retaining intervening tool output. An intervening close breaks the pair. */
+async function liveScanAnswer(records: RecordLike[], codex: boolean, started: number, terminalAt: string | null,
+  pathname: string, truncated: boolean, baseline: fs.BigIntStats | null) {
+  if (!terminalAt || !Number.isFinite(started)) return null;
+  const index = records.findLastIndex(record => codex
+    ? CODEX_TURN_END_TYPES.has(String(recordValue(record.payload)?.type)) : record.type === "assistant");
+  const end = records[index];
+  if (!end || end.timestamp !== terminalAt || recordTs(end, 0) <= started) return null;
+  if (!codex) {
+    if (end.isApiErrorMessage || recordValue(end.message)?.model === "<synthetic>") return null;
+    const at = nativeTurnStartedAt(records, false)
+      ?? (truncated && baseline ? await recoverNativeTurnStart(pathname, false, started, baseline) : null);
+    return at !== null && at >= started && at <= recordTs(end, 0)
+      ? lastAssistantMessageFromRecords([end], "claude-projects", 0) : null;
+  }
+  const payload = recordValue(end.payload);
+  const id = stringValue(payload?.turn_id) ?? stringValue(payload?.turnId);
+  const text = stringValue(payload?.last_agent_message)?.trim();
+  if (!id || !text || payload?.error != null || payload?.type === "turn_aborted") return null;
+  const boundary = (record: RecordLike) => {
+    const row = recordValue(record.payload);
+    if (CODEX_TURN_END_TYPES.has(String(row?.type))) return 0;
+    if (row?.type !== "task_started" && row?.type !== "turn_started") return null;
+    return (row.turn_id ?? row.turnId) === id ? recordTs(record, 0) : 0;
+  };
+  let at: number | null = null;
+  for (let i = index - 1; i >= 0 && at === null; i--) at = boundary(records[i]!);
+  if (at === null && truncated && baseline) {
+    let closing = true;
+    at = await recoverNativeTurnStart(pathname, true, started, baseline, record => {
+      if (closing && CODEX_TURN_END_TYPES.has(String(recordValue(record.payload)?.type))) {
+        closing = false;
+        return null;
+      }
+      return boundary(record);
+    });
+  }
+  const ts = recordTs(end, 0);
+  return at !== null && at >= started && at <= ts ? { text, ts } : null;
+}
+
 export async function durableStageTurnEvidence(
   engine: FlowEngine,
   transcriptPath: string,
@@ -793,6 +842,10 @@ export async function durableStageTurnEvidence(
     if (expanded.integrity !== "complete") break;
     evidenceRead = expanded;
   }
+  // Only a possible fallback warrants recovering a start beyond the tail.
+  const finalAnswer = turn.state === "terminal" && message && /`{3}|~{3}/.test(message.text)
+    ? await liveScanAnswer(turnRecords, codex, startedTime, turn.terminalAt, transcriptPath, evidenceRead.prefixTruncated, artifactBefore)
+    : null;
   let turnStartedAt = nativeTurnStartedAt(turnRecords, codex);
   // Equal temporal fences query the continuation admission itself. Its native
   // start must remain recoverable even when final-output evidence hits its cap.
@@ -854,6 +907,8 @@ export async function durableStageTurnEvidence(
     ...(snapshot !== null && transcriptSnapshot(transcriptPath) === snapshot ? { snapshot: { path: transcriptPath, signature: snapshot } } : {}),
     turn: terminal ? "terminal" : turn.state === "busy" ? "busy" : "unknown",
     message: nativeCut ? null : message,
+    ...(finalAnswer && !nativeCut && finalAnswer.ts === message?.ts && finalAnswer.text === message.text
+      ? { nativeFinalAnswer: true } : {}),
     // Shutdown normalization may remove a human prompt whose turn was interrupted.
     // Cancellation evidence must retain that prompt even when terminal evidence does not.
     prompts: prompts.map(prompt => ({ ts: prompt.ts, origin: prompt.origin })),

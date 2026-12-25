@@ -1143,14 +1143,19 @@ function rolloutConfirmedDelivery(
 
 /** Exceptional settlement reads the whole immutable evidence afresh. A rewrite
  * plus growth must not inherit a positive result from the incremental cache. */
-export async function readCodexConfirmedDelivery(pathname: string, entry: QueueEntry): Promise<DeliveryReceipt | null> {
+export async function readCodexConfirmedDelivery(pathname: string, entry: QueueEntry,
+  onVerifiedAbsence?: () => void): Promise<DeliveryReceipt | null> {
   try {
     const before = await fs.promises.stat(pathname);
     if (!before.isFile()) return null;
     const scanned = await scanRolloutStructuredUserDeliveries(pathname, before.size, rolloutFileIdentity(before), undefined);
     const after = await fs.promises.stat(pathname);
     if (!sameRolloutFile(after, { size: before.size, mtimeMs: before.mtimeMs, fileIdentity: rolloutFileIdentity(before) })) return null;
-    return rolloutDeliveryReceipt(entry, scanned.deliveries.get(codexDeliveryDedup(entry.id)));
+    const delivery = scanned.deliveries.get(codexDeliveryDedup(entry.id));
+    // Only a complete scan with no marker is a reusable negative. A marker
+    // can depend on a separately stored metadata record becoming readable.
+    if (!delivery && scanned.offset === before.size) onVerifiedAbsence?.();
+    return rolloutDeliveryReceipt(entry, delivery);
   } catch { return null; }
 }
 

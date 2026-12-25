@@ -2,7 +2,7 @@ import { MeasuredCache } from "@/lib/cacheTelemetry";
 import fs from "node:fs";
 import readline from "node:readline";
 
-import { claudeUserText } from "@/lib/claudeProtocolUser";
+import { claudeUserText, isClaudePrompt, isClaudeTranscriptOnlyTaskNotice } from "@/lib/claudeProtocolUser";
 import { numberValue, recordValue, stringValue } from "@/lib/scanner/json";
 
 type RecordLike = Record<string, unknown>;
@@ -55,6 +55,9 @@ export type RunningBackgroundTask = {
 /** The fold of a transcript's background-task records, in file order. */
 export type BackgroundTaskLedger = {
   running: Record<string, RunningBackgroundTask>;
+  /** A stopped shell is no longer live. Only restart recovery needs to know
+      that its transcript-only notice still awaits a provider response. */
+  restartStopped?: string[];
   /** Tasks that already reported, so a start record written after its own
       notification cannot reopen one. */
   ended: string[];
@@ -87,10 +90,10 @@ function recordTs(record: RecordLike): number {
     scan marker with this prefix that names no task. */
 const ORPHAN_SUMMARY_PREFIX = "__orphan_summary";
 
-function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean }> {
+function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean; stopped: boolean }> {
   const trimmed = text.trim();
   if (!trimmed.startsWith("<task-notification")) return [];
-  const found: Array<{ id: string; terminal: boolean; finished: boolean }> = [];
+  const found: Array<{ id: string; terminal: boolean; finished: boolean; stopped: boolean }> = [];
   for (const block of trimmed.matchAll(/<task-notification\b[^>]*>([\s\S]*?)<\/task-notification>/g)) {
     const body = block[1] ?? "";
     /* A Monitor's expiry is terminal for the watch even if the watched
@@ -98,9 +101,10 @@ function taskNotifications(text: string): Array<{ id: string; terminal: boolean;
     const terminal = /<status>\s*(?:completed|failed|killed|stopped)\s*<\/status>/i.test(body)
       || /\[Monitor expired after\s+\d+(?:\.\d+)?\s*[smh]\b/i.test(body);
     const finished = /<status>\s*(?:completed|failed)\s*<\/status>/i.test(body);
+    const stopped = /<status>\s*stopped\s*<\/status>/i.test(body);
     for (const match of body.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
       const id = match[1]!;
-      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished });
+      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished, stopped });
     }
   }
   return found;
@@ -234,6 +238,10 @@ function end(ledger: BackgroundTaskLedger, id: string, ts: number, finished = fa
 export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: RecordLike): BackgroundTaskLedger {
   const next: BackgroundTaskLedger = { ...ledger, running: { ...ledger.running }, taskStops: { ...ledger.taskStops } };
   const ts = recordTs(record);
+  if (next.restartStopped && (isClaudePrompt(record)
+    || record.type === "assistant" && record.isApiErrorMessage !== true && recordValue(record.message)?.model !== "<synthetic>")) {
+    delete next.restartStopped;
+  }
   if (record.type === "assistant") {
     for (const part of contentParts(record)) {
       if (part.type === "tool_use" && part.name === "ScheduleWakeup") {
@@ -302,6 +310,9 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   }
   const text = claudeUserText(recordValue(record.message)?.content);
   for (const notice of taskNotifications(text)) {
+    if (notice.stopped && isClaudeTranscriptOnlyTaskNotice(record) && next.running[notice.id]?.kind === "command") {
+      next.restartStopped = [...(next.restartStopped ?? []), backgroundTaskName(next.running[notice.id]!)].slice(-MAX_ENDED_IDS);
+    }
     if (notice.terminal) end(next, notice.id, ts, notice.finished);
   }
   const killed = killedBackgroundWork(text);
@@ -455,7 +466,7 @@ export async function readBackgroundTaskLedger(transcriptPath: string, options: 
         continue;
       }
       for (const line of pending.subarray(0, lastNewline).toString("utf8").split("\n")) {
-        if (!RELEVANT_LINE.test(line)) continue;
+        if (!ledger.restartStopped && !RELEVANT_LINE.test(line)) continue;
         try {
           const record = JSON.parse(line) as unknown;
           if (record && typeof record === "object" && !Array.isArray(record)) ledger = foldBackgroundTaskRecord(ledger, record as RecordLike);
@@ -487,14 +498,14 @@ export async function readBackgroundTaskLedger(transcriptPath: string, options: 
     the work a transcript still holds, each named for the message that tells
     its agent the work went down with a restart. */
 export type VerifiedBackgroundWork =
-  | { state: "read"; names: string[] }
+  | { state: "read"; names: string[]; restartStopped?: string[] }
   | { state: "unreadable"; reason: string };
 
 interface PreviousBackgroundObservation { names: readonly string[]; observedAt: number }
 
 function verifiedNames(ledger: BackgroundTaskLedger, now: number, previous?: PreviousBackgroundObservation): VerifiedBackgroundWork {
   const names = new Set(pendingBackgroundTasks(ledger, now).map(backgroundTaskName));
-  if (!previous) return { state: "read", names: [...names] };
+  if (!previous) return { state: "read", names: [...names], ...(ledger.restartStopped && { restartStopped: ledger.restartStopped }) };
   for (const name of previous.names) {
     if (names.has(name)) continue;
     if (name === WAKEUP_NAME) {
@@ -610,7 +621,7 @@ export class VerifiedBackgroundWorkCache {
         const lastNewline = pending.lastIndexOf(0x0a);
         if (lastNewline < 0) { carry = Buffer.from(pending); continue; }
         for (const line of new TextDecoder("utf-8", { fatal: true }).decode(pending.subarray(0, lastNewline)).split("\n")) {
-          if (!RELEVANT_LINE.test(line)) continue;
+          if (!ledger.restartStopped && !RELEVANT_LINE.test(line)) continue;
           let record: unknown;
           try { record = JSON.parse(line); }
           catch { refusal = "the transcript holds a background work record that is not JSON"; break; }

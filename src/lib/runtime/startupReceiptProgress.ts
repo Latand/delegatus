@@ -38,14 +38,15 @@ export class StartupReceiptProgress {
         ? await fileVersion(statePath("claude-delivery-ledger", encodeURIComponent(target.id) + ".jsonl")) : "";
       if (transcript === null || ledger === null) return;
       const recipient = JSON.stringify([generation, id, owner.conversationId, owner.command.kind,
-        owner.requestDigest, owner.contentDigest, owner.batchId, owner.settledAt, owner.terminalReason,
+        owner.requestDigest, owner.contentDigest, owner.evidenceImageCount, owner.batchId, owner.settledAt, owner.terminalReason,
         held.error, conversation.engine, target.id, target.path, transcript, ledger]);
       const prior = this.finished.get(operationId);
       const sameRecipient = prior?.recipient === recipient;
       return {
         sameRecipient,
         complete: sameRecipient && prior.version === version,
-        finish: () => {
+        finish: (codexAbsent: boolean) => {
+          if (conversation.engine === "codex" && !sameRecipient && !codexAbsent) return;
           this.finished.set(operationId, { recipient, version });
           if (this.finished.size > 4096) this.finished.delete(this.finished.keys().next().value!);
         },

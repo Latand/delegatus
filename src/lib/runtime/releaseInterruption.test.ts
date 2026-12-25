@@ -3687,9 +3687,9 @@ test.each((["codex", "claude"] as const).flatMap(engine =>
 
 /** Drive every admitted send to a durable outcome, including sends whose fake
     host is held across later turns. The runner's parent bounds a hung test. */
-async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> {
+async function completeDirectDeliveries(journal: RuntimeJournal, probeRounds = Infinity): Promise<void> {
   for (;;) {
-    const probes = scheduledProbes.splice(0);
+    const probes = probeRounds-- > 0 ? scheduledProbes.splice(0) : [];
     for (const probe of probes) await probe.callback();
     await kickStructuredDeliveryQueue(true);
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -3699,7 +3699,7 @@ async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> 
       const status = journal.operationResult(id)?.receipt.status;
       return status === "pending" || status === "queued" || status === "delivering";
     });
-    if (!pending && scheduledProbes.length === 0) return;
+    if (!pending && (scheduledProbes.length === 0 || probeRounds <= 0)) return;
   }
 }
 
@@ -3745,6 +3745,13 @@ const stoppedShell = {
     "<task-notification><task-id>gatetask1</task-id><status>stopped</status></task-notification>" },
 };
 
+const BACKGROUND_BOOT = Date.parse("2026-12-25T13:00:00Z");
+async function withBackgroundBoot(run: (journal: RuntimeJournal) => Promise<void>) {
+  setSystemTime(BACKGROUND_BOOT);
+  try { await withJournal(run); }
+  finally { setSystemTime(); }
+}
+
 test("a transcript-only shell notice preserves idle and active turn states on resume", async () => {
   const { turnStateFromRecords } = await import("@/lib/agentState/nativeTurnState");
   const prior = waitingOnBackgroundTranscript();
@@ -3757,8 +3764,8 @@ test("a transcript-only shell notice preserves idle and active turn states on re
   }
 });
 
-test.each(["idle", "active", "stopped", "paused stage", "recent failure"])("standalone background recovery with an unverified send (%s)", async mode => {
-  await withJournal(async journal => {
+test.each(["idle", "active", "stopped", "answered", "paused stage", "recent failure"])("standalone background recovery with an unverified send (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
     const cut = incumbentConversation("claude", cutSessionId(190), deadEngine(2_000_001_390), waitingOnBackgroundTranscript());
     markHosted(cut, "idle");
     const registry = new AgentRegistry(cut.registryFile);
@@ -3769,18 +3776,16 @@ test.each(["idle", "active", "stopped", "paused stage", "recent failure"])("stan
         { operationId: id, kind: "send", policy: "queue", turnId: null });
       registry.beginDeliveryAttempt(row.id, row.generationId!);
       registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
-    } finally { setSystemTime(); registry.close(); }
+    } finally { setSystemTime(BACKGROUND_BOOT); registry.close(); }
     const ledger = createFakeDeliveryLedger();
     const client = journalClient(journal);
-    const effects = client.effectBatch.bind(client);
-    if (mode === "stopped") client.effectBatch = async (kinds, ...args) => kinds?.includes("runtime.interrupt-boundary")
-      ? [{ id: "stop-effect", eventSeq: 1, kind: "runtime.interrupt-boundary", payload: { conversationId: cut.conversationId, operationId: "stop",
-        admittedAt: new Date().toISOString(), origin: "operator", originAuthenticated: true } }]
-      : effects(kinds, ...args);
+    if (mode === "stopped") completedInterrupt(client, cut, new Date().toISOString());
     const boot = await successorBoot(cut.registryFile, journal, ledger, { client,
       ...(mode === "active" ? { survivingEngine: { process: captureProcessIdentity(process.pid), activeTurnRef: "real-work" } } : {}),
       duringAdoption: async updated => {
         appendTranscript(cut, [{ ...stoppedShell, timestamp: new Date().toISOString() }]);
+        if (mode === "answered") appendTranscript(cut, [{ type: "assistant", timestamp: new Date().toISOString(),
+          message: { stop_reason: "end_turn", content: [{ type: "text", text: "The gate stopped." }] } }]);
         if (mode === "paused stage") {
           updated.rememberMembership(cut.conversationId, {
             kind: "pipeline", containerId: "paused", role: "builder", slot: "build:1",
@@ -3790,14 +3795,119 @@ test.each(["idle", "active", "stopped", "paused stage", "recent failure"])("stan
       },
     });
     expect(boot.error).toBeNull();
-    await settle(() => ledger.writes.length > 0, 300);
-    expect(ledger.writes).toHaveLength(mode === "idle" ? 1 : 0);
+    await completeDirectDeliveries(journal, 1);
+    expectBackgroundAdmission(cut, ledger, mode === "idle");
     if (mode === "idle") {
       expect(continuationsIn(ledger)[0]).toContain("background task gatetask1");
       expect((await successorBoot(cut.registryFile, journal, ledger)).error).toBeNull();
-      await kickStructuredDeliveryQueue(true);
-      expect(ledger.writes).toHaveLength(1);
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, true);
     }
+  });
+});
+
+function expectBackgroundAdmission(cut: CutConversation, ledger: FakeDeliveryLedger, expected: boolean) {
+  const registry = new AgentRegistry(cut.registryFile);
+  try {
+    const owners = Object.values(registry.readOnlySnapshot().deliveryOperationOwners)
+      .filter(row => row.conversationId === cut.conversationId && row.clientMessageId !== "unverified-send");
+    expect(owners.map(row => row.terminalState)).toEqual(expected ? ["delivered"] : []);
+    if (expected) expect(owners[0]!.clientMessageId).toBe(restartCuts(cut.registryFile)[0]!.id);
+    expect(ledger.writes).toHaveLength(expected ? 1 : 0);
+  } finally { registry.close(); }
+}
+
+function completedInterrupt(client: RuntimeHostClient, cut: CutConversation, at: string) {
+  const effects = client.effectBatch.bind(client);
+  const status = client.operationStatus.bind(client);
+  const conversationId = cut.conversationId;
+  client.effectBatch = async (kinds, ...args) => kinds?.includes("runtime.interrupt-boundary")
+    ? [{ id: "stop-effect", eventSeq: 1, kind: "runtime.interrupt-boundary", payload: { conversationId, operationId: "stop",
+      admittedAt: at, origin: "operator", originAuthenticated: true } }]
+    : effects(kinds, ...args);
+  client.operationStatus = async (operationId, options) => operationId === "stop"
+    ? { operationId, replayed: false, receipt: { operationId, conversationId, idempotencyKey: operationId, revision: 1,
+      status: "interrupted", kind: "interrupt", at } } : status(operationId, options);
+}
+
+test.each(["waiting", "answered", "stopped", "second job stopped"])("background notice before census (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
+    const records = waitingOnBackgroundTranscript();
+    const reply = records.at(-1)!;
+    const at = (delta: number) => new Date(Date.parse(String(reply.timestamp)) + delta).toISOString();
+    if (mode === "second job stopped") records.splice(-1, 0,
+      { ...records[2], toolUseResult: { backgroundTaskId: "gatetask2" } });
+    records.push({ ...stoppedShell, timestamp: at(2000) });
+    if (mode === "answered") records.push({ ...reply, timestamp: at(3000) });
+    const cut = incumbentConversation("claude", cutSessionId(191), deadEngine(2_000_001_391), records);
+    markHosted(cut, "idle");
+    const client = journalClient(journal);
+    if (mode.endsWith("stopped")) completedInterrupt(client, cut, at(1000));
+    const ledger = createFakeDeliveryLedger();
+    for (const pid of [2_000_001_004, 2_000_001_005]) {
+      const boot = await successorBoot(cut.registryFile, journal, ledger, { client, viewer: { pid, startIdentity: "successor" } });
+      expect(boot.error).toBeNull();
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, mode === "waiting");
+    }
+    if (mode === "waiting") expect(continuationsIn(ledger)[0]).toContain("background task gatetask1");
+    if (mode === "second job stopped") expect(restartCuts(cut.registryFile)[0]?.checkpoint.lastEventAt).toBe(Date.parse(String(reply.timestamp)));
+  });
+});
+
+test.each(["idle", "stopped"])("background continuation retries an unreadable writer (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(192), deadEngine(2_000_001_392), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const client = journalClient(journal);
+    const ledger = createFakeDeliveryLedger();
+    const effects = client.effectBatch.bind(client);
+    let admitting = false;
+    client.effectBatch = async (kinds, ...args) => {
+      if (kinds?.includes("runtime.interrupt-boundary")) admitting = true;
+      return effects(kinds, ...args);
+    };
+    client.readSession = async identity => {
+      if (admitting) {
+        admitting = false;
+        throw new Error("temporary session read error");
+      }
+      return journal.readSession(identity);
+    };
+    const first = await successorBoot(cut.registryFile, journal, ledger, { client, viewer: OTHER_VIEWER(192) });
+    expect(String(first.error)).toContain("temporary session read error");
+    const owed = restartCuts(cut.registryFile)[0]!;
+    expect(owed.state).toBe("owed");
+    expectBackgroundAdmission(cut, ledger, false);
+    const retry = journalClient(journal);
+    if (mode === "stopped") completedInterrupt(retry, cut, new Date().toISOString());
+    expect((await successorBoot(cut.registryFile, journal, ledger, { client: retry })).error).toBeNull();
+    await completeDirectDeliveries(journal);
+    expect(restartCuts(cut.registryFile).map(row => row.id)).toEqual([owed.id]);
+    expectBackgroundAdmission(cut, ledger, mode === "idle");
+  });
+});
+
+test("background continuation stays single while dispatch is held", async () => {
+  await withBackgroundBoot(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(193), deadEngine(2_000_001_393), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const ledger = createFakeDeliveryLedger();
+    const entered = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const boot = successorBoot(cut.registryFile, journal, ledger, { beforeDelivery: async () => {
+      entered.resolve();
+      await held.promise;
+    } });
+    try {
+      await entered.promise;
+      expect(ledger.writes).toEqual([]);
+      expect(restartCuts(cut.registryFile)).toHaveLength(1);
+      held.resolve();
+      expect((await boot).error).toBeNull();
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, true);
+    } finally { held.resolve(); await boot; }
   });
 });
 

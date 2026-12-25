@@ -1515,8 +1515,11 @@ export async function enqueueStructuredMessage(
   request: StructuredMessageRequest,
   dependencies: StructuredMessageDependencies = {},
 ): Promise<StructuredMessageResult | null> {
-  const continuationRefused = (reason: string) => refusedBeforeReservation({ ok: false, structured: true, outcome: "failed",
-    error: `automatic continuation unavailable: ${reason}`, status: 409 });
+  // Startup retries temporary writer failures under the obligation key.
+  // Pipeline and seat controllers apply their own retry policies to a 409.
+  const unavailable = dependencies.interruptionContinuation ? 503 : 409;
+  const continuationRefused = (reason: string, status = 409) => refusedBeforeReservation({ ok: false, structured: true, outcome: "failed",
+    error: `automatic continuation unavailable: ${reason}`, status });
   if (dependencies.idleContinuationAllowed && !await dependencies.idleContinuationAllowed()) return continuationRefused("stage eligibility changed");
   /* A seat's deputy takes its one ask and nothing after it, whoever sends and
      whether it is live or ended (docs/design/ghost-seat.md §4). Refused before
@@ -1602,7 +1605,7 @@ export async function enqueueStructuredMessage(
   const progress = progressPort(dependencies.progress);
   const client = (dependencies.client ?? runtimeHostClient)();
   if (!client) {
-    if (dependencies.idleContinuationAllowed) return continuationRefused("runtime host is unreachable");
+    if (dependencies.idleContinuationAllowed) return continuationRefused("runtime host is unreachable", unavailable);
     return holdDuringRuntimeSynchronization(
       request,
       registry,
@@ -1618,7 +1621,7 @@ export async function enqueueStructuredMessage(
   } catch (error) {
     spawnDiagnosticErrorFor(receiptAttemptForOperation(registry, request.operationId, request.launchId),
       "[structured delivery] runtime session read failed", error);
-    if (dependencies.idleContinuationAllowed) return continuationRefused(`runtime session read failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (dependencies.idleContinuationAllowed) return continuationRefused(`runtime session read failed: ${error instanceof Error ? error.message : String(error)}`, unavailable);
     return holdDuringRuntimeSynchronization(
       request,
       registry,
@@ -1675,12 +1678,12 @@ export async function enqueueStructuredMessage(
           session = await readRuntimeSession(client, { conversationId: owner.conversation.id });
         }
       } catch (error) {
-        return continuationRefused(`host recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+        return continuationRefused(`host recovery failed: ${error instanceof Error ? error.message : String(error)}`, unavailable);
       }
     }
     if (!await dependencies.idleContinuationAllowed()) return continuationRefused("stage eligibility changed during host recovery");
-    if (!session) return continuationRefused("no runtime session is registered after host recovery");
-    if (!session.writerClaim) return continuationRefused(`recipient host is ${session.host} and has no writer claim`);
+    if (!session) return continuationRefused("no runtime session is registered after host recovery", unavailable);
+    if (!session.writerClaim) return continuationRefused(`recipient host is ${session.host} and has no writer claim`, unavailable);
     if (!runtimeIdleKillMatches(session, session.sessionKey,
       { revision: session.revision, writerClaim: session.writerClaim })) {
       return continuationRefused(`recipient is not ready for an idle continuation (host=${session.host}, turn=${session.turn}, active turn=${session.activeTurnId !== null}, attention=${session.attentionIds.length}, retirement blocked=${session.retirementBlocked === true})`);

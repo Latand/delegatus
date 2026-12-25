@@ -4,6 +4,7 @@ import type { RegistryFile } from "@/lib/agent/registry";
 
 export interface ConfirmationPage {
   assertActive: () => void;
+  codexAbsent?: Set<string>;
   claudeTurn?: Promise<void>;
   ledger?: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger;
   transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[]>>;
@@ -37,7 +38,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
       const { readCodexConfirmedDelivery } = await import("./codexAppServerHost");
       return Boolean(await readCodexConfirmedDelivery(generation.path, {
         id: operationId, text, contentDigest: owner.contentDigest ?? undefined,
-      }));
+      }, () => page?.codexAbsent?.add(operationId)));
     }
     if (conversation.engine !== "claude") return false;
     const { FileClaudeDeliveryLedger, readClaudeTranscriptUsers, scanClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
@@ -200,7 +201,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       if (release) setTimeout(release, 0);
     }
   }
-  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn)
+  return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, undefined, page)
     ? { source: "canonical", turnId: null, sessionId: generation.id } : null;
 }
 

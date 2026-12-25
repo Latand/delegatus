@@ -1010,7 +1010,8 @@ async function restartCutTargets(
       ? await backgroundWorkAwaitedAtCut(conversation.engine, generation.path, evidence, now, host.state === "closed")
       : { state: "read" as const, names: [] };
     assertStartupReadActive(hostKey);
-    const backgroundTasks = background.state === "read" ? background.names : [];
+    const backgroundTasks = background.state === "read"
+      ? [...background.names, ...(!stage ? background.restartStopped ?? [] : [])] : [];
     const turnWord = live ? entry.structuredHost.activeTurnRef ?? null : null;
     const decided = restartCutDecision({
       host,
@@ -1522,11 +1523,22 @@ export async function deliverInterruptionContinuations(
     // The resumed CLI can append a transcript-only task notice without
     // opening a model turn. Fence the continuation on the live writer and
     // revision through dispatch, including a stop during adoption.
+    let checkedTranscript: string | undefined;
     const idleContinuationAllowed = standaloneBackgroundCut(obligation) ? async () => {
       const since = obligation.checkpoint.lastEventAt;
+      const version = transcriptIdentity(obligation.path);
+      if (since && version !== checkedTranscript) {
+        const tail = await readStableTailRecords(obligation.path);
+        assertActive();
+        if (tail.integrity !== "complete") throw new Error("background continuation transcript unavailable");
+        const work = transcriptCutEvidenceFromRecords(tail.records, "claude").lastWork;
+        if (work && work.at > since) return false;
+        checkedTranscript = version;
+      }
       if (await hasRuntimeSwitchKill(client, conversation.id,
         since ? new Date(since).toISOString() : obligation.recordedAt, [], true, true)) return false;
       assertActive();
+      if (version !== transcriptIdentity(obligation.path)) throw new Error("background continuation transcript changed");
       const latest = registry.livenessConversationSnapshot(conversation.id);
       const entry = latest.entries[obligation.hostKey];
       const current = latest.conversations[conversation.id];

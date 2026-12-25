@@ -13979,8 +13979,10 @@ async function tickRunStage(
      gone. A busy turn is mid-work: its messages are never verdict candidates. */
   const durable = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, attempt.report?.at, attemptEvidenceFloor(attempt), undefined,
     attempt.providerWait?.turnTs ?? attempt.controllerWait?.providerCutAt);
-  if (projectedLive) {
-    if (durable?.turn !== "terminal" || durable.terminalProviderMessage || !durable.message
+  const overridingOpenTurn = projectedLive || restored === "terminal" && scanProjectsOpenTurn;
+  if (overridingOpenTurn) {
+    if (durable?.turn !== "terminal" || !durable.nativeFinalAnswer || stageTurnEvidenceCurrent(durable) !== true
+      || durable.terminalProviderMessage || !durable.message
       || durable.message.ts <= unixMs(attemptEvidenceFloor(attempt))) return;
     const final = parsePipelineStageVerdict(durable.message.text);
     if (!final || !("verdict" in final)) return;
@@ -14148,7 +14150,7 @@ async function tickRunStage(
     && structuredActive !== true && paneActive !== true;
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
-  if ((projectedLive || restored === "terminal") && durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return;
+  if ((overridingOpenTurn || restored === "terminal" && durable?.snapshot) && stageTurnEvidenceCurrent(durable) !== true) return;
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
   if (durable && durableTerminal) {
     const fenced = parsePipelineStageVerdict(durable.message!.text);
