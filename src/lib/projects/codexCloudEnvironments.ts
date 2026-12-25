@@ -319,7 +319,7 @@ async function settleOverride(input: PrepareCloudEnvironmentInput, result: Cloud
       const current = rows.find(row => row.key === overrideKey);
       if (!current || current.environmentId !== choice.environmentId || current.revision !== choice.revision) return;
       const settled = outcome.state === "ready"
-        ? { state: "ready" as const, code: null, validatedAt: outcome.validatedAt, retries: 0, retryAt: outcome.retryAt, setupReason: undefined }
+        ? { state: "ready" as const, code: null, validatedAt: outcome.validatedAt, retries: 0, retryAt: outcome.retryAt, setupReason: outcome.setupReason }
         : { state: "unavailable" as const, code: outcome.code, validatedAt: null, retries: outcome.retries, retryAt: outcome.retryAt, setupReason: outcome.setupReason };
       await persist([bindingSchema.parse({ ...current, ...settled })]);
     }, undefined, false, 1000, undefined, [overrideKey]);
