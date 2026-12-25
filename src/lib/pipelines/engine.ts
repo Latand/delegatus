@@ -1492,8 +1492,9 @@ async function stageHostProbe(target: PipelineStageHostRef, settledWriter = fals
     key: { engine: conversation.engine, sessionId: generation.id },
     entryPresent: () => Boolean(registry.hostEntry(sessionKey)),
     launchMatches: launchId => {
-      const rows = registry.conversation(conversation.id)?.generations;
-      const current = settledWriter ? rows?.find(row => row.id === generation.id) : rows?.at(-1);
+      // Scope-wide stops require current ownership even when an older
+      // generation still has independently verified process identities.
+      const current = registry.conversation(conversation.id)?.generations.at(-1);
       return current?.id === generation.id && current.path === generation.path
         && stageLaunchMatches({ conversationId: conversation.id, sessionId: generation.id, engine: conversation.engine, agentPath: generation.path },
           launchId, registry.hostEntry(sessionKey) ?? undefined, registry.spawnReceipt(launchId) ?? undefined);
@@ -4098,10 +4099,11 @@ async function releaseDeliveredStageAttempt(
         for (const launch of launches) {
           if (!launch.conversationId) continue;
           if (ports.conversationDeliveryOutstanding?.(launch.conversationId) !== false
-            || ports.stageHostTreeStillRunning?.([launch.conversationId])
             || recordedHostHeld(launch.conversationId)) throw changed;
-          if (staged.has(launch.id) ? ports.spawnReceipt(launch.id)?.writerClaimReleased !== true
-            : !neverStaged(launch, false)) throw changed;
+          if (staged.has(launch.id)) {
+            if (ports.stageHostTreeStillRunning?.([launch.conversationId])
+              || ports.spawnReceipt(launch.id)?.writerClaimReleased !== true) throw changed;
+          } else if (!neverStaged(launch, false)) throw changed;
         }
       }, commit)) throw unavailable;
     });

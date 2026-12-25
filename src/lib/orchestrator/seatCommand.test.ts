@@ -914,7 +914,8 @@ test("adoption commits before delivery, replays a lost acknowledgement and respe
     return { ok: true };
   };
   expect(await executeOrchestratorSeatRequest(request, deps)).toMatchObject({ status: 500, body: { error: "lost acknowledgement" } });
-  expect((await executeOrchestratorSeatRequest({ ...request, mandate: "changed" }, deps)).status).toBe(200);
+  expect(await executeOrchestratorSeatRequest({ ...request, mandate: "changed" }, deps))
+    .toMatchObject({ status: 200, body: { replayed: true } });
   expect((await executeOrchestratorSeatRequest(request, deps)).status).toBe(200);
   expect(observations).toEqual([observations[0]!, observations[0]!]);
 

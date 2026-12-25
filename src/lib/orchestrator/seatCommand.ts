@@ -842,7 +842,7 @@ async function reconcileAuthorityProjections(
   throw new AccountAdmissionChangedError();
 }
 
-async function deliverAdoption(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): Promise<SeatCommandResult> {
+async function deliverAdoption(seat: OrchestratorSeat, dependencies: SeatCommandDependencies, replayed = false): Promise<SeatCommandResult> {
   const { project, conversationId, path, seatEpoch, intent: { clientRequestId } } = seat;
   const superseded = { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
   const current = orchestratorSeatSlotFor(project).active;
@@ -863,7 +863,7 @@ async function deliverAdoption(seat: OrchestratorSeat, dependencies: SeatCommand
   const confirmed = confirmSeatAdoption(seat);
   if (!confirmed) return superseded;
   return { status: 200, body: { ok: true, state: "settled", conversationId, path,
-    delivery: delivery.outcome ?? "delivered", seat: confirmed } };
+    ...(replayed ? { replayed: true } : {}), delivery: delivery.outcome ?? "delivered", seat: confirmed } };
 }
 
 async function reconcileCompletedSeatReplay(
@@ -1462,7 +1462,7 @@ async function runOrchestratorSeatRequest(
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
   if (completedReplay) {
     admission?.assertOwner?.();
-    if (completedReplay.adoptionPending) return deliverAdoption(completedReplay, dependencies);
+    if (completedReplay.adoptionPending) return deliverAdoption(completedReplay, dependencies, true);
     return replayedSeatResponse(completedReplay);
   }
 
@@ -1544,7 +1544,7 @@ async function runOrchestratorSeatRequest(
     if (begun.kind === "completed") {
       const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
       if (!repaired) return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
-      if (repaired.adoptionPending) return deliverAdoption(repaired, dependencies);
+      if (repaired.adoptionPending) return deliverAdoption(repaired, dependencies, true);
       return replayedSeatResponse(repaired);
     }
     if (begun.kind === "in_progress") return inProgressSeatResponse(begun.seat, dependencies);
@@ -1569,7 +1569,7 @@ async function runOrchestratorSeatRequest(
     if (!committed || committed.seatEpoch !== begun.seat.seatEpoch || committed.conversationId !== deliveryTarget.conversationId) {
       return { status: 409, body: { error: "seat intent was superseded by a newer designation" } };
     }
-    return deliverAdoption(committed, dependencies);
+    return deliverAdoption(committed, dependencies, begun.kind === "replay");
   }
 
   /* Spawn mode: a fresh orchestrator whose FIRST PROMPT is the mandate, so the
