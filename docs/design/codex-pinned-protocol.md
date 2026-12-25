@@ -494,7 +494,7 @@ or narrowed.
 
 | Change | Delegatus handling |
 | --- | --- |
-| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | See below. No launch code changed. |
+| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | Delegatus names the person itself. See below. |
 | New `account/organizationMessages/dismiss`; `GetWorkspaceMessagesResponse.gateway`. | Not sent and not read. |
 | `experimentalFeature/list` gains `names` and `compact`, with compact rows in `states`; `config/read` gains `excludeOrigins`. | Not sent. The launch policy reads `codex features list`, whose format is unchanged. |
 | `agentMessage` items gain `fileEnvironment`; `functionCallOutput` items and `TurnToolOutput` gain a display `kind`, and the items gain `isSteer`. | Not read. |
@@ -517,13 +517,21 @@ policies:
   0.180.0 honours it.
 - Delegatus app-server hosts send `never` unless the conversation's profile
   names another policy. With `never` the reviewer stays `user` on both versions.
-- The one case that changes is a launch that **allows** sub-agents, runs
+- The one case that changed was a launch that **allows** sub-agents, runs
   `workspace-write` with `on-request`, and belongs to an account whose Codex
-  config names no reviewer. A grant keeps the account's reviewer
-  (`codex-subagent-permission.md`), so Codex's new default applies there and
-  its automatic reviewer answers instead of a person. To keep asking a person,
-  set `approvals_reviewer = "user"` in that account's `config.toml`; both
-  versions honour it.
+  config names no reviewer. Codex's automatic reviewer answered there instead
+  of a person.
+
+A launch that allows sub-agents now also sends `approvals_reviewer="user"`,
+unless the account's own `config.toml` names a reviewer
+(`codexPersonReviews` in `src/lib/agent/codexSpawnPolicy.ts`). The app-server
+host sends it as a process option, in the thread config and as
+`approvalsReviewer` on `thread/start` and `thread/resume`; a terminal launch or
+resume sends the option. A configuration that cannot be read names nobody. A
+reviewer named only by a project's `.codex/config.toml` does not count.
+Codex 0.178.0, 0.179.0 and 0.180.0 accept the key and resolve a started and a
+resumed thread to `user`, so it is sent to every version. All three refuse an
+unknown value at startup, which shows that they read the key.
 
 **Updating a host.** Follow the 0.179.0 steps above with version 0.180.0. It
 passes the additive check under the 0.178.0 and 0.179.0 pins, so the daily

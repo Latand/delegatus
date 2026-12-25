@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { CODEX_SINGLE_AGENT_FEATURES, codexAppServerFeatureArgs, codexSubagentArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
+import { CODEX_SINGLE_AGENT_FEATURES, codexAppServerFeatureArgs, codexPersonReviews, codexSubagentArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, parseCodexFeatures, readCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { reviewerCommand, prepareHeadlessPublication } from "./headless";
 import { buildEphemeralCommand } from "./ephemeral";
 import type { AccountContext } from "@/lib/accounts/contracts";
@@ -72,8 +72,8 @@ test("native CLI denial overrides legacy aliases in account and trusted project 
         return parseCodexFeatures(result.stdout);
       };
       const before = inventory([]);
-      const after = inventory(codexSubagentArgs(binary, false, env, true));
-      const granted = inventory(codexSubagentArgs(binary, true, env, true));
+      const after = inventory(codexSubagentArgs(binary, false, env, { codexHome }));
+      const granted = inventory(codexSubagentArgs(binary, true, env, { codexHome }));
       for (const name of ["memories", "chronicle", "apps", "multi_agent"]) {
         expect(before.find((feature) => feature.name === name)?.enabled).toBe(true);
         expect(after.find((feature) => feature.name === name)?.enabled).toBe(false);
@@ -127,6 +127,79 @@ test("an explicit synchronous Guardian reviewer is overridden only for denied la
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
+}, 30_000);
+
+test("a person reviews approvals unless the account config of a granted launch names a reviewer", () => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-choice-test-"));
+  const file = path.join(codexHome, "config.toml");
+  const restore = setCodexFeatureReaderForTest(() => []);
+  const choice = () => [codexPersonReviews(codexHome, true),
+    codexSubagentArgs("fixture", true, process.env, { codexHome }).includes('approvals_reviewer="user"')];
+  try {
+    expect(choice()).toEqual([true, true]);
+    for (const [config, person] of [
+      ["", true],
+      ['approval_policy="on-request"\nsandbox_mode="workspace-write"\n', true],
+      ['approvals_reviewer="auto_review"\n', false],
+      ['approvals_reviewer="user"\n', false],
+      // A key of the same name inside a table belongs to that table.
+      ['[notice]\napprovals_reviewer="auto_review"\n', true],
+      ['# approvals_reviewer="auto_review"\n', true],
+      ['approvals_reviewer="auto_review"\n[broken', true],
+    ] as const) {
+      fs.writeFileSync(file, config);
+      expect(choice()).toEqual([person, person]);
+      expect(codexPersonReviews(codexHome, false)).toBe(true);
+      expect(codexSubagentArgs("fixture", false, process.env, { codexHome })).toContain('approvals_reviewer="user"');
+    }
+  } finally { restore(); fs.rmSync(codexHome, { recursive: true, force: true }); }
+});
+
+test("the installed Codex keeps a person as reviewer for a granted on-request launch, fresh and resumed", async () => {
+  const binary = process.env.LLV_CODEX_BINARY ?? "codex";
+  await Promise.all((["", "user", "auto_review"] as const).map(async (configured) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-thread-test-"));
+    const codexHome = path.join(root, "home", ".codex");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(path.join(root, "tmp"));
+    fs.writeFileSync(path.join(codexHome, "config.toml"), configured ? `approvals_reviewer="${configured}"\n` : "");
+    const env: NodeJS.ProcessEnv = { NODE_ENV: "test", PATH: process.env.PATH, HOME: path.join(root, "home"), CODEX_HOME: codexHome,
+      XDG_CONFIG_HOME: path.join(root, "config"), TMPDIR: path.join(root, "tmp"),
+      LLV_STATE_DIR: path.join(root, "state"), LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };
+    const args = codexSubagentArgs(binary, true, env, { codexHome }).filter((arg) => arg !== "--no-daemon");
+    const child = spawn(binary, [...args, "app-server"], { env, cwd: root, stdio: ["pipe", "pipe", "pipe"] });
+    const done = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    child.stderr.resume();
+    const waiting = new Map<number, (message: { error?: unknown; result?: unknown }) => void>();
+    const lines = createInterface({ input: child.stdout });
+    lines.on("line", (line) => { const message = JSON.parse(line); waiting.get(message.id)?.(message); });
+    let id = 0;
+    const rpc = async (method: string, params: unknown) => {
+      const request = ++id;
+      const message = await new Promise<{ error?: unknown; result?: unknown }>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${method} timed out`)), 15_000);
+        waiting.set(request, (value) => { clearTimeout(timer); resolve(value); });
+        child.stdin.write(JSON.stringify({ id: request, method, params }) + "\n");
+      });
+      expect(message.error).toBeUndefined();
+      return message.result as { thread: { id: string }; approvalsReviewer: string };
+    };
+    const access = { cwd: root, sandbox: "workspace-write", approvalPolicy: "on-request" };
+    try {
+      await rpc("initialize", { clientInfo: { name: "policy-fixture", version: "1" }, capabilities: { experimentalApi: true } });
+      const started = await rpc("thread/start", access);
+      expect(started.approvalsReviewer).toBe(configured || "user");
+      await rpc("thread/inject_items", { threadId: started.thread.id, items: [{ type: "message", role: "user", content: [{ type: "input_text", text: "fixture" }] }] });
+      const resumed = await rpc("thread/resume", { threadId: started.thread.id, ...access });
+      expect(resumed.approvalsReviewer).toBe(configured || "user");
+    } finally {
+      lines.close();
+      child.stdin.end();
+      await stopFixtureProcess(child);
+      await done;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }));
 }, 30_000);
 
 test("native app-server threads deny hostile legacy aliases and never request a background memory agent", async () => {
@@ -242,12 +315,12 @@ test("feature discovery refuses empty, malformed, duplicate and failed inventori
 test("terminal launches use their own daemon when the interpreter supports it", () => {
   const restore = setCodexFeatureReaderForTest(() => parseCodexFeatures("multi_agent stable true\ndaemon_auto_start stable true"));
   try {
-    expect(codexSubagentArgs("fixture", false, process.env, true)).toContain("--no-daemon");
-    expect(codexSubagentArgs("fixture", true, process.env, true)).toEqual(["--no-daemon", "-c", "agents.enabled=true"]);
+    expect(codexSubagentArgs("fixture", false, process.env, { codexHome: "/missing-codex-home" })).toContain("--no-daemon");
+    expect(codexSubagentArgs("fixture", true, process.env, { codexHome: "/missing-codex-home" })).toEqual(["--no-daemon", "-c", "agents.enabled=true", "-c", 'approvals_reviewer="user"']);
   } finally { restore(); }
   const older = setCodexFeatureReaderForTest(() => parseCodexFeatures("multi_agent stable true"));
   try {
-    const args = codexSubagentArgs("fixture", false, process.env, true);
+    const args = codexSubagentArgs("fixture", false, process.env, { codexHome: "/missing-codex-home" });
     expect(args).not.toContain("--no-daemon");
     expect(args).not.toContain("multi_agent_v2");
     expect(args).toContain("multi_agent");

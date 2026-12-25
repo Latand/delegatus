@@ -92,7 +92,7 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
       expect(spec?.command).toContain("features.hooks=true");
       expect(spec?.command).toContain("hooks.PreToolUse=");
       expect(spec?.command).toContain("LLV_MANAGED_PROCESS_CLEANUP_DENY=1");
-      expect(spec?.command.includes('approvals_reviewer="user"')).toBe(!allowed);
+      expect(spec?.command.replaceAll("'", "")).toContain('-c approvals_reviewer="user"');
       for (const feature of ["multi_agent", "multi_agent_v2", "future_worker"]) {
         const normalized = spec?.command.replace(/'/g, "");
         expect(normalized?.includes(`--disable ${feature}`)).toBe(!allowed);
@@ -102,6 +102,21 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
   } finally {
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
+});
+
+test("a granted terminal launch keeps the reviewer its own account config names", () => {
+  const sessionId = randomUUID();
+  for (const [name, config, person] of [["reviewer-none", "", true], ["reviewer-auto", 'approvals_reviewer = "auto_review"\n', false]] as const) {
+    const home = path.join(SANDBOX, name);
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "config.toml"), config);
+    for (const allowSubagents of [false, true]) {
+      for (const spec of [freshSpecFor("codex", SANDBOX, { codexHome: home, allowSubagents }),
+        resumeSpecForSession("codex", sessionId, SANDBOX, home, { allowSubagents })]) {
+        expect(spec?.command.includes('approvals_reviewer="user"')).toBe(person || !allowSubagents);
+      }
+    }
   }
 });
 

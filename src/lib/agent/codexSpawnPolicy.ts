@@ -112,14 +112,31 @@ export function codexDeniedFeatures(features: readonly CodexFeature[]): string[]
     .map((feature) => feature.name)])];
 }
 
-export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal = false): string[] {
+/** Whether this launch tells Codex that a person answers its approval requests.
+ * With no reviewer configured, Codex 0.180.0 gives `on-request` approvals under
+ * `workspace-write` to its own automatic reviewer. Only the account's own
+ * config.toml can choose another reviewer, and only for a launch that allows
+ * sub-agents. A config that cannot be read names nobody, so a person decides. */
+export function codexPersonReviews(codexHome: string | undefined, allowSubagents = false): boolean {
+  if (!allowSubagents) return true;
+  try {
+    const file = path.join(codexHome ?? path.join(os.homedir(), ".codex"), "config.toml");
+    return typeof (Bun.TOML.parse(fs.readFileSync(file, "utf8")) as { approvals_reviewer?: unknown }).approvals_reviewer !== "string";
+  } catch { return true; }
+}
+
+export const CODEX_PERSON_REVIEWER_ARGS: readonly string[] = ["-c", 'approvals_reviewer="user"'];
+
+/** `terminal` carries the account home of an interactive launch. */
+export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal?: { codexHome: string }): string[] {
   const features = !allowSubagents || terminal ? readCodexFeatures(binary, env) : [];
   const isolation = terminal && features.some((feature) => feature.name === "daemon_auto_start") ? ["--no-daemon"] : [];
-  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true"];
+  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true",
+    ...(terminal && codexPersonReviews(terminal.codexHome, true) ? CODEX_PERSON_REVIEWER_ARGS : [])];
   // Older supported interpreters reject --disable for a feature they do not
   // know. Their reported inventory still determines every emitted CLI flag.
   const reported = new Set(features.map((feature) => feature.name));
-  return [...isolation, "-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"',
+  return [...isolation, "-c", "agents.enabled=false", ...CODEX_PERSON_REVIEWER_ARGS,
     ...codexDeniedAliases(features).flatMap((alias) => ["-c", `features.${alias}=false`]),
     ...codexDeniedFeatures(features).filter((name) => reported.has(name))
     .flatMap((feature) => ["--disable", feature])];
