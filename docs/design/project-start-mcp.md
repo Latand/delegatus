@@ -91,6 +91,17 @@ repositories need a valid commit and keep their history, index and worktree.
 A queued brief leaves arrival pending. A confirmed delivery still waits for
 a destination-owned task assignment or pipeline admission. A partial response
 includes the stopped phase, effect dispositions, a cause and a next action.
-Use the original key for a lookup. When ownership or delivery cannot be
+Use the original key and `recoveryOnly: true` for a read-only lookup.
+If the 15-minute controller window expired between confirmed steps,
+`retry-original-key` means to repeat the original request without
+`recoveryOnly`. The Viewer rechecks authority and the target before
+scheduling another bounded window. An uncertain dispatch stays fenced.
+
+Once registration succeeds, the answer identifies the directory project
+and follows its verified repository successor. If preparation refuses
+before installing Git metadata, `resolve-cause-and-use-existing-project`
+means to correct the reported problem and submit a new request with a
+fresh key and the returned project as `existing_project`.
+When ownership or delivery cannot be
 proven, inspect the recorded effects before any further action. A changed
 caller or recipient can also prevent disclosure.

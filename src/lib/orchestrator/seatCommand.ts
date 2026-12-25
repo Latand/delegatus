@@ -1072,6 +1072,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     return null;
   }
   if (settlement.kind === "unreserved") {
+    if (pending.intent.clientRequestId === replayingRequestId && projectStartSeatOperation(replayingRequestId)) return null;
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < READ_FAILURE_GRACE_MS) return null;
     if (!dependencies.retireUnconsumedLaunch) return null;
@@ -1367,8 +1368,15 @@ async function runOrchestratorSeatRequest(
   const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId, clientRequestId);
   if (reconciliation) await reconciliation;
 
+  // A provisional project seat can precede dispatch. Its original owner
+  // may recover the same reservation without designating another seat.
+  const resumeDispatch = (seat: OrchestratorSeat) => {
+    if (!admission?.assertProjectStart || !projectStartSeatOperation(clientRequestId) || seat.path) return false;
+    const launch = dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId });
+    return launch.kind === "settled" && launch.stranded && launch.conversationId === seat.conversationId;
+  };
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
-  if (completedReplay) {
+  if (completedReplay && !resumeDispatch(completedReplay)) {
     admission?.assertOwner?.();
     return replayedSeatResponse(completedReplay);
   }
@@ -1562,7 +1570,7 @@ async function runOrchestratorSeatRequest(
      fit the delivery bound with the instruction on it. */
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
-  const begun = beginOrchestratorSeatIntent({
+  const intent = beginOrchestratorSeatIntent({
     assertOwner: admission?.assertOwner,
     project,
     mandate,
@@ -1580,6 +1588,7 @@ async function runOrchestratorSeatRequest(
     replayOnly: tooLarge !== null,
     now: dependencies.now(),
   });
+  const begun = intent.kind === "completed" && resumeDispatch(intent.seat) ? { kind: "replay" as const, seat: intent.seat } : intent;
   if (begun.kind === "not_replayed") return tooLarge!;
   if (begun.kind === "completed") {
     const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);

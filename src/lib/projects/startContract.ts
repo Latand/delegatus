@@ -87,3 +87,11 @@ export type ProjectStartNative = z.infer<typeof nativeIdentity>;
 export const PROJECT_START_ROLE = { mode: "standard" } as const;
 export const projectStartKey = (kind: "seat" | "task" | "message", id: string) => `project-start-${kind}-${id}`;
 export const projectStartSeatOperation = (key: string | null | undefined) => /^project-start-seat-([a-f0-9]{64})$/.exec(key ?? "")?.[1];
+
+/** A caller may grant a fresh controller window only between effects.
+ * Unknown or in-flight writes still need their own evidence. */
+export function canRenewProjectStart(checkpoint: ProjectStartCheckpoint, now: number): boolean {
+  return checkpoint.deadline <= now && checkpoint.phase !== "settled"
+    && (checkpoint.nextAt !== null || checkpoint.cause?.code === "project_start_deadline")
+    && Object.values(checkpoint.effects).every(value => value === "not-started" || value === "observed" || value === "reused");
+}

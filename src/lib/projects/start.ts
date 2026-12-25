@@ -18,7 +18,7 @@ import { assertSafeRepositoryRoot, preparePipelineRepository, recoverProjectRepo
 import { preflightPipelineRepo } from "@/lib/pipelines/preflight";
 import { realExec } from "@/lib/workflows/provision";
 import { loadPipelinesForTask } from "@/lib/pipelines/store";
-import { captureProcessIdentity, sameRecordedProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayOwn, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { lookupOriginalSend } from "@/lib/runtime/sendSettlement";
 import { assertStructuredTextEnvelope } from "@/lib/runtime/structuredContent";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
@@ -40,10 +40,10 @@ import { boundedTarget } from "./directorySuggestions";
 import { folderName } from "./folderName";
 import { isCanonicalProjectId, localRepositoryProjectId, repositoryRootForPath } from "./identity";
 import {
-  assertProjectStartRoot, assertProjectStartSeat, assertProjectStartSource, assertProjectStartTarget,
+  assertProjectStartLaunch, assertProjectStartRoot, assertProjectStartSeat, assertProjectStartSource, assertProjectStartTarget,
   projectStartDirectory, projectStartIdentity, projectStartNative, projectStartRuntime, ProjectStartRefusal, sameDirectory,
 } from "./startAuthority";
-import { PROJECT_START_ROLE, projectStartKey, type ProjectStartCheckpoint, type ProjectStartSource, type StartProjectInput } from "./startContract";
+import { canRenewProjectStart, PROJECT_START_ROLE, projectStartKey, type ProjectStartCheckpoint, type ProjectStartSource, type StartProjectInput } from "./startContract";
 import { readProjectStartLink } from "./startReceipt";
 import { defaultProjectsParent, suggestionRoots } from "./suggestionRoots";
 
@@ -55,14 +55,17 @@ const hash = (text: string) => crypto.createHash("sha256").update(text).digest("
 const isMissing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
 function verifiedDirectorySuccession(checkpoint: ProjectStartCheckpoint): boolean {
-  if (checkpoint.input.target.kind !== "existing_project" || !checkpoint.originalProject.startsWith("dir-") || !checkpoint.prepared) return false;
+  if (!checkpoint.originalProject.startsWith("dir-") || !checkpoint.prepared) return false;
   try {
     const canonical = canonicalProject(checkpoint.originalProject);
     const identity = projectStartIdentity(checkpoint.root);
     const file = path.join(checkpoint.root, ".git", "delegatus-initialization.json");
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16_000) return false;
-    const marker = JSON.parse(fs.readFileSync(file, "utf8")) as { operationId?: unknown; project?: unknown };
+    const contents = fs.readFileSync(file, "utf8");
+    if (hash(contents) !== checkpoint.prepared.digest
+      || !sameDirectory(projectStartDirectory(path.dirname(file)), checkpoint.prepared.directory)) return false;
+    const marker = JSON.parse(contents) as { operationId?: unknown; project?: unknown };
     if (canonical !== identity) return false;
     return marker.operationId === checkpoint.operationId && marker.project === canonical;
   } catch { return false; }
@@ -82,14 +85,33 @@ function refusalDetails(error: ProjectStartRefusal) {
   return { code: error.code, status: error.status, retryable: error.retryable, ...(error.field ? { field: error.field } : {}) };
 }
 
+// The controller sets checkpoint.project only once repository preparation
+// finishes. A verified registration is already useful during that transition.
+function disclosedProject(checkpoint: ProjectStartCheckpoint): string | null {
+  if (checkpoint.project) return checkpoint.project;
+  const { originalProject, operationId, input, effects } = checkpoint;
+  if (input.target.kind === "new_project") {
+    if (effects.registration === "not-started") return null;
+    const saved = projectStartRegistration(originalProject, operationId);
+    if (!saved && effects.registration !== "observed") return null;
+    if (!saved || saved.root !== checkpoint.root || saved.displayName !== input.target.name)
+      throw new ProjectStartRefusal("target_changed");
+  }
+  return verifiedDirectorySuccession(checkpoint) ? canonicalProject(originalProject) : originalProject;
+}
+
 function publicResult(checkpoint: ProjectStartCheckpoint): McpToolPayload {
-  const { operationId, phase, project, taskId, seat, launchId, messageOperationId, arrival, work, effects, cause } = checkpoint;
+  const project = disclosedProject(checkpoint);
+  const { operationId, phase, taskId, seat, launchId, messageOperationId, arrival, work, effects, cause } = checkpoint;
+  const nextAction = canRenewProjectStart(checkpoint, Date.now()) ? "retry-original-key"
+    : checkpoint.nextAt !== null ? "original-key-lookup"
+    : project && effects.repository === "refused" ? "resolve-cause-and-use-existing-project" : "manual-check";
   return {
     operationId, folder: path.basename(checkpoint.root), accepted: true, state: checkpoint.disposition, phase, project, taskId, launchId, messageOperationId,
     seat: seat && { conversationId: seat.conversationId, seatEpoch: seat.seatEpoch, reused: seat.reused },
     arrival, work, effects,
     ...(cause ? { cause } : {}),
-    ...(phase !== "settled" ? { nextAction: checkpoint.nextAt === null ? "manual-check" : "original-key-lookup" } : {}),
+    ...(phase !== "settled" ? { nextAction } : {}),
   };
 }
 
@@ -109,37 +131,80 @@ function nearestParent(root: string): ProjectStartCheckpoint["parent"] {
 }
 
 function createProjectStartFolder(checkpoint: ProjectStartCheckpoint, assert: () => void): void {
-  const parts = path.relative(checkpoint.parent.path, checkpoint.root).split(path.sep);
-  const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-  const held = fs.openSync(checkpoint.parent.path, flags);
-  try {
+  // A sibling may have published part of the missing suffix since admission.
+  // Keep the original anchor and pin the deepest current parent for the rename.
+  for (let previous = checkpoint.parent.path.length - 1; ; ) {
     assert();
-    if (!sameDirectory(fs.fstatSync(held), checkpoint.parent.identity)) throw new ProjectStartRefusal("target_changed");
-    if (repositoryRootForPath(checkpoint.parent.path)) throw new ProjectStartRefusal("PARENT_IN_REPOSITORY", 400);
-    // Publish the whole missing suffix with its ownership marker. A crash
-    // can never leave a visible half-created target without the marker.
-    const parent = process.platform === "linux" ? `/proc/self/fd/${held}` : checkpoint.parent.path;
-    const staging = fs.mkdtempSync(path.join(parent, ".delegatus-initialization-folder-"));
-    const leaf = path.join(staging, ...parts.slice(1));
-    if (leaf !== staging) fs.mkdirSync(leaf, { recursive: true });
-    const identity = projectStartDirectory(leaf);
-    fs.writeFileSync(path.join(leaf, marker), JSON.stringify({ token: checkpoint.folderToken, identity }), { flag: "wx", mode: 0o600 });
-    assert();
-    if (repositoryRootForPath(checkpoint.parent.path)) throw new ProjectStartRefusal("PARENT_IN_REPOSITORY", 400);
-    if (!publishNoReplace(staging, path.join(parent, parts[0]!))) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
-  } finally { fs.closeSync(held); }
+    const current = nearestParent(checkpoint.root);
+    if (current.path.length <= previous) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+    previous = current.path.length;
+    const parts = path.relative(current.path, checkpoint.root).split(path.sep);
+    const held = fs.openSync(current.path, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    const parent = process.platform === "linux" ? `/proc/self/fd/${held}` : current.path;
+    const directories: { name: string; identity: fs.Stats }[] = [];
+    let ownedMarker: { name: string; identity: fs.Stats } | undefined;
+    let published = false;
+    const check = () => {
+      assert();
+      if (!sameDirectory(fs.fstatSync(held), current.identity)
+        || !sameDirectory(projectStartDirectory(current.path), current.identity)
+        || fs.realpathSync(current.path) !== current.path) throw new ProjectStartRefusal("target_changed");
+      if (repositoryRootForPath(current.path)) throw new ProjectStartRefusal("PARENT_IN_REPOSITORY", 400);
+    };
+    try {
+      check();
+      const staging = fs.mkdtempSync(path.join(parent, ".delegatus-initialization-folder-"));
+      let leaf = staging;
+      for (const [index, part] of parts.entries()) {
+        if (index) {
+          leaf = path.join(leaf, part);
+          fs.mkdirSync(leaf);
+        }
+        directories.push({ name: leaf, identity: fs.lstatSync(leaf) });
+      }
+      const identity = projectStartDirectory(leaf);
+      const name = path.join(leaf, marker);
+      const fd = fs.openSync(name, "wx", 0o600);
+      try {
+        ownedMarker = { name, identity: fs.fstatSync(fd) };
+        fs.writeFileSync(fd, JSON.stringify({ token: checkpoint.folderToken, identity }));
+      } finally { fs.closeSync(fd); }
+      check();
+      if (!directories.every(dir => sameDirectory(dir.identity, projectStartDirectory(dir.name)))
+        || !sameDirectory(ownedMarker.identity, fs.lstatSync(name))) throw new ProjectStartRefusal("target_changed");
+      published = publishNoReplace(staging, path.join(parent, parts[0]!));
+      if (published) return;
+      if (parts.length === 1) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+      // Retry only when a new ancestor appeared. Each pass must move deeper.
+    } finally {
+      try {
+        if (!published && directories.every(dir => sameDirectory(dir.identity, projectStartDirectory(dir.name)))) {
+          if (ownedMarker && sameDirectory(ownedMarker.identity, fs.lstatSync(ownedMarker.name))) fs.unlinkSync(ownedMarker.name);
+          for (const dir of directories.reverse()) fs.rmdirSync(dir.name);
+        }
+      } catch { /* Leave replaced or non-empty staging untouched. */ }
+      finally { fs.closeSync(held); }
+    }
+  }
 }
 
 function taskBrief(id: string): string {
   return `Begin work on task ${id}. Read the existing card with get_task and use its details and the project's normal workflow.`;
 }
 
-function checkFreshSeat(project: string): string {
-  const { engine, digest } = projectStartRuntime(project);
-  if (activeSeatCommandDependencies().engineReadiness?.(engine, project) !== "connected")
-    throw new ProjectStartRefusal("engine_not_connected", 409);
+function checkSeatRuntime(project: string) {
+  const runtime = projectStartRuntime(project);
   if (!mandatePreflight(ORCHESTRATOR_SYSTEM_PROMPT, "spawn", PROJECT_START_ROLE, project).ok)
     throw new ProjectStartRefusal("mandate_too_large", 413);
+  return runtime;
+}
+
+async function checkFreshSeat(project: string, assert: () => void): Promise<string> {
+  const { engine, digest } = checkSeatRuntime(project);
+  const readiness = await activeSeatCommandDependencies().engineReadiness?.(engine, project);
+  assert();
+  if (checkSeatRuntime(project).digest !== digest) throw new ProjectStartRefusal("role_changed");
+  if (readiness !== "connected") throw new ProjectStartRefusal("engine_not_connected", 409);
   return digest;
 }
 
@@ -191,7 +256,7 @@ async function planStart(input: ProjectStartCheckpoint["input"], source: Project
     if (!native) throw new ProjectStartRefusal("seat_unavailable", 409);
     seat = { ...native, seatEpoch: slot.active.seatEpoch, reused: true };
   } else {
-    runtimeDigest = checkFreshSeat(originalProject);
+    runtimeDigest = await checkFreshSeat(originalProject, assertCaller);
   }
   const reservedTaskId = crypto.randomUUID();
   const dueTimeZone = operatorTimeZone() ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -238,23 +303,45 @@ export async function startProject(input: StartProjectInput, source: ProjectStar
   const digest = requestDigest("start_project", argumentsForDigest);
   const disclose = (checkpoint: ProjectStartCheckpoint) => {
     assert();
-    const project = checkpoint.project ?? (checkpoint.input.target.kind === "existing_project" ? checkpoint.originalProject : null);
-    const target = { ...checkpoint, project: verifiedDirectorySuccession(checkpoint) ? canonicalProject(checkpoint.originalProject) : project };
+    const project = disclosedProject(checkpoint);
+    const target = { ...checkpoint, project };
     if (project) assertProjectStartTarget(target);
     else assertProjectStartRoot(target);
     if (checkpoint.seat) assertProjectStartSeat(target);
   };
-  const inspect = async (): Promise<McpToolPayload | null> => {
+  const inspect = async (renew = !recoveryOnly): Promise<McpToolPayload | null> => {
     assert();
     const record = await store.lookup(key);
     assert();
     if (!record) return null;
-    const checkpoint = record.binding?.projectStart;
-    if (!checkpoint || checkpoint.source.conversationId !== source.conversationId) throw new ProjectStartRefusal("authority_changed", 403);
-    assertProjectStartSource(checkpoint.source, undefined, verifiedDirectorySuccession(checkpoint));
-    if (record.digest !== digest) throw new ProjectStartRefusal("idempotency_conflict");
-    const disclosure = () => disclose(checkpoint);
+    const binding = record.binding;
+    const checkpoint = binding?.projectStart;
+    if (!binding || !checkpoint || checkpoint.source.conversationId !== source.conversationId) throw new ProjectStartRefusal("authority_changed", 403);
+    const disclosure = () => {
+      assertProjectStartSource(checkpoint.source, undefined, checkpoint.input.target.kind === "existing_project"
+        && verifiedDirectorySuccession(checkpoint));
+      disclose(checkpoint);
+    };
     disclosure();
+    if (record.digest !== digest) throw new ProjectStartRefusal("idempotency_conflict");
+    const now = Date.now();
+    if (renew && canRenewProjectStart(checkpoint, now)) {
+      const resumed: ProjectStartCheckpoint = { ...checkpoint, nextAt: now, deadline: now + DEADLINE_MS,
+        disposition: "in-progress", cause: null };
+      const next = { ...binding, owner: captureProcessIdentity(process.pid), claimGeneration: crypto.randomUUID(), projectStart: resumed };
+      const guard = () => {
+        disclosure();
+        if (!checkpoint.directory && projectStartDirectory(checkpoint.root)) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+        if (checkpoint.taskId) {
+          const task = loadTasksByIds(new Set([checkpoint.taskId]))[0];
+          if (!task || canonicalProject(task.project) !== checkpoint.project) throw new ProjectStartRefusal("target_changed");
+        }
+      };
+      // A concurrent controller or caller may win. Read that exact checkpoint
+      // back once, without extending its deadline again.
+      await store.updateProjectStart(key, digest, binding, next, guard);
+      return inspect(false);
+    }
     retainDisclosure(disclosure);
     return { ...publicResult(checkpoint), replayed: true };
   };
@@ -335,6 +422,7 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
   });
   const uncertain = () => new ProjectStartRefusal("project_start_custody_unavailable");
   let effect: Effect | null = null;
+  let folderCreationRefused = false;
   let refusedSeatAdmission: string | null = null;
   try {
     release();
@@ -360,8 +448,14 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
         const dispatched = checkpoint.effects.folder === "dispatching";
         if (!dispatched) await mark("folder", "dispatching");
         assert();
-        if (!projectStartDirectory(root)) createProjectStartFolder(checkpoint, assert);
-        else if (!dispatched) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+        try {
+          if (!projectStartDirectory(root)) createProjectStartFolder(checkpoint, assert);
+          else if (!dispatched) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+        } catch (error) {
+          // A replay of a prior dispatch may already have published a folder.
+          folderCreationRefused = !dispatched;
+          throw error;
+        }
         const directory = projectStartDirectory(root);
         if (!directory) throw uncertain();
         const saved = fs.openSync(path.join(root, marker), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -482,20 +576,32 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
       } else {
         const clientRequestId = projectStartKey("seat", operationId);
         let receipt = agentRegistry().spawnReceiptForClientAttempt(clientRequestId);
-        const currentSlot = orchestratorSeatForOrUnknown(project);
-        const recoverPendingIntent = !receipt && !currentSlot?.active
-          && currentSlot && (!currentSlot.pending || currentSlot.pending.intent.clientRequestId === clientRequestId
-            && currentSlot.pending.intent.error === null);
-        if (checkpoint.effects.seat === "not-started" || checkpoint.effects.seat === "dispatching" && recoverPendingIntent) {
-          if (checkpoint.effects.seat === "not-started") await mark("seat", "dispatching");
+        const canDispatch = () => {
+          const registry = agentRegistry();
+          receipt = registry.spawnReceiptForClientAttempt(clientRequestId);
+          const slot = orchestratorSeatForOrUnknown(project);
+          if (!slot || slot.active && slot.active.intent.clientRequestId !== clientRequestId
+            || slot.pending && !slot.pending.intent.error && slot.pending.intent.clientRequestId !== clientRequestId)
+            throw new ProjectStartRefusal("already_designated");
+          if (!receipt) return !checkpoint.launchId && !slot.active
+            && (!slot.pending || slot.pending.intent.clientRequestId !== clientRequestId || !slot.pending.intent.error);
+          if (receipt.state !== "starting" || receipt.transport !== "structured" || receipt.key || receipt.pane
+            || receipt.rejection || receipt.hostSetupStartedAt || receipt.queuedPinnedSpawn
+            || receipt.admissionOwner && processIdentityMayOwn(receipt.admissionOwner)) return false;
+          if (!registry.spawnReceiptDispatchStranded(receipt)
+            && !(receipt.membershipAdmitted === false && !registry.spawnReceiptAdmissionLive(receipt))) return false;
+          assertProjectStartLaunch(receipt, registry);
+          return true;
+        };
+        if (checkpoint.effects.seat === "not-started" || checkpoint.effects.seat === "dispatching" && canDispatch()) {
           const assertSeatAdmission = () => {
             assert();
-            if (checkFreshSeat(project) !== checkpoint.runtimeDigest) throw new ProjectStartRefusal("role_changed");
+            if (checkSeatRuntime(project).digest !== checkpoint.runtimeDigest) throw new ProjectStartRefusal("role_changed");
           };
+          if (checkpoint.effects.seat === "not-started") await mark("seat", "dispatching");
+          await checkFreshSeat(project, assert);
           assertSeatAdmission();
-          const slot = orchestratorSeatForOrUnknown(project);
-          if (!slot || slot.active || slot.pending && !slot.pending.intent.error
-            && slot.pending.intent.clientRequestId !== clientRequestId) throw new ProjectStartRefusal("already_designated");
+          if (!canDispatch()) { await waiting("mandate"); return; }
           const result = await executeOrchestratorSeatRequest({
             project, cwd: root, mandate: checkpoint.mandate, promptVersion: checkpoint.mandateVersion, clientRequestId,
           }, activeSeatCommandDependencies(),
@@ -596,10 +702,9 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
     const reason = error instanceof ProjectStartRefusal ? error : new ProjectStartRefusal(isMissing(error) ? "project_start_custody_unavailable" : "project_start_interrupted");
     const unknown = ["project_start_custody_unavailable", "project_start_deadline", "project_start_interrupted"].includes(reason.code);
     const effects = { ...checkpoint.effects };
-    const folderProvedNoEffect = checkpoint.effects.folder === "not-started"
-      || (checkpoint.effects.folder === "dispatching" && reason.code === "PARENT_IN_REPOSITORY");
+    const folderProvedNoEffect = checkpoint.effects.folder === "not-started" || folderCreationRefused;
     if (checkpoint.input.target.kind === "new_project" && folderProvedNoEffect
-      && checkpoint.effects.registration === "not-started" && !projectStartDirectory(checkpoint.root)
+      && checkpoint.effects.registration === "not-started"
       && !projectStartRegistration(checkpoint.originalProject, checkpoint.operationId)) {
       const displayName = cleanWorkspaceName(checkpoint.input.target.name);
       if (displayName) releaseProjectStartName({

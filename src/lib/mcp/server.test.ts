@@ -269,6 +269,19 @@ describe("MCP tool service", () => {
         expect(await store.updateProjectStart(first.key, first.digest, first.binding, advanced, () => { throw new Error("stale guard reached"); })).toBe(false);
         expect((await store.lookup(first.key))?.binding).toEqual(advanced);
         expect(await store.pendingProjectStarts(25, "", 2)).toEqual([second.key]);
+        const resumed: McpRequestBinding = { ...advanced, claimGeneration: "renewed",
+          projectStart: { ...first.checkpoint, nextAt: 20, deadline: Number.MAX_SAFE_INTEGER } };
+        expect(await store.updateProjectStart(first.key, first.digest, advanced, resumed, () => {})).toBe(false);
+        const expired: McpRequestBinding = { ...second.binding, projectStart: {
+          ...second.checkpoint, nextAt: null, disposition: "unknown", cause: { code: "project_start_deadline", retryable: false },
+        } };
+        expect(await store.updateProjectStart(second.key, second.digest, second.binding, expired, () => {})).toBe(true);
+        const retry: McpRequestBinding = { ...second.binding, claimGeneration: "retry",
+          projectStart: { ...second.checkpoint, nextAt: 20, deadline: Number.MAX_SAFE_INTEGER } };
+        expect(await store.updateProjectStart(second.key, second.digest, expired, retry, () => {})).toBe(true);
+        expect(await store.updateProjectStart(second.key, second.digest, expired, retry, () => {})).toBe(false);
+        expect((await store.lookup(second.key))?.binding).toEqual(retry);
+        expect(await store.pendingProjectStarts(25, "", 2)).toEqual([second.key]);
       }
     } finally { db.close(); }
   });

@@ -48,7 +48,7 @@ export { receiptKey, requestDigest } from "./receiptIdentity";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
 import { statePath } from "@/lib/configDir";
-import { projectStartCheckpoint, startProjectInput, type ProjectStartCheckpoint } from "@/lib/projects/startContract";
+import { canRenewProjectStart, projectStartCheckpoint, startProjectInput, type ProjectStartCheckpoint } from "@/lib/projects/startContract";
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { stateDatabaseBusy, stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { deferredBeforeAnyWriter, witnessStoreWriters } from "./admittedWriters";
@@ -1007,7 +1007,10 @@ export function supportsProjectStart(store: McpReceiptStore): store is ProjectSt
 function projectStartTransition(receipt: Receipt | undefined, digest: string, expected: McpRequestBinding,
   next: McpRequestBinding, assertCurrent: () => void): Receipt | null {
   if (!receipt || receipt.digest !== digest || receipt.result || !expected.projectStart || !next.projectStart
-    || (receipt.stage !== "claimed" && receipt.stage !== "dispatching")
+    || (receipt.stage !== "claimed" && receipt.stage !== "dispatching"
+      && !(receipt.stage === "settled" && canRenewProjectStart(expected.projectStart, Date.now())
+        && next.projectStart.nextAt !== null && next.projectStart.deadline > Date.now()
+        && next.claimGeneration !== expected.claimGeneration))
     || expected.projectStart.operationId !== next.projectStart.operationId
     || JSON.stringify(receipt.binding) !== JSON.stringify(expected)) return null;
   assertCurrent();
