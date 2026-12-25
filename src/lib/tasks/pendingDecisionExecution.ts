@@ -1,6 +1,6 @@
 import type { PipelineStage } from "@/lib/pipelines/types";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { OperatorDecisionPendingError, operatorDecisionPendingMessage, pendingOperatorRound } from "./pendingDecision";
+import { operatorDecisionPendingMessage, pendingOperatorRound } from "./pendingDecision";
 import { loadTasksByIds, TASKS_FILE } from "./store";
 import type { BoardTask } from "./types";
 
@@ -36,9 +36,4 @@ export function pendingDecisionTasksError(tasks: readonly BoardTask[]): string |
 /** One keyed read, and none at all for work that writes nothing or names no task. */
 export function pendingDecisionExecutionError(taskIds: readonly string[], writeCapable: boolean, file = TASKS_FILE): string | null {
   return writeCapable && taskIds.length ? pendingDecisionTasksError(loadTasksByIds(new Set(taskIds), file)) : null;
-}
-
-export function assertNoPendingDecision(taskIds: readonly string[], writeCapable: boolean, file = TASKS_FILE): void {
-  const error = pendingDecisionExecutionError(taskIds, writeCapable, file);
-  if (error) throw new OperatorDecisionPendingError(error);
 }

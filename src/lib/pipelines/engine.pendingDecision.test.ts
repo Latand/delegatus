@@ -1,8 +1,11 @@
 import { afterAll, spyOn } from "bun:test";
 
 import { patchTask } from "@/lib/tasks/commands";
+import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { operatorRound, waitingTask } from "@/lib/tasks/pendingDecision.fixture";
 import { loadTasks, mutateTasks, saveTasks } from "@/lib/tasks/store";
+import { recoveryRequest } from "@/lib/forge/postMerge";
+import { redMainReceipt } from "@/lib/forge/redMainRepair";
 import { createPipelineFromRequest, expect, finishReported, harness, loadPipelines, patchPipeline, savePipelines, test, tickPipelines } from "./engine.fixture";
 
 /* Starting work on a task that waits for the operator
@@ -136,4 +139,46 @@ test("a form published while the launch is being reserved stops it before the ag
   expect(actuated).toBe(0);
   expect(f.lane(id).state).toBe("needs_decision");
   expect(loadTasks().find(task => task.id === "task-free")!.status).not.toBe("done");
+});
+
+/** The request and receipt the post-merge watch creates a repair lane with. */
+function redMain(taskId: string) {
+  const merge = { repository: "example/widget", prNumber: 7, mergeCommit: "a".repeat(40), recovery: { firstRedAt: new Date(NOW).toISOString(), failures: [{ name: "runtime-gate", excerpt: "boom" }] } };
+  const { src: _src, ...request } = recoveryRequest({ taskIds: [taskId], srcPath: null, repoDir: "/repo", merge } as never);
+  /* The harness has no remote; neither field is read by the wait. */
+  return { request: { ...request, publication: "internal" as const, baseBranch: undefined }, receipt: redMainReceipt(merge) };
+}
+
+test("the server's repair of a red main starts while the task waits on a follow-up form, and the form still waits", async () => {
+  const f = setup();
+  const { request, receipt } = redMain("task-waiting");
+  const made = await createPipelineFromRequest(request, f.h.ports, { creationRequest: receipt });
+  expect(made.error).toBeUndefined();
+  const id = made.pipeline!.id;
+  await f.tick();
+  expect(f.lane(id)).toMatchObject({ state: "running", cursor: { stageId: "fix" }, taskIds: ["task-waiting"] });
+  expect(f.spawns()).toBe(1);
+  expect(operatorDecisionPending(loadTasks().find(task => task.id === "task-waiting"))).toBe(true);
+});
+
+test("no request passes for the red-main repair", async () => {
+  const f = setup();
+  const { request, receipt } = redMain("task-waiting");
+  /* An agent's create is recorded under `create_pipeline:<its request id>`, whatever that id says. */
+  for (const creationRequest of [undefined, { key: `create_pipeline:${receipt.key}`, digest: receipt.digest }, { key: receipt.key, digest: "0".repeat(64) }]) {
+    expect(await createPipelineFromRequest({ ...request, creationRequest: receipt } as never, f.h.ports, creationRequest ? { creationRequest } : {})).toMatchObject(PENDING);
+  }
+  expect(loadPipelines()).toEqual([]);
+});
+
+test("a stage added to the repair lane is other work and waits for the form", async () => {
+  const f = setup();
+  const { request, receipt } = redMain("task-waiting");
+  const id = (await createPipelineFromRequest(request, f.h.ports, { creationRequest: receipt })).pipeline!.id;
+  /* The added stage stands where the lane goes next. */
+  savePipelines(loadPipelines().map(row => row.id === id ? { ...row, stages: [{ ...row.stages[0]!, id: "extra", next: "review" }, { ...row.stages[1]!, onFail: null }],
+    runs: row.runs.map(run => run.stageId === "fix" ? { ...run, stageId: "extra" } : run), cursor: { ...row.cursor!, stageId: "extra" } } : row));
+  await f.tick();
+  expect(f.lane(id)).toMatchObject({ state: "needs_decision", stateDetail: expect.stringContaining("OPERATOR_DECISION_PENDING") });
+  expect(f.spawns()).toBe(0);
 });

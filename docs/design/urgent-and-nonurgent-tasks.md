@@ -35,8 +35,15 @@ Where main had moved since this was written, or the text did not fit:
 - A person who closes or rejects a task with a waiting form withdraws the form in
   the same write.
 - Deleting a waiting task is refused to an agent, like closing it.
-- A task marked Done on a linked installation stays open here while its form
-  waits.
+- A task marked Done or deleted on a linked installation stays open here while
+  its form waits. A deletion made before the person ended the wait is dropped for
+  good, also when a full scan sends it again; one made later applies. The peer
+  keeps its own deletion, so from then on the task lives only here.
+- The lane the server starts by itself to repair a red main passes the wait: it
+  repairs work already accepted. It is known by the receipt the post-merge watch
+  creates it under (`src/lib/forge/redMainRepair.ts`), which no request can
+  carry, and only its own fix stage passes.
+- High removes the hold also when it still names a form this one replaced.
 
 Still to build, in this order: the rest of B1 (urgency records, their proofs, the
 urgent reminder), B2, B3, C, D. Until C the mandate does not tell a seat to ask

@@ -13,8 +13,9 @@ import { beginSpawnAdmission, chargeSpawnWait, finishSpawnAdmission, recordSpawn
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { hostExitText, hostExitWriterPending, readHostExit } from "@/lib/runtime/hostExit";
 import { assertProactiveTaskExecution, proactiveTaskExecutionError, proactiveConversationTaskIds, proactiveConversationContext, assertProactivePipelineExecution, proactivePipelineExecutionError, ProactiveExecutionFenced } from "@/lib/tasks/proactiveExecution";
-import { assertNoPendingDecision, pendingDecisionExecutionError, stageWriteCapable } from "@/lib/tasks/pendingDecisionExecution";
-import { OPERATOR_DECISION_PENDING } from "@/lib/tasks/pendingDecision";
+import { pendingDecisionExecutionError, stageWriteCapable } from "@/lib/tasks/pendingDecisionExecution";
+import { OPERATOR_DECISION_PENDING, OperatorDecisionPendingError } from "@/lib/tasks/pendingDecision";
+import { isRedMainReceipt, repairsRedMain } from "@/lib/forge/redMainRepair";
 import { isolateWorktreeDependencies, prepareWorktreeDependencies } from "./worktreeDependencies";
 import { prepareLockedDependencies } from "./lockedDependencies";
 import { settledPublicationForHead } from "./publicationEvidence";
@@ -10452,7 +10453,7 @@ async function spawnCorrelatedRunStage(
         }
         assertProactivePipelineExecution(current);
         const assertDecided = () => {
-          if (!recoveringReservation) assertNoPendingDecision((findPipelineRecord(pipeline.id) ?? pipeline).taskIds, stageWriteCapable(bound));
+          if (!recoveringReservation) assertStageDecided(findPipelineRecord(pipeline.id) ?? pipeline, bound);
         };
         assertDecided();
         const scopeEvidence = proactiveScopeReviewEvidence(current, stage.id);
@@ -11961,7 +11962,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) throw new Error(`${label} operation superseded`);
         if (!cloud.taskId && !recovering) {
           assertProactivePipelineExecution(reader.read() ?? pipeline);
-          assertNoPendingDecision((reader.read() ?? pipeline).taskIds, stageWriteCapable(bound));
+          assertStageDecided(reader.read() ?? pipeline, bound);
           const setupError = cloudProjectSetupError(pipeline, bound);
           if (setupError) throw new Error(setupError);
         }
@@ -13512,11 +13513,22 @@ async function tickReviewStage(pipeline: Pipeline): Promise<void> {
     cleared by the controller pass that provisions the lane. */
 export const PIPELINE_BASE_UNRESOLVED_DETAIL = "resolving the pipeline base and provisioning the worktree";
 
-/** A stage about to start on a task that waits for a person. A stage that is
-    already launched finishes; the next one meets this. */
+/** Why a stage may not start on a task that waits for a person. The server's own
+    repair of a red main passes: it repairs work that was already accepted. */
+function stagePendingDecisionError(pipeline: Pipeline, stage: PipelineStage): string | null {
+  return repairsRedMain(pipeline, stage.id) ? null : pendingDecisionExecutionError(pipeline.taskIds, stageWriteCapable(stage));
+}
+
+function assertStageDecided(pipeline: Pipeline, stage: PipelineStage): void {
+  const error = stagePendingDecisionError(pipeline, stage);
+  if (error) throw new OperatorDecisionPendingError(error);
+}
+
+/** A stage about to start. One that is already launched finishes; the next one
+    meets this. */
 function pendingDecisionDispatchError(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt | null): string | null {
   if (attempt && (attempt.state !== "pending" || attempt.launchId || attempt.cloud?.taskId)) return null;
-  return pendingDecisionExecutionError(pipeline.taskIds, stageWriteCapable(attempt ? attemptStage(stage, attempt) : stage));
+  return stagePendingDecisionError(pipeline, attempt ? attemptStage(stage, attempt) : stage);
 }
 
 /** Whether a lane outside a draft can still start a stage that writes. */
@@ -18214,8 +18226,9 @@ async function admitPipelineFromRequest(
   if (violations.length || !normalized.stages || !creator.lineage) {
     return { error: pipelineValidationError(violations), violations, status: 400 };
   }
-  /* A draft starts nothing, so it is admitted; its start asks again. */
-  if (req.autoStart !== false) {
+  /* A draft starts nothing, so it is admitted; its start asks again. The receipt
+     is the server's own and no field of the request reaches it. */
+  if (req.autoStart !== false && !isRedMainReceipt(options.creationRequest)) {
     const waiting = pendingDecisionExecutionError([...taskIds, ...(options.ensureTask ? [options.ensureTask.id] : [])], normalized.stages.some(stageWriteCapable));
     if (waiting) return { error: waiting, code: OPERATOR_DECISION_PENDING, status: 409 };
   }

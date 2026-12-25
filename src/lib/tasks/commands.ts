@@ -16,7 +16,7 @@ import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
 import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
 import { withTaskCompletion } from "./completion";
-import { OPERATOR_DECISION_PENDING, operatorDecisionPending, operatorDecisionPendingMessage, pendingOperatorRound, releasedRounds } from "./pendingDecision";
+import { holdNamesTaskForm, OPERATOR_DECISION_PENDING, operatorDecisionPending, operatorDecisionPendingMessage, pendingOperatorRound, releasedRounds } from "./pendingDecision";
 import { countBoardTasks, taskShowsOnBoard } from "./boardVisibility";
 import { admissionSnapshot } from "./groupHide";
 import { readTaskColorInput } from "./colorRule";
@@ -859,8 +859,9 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
       patch.status = ownerColumn();
     }
   }
-  /* The hold that named the released form has nothing left to wait for. */
-  if (released && !writingHold && !restoringHold && !patch.status && task.hold?.kind === "operator" && task.hold.ref === waiting!.id) {
+  /* With the wait released no form of this task waits, so a hold that names
+     the released form or one it replaced has nothing left to wait for. */
+  if (released && !writingHold && !restoringHold && !patch.status && holdNamesTaskForm(task, task.hold)) {
     patch.hold = undefined;
     if (task.status === "blocked") patch.status = ownerColumn();
   }
@@ -959,8 +960,8 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
      it" window) are unchanged by them. The revision still moves, because it
      hashes every field, so the fence and board freshness keep working, and a
      hide records its own instant in `groupHidden.at`. */
-  if (waiting && !released && !options.decisionAuthority && task.hold?.kind === "operator" && task.hold.ref === waiting.id && Object.hasOwn(patch, "hold")
-    && !(patch.hold?.kind === "operator" && patch.hold.ref === waiting.id)) return waitRefusal("remove the hold that names it", writingHold ? "hold" : "status");
+  if (waiting && !released && !options.decisionAuthority && Object.hasOwn(patch, "hold") && holdNamesTaskForm(task, task.hold)
+    && !holdNamesTaskForm(task, patch.hold)) return waitRefusal("remove the hold that names it", writingHold ? "hold" : "status");
   const presentationOnly = !released && Object.keys(input).every((key) => PRESENTATION_KEYS.has(key) || key === "expectedProject" || key === "expectedRevision")
     && Object.keys(input).some((key) => PRESENTATION_KEYS.has(key));
   if (task.accounting && !task.accounting.readyAt && (patch.status === "inbox" || patch.status === "assigned"))

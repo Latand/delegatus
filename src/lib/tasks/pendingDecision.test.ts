@@ -75,12 +75,35 @@ test("the operator's High ends the wait, removes the hold that named the form an
   }
 });
 
+test("High removes the hold left on a form that was replaced, also when the history no longer keeps it", () => {
+  const replaced = operatorRound("a"), waiting = operatorRound("b");
+  const evicted = [{ id: replaced.id, project: "project-a", createdAt: replaced.createdAt }];
+  for (const forms of [{ prototypeReviews: [replaced, waiting] }, { prototypeReviews: [waiting], prototypeReviewEvictions: evicted }]) {
+    saveTasks([waitingTask(forms)]);
+    const written = patchTask(loadTasks(), "task-waiting", { priority: "high" }, NOW, person);
+    if (!written.ok) throw new Error(written.error);
+    expect(written.task.hold).toBeUndefined();
+    expect(written.task.status).toBe("inbox");
+    expect(written.task.prototypeReviews!.at(-1)!.release?.cause).toBe("operator-urgency");
+  }
+});
+
+test("while the second form waits, an agent cannot drop the hold left on the first; it may name the second", () => {
+  const second = operatorRound("b");
+  const tasks = [waitingTask({ prototypeReviews: [operatorRound("a"), second] })];
+  for (const input of [{ status: "inbox" }, { hold: null }]) expect(patchTask(tasks, "task-waiting", input as never, NOW, agent)).toMatchObject({ ok: false, code: "OPERATOR_DECISION_PENDING" });
+  const moved = patchTask(tasks, "task-waiting", { hold: { kind: "operator", ref: second.id, note: "answer the new question" } }, NOW, agent);
+  if (!moved.ok) throw new Error(moved.error);
+  expect(moved.task).toMatchObject({ status: "blocked", hold: { ref: second.id } });
+});
+
 test("High keeps a hold that waits for something else", () => {
-  const hold = { kind: "external" as const, note: "after the release", by: "operator" as const, since: NOW };
-  const written = patchTask([waitingTask({ hold })], "task-waiting", { priority: "high" }, NOW, person);
-  if (!written.ok) throw new Error(written.error);
-  expect(operatorDecisionPending(written.task)).toBe(false);
-  expect(written.task).toMatchObject({ status: "blocked", hold: { kind: "external" } });
+  for (const hold of [{ kind: "external" as const, note: "after the release" }, { kind: "operator" as const, ref: operatorRound("c").id, note: "another task's form" }]) {
+    const written = patchTask([waitingTask({ hold: { ...hold, by: "operator", since: NOW } })], "task-waiting", { priority: "high" }, NOW, person);
+    if (!written.ok) throw new Error(written.error);
+    expect(operatorDecisionPending(written.task)).toBe(false);
+    expect(written.task).toMatchObject({ status: "blocked", hold });
+  }
 });
 
 test("another member's High does not end the wait; closing the task withdraws the question", () => {

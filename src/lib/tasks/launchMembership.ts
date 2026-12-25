@@ -1,6 +1,7 @@
 import { proactiveConversationTaskIds, proactiveExecutionError, proactiveConversationContext, type ProactiveExecutionContext } from "./proactiveExecution";
 import { launchWriteCapable, pendingDecisionTasksError } from "./pendingDecisionExecution";
 import { OPERATOR_DECISION_PENDING } from "./pendingDecision";
+import { repairsRedMain } from "@/lib/forge/redMainRepair";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { appendLifecycleEvents } from "@/lib/lifecycle/journal";
@@ -221,9 +222,13 @@ export function admitReservedLaunch(
     /* The seat is the one that asked, so its own launch is never the work. */
     const starts = fresh && (launch.purpose ?? "launch") === "launch" && launch.role !== "orchestrator"
       && launchWriteCapable({ role: launch.role, readOnly: launch.launchProfile?.readOnly });
+    /* Only the pipeline engine reserves under a container origin; an agent that
+       attaches its own launch to a lane keeps an agent's origin. */
+    const repair = () => launch.origin?.kind === "container" && launch.origin.container === "pipeline" && !!member
+      && member.containerId === launch.origin.containerId && repairsRedMain(findPipelineRecord(member.containerId), member.stageId);
     const admit: MembershipAdmission = tasks => proactive(tasks) ?? (() => {
       const waiting = starts ? pendingDecisionTasksError(tasks) : null;
-      if (waiting) return { error: waiting, status: 409, code: OPERATOR_DECISION_PENDING };
+      if (waiting && !repair()) return { error: waiting, status: 409, code: OPERATOR_DECISION_PENDING };
       const refusal = firstRunsElsewhere(tasks);
       return refusal ? { error: refusal.error, status: refusal.status, code: refusal.code } : null;
     })();

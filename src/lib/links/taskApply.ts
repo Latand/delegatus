@@ -10,7 +10,7 @@ import { sharedLinkState } from "./runtimeState";
  */
 import { BOARD_TASKS_PER_PROJECT_LIMIT, deleteTask } from "@/lib/tasks/commands";
 import { mutateLinkedTasks, TASKS_FILE } from "@/lib/tasks/store";
-import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
+import { deletionMeetsOperatorForm, operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { taskFingerprint } from "@/lib/tasks/revision";
 import { TASK_SYNC_GROUPS, UNTITLED_TASK_TEXT, type BoardTask, type TaskSyncGroup } from "@/lib/tasks/types";
 
@@ -150,6 +150,10 @@ export function applyTaskRows(rows: readonly WireRow[], link: ApplyLink, options
       const tomb = write.read(tombstoneKey(row.id));
       if (isWireGone(row)) {
         if (isTombstone(tomb)) continue;
+        // Like the peer's Done above: the peer cannot see that this task asks a
+        // person here. The row and its form stay, and no tombstone is written,
+        // so the task's later rows and a later deletion still apply.
+        if (local && deletionMeetsOperatorForm(local, stampMs(row.gone))) continue;
         const last = local ? newestStamp(local, write.self.prefix) : null;
         write.put({ id: row.id, project: row.project, gone: row.gone, ...(last && last > row.gone ? { last } : {}), o: link.prefix });
         raiseFloor(write, row.project, row.gone);

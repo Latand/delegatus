@@ -16,6 +16,14 @@ export const OPERATOR_ONLY_FORM = "OPERATOR_ONLY_FORM";
 
 type DecisionTask = Pick<BoardTask, "prototypeReviews">;
 
+/** Whether an operator hold waits for one of this task's own forms. A form
+    published in place of another leaves the hold on the one it replaced, and
+    the history budget can drop that one, so every form counts. */
+export function holdNamesTaskForm(task: Pick<BoardTask, "prototypeReviews" | "prototypeReviewEvictions">, hold: BoardTask["hold"]): boolean {
+  return hold?.kind === "operator" && !!hold.ref
+    && [...task.prototypeReviews ?? [], ...task.prototypeReviewEvictions ?? []].some(form => form.id === hold.ref);
+}
+
 /** The round this task still waits on a person for. Only the newest round of a
     task waits; an earlier one was replaced by it. */
 export function pendingOperatorRound(task: DecisionTask | null | undefined): PrototypeReviewRound | undefined {
@@ -30,6 +38,13 @@ export function operatorDecisionPending(task: DecisionTask | null | undefined): 
 /** Mark the person's act on the round itself. The first one stands. */
 export function releaseRound(round: PrototypeReviewRound, cause: PrototypeRelease["cause"], at: string): void {
   if (round.operatorOnly) round.release ??= { at, cause };
+}
+
+/** Whether a peer's deletion of the task, made at `atMs`, meets a question this
+    installation put to a person: the form still waits, or the person ended its
+    wait after the deletion, so their word is the later one. */
+export function deletionMeetsOperatorForm(task: DecisionTask, atMs: number): boolean {
+  return operatorDecisionPending(task) || !!task.prototypeReviews?.some(round => round.release && Date.parse(round.release.at) >= atMs);
 }
 
 /** The task's rounds with the pending one released, for a pure task patch. */
