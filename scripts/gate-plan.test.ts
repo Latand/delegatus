@@ -7,7 +7,7 @@ import * as platformScopeModule from "./ci-platform-scope";
 import { executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
 import { fingerprint, GateCache } from "./gate-cache";
 import * as gateCache from "./gate-cache";
-import { gatePlan } from "./gate-plan";
+import { ciPublicationPlan, gatePlan } from "./gate-plan";
 import { createHookFixture } from "./local-gate.fixture";
 
 const roots: string[] = [];
@@ -198,6 +198,20 @@ test("an addressed handoff reads one cache entry and never scans unrelated plans
     expect(read.mock.calls[0]?.[0]).toBe(first.planId);
     expect("find" in GateCache.prototype).toBe(false);
   } finally { read.mockRestore(); }
+});
+
+test("batch publication plans only the privacy gate and git diff --check for a head that changes source and tests", () => {
+  const f = fixture();
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  write(f, "src/lib/batchExample.ts", "export const value = 1;\n");
+  write(f, "src/lib/batchExample.test.ts", "import { test } from \"bun:test\";\ntest(\"value\", () => {});\n");
+  commit(f);
+  const plan = ciPublicationPlan(f.dir, undefined, f.env);
+  expect(plan.checks.map(check => check.step.name)).toEqual(["privacy", "publication whitespace"]);
+  expect(plan.checks[1]!.step.command).toEqual(["git", "diff", "--check", plan.base, "HEAD", "--"]);
+  expect(plan.base).toBe(f.git("rev-parse", "origin/main").toString().trim());
+  expect(plan.changedPaths).toEqual(["src/lib/batchExample.test.ts", "src/lib/batchExample.ts"]);
+  expect(ciPublicationPlan(f.dir, undefined, f.env).planId).toBe(plan.planId);
 });
 
 test("compiler-free plans tolerate an invalid ignored TypeScript installation", () => {

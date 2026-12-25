@@ -13,7 +13,11 @@ import { ProjectSettingRow } from "./ProjectSettingRow";
  * 44 px tall.
  */
 
-export type SettingRead = { enabled: boolean; github: string | null };
+export type SettingRead = { enabled: boolean; github: string | null; /** The project publishes in batches. */ batch?: boolean };
+
+/** Sent after a project's publication mode is saved, so the merge row beside
+    it reads its effect again. */
+export const PUBLICATION_MODE_CHANGED = "delegatus:publication-mode-changed";
 
 /** Also read by the draft editor, which names the setting beside its
     finishes-the-task checkbox (#2187 §6). */
@@ -21,8 +25,8 @@ export async function readSetting(project: string): Promise<SettingRead | null> 
   try {
     const response = await fetch(`/api/projects/settings?project=${encodeURIComponent(project)}`, { cache: "no-store" });
     if (!response.ok) return null;
-    const body = await response.json() as { mergeOnReview?: { enabled?: unknown }; github?: unknown };
-    return { enabled: body.mergeOnReview?.enabled === true, github: typeof body.github === "string" ? body.github : null };
+    const body = await response.json() as { mergeOnReview?: { enabled?: unknown }; publicationMode?: { mode?: unknown }; github?: unknown };
+    return { enabled: body.mergeOnReview?.enabled === true, github: typeof body.github === "string" ? body.github : null, batch: body.publicationMode?.mode === "batch" };
   } catch {
     return null;
   }
@@ -55,11 +59,15 @@ export function MergeOnReviewRow({ project, variant, initial }: {
   useEffect(() => {
     if (initial) return;
     let live = true;
+    const load = () => void readSetting(project).then((answer) => { if (live && answer) setRead(answer); });
     void readSetting(project).then((answer) => { if (live) setRead(answer); });
-    return () => { live = false; };
+    const changed = (event: Event) => { if ((event as CustomEvent<{ project: string }>).detail?.project === project) load(); };
+    window.addEventListener(PUBLICATION_MODE_CHANGED, changed);
+    return () => { live = false; window.removeEventListener(PUBLICATION_MODE_CHANGED, changed); };
   }, [project, initial]);
 
   const enabled = read?.enabled === true;
+  const heldByBatch = enabled && read?.batch === true;
   const noGithub = read !== null && !read.github;
   const toggle = () => {
     if (!read || saving || noGithub) return;
@@ -77,12 +85,14 @@ export function MergeOnReviewRow({ project, variant, initial }: {
   const hint = failed
     ? t("projectSettings.mergeOnReview.failed")
     : noGithub ? t("projectSettings.mergeOnReview.noGithub")
-      : t(enabled ? "projectSettings.mergeOnReview.on" : "projectSettings.mergeOnReview.off");
+      : heldByBatch ? t("projectSettings.mergeOnReview.heldByBatch")
+        : t(enabled ? "projectSettings.mergeOnReview.on" : "projectSettings.mergeOnReview.off");
   return (
     <ProjectSettingRow
       label={t("projectSettings.mergeOnReview")}
       hint={hint}
       enabled={enabled}
+      blocked={heldByBatch}
       disabled={!read || noGithub || saving}
       failed={failed}
       variant={variant}

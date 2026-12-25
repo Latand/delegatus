@@ -310,7 +310,7 @@ import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { agentBrowserAccess, hasConversationMessageAuthors, TeamError, recordAuthors, type AgentBrowserSeat, type RecordAuthor } from "@/lib/team";
 import { pipelineWorkLinks, pullRequestSummary, taskWorkLinkContext, taskWorkLinks } from "@/lib/forge/resolve";
 import { normalizedBoardQuery, pullRequestQuery, titleHasPullRequest } from "./pullRequestQuery";
-import { bridgeReportsEnabled, effectiveReportTelegram, mergeOnReviewEnabled, reportHeaderName, pipelineStageRuntimeSetting, setPipelineStageRuntime, validPipelineStageRuntime, type EffectiveReportTelegram } from "@/lib/projects/settings";
+import { autoMergeSetting, batchPublicationEnabled, bridgeReportsEnabled, effectiveReportTelegram, mergeOnReviewEnabled, mergeOnReviewSetting, publicationModeSetting, reportHeaderName, pipelineStageRuntimeSetting, setMergeOnReview, setPipelineStageRuntime, setPublicationMode, validPipelineStageRuntime, validPublicationMode, type EffectiveReportTelegram } from "@/lib/projects/settings";
 import { refineTask } from "@/lib/tasks/membership";
 import { isoNow } from "@/lib/tasks/helpers";
 import { attachmentPath, attachmentWithinReach } from "@/lib/tasks/attachments";
@@ -5592,6 +5592,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const base = full ? {
     project, linkedSeats, workerLimit,
     mergeOnReview: mergeOnReviewEnabled(project),
+    publicationMode: batchPublicationEnabled(project) ? "batch" as const : "full" as const,
     bridgeReports: bridgeReportsEnabled(project),
     ...reportFields(project, dependencies),
     defaultPromptVersion: ORCHESTRATOR_PROMPT_VERSION,
@@ -5614,6 +5615,9 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
     project, linkedSeats, workerLimit,
     /* #2187 §4.1: whether finished lanes here merge on their own. */
     mergeOnReview: mergeOnReviewEnabled(project),
+    /* batch: lanes publish light and land only through the batch merger;
+       seat_tick_settings publication reads and changes it. */
+    publicationMode: batchPublicationEnabled(project) ? "batch" as const : "full" as const,
     /* #2146: whether this project's bridge reports are on; off, file none. */
     bridgeReports: bridgeReportsEnabled(project),
     /* docs/design/orchestrator-reports.md §4.2, §5.6: the language reports
@@ -5742,6 +5746,16 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
 
 /** Runtime changes use live, validated designations, including before receipt replay. */
 function projectRuntimeAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): string {
+  return projectSeatAuthority(args, dependencies, "Project stage runtime requires the operator or this project's designated seat", "project_runtime_refused");
+}
+
+/** Publication mode and "merge when the review passes": the operator or the
+    project's designated seat, checked against live designations. */
+function projectPublicationAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): string {
+  return projectSeatAuthority(args, dependencies, "Project publication settings can be changed only by the operator or this project's designated seat; other agents may read them with publication: null", "project_publication_refused");
+}
+
+function projectSeatAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, message: string, code: string): string {
   const caller = authorityOf(dependencies);
   if (caller.kind === "root" && !hasWorkspaceExecution()) return "operator";
   const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
@@ -5749,17 +5763,18 @@ function projectRuntimeAuthority(args: McpToolArgs, dependencies: ViewerMcpDomai
   const project = text(args.project) || callerSeat?.project || (dependencies.callerProject ? dependencies.callerProject() : productionCallerProject()) || "";
   if (caller.kind === "worker" && seats.some(seat => seat.conversationId === caller.conversationId && seat.project
     && canonicalProject(seat.project) === canonicalProject(project))) return caller.conversationId;
-  throw new McpToolRefusal("Project stage runtime requires the operator or this project's designated seat", { code: "project_runtime_refused", status: 403 });
+  throw new McpToolRefusal(message, { code, status: 403 });
 }
 
 function seatTickSettingsBinding(dependencies: ViewerMcpDomainDependencies): McpToolBinding {
   const resolve = (args: McpToolArgs, own: string | null) => {
     const named = text(args.project);
-    if (named) return resolveOrchestratorToolProject(named, dependencies, args.pipelineStageRuntime === undefined);
+    const projectSetting = args.pipelineStageRuntime !== undefined || args.publication !== undefined;
+    if (named) return resolveOrchestratorToolProject(named, dependencies, !projectSetting);
     if (own) return canonicalOrchestratorProject(own);
-    throw new Error(args.pipelineStageRuntime === undefined
+    throw new Error(!projectSetting
       ? "project is required: this session's own project could not be resolved, so name the project whose tick to read or change"
-      : "project is required for the stage runtime setting");
+      : "project is required for the project's stage runtime and publication settings");
   };
   return Object.assign(async (args: McpToolArgs, context?: McpToolCallContext) => {
     const project = context?.receiptProject ?? resolve(args, seatTickCaller(dependencies).callerProject);
@@ -5781,15 +5796,66 @@ function seatTickSettingsBinding(dependencies: ViewerMcpDomainDependencies): Mcp
           }
           assertWorkspaceMcpCall(project);
           if (args.pipelineStageRuntime !== undefined) runWithMcpCallerResolution(() => projectRuntimeAuthority({ ...args, project }, dependencies));
+          if (args.publication !== undefined && args.publication !== null) runWithMcpCallerResolution(() => projectPublicationAuthority({ ...args, project }, dependencies));
         },
       };
     },
     receiptScope: async (args: McpToolArgs, context?: McpToolCallContext) => {
+      if (args.publication !== undefined && args.publication !== null) {
+        const project = context?.receiptProject ?? resolve(args, seatTickCaller(dependencies).callerProject);
+        return JSON.stringify({ project, actor: projectPublicationAuthority({ ...args, project }, dependencies) });
+      }
       if (args.pipelineStageRuntime === undefined) return null;
       const project = context?.receiptProject ?? resolve(args, seatTickCaller(dependencies).callerProject);
       return JSON.stringify({ project, actor: projectRuntimeAuthority({ ...args, project }, dependencies) });
     },
   });
+}
+
+/** The project's publication answer: the mode, the stored merge switch, and
+    what the merge-on-review runner obeys now. */
+function projectPublicationAnswer(project: string) {
+  const merge = autoMergeSetting(project);
+  return {
+    publicationMode: publicationModeSetting(project),
+    mergeOnReview: mergeOnReviewSetting(project),
+    mergesSinglePullRequests: merge.enabled,
+  };
+}
+
+/**
+ * seat_tick_settings `publication`: how the project's lanes publish and land.
+ * Null reads, for any caller. A change is the operator's or the project's
+ * designated seat's, and the seat's conversation is recorded as `changedBy`
+ * beside the operator's own writes (docs/design/merge-policy-and-task-finishing.md).
+ */
+function projectPublicationTool(args: McpToolArgs, project: string, dependencies: ViewerMcpDomainDependencies): McpToolPayload {
+  const extra = Object.keys(args).filter(key => !["project", "publication", "clientRequestId", "verbose", "full", "nativeCallerProof"].includes(key));
+  if (extra.length) throw new Error("change publication separately from seat tick settings");
+  if (args.publication === null) return { project, ...projectPublicationAnswer(project) };
+  const change = args.publication as { mode?: unknown; mergeOnReview?: unknown };
+  if (!change || typeof change !== "object" || Array.isArray(change)) throw new Error("publication must be null to read, or an object with mode and/or mergeOnReview");
+  const unknown = Object.keys(change).filter(key => key !== "mode" && key !== "mergeOnReview");
+  if (unknown.length) throw new Error(`publication accepts mode and mergeOnReview only; unknown: ${unknown.join(", ")}`);
+  if (change.mode === undefined && change.mergeOnReview === undefined) throw new Error("publication needs mode or mergeOnReview; send publication: null to read");
+  if (change.mode !== undefined && !validPublicationMode(change.mode)) throw new Error("publication.mode must be full or batch");
+  if (change.mergeOnReview !== undefined && typeof change.mergeOnReview !== "boolean") throw new Error("publication.mergeOnReview must be a boolean");
+  const actor = projectPublicationAuthority({ ...args, project }, dependencies);
+  const changedFields: string[] = [];
+  if (change.mode !== undefined) {
+    const before = publicationModeSetting(project).mode;
+    if (!setPublicationMode(project, change.mode, actor)) throw new Error("could not persist the project's publication mode");
+    if (before !== change.mode) changedFields.push("publication.mode");
+  }
+  if (typeof change.mergeOnReview === "boolean") {
+    const before = mergeOnReviewSetting(project).enabled;
+    if (!setMergeOnReview(project, change.mergeOnReview, actor)) throw new Error("could not persist the project's merge setting");
+    if (before !== change.mergeOnReview) changedFields.push("publication.mergeOnReview");
+  }
+  /* The merge runner reads the setting on the controller's cycle; a tick now
+     cancels at once a merge that the change no longer allows. */
+  if (changedFields.length) requestPipelineTick();
+  return { project, changed: changedFields.length > 0, changedFields, ...projectPublicationAnswer(project) };
 }
 
 function seatTickCaller(dependencies: ViewerMcpDomainDependencies) {
@@ -5846,6 +5912,7 @@ function seatTickCaller(dependencies: ViewerMcpDomainDependencies) {
 async function seatTickSettingsTool(args: McpToolArgs, project: string, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
   throwIfCallEnded(context);
   const { attribution, callerSeat, callerProject, legatus } = seatTickCaller(dependencies);
+  if (args.publication !== undefined) return projectPublicationTool(args, project, dependencies);
   if (args.pipelineStageRuntime !== undefined) {
     if (legatus && legatus.project !== project && args.pipelineStageRuntime !== null) throw new Error("Legatus can change another seat’s wake interval and on/off setting");
     const runtimeActor = projectRuntimeAuthority({ ...args, project }, dependencies);

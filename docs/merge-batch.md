@@ -7,6 +7,13 @@ The merger never starts another lane. The seat owns integration and repair
 assignments. A project without a batch procedure uses plain squash for
 explicit reviewed pairs.
 
+A project in batch publication (`publicationMode: "batch"`, the board's
+"Batch publication" row, or `seat_tick_settings` `publication`) publishes each
+lane after the privacy gate and `git diff --check` only, so its PRs open
+without types or tests. The merge-on-review runner merges none of them alone;
+this procedure is their only landing path, and `gate --local` is the one full
+types-and-tests run they get.
+
 Run from the repository with a dedicated `TMPDIR` for this pass. Keep that
 directory for every command; the run record is `$TMPDIR/merge-batch.json`.
 An independently launched merger must have the machine noreply author and

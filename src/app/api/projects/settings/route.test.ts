@@ -148,42 +148,53 @@ test("a clone-only report destination saves its topic and delivers through the p
   }
 });
 
-test("publication policy defaults to full, records the operator and rejects agent writes", async () => {
+test("publication mode defaults to full, records the operator, keeps the legacy boolean and rejects agent writes", async () => {
   const project = "repo-publication-policy";
-  const policy = async () => (await (await get(project)).json()).githubCiDecides;
-  expect(await policy()).toEqual({ enabled: false, changedAt: null, changedBy: null });
-  expect((await put({ project, githubCiDecides: "yes" })).status).toBe(400);
-  expect((await put({ project, githubCiDecides: true, changedBy: "client-value" })).status).toBe(200);
-  const chosen = await policy();
-  expect(chosen).toEqual({ enabled: true, changedAt: expect.any(String), changedBy: "operator" });
+  const mode = async () => (await (await get(project)).json()).publicationMode;
+  expect(await mode()).toEqual({ mode: "full", changedAt: null, changedBy: null });
+  for (const body of [{ publicationMode: "yes" }, { publicationMode: true }, { githubCiDecides: "yes" }, { publicationMode: "batch", githubCiDecides: false }, { publicationMode: "batch", githubCiDecides: "yes" }]) {
+    expect((await put({ project, ...body })).status).toBe(400);
+  }
+  expect(await mode()).toEqual({ mode: "full", changedAt: null, changedBy: null });
+  expect((await put({ project, publicationMode: "batch", changedBy: "client-value" })).status).toBe(200);
+  const chosen = await mode();
+  expect(chosen).toEqual({ mode: "batch", changedAt: expect.any(String), changedBy: "operator" });
   const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy");
   setCallerConversationResolverForTests(() => "conversation_policy_worker");
   try {
-    const refused = await PUT(new NextRequest(`${ORIGIN}/api/projects/settings`, {
-      method: "PUT", headers: { origin: ORIGIN, host: "127.0.0.1:8899", "content-type": "application/json",
-        [VIEWER_SPAWN_CAPABILITY_HEADER]: Buffer.alloc(32, 1).toString("base64url") },
-      body: JSON.stringify({ project, githubCiDecides: false }),
-    }));
-    expect(refused.status).toBe(403);
-    expect(await policy()).toEqual(chosen);
+    for (const body of [{ publicationMode: "full" }, { githubCiDecides: false }, { mergeOnReview: true }]) {
+      const refused = await PUT(new NextRequest(`${ORIGIN}/api/projects/settings`, {
+        method: "PUT", headers: { origin: ORIGIN, host: "127.0.0.1:8899", "content-type": "application/json",
+          [VIEWER_SPAWN_CAPABILITY_HEADER]: Buffer.alloc(32, 1).toString("base64url") },
+        body: JSON.stringify({ project, ...body }),
+      }));
+      expect(refused.status).toBe(403);
+    }
+    expect(await mode()).toEqual(chosen);
+    expect((await (await get(project)).json()).mergeOnReview.enabled).toBe(false);
   } finally { setCallerConversationResolverForTests(null); }
+  /* The switch's old name still selects the mode. */
   expect((await put({ project, githubCiDecides: false })).status).toBe(200);
-  expect((await policy()).enabled).toBe(false);
+  expect((await mode()).mode).toBe("full");
+  expect((await put({ project, githubCiDecides: true, publicationMode: "batch" })).status).toBe(200);
+  expect((await mode()).mode).toBe("batch");
+  expect((await put({ project, publicationMode: "full" })).status).toBe(200);
+  expect((await mode()).mode).toBe("full");
 });
 
 test("publication lanes and settings GET share the audited choice across a repository rename", async () => {
   const { persistProjectAliases } = await import("@/lib/projects/aliases");
-  const { githubCiDecidesSetting, setGithubCiDecides } = await import("@/lib/projects/settings");
+  const { publicationModeSetting, setPublicationMode } = await import("@/lib/projects/settings");
   const previous = "repo-publication-before", current = "repo-publication-after";
-  const original = { enabled: true, changedBy: "operator", changedAt: "2026-10-01T00:00:00Z" };
-  const override = { enabled: false, changedBy: "operator", changedAt: "2026-10-02T00:00:00Z" };
-  expect(setGithubCiDecides(previous, true, original.changedBy, original.changedAt)).toEqual(original);
+  const original = { mode: "batch", changedBy: "operator", changedAt: "2026-10-01T00:00:00Z" } as const;
+  const override = { mode: "full", changedBy: "operator", changedAt: "2026-10-02T00:00:00Z" } as const;
+  expect(setPublicationMode(previous, "batch", original.changedBy, original.changedAt)).toEqual(original);
   expect(persistProjectAliases([{ source: previous, target: current, displayName: "Fixture" }])).toBe(true);
   for (const choice of [original, override]) {
-    if (choice === override) expect(setGithubCiDecides(current, false, choice.changedBy, choice.changedAt)).toEqual(choice);
+    if (choice === override) expect(setPublicationMode(current, "full", choice.changedBy, choice.changedAt)).toEqual(choice);
     for (const project of [current, previous]) {
-      expect(githubCiDecidesSetting(project)).toEqual(choice);
-      expect((await (await get(project)).json()).githubCiDecides).toEqual(choice);
+      expect(publicationModeSetting(project)).toEqual(choice);
+      expect((await (await get(project)).json()).publicationMode).toEqual(choice);
     }
   }
 });

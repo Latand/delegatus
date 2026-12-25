@@ -216,11 +216,11 @@ import { findControllerPipeline, controllerAttemptWindow, controllerOtherTermina
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
-import { mergeOnReviewEnabled } from "@/lib/projects/settings";
+import { autoMergeSetting } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
-import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
+import { lanePullRequest, mergeAdmission, mergeEligible, MERGE_REASONS, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
@@ -21748,7 +21748,9 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
   const merge = pipeline.merge;
   if (pipeline.state !== "completed") return { error: "only a completed pipeline can retry its merge", status: 409 };
   if (merge.state !== "blocked" && merge.state !== "cancelled" && merge.state !== "refreshing") return { error: `the merge is ${merge.state}; only a stopped merge can be tried again`, status: 409 };
-  if (!mergeOnReviewEnabled(pipeline.project)) return { error: "the project's \"merge when the review passes\" setting is off", status: 409 };
+  const mergeSetting = autoMergeSetting(pipeline.project);
+  if (mergeSetting.batchPublication) return { error: MERGE_REASONS.batchPublication, status: 409 };
+  if (!mergeSetting.enabled) return { error: "the project's \"merge when the review passes\" setting is off", status: 409 };
   if (merge.refresh?.pipelineId) {
     const successor = pipelines.find(lane => lane.id === merge.refresh!.pipelineId);
     if (!successor || successor.refreshOf?.pipelineId !== pipeline.id || successor.refreshOf.base !== merge.refresh.base)

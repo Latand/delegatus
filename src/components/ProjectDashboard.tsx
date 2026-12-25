@@ -115,6 +115,7 @@ import { ArchiveRestore } from "./icons";
 import { ArchiveProjectButton, DeleteProjectButton } from "./ProjectTrash";
 import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
+import { PublicationModeRow } from "./PublicationModeRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
 import { ShareProjectRow } from "./links/ShareProjectRow";
 import { LearnedRulesRow } from "./roleMemory/LearnedRules";
@@ -2140,6 +2141,7 @@ function ProjectDashboardView({
       /* The project's merge and bridge report settings (#2187 §6, #2146), the
          same rows as the desktop ⋯. */
       { kind: "custom", key: "merge-on-review", node: <MergeOnReviewRow project={project} variant="sheet" /> },
+      { kind: "custom", key: "batch-publication", node: <PublicationModeRow project={project} variant="sheet" /> },
       { kind: "custom", key: "stage-runtime", node: <PipelineStageRuntimeRow project={project} variant="sheet" /> },
       { kind: "custom", key: "share-project", node: <ShareProjectRow project={project} variant="sheet" /> },
       { kind: "custom", key: "bridge-reports", node: <BridgeReportsRow project={project} variant="sheet" /> },
@@ -2263,6 +2265,7 @@ function ProjectDashboardView({
               {/* The four project switches carry their explanations, so each pair is a page of its own. */}
               <BarMenuSection id="merging" title={t("dash.menu.merging")} icon={<GitMerge className="h-[15px] w-[15px] shrink-0" aria-hidden />} page>
                 <MergeOnReviewRow project={project} variant="menu" />
+                <PublicationModeRow project={project} variant="menu" />
                 <PipelineStageRuntimeRow project={project} variant="menu" />
                 <ShareProjectRow project={project} variant="menu" />
               </BarMenuSection>

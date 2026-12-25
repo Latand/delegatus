@@ -84,7 +84,11 @@ interface ProjectSettingsEntry {
   pipelineStageRuntimeAudit?: { runtime: "local" | "codex-cloud"; changedAt: string; changedBy: string };
   cloudStageAccountCursor?: string;
   agentMemoryMaxBytes?: number | null;
-  githubCiDecides?: StoredSwitch;
+  /** Batch publication: lanes publish after the privacy and whitespace checks
+      only, and their pull requests land only through the batch merger, which
+      runs the full types and tests once on the integrated branch. Stored as
+      `githubCiDecides` before the rename; `entryOf` carries that value over. */
+  batchPublication?: StoredSwitch;
   mergeOnReview?: StoredSwitch;
   /** #2146: whether the project's orchestrator files bridge reports and the
       voice relay delivers them. Absent reads as on. */
@@ -92,7 +96,7 @@ interface ProjectSettingsEntry {
   reportTelegram?: ReportTelegramChoice;
 }
 
-type ProjectSwitchName = "githubCiDecides" | "mergeOnReview" | "bridgeReports";
+type ProjectSwitchName = "batchPublication" | "mergeOnReview" | "bridgeReports";
 
 export const REPORT_NAME_MAX_CHARS = 60;
 
@@ -101,7 +105,7 @@ interface ProjectSettingsFile {
   projects: Record<string, ProjectSettingsEntry>;
 }
 
-const DEFAULTS: Record<ProjectSwitchName, boolean> = { githubCiDecides: false, mergeOnReview: false, bridgeReports: true };
+const DEFAULTS: Record<ProjectSwitchName, boolean> = { batchPublication: false, mergeOnReview: false, bridgeReports: true };
 
 const cache = cachedJsonFile(decodeProjects, "projects/settings");
 
@@ -151,6 +155,13 @@ function entryOf(value: unknown): ProjectSettingsEntry | null {
     const stored = switchOf((value as Record<string, unknown>)[name]);
     if (stored) entry[name] = stored;
   }
+  /* The switch was called `githubCiDecides` until batch publication replaced
+     it. Its stored choice, actor and time carry over; the next write of the
+     file drops the old key, so an older release reads the full plan. */
+  if (!entry.batchPublication) {
+    const legacy = switchOf((value as Record<string, unknown>).githubCiDecides);
+    if (legacy) entry.batchPublication = legacy;
+  }
   const telegram = reportTelegramOf((value as Record<string, unknown>).reportTelegram);
   if (telegram) entry.reportTelegram = telegram;
   return entry;
@@ -184,18 +195,67 @@ function switchSetting(project: string, name: ProjectSwitchName): ProjectSwitchS
   return stored ? { ...stored } : { enabled: DEFAULTS[name], changedAt: null, changedBy: null };
 }
 
-export function githubCiDecidesSetting(project: string): ProjectSwitchSetting {
+export type PublicationMode = "full" | "batch";
+
+export interface PublicationModeSetting {
+  mode: PublicationMode;
+  changedAt: string | null;
+  changedBy: string | null;
+}
+
+export function validPublicationMode(value: unknown): value is PublicationMode {
+  return value === "full" || value === "batch";
+}
+
+/** How the project's lanes publish. The current key wins, then predecessor
+    keys in lexical order, so a renamed repository keeps its choice. */
+export function publicationModeSetting(project: string): PublicationModeSetting {
   const projects = readProjects();
   const [current, ...predecessors] = projectAliasKeys(project.trim());
   for (const key of [current!, ...predecessors.sort()]) {
-    const setting = projects[key]?.githubCiDecides;
-    if (setting) return { ...setting };
+    const setting = projects[key]?.batchPublication;
+    if (setting) return { mode: setting.enabled ? "batch" : "full", changedAt: setting.changedAt, changedBy: setting.changedBy };
   }
-  return { enabled: DEFAULTS.githubCiDecides, changedAt: null, changedBy: null };
+  return { mode: DEFAULTS.batchPublication ? "batch" : "full", changedAt: null, changedBy: null };
 }
 
-export function setGithubCiDecides(project: string, enabled: boolean, actor: string, now = new Date().toISOString()) {
-  return setSwitch("githubCiDecides", project, enabled, actor, now);
+export function batchPublicationEnabled(project: string): boolean {
+  return publicationModeSetting(project).mode === "batch";
+}
+
+/** Null on a failed write. A write that changes nothing keeps its audit. */
+export function setPublicationMode(project: string, mode: PublicationMode, actor: string, now = new Date().toISOString()): PublicationModeSetting | null {
+  if (!validPublicationMode(mode)) return null;
+  const written = underFileLock(() => {
+    const key = canonicalProject(project.trim());
+    if (!key) return null;
+    const projects: Record<string, ProjectSettingsEntry> = Object.assign(Object.create(null), readProjects());
+    const current = projects[key]?.batchPublication;
+    if (current && current.enabled === (mode === "batch")) return { ...current };
+    projects[key] = { ...projects[key], batchPublication: { enabled: mode === "batch", changedAt: now, changedBy: actor } };
+    return writeProjects(projects) ? projects[key].batchPublication! : null;
+  }, null);
+  return written ? { mode: written.enabled ? "batch" : "full", changedAt: written.changedAt, changedBy: written.changedBy } : null;
+}
+
+/** What the merge-on-review runner obeys: the stored switch, off while the
+    project publishes in batches, because a lane published that way never ran
+    the full types and tests on its own. Leaving batch mode restarts the
+    switch's clock, so a lane that completed under batch mode is never merged
+    alone afterwards. */
+export interface AutoMergeSetting extends MergeOnReviewSetting {
+  /** Set when batch publication is what holds the switch off. */
+  batchPublication?: true;
+}
+
+export function autoMergeSetting(project: string): AutoMergeSetting {
+  const stored = mergeOnReviewSetting(project);
+  const publication = publicationModeSetting(project);
+  if (publication.mode === "batch") return { ...stored, enabled: false, ...(stored.enabled ? { batchPublication: true as const } : {}) };
+  if (stored.enabled && stored.changedAt && publication.changedAt && Date.parse(publication.changedAt) > Date.parse(stored.changedAt)) {
+    return { ...stored, changedAt: publication.changedAt, changedBy: publication.changedBy };
+  }
+  return stored;
 }
 
 /** The setting as stored for this project, off when absent. */
