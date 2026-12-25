@@ -1166,7 +1166,9 @@ desktop (feed column)                          phone (390)
 ```
 
 The line: a 10 px dot (9 px on the phone) in the member's colour, then the
-name in `--text-label` 600 `--text-secondary`, 4 px above the text. The line is drawn on every human message in team mode, the
+name in `--text-label` 600 `--text-secondary`, 4 px above the text. A long name
+wraps. Under a name the time follows words that fit one line and stands under
+words that wrap. The line is drawn on every human message in team mode, the
 viewer's own included. A message with no member (sent before this slice, or
 by a script) draws no line, never "Unknown". Agent relays keep the internal
 card with the role pill; Viewer-authored cards keep the emblem.

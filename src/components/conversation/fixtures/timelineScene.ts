@@ -116,7 +116,10 @@ const PEOPLE = {
     short: "Check the totals again.", seen: "This is what I see.",
     long: "The receipts from last week still show the old totals on the phone, while the desktop already shows the corrected ones. I opened three of them side by side, and the difference is always one cent, always on receipts with two tax rates. Please look at whether the phone keeps a saved copy of the total and never asks for it again. If it does, clear that copy once after the update and leave everything else as it is, because people are using the app right now and nobody should have to sign in again or lose a receipt that has not been sent yet.",
     lines: "Before you publish:\n- run the receipt tests\n- open one old receipt\n- write down what changed",
-    form: "Rounding of old receipts: keep the saved totals.",
+    count: "2 receipts",
+    nobody: "The old totals are still on my phone, and the corrected ones are on the desktop.",
+    /* The words `prototypeDecisionText` sends for an answered form. */
+    form: "Operator decision\nAsked: Rounding of old receipts, 09:20 UTC\nRound: Rounding of old receipts\n\nAnswers:\n1. What happens to the totals already saved?\n   b) Keep them as they are (recommended)\n2. Which receipts are checked first? (several allowed)\n   a) The ones with two tax rates\n   c) The refunds\n\nComment:\nStart with last week.\n\nEnd of prototype review decision.",
     agent: "The rounding change is correct. One case is missing: a refund with two tax rates.",
     tick: "Two tasks are waiting for you. The oldest has not moved for an hour.",
     reply: "Understood.",
@@ -125,18 +128,30 @@ const PEOPLE = {
     short: "Перевір підсумки ще раз.", seen: "Ось що я бачу.",
     long: "Чеки за минулий тиждень на телефоні досі показують старі підсумки, а на комп'ютері вже виправлені. Я відкрив три з них поруч, і різниця завжди одна копійка, завжди в чеках із двома ставками податку. Подивися, будь ласка, чи не зберігає телефон власну копію підсумку, яку більше ніколи не оновлює. Якщо так, один раз очисти цю копію після оновлення, а решту лиши як є, бо люди користуються застосунком просто зараз, і ніхто не має входити знову або втратити чек, який ще не надіслано.",
     lines: "Перед публікацією:\n- запусти перевірки чеків\n- відкрий один старий чек\n- запиши, що змінилося",
-    form: "Округлення старих чеків: лишити збережені підсумки.",
+    count: "2 чеки",
+    nobody: "На телефоні досі старі підсумки, а на комп'ютері вже виправлені.",
+    form: "Operator decision\nAsked: Округлення старих чеків, 09:20 UTC\nRound: Округлення старих чеків\n\nAnswers:\n1. Що робити з уже збереженими підсумками?\n   b) Лишити як є (recommended)\n2. Які чеки перевірити першими? (several allowed)\n   a) Із двома ставками податку\n   c) Повернення\n\nComment:\nПочни з минулого тижня.\n\nEnd of prototype review decision.",
     agent: "Зміна округлення правильна. Бракує одного випадку: повернення з двома ставками податку.",
     tick: "На тебе чекають дві задачі. Найстаріша не рухалася годину.",
     reply: "Зрозуміло.",
   },
 } as const;
 
+/** A message that is a picture alone, and the answer to it: nothing else of the conversation is there to say who sent it. */
+export const pictureSteps = (lang: Lang, picture: string): Step[] => [{ ask: "", pictures: [picture] }, { say: PEOPLE[lang].reply }];
+
+/** A command, a person's message, and a command the engine wrote down after the
+    message although it began before it (`LATE` ms earlier than its line says). */
+export const orderSteps = (lang: Lang): Step[] => [
+  { id: "early", run: "bun test src/receipts", out: "48 pass" }, { ask: PEOPLE[lang].short }, { id: "late", run: "git status --short", out: "" }, { say: PEOPLE[lang].reply },
+];
+export const LATE = 9_000;
+
 /** Every kind of message a conversation gets, each with a short answer after it. */
 export function peopleSteps(lang: Lang, pictures: readonly string[]): Step[] {
   const text = PEOPLE[lang];
   return [
-    { ask: text.short }, { ask: text.seen, pictures: pictures.slice(1) }, { ask: "", pictures: pictures.slice(0, 1) }, { ask: text.long }, { ask: text.lines }, { ask: text.form },
+    { ask: text.short }, { ask: text.seen, pictures: pictures.slice(1) }, { ask: "", pictures: pictures.slice(0, 1) }, { ask: text.long }, { ask: text.count }, { ask: text.lines }, { ask: text.form }, { ask: text.nobody, nobody: true },
     { ask: text.agent, by: "reviewer" }, { ask: text.tick, by: "seat-tick" },
   ].flatMap((step): Step[] => [step, { say: text.reply }]);
 }

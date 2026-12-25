@@ -97,13 +97,19 @@ export function isClaudeProtocolUser(record: Record<string, unknown>): boolean {
  * are excluded: they have no author to recover and must stay system rows.
  */
 export function isClaudeSdkDeliveredUser(record: Record<string, unknown>): boolean {
-  if (str(record.promptSource) !== "sdk") return false;
-  if (record.isMeta === true || record.isCompactSummary === true || "interruptedMessageId" in record) return false;
-  const originKind = originKindOf(record);
-  if (originKind && originKind !== "human") return false;
+  if (!isClaudeSdkEnvelope(record)) return false;
   const text = claudeUserText(rec(record.message).content).trim();
   if (!text) return false;
   return !(isClaudeInterruptSentinelText(text) || isCommandCaveatText(text) || isTaskNotificationText(text));
+}
+
+/** Whether the record's envelope is that of a message taken through the SDK,
+    whatever it holds: a message can be a picture and no words. */
+export function isClaudeSdkEnvelope(record: Record<string, unknown>): boolean {
+  if (str(record.promptSource) !== "sdk") return false;
+  if (record.isMeta === true || record.isCompactSummary === true || "interruptedMessageId" in record) return false;
+  const originKind = originKindOf(record);
+  return !originKind || originKind === "human";
 }
 
 /**

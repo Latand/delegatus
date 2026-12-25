@@ -83,7 +83,7 @@ import { UnconfirmedMessageRows } from "./UnconfirmedMessageRows";
 import { UnconfirmedCounter } from "./UnconfirmedCounter";
 import { engineLines, engineRecord, recordedTurn, type Engine, type Step, stepEnd } from "@/components/feed/__fixtures__/engineRecords";
 import { projectRuntimeLiveTurnItem, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
-import { KIND_TOKENS, kindSteps, peopleSteps, REVIEWER, timelineSteps } from "./fixtures/timelineScene";
+import { KIND_TOKENS, kindSteps, LATE, orderSteps, peopleSteps, pictureSteps, REVIEWER, timelineSteps } from "./fixtures/timelineScene";
 import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
@@ -2373,13 +2373,13 @@ function installDeliveredMessages(conversationId: string, steps: readonly Step[]
     { memberId: "member-a", name: lang === "uk" ? "Олена" : "Olena", color: "teal", initials: "O" },
     { memberId: "member-b", name: lang === "uk" ? "Олександра-Вікторія Вигадана-Довгопрізвищенко" : "Alexandria-Victoria Longsurname-Inventedbury", color: "violet", initials: "AV" },
   ];
-  const sent = steps.flatMap((step, n) => "ask" in step && step.sent ? [{ n, token: step.sent, by: step.by, id: `timeline-message-${n}` }] : []);
+  const sent = steps.flatMap((step, n) => "ask" in step && step.sent ? [{ n, token: step.sent, by: step.by, nobody: step.nobody, id: `timeline-message-${n}` }] : []);
   const own = sent.filter(({ by }) => !by);
   const evidence = {
     messages: Object.fromEntries(sent.map(({ n, by, id }) => [`u-${n}`, by ? { origin: "agent", senderRole: by } : { origin: "operator", submissionId: id }])),
     occurrences: [],
     submissions: Object.fromEntries(own.map(({ token, id }) => [token, id])),
-    senders: Object.fromEntries(own.map(({ id }, index) => [id, members[index % members.length]])),
+    senders: Object.fromEntries(own.filter(({ nobody }) => !nobody).map(({ id }, index) => [id, members[index % members.length]])),
   };
   const answer = window.fetch;
   window.fetch = (async (input, init) => {
@@ -2401,13 +2401,18 @@ function mountTimeline(root: HTMLElement): void {
   /* Every message of the conversation went through Delegatus and has a sender,
      as an installation with members records it. */
   const steps = (scene === "kinds" ? kindSteps(lang, pictures[0]!) : scene === "people" ? peopleSteps(lang, pictures)
+    : scene === "picture" ? pictureSteps(lang, pictures[0]!) : scene === "order" ? orderSteps(lang)
     : timelineSteps(lang, scene === "done" ? "done" : "work", pictures))
     .map((step, n) => "ask" in step ? { ...step, sent: deliveryDedupToken(`timeline-${n}`) } : step);
   /* The last step began a few seconds ago. */
   const start = Date.now() - steps.slice(0, -1).reduce((at, step) => stepEnd(step, at) + gap, 0) - 9_000;
   let lines = engineLines(engine, scene === "live" ? steps.slice(0, 7) : steps, start, gap, scene === "kinds" ? KIND_TOKENS : undefined);
+  if (scene === "order") lines = lines.map((line) => {
+    const record = JSON.parse(line) as { timestamp: string };
+    return line.includes('"id":"late"') ? JSON.stringify({ ...record, timestamp: new Date(Date.parse(record.timestamp) - LATE).toISOString() }) : line;
+  });
   let liveTurn: RuntimeLiveTurn | null = null;
-  let running = scene !== "done" && scene !== "kinds" && scene !== "people";
+  let running = !["done", "kinds", "people", "picture", "order"].includes(scene ?? "");
   let revision = 1;
   const listeners = new Set<() => void>();
   const store = emptyStore();
@@ -2746,7 +2751,7 @@ else if (root && requested === "operator-delivery") {
     ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку", "Дякую"]
     : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build", "Thanks"];
   const at = Date.parse("2026-12-10T12:00:00Z");
-  setTeamViewForTests({ mode: "team", me: { id: "member-a", name: params.get("lang") === "uk" ? "Олена Вигадана" : "Olena Invented", color: "teal", role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
+  setTeamViewForTests({ mode: "team", me: { id: "member-a", name: params.get("lang") === "uk" ? "Олександра-Вікторія Вигадана-Довгопрізвищенко" : "Alexandria-Victoria Longsurname-Inventedbury", color: "teal", role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
   createRoot(root).render(<main className="min-h-dvh bg-canvas text-primary"><TimelineBox>
     {texts.map((text, index) => {
       const id = "item-" + index;

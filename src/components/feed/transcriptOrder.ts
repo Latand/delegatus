@@ -29,6 +29,7 @@ export function transcriptInstant(item: Item): number | null {
  * When a message was sent, by its own record. A message Claude took through
  * the SDK parses as a system row that keeps its time beside its engine id, and
  * a picture keeps it on its entry; read as `item.ts` alone, both have none.
+ * For the clock on the row only: rows are ordered by `item.ts` as they were.
  */
 export function messageInstant({ item, recordedAt }: Pick<FeedEntry, "item" | "recordedAt">): number | null {
   return timestampMilliseconds("ts" in item ? item.ts : item.kind === "sysmsg" ? item.deliveredMessage?.ts : recordedAt);

@@ -8,7 +8,7 @@ import {
   VERDICT_LINE_RE,
   type ReviewCardItem,
 } from "@/lib/review";
-import { claudeQueuedPromptUser, isClaudeProtocolUser, isClaudeSdkDeliveredUser } from "@/lib/claudeProtocolUser";
+import { claudeQueuedPromptUser, isClaudeProtocolUser, isClaudeSdkDeliveredUser, isClaudeSdkEnvelope } from "@/lib/claudeProtocolUser";
 import { getLocale, translate } from "@/lib/i18n";
 import { inboxImageExt, MAX_INBOX_IMAGE_BYTES, rasterImagePath } from "@/lib/imagePolicy";
 import { messageTextDigest } from "@/lib/runtime/messageTextDigest";
@@ -336,7 +336,10 @@ export interface FeedEntry {
       the delivery ledger can say whose message (or batch part) it belongs to
       (`splitInboxBatchFeed`). */
   deliveryId?: string;
-  /** On a picture: when the record that carried it was written; the picture
+  /** On a picture that came through the SDK: only the delivery ledger can say
+      whose it is, so the row asks for its {@link deliveryId}. */
+  delivered?: true;
+  /** On a picture: when the message that carried it was sent; the picture
       itself holds no time. */
   recordedAt?: unknown;
   /** The transcript line that created the row. Set only for conversation items. */
@@ -1549,6 +1552,8 @@ interface StoredEntry {
   /** The engine id of the message record that produced this row, whatever
       kind the row has; two records naming one id are one delivery. */
   deliveryId?: string;
+  /** See {@link FeedEntry.delivered}. */
+  delivered?: true;
   /** See {@link FeedEntry.recordedAt}. */
   recordedAt?: unknown;
   /** The Claude message that made this row. Every call of one is answered
@@ -1940,7 +1945,9 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   /** The engine id of the Claude message record being rendered, stamped on
       every row its text and pictures push. */
   let recordDeliveryId: string | undefined;
-  /** The time on the record being rendered. */
+  let recordDelivered = false;
+  /** When the message being rendered was sent: its record's time, unless the
+      message names its own. */
   let recordTime: unknown;
   /** The id of the Claude answer being rendered, stamped the same way. */
   let recordAnswerId: string | undefined;
@@ -2027,7 +2034,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const seq = nextPushSeq();
     const entry = { seq, bornSrc: curSrc, src: curSrc, item,
       ...(submissionDedup ? { submissionDedup } : {}), ...(recordDeliveryId ? { deliveryId: recordDeliveryId } : {}),
-      ...(recordTime && (item.kind === "image" || item.kind === "inbox-image") ? { recordedAt: recordTime } : {}),
+      ...(recordDelivered && item.kind === "image" ? { delivered: true as const } : {}),
+      ...(recordTime !== undefined && recordTime !== null && (item.kind === "image" || item.kind === "inbox-image") ? { recordedAt: recordTime } : {}),
       ...(recordAnswerId ? { answerId: recordAnswerId } : {}) };
     if (storedRows) { storedRows.set(String(seq), entry); history!.emitted(); }
     else { entries.push(entry); pushSeq += 1; }
@@ -3215,6 +3223,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     pending.echoed = true;
   };
   const addCodexUserRecord = (ts: unknown, content: CodexUserContent) => {
+    recordTime = ts;
     /* Same words at the same instant used to be the whole test for "this is
        the same message arriving again". It is not, once two sends of one text
        can land a second apart: the delivery identity says which is which, and
@@ -3553,10 +3562,12 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       const ownPictures = !isHarness;
       const asDelivery = (render: () => void) => {
         recordDeliveryId = textPart(obj.uuid) || undefined;
+        recordDelivered = isClaudeSdkEnvelope(obj);
         try {
           render();
         } finally {
           recordDeliveryId = undefined;
+          recordDelivered = false;
         }
       };
       if (typeof content === "string") asDelivery(() => addUserText(ts, content, isHarness, deliveredMessage));
@@ -4301,7 +4312,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ...(unanswered.has(entry) ? { unanswered: true as const } : {}),
       ...(entry.submissionDedup ? { submissionDedup: entry.submissionDedup } : {}),
       ...(entry.deliveryId && entry.item.kind === "image" ? { deliveryId: entry.deliveryId } : {}),
-      ...(entry.recordedAt ? { recordedAt: entry.recordedAt } : {}),
+      ...(entry.delivered ? { delivered: true as const } : {}),
+      ...(entry.recordedAt !== undefined ? { recordedAt: entry.recordedAt } : {}),
       src: entry.bornSrc,
     });
     pendingPlainItems().forEach((item, idx) => out.push({ anchorKey: null, key: "pb" + idx, item }));

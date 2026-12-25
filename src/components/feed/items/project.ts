@@ -100,9 +100,9 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     case "image": {
       const { kind: _kind, own, ...source } = item;
       const pictures = [ownPicture(source as ImageSource, item)];
-      return own ? message({ at: messageInstant(entry), pictures }) : { ...base, kind: "pictures", pictures };
+      return own ? message({ sentAt: messageInstant(entry), pictures }) : { ...base, kind: "pictures", pictures };
     }
-    case "inbox-image": return message({ at: messageInstant(entry), files: [ownPicture({ name: item.name, path: item.path }, item)] });
+    case "inbox-image": return message({ sentAt: messageInstant(entry), files: [ownPicture({ name: item.name, path: item.path }, item)] });
     /* An engine that gave no readable text gives no thought. */
     case "think": return item.text.trim() ? { ...base, kind: "thought", text: item.text } : null;
     case "tool": return shownFigure(callItem(entry, item, key));
@@ -171,8 +171,9 @@ function mergeMessage(parts: MessagePart[]): MessageItem {
   const head = words.find((part) => part.sent) ?? words.find((part) => part.text) ?? words[0]!;
   const before = merged.get(head);
   if (before && before.parts.length === parts.length && before.parts.every((part, index) => part === parts[index])) return before.item;
+  const sentAt = head.sentAt ?? (head.at === null ? words.find((part) => part.sentAt != null)?.sentAt : undefined);
   const item = {
-    ...head, key: head.sent ? head.key : parts[0]!.key, anchorKey: head.sent ? head.anchorKey : parts[0]!.anchorKey,
+    ...head, ...(sentAt != null ? { sentAt } : {}), key: head.sent ? head.key : parts[0]!.key, anchorKey: head.sent ? head.anchorKey : parts[0]!.anchorKey,
     text: head.text || words.find((part) => part.text)?.text || "",
     at: head.at ?? parts.find((part) => part.at !== null)?.at ?? null,
     pictures: parts.flatMap((part) => part.pictures), files: words.flatMap((part) => part.files),

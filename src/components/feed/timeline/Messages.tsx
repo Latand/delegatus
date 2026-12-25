@@ -197,7 +197,7 @@ export function MessageRow({ item }: { item: MessageItem }) {
   const sender = (record ? provenance.senderFor(record) : null) ?? provenance.senderForSubmission(delivery);
   const memory = record ? provenance.memoryOn?.(record) : undefined;
   return (
-    <UserMessageRow text={item.text} at={item.at} pictures={[...item.pictures, ...item.files]} sender={sender}
+    <UserMessageRow text={item.text} at={item.sentAt ?? item.at} pictures={[...item.pictures, ...item.files]} sender={sender}
       selectedContext={source?.kind === "user" ? source.selectedContext ?? null : null}
       spoken={source?.kind === "tmsg" && source.voiceRelay ? t("render.voiceDelegatusLabel") : undefined}
       below={memory && (memory.added.length || memory.none) ? <MemoryOnMessage memory={memory} mobile={phone} /> : undefined} />

@@ -205,9 +205,9 @@
 .tl-own-main { display: flex; align-items: flex-start; min-width: 0; }
 .tl-own-body { flex: 1 1 0; min-width: 0; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tl[data-phone] .tl-own-body { padding: 11px 0 0; }
-/* The name over the first word, on the text's edge; the avatar before it, in the block's own margin. */
-.tl-own-sender { position: relative; display: flex; align-items: center; min-width: 0; margin-bottom: 4px; }
-.tl-own-sender > [data-member-avatar] { position: absolute; right: calc(100% + 2px); }
+/* The name over the first word, on the text's edge; the avatar before its first line, in the block's own margin. */
+.tl-own-sender { position: relative; min-width: 0; margin-bottom: 4px; }
+.tl-own-sender > [data-member-avatar] { position: absolute; top: .5lh; right: calc(100% + 2px); transform: translateY(-50%); }
 .tl[data-phone] .tl-own-sender > [data-member-avatar] { right: 100%; }
 .tl-own-side { flex: none; display: inline-flex; align-items: center; min-height: var(--tl-hit); }
 /* The state of a message still on its way, where a delivered one has its time.
@@ -223,6 +223,10 @@
 .tl-own-dot[data-delivery-dot="failed"] { background: var(--color-danger); }
 .tl-own-time { margin-left: 10px; font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tl-own-under { margin-top: 2px; }
+/* Words and their time side by side while the words are one line; words that wrap fill the row, and the time goes under them. */
+.tl-own-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.tl-own-line > * { min-width: 0; max-width: 100%; }
+.tl-own-line .tl-own-time { margin-left: 0; }
 .tl-own-under > .tl-own-time { margin-left: 0; }
 .tl-own-spoken { display: flex; align-items: center; gap: 5px; font-size: var(--text-ui); line-height: 18px; color: var(--color-secondary); }
 .tl-own-spoken svg { width: 12px; height: 12px; }

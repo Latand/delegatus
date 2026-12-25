@@ -7,8 +7,9 @@ import recordedTurns from "./recordedTurns.json";
 export type Engine = "claude" | "codex";
 export type Step =
   /** `sent`: the delivery's 64-hex token, on a message Delegatus delivered, as
-      a person's and an agent's both are. Without it, words typed into the engine. */
-  | { ask: string; pictures?: readonly string[]; sent?: string; by?: string }
+      a person's and an agent's both are. Without it, words typed into the engine.
+      `nobody`: a person's message the team has no member for. */
+  | { ask: string; pictures?: readonly string[]; sent?: string; by?: string; nobody?: true }
   | { say: string }
   | { think: string }
   /** `out: null` is a call that has not ended. */

@@ -49,6 +49,7 @@ const { setRuntimeUiEnabledForTests } = await import("@/hooks/runtimeBus");
 const { setTeamViewForTests } = await import("../team/teamClient");
 const { OperatorMessageRow } = await import("../conversation/OperatorMessageRow");
 const { resetMessageProvenanceCacheForTests } = await import("./messageProvenance");
+const { resetDeliveryProgressPollerForTests } = await import("@/hooks/useDeliveryProgress");
 const { clockTime } = await import("../utils");
 
 const realFetch = globalThis.fetch;
@@ -62,6 +63,7 @@ afterEach(async () => {
   setLogFeedDependenciesForTests(null);
   setRuntimeUiEnabledForTests(null);
   resetMessageProvenanceCacheForTests();
+  resetDeliveryProgressPollerForTests();
 });
 afterAll(() => dom.close());
 
@@ -138,12 +140,30 @@ test("an agent's relay keeps its internal card and names no person", () => {
 
 const CARD = "conversation_sender_line";
 const AT = Date.parse(TS);
-const settle = async (fn: () => void) => act(async () => {
-  fn();
-  for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+/** The page's server: a reply for each route it asks, and a wait until a route's reply has been read and drawn. */
+function server(replies: Record<string, unknown>) {
+  const waiting = new Map(Object.keys(replies).map((route) => [route, Promise.withResolvers<void>()]));
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const route = Object.keys(replies).find((known) => String(input).startsWith(known));
+    if (!route) return new Response("{}", { status: 404 });
+    return { ok: true, status: 200, json: async () => { waiting.get(route)!.resolve(); return replies[route]; } } as Response;
+  }) as typeof fetch;
+  /* The reader goes on in microtasks, all of them done before the next timer. */
+  return (route: string) => act(async () => {
+    const unasked = Promise.withResolvers<void>(), limit = setTimeout(() => unasked.reject(new Error(`${route} was never asked`)), 5000);
+    await Promise.race([waiting.get(route)!.promise, unasked.promise]).finally(() => clearTimeout(limit));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+const PROGRESS = "/api/runtime/delivery-progress", LEDGER = "/api/log/provenance";
+const mount = (node: ReactNode) => act(async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  root.render(node);
 });
 /** The person's row: its name, its words, and what it says of its time or its delivery. */
-const rowOf = (container: HTMLElement) => {
+const rowOf = (container: ParentNode) => {
   const body = [...container.querySelectorAll(".tl-own-body")].at(-1)!;
   return {
     first: body.firstElementChild?.hasAttribute("data-message-sender") ? body.firstElementChild.textContent : null,
@@ -151,69 +171,117 @@ const rowOf = (container: HTMLElement) => {
     words: body.querySelector(".tl-own-status [data-delivery-line] > span")?.textContent ?? null,
   };
 };
+const signedIn = () => setTeamViewForTests({ mode: "team", me: { id: MIRA.memberId, name: MIRA.name, color: MIRA.color, role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
 
-for (const [name, entry, state, words] of [
-  ["being sent", { state: "delivering" }, null, null],
-  ["waiting for the turn", { state: "delivered", operationId: "op" }, { state: "accepted", wait: "awaiting-turn" }, "Waiting for the current turn to finish"],
-  ["accepted", { state: "delivered", operationId: "op" }, { state: "accepted" }, "Accepted"],
-  ["unconfirmed", { state: "delivered", operationId: "op" }, { state: "unknown" }, "Delivery unconfirmed"],
-  ["failed", { state: "failed", operationId: "op" }, { state: "lost", proof: "journal-fence" }, null],
-  ["delivered live", { state: "delivered", operationId: "op" }, { state: "confirmed", proof: "claude-input" }, null],
+for (const [name, entry, reply, words] of [
+  ["waiting for the turn", "delivered", { state: "accepted", wait: "awaiting-turn" }, "Waiting for the current turn to finish"],
+  ["accepted", "delivered", { state: "accepted" }, "Accepted"],
+  ["unconfirmed", "delivered", { state: "unknown" }, "Delivery unconfirmed"],
+  ["failed", "failed", { state: "lost", proof: "journal-fence" }, "Not delivered"],
+  ["delivered live", "delivered", { state: "confirmed", proof: "claude-input" }, null],
 ] as const) test(`a message ${name} shows its sender first and its time`, async () => {
-  setTeamViewForTests({ mode: "team", me: { id: MIRA.memberId, name: MIRA.name, color: MIRA.color, role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
-  globalThis.fetch = (async (input: RequestInfo | URL) => String(input).startsWith("/api/runtime/delivery-progress") && state
-    ? Response.json({ operatorMessages: [{ conversationId: CARD, submissionId: "key", operationId: "op", ...state }] })
-    : new Response("{}", { status: 404 })) as typeof fetch;
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  await settle(() => root!.render(<OperatorMessageRow conversationId={CARD} submissionId="key" canonical={null}
-    entry={{ id: "key", text: "Review the auth seam again", at: AT, images: 0, ...entry }} />));
-  const row = rowOf(container);
-  expect(row.first).toBe("Mira Koval");
-  expect(row.time).toContain(new Date(AT).getMinutes().toString().padStart(2, "0"));
-  expect(row.time).toMatch(/\d\d:\d\d/);
-  if (words) expect(row.words).toBe(words);
-  if (state?.state === "lost") expect(row.words).toBeTruthy();
+  signedIn();
+  const drawn = server({ [PROGRESS]: { operatorMessages: [{ conversationId: CARD, submissionId: "key", operationId: "op", ...reply }] } });
+  await mount(<OperatorMessageRow conversationId={CARD} submissionId="key" canonical={null}
+    entry={{ id: "key", text: "Review the auth seam again", at: AT, images: 0, operationId: "op", state: entry }} />);
+  await drawn(PROGRESS);
+  expect(document.querySelector("[data-operator-delivery]")?.getAttribute("data-operator-delivery")).toBe(reply.state);
+  const row = rowOf(document);
+  expect({ first: row.first, words: row.words }).toEqual({ first: "Mira Koval", words });
+  /* A state says the day too; a delivered message has the clock alone. */
+  if (reply.state === "confirmed") expect(row.time).toBe(clockTime(AT));
+  else expect(row.time).toEndWith(clockTime(AT));
+});
+
+test("a message being sent shows its sender first, its time and the sign that it is on its way", async () => {
+  signedIn();
+  server({});
+  await mount(<OperatorMessageRow conversationId={CARD} submissionId="key" canonical={null}
+    entry={{ id: "key", text: "Review the auth seam again", at: AT, images: 0, state: "delivering" }} />);
+  expect(rowOf(document)).toEqual({ first: "Mira Koval", time: clockTime(AT), words: null });
+  expect(document.querySelector("[data-outbox-progress=key]")).not.toBeNull();
+  expect(document.querySelector("[data-operator-delivery]")).toBeNull();
 });
 
 /* After a reload only the transcript is left. A message Claude took through the
    SDK keeps its time beside its engine id, and a picture has none of its own. */
 const PNG = "iVBORw0KGgo=";
 const TOKEN = "9f".repeat(32);
-const claudeRecord = (content: unknown) => JSON.stringify({ type: "user", uuid: "uuid-1", timestamp: TS, promptSource: "sdk", message: { role: "user", content } });
-const codexRecord = (text: string, picture = false) => JSON.stringify({ type: "response_item", timestamp: TS, payload: { type: "message", role: "user", content: [
+const WORDS = "Review the auth seam again";
+const claudeRecord = (content: unknown, by: object = { promptSource: "sdk" }) => JSON.stringify({ type: "user", uuid: "uuid-1", timestamp: TS, ...by, message: { role: "user", content } });
+const claudePicture = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
+const claudeCall = (id: string, seconds: number) => JSON.stringify({ type: "assistant", timestamp: new Date(AT + seconds * 1000).toISOString(),
+  message: { id: `m-${id}`, role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command: `echo ${id}` } }] } });
+const codexContent = (text: string, picture: boolean) => [
   { type: "input_text", text: `<!-- llv:structured-user dedup=${TOKEN} origin=operator -->\n${text}` },
   ...(picture ? [{ type: "input_image", image_url: `data:image/png;base64,${PNG}` }] : []),
-] } });
-/* The ledger is asked for a message that has words; the picture's comes in the same answer. */
-const claudeWords = claudeRecord("Review the auth seam again").replace("uuid-1", "uuid-0");
-const claudePicture = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
-for (const [name, engine, ...lines] of [
-  ["Claude words", "claude", claudeRecord("Review the auth seam again")],
-  ["Claude words with a picture", "claude", claudeRecord([{ type: "text", text: "Review the auth seam again" }, claudePicture])],
-  ["a Claude picture alone", "claude", claudeWords, claudeRecord([claudePicture])],
-  ["Codex words", "codex", codexRecord("Review the auth seam again")],
-  ["a Codex picture alone", "codex", codexRecord("", true)],
-] as const) test(`${name} read back after a reload shows its sender first and its time`, async () => {
+];
+/* A picture the composer saved as a file: the record names it in its text. */
+const INBOX = "/workspace/.claude/viewer-inbox/photo.png";
+const OPERATOR = { origin: "operator", submissionId: "sub-1" };
+
+/** The feed of one conversation, read cold from `lines`, once the server has said whose the messages are. */
+async function reloaded(engine: "claude" | "codex", lines: string[], messages: Record<string, unknown> = { "uuid-1": OPERATOR }): Promise<Document> {
   setRuntimeUiEnabledForTests(false);
   setLogFeedDependenciesForTests({ useLogTail: () => ({
     lines, linesStart: 0, size: lines.length, loading: false, error: null, tickTime: null, paused: false, setPaused() {}, clear() {},
     hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
   }) });
-  globalThis.fetch = (async (input: RequestInfo | URL) => String(input).startsWith("/api/log/provenance")
-    ? Response.json({ messages: { "uuid-0": { origin: "operator", submissionId: "sub-0" }, "uuid-1": { origin: "operator", submissionId: "sub-1" } }, occurrences: [], submissions: { [TOKEN]: "sub-1" }, senders: { "sub-1": MIRA } })
-    : String(input).startsWith("/api/runtime/delivery-progress")
-      ? Response.json({ operatorMessages: [{ conversationId: CARD, submissionId: "sub-1", state: "confirmed", proof: "claude-transcript" }] })
-      : new Response("{}", { status: 404 })) as typeof fetch;
+  const drawn = server({ [LEDGER]: { messages, occurrences: [], submissions: { [TOKEN]: "sub-1" }, senders: { "sub-1": MIRA } },
+    [PROGRESS]: { operatorMessages: [{ conversationId: CARD, submissionId: "sub-1", state: "confirmed", proof: "claude-transcript" }] } });
   const file = { path: `/${engine}-sender.jsonl`, root: engine === "claude" ? "claude-projects" : "codex-sessions", name: "sender.jsonl", project: "viewer", engine, kind: "session",
     fmt: engine, parent: null, conversationId: CARD, generation: 1, activity: "idle", mtime: 1 } as unknown as FileEntry;
-  const feed = () => <LogFeed file={file} showSvc={false} lineFilter="" onStatus={() => {}} paused={false} follow={false} setFollow={() => {}} />;
-  const container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-  await settle(() => root!.render(feed()));
-  await settle(() => root!.render(feed()));
-  expect(container.querySelectorAll(".tl-own-body")).toHaveLength(lines.length);
-  expect(rowOf(container)).toEqual({ first: "Mira Koval", time: clockTime(TS), words: null });
+  await mount(<LogFeed file={file} showSvc={false} lineFilter="" onStatus={() => {}} paused={false} follow={false} setFollow={() => {}} />);
+  await drawn(LEDGER);
+  return document;
+}
+const own = (page: ParentNode) => page.querySelectorAll(".tl-own-body").length;
+
+for (const [name, content] of [
+  ["words", WORDS],
+  ["words with a picture", [{ type: "text", text: WORDS }, claudePicture]],
+  ["a picture alone", [claudePicture]],
+] as const) test(`Claude ${name} read back after a reload shows its sender first and its time`, async () => {
+  const page = await reloaded("claude", [claudeRecord(content)]);
+  expect(own(page)).toBe(1);
+  expect(rowOf(page)).toEqual({ first: "Mira Koval", time: clockTime(TS), words: null });
+  expect(page.querySelectorAll(".tl-own img")).toHaveLength(name === "words" ? 0 : 1);
+  expect(page.querySelector(".tl-own [data-copy]")).not.toBeNull();
 });
+
+for (const [name, messages] of [["an agent sent", { "uuid-1": { origin: "agent", senderRole: "reviewer", submissionId: "sub-1" } }], ["nobody is known to have sent", {}]] as const)
+  test(`a Claude picture ${name} is no message of a person`, async () => {
+    const page = await reloaded("claude", [claudeRecord([claudePicture])], messages);
+    expect(page.querySelectorAll(".tl img")).toHaveLength(1);
+    expect(own(page)).toBe(0);
+    expect(page.querySelector("[data-message-sender]")).toBeNull();
+  });
+
+/* A Codex record can hold the time on itself, on the message's own start, or
+   on both; the picture reads the one the words read. */
+const LATER = new Date(AT + 120_000).toISOString();
+const item = (content: unknown, times: object, envelope: object = {}) => JSON.stringify({ type: "event_msg", ...envelope,
+  payload: { type: "item_completed", ...times, item: { type: "UserMessage", content } } });
+const response = (timestamp: unknown) => (content: unknown) => JSON.stringify({ type: "response_item", timestamp, payload: { type: "message", role: "user", content } });
+for (const [when, record, at] of [
+  ["its record", response(TS), AT],
+  ["its own start alone", (content: unknown) => item(content, { started_at_ms: AT, completed_at_ms: AT + 1000 }), AT],
+  ["its own start, in a later record", (content: unknown) => item(content, { started_at_ms: AT, completed_at_ms: AT + 1000 }, { timestamp: LATER }), AT],
+  ["a record at zero", response(0), 0],
+  ["its own start at zero", (content: unknown) => item(content, { started_at_ms: 0, completed_at_ms: 1000 }), 0],
+] as const) for (const [name, text, picture] of [["words", WORDS, false], ["a picture alone", "", true], ["a picture attached as a file", INBOX, false]] as const)
+  test(`Codex ${name} timed by ${when} shows its sender first and that time`, async () => {
+    const page = await reloaded("codex", [record(codexContent(text, picture))]);
+    expect(own(page)).toBe(1);
+    expect(rowOf(page)).toEqual({ first: "Mira Koval", time: clockTime(at), words: null });
+  });
+
+/* The clock on a message is only read. A call the engine recorded late has an
+   earlier start than the message above it, and stays under it. */
+for (const [name, content] of [["words", WORDS], ["a picture", [claudePicture]]] as const)
+  test(`the time on ${name} moves no row of the feed`, async () => {
+    const page = await reloaded("claude", [claudeCall("before", -10), claudeRecord(content), claudeCall("late", -5)]);
+    const order = [...page.querySelectorAll("[data-feed-kind]")].map((row) => row.querySelector(".tl-own-root") ? "message" : row.textContent?.match(/echo (\w+)/)?.[1] ?? row.textContent);
+    expect(order).toEqual(["before", "message", "late"]);
+    expect(rowOf(page).time).toBe(clockTime(TS));
+  });
