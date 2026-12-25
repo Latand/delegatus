@@ -614,10 +614,10 @@ function connectRawReadonlyDatabase(filename: string): Database {
   return db;
 }
 
-function openDatabase(filename: string, seeds?: readonly StateCollectionSeed<unknown>[]): Database {
+function openDatabase(filename: string, promotePipelines = true): Database {
   try {
     if (assertCheckpointFence(filename)) return connectReadonlyDatabase(filename);
-    return openCurrentDatabase(filename, () => openRawDatabase(filename, seeds));
+    return openCurrentDatabase(filename, () => openRawDatabase(filename, promotePipelines));
   }
   catch (error) { throw classifyStateError(error, "state database initialization"); }
 }
@@ -912,17 +912,15 @@ stateSchema.push(...legatusDecisionSchema);
 // database without these objects for processes that may not migrate it.
 stateSchema.push(...operatorDecisionSchema);
 
-// A pre-bridge release rebuilds active-only references before reading the
-// collection markers. Its next step seeds the evidence clock, in the same
-// transaction. Abort that schema downgrade before it can commit, including
-// on an empty store. Current installers rebuild both collections first.
-const pipelineReferenceGuard = `CREATE TRIGGER IF NOT EXISTS pipeline_require_archive_references
+// Both strict-five installers seed the clock before replacing evidence
+// triggers, even when they reuse the modern reference tables by name.
+// Only the fenced installer below removes this guard, inside its transaction.
+const pipelineInstallerGuard = `CREATE TRIGGER IF NOT EXISTS pipeline_require_six_installer
   BEFORE INSERT ON pipeline_evidence_clock
   WHEN EXISTS (SELECT 1 FROM state_collections WHERE collection='pipelines' AND schema_version=6)
-    AND NOT EXISTS (SELECT 1 FROM pragma_table_info('pipeline_ref_inputs') WHERE name='collection')
-  BEGIN SELECT RAISE(ABORT, 'unsupported pipelines SQLite schema: 6 requires archive references'); END`;
+  BEGIN SELECT RAISE(ABORT, 'unsupported pipelines SQLite schema: 6 requires a compatible installer'); END`;
 
-const stateSchemaNames = ["pipeline_require_archive_references", "task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
+const stateSchemaNames = ["pipeline_require_six_installer", "task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
   .filter(name => !operatorDecisionSchemaNames.includes(name));
 
 function taskDueIndexCurrent(db: Database): boolean {
@@ -1158,7 +1156,7 @@ function verifyFormatFiveBackup(filename: string, db: Database): void {
   }
 }
 
-function openRawDatabase(filename: string, seeds?: readonly StateCollectionSeed<unknown>[]): Database {
+function openRawDatabase(filename: string, promotePipelines = true): Database {
   const db = connectRawDatabase(filename);
   try {
     stateLockAttempt("state.schema", () => {
@@ -1175,15 +1173,11 @@ function openRawDatabase(filename: string, seeds?: readonly StateCollectionSeed<
         }
         // Each expression index has its own atomic publication. If startup
         // stops between builds, the next inventory resumes at the missing one.
-        const installRoleViews = (backedUp = false) => {
+        const installRoleViews = () => {
           for (const [name, definition] of Object.entries(roleViewIndexes)) {
             if (names.has(name) || !mayRunStateStartupMutation(path.dirname(filename))) continue;
             assertSqliteInitializationAuthority(filename);
             assertStateStartupMutation(path.dirname(filename), name);
-            if (format === 5 && !backedUp) {
-              backupFormatFive(filename, db);
-              backedUp = true;
-            }
             db.exec("BEGIN IMMEDIATE");
             db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON state_rows${definition}`);
             assertSqliteInitializationAuthority(filename);
@@ -1210,12 +1204,24 @@ function openRawDatabase(filename: string, seeds?: readonly StateCollectionSeed<
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) {
+          // A different collection may open first after a crash that left a
+          // verified snapshot. Finish promotion before allowing any new rows
+          // or independently committed indexes to invalidate that snapshot.
+          if (format === 5 && !promotePipelines) return;
+          if (format === 5 && mayRunStateStartupMutation(path.dirname(filename))) {
+            db.exec("BEGIN IMMEDIATE");
+            upgradePipelineCollectionsToSix(db, filename);
+            db.exec("COMMIT");
+          }
+          return installRoleViews();
+        }
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema");
+        if (format === 5 && !promotePipelines) throw new Error("pipeline schema repair requires a format six initializer");
         if (format === 5 && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
           backupFormatFive(filename, db);
         }
@@ -1257,17 +1263,19 @@ function openRawDatabase(filename: string, seeds?: readonly StateCollectionSeed<
         // in place without changing existing queue clocks or cursors.
         installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
         installPipelineControllerReferences(db, path.dirname(filename));
+        db.exec("DROP TRIGGER IF EXISTS pipeline_require_archive_references");
+        db.exec("DROP TRIGGER IF EXISTS pipeline_require_six_installer");
         installPipelineEvidenceIndex(db, path.dirname(filename));
-        db.exec(pipelineReferenceGuard);
+        db.exec(pipelineInstallerGuard);
         installPipelineTaskMembership(db, names);
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
         // Keep repair and promotion in one writer transaction. A restart
         // never has to accept a backup with different derived tables.
-        if (format === 5 && seeds) upgradePipelineCollectionsToSix(db, filename, seeds, true);
+        if (format === 5) upgradePipelineCollectionsToSix(db, filename, true);
         db.exec("COMMIT");
         secureDatabaseFiles(filename);
-        installRoleViews(true);
+        installRoleViews();
       } catch (error) {
         rollbackQuietly(db);
         throw classifyStateError(error, "state schema");
@@ -1408,13 +1416,15 @@ function insertSeed<T>(db: Database, seed: StateCollectionSeed<T>): void {
   });
 }
 
-/** The format-six writer changes only this recognized, complete pair. SQLite
- * remains authoritative; legacy mirrors and retained row bytes are never read
- * as replacement input. The caller already owns the SQLite writer transaction. */
-function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: readonly StateCollectionSeed<unknown>[], backedUp = false): void {
+function declaresPipelineUpgrade(seeds: readonly StateCollectionSeed<unknown>[]): boolean {
   const declarations = seeds.filter(seed => pipelineMigrations.has(seed.collection));
-  if (declarations.length !== 2 || [...pipelineMigrations].some(([collection, migration]) =>
-    !declarations.some(seed => seed.collection === collection && seed.schemaVersion === 6 && seed.migrationId === migration))) return;
+  return declarations.length === 2 && [...pipelineMigrations].every(([collection, migration]) =>
+    declarations.some(seed => seed.collection === collection && seed.schemaVersion === 6 && seed.migrationId === migration));
+}
+
+/** The caller owns the writer transaction. Only the complete recognized pair
+ * may change, regardless of which store reached startup first. */
+function upgradePipelineCollectionsToSix(db: Database, filename: string, backedUp = false): void {
   const statements: Array<{ finalize(): void }> = [];
   const prepare = <Row = unknown, Bindings extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) => {
     const statement = db.prepare<Row, Bindings>(sql);
@@ -1429,13 +1439,13 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     if (!backedUp) backupFormatFive(filename, db);
     const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
       "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
-      "pipeline_integration_format", "pipeline_repository_resolver_capacity", "pipeline_keep_format_six", "pipeline_require_six_writer", "pipeline_require_archive_references"];
+      "pipeline_integration_format", "pipeline_repository_resolver_capacity", "pipeline_keep_format_six", "pipeline_require_six_writer", "pipeline_require_six_installer"];
     const installed = new Map(prepare<{ name: string; sql: string | null }, SQLQueryBindings[]>(
       `SELECT name,sql FROM sqlite_master WHERE name IN (${names.map(() => "?").join(",")})`,
     ).all(...names).map(row => [row.name, row.sql]));
     const normalize = (sql: string) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ").trim();
     for (const name of names) {
-      const declared = [pipelineReferenceGuard, ...stateSchema].find(sql => sql.includes("IF NOT EXISTS " + name + " ") || sql.includes("IF NOT EXISTS " + name + "\n")), current = installed.get(name);
+      const declared = [pipelineInstallerGuard, ...stateSchema].find(sql => sql.includes("IF NOT EXISTS " + name + " ") || sql.includes("IF NOT EXISTS " + name + "\n")), current = installed.get(name);
       if (!declared || !current || normalize(current) !== normalize(declared)) {
         throw new Error(`pipeline format upgrade requires the verified ${name} schema`);
       }
@@ -1480,7 +1490,7 @@ export function initializeStateCollections(
     assertSqliteInitializationAuthority(filename, true);
     return;
   }
-  const db = openDatabase(filename, seeds);
+  const db = openDatabase(filename, !seeds.some(seed => pipelineMigrations.has(seed.collection)) || declaresPipelineUpgrade(seeds));
   try {
     if (!options.reimportExisting && collectionMarkersMatch(db, seeds)) {
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
@@ -1491,7 +1501,7 @@ export function initializeStateCollections(
       // A promotion decision can predate another writer's committed import.
       // Keep every existing hot collection and seed only the missing ones.
       const hotImport = seeds.some(seed => pipelineMigrations.has(seed.collection));
-      upgradePipelineCollectionsToSix(db, filename, seeds);
+      if (declaresPipelineUpgrade(seeds)) upgradePipelineCollectionsToSix(db, filename);
       if (options.reimportExisting && !hotImport && !collectionMarkersMatch(db, seeds)) {
         const removeLease = db.query("DELETE FROM state_leases WHERE collection = ?");
         const removeCollection = db.query("DELETE FROM state_collections WHERE collection = ?");
@@ -2780,7 +2790,8 @@ export class SqliteStateCollection<T> {
   constructor(readonly filename: string, private readonly options: SqliteStateCollectionOptions<T>) {
     checkPipelineReader(filename, options);
     const readOnly = options.readOnlyOpen || !mayRunStateStartupMutation(path.dirname(filename));
-    this.readDb = readOnly ? connectReadonlyDatabase(filename) : openDatabase(filename);
+    this.readDb = readOnly ? connectReadonlyDatabase(filename)
+      : openDatabase(filename, !pipelineMigrations.has(options.collection) || acceptsCollectionSchema(6, options));
     try {
       const meta = this.collectionMeta();
       if (!meta) throw new Error(`SQLite state collection is not initialized: ${options.collection}`);

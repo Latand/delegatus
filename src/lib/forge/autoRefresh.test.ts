@@ -4098,7 +4098,7 @@ async function storedIntegration(h: ReturnType<typeof harness>, failFirst = fals
     savePipelines(rows);
     return true;
   };
-  Object.assign(h.ports, { startIntegration: (p: Pipeline) => startPipelineIntegration(p, driver) });
+  Object.assign(h.ports, { startIntegration: (p: Pipeline, base?: string) => startPipelineIntegration(p, driver, base) });
   return { current: () => loadPipelines()[0]!, probes: () => probes, savePipelines,
     retry: () => patchPipeline(value.id, { action: "retry-merge" }, driver) };
 }
@@ -4118,6 +4118,11 @@ test("retry after failed integration readback reuses the reservation through rev
   expect(active).toMatchObject({ state: "provisioning", adoptedCreationRequests: [{ key, digest }],
     merge: { integration: { reservationKey: key, cycles: 1, reviewedHead: null } } });
   expect(h.merges()).toHaveLength(0);
+  await landStoredIntegration(h, store, key);
+});
+
+async function landStoredIntegration(h: ReturnType<typeof harness>, store: Awaited<ReturnType<typeof storedIntegration>>, key: string) {
+  const active = store.current();
   h.add(active);
   completeIntegration(h, active.id, HEAD_B);
   active.merge!.reviewedHead = HEAD_B;
@@ -4132,7 +4137,7 @@ test("retry after failed integration readback reuses the reservation through rev
   expect(store.current().merge).toMatchObject({ state: "merged", mergedHead: HEAD_B, integration: { state: "landed", reservationKey: key } });
   expect(h.merges().map(args => args.at(-1))).toEqual([HEAD_B]);
   expect(h.creates).toHaveLength(0);
-});
+}
 
 test.each(["confirmed", "missing", "changed", "conflict"])("legacy integration recovers its forge branch across restart %s", async mode => {
   await mergeOwnerRestart("legacy integration recovers its forge branch across restart " + mode, async () => {
@@ -4176,5 +4181,152 @@ test.each(["owner", "policy", "head"])("retry after failed integration readback 
   await h.sweep();
   expect(store.current().delivery!.active).toBe(false);
   expect(store.current().merge!.integration!.cycles).toBe(0);
+  expect(h.merges()).toHaveLength(0);
+});
+
+test.each(["denied", "granted", "revoked", "policy", "replay", "replay-revoked"])("CLEAN base movement checks workspace and policy before updating: %s", async mode => {
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { createWorkspace } = await import("@/lib/team/workspaces");
+  const { h, git, plans, pushes } = behindQueue(1, { mergeBase: MAIN_1, pr: { mergeStateStatus: "CLEAN" } });
+  h.enableIntegration();
+  h.setBase(MAIN_2);
+  const p = h.pipeline("queued-0");
+  const dir = fs.mkdtempSync(path.join(sandbox, "workspace-"));
+  process.env.LLV_STATE_DIR = dir;
+  resetTeamStoreForTests();
+  try {
+    const store = teamStore(), workspaceId = "w_" + "c".repeat(32);
+    const owner = { id: "m_owner", name: "Owner", role: "owner" as const, status: "active" as const, color: "teal" as const,
+      telegram: null, createdAt: iso(T0), createdBy: "claim", revokedAt: null };
+    store.insertMember(owner);
+    store.insertMember({ ...owner, id: "m_member", name: "Member", role: "member" });
+    createWorkspace(store, owner, { id: workspaceId, name: "Alpha", projects: [p.project] });
+    p.workspace = { workspaceId, memberId: "m_member" };
+    if (mode !== "denied") store.putWorkspaceMember(workspaceId, "m_member", "member", owner.id, iso(T0));
+    const revoke = () => store.removeWorkspaceMember(workspaceId, "m_member");
+    if (mode.startsWith("replay")) {
+      git.pushFailure = "unavailable";
+      await h.sweep();
+      expect(pushes.splice(0)).toHaveLength(1);
+      plans.length = 0;
+      h.advance(2 * MERGE_POLL_MS);
+      if (mode === "replay") revoke();
+    }
+    if (mode.endsWith("revoked")) git.planned = revoke;
+    if (mode === "policy") git.planned = () => h.setSetting({ changedAt: iso(T0) });
+    await h.sweep();
+    expect(plans).toHaveLength(mode === "denied" || mode === "replay" ? 0 : 1);
+    expect(pushes).toHaveLength(mode === "granted" ? 1 : 0);
+    expect(h.prs.get(11)!.head).toBe(mode === "granted" ? pushes[0]!.commit : HEAD_A);
+    expect(h.merges()).toHaveLength(0);
+  } finally {
+    resetTeamStoreForTests();
+    process.env.LLV_STATE_DIR = sandbox;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a second conflicting base retains the first mechanical receipt through one reviewed landing", async () => {
+  const { h, git, pushes } = behindQueue(1, { mergeBase: "0".repeat(40) });
+  h.enableIntegration();
+  await h.sweep();
+  const tip = pushes[0]!.commit;
+  h.setBase(MAIN_2); h.setMergeBase(MAIN_1); git.conflict = true;
+  Object.assign(h.prs.get(11)!, { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" });
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.pipeline("queued-0")).toMatchObject({ baseRef: tip, cursor: { stageId: "integration-resolve" },
+    merge: { updates: [{ commit: tip, head: tip, base: MAIN_1 }], integration: { expectedRemoteHead: tip, desiredBase: MAIN_2 } } });
+  expect(h.merges()).toHaveLength(0);
+  completeIntegration(h, "queued-0", HEAD_B);
+  h.merge("queued-0")!.reviewedHead = HEAD_B;
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B, branch: "topic-0" }));
+  h.setMergeBase(MAIN_2);
+  await h.run(8 * MERGE_POLL_MS);
+  expect(h.merges().map(args => args.at(-1))).toEqual([HEAD_B]);
+  expect(h.merge("queued-0")!.state).toBe("merged");
+  expect(h.ports.loadPipelines()).toHaveLength(1);
+  expect(pushes).toHaveLength(1);
+});
+
+test("a stacked PR waits for the current predecessor and ignores its superseded history after landing", async () => {
+  const parent = finished(), child = finished();
+  child.id = "dependent"; child.delivery!.ownerId = child.id;
+  Object.assign(child.delivery!.target, { pr: 12, branch: "refs/heads/stack" });
+  const h = harness({ lanes: [parent, child], prs: [openPr(11, { branch: "topic" }), openPr(12, { base: "topic", branch: "stack" })] });
+  h.enableIntegration();
+  await h.sweep();
+  const next = structuredClone(h.pipeline(parent.id));
+  next.id = "replacement"; next.delivery!.ownerId = next.id; next.delivery!.epoch++;
+  next.merge!.state = "blocked";
+  h.add(next);
+  await h.run(4 * MERGE_POLL_MS);
+  expect(h.merge(parent.id)!.state).toBe("cancelled");
+  expect(h.merge(child.id)!.reason).toContain("predecessor PR #11");
+  expect(h.merges()).toHaveLength(0);
+  Object.assign(h.merge(next.id)!, { state: "merged", mergedHead: HEAD_A, mergedAt: iso(h.now()), by: "auto-merge" });
+  h.prs.get(11)!.state = "MERGED";
+  await h.run(8 * MERGE_POLL_MS);
+  expect(h.merge(child.id)!.state).toBe("merged");
+  expect(h.merges().map(args => args[2])).toEqual(["12"]);
+  expect(h.merge(parent.id)!.state).toBe("cancelled");
+});
+
+test.each(["moved", "expired", "both"])("unused integration retry recovers once across restart when %s", async mode => {
+  await mergeOwnerRestart("unused integration retry recovers once across restart when " + mode, async () => {
+    const h = harness({ lanes: [finished()], prs: [{ ...conflicting(), branch: "topic" }] });
+    const store = await storedIntegration(h, true);
+    await h.sweep();
+    expect(store.current().merge!.state).toBe("blocked");
+    expect(store.probes()).toBe(1);
+    return h;
+  }, async h => {
+    const store = await storedIntegration(h, true);
+    const original = store.current().merge!, prior = original.refresh!;
+    const base = mode === "expired" ? MAIN_1 : MAIN_2;
+    h.setBase(base);
+    h.advance(mode === "moved" ? MERGE_POLL_MS : 3_601_000);
+    expect((await store.retry()).error).toBeUndefined();
+    await h.sweep();
+    expect(store.probes()).toBe(1);
+    expect(store.current().merge).toMatchObject({ state: "blocked", refresh: prior, integration: { cycles: 0 } });
+    expect(store.current().adoptedCreationRequests ?? []).toEqual([]);
+    h.advance(MERGE_POLL_MS);
+    expect((await store.retry()).error).toBeUndefined();
+    await h.sweep();
+    const active = store.current(), reservation = active.merge!.refresh!, item = active.merge!.integration!;
+    expect(store.probes()).toBe(2);
+    expect(active).toMatchObject({ id: "finished", state: "provisioning", cursor: { stageId: "integration-resolve" },
+      merge: { integration: { cycles: 1, desiredBase: base, reservationKey: prior.key }, refresh: { base, head: HEAD_A } } });
+    expect(reservation.key === prior.key).toBe(base === MAIN_1);
+    expect(active.adoptedCreationRequests).toEqual([{ key: reservation.key, digest: reservation.digest }]);
+    expect(Date.parse(item.batch.deadline)).toBeGreaterThan(h.now());
+    expect(Date.parse(item.batch.deadline)).toBeLessThanOrEqual(h.now() + 3_600_000);
+    expect(h.merges()).toHaveLength(0);
+    await landStoredIntegration(h, store, prior.key);
+  });
+}, 60_000);
+
+test("expiry cannot release an unsettled peer's batch effect", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  const stopped = store.current(), peer = structuredClone(stopped);
+  peer.id = "peer";
+  peer.delivery!.ownerId = peer.id;
+  Object.assign(peer.delivery!.target, { branch: "refs/heads/peer", pr: 12 });
+  Object.assign(peer.merge!, { prNumber: 12, state: "merging", effectUncertain: true });
+  delete peer.merge!.refresh;
+  delete peer.merge!.integration;
+  const batch = stopped.merge!.integration!.batch;
+  batch.items.push(peer.id);
+  store.savePipelines([stopped, peer]);
+  h.advance(3_601_000);
+  h.prs.set(12, openPr(12, { branch: "peer" }));
+  expect((await store.retry()).error).toBeUndefined();
+  await h.sweep();
+  const current = h.ports.loadPipelines().find(p => p.id === stopped.id)!;
+  expect(current.delivery!.active).toBe(false);
+  expect(current.merge!.integration).toMatchObject({ cycles: 0, batch });
   expect(h.merges()).toHaveLength(0);
 });

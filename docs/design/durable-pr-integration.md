@@ -20,6 +20,20 @@ the forge and saves the branch before admission. A retry of an unstarted
 integration returns to that admission path. Landing still requires review
 of the integrated head.
 
+On explicit retry, the runner confirms the open PR, head and base branch.
+If the tip moved, the delivery transaction can replace an unused reservation
+after checking the prior receipt, publication state and owner. It keeps the
+first reservation key and any earlier receipts. An expired batch can restart
+with one item after earlier items and pending writes have settled. A failed
+remote probe leaves the old tuple intact.
+
+A clean base update can reach the PR just before another base conflicts.
+The resolver uses the acknowledged commit as its starting point. The
+checkout verifies ownership, the exact remote tip and fast-forward ancestry
+before advancing the worktree. Planning and pushing a base update, including
+a replay, require current workspace access and the original policy revision.
+A stacked PR follows the delivery successor for its predecessor's outcome.
+
 Each repository admits one resolver at a time. Review and provider waits can
 release that slot. At dispatch, a queued fix without an attempt consumes
 no capacity. The pipeline mutation lease serializes the first attempts.
@@ -54,8 +68,9 @@ the startup owner saves a consistent SQLite snapshot including committed WAL
 pages in `state.sqlite.pre-format-six` beside the database. The writer lock
 covers creation with `VACUUM INTO`, integrity and marker checks, file and
 directory sync, and publication. A snapshot sharing the source inode or
-requiring a separate journal is refused. When the pipeline initializer
-needs schema repair, it commits the repair and promotion together.
+requiring a separate journal is refused. The startup owner commits schema
+repair and promotion together even when another collection opens first.
+This keeps a new collection from invalidating the snapshot before promotion.
 
 A retry discards unpublished partial files. Before reusing a published
 snapshot, it compares table definitions and streams all stored fields of
@@ -65,8 +80,9 @@ attempting another migration.
 
 A strict format-five reader must stop at the format-six markers. The
 database also refuses cascading deletion of those markers and aborts
-the older schema installer when it tries to seed the evidence clock
-after replacing archive-aware references with active-only references.
+the older schema installer when it tries to seed the evidence clock,
+including when it reuses reference tables by name. The current installer
+removes and reinstates that guard inside the schema transaction.
 A lease trigger also stops a strict client that opened five before the
 upgrade. New pipeline writers mark their leases explicitly. For unmarked
 leases the trigger accepts only the `synchronous=NORMAL` lease protocol

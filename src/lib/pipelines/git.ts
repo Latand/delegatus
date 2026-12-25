@@ -372,8 +372,14 @@ export async function planPipelineCheckout(pipeline: Pipeline, exec: ProvisionEx
     && owner.delivery?.target.remote === pipeline.delivery?.target.remote
     && deliveryOwnerError(pipeline, owner) === null;
   const integration = pipeline.merge?.integration;
-  const preparedIntegration = Boolean(integration?.integratedHead && pipeline.cursor?.stageId === "integration-review"
-    && integration.integratedHead === integration.expectedRemoteHead && integration.expectedRemoteHead === pipeline.baseRef
+  // A second base can conflict before the first mechanical update has
+  // reached the checkout. Its acknowledged remote commit is still the pin,
+  // even though the next integrated tree has yet to be resolved.
+  const priorUpdate = pipeline.cursor?.stageId === "integration-resolve" && integration?.integratedHead === null
+    && pipeline.merge?.refresh?.head === pipeline.baseRef && pipeline.merge.updates.some(update =>
+      update.commit === pipeline.baseRef && update.head === update.commit && update.base && update.base !== integration.desiredBase);
+  const preparedIntegration = Boolean(integration && (priorUpdate || pipeline.cursor?.stageId === "integration-review"
+    && integration.integratedHead === integration.expectedRemoteHead) && integration.expectedRemoteHead === pipeline.baseRef
     && integration.ownerEpoch === pipeline.delivery?.epoch && pipeline.baseRefPinned);
   if (preparedIntegration && !sameOwner) return { ok: false, error: "mechanical integration delivery ownership changed" };
   const operation = sameOwner ? owner?.delivery?.operation : undefined;
@@ -430,6 +436,8 @@ export async function planPipelineCheckout(pipeline: Pipeline, exec: ProvisionEx
       if (localSha) {
         const localContainsRemote = await exec("git", ["merge-base", "--is-ancestor", remoteSha, localSha], pipeline.repoDir, signal);
         const remoteContainsLocal = await exec("git", ["merge-base", "--is-ancestor", localSha, remoteSha], pipeline.repoDir, signal);
+        if (preparedIntegration && remoteContainsLocal.code !== 0)
+          return { ok: false, error: "mechanical integration cannot fast-forward the local checkout" };
         if (resumesLocal && !holdsInitialPin && localContainsRemote.code !== 0 && remoteContainsLocal.code !== 0) {
           return { ok: false, error: `delivery branch ${branch} has divergent local and remote commits; merge or choose the preserved tip before starting the lane` };
         }
@@ -552,6 +560,11 @@ export async function ensurePipelineCheckout(pipeline: Pipeline, plan: PipelineC
       const latest = await exec("git", ["ls-remote", "--heads", remote, branch], pipeline.repoDir, signal);
       if (latest.code !== 0 || latest.stdout.trim().split(/\s+/)[0] !== expectedHead)
         return { ok: false, error: "integration delivery head changed before fast-forward" };
+      await custody?.verify();
+      const owner = pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true });
+      if (deliveryOwnerError(pipeline, owner) || owner?.worktreeDir !== pipeline.worktreeDir
+        || owner.repoDir !== pipeline.repoDir || owner.delivery?.target.remote !== remote)
+        return { ok: false, error: "integration delivery ownership changed before fast-forward" };
     }
     const merged = await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", expectedHead], pipeline.worktreeDir, signal);
     if (merged.code !== 0) return failure("fast-forwarding the delivery branch before production", merged);

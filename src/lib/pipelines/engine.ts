@@ -4,8 +4,8 @@ import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDel
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { integrationAuthorityRefusal } from "./integrationAuthority";
-import { admitIntegration, creationRequestDigest, integrationAttempt, integrationScope, integrationRequirementRevision, renewIntegrationDecision, INTEGRATION_STAGES, INTEGRATION_REPAIR_LIMIT } from "./integration";
-import { holdsRepositoryResolverCapacity, integrationStages, isRepositoryResolver } from "@/lib/forge/autoRefresh";
+import { INTEGRATION_SESSION_MS, admitIntegration, creationRequestDigest, integrationAttempt, integrationScope, integrationRequirementRevision, renewIntegrationDecision, INTEGRATION_STAGES, INTEGRATION_REPAIR_LIMIT } from "./integration";
+import { holdsRepositoryResolverCapacity, integrationStages, isRepositoryResolver, refreshReservation } from "@/lib/forge/autoRefresh";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -20627,13 +20627,29 @@ function graphEditBriefer(actor: PauseResumeActor | null, pipeline: Pipeline, po
 
 /** Reopen the existing outcome through the same delivery CAS and stage engine.
  * No creation request, user pipeline, alternate host or report channel is made. */
-export async function startPipelineIntegration(expected: Pipeline, ports: PipelinePorts = defaultPipelinePorts()): Promise<{ pipeline?: Pipeline; error?: string }> {
+export async function startPipelineIntegration(expected: Pipeline, ports: PipelinePorts = defaultPipelinePorts(), retryBase?: string): Promise<{ pipeline?: Pipeline; error?: string }> {
   if (expected.workspace && !workspacePrincipalAllows(expected.workspace, expected.project)) return { error: "integration workspace access denied" };
   const reservation = expected.merge?.refresh;
   const source = reservation?.baseBranch;
   if (!source || source.trim() !== source || pipelineBaseBranchError(source)
     || source === expected.delivery?.target.branch.replace(/^refs\/heads\//, "")) return { error: "integration base branch is unconfirmed" };
-  const normalized = normalizeStages(integrationStages(expected), ports.roleLookup, undefined, 1, expected.project);
+  // Build stages against the proposed tuple. Its replacement, receipt and
+  // owner claim commit together only after the remote and old tuple agree.
+  const proposal = structuredClone(expected);
+  if (retryBase) {
+    const merge = proposal.merge!, item = merge.integration;
+    if (!item || reservation.attempt >= merge.attempts || !/^[0-9a-f]{40}$/i.test(retryBase)
+      || item.desiredBase !== reservation.base || item.ownerEpoch !== expected.delivery?.epoch
+      || item.scope !== integrationScope(expected) || item.requirementRevision !== integrationRequirementRevision(expected)
+      || item.decisionRevision !== merge.policyChangedAt)
+      return { error: "integration retry reservation or authority changed" };
+    if (retryBase !== reservation.base) {
+      merge.refresh = refreshReservation(proposal, retryBase, item.expectedRemoteHead, unixMs(ports.now()), source);
+      item.desiredBase = retryBase;
+      item.integratedHead = null;
+    } else merge.refresh!.attempt = merge.attempts;
+  }
+  const normalized = normalizeStages(integrationStages(proposal), ports.roleLookup, undefined, 1, expected.project);
   if (!normalized.stages) return { error: normalized.error ?? "integration stages could not be normalized" };
   const remote = expected.delivery?.target;
   if (!remote?.remote || !remote.branch) return { error: "integration needs an owned remote branch" };
@@ -20666,6 +20682,32 @@ export async function startPipelineIntegration(expected: Pipeline, ports: Pipeli
         || receipt.refreshOf.base !== current.merge.refresh.base) return { error: "legacy reservation receipt conflicts with integration ownership" };
       return { pipeline: receipt };
     }
+    if (retryBase) {
+      const merge = current.merge, item = merge.integration;
+      if (receipt || !item || item.binding || item.publicationId || item.reviewedHead || merge.effectUncertain
+        || merge.updates.some(update => update.head === null) || current.delivery.operation && current.delivery.operation.state !== "settled"
+        || merge.refresh!.pipelineId || merge.attempts !== expected.merge!.attempts || merge.refresh!.attempt !== reservation.attempt
+        || JSON.stringify(item) !== JSON.stringify(expected.merge!.integration))
+        return { error: "integration retry waits for the prior reservation or effect to settle" };
+      const replacement = proposal.merge!.refresh!;
+      if (replacement.key !== reservation.key && tx.pipelineLookup({ requestKey: replacement.key }))
+        return { error: "integration retry has an existing receipt for the new base" };
+      const now = unixMs(ports.now());
+      if (Date.parse(item.batch.deadline) <= now) {
+        for (const id of item.batch.items) {
+          if (id === current.id) continue;
+          const peer = tx.get(id);
+          if (peer && (holdsRepositoryResolverCapacity(peer) || peer.merge?.effectUncertain || peer.merge?.state === "merging"
+            || peer.merge?.updates.some(update => update.head === null)
+            || peer.delivery?.operation && peer.delivery.operation.state !== "settled"))
+            return { error: "integration retry waits for a live batch item" };
+        }
+        item.batch = { owner: current.id, items: [current.id], cursor: 0, deadline: new Date(now + INTEGRATION_SESSION_MS).toISOString() };
+      }
+      merge.refresh = replacement;
+      item.desiredBase = retryBase;
+      item.integratedHead = proposal.merge!.integration!.integratedHead;
+    }
     const adoptedKey = current.merge.refresh.key, adoptedDigest = current.merge.refresh.digest;
     const previousDigest = creationRequestDigest(current, adoptedKey);
     if (previousDigest !== undefined && previousDigest !== adoptedDigest)
@@ -20688,7 +20730,7 @@ export async function startPipelineIntegration(expected: Pipeline, ports: Pipeli
         pullRequestMatches: (candidate, repository, number) => pipelineHasPullRequest(candidate as Pipeline, repository, number),
       } : {}),
     })) return { error: "integration waits for unfinished branch or PR work" };
-    const refused = admitIntegration(current, expected, normalized.stages!, ports.now());
+    const refused = admitIntegration(current, proposal, normalized.stages!, ports.now());
     if (refused) return { error: refused };
     deliveryJournal(current, "claim", "integration resumed the original outcome at a new delivery epoch", null);
     tx.put(current);

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { initializeStateCollections, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { pipelineEvidenceIndexReady } from "@/lib/state/pipelineEvidenceIndex";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { buildPipeline, loadPipelines, loadArchivedPipelines, pipelineDeliveryLookup, pipelineStateCollectionSeeds } from "./store";
 
@@ -396,7 +397,13 @@ test("six rejects legacy schema replacement and cascading collection deletion in
       db.exec("DROP TABLE pipeline_ref_inputs; CREATE TABLE pipeline_ref_inputs(row_key TEXT PRIMARY KEY, value_json BLOB NOT NULL)");
       expect(() => db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)")).toThrow("unsupported pipelines SQLite schema: 6");
     } finally { db.exec("ROLLBACK"); }
-    db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)");
+    // The released installer reuses the reference table and seeds the
+    // clock before replacing its three triggers in the same transaction.
+    expect(() => db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)")).toThrow("unsupported pipelines SQLite schema: 6");
+    db.exec("DROP TRIGGER pipeline_evidence_insert");
+    initializeStateCollections(filename, pipelineStateCollectionSeeds());
+    expect(pipelineEvidenceIndexReady(db)).toBe(true);
+    expect(() => db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)")).toThrow("unsupported pipelines SQLite schema: 6");
   } finally { db.close(); }
   expect(snapshot(root)).toEqual(before);
 }));
@@ -468,3 +475,30 @@ test.each([
     expect(db.query("SELECT 1 FROM sqlite_master WHERE name='pipeline_repository_resolver_capacity'").get()).toBeNull();
   } finally { db.close(); }
 }));
+
+test.each(["repair", "ready"])("flows first completes the retained upgrade across separate starts with %s schema", async mode => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  const before = snapshot(root);
+  if (mode === "repair") {
+    const db = new Database(filename);
+    try { db.exec("DROP TRIGGER pipeline_require_six_installer"); } finally { db.close(); }
+  }
+  const start = (source: string) => {
+    const child = spawnSync(process.execPath, ["-e", source], { encoding: "utf8", timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+  };
+  start('import {loadFlows} from "./src/lib/flows/store"; loadFlows()');
+  for (let i = 0; i < 2; i++) {
+    start('import {initializeHotStateStoresAtStartup} from "./src/lib/viewerInstrumentation"; await initializeHotStateStoresAtStartup()');
+    const after = snapshot(root);
+    expect(after.markers.filter(m => m.collection.startsWith("pipelines")).map(m => m.schema_version)).toEqual([6, 6]);
+    expect(after.markers).toContainEqual({ collection: "flows", schema_version: 3 });
+    expect(after.rows).toEqual(expect.arrayContaining(before.rows));
+    expect(after.receipts).toEqual(before.receipts);
+  }
+  const restored = path.join(root, "restore");
+  fs.mkdirSync(restored);
+  fs.copyFileSync(filename + ".pre-format-six", path.join(restored, "state.sqlite"));
+  expect(snapshot(restored)).toEqual(before);
+}), 60_000);

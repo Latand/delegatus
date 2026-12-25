@@ -14,7 +14,7 @@ async function finishCurrent(box: Box) {
   const a = p.runs.find(r => r.stageId === id)!.attempts.at(-1)!;
   expect(a.state, p.stateDetail ?? "").toBe("running");
   const answer = await reportStageCompletion({ verdict: "pass", summary: "Fixture checks passed" },
-    { kind: "agent", role: id.includes("review") ? "reviewer" : "builder", conversationId: a.conversationId! }, h.ports);
+    { kind: "agent", role: id.includes("review") ? "reviewer" : id === "integration-resolve" ? "merger" : "builder", conversationId: a.conversationId! }, h.ports);
   expect(answer.error).toBeUndefined();
   const ended = finishReported(h, a.agentPath!, "pass", "Fixture checks passed");
   for (let n = 0; n < 16; n++) {
@@ -30,11 +30,11 @@ async function finishCurrent(box: Box) {
   }
 }
 
-const boundaries = ["clean", "dirty", "ignored", "remote-moved", "revoked", "remote-moved-during-read", "revoked-during-read"] as const;
+const boundaries = ["clean", "conflict", "divergent", "dirty", "ignored", "remote-moved", "revoked", "remote-moved-during-read", "revoked-during-read"] as const;
 for (const boundary of boundaries) {
-  test(`mechanical integration starts directly at review and preserves ${boundary} boundary`, async () => {
+  test(`mechanical integration preserves ${boundary} boundary`, async () => {
     let sequence = 0;
-    const ids = spyOn(crypto, "randomUUID").mockImplementation(() => `9400000${boundaries.indexOf(boundary) + 2}-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`);
+    const ids = spyOn(crypto, "randomUUID").mockImplementation(() => `940000${String(boundaries.indexOf(boundary) + 2).padStart(2, "0")}-0000-4000-8000-${(++sequence).toString(16).padStart(12, "0")}`);
     const box = await realWorktreeLane("mechanical-integration", [
       { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: "review" },
       { id: "review", kind: "run", role: { roleId: "reviewer" }, prompt: "Review", next: null,
@@ -64,15 +64,25 @@ for (const boundary of boundaries) {
       if (!("merge" in admission)) throw new Error(admission.reason);
       p.merge = admission.merge; p.merge.state = "refreshing";
       p.merge.updates = [{ requestedAt: at, head: planned.commit, commit: planned.commit, base }];
-      p.merge.refresh = refreshReservation(p, base, featureHead, Date.parse(at), "main");
+      const resolving = boundary === "conflict" || boundary === "divergent" || boundary === "dirty" || boundary === "ignored";
+      if (resolving) {
+        fs.writeFileSync(path.join(repo, "feature.ts"), "export const upstream = true;\n");
+        await git(repo, "add", "feature.ts"); await git(repo, "commit", "-m", "Conflicting base"); await git(repo, "push", "origin", "main");
+        const nextBase = await git(repo, "rev-parse", "HEAD");
+        expect((await planBaseUpdate({ repoDir: repo, remote: "origin", head: planned.commit, base: nextBase, at }, h.ports.exec)).kind).toBe("conflict");
+        p.merge.chain.push(planned.commit);
+        p.merge.refresh = refreshReservation(p, nextBase, planned.commit, Date.parse(at), "main");
+      } else p.merge.refresh = refreshReservation(p, base, featureHead, Date.parse(at), "main");
       p.merge.integration = integrationRecord(p, at);
       p.merge.integration.expectedRemoteHead = planned.commit;
-      p.merge.integration.integratedHead = planned.commit;
+      p.merge.integration.integratedHead = resolving ? null : planned.commit;
       savePipelines([p]);
       const spawnedBefore = h.spawnInputs.length;
       expect((await startPipelineIntegration(p, h.ports)).error).toBeUndefined();
-      expect(current(box).cursor?.stageId).toBe("integration-review");
+      expect(current(box).cursor?.stageId).toBe(resolving ? "integration-resolve" : "integration-review");
       expect(mergeEligible(current(box))).toBe(false);
+      if (boundary === "divergent") await git(worktree, "commit", "--allow-empty", "-m", "Private local work");
+      const local = await git(worktree, "rev-parse", "HEAD");
       if (boundary === "dirty") fs.writeFileSync(path.join(worktree, "feature.ts"), "operator draft\n");
       if (boundary === "ignored") {
         const exclude = await git(worktree, "rev-parse", "--git-path", "info/exclude");
@@ -102,7 +112,22 @@ for (const boundary of boundaries) {
         };
       }
       await tickPipelines([], h.ports); await tickPipelines([], h.ports);
-      if (boundary === "clean") {
+      if (boundary === "conflict") {
+        expect(await git(worktree, "rev-parse", "HEAD")).toBe(planned.commit);
+        expect(h.spawnInputs.slice(spawnedBefore).map(input => input.membership.slot)).toEqual(["integration-resolve:1"]);
+        const result = await h.ports.exec("git", ["merge", "--no-edit", "origin/main"], worktree);
+        expect(result.code).toBe(1);
+        fs.writeFileSync(path.join(worktree, "feature.ts"), "export const feature = true;\nexport const upstream = true;\n");
+        await git(worktree, "add", "feature.ts"); await git(worktree, "commit", "-m", "Resolve both exports");
+        const resolved = await git(worktree, "rev-parse", "HEAD");
+        await finishCurrent(box);
+        expect(current(box).cursor?.stageId).toBe("integration-review");
+        expect(mergeEligible(current(box))).toBe(false);
+        await finishCurrent(box);
+        expect(mergeEligible(current(box))).toBe(true);
+        expect(current(box).merge!.integration!.reviewedHead).toBe(resolved);
+        expect(await git(repo, "ls-remote", box.origin, p.delivery!.target.branch)).toContain(resolved);
+      } else if (boundary === "clean") {
         expect(await git(worktree, "rev-parse", "HEAD")).toBe(planned.commit);
         expect(fs.readFileSync(path.join(worktree, "base-config.json"), "utf8")).toBe('{"contract":"object-result"}\n');
         expect(h.spawnInputs.slice(spawnedBefore).map(input => input.membership.slot)).toEqual(["integration-review:1"]);
@@ -113,7 +138,7 @@ for (const boundary of boundaries) {
         expect(current(box).merge!.integration!.reviewedHead).toBe(planned.commit);
       } else {
         expect(h.spawnInputs.length).toBe(spawnedBefore);
-        expect(await git(worktree, "rev-parse", "HEAD")).toBe(featureHead);
+        expect(await git(worktree, "rev-parse", "HEAD")).toBe(local);
         if (boundary === "dirty") expect(fs.readFileSync(path.join(worktree, "feature.ts"), "utf8")).toBe("operator draft\n");
         if (boundary === "ignored") expect(fs.readFileSync(path.join(worktree, "base-config.json"), "utf8")).toBe("operator scratch\n");
       }
