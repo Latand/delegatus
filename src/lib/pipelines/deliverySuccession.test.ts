@@ -241,6 +241,9 @@ test.each(["pause", "owner epoch", "passed head"] as const)("takeover revalidate
       stages: stages as never }, f.h.ports);
     expect(created.error).toBeUndefined();
     const id = created.pipeline!.id;
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    expect(findPipelineRecord(id)!.state).toBe("running");
     const lock = path.join(f.root, "interrupted-publisher.lock"); fs.writeFileSync(lock, "");
     const stat = fs.statSync(lock);
     owner.delivery!.operation = { id: "interrupted-publisher", epoch: 1, sha: owner.lastPassedCommit, state: "running",
@@ -269,4 +272,129 @@ test.each(["pause", "owner epoch", "passed head"] as const)("takeover revalidate
     expect(refused.state).toBe(changed === "pause" ? "paused" : "needs_decision");
     if (changed === "pause") expect(refused.stateDetail).toContain("paused");
   } finally { release(); await settlement; f.close(); }
+});
+
+test.each(["pass", "skip", "publish", "provisioning"] as const)(
+  "a replacement lane preserves the PR branch through its opening read (%s)", async mode => {
+    pinIds("opening-" + mode);
+    const f = await fixture();
+    try {
+      const owner = loadPipelines()[0]!;
+      const branch = owner.delivery!.target.branch;
+      const base = owner.lastPassedCommit;
+      const ports = f.h.ports;
+      const successor = await createPipelineFromRequest({
+        repoDir: f.repo, baseRef: base, task: "Inspect before changing the branch",
+        stages: [{ id: "inspect", kind: "run", role: { roleId: "reviewer" }, access: "read-only", prompt: "Plan", next: "build" }, ...stages] as never,
+        delivery: { branch, remote: "origin" },
+      }, ports);
+      expect(successor.error).toBeUndefined();
+      const id = successor.pipeline!.id;
+      const take = () => rawPatchPipeline(id, { action: "takeover", expectedOwner: owner.id, expectedEpoch: 1,
+        reason: "Continue the original work" }, ports);
+      if (mode === "provisioning") {
+        expect(findPipelineRecord(id)?.state).toBe("provisioning");
+        expect((await take()).status).toBe(409);
+        expect(findPipelineRecord(id)?.remoteAction).toBeUndefined();
+        return;
+      }
+      await tickPipelines([], ports);
+      await tickPipelines([], ports);
+      expect((await take()).error).toBeUndefined();
+      await settlePendingRemoteActions(ports);
+      const read = () => findPipelineRecord(id)!;
+      expect(read().delivery?.ownerId).toBe(id);
+      if (mode === "publish") {
+        expect((await rawPatchPipeline(id, { action: "publish" }, ports)).status).toBe(409);
+        expect(read().delivery?.operation).toBeUndefined();
+        return;
+      }
+      if (mode === "skip") {
+        await withPipelineMutation(async (rows, persist) => {
+          const lane = rows.find(row => row.id === id)!;
+          lane.state = "needs_decision";
+          lane.runs[0]!.attempts[0]!.state = "failed";
+          await persist();
+        });
+        expect((await rawPatchPipeline(id, { action: "skip-stage" }, ports)).error).toBeUndefined();
+        await settlePendingRemoteActions(ports);
+      } else await f.finish(2);
+      await tickPipelines([], ports);
+      expect(read().cursor?.stageId, read().stateDetail ?? "").toBe("build");
+      expect(await f.git(f.remote, "for-each-ref", "--format=%(objectname)", branch)).toBe("");
+      const written = await f.commit("implement reviewed plan");
+      await f.finish(3);
+      expect(await f.git(f.remote, "rev-parse", branch)).toBe(written);
+    } finally { f.close(); }
+  });
+
+test.each(["publish", "takeover", "stale"] as const)("an unpublished final pass can recover through its current owner (%s)", async mode => {
+  pinIds("owner-recovery-" + mode);
+  const f = await fixture();
+  try {
+    const owner = loadPipelines()[0]!;
+    const ports = f.h.ports;
+    const sha = await f.commit("completed output");
+    const lane = findPipelineRecord(owner.id)!;
+    const delivery = lane.delivery!;
+    lane.stages[0]!.next = null;
+    lane.state = "completed";
+    lane.closedAt = CLOCK;
+    lane.cursor = null;
+    lane.lastPassedCommit = sha;
+    lane.publishedCommit = null;
+    Object.assign(lane.runs[0]!.attempts[0]!, { state: "passed", verdict: { status: "pass" }, completedAt: CLOCK });
+    delivery.active = false;
+    delivery.publish = "disabled";
+    savePipelines([lane]);
+    if (mode === "stale") {
+      const newer = await createPipelineFromRequest({ task: "Own the branch", repoDir: f.repo, baseRef: sha,
+        delivery: { branch: delivery.target.branch, remote: "origin" }, stages: stages as never }, ports);
+      expect(newer.error).toBeUndefined();
+      expect((await rawPatchPipeline(lane.id, { action: "publish" }, ports)).status).toBe(409);
+      expect(findPipelineRecord(lane.id)?.state).toBe("completed");
+      return;
+    }
+    const result = await rawPatchPipeline(lane.id, mode === "publish" ? { action: "publish" }
+      : { action: "takeover", expectedOwner: lane.id, expectedEpoch: delivery.epoch, reason: "Reconcile missing publication" }, ports);
+    expect(result.error).toBeUndefined();
+    await settlePendingRemoteActions(ports);
+    for (let i = 0; i < 3; i++) await tickPipelines([], ports);
+    expect(findPipelineRecord(lane.id)).toMatchObject({ state: "completed", publishedCommit: sha });
+    expect(await f.git(f.remote, "rev-parse", delivery.target.branch)).toBe(sha);
+  } finally { f.close(); }
+});
+
+test("delivery recovery accepts a report from the same running attempt while a second claim settles", async () => {
+  pinIds("report-during-claim");
+  const f = await fixture();
+  try {
+    const prior = loadPipelines()[0]!;
+    const ports = f.h.ports;
+    const created = await createPipelineFromRequest({ task: "Complete existing work", repoDir: f.repo,
+      baseRef: prior.lastPassedCommit, stages: stages as never,
+      delivery: { branch: prior.delivery!.target.branch, remote: "origin" } }, ports);
+    const id = created.pipeline!.id;
+    const read = () => findPipelineRecord(id)!;
+    await tickPipelines([], ports);
+    await tickPipelines([], ports);
+    for (const epoch of [2, 1]) {
+      const result = await rawPatchPipeline(id, { action: "takeover", expectedOwner: prior.id,
+        expectedEpoch: epoch, reason: "Verify ownership" }, ports);
+      expect(result.error).toBeUndefined();
+      if (epoch === 1) {
+        const { reportStageCompletion } = await import("./engine");
+        const actor = read().runs[0]!.attempts[0]!;
+        await f.commit("delivery ready");
+        const reported = await reportStageCompletion({ verdict: "pass", summary: "Ready for review" },
+          { kind: "agent", role: "builder", conversationId: actor.conversationId! }, ports);
+        expect(reported.error).toBeUndefined();
+      }
+      await settlePendingRemoteActions(ports);
+      if (epoch === 2) expect(read().state).toBe("needs_decision");
+    }
+    expect(read().remoteAction?.error).toBeUndefined();
+    expect(read()).toMatchObject({ state: "running", stateDetail: null, delivery: { ownerId: id } });
+    expect(read().runs[0]!.attempts[0]!.report?.verdict.status).toBe("pass");
+  } finally { f.close(); }
 });

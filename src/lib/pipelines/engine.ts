@@ -219,7 +219,7 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -6909,6 +6909,28 @@ async function handlePullRequestRefusal(pipeline: Pipeline, attempt: PipelineSta
   await settleSummaryRewrite(pipeline, attempt, ports, persist);
 }
 
+// A successor can inspect main before writing any work for a different PR
+// branch. Its first read cannot establish a publication for that branch.
+function untouchedPrBase(pipeline: Pipeline, sha: string) {
+  const d = pipeline.delivery;
+  return d?.disposition === "owner" && !!d.target.remote && d.target.branch !== "refs/heads/" + pipeline.branch
+    && !pipeline.publishedCommit && sha === pipeline.baseRef && sha === pipeline.lastPassedCommit;
+}
+
+function localOpeningRead(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt) {
+  if (stage.kind !== "run" || attempt.effectiveRole.access !== "read-only" || attemptStage(stage, attempt).outputs?.length
+    || !untouchedPrBase(pipeline, pipeline.lastPassedCommit)) return false;
+  const delivery = pipeline.delivery!;
+  if (deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }))) return false;
+  const operation = delivery.operation;
+  if (operation?.state === "running") return false;
+  if (operation?.state === "pending") {
+    if (operation.sha !== pipeline.baseRef || operation.epoch !== delivery.epoch) return false;
+    delete delivery.operation;
+  }
+  return true;
+}
+
 async function retryTerminalStagePublication(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -6993,7 +7015,7 @@ async function retryTerminalStagePublication(
     await park(pipeline, detail);
     return;
   }
-  if (!publishesRemoteBranch(pipeline)) {
+  if (!publishesRemoteBranch(pipeline) || localOpeningRead(pipeline, stage, attempt)) {
     attempt.error = null;
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
@@ -8570,7 +8592,7 @@ async function commitPassedStage(
   }
   await retireAttemptGitBinding(pipeline, attempt.launchId);
   pipeline.lastPassedCommit = result.sha;
-  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput) {
+  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput || localOpeningRead(pipeline, stage, attempt)) {
     attempt.state = "passed";
     attempt.completedAt = ports.now();
     await advancePipeline(pipeline, stage, ports, attempt);
@@ -16662,16 +16684,20 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
 }
 
 /** Only the admitted stage, checkout and delivery epoch may consume a result. */
-function remoteActionFence(pipeline: Pipeline, acceptedSha?: string): string {
+function remoteActionFence(pipeline: Pipeline, acceptedSha?: string, takeover = false): string {
   const stage = currentStage(pipeline);
   const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
+  // Publication ownership may settle while the same worker files its report.
+  // An answer to a different decision, a new attempt or a changed verdict
+  // must still supersede the action.
+  const reporting = takeover && attempt?.state === "running" && (pipeline.state === "running" || parkedOnTakeover(pipeline));
   return crypto.createHash("sha256").update(JSON.stringify({
     state: pipeline.state, cursor: pipeline.cursor, stages: pipeline.stages,
     control: pipeline.controlGeneration,
     // A late needs_decision report can settle without changing attempt.state.
     // Recovery admitted for a transport park must not consume that verdict.
     attempt: attempt ? { n: attempt.n, launchId: attempt.launchId, conversationId: attempt.conversationId, state: attempt.state, flowId: attempt.flowId,
-      activatedBy: attempt.activatedBy, verdict: attempt.verdict, report: attempt.report, completedAt: attempt.completedAt,
+      activatedBy: attempt.activatedBy, verdict: attempt.verdict, report: reporting ? undefined : attempt.report, completedAt: attempt.completedAt,
       reviewHeadSha: attempt.reviewHeadSha, expectedReviewHeadSha: attempt.expectedReviewHeadSha } : null,
     reviewPending: pipeline.reviewPending,
     head: pipeline.lastPassedCommit, branch: pipeline.branch, worktree: pipeline.worktreeDir,
@@ -16697,7 +16723,7 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
   attempt.output = attempt.acceptedSkipSha ? `Skipped by ${attribution}; accepted commit ${sha}.` : sha !== previousHead
     ? `Skipped by ${attribution}; current head ${shortId(sha)} was accepted as its result.`
     : `Skipped by ${attribution}.`;
-  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha) {
+  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha && !localOpeningRead(pipeline, stage, attempt)) {
     pipeline.state = "running";
     pipeline.pausedState = null;
     setCursorState(pipeline, stage.id, "committing");
@@ -16753,7 +16779,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
       await withPipelineMutation(async (pipelines, persist) => {
         const current = pipelines.find((pipeline) => pipeline.id === preview.id);
         if (!current || current.remoteAction?.id !== action.id || current.remoteAction.state !== "pending") return;
-        const superseded = remoteActionFence(current, action.acceptedSha) !== action.fence;
+        const superseded = remoteActionFence(current, action.acceptedSha, action.action === "takeover") !== action.fence;
         current.remoteAction = { ...action, state: "settled", settledAt: ports.now(), error: detail };
         if (!superseded) current.stateDetail = detail;
         parkFailedTakeover(current, superseded);
@@ -16767,7 +16793,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
     const settlementFence = action.fence;
     const matches = (pipeline: Pipeline | null) => pipeline?.remoteAction?.id === action.id
       && pipeline.remoteAction.state === "pending" && pipeline.remoteAction.acceptedSha === action.acceptedSha
-      && remoteActionFence(pipeline, action.acceptedSha) === settlementFence;
+      && remoteActionFence(pipeline, action.acceptedSha, action.action === "takeover") === settlementFence;
     const budgetRefusal = (pipeline: Pipeline | null) => {
       if (!pipeline || (action.action !== "retry-stage" && action.action !== "skip-stage")) return null;
       const proactive = proactivePipelineExecutionError(pipeline, "prepare");
@@ -20626,6 +20652,7 @@ async function applyPipelinePatch(
       const pipeline = pipelines.find((item) => item.id === id);
       if (!pipeline) return { error: "pipeline not found", status: 404 };
       if (legacyAction(pipeline)) return STAGE_RETIREMENT;
+      if (provisioningOwnsDelivery(pipeline)) return { error: "Wait for checkout provisioning before taking over delivery", status: 409 };
       if (pipeline.remoteAction?.state === "pending") {
         const pending = pipeline.remoteAction;
         const sameActor = JSON.stringify(pending.actor) === JSON.stringify(actor);
@@ -20637,7 +20664,7 @@ async function applyPipelinePatch(
         return { pipeline };
       }
       pipeline.remoteAction = { id: crypto.randomUUID(), action: "takeover", state: "pending",
-        fence: remoteActionFence(pipeline), at: ports.now(), actor,
+        fence: remoteActionFence(pipeline, undefined, true), at: ports.now(), actor,
         takeover: { expectedOwner: req.expectedOwner!, expectedEpoch: req.expectedEpoch!, reason: req.reason! } };
       if (pipeline.stateDetail === null) pipeline.stateDetail = "delivery takeover accepted; remote reconciliation pending";
       if (pipeline.delivery) deliveryJournal(pipeline, "recovery", "takeover accepted; remote reconciliation pending", actor?.kind === "agent" ? actor.conversationId : null);
@@ -20718,6 +20745,17 @@ async function applyPipelinePatch(
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
+    if (pipeline.state === "completed" && pipeline.delivery && req.acceptedSha === undefined && !legacyAction(pipeline)
+      && !pipeline.publicationRetryGate?.after && !req.publicationRetryChallenge) {
+      const expected = remoteActionFence(pipeline);
+      const result = await takeoverPipelineDelivery(id, id, pipeline.delivery.epoch, "Recover an unpublished terminal pass",
+        actor?.kind === "agent" ? actor.conversationId : null, candidate => {
+          assertAuthority?.();
+          return candidate.state === "completed" && candidate.remoteAction?.state !== "pending" && remoteActionFence(candidate) === expected;
+        });
+      if (result.pipeline) requestPipelineTick();
+      return result;
+    }
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
     if (pipeline.publicationRetryGate?.after) {
@@ -20846,6 +20884,9 @@ async function applyPipelinePatch(
       if (current.delivery?.epoch !== pipeline.delivery?.epoch) return { error: "delivery changed before publication admission", status: 409 };
       if (current.delivery && !current.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
       if (current.state === "closed" || current.closedAt || current.hiddenAt) return { error: "a closed lane cannot publish", status: 409 };
+      if (untouchedPrBase(current, req.acceptedSha === undefined ? current.lastPassedCommit : accepted)) {
+        return { error: "The lane still holds its integration base. Publish after the first writer commits.", status: 409 };
+      }
       if ((moved || req.acceptedSha !== undefined) && (remoteActionFence(current) !== publicationFence || passedPublicationEvidence(current) !== publicationEvidence)) {
         return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
       }
@@ -21616,14 +21657,17 @@ async function applyPipelinePatch(
       }
       const elsewhere = pipelineTasksRunElsewhere(pipeline.taskIds, loadTasksForList());
       if (elsewhere) return elsewhere;
-      if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision" && pipeline.provisioningJob?.status === "parked") {
+      if (!attempt && !explicitReceiptRetry && pipeline.state === "needs_decision"
+        && (pipeline.provisioningJob?.status === "parked" || parkedOnTakeover(pipeline) && provisioningOwnsDelivery(pipeline))) {
         const job = pipeline.provisioningJob;
         pipeline.state = "provisioning";
         pipeline.pausedState = null;
         pipeline.stateDetail = PIPELINE_BASE_UNRESOLVED_DETAIL;
-        pipeline.provisioningJob = { ...job, status: "waiting", retryAt: undefined, cacheWaitSince: undefined, cacheMetadataRemainingMs: undefined, legacyWaitSince: undefined };
-        if (job.admittedAdd) delete pipeline.provisioningJob.admittedAdd?.previousWait;
-        else delete pipeline.provisioningWait;
+        if (job?.status === "parked") {
+          pipeline.provisioningJob = { ...job, status: "waiting", retryAt: undefined, cacheWaitSince: undefined, cacheMetadataRemainingMs: undefined, legacyWaitSince: undefined };
+          if (job.admittedAdd) delete pipeline.provisioningJob.admittedAdd?.previousWait;
+          else delete pipeline.provisioningWait;
+        }
         await persist();
         requestPipelineTick();
         return { pipeline };
