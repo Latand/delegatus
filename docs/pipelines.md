@@ -278,8 +278,12 @@ or the Opus attempt cannot run.
 
 During recovery the controller checks the refused attempt's launch, session
 and transcript while the refusal remains unanswered. It tracks the same stop
-across passes and waits for proof of exit before starting another agent in
-the checkout. If exit remains unconfirmed after ten minutes, the lane parks
+across passes. After a restart, an empty operation journal allows the controller
+to submit the same stop key again only for the original refusal, idle writer,
+revision and processes. Exit checks resume from a saved cursor while the
+registry evidence stays current. The controller checks again before reserving
+the successor and retires the old writer in that reservation so the old host
+cannot resume in the checkout. If exit remains unconfirmed after ten minutes, the lane parks
 with the stage, attempt and reason. Cleanup keeps checking that host. Once
 exit is confirmed, `retry-stage` can start a fresh attempt.
 

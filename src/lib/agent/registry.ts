@@ -303,7 +303,7 @@ export interface AgentRegistryEntry {
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
   structuredHostOperationId?: string | null;
-  /** Migration revoked this generation's writer. Its original custody stays
+  /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
   structuredWriterRetired?: true;
   updatedAt: string;
@@ -693,6 +693,9 @@ export interface SpawnRequest {
       Staged on the receipt; the durable edge commits at settlement. */
   supersedes?: ViewerConversationId | null;
   supersedesReason?: SupersedenceReason;
+  /** A refused stage must lose rehost rights in the same write that
+      reserves its replacement. The proof belongs to this admission only. */
+  retireStageWriter?: { launchId: string; sessionId: string; path: string; assertCurrent: () => void };
   expectedArtifactPath?: string | null;
   /** Atomic direct-child admission guard for agent-initiated Viewer spawns. */
   liveChildrenCap?: number;
@@ -10307,6 +10310,25 @@ export class AgentRegistry {
       /* A rejected launch persists exactly one terminal receipt: no lineage
          edge, no membership, no conversation record, no process (#393). */
       if (rejection) return { kind: "rejected", receipt: clone(receipt) };
+      if (input.retireStageWriter) {
+        const prior = input.retireStageWriter;
+        prior.assertCurrent();
+        const conversation = supersedes && file.conversations[supersedes];
+        const generation = conversation?.generations.at(-1);
+        const entry = file.entries[sessionKeyId({ engine: "codex", sessionId: prior.sessionId })];
+        if (!conversation || conversation.engine !== "codex" || conversation.supersededBy
+          || input.supersedesReason !== "stage-retry" || generation?.id !== prior.sessionId || generation.path !== prior.path
+          || !entry || entry.artifactPath !== prior.path || entry.structuredHostOperationId !== prior.launchId
+          || entry.pendingAction || entry.claimOwner || entry.host || (conversation.migration && !["committed", "rolled-back"].includes(conversation.migration.phase))
+          || conversationIdsResolvingTo(file, conversation.id).some(id =>
+            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length
+            || registryRowsMatching(file, "receipts", "conversationId", id).some(other =>
+              !["failed", "completed", "conflicted"].includes(other.state)))) {
+          throw new Error("refused stage host ownership changed before successor reservation");
+        }
+        entry.structuredWriterRetired = true;
+        entry.updatedAt = createdAt;
+      }
       if (receipt.parentConversationId && receipt.parentConversationId !== receipt.conversationId) {
         const existingLineage = input.purpose === "resume-successor"
           ? file.lineageEdges[receipt.conversationId]
