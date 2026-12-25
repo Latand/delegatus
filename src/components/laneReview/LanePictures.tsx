@@ -8,10 +8,7 @@ import type { LanePicture } from "./laneStory";
 import { pictureRows } from "./pictureRows";
 
 const GAP = 8;
-/** `head` is what the first page keeps for the files under the pictures: their
-    count, the first group's name and its first row. Where the words leave less
-    than `least` above it, the files are past the first screen anyway, and the
-    pictures take `room`. */
+/** Reserve room below the pictures for the file count and first row. */
 const COMPUTER = { most: 2, low: 150, high: 360, head: 124, least: 180, room: 480 } as const;
 const PHONE = { most: 1, low: 104, high: 200, head: 116, least: 160, room: 300 } as const;
 /** A lone picture on a phone is the whole of what there is to see. */
@@ -36,7 +33,6 @@ function useFirstScreen(ref: RefObject<HTMLElement | null>): { width: number; he
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
-    /* The column grows and shrinks with the words above. */
     const observer = new ResizeObserver(measure);
     observer.observe(scroller);
     observer.observe(column);
@@ -45,9 +41,7 @@ function useFirstScreen(ref: RefObject<HTMLElement | null>): { width: number; he
   return space;
 }
 
-/** What the work looks like, in the height the words leave to it above the
-    files. The last tile says how many more pictures there are. Each opens in
-    the review, as a file does. */
+/** The last tile says how many more pictures there are. */
 export function LanePictures({ t, pictures, phone, onOpen }: { t: TFunction; pictures: readonly LanePicture[]; phone: boolean; onOpen: (picture: LanePicture) => void }) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const space = useFirstScreen(sectionRef);

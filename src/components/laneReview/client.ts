@@ -40,5 +40,3 @@ export function laneFileSource(taskId: string, pipelineId: string, head: string,
   const contentUrl = `/api/tasks/${encodeURIComponent(taskId)}/files/content?${new URLSearchParams({ lane: pipelineId, head, file: path }).toString()}`;
   return { contentUrl, metaUrl: `${contentUrl}&mode=meta` };
 }
-
-export const shortSha = (sha: string) => sha.slice(0, 10);

@@ -6,7 +6,7 @@ import type { AlbumItem } from "@/lib/taskAlbum/album";
 import { diffFromGitFilePatch } from "@/components/feed/diff";
 import { numberRows } from "@/lib/laneReview/model";
 import { facesOf, laneFileOf, pictureFileOf, skippedBefore } from "./LaneFileView";
-import { inReadingOrder, lanePictures, laneWords, wantsTaskPictures } from "./laneStory";
+import { inReadingOrder, lanePictures, wantsTaskPictures } from "./laneStory";
 import { pictureRows } from "./pictureRows";
 
 /* What the first page of a lane's review is made of. */
@@ -14,28 +14,6 @@ import { pictureRows } from "./pictureRows";
 const file = (path: string, over: Partial<LaneChangeFile> = {}) => ({ path, op: "update", added: 1, removed: 0, binary: false, ...over }) as LaneChangeFile;
 const attempt = (at: string, access: "read-only" | "read-write", report: Record<string, unknown>) => ({ n: 1, effectiveRole: { access }, report: { at, verdict: {}, ...report } });
 const lane = (...attempts: unknown[]) => ({ id: "lane", runs: [{ stageId: "s", attempts }] }) as unknown as Pipeline;
-const told = (headline: string, left = "") => ({ taskSummary: { headline, text: "Text.", left } });
-
-describe("the words", () => {
-  test("the newest stage that writes speaks, and a reader's later report does not", () => {
-    const words = laneWords(lane(
-      attempt("2026-10-23T08:00:00Z", "read-write", told("First")),
-      attempt("2026-10-23T09:00:00Z", "read-write", told("Second", " Check it. ")),
-      attempt("2026-10-23T10:00:00Z", "read-only", told("Reviewed")),
-    ));
-    expect(words).toEqual({ headline: "Second", text: "Text.", left: "Check it." });
-  });
-
-  test("a lane whose stages only read speaks through them", () => {
-    expect(laneWords(lane(attempt("2026-10-23T10:00:00Z", "read-only", told("Reviewed"))))?.headline).toBe("Reviewed");
-  });
-
-  test("without a summary for people: the result, then the opening of the report, then nothing", () => {
-    expect(laneWords(lane(attempt("2026-10-23T08:00:00Z", "read-write", { result: "Done.", summary: "Long.\n\nMore." })))).toEqual({ headline: "Done.", text: null, left: null });
-    expect(laneWords(lane(attempt("2026-10-23T08:00:00Z", "read-write", { summary: "Long.\n\nMore." })))).toEqual({ headline: null, text: "Long.", left: null });
-    expect(laneWords(lane({ n: 1, effectiveRole: { access: "read-write" } }))).toBeNull();
-  });
-});
 
 describe("the pictures", () => {
   const framed = lane(attempt("2026-10-23T08:00:00Z", "read-only", { verdict: { frames: [{ path: "after/board-390.png", width: 390 }, { path: "after/board-1440.png", width: 1440 }] } }));

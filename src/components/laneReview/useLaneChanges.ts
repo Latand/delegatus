@@ -6,10 +6,7 @@ import type { LaneChangeFile, LaneChangeSummary } from "@/lib/pipelines/laneChan
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { AlbumItem } from "@/lib/taskAlbum/album";
 import { readLane, readLaneSummary, readTaskPictures, type FetchPort, type ReadFailure } from "./client";
-import { lanePictures, laneWords, wantsTaskPictures, type LanePicture, type LaneWords } from "./laneStory";
-
-/* The review's reads: the lane's changes, each file's lines, and the words and
-   pictures that say what the work was. */
+import { lanePictures, wantsTaskPictures, type LanePicture } from "./laneStory";
 
 export type ChangesLoad =
   | { kind: "loading" }
@@ -51,13 +48,12 @@ export function useLaneChanges(port: FetchPort, pipelineId: string) {
 export interface LaneStory {
   /** The lane's own record has answered, whatever it said. */
   settled: boolean;
-  words: LaneWords | null;
   pictures: LanePicture[];
   /** The task the lane's files are read for; without one they have no address. */
   taskId: string | null;
 }
 
-/** The lane's words and pictures. They are a help, so a failed read only
+/** The lane's pictures. They are a help, so a failed read only
     leaves them out. Read again when the branch moves. */
 export function useLaneStory(port: FetchPort, pipelineId: string, head: string | null, files: readonly LaneChangeFile[]): LaneStory {
   const [lane, setLane] = useState<{ settled: boolean; pipeline: Pipeline | null }>({ settled: false, pipeline: null });
@@ -81,7 +77,6 @@ export function useLaneStory(port: FetchPort, pipelineId: string, head: string |
   }, [port, asks, taskId, pipeline]);
   return useMemo(() => ({
     settled: lane.settled,
-    words: pipeline ? laneWords(pipeline) : null,
     pictures: pipeline && taskId && head ? lanePictures({ pipeline, taskId, head, files, album: asks ? album : [] }) : [],
     taskId,
   }), [lane.settled, pipeline, taskId, head, files, album, asks]);

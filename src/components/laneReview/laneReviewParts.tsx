@@ -116,7 +116,7 @@ export function LaneFileList({ t, pages, current = null, column = false, phone, 
     .filter(({ group, inside }) => inside.length > 0 && (column || group !== "pictures"));
   useEffect(() => { if (current !== null) listRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" }); }, [current]);
   return (
-    <div ref={listRef} className={`flex flex-col ${column ? "gap-3 p-2" : "-mx-2.5 gap-4"}`} data-lane-review-files={column ? "column" : "list"}>
+    <div ref={listRef} className={`flex flex-col ${column ? "gap-3 p-2" : "-mx-4 gap-4"}`} data-lane-review-files={column ? "column" : "list"}>
       {groups.map(({ group, inside }) => (
         <section key={group} aria-label={t(group === "pictures" ? "laneReview.pictures" : `laneReview.group.${group}`)} data-lane-review-group={group}>
           {column ? <h4 className="flex items-baseline gap-1.5 px-2.5 py-1 text-ui font-semibold text-secondary">
@@ -134,7 +134,7 @@ export function LaneFileList({ t, pages, current = null, column = false, phone, 
                     title={page.path}
                     data-lane-review-file={page.key}
                     aria-current={page.key === current ? "true" : undefined}
-                    className={`flex w-full min-w-0 items-center gap-2.5 rounded-control px-2.5 text-left text-body text-primary hover:bg-sunken ${column ? "" : "font-semibold"} ${FOCUS} ${phone ? "min-h-11" : column ? "min-h-8 scroll-my-12" : "min-h-9"} ${page.key === current ? "bg-sunken font-semibold" : ""}`}
+                    className={`flex w-full min-w-0 items-center gap-2.5 text-left text-body text-primary hover:bg-sunken ${column ? "rounded-control px-2.5" : "sticky top-0 z-10 bg-card px-4 font-semibold"} ${FOCUS} ${phone ? "min-h-11" : column ? "min-h-8 scroll-my-12" : "min-h-9"} ${page.key === current ? "bg-sunken font-semibold" : ""}`}
                     onClick={() => onOpen(page.key)}
                   >
                     <KindGlyph path={page.path} />

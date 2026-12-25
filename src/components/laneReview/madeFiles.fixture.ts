@@ -8,6 +8,7 @@ import type { Browser, Page } from "playwright-core";
 import { openFixture, serveEvidenceFixture } from "@/components/kanban/issue1695BrowserHarness";
 import { createLaneRepo, LANE_BRANCH } from "@/lib/laneReview/gitFixture";
 import { laneChangesGET } from "@/lib/laneReview/http";
+import type { Pipeline } from "@/lib/pipelines/types";
 import { createTaskFilesCaches } from "@/lib/taskFiles/cache";
 import { taskFileContentGET, taskFilesGET } from "@/lib/taskFiles/http";
 import { realExec } from "@/lib/workflows/provision";
@@ -116,7 +117,7 @@ const guide = (lang: Lang) => (lang === "uk" ? [
 
 const REPORT_HTML = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><body style="font:16px/1.5 sans-serif;max-width:720px;margin:32px auto;padding:0 16px"><h1>Timing report</h1><p>Every recorded query, before and after.</p><table border=1 cellpadding=8 style="border-collapse:collapse;width:100%"><tr><th>Query<th>Before<th>After${Array.from({ length: 48 }, (_, index) => `<tr><td>recorded query ${index + 1}<td>412 ms<td>${90 + index} ms`).join("")}</table>`;
 
-type Phase = { lang: Lang; branch: "small" | "large"; pr: boolean };
+type Phase = { lang: Lang; branch: "small" | "words" | "full" | "large" | "binary"; pr: boolean };
 type Scene = { base: string; stop: () => void; set: (next: Partial<Phase>) => void };
 
 export async function serveMadeFiles(out: string): Promise<Scene> {
@@ -137,15 +138,34 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
   lane.write("src/search/results.ts", "export const pageSize = 40;\n\nexport function results(matches: string[]) {\n  return matches.slice(0, pageSize);\n}\n");
   lane.write("src/search/empty.ts", "export function empty(query: string) {\n  return `No results for ${query}`;\n}\n");
   const small = lane.commit("show more results");
-  for (const name of ["filters", "sort", "ranking", "index", "links", "query", "history", "matches", "pages", "suggestions"]) {
-    lane.write(`src/search/${name}.test.ts`, "test case\n".repeat(12));
+  lane.write("src/search/empty.ts", "export function empty(query: string) {\n  return `No matches for ${query}`;\n}\n");
+  const words = lane.commit("adjust empty results");
+  lane.write("src/app.ts", lane.git("show", "main:src/app.ts").replace("line 15", "search()") + "\n");
+  for (const name of ["filters", "sort", "ranking", "links", "query", "history", "matches"]) {
+    const lines = Array.from({ length: name === "matches" ? 38 : 40 }, (_, i) =>
+      `test("${name} case ${i + 1}", () => checkResults("${name}", ${i + 1}));`);
+    lane.write(`src/search/${name}.test.ts`, lines.join("\n") + "\n");
   }
-  const large = lane.commit("search tests");
+  const full = lane.commit("search tests");
+  lane.write("src/components/search/navigation/SearchResultsWithKeyboardNavigation.tsx", "export const shortcuts = [];\n");
+  lane.write("src/components/search/navigation/RecentQueries.tsx", "export const recent = [];\n");
+  const large = lane.commit("keyboard navigation");
+  lane.write("assets/search.bin", Buffer.from([0, 1, 2]));
+  for (let i = 1; i <= 28; i++) lane.write(`src/components/search/cases/recordedQueryCase${i}.test.ts`, "test case\n".repeat(i));
+  lane.write("src/components/search/deeply/nested/folder/for/the/results/SearchResultsWithKeyboardNavigationAndRecentQueries.browser.test.tsx", "test case\n".repeat(124));
+  const binary = lane.commit("recorded searches");
   lane.git("checkout", "-q", "--detach");
-  const tips = { small, large };
+  const tips = { small, words, full, large, binary };
   const phase: Phase = { lang: "en", branch: "small", pr: false };
   const pipeline = () => lane.pipeline({
     id: MADE_LANE, taskIds: [MADE_TASK], project: "repo-fixture", state: "completed",
+    runs: phase.branch === "words" ? [{
+      stageId: "build", attempts: [{ n: 1, effectiveRole: { access: "read-write" }, report: {
+        at: "2026-10-23T09:00:00.000Z", verdict: {}, taskSummary: {
+          headline: "Search results", text: "The result list now shows forty matches per page. ".repeat(8), left: "Check keyboard navigation.",
+        },
+      } }],
+    }] as unknown as Pipeline["runs"] : [],
     workLinks: phase.pr ? [{ repository: "example/project", number: 42, kind: "pr", addedAt: "2026-10-23T09:10:00.000Z", addedBy: "agent" }] : [],
   });
   let caches = createTaskFilesCaches();
@@ -225,7 +245,7 @@ export async function captureMadeFiles(browser: Browser, out: string, surface: "
   const failures: string[] = [];
   const visits = VIEWS.flatMap(view => {
     const label = `${view.width}-${view.lang}-${view.theme}`;
-    if (surface === "review" ? ![1440, 390].includes(view.width) : !USUAL.split(",").includes(label)) return [];
+    if (surface === "review" ? ![1440, 1000, 390].includes(view.width) : !USUAL.split(",").includes(label)) return [];
     return [{ ...view, label, surface, visit: surface === "review" ? review : preview }];
   });
   const run = async ({ width, height, lang, theme, label, surface, visit }: (typeof visits)[number]) => {
@@ -442,29 +462,109 @@ const openReview = async (page: Page, phone: boolean) => {
 const review: Visit = async (page, shot, scene, phone) => {
   await openReview(page, phone);
   const inline = page.locator("[data-lane-review-overview]");
+  const large = page.locator("[data-lane-review-large]");
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const frame = async (state: string) => {
+    await page.evaluate(() => {
+      const area = document.querySelector<HTMLElement>("[data-lane-review-overview], [data-lane-review-large]")!;
+      const range = document.createRange();
+      const left = (el: Element) => {
+        range.selectNodeContents(el);
+        return range.getBoundingClientRect().left;
+      };
+      const title = document.querySelector("[data-lane-review-bar] h2, [data-mobile2-sheet-header] h2")!;
+      const x = left(title);
+      for (const el of area.querySelectorAll("[data-lane-review-count], [data-lane-review-break] span:first-child, li:first-child bdi:first-child")) {
+        if (Math.abs(left(el) - x) > 1) throw new Error(`misaligned ${el.textContent}: ${left(el)} vs ${x}`);
+      }
+      if (area.scrollWidth > area.clientWidth) throw new Error("review overflows");
+      if (/\b[0-9a-f]{10}\b|Search results|forty matches|Check keyboard navigation/.test(area.innerText)) throw new Error("commit or report above files");
+    });
+    await shot(state);
+  };
+
   await inline.locator("[data-lane-review-row='+']", { hasText: "pageSize = 40" }).waitFor();
   if (await inline.locator("[data-lane-review-rows]").count() !== 2) throw new Error("missing inline diff");
-  if (await inline.evaluate(el => el.scrollWidth > el.clientWidth)) throw new Error("inline diff overflows");
-  await shot("small");
+  if (!phone) await inline.evaluate(area => {
+    const box = area.closest("[role=dialog]")!.getBoundingClientRect();
+    const end = [...area.querySelectorAll("[data-lane-review-rows]")].at(-1);
+    if (box.width > 1000 || box.bottom - end!.getBoundingClientRect().bottom > 40 ||
+        Math.abs(box.top + box.bottom - innerHeight) > 1) throw new Error("short review does not fit its content");
+  });
+  await frame("small");
 
-  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  scene.set({ branch: "words" });
+  const report = page.waitForResponse(response => response.url().endsWith(`/api/pipelines/${MADE_LANE}`));
+  await refresh();
+  await inline.getByText("No matches for", { exact: false }).first().waitFor();
+  if (!(await (await report).json()).pipeline.runs.length) throw new Error("missing report fixture");
+  await frame("words");
+  if (await inline.locator("[data-lane-review-row]").first().evaluate(row => row.getBoundingClientRect().top > innerHeight / 2)) throw new Error("diff starts too low");
+
+  scene.set({ branch: "full" });
+  await refresh();
+  await inline.locator("[data-lane-review-break]").first().waitFor();
+  if (await inline.locator("[data-lane-review-rows]").count() !== 10 ||
+      await inline.locator("[data-lane-review-row='+'], [data-lane-review-row='-']").count() !== 285) throw new Error("incomplete ten-file review");
+  await frame("full-top");
+  await inline.evaluate(area => {
+    const top = area.getBoundingClientRect().top;
+    const blocks = [...area.querySelectorAll("[data-lane-review-rows]")];
+    for (const block of blocks) {
+      if (block.clientHeight < 500) continue;
+      const button = block.previousElementSibling!;
+      area.scrollTop += block.getBoundingClientRect().top - top + 48;
+      const rect = button.getBoundingClientRect();
+      if (Math.abs(rect.top - top) > 1 || !button.contains(document.elementFromPoint(rect.left + 20, top + 10)) ||
+          !getComputedStyle(button).backgroundColor.startsWith("rgb(")) throw new Error(`lost file heading: ${button.textContent}`);
+    }
+    const middle = blocks[4]!;
+    area.scrollTop += middle.querySelectorAll("[data-lane-review-row]")[6]!.getBoundingClientRect().top - top - middle.previousElementSibling!.clientHeight;
+  });
+  await frame("full-mid");
+  await inline.evaluate(area => { area.scrollTop = area.scrollHeight; });
+  await frame("full-end");
+
   scene.set({ branch: "large", pr: true });
   await refresh();
-  const large = page.locator("[data-lane-review-large]");
   const pr = large.locator("a");
   await pr.waitFor();
   if (await pr.getAttribute("href") !== "https://github.com/example/project/pull/42" || await large.locator("li").count()) throw new Error("incorrect PR summary");
   if (await pr.evaluate(el => el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth)) throw new Error("PR button clipped");
-  await shot("github");
+  await frame("github");
 
   scene.set({ pr: false });
   await refresh();
   const rows = large.locator("li");
   await rows.first().waitFor();
   if (await rows.count() !== 12 || await large.locator("a, button").count()) throw new Error("incorrect filename list");
-  if (await large.evaluate(el => el.scrollWidth > el.clientWidth)) throw new Error("filename list overflows");
-  await shot("files");
+  await frame("files");
+
+  scene.set({ branch: "binary" });
+  await refresh();
+  await large.getByText("search.bin").waitFor();
+  if (await rows.count() !== 42) throw new Error("missing binary or long paths");
+  await frame("bin-top");
   await rows.last().scrollIntoViewIfNeeded();
+  await frame("bin-end");
+  await rows.evaluateAll(items => {
+    for (const row of items) {
+      const name = row.querySelector("bdi")!;
+      const range = document.createRange();
+      range.selectNodeContents(name);
+      const lines = [...range.getClientRects()];
+      const wrapped = lines.some(line => line.top !== lines[0].top);
+      if (wrapped && lines.reduce((sum, line) => sum + line.width, 0) <= row.clientWidth) throw new Error(`split filename: ${name.textContent}`);
+      if (wrapped) {
+        const words = document.createTreeWalker(name, NodeFilter.SHOW_TEXT);
+        while (words.nextNode()) {
+          range.selectNodeContents(words.currentNode);
+          if (range.getClientRects().length > 1) throw new Error(`split word: ${words.currentNode.textContent}`);
+        }
+      }
+      if (row.scrollWidth > row.clientWidth) throw new Error(`clipped filename: ${name.textContent}`);
+    }
+  });
   if (await rows.last().evaluate(el => el.getBoundingClientRect().bottom > innerHeight)) throw new Error("last file clipped");
   if (await page.locator("[data-lane-review-rows]").count()) throw new Error("large change left a diff open");
 };

@@ -9159,7 +9159,6 @@ export const en = {
   "laneReview.sheetAria": "Changes in {title}",
   "laneReview.what": "What changed",
   "laneReview.back": "Back to what changed",
-  "laneReview.left": "Left to do:",
   "laneReview.pictures": "Pictures of this work",
   "laneReview.openPicture": "Open {name}",
   "laneReview.openMore": "Open {name}; {count} more are not shown here",

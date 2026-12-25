@@ -9079,7 +9079,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "laneReview.sheetAria": "Зміни в «{title}»",
   "laneReview.what": "Що змінилося",
   "laneReview.back": "Назад до огляду змін",
-  "laneReview.left": "Лишилося:",
   "laneReview.pictures": "Зображення цієї роботи",
   "laneReview.openPicture": "Відкрити {name}",
   "laneReview.openMore": "Відкрити {name}; ще {count} тут не показано",

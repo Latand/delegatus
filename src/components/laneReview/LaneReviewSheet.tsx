@@ -15,11 +15,6 @@ import { LaneReviewBody } from "./LaneReviewBody";
 import { FaceButton, LaneFileList, splitPath, WholeButton } from "./laneReviewParts";
 import { useLaneReview } from "./useLaneReview";
 
-/* What a lane changed, on a computer (docs/design/lane-diff-comments.md §4). It
-   opens on what the agent did in words and pictures, then the files. A file
-   fills the sheet beside the list of the others. It is for reading: what should
-   change is said in the chat. */
-
 export function LaneReviewSheet({ pipelineId, title, onClose, fetchPort }: { pipelineId: string; title: string; onClose: () => void; fetchPort?: FetchPort }) {
   const { t } = useLocale();
   const sheetRef = useRef<HTMLElement | null>(null);
@@ -29,6 +24,7 @@ export function LaneReviewSheet({ pipelineId, title, onClose, fetchPort }: { pip
   const onShown = useCallback((opener: HTMLElement | null) => (opener ?? sheetRef.current)?.focus({ preventScroll: !opener }), []);
   const review = useLaneReview({ pipelineId, fetchPort, rootRef: sheetRef, onShown });
   const { pages, at, page, show, step } = review;
+  const width = review.summary?.pullRequest ? "max-w-[620px]" : review.summary?.diffs === null ? "max-w-[820px]" : "max-w-[1000px]";
 
   /* Escape takes one step back: to the first page, then out of the sheet. */
   const back = () => (page ? show(null) : onClose());
@@ -57,7 +53,7 @@ export function LaneReviewSheet({ pipelineId, title, onClose, fetchPort }: { pip
       <section
         ref={sheetRef}
         tabIndex={-1}
-        className={`flex min-h-0 w-full flex-col overflow-hidden rounded-surface border border-border bg-card shadow-2 focus-visible:outline-none ${review.summary?.pullRequest ? "max-w-[620px] self-center" : review.summary?.diffs === null ? "max-h-full max-w-[820px] self-center" : "max-w-[1480px]"}`}
+        className={`flex min-h-0 w-full flex-col overflow-hidden rounded-surface border border-border bg-card shadow-2 focus-visible:outline-none ${page ? "max-w-[1480px]" : `max-h-full self-center ${width}`}`}
         role="dialog"
         aria-modal="true"
         aria-label={t("laneReview.sheetAria", { title })}
@@ -80,7 +76,7 @@ export function LaneReviewSheet({ pipelineId, title, onClose, fetchPort }: { pip
               {review.offered.length > 1 ? <FaceButton t={t} face={review.face} phone={false} onFace={review.turn} /> : null}
               {review.openWhole ? <WholeButton t={t} phone={false} onWhole={review.openWhole} /> : null}
             </>
-          ) : <h2 className="min-w-0 flex-1 truncate px-2.5 text-title font-semibold text-primary" title={title}>{title}</h2>}
+          ) : <h2 className="min-w-0 flex-1 truncate pl-5 text-title font-semibold text-primary" title={title}>{title}</h2>}
           <QuietButton label={t("common.close")} mobile={false} data-sheet-close="" onClick={onClose}><X aria-hidden /></QuietButton>
         </div>
         <div className="flex min-h-0 flex-1">

@@ -4,35 +4,9 @@ import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { AlbumItem } from "@/lib/taskAlbum/album";
 import { laneFileSource } from "./client";
 
-/* What a lane did, for a person who has not read its diff: the words its
-   agents reported, the pictures they made, and its files in reading order.
-   Pure: everything here is computed from records already read. */
-
-export interface LaneWords {
-  headline: string | null;
-  text: string | null;
-  /** What the agent says is not done. */
-  left: string | null;
-}
-
 const reported = (pipeline: Pick<Pipeline, "runs">): PipelineStageAttempt[] =>
   pipeline.runs.flatMap((run) => run.attempts).filter((attempt) => attempt.report)
     .sort((a, b) => (a.report!.at < b.report!.at ? 1 : a.report!.at > b.report!.at ? -1 : 0));
-
-/** The newest words of a stage that writes, the plainest it left: its task
-    summary, else its one-line result, else the opening of its report. A lane
-    whose stages only read speaks through them. */
-export function laneWords(pipeline: Pick<Pipeline, "runs">): LaneWords | null {
-  const writes = (attempt: PipelineStageAttempt) => attempt.effectiveRole?.access !== "read-only";
-  const written = pipeline.runs.some((run) => run.attempts.some(writes));
-  const reports = reported(pipeline).filter((attempt) => !written || writes(attempt)).map((attempt) => attempt.report!);
-  const told = reports.find((report) => report.taskSummary)?.taskSummary;
-  if (told) return { headline: told.headline, text: told.text, left: told.left?.trim() || null };
-  const result = reports.find((report) => report.result?.trim())?.result;
-  if (result) return { headline: result.trim(), text: null, left: null };
-  const opening = reports.map((report) => report.summary?.trim().split(/\n\s*\n/)[0]).find(Boolean);
-  return opening ? { headline: null, text: opening, left: null } : null;
-}
 
 export interface LanePicture {
   key: string;

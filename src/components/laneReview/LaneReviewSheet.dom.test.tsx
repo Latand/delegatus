@@ -132,9 +132,9 @@ const openFile = () => $("[data-lane-review-file-view]")?.getAttribute("data-lan
 const state = () => $("[data-lane-review]")?.getAttribute("data-lane-review-state");
 const rows = () => $("[data-lane-review-rows]")?.textContent ?? "";
 
-/** The two commits the page says it compares. */
-const compared = () => $("[data-lane-review-pair]")?.textContent ?? null;
-const pairOf = (base: string, head: string) => [base, head].map((name) => lane.git("rev-parse", name).slice(0, 10)).join(" → ");
+function expectNoCommitIds() {
+  for (const ref of ["main", LANE_BRANCH]) expect(text()).not.toContain(lane.git("rev-parse", ref).slice(0, 10));
+}
 
 async function ready() {
   mount();
@@ -150,12 +150,14 @@ function moveBranch() {
 const comeBack = () => dom.dispatchEvent(new dom.Event("focus") as never);
 
 describe("on a computer", () => {
-  test("loading, then the first page: what the agent did, then the files under what happened to them", async () => {
-    pipeline = { ...pipeline, runs: reported({ taskSummary: { headline: "The empty page now helps", text: "It names the words it looked for.\n\nIt offers one button.", left: "Check it on a real board." } }) };
+  test("the first page opens on totals and files even when a stage left a report", async () => {
+    pipeline = { ...pipeline, taskIds: ["t-1"], runs: reported({ taskSummary: { headline: "The empty page now helps", text: "It names the words it looked for.\n\nIt offers one button.", left: "Check it on a real board." } }) };
     mount();
     expect(state()).toBe("loading");
-    await until(() => Boolean($("[data-lane-review-words]")), "the first page");
-    expect([...$("[data-lane-review-words]")!.children].map((part) => part.textContent)).toEqual(["The empty page now helps", "It names the words it looked for.", "It offers one button.", "Left to do: Check it on a real board."]);
+    await until(() => asked.some(url => url.includes("/album?")), "the album read after the report");
+    expect(text()).not.toContain("The empty page now helps");
+    expect(text()).not.toContain("It offers one button.");
+    expect(text()).not.toContain("Check it on a real board.");
     /* What changed, what is new, what is gone, each said once over its files. */
     expect($$("[data-lane-review-group]").map((group) => [group.getAttribute("data-lane-review-group"), [...group.querySelectorAll("[data-lane-review-file]")].map((row) => row.getAttribute("data-lane-review-file"))]))
       .toEqual([["update", ["src/app.ts"]], ["add", ["src/added.ts"]], ["delete", ["src/gone.ts"]]]);
@@ -163,7 +165,7 @@ describe("on a computer", () => {
     expect(rows()).toContain("line five");
     expect($('[data-lane-review-file="src/app.ts"]')!.textContent).toBe("app.tssrc+2−1");
     expect($("[data-lane-review-count]")!.textContent).toBe("3 files+3−2");
-    expect(compared()).toBe(pairOf("main", LANE_BRANCH));
+    expectNoCommitIds();
   });
 
   test("the review is only read: nothing in it takes words or sends them", async () => {
@@ -253,6 +255,8 @@ describe("on a computer", () => {
     try {
       await ready();
       click('[data-lane-review-file="src/app.ts"]');
+      // The task id that enables the whole-file view arrives after the diff.
+      await until(() => Boolean($("[data-lane-review-whole]")), "the whole-file button");
       click("[data-lane-review-whole]");
       const { layer, siblings, onLeave } = opened[0]!;
       expect(layer).toBe("overlay");
@@ -293,8 +297,8 @@ describe("on a computer", () => {
     mount();
     await until(() => Boolean($("[data-lane-review-counts]")), "file counts");
     expect($("[data-lane-review-count]")!.textContent).toBe("4 files+404−2");
-    expect($$("[data-lane-review-counts] li").map(row => row.textContent)).toEqual([
-      "src/added.ts+1", "src/app.ts+2−1", "src/gone.ts−1", "src/long.ts+401",
+    expect($$("[data-lane-review-counts] li").map(row => [...row.children].map(part => part.textContent))).toEqual([
+      ["added.ts", "+1", "src"], ["app.ts", "+2−1", "src"], ["gone.ts", "−1", "src"], ["long.ts", "+401", "src"],
     ]);
     press("[data-lane-review]", "ArrowRight");
     expect(openFile()).toBeNull();
@@ -351,7 +355,8 @@ describe("on a computer", () => {
     mount();
     await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
     expect(state()).toBe("empty");
-    expect([...$("[data-lane-review-empty]")!.children].map((line) => line.textContent)).toEqual(["This work has not changed any files yet.", pairOf("main", "main")]);
+    expect($("[data-lane-review-empty]")!.textContent).toBe("This work has not changed any files yet.");
+    expectNoCommitIds();
     expect($("[data-lane-review-files]")).toBeNull();
     unmount();
 
@@ -371,24 +376,19 @@ describe("on a phone", () => {
     flushSync(() => root!.render(<LaneReviewPhoneSheet pipelineId={pipeline.id} onClose={() => { closed += 1; }} fetchPort={serve} />));
   };
 
-  test("the two compared commits are words on the page, with files, without any, and with the agent's words alone", async () => {
+  test("the phone omits comparison ids and report prose with or without files", async () => {
     mountPhone();
     await until(() => Boolean($("[data-lane-review-file]")), "the phone list");
-    expect(compared()).toBe(pairOf("main", LANE_BRANCH));
-    expect($("[data-lane-review-pair]")!.closest("button, a, [title]")).toBeNull();
+    expectNoCommitIds();
     unmount();
 
     lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, lane.git("rev-parse", "main"));
-    mountPhone();
-    await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
-    expect(compared()).toBe(pairOf("main", "main"));
-    unmount();
-
     pipeline = { ...pipeline, runs: reported({ result: "Looked, and changed nothing." }) };
     mountPhone();
-    await until(() => Boolean($("[data-lane-review-words]")), "the words");
-    expect($("[data-lane-review-empty]")).not.toBeNull();
-    expect(compared()).toBe(pairOf("main", "main"));
+    await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
+    expect(text()).not.toContain("Looked, and changed nothing.");
+    expect(text()).not.toContain("Internal notes.");
+    expectNoCommitIds();
   });
 
   test("the same files one at a time, each with its folder in the header", async () => {

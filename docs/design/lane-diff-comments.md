@@ -56,17 +56,17 @@ Between two hunks the reader shows how many lines were unchanged.
 `LaneReviewSheet.tsx` is the computer's sheet and `LaneReviewPhoneSheet.tsx` the
 phone's. Both draw `LaneReviewBody.tsx` over `useLaneReview.ts`.
 
-- **Small changes** (`LaneOverview.tsx`). The words the newest writing stage left
-  for people, and what is left to do (`laneStory.ts`). Then the pictures
-  (`pictureRows.ts`), in the height the words leave above the first row of the
-  files: one row on a phone, two at most on a computer, the rest behind «+N» on
+- **Small changes** (`LaneOverview.tsx`). The window fits the content up to
+  the available height. Pictures come first when present (`pictureRows.ts`),
+  one row on a phone, two at most on a computer, the rest behind «+N» on
   the last tile. A tile has its picture's own shape and starts at its top left
   corner. Several fill the column from edge to edge while half of each is seen;
   a lone one, and those too narrow for that, stay whole on the left edge. Then
-  the files follow in operation order, each with its counts and diff. Beside
-  their number stand the two commits compared, and an empty page names them too. A
-  changed file without lines says «changed».
-- **Large changes** show totals with one GitHub link or a static list.
+  file and line totals precede the diffs in operation order. Each file's
+  name and counts stay visible as its lines scroll. The review omits report
+  prose and commit IDs. A changed file without lines says «changed».
+- **Large changes** show totals with one GitHub link or a static list of
+  filenames, folders and counts.
   This view skips the lane report, album and all file preview requests.
 - **A page** (`useLanePages.ts`) is a file, or a picture of this work that the
   branch does not hold. A picture, a PDF and a new document open as themselves,
@@ -89,7 +89,7 @@ The way in is «Review changes» in the lane's part of the card's ⋯ menu, and
 
 - `laneChanges.test.ts`: the pair, the bounds and refused paths, on real git.
 - `changes/route.test.ts`: who is refused, and that a pair stays readable.
-- `model.test.ts`, `laneStory.test.ts`: numbers, words, pictures, order, rows.
+- `model.test.ts`, `laneStory.test.ts`: numbers, pictures, order, rows.
 - `LaneReviewSheet.dom.test.tsx`: both shells over the real route handler.
 - The board driver's «what an agent made» case (`madeFiles.fixture.ts`) and
   `captureLaneReviewFrames` cover both languages and themes on desktop and phone.
