@@ -935,8 +935,15 @@ const WAIT_NOTE_MS = 2 * 60_000;
 
 /** The wait a drain recorded at its last look, while that look is recent. */
 function recentWait(note: DeliveryProgressRecord | null, now: number): DeliveryWaitReason | null {
-  const seen = note && !note.terminal ? parseTime(note.updatedAt) : null;
+  const seen = note && !note.terminal ? parseTime(note.waitObservedAt ?? note.lastProgressAt) : null;
   return seen !== null && now - seen < WAIT_NOTE_MS ? note!.waitReason : null;
+}
+
+/** A turn or restart boundary can give a previously accepted message a
+    fresh window. Both the held drain and the settlement sweep honor it. */
+export function deliveryBoundaryDeadline(operationId: string, ports: SendSettlementPorts = {}): number | null {
+  const note = settlementProgress(ports, operationId);
+  return note?.deadlinePolicy === "turn-boundary" ? parseTime(note.deadlineAt) : null;
 }
 
 /** Whether the server is still finding out if its restart cut the recipient's
@@ -1020,8 +1027,7 @@ function pastSettlementDeadline(
   if (ports.absoluteDeadline !== undefined && now >= ports.absoluteDeadline) return true;
   const acceptedAt = parseTime(subject.acceptedAt);
   if (subject.failedSwitch) return acceptedAt === null || now >= failedSwitchDeadlineAt(acceptedAt, ports);
-  const boundary = settlementProgress(ports, subject.operationId);
-  if (boundary?.deadlinePolicy === "turn-boundary" && (parseTime(boundary.deadlineAt) ?? 0) > now) return false;
+  if ((deliveryBoundaryDeadline(subject.operationId, ports) ?? 0) > now) return false;
   /* An acceptance time that cannot be parsed can never age, and a send nothing
      can ever end is the silence this issue is about. */
   if (acceptedAt === null) return true;
@@ -1064,8 +1070,7 @@ function settlementDeadline(
   const span = inTurn
     ? ports.inTurnCeilingMs ?? SEND_SETTLEMENT_IN_TURN_CEILING_MS
     : ports.windowMs ?? SEND_SETTLEMENT_WINDOW_MS;
-  const boundary = settlementProgress(ports, subject.operationId);
-  const boundaryDeadline = boundary?.deadlinePolicy === "turn-boundary" ? parseTime(boundary.deadlineAt) : null;
+  const boundaryDeadline = deliveryBoundaryDeadline(subject.operationId, ports);
   const ordinaryDeadline = dead ? now : Math.max(acceptedAt + span, boundaryDeadline ?? 0);
   const deadline = ports.absoluteDeadline === undefined ? ordinaryDeadline : Math.min(ordinaryDeadline, ports.absoluteDeadline);
   return { deadlineAt: new Date(deadline).toISOString(), policy: boundaryDeadline !== null && boundaryDeadline >= acceptedAt + span ? "turn-boundary" : inTurn ? "in-turn-ceiling" : "settlement-window" };

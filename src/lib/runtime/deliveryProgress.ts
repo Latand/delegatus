@@ -97,6 +97,8 @@ export interface DeliveryProgressRecord {
   executorId: string | null;
   terminal: { state: DeliveryProgressTerminalState; at: string; reason: string | null } | null;
   updatedAt: string;
+  /** Only a wait observation renews this timestamp. Deadline and diagnostic writes leave it alone. */
+  waitObservedAt?: string;
   /** Absent on records written before phase history was introduced. */
   phaseHistory?: DeliveryPhase[];
   /** Leading entries dropped by the per-send bound. */
@@ -281,6 +283,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
         originalKey: note.originalKey ?? null,
         kind: note.kind ?? "send",
         waitReason: note.waitReason,
+        waitObservedAt: at,
         detail,
         attempt: note.attempted ? 1 : 0,
         admittedAt: note.admittedAt ?? null,
@@ -300,6 +303,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     if (current.terminal) return;
     const reasonChanged = current.waitReason !== note.waitReason;
     const changed = refusal !== current.refusal || reasonChanged
+      || (note.waitReason === "restart-check" && current.waitObservedAt !== at)
       || note.attempted === true
       || note.progressed === true
       || detail !== current.detail
@@ -317,6 +321,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       originalKey: note.originalKey ?? current.originalKey,
       kind: note.kind ?? current.kind,
       waitReason: note.waitReason,
+      waitObservedAt: at,
       detail,
       attempt: current.attempt + (note.attempted ? 1 : 0),
       admittedAt: note.admittedAt ?? current.admittedAt,
@@ -362,6 +367,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       originalKey: note.originalKey ?? current.originalKey,
       kind: note.kind ?? current.kind,
       waitReason: note.waitReason,
+      waitObservedAt: at,
       detail: boundedDetail(note.detail),
       attempt: current.attempt + 1,
       admittedAt: note.admittedAt ?? current.admittedAt,

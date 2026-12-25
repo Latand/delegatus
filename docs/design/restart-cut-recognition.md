@@ -582,7 +582,8 @@ a minute in all) and the row still cannot be decided, pending work adopts it as
 #1281 allows today, and nothing is recorded: the retry has happened, and the
 pending message is what takes the conversation up. The cap is the row's own. A
 row whose evidence never comes to rest, or that no probe can read, admits
-pending work after five minutes in all. The hold stands until the pass that
+pending work on the first probe after five minutes of monotonic time,
+including late timers and time spent reading evidence. The hold stands until the pass that
 takes the row is over, so a queue drain in between finds no host that is
 claimed and not published; if it meets one, the message waits for the
 registration within its settlement window. A released row wakes the send queue
@@ -599,9 +600,11 @@ a live owner, and an engine whose owner process is gone is stopped only when it
 is idle or its grace has ended (`stopOrphanedStructuredHost`).
 
 **Reading background work to the end.** An ended turn needs the transcript's
-background work, and one read of it stops at 4 MiB. Recognition therefore folds
-slice by slice, gives the event loop a turn after each, and stops after ten
-seconds for all of its rows together; the next probe goes on from there. A row
+background work, and one read of it stops at 4 MiB. The initial census takes
+one slice per unrelated history. Work in the registry or the journal lets
+recognition continue immediately for that recipient. It yields between slices
+and spends up to ten seconds on the group. Each deferred probe resumes its
+own history. A row
 whose transcript is still being folded has progressed, so its delay stays at
 one second. The fold keeps rows of its own in memory, because readers that take
 one slice at a time can occupy every row of the shared cache. One record longer
@@ -616,8 +619,12 @@ note beside it, because an older server refuses a record whose reason it does
 not know; after a rollback that server still starts the recipient.
 Releasing a row wakes both drains. While the pass still runs, a message has its
 own recipient's row judged on demand. A send that finds the host `registering`
-or `recovering` waits as well: the journal rejects a command for such a host as
-`no-claim`, which used to end the message although the host was seconds away.
+or `recovering` waits as well. These pre-dispatch waits return the claim
+budget. Both settlement and the held drain respect the renewed deadline.
+Only a fresh observation confirms a continuing wait across processes.
+If registration begins during admission, the journal queues the unfenced
+structured send under its original key. Turn-specific commands still require
+a claimed host.
 
 **An idle engine without an owner.** A message or an explicit resume retires it
 through the orphan ladder and starts the successor. Its background work is read

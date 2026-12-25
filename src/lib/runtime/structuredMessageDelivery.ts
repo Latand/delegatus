@@ -358,9 +358,8 @@ export interface HeldForRetry {
   cause: string;
   /** What the send waits on meanwhile, for its progress record. */
   waitReason?: DeliveryWaitReason;
-  /** The wait is an orphaned host's grace or held stop, which carries its own
-      deadline: the drain gives the attempt back instead of spending it. */
-  orphanStop?: true;
+  /** A known pre-dispatch wait, bounded separately from dispatch attempts. */
+  refundAttempt?: true;
 }
 
 /** A payload the host the drain reached cannot take (Note 2): never
@@ -374,6 +373,10 @@ export type HeldStructuredMessageOutcome = "delivered" | "failed" | "delivery-un
 
 function heldForRetry(cause: string, waitReason: DeliveryWaitReason = "awaiting-host"): HeldForRetry {
   return { outcome: "held", cause, waitReason };
+}
+
+function waitingForPublication(): HeldForRetry {
+  return { ...heldForRetry(HOST_STILL_PUBLISHING, "recovering-host"), refundAttempt: true };
 }
 
 function deputyDrainAuthorityCurrent(
@@ -894,9 +897,8 @@ async function refreshRepublishedSession(
 }
 
 /** A resume has published the session and its host has not claimed it yet, or
-    a disconnected host is coming back. The journal refuses every command for
-    such a session (`no-claim`), so a message waits for the host instead of
-    being spent on that refusal. */
+    a disconnected host is coming back. Leave the reservation in place
+    until the new writer can take it. */
 function hostStillPublishing(session: RuntimeSession): boolean {
   return session.host === "registering" || session.host === "recovering";
 }
@@ -1308,7 +1310,7 @@ async function deliverHeldAttempt(
        used to be recorded `delivery-uncertain`, which settlement must treat
        as possibly executed, for a message that provably never left. */
     if (!deliverabilityRequiresRecovery(deliverability.condition)) {
-      return publishing ? heldForRetry(HOST_STILL_PUBLISHING, "recovering-host") : heldForRetry(deliverability.reason);
+      return publishing ? waitingForPublication() : heldForRetry(deliverability.reason);
     }
     if (!request.reconcileUncertain && !operationId.startsWith("spawn_message_")) {
       const reservation = reservationFor(registry, operationId);
@@ -1359,6 +1361,7 @@ async function deliverHeldAttempt(
       const invalidAuthority = await authorityFence();
       if (invalidAuthority !== undefined) return invalidAuthority;
       if (error instanceof StructuredRecoveryHeldForUpdateError) {
+        if (error.waitReason === "restart-check") return { ...heldForRetry(error.message, error.waitReason), refundAttempt: true };
         progress.wait(error.waitReason, error.message);
         return "held";
       }
@@ -1378,7 +1381,7 @@ async function deliverHeldAttempt(
          refused stop holds the send to its own bound. Nothing was dispatched;
          the send waits for that stop instead of spending its attempts. */
       if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
-        return { ...heldForRetry(failure, "recovering-host"), orphanStop: true };
+        return { ...heldForRetry(failure, "recovering-host"), refundAttempt: true };
       }
       return heldForRetry(failure);
     }
@@ -1396,7 +1399,7 @@ async function deliverHeldAttempt(
     if (refreshed.republished && (session.host === "dead" || session.host === "unhosted")) {
       return heldForRetry("the recipient's host was republished without a live process");
     }
-    if (hostStillPublishing(session)) return heldForRetry(HOST_STILL_PUBLISHING, "recovering-host");
+    if (hostStillPublishing(session)) return waitingForPublication();
   } catch (error) {
     const invalidAuthority = await authorityFence();
     if (invalidAuthority !== undefined) return invalidAuthority;

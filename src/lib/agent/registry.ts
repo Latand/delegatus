@@ -16047,8 +16047,7 @@ export class AgentRegistry {
     }, { deliveryOnly: true }));
   }
 
-  /** `refundAttempt`: the pass that claimed it only waited for a bounded
-      orphan stop, so its claim does not count toward the attempt limit. */
+  /** A bounded wait before dispatch can return its claim budget. */
   requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false): HeldDelivery {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];

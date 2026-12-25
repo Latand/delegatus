@@ -70,9 +70,11 @@ let previousEnvironment: Record<string, string | undefined> = {};
 let directory = "";
 /** Every deferral re-probe a boot scheduled. No case lets one reach a real
     timer: a case that exercises the re-probe runs the callback itself. */
+let probeClock = 0;
 let scheduledProbes: Array<{ callback: () => void | Promise<void>; delayMs: number }> = [];
 
 beforeEach(() => {
+  probeClock = 0;
   scheduledProbes = [];
   directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-release-interruption-"));
   previousEnvironment = Object.fromEntries(isolatedEnvironmentKeys.map((key) => [key, process.env[key]]));
@@ -371,8 +373,9 @@ async function successorBoot(
       registry,
       client: options.client ?? (journal ? journalClient(journal) : null),
       orchestratorSeats: options.seats ?? (() => []),
+      monotonicNow: () => probeClock,
       schedule: (callback, delayMs) => {
-        scheduledProbes.push({ callback, delayMs });
+        scheduledProbes.push({ callback: () => { probeClock += delayMs; return callback(); }, delayMs });
         return { unref() {} };
       },
       ...(options.readHostTurnRecord ? { readHostTurnRecord: options.readHostTurnRecord } : {}),
@@ -3726,12 +3729,15 @@ test("after a restart one live agent that keeps writing delays no ended agent, a
       const ledger = createFakeDeliveryLedger();
       const registry = new AgentRegistry(live.registryFile);
       const before = registry.readOnlySnapshot().entries[live.hostKey]!;
-      const answered = performance.now();
       expect((await successorBoot(live.registryFile, journal, ledger, { registry })).error).toBeNull();
+      // The census prioritizes the journal recipient and leaves unrelated
+      // multi-slice histories for a later probe.
+      expect(structuredStartupDeferral()?.hostKeys).not.toContain(ended[0]!.hostKey);
+      expect(structuredStartupDeferral()?.hostKeys).toEqual(expect.arrayContaining(ended.slice(1).map(item => item.hostKey)));
       const messages = () => continuationsIn(ledger).filter(text => text === "status after the restart?");
       const waited = await waitThroughProbes(noneHeld(...ended, cut), 60_000, write);
       await settle(() => messages().length > 0 && restartContinuations(ledger).length > 0, 20_000);
-      expect(waited + performance.now() - answered).toBeLessThan(30_000);
+      expect(waited).toBeLessThan(30_000);
       expect(messages()).toHaveLength(1);
       expect(restartContinuations(ledger)).toHaveLength(1);
       expect(structuredStartupDeferral()?.hostKeys ?? []).not.toEqual(expect.arrayContaining(ended.map(item => item.hostKey)));
@@ -3829,10 +3835,13 @@ test("a message to a row whose evidence never comes to rest is taken up within a
     const ledger = createFakeDeliveryLedger();
     const registry = new AgentRegistry(moving.registryFile);
     expect((await successorBoot(moving.registryFile, journal, ledger, { registry })).error).toBeNull();
-    const waited = await waitThroughProbes(noneHeld(moving), 420_000, () => fs.appendFileSync(moving.artifactPath, "x"));
+    // Each callback runs ten seconds late. The 28th crosses five minutes.
+    await waitThroughProbes(noneHeld(moving), 36_000, () => {
+      probeClock += 10_000;
+      fs.appendFileSync(moving.artifactPath, "x");
+    });
     await settle(() => ledger.writes.length > 0, 10_000);
-    expect(waited).toBeGreaterThanOrEqual(5 * 60_000);
-    expect(waited).toBeLessThanOrEqual(6 * 60_000);
+    expect(probeClock).toBe(28 * 11_000);
     expect(continuationsIn(ledger)).toEqual(["are you there?"]);
     expect(obligationsFor(moving.registryFile)).toEqual([]);
   });
@@ -3903,26 +3912,30 @@ test("two messages waiting for one held agent, one in the runtime journal and on
     const key = { engine: "claude" as const, sessionId: row.sessionId };
     let starts = 0;
     let foundLive = 0;
-    /* The real lock and claim around a start that takes a moment: the caller
-       that comes second finds the host live and starts nothing. */
-    const recover: typeof recoverDeadStructuredConversation = async (request) => registry.withOperationLock(key, self, async () => {
-      if (restartCutEvidenceHolds(row.hostKey)) throw new StructuredRecoveryHeldForUpdateError("held");
-      const answer = { target: null, path: row.artifactPath, conversationId: row.conversationId };
-      const entry = registry.hostEntry(key)!;
-      if (entry.claimOwner && entry.structuredHost?.process?.pid === process.pid) {
-        foundLive += 1;
-        return { ...answer, spawned: false };
-      }
-      request.admissionGuard?.();
-      const claimed = registry.claimStructuredHost(key, self, { allowUnhosted: true })!;
-      request.acceptSuccessorClaim?.(key);
-      await Bun.sleep(100);
-      registry.setStructuredHostClaimed(key, { ...claimed.structuredHost!, endpoint: "fake:recovered", process: self, activeTurnRef: null },
-        "idle", claimed.claimOwner!, claimed.claimEpoch);
-      starts += 1;
-      await publishStructuredDeliveryHost({ key, host: hostFor(ledger) });
-      return { ...answer, spawned: true };
-    });
+    const secondCaller = Promise.withResolvers<void>();
+    let callers = 0;
+    // Keep the first claim until both drains have requested recovery.
+    const recover: typeof recoverDeadStructuredConversation = async (request) => {
+      if (!restartCutEvidenceHolds(row.hostKey) && ++callers === 2) secondCaller.resolve();
+      return registry.withOperationLock(key, self, async () => {
+        if (restartCutEvidenceHolds(row.hostKey)) throw new StructuredRecoveryHeldForUpdateError("held");
+        const answer = { target: null, path: row.artifactPath, conversationId: row.conversationId };
+        const entry = registry.hostEntry(key)!;
+        if (entry.claimOwner && entry.structuredHost?.process?.pid === process.pid) {
+          foundLive += 1;
+          return { ...answer, spawned: false };
+        }
+        request.admissionGuard?.();
+        const claimed = registry.claimStructuredHost(key, self, { allowUnhosted: true })!;
+        request.acceptSuccessorClaim?.(key);
+        await secondCaller.promise;
+        registry.setStructuredHostClaimed(key, { ...claimed.structuredHost!, endpoint: "fake:recovered", process: self, activeTurnRef: null },
+          "idle", claimed.claimOwner!, claimed.claimEpoch);
+        starts += 1;
+        await publishStructuredDeliveryHost({ key, host: hostFor(ledger) });
+        return { ...answer, spawned: true };
+      });
+    };
     await bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true, recover });
     expect(operatorSend(journal, row, "first-waiting", "first message").status).not.toBe("rejected");
     expect((await successorBoot(row.registryFile, journal, ledger, { registry, client })).error).toBeNull();

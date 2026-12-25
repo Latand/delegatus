@@ -240,8 +240,8 @@ interface DeferredStructuredStartup {
 interface ReprobeCadence { delayMs: number; remainingMs: number }
 /** A held row by the stamp last seen. */
 type HeldRestartCutRow = RestartCutStamp & ReprobeCadence & {
-  /** How long the row has been held in all, whatever moved meanwhile. */
-  heldMs: number;
+  /** Monotonic deadline retained across evidence changes and scoped passes. */
+  pendingWorkAt: number;
   /** Its own delay reached the cap with nothing moving, and pending work was
       admitted to it. */
   capAdmitted: boolean;
@@ -894,6 +894,7 @@ async function restartCutTargets(
   /** What the scope's transcripts may spend together on reading their
       background work to the end. */
   foldBudgetMs: number = RESTART_CUT_FOLD_BUDGET_MS,
+  loadPendingWork?: () => Promise<void>,
 ): Promise<RestartCutRecognition> {
   const now = Date.now();
   const snapshot = prepared ?? await preparedStartupSnapshot(registry);
@@ -1036,10 +1037,22 @@ async function restartCutTargets(
     }
     const stage = interruptionStageOf(snapshot.memberships, conversationId);
     const host = hostTurnReading(ledger);
+    // The full census takes one slice for an unrelated history. The row's
+    // own probe continues it after boot. Waiting recipients can finish now.
     const foldBegan = performance.now();
     const background = evidence
       ? await backgroundWorkAwaitedAtCut(conversation.engine, generation.path, evidence, now, host.state === "closed",
-        (file, at) => verifiedBackgroundWorkWhole(file, at, { budgetMs: foldLeftMs, assertActive: () => assertStartupReadActive(hostKey) }))
+        async (file, at) => {
+          const fold = (budgetMs: number) => verifiedBackgroundWorkWhole(file, at, { budgetMs, assertActive: () => assertStartupReadActive(hostKey) });
+          if (scope || startupWorkKeys()?.has(hostKey)) return fold(foldLeftMs);
+          const first = await fold(0);
+          if (!backgroundRecoveryPending(first)) return first;
+          // The journal can hold a message without a registry reservation.
+          await loadPendingWork?.();
+          loadPendingWork = undefined;
+          assertStartupReadActive(hostKey);
+          return startupWorkKeys()?.has(hostKey) ? fold(foldLeftMs) : first;
+        })
       : { state: "read" as const, names: [] };
     foldLeftMs = Math.max(0, foldLeftMs - (performance.now() - foldBegan));
     assertStartupReadActive(hostKey);
@@ -3158,6 +3171,8 @@ export interface StructuredStartupDependencies {
   /** Settled stages and conversations deferred by unavailable pipeline state
       or unresolved survivors. Defaults to reading active and archived records. */
   pipelineEvidence?: (registry: AgentRegistry, host?: AgentRegistryEntry) => PipelineStartupEvidence;
+  /** Monotonic clock for deferred recovery, including time spent inside probes. */
+  monotonicNow?: () => number;
   /** Timer behind the deferred-evidence re-probe. Defaults to an unref'd
       setTimeout, so the re-probe never holds a Viewer that is shutting down.
       Injected schedulers can await the callback's work before teardown. */
@@ -3807,6 +3822,14 @@ async function adoptStructuredHostsPass(
       phase: "recognizing interrupted hosts", completedHosts, totalHosts: null,
     })),
     checkoutKeys,
+    RESTART_CUT_FOLD_BUDGET_MS,
+    async () => {
+      if (!client || !checkpoint) return;
+      const runtime: RuntimeStartupCheckpoint = checkpoint.runtime ??= { sessions: new Map() };
+      const witness = await startupRuntimeWitness(client, runtime.effects?.version);
+      const effects = await readStartupRuntimeEffects(client, witness, runtime);
+      for (const id of effects.pending) addConversationWork(recoveryBoundarySnapshot, id);
+    },
   );
   assertActive();
   const passState = startupPasses.get(registry);
@@ -4914,7 +4937,6 @@ function settleArmedWait(state: DeferredStructuredStartup, spent?: number): void
   if (!state.armed) return;
   const elapsed = Math.min(state.armed.leftMs, spent ?? performance.now() - state.armed.at);
   for (const item of [...state.held.values(), state.evidence]) item.remainingMs = Math.max(0, item.remainingMs - elapsed);
-  for (const row of state.held.values()) row.heldMs += elapsed;
   state.armed.leftMs -= elapsed;
   state.armed.at = performance.now();
 }
@@ -4943,9 +4965,11 @@ function rememberDeferredStructuredStartup(
        wait a moving row backs off too: every look then costs a pass while
        work is pending for it. */
     const same = last?.value === stamp.value;
-    const overdue = last !== undefined && last.heldMs >= HELD_ROW_PENDING_WORK_MAX_MS;
+    const now = dependencies.monotonicNow?.() ?? performance.now();
+    const pendingWorkAt = last?.pendingWorkAt ?? now + HELD_ROW_PENDING_WORK_MAX_MS;
+    const overdue = now >= pendingWorkAt;
     heldRows.set(key, { ...stamp, ...cadence(same || overdue ? backedOff(last!.delayMs) : DEFERRED_STARTUP_REPROBE_INITIAL_MS),
-      capAdmitted: capAdmitted.has(key) || (same && last!.capAdmitted), passing: false, heldMs: last?.heldMs ?? 0 });
+      capAdmitted: capAdmitted.has(key) || (same && last!.capAdmitted), passing: false, pendingWorkAt });
   }
   const union = <T>(before: Iterable<T> | undefined, now: Iterable<T>) => new Set([...before ?? [], ...now]);
   const mergedConversationIds = union(merged?.conversationIds, conversationIds);
@@ -5194,7 +5218,7 @@ async function reprobeHeldRestartCutRows(
     admitted.add(key);
   };
   for (const [key, row] of due) {
-    const overdue = row.heldMs >= HELD_ROW_PENDING_WORK_MAX_MS;
+    const overdue = () => (dependencies.monotonicNow?.() ?? performance.now()) >= row.pendingWorkAt;
     try {
       interruptions ??= dependencies.interruptions ? dependencies.interruptions.list()
         : await readInterruptionObligations(interruptionObligationDirectory(registry.filename), { signal: dependencies.signal });
@@ -5204,7 +5228,7 @@ async function reprobeHeldRestartCutRows(
       if (deferredStartup !== state) break;
       if (state.held.get(key) !== row) continue;
       row.value = probe.value;
-      const atCap = overdue || (!probe.progressing && row.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS);
+      const atCap = overdue() || (!probe.progressing && row.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS);
       if (probe.decidable || (atCap && (!row.capAdmitted || probe.queuedDelivery))) {
         if (probe.free) {
           releaseRestartCutRow(key);
@@ -5221,7 +5245,7 @@ async function reprobeHeldRestartCutRows(
       });
       if (deferredStartup !== state) break;
       /* A probe that keeps failing learns nothing, and still ends the wait. */
-      if (overdue && !row.capAdmitted) {
+      if (overdue() && !row.capAdmitted) {
         admitPendingWork(key, row);
         rows.add(key);
         row.passing = true;
@@ -5273,7 +5297,9 @@ async function reprobeDeferredStructuredStartup(
   state.armed = undefined;
   const everything = evidenceDue && (!unchanged || state.retryHostKeys.size > 0);
   const scope = everything ? new Set(state.hostKeys) : decided?.rows;
-  if (!scope?.size) return scheduleDeferredStartupReprobe(dependencies, registry, state);
+  // A launch fenced before its first generation has no host key. An
+  // empty selection still runs receipt recovery when that fence clears.
+  if (!scope || (!everything && !scope.size)) return scheduleDeferredStartupReprobe(dependencies, registry, state);
   /* The rows no pass is looking at keep their own cadence meanwhile. */
   if (!everything) scheduleDeferredStartupReprobe(dependencies, registry, state);
   const admitted = new Set([...decided?.admitted ?? [], ...everything

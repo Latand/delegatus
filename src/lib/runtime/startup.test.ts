@@ -6315,6 +6315,42 @@ test("startup settles a delivered pipeline retry and collapses its rebooted pred
 });
 
 
+test("a receipt fence clears before any launch has a host key", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pending-fence-"));
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
+  const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
+  const scheduled: Array<() => void | Promise<void>> = [];
+  try {
+    const launches = ["fenced", "unrelated"].map(title => {
+      const begun = registry.beginSpawnRequest({ engine: "claude", cwd: directory, transport: "structured", accountId: null, launchProfile: { title } });
+      if (begun.kind !== "created") throw new Error(begun.kind);
+      expect(registry.releaseSpawnActuation(begun.receipt.launchId, begun.receipt.admissionOwner!).released).toBe(true);
+      return begun.receipt;
+    });
+    const states = () => launches.map(item => registry.readOnlySnapshot().receipts[item.launchId]!.state);
+    const deferred = new Set([launches[0]!.conversationId]);
+    await adoptStructuredHostsAtStartup({
+      registry, client: runtimeJournalClient(journal), refreshTranscriptState: async () => new Set(),
+      pipelineEvidence: () => ({ settled: new Set(), deferred }),
+      adopt: async () => [], adoptClaude: async () => [],
+      schedule: callback => { scheduled.push(callback); return {}; },
+    });
+    expect(structuredStartupDeferral()).toMatchObject({ hostKeys: [], fencedReceipts: 1 });
+    await scheduled.shift()!();
+    expect(states()).toEqual(["starting", "starting"]);
+    deferred.clear();
+    await scheduled.shift()!();
+    expect(states()).toEqual(["failed", "failed"]);
+    expect(structuredStartupDeferral()).toBeNull();
+    expect(scheduled).toHaveLength(0);
+  } finally {
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    journal.close();
+    registry.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("deferred pipeline evidence completes the pass with both engines retained, reconciles pending spawns outside the fence, and re-probes only the evidence until it moves (#1501)", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-pipeline-deferred-"));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"));
