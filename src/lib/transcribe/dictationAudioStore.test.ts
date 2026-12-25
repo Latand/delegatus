@@ -133,7 +133,7 @@ test("stored audio is transcribed in route-sized segments in order, and any fail
     expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toBe("part 1 part 2 part 3");
     expect(sizes).toEqual([44 + DICTATION_RETRY_SEGMENT_SECONDS * 16_000 * 2, 44 + DICTATION_RETRY_SEGMENT_SECONDS * 16_000 * 2, 44 + 10 * 16_000 * 2]);
     sizes.length = 0; fail = true;
-    expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toBeNull();
+    expect(await transcribeStoredAudio(new Int16Array(16_000 * seconds), 16_000, "uk")).toEqual({ failure: 503 });
     expect(await transcribeStoredAudio(new Int16Array(0), 16_000, "uk")).toBe("");
   } finally { globalThis.fetch = realFetch; }
 });

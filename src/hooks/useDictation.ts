@@ -17,7 +17,7 @@ import { useLocale } from "@/lib/i18n";
 import { TRANSCRIPTION_LANGUAGES, transcriptionLanguage, transcriptionResult, type TranscriptionLanguage } from "@/lib/transcribe/languages";
 import { rememberMicGrant } from "@/lib/micPermission";
 import { prepareDictationInput } from "@/lib/transcribe/dictationInput";
-import { DictationSession, DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_TOKEN_MS, type DictationLiveProvider } from "@/lib/transcribe/dictationSession";
+import { DictationSession, DICTATION_BUFFER_SAMPLES, DICTATION_CONNECT_MS, DICTATION_TOKEN_MS, type BatchFailure, type DictationLiveProvider } from "@/lib/transcribe/dictationSession";
 import { newDictationTrace, publishDictationTrace, type DictationTrace } from "@/lib/transcribe/dictationTrace";
 import { dictationAudioStore, transcribeStoredAudio, type StoredRecordingMeta } from "@/lib/transcribe/dictationAudioStore";
 
@@ -327,14 +327,18 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   };
 
   /* What a failed transcription keeps and what it does not, said exactly. */
-  const lostMessage = (seconds: number, shown: boolean, saved: boolean) => [
+  const batchReason = (failure: BatchFailure, retry = false) => typeof failure === "number"
+    ? t(retry ? "dictation.retryFailed" : "dictation.batchFailed", { status: failure })
+    : t(`dictation.batch.${failure}`);
+  const lostMessage = (seconds: number, shown: boolean, saved: boolean, failure?: BatchFailure) => [
+    ...(failure === undefined ? [] : [batchReason(failure)]),
     t("dictation.notRecognized", { seconds: Math.max(1, Math.round(seconds)) }),
     t(shown ? "dictation.shownKept" : "dictation.nothingShown"),
     t(saved ? "dictation.audioSaved" : "dictation.audioNotSaved"),
   ].join(" ");
 
-  const storedNotice = (meta: Pick<StoredRecordingMeta, "id" | "base" | "end" | "sampleRate" | "shownText">): StoredDictation => ({
-    id: meta.id, message: lostMessage((meta.end - meta.base) / meta.sampleRate, Boolean(meta.shownText.trim()), true),
+  const storedNotice = (meta: Pick<StoredRecordingMeta, "id" | "base" | "end" | "sampleRate" | "shownText">, failure?: BatchFailure): StoredDictation => ({
+    id: meta.id, message: lostMessage((meta.end - meta.base) / meta.sampleRate, Boolean(meta.shownText.trim()), true, failure),
   });
 
   const stopStream = (stream: MediaStream | null) => {
@@ -480,15 +484,16 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       return await store.pending(scope!);
     } catch { return []; /* Storage unavailable: nothing to offer. */ }
   };
-  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>) => {
+  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>, failed?: { id: string; reason: BatchFailure }) => {
     if (!mountedRef.current) return;
     for (const row of rows) if (row.adopted && row.shownText.trim()) {
       const keep = callbacksRef.current.onRecoveredText;
       if (keep) keep(row.shownText, row.shownText); else callbacksRef.current.onUnclaimedText(row.shownText);
     }
-    setStoredList(previous => rows.map(row => previous.find(item => item.id === row.id) ?? storedNotice(row)));
+    setStoredList(previous => rows.map(row => row.id === failed?.id
+      ? storedNotice(row, failed.reason)
+      : previous.find(item => item.id === row.id) ?? storedNotice(row)));
   };
-  const refreshStored = () => readStored().then(showStored);
   useEffect(() => {
     let current = true;
     void readStored().then(rows => { if (current) showStored(rows); });
@@ -507,8 +512,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       if (!loaded) { setStoredList(list => list.filter(item => item.id !== notice.id)); return; }
       const text = await transcribeStoredAudio(loaded.pcm, loaded.meta.sampleRate, loaded.meta.language);
       if (!mountedRef.current) return;
-      if (text === null) {
-        const failed = { id: notice.id, message: `${t("dictation.retryFailed")} ${t("dictation.audioSaved")}` };
+      if (typeof text !== "string") {
+        const failed = { id: notice.id, message: `${batchReason(text.failure, true)} ${t("dictation.audioSaved")}` };
         setStoredList(list => list.map(item => item.id === notice.id ? failed : item));
         return;
       }
@@ -747,7 +752,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           const minted = await mintLiveToken();
           return minted && minted !== "deadline" && minted.provider === provider && minted.authority === tokenAuthority ? minted.token : null;
         },
-        done: (text, issue, unrecognized = 0) => {
+        done: (text, issue, unrecognized = 0, failure) => {
           if (captureRef.current !== capture) return;
           captureRef.current = null;
           if (startGenerationRef.current === generation) startingRef.current = false;
@@ -780,12 +785,15 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
              the field, the audio stays in this browser for a retry, and the notice says so. */
           if (shown) onUnclaimedText(shown);
           waiters.forEach(resolve => resolve(null));
-          if (!owned) { onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+          if (!owned) { onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
           void store.fail(recording, shown).then(saved => {
             if (!mountedRef.current) return;
-            if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false)); return; }
+            if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
             /* A recording that continued offline into storage is transcribed from there right after Stop. */
-            void refreshStored().then(() => { if (issue === "stored") void retry(recording); });
+            void readStored().then(rows => {
+              showStored(rows, failure === undefined ? undefined : { id: recording, reason: failure });
+              if (issue === "stored") void retry(recording);
+            });
           });
         },
       }, prepared.ctx, worklet);

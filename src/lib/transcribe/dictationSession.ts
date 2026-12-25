@@ -67,11 +67,26 @@ const SEGMENT_WINDOW_SECONDS = 0.1;
  * transcription; "tail" and "recovery" lost the transcription of the retained audio. */
 export type DictationIssue = "tail" | "recovery" | "buffer" | "stored";
 
+export type BatchFailure = number | "signIn" | "missingKey" | "network" | "deadline" | "invalid";
+
+/** Stop and stored retries accept only known reasons or an HTTP status.
+ * Older servers and proxies may include private details in an error. */
+export async function batchResult(response: Response): Promise<{ text: string } | { failure: BatchFailure }> {
+  const json = await response.json().catch(() => null) as { text?: unknown; error?: unknown } | null;
+  if (response.ok) return typeof json?.text === "string" ? { text: json.text.trim() } : { failure: "invalid" };
+  const error = json?.error;
+  if (error === "ChatGPT sign-in required" || error === "ChatGPT session expired") return { failure: "signIn" };
+  if (error === "missing transcription key") return { failure: "missingKey" };
+  if (error === "transcription backend: HTTP 0 (network)") return { failure: "network" };
+  const upstream = typeof error === "string" && /^transcription backend: HTTP ([45]\d{2})$/.exec(error);
+  return { failure: upstream ? Number(upstream[1]) : response.status };
+}
+
 export interface DictationSessionCallbacks {
   partial(text: string): void;
   commit(text: string, language?: TranscriptionLanguage): void;
   /** `unrecognized` is the audio, in seconds, that no transcription accounted for when `text` is null. */
-  done(text: string | null, issue?: DictationIssue, unrecognized?: number): void;
+  done(text: string | null, issue?: DictationIssue, unrecognized?: number, failure?: BatchFailure): void;
   busy(): void;
   /** True while a dropped connection or a failed segment upload is being retried. */
   reconnecting?(active: boolean): void;
@@ -762,22 +777,26 @@ export class DictationSession {
     // did not drain, by close or by deadline, gets one bounded upload for its unreleased turns.
     const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS
       : this.openAi || this.drainExpired ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
-    const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery"); }, allowance);
+    const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery", "deadline"); }, allowance);
     try {
       const form = new FormData(); form.append("file", this.wav(), "dictation.wav"); form.append("language", this.callbacks.language);
       const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: abort.signal });
       if (this.ended) return;
-      const json = await response.json() as { text?: unknown };
+      const result = await batchResult(response);
       if (this.ended) return;
-      if (!response.ok || typeof json.text !== "string") throw new Error("Batch unavailable");
-      const text = json.text.trim();
+      if ("failure" in result) {
+        this.trace.batchOutcome = "error";
+        this.finish(null, "recovery", result.failure);
+        return;
+      }
+      const { text } = result;
       // After the provider confirmed earlier audio, a silent tail is simply the end of the speech.
       const complete = text !== "" || this.baseSample > 0;
       this.trace.batchOutcome = complete ? "ok" : "error";
       if (text) { this.trace.finalSegments++; this.trace.commits++; }
       this.finish(complete ? text : null, complete ? undefined : "recovery");
     } catch {
-      if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery"); }
+      if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery", "network"); }
     } finally { window.clearTimeout(timer); this.batchAbort = null; }
   }
   /** The retained audio from the seam up to `through` (all of it by default) as a 16-bit mono WAV
@@ -793,7 +812,7 @@ export class DictationSession {
     }
     return dictationWav(parts, this.ctx.sampleRate);
   }
-  private finish(text: string | null, issue?: DictationIssue): void {
+  private finish(text: string | null, issue?: DictationIssue, failure?: BatchFailure): void {
     if (this.ended) return;
     const unrecognized = (this.endSample - this.baseSample) / this.ctx.sampleRate;
     this.ended = true; this.stopInput(); this.clearConnect(); this.clearRetry();
@@ -811,7 +830,7 @@ export class DictationSession {
     // A recovered text never claims a loss, and a lost one never claims recovery.
     if (this.discarded) { this.callbacks.done(text, issue); return; }
     if (text !== null) { this.callbacks.done(text, this.limit ? "buffer" : undefined); return; }
-    this.callbacks.done(null, issue ?? "recovery", unrecognized);
+    this.callbacks.done(null, issue ?? "recovery", unrecognized, failure);
   }
   /** Retire the early capture when handing ownership to ElevenLabs, whose socket captures on its own. */
   release(): boolean {

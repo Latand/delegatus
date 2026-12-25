@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { ComposerBar } from "@/components/ComposerBar";
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
 import { invalidateLiveToken } from "@/hooks/useDictation";
+import { getLocale, setLocale, translate } from "@/lib/i18n";
 import { en } from "@/lib/i18n/en";
 import { DICTATION_BUFFER_SAMPLES, DICTATION_DRAIN_MS } from "@/lib/transcribe/dictationSession";
 import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
@@ -81,6 +82,7 @@ const uploadSizes: number[] = [];
 const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   const target = String(url);
   if (target.endsWith("/diagnostics")) return new Response(null, { status: 204 });
+  if (target.endsWith("/token") && provider === "chatgpt") return new Response(null, { status: 409 });
   if (target.endsWith("/token")) return Response.json({ provider, token: "fixture" });
   if (target.endsWith("/backend")) return Response.json({ backend: provider });
   if (target.endsWith("/api/transcribe")) { uploads.push(1); uploadSizes.push(((init!.body as FormData).get("file") as File).size); return batchAnswer(); }
@@ -146,7 +148,7 @@ const draft = () => composer.textRef.current;
 /* What a lost transcription says, exactly, in the active language. */
 const lost = (seconds: number, shown: boolean, saved: boolean) => [en["dictation.notRecognized"].replace("{seconds}", String(seconds)),
   en[shown ? "dictation.shownKept" : "dictation.nothingShown"], en[saved ? "dictation.audioSaved" : "dictation.audioNotSaved"]].join(" ");
-const lostStatus = (seconds: number, shown: boolean) => ({ kind: "err" as const, text: lost(seconds, shown, false) });
+const lostStatus = (seconds: number, shown: boolean) => ({ kind: "err" as const, text: `Transcription failed (HTTP 503). ${lost(seconds, shown, false)}` });
 const notice = () => dom.document.querySelector("[data-testid='dictation-stored']") as unknown as HTMLElement | null;
 const retryButton = () => dom.document.querySelector("[data-dictation-retry]") as unknown as HTMLButtonElement | null;
 const soniox = (ws: Socket, text: string) => ws.emit({ tokens: [{ text, is_final: false }] });
@@ -163,6 +165,51 @@ afterAll(async () => {
   await new Promise((resolve) => realSetTimeout(resolve, 20));
   Date.now = originalNow; dom.setTimeout = originalWindowTimeout; dom.clearTimeout = originalWindowClear;
   for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else Reflect.deleteProperty(globalThis, key); }
+});
+
+test.each([
+  ["en", "Transcription failed (HTTP 500).", 502, "transcription backend: HTTP 500"],
+  ["uk", "Помилка розпізнавання мовлення (HTTP 500).", 502, "transcription backend: HTTP 500"],
+  ["en", "Transcription failed (HTTP 502).", 502, "transcription backend: HTTP 500: private provider detail"],
+  ["uk", "Помилка розпізнавання мовлення (HTTP 503).", 503, null],
+  ["en", "Sign in to ChatGPT again.", 502, "ChatGPT session expired"],
+] as const)("a rejected batch keeps the draft and blocks voice send (%s, %s)", async (locale, reason, status, error) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    mount("soniox", true);
+    batchAnswer = () => error === null ? new Response("untrusted response", { status }) : Response.json({ error }, { status });
+    type("Typed words");
+    await composer.dictation.start(); await tick();
+    const ws = Socket.latest!;
+    ws.open(); audio(); audio();
+    final(ws, "confirmed words", 100);
+    soniox(ws, "shown words");
+    const sending = composer.stopAndSend();
+    await tick(); ws.drop();
+    await sending; await settleReact();
+    expect(uploads).toHaveLength(1);
+    expect(submitted).toEqual([]);
+    expect(draft()).toBe("Typed words confirmed words shown words");
+    expect(field().value).toBe(draft());
+    const message = dom.document.querySelector('[data-testid="composer-status"]')?.textContent;
+    expect(message).toBe([reason, translate(locale, "dictation.notRecognized", { seconds: 1 }),
+      translate(locale, "dictation.shownKept"), translate(locale, "dictation.audioNotSaved")].join(" "));
+  } finally { flushSync(() => setLocale(previous)); }
+});
+
+test("batch-only dictation reports a rejected WAV and keeps the recording for retry", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-batch";
+  mount("chatgpt", true, true);
+  type("Typed words");
+  batchAnswer = () => Response.json({ error: "transcription backend: HTTP 500" }, { status: 502 });
+  await composer.dictation.start(); await tick(); audio();
+  await composer.stopAndSend(); await settleAll();
+  expect(uploads).toHaveLength(1);
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Typed words");
+  expect(notice()!.textContent).toContain(`Transcription failed (HTTP 500). ${lost(1, false, true)}`);
+  expect(retryButton()).not.toBeNull();
 });
 
 test("OpenAI: confirmed words join the typed draft while recording, the draft stays editable and nothing is sent", async () => {
@@ -326,15 +373,17 @@ test("incident: a drop, Stop while reconnecting and a failed final transcription
   expect(draft()).toBe("Typed first. Confirmed words. and these were on screen");
   expect(field().value).toBe(draft()); expect(submitted).toEqual([]);
   // The notice says what is kept and offers the retry; the audio is in the store.
-  expect(notice()!.textContent).toContain(lost(5, true, true));
+  expect(notice()!.textContent).toContain(`Transcription failed (HTTP 503). ${lost(5, true, true)}`);
   expect(retryButton()!.textContent).toBe(en["dictation.retry"]);
   expect(composer.status).toBeNull();
   const kept = await dictationAudioStore()!.pending(scope);
   expect(kept.map(row => [row.end - row.base, row.shownText])).toEqual([[1600 * 49, "and these were on screen"]]);
-  // The retry fails while the network is still down: the audio stays and the notice says so.
+  // A retry gets a new reason. A provider detail cannot reach the notice.
+  batchAnswer = () => Response.json({ error: "private provider detail" }, { status: 502 });
   flushSync(() => retryButton()!.click()); await settleAll();
   expect(uploads).toHaveLength(2);
-  expect(notice()!.textContent).toContain(`${en["dictation.retryFailed"]} ${en["dictation.audioSaved"]}`);
+  expect(notice()!.textContent).not.toContain("private provider detail");
+  expect(notice()!.textContent).toContain(`The transcription retry failed (HTTP 502). ${en["dictation.audioSaved"]}`);
   expect(draft()).toBe("Typed first. Confirmed words. and these were on screen");
   // The network is back: the stored audio is transcribed and replaces the kept words in place.
   batchAnswer = () => Response.json({ text: "and these words came back." });

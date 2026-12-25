@@ -85,7 +85,8 @@ function audio(samples = 1600, value = 0.25) {
 }
 function segment(text: string, start: number, end: number) { return { tokens: [{ text, start_ms: start, end_ms: end, is_final: true }, { text: "<end>", is_final: true }] }; }
 /* The exact words of a lost transcription, in either shipped language. */
-const lostText = (seconds: number, shown: boolean, saved: boolean) => (["en", "uk"] as const).map(locale => [
+const lostText = (seconds: number, shown: boolean, saved: boolean, deadline = false) => (["en", "uk"] as const).map(locale => [
+  deadline ? translate(locale, "dictation.batch.deadline") : translate(locale, "dictation.batchFailed", { status: 503 }),
   translate(locale, "dictation.notRecognized", { seconds }), translate(locale, shown ? "dictation.shownKept" : "dictation.nothingShown"),
   translate(locale, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" "));
 afterEach(() => { flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren(); });
@@ -1095,7 +1096,7 @@ test("batch: a route that never answers keeps recording past the budget; with no
     }
     await settle();
     expect(errors).toHaveLength(1);
-    expect(lostText(DICTATION_BUFFER_SAMPLES / 16000, false, false)).toContain(errors[0]);
+    expect(lostText(DICTATION_BUFFER_SAMPLES / 16000, false, false, true)).toContain(errors[0]);
     expect(unclaimed).toEqual([]); expect(commits).toEqual([]);
     const trace = traces.at(-1) as { outcome: string; peakBufferedSamples: number; reconnects: number };
     expect(trace.outcome).toBe("incomplete"); expect(trace.reconnects).toBeGreaterThan(0);

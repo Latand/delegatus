@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
@@ -6,6 +7,8 @@ import { NextRequest } from "next/server";
 import * as codexAuth from "@/lib/codexAuth";
 import * as chatgpt from "@/lib/transcribe/chatgpt";
 import { configFilePath } from "@/lib/configDir";
+import { dictationWav } from "@/lib/transcribe/dictationSession";
+import * as local from "@/lib/transcribe/local";
 import * as policy from "@/lib/openaiServices/policy";
 import * as backend from "@/lib/transcribeBackend";
 
@@ -19,9 +22,9 @@ afterEach(() => {
   fs.rmSync(configFilePath("transcribe-backend"), { force: true });
 });
 
-async function upload(filename: string, type: string, language = "uk") {
+async function upload(filename: string, type: string, language = "uk", bytes: BlobPart = payload) {
   const form = new FormData();
-  form.append("file", new Blob([payload], { type }), filename);
+  form.append("file", new Blob([bytes], { type }), filename);
   if (language) form.append("language", language);
   // Serialize and parse real multipart bytes: returning a fabricated FormData
   // would hide Bun's filename-based MIME inference.
@@ -37,15 +40,15 @@ async function upload(filename: string, type: string, language = "uk") {
 
 describe("transcription multipart media guard", () => {
   test.each([
-    ["dictation.webm", "audio/webm", "video/webm", "audio/webm"],
-    ["dictation.weba", "audio/webm", "audio/webm", "audio/webm"],
-    ["dictation.ogv", "video/ogg", "video/ogg", "audio/ogg"],
-    ["dictation.ogg", "audio/ogg", "audio/ogg", "audio/ogg"],
-    ["dictation.mp4", "audio/mp4", "video/mp4", "audio/mp4"],
-    ["dictation.m4a", "audio/mp4", "audio/x-m4a", "audio/x-m4a"],
-    ["dictation.mp3", "audio/mpeg", "audio/mpeg", "audio/mpeg"],
-    ["dictation", "audio/webm", "", "audio/webm"],
-  ])("transcribes %s through the ChatGPT branch", async (filename, type, parsedType, upstreamType) => {
+    ["dictation.webm", "audio/webm", "video/webm", "audio/webm", ".webm"],
+    ["dictation.weba", "audio/webm", "audio/webm", "audio/webm", ".webm"],
+    ["dictation.ogv", "video/ogg", "video/ogg", "audio/ogg", ".ogg"],
+    ["dictation.ogg", "audio/ogg", "audio/ogg", "audio/ogg", ".ogg"],
+    ["dictation.mp4", "audio/mp4", "video/mp4", "audio/mp4", ".mp4"],
+    ["dictation.m4a", "audio/mp4", "audio/x-m4a", "audio/x-m4a", ".m4a"],
+    ["dictation.mp3", "audio/mpeg", "audio/mpeg", "audio/mpeg", ".mp3"],
+    ["dictation", "audio/webm", "", "audio/webm", ".webm"],
+  ])("transcribes %s through the ChatGPT branch", async (filename, type, parsedType, upstreamType, suffix) => {
     backend.writeTranscribeBackend("chatgpt");
 
     const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
@@ -65,7 +68,85 @@ describe("transcription multipart media guard", () => {
     expect(result.response.status).toBe(200);
     expect(await result.response.json()).toEqual({ text: "Transcribed speech" });
     expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(path.extname(audioPath)).toBe(suffix);
     expect(fs.existsSync(audioPath)).toBe(false);
+  });
+
+  test.each([200, 500])("uses a .wav temp file for PCM16 and removes it after upstream HTTP %i", async (status) => {
+    backend.writeTranscribeBackend("chatgpt");
+    const wav = await dictationWav([new Int16Array([0, 16384])], 16_000).arrayBuffer();
+    const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
+    let audioPath = "";
+    let uploadedType = "";
+    const transcribe = spyOn(chatgpt, "callTranscribe").mockImplementation(async (_auth, filePath, mime) => {
+      audioPath = filePath;
+      uploadedType = mime;
+      expect(fs.readFileSync(filePath)).toEqual(Buffer.from(wav));
+      return { status, body: JSON.stringify({ text: "Synthetic speech" }) };
+    });
+    restores.push(() => auth.mockRestore(), () => transcribe.mockRestore());
+
+    const { parsedType, response } = await upload("dictation.wav", "audio/wav", "uk", wav);
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(uploadedType).toBe(parsedType);
+    expect(uploadedType).toMatch(/^audio\/(wav|wave|x-wav|x-pn-wav|vnd\.wave)$/);
+    expect(path.extname(audioPath)).toBe(".wav");
+    expect(fs.existsSync(audioPath)).toBe(false);
+    expect(response.status).toBe(status === 200 ? 200 : 502);
+    expect(await response.json()).toEqual(status === 200
+      ? { text: "Synthetic speech" }
+      : { error: "transcription backend: HTTP 500" });
+  });
+
+  test("local transcription receives the same WAV suffix and cleans up on failure", async () => {
+    backend.writeTranscribeBackend("local");
+    const transcribe = spyOn(local, "localTranscribe").mockRejectedValue(new Error("private diagnostic"));
+    restores.push(() => transcribe.mockRestore());
+    const { response } = await upload("dictation.wav", "audio/wav", "uk", dictationWav([new Int16Array(16)], 16_000));
+    expect(response.status).toBe(502);
+    const [audioPath] = transcribe.mock.calls[0];
+    expect(path.extname(audioPath)).toBe(".wav");
+    expect(fs.existsSync(audioPath)).toBe(false);
+    expect(await response.text()).not.toContain("private diagnostic");
+  });
+
+  test.each(["openai", "soniox", "elevenlabs"] as const)("keeps %s provider diagnostics out of the response", async provider => {
+    const select = spyOn(policy, "resolveService").mockReturnValue({
+      feature: "dictation", requested: provider, effective: provider, available: true, held: false, lockedBy: null, apiKey: "fixture",
+    });
+    const send = spyOn(globalThis, "fetch").mockResolvedValue(new Response("private provider detail", { status: 500 }));
+    restores.push(() => select.mockRestore(), () => send.mockRestore());
+    const wav = dictationWav([new Int16Array(16)], 16_000);
+    const { response } = await upload("dictation.wav", "audio/wav", "uk", wav);
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: "transcription unavailable" });
+    expect(send).toHaveBeenCalledTimes(1);
+    if (provider === "elevenlabs") {
+      const file = (send.mock.calls[0][1]!.body as FormData).get("file") as File;
+      expect(await file.arrayBuffer()).toEqual(await wav.arrayBuffer());
+    }
+  });
+
+  test("a missing or expired ChatGPT session gives a fixed sign-in reason", async () => {
+    backend.writeTranscribeBackend("chatgpt");
+    const auth = spyOn(codexAuth, "readCodexAuth").mockReturnValue(null);
+    const transcribe = spyOn(chatgpt, "callTranscribe").mockResolvedValue({ status: 401, body: "private provider detail" });
+    restores.push(() => auth.mockRestore(), () => transcribe.mockRestore());
+    const missing = await upload("dictation.wav", "audio/wav");
+    expect(await missing.response.json()).toEqual({ error: "ChatGPT sign-in required" });
+    expect(transcribe).not.toHaveBeenCalled();
+    auth.mockReturnValue({ accessToken: "fixture", accountId: "fixture" });
+    const expired = await upload("dictation.wav", "audio/wav");
+    expect(await expired.response.json()).toEqual({ error: "ChatGPT session expired" });
+    expect(fs.existsSync(transcribe.mock.calls[0][1])).toBe(false);
+  });
+
+  test("rejects oversized audio before selecting a backend", async () => {
+    const select = spyOn(policy, "resolveService");
+    restores.push(() => select.mockRestore());
+    const { response } = await upload("dictation.wav", "audio/wav", "uk", new ArrayBuffer(16 * 1024 * 1024 + 1));
+    expect(response.status).toBe(413);
+    expect(select).not.toHaveBeenCalled();
   });
 
   test.each([

@@ -2917,13 +2917,14 @@ const DICTATION_RECOVERED = { en: "and these words came back from the saved audi
 function DictationStatusFixture() {
   const issue = params.get("issue");
   const lang = params.get("lang") === "uk" ? "uk" : "en";
-  const seeded = issue === "stored" || issue === "retried";
+  const seeded = issue === "stored" || issue === "retried" || issue === "batch";
   const [ready, setReady] = useState(!seeded);
   useEffect(() => {
     if (!seeded) return;
     const realFetch = window.fetch.bind(window);
     window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (new URL(String(input instanceof Request ? input.url : input), location.href).pathname === "/api/transcribe") {
+        if (issue === "batch") return Response.json({ error: "transcription backend: HTTP 500" }, { status: 502 });
         return Response.json({ text: DICTATION_RECOVERED[lang] });
       }
       return realFetch(input, init);
@@ -2936,12 +2937,12 @@ function DictationStatusFixture() {
       await store.fail("dictation-evidence-recording", DICTATION_SHOWN[lang]);
       setReady(true);
     })();
-  }, [seeded, lang]);
+  }, [seeded, lang, issue]);
   return ready ? <DictationStatusComposer issue={issue} lang={lang} /> : null;
 }
 function DictationStatusComposer({ issue, lang }: { issue: string | null; lang: "en" | "uk" }) {
   const { t } = useLocale();
-  const seeded = issue === "stored" || issue === "retried";
+  const seeded = issue === "stored" || issue === "retried" || issue === "batch";
   const composer = useComposer({ initialText: () => seeded || issue === "unsaved" ? `${DICTATION_DRAFT} ${DICTATION_SHOWN[lang]}` : DICTATION_DRAFT, persistText() {}, submit() {},
     dictationScope: seeded ? DICTATION_SCOPE : undefined });
   const recording = issue === "recognizing" || issue === "reconnecting" || issue === "offline";
