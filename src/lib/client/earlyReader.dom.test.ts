@@ -98,6 +98,8 @@ test("the checks of the store still decide about the document's record", async (
 
 test.each(["no database", "refused", "no store", "throws"] as const)("%s in the document leaves the reading to the application at once", async (found) => {
   const seen = boot(found, "saved");
+  // The page's own promise answers "nothing" and fails nobody.
+  expect(await early.__llvEarlyRecord!).toBeUndefined();
   expect((await indexedDbFilesSnapshotStore()!.read())?.etag).toBe('"open 2"');
   // Undone, or the application would find a database without its store and never save again.
   expect(seen.undone).toBe(found === "no database" ? 1 : 0);

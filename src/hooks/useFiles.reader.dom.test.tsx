@@ -107,7 +107,7 @@ async function open(first: Answer | null, then: Server, { age = 0, saved = saved
   const readStore = store.read;
   store.read = () => { page.reads += 1; return silentDisk ? new Promise(() => {}) : readStore(); };
   const lists: Array<(response: Response) => void> = [];
-  const page = { server: then, store, asked: [] as string[], document: undefined as EarlyReader | undefined, shown: [] as string[], reads: 0,
+  const page = { server: then, store, asked: [] as string[], document: undefined as EarlyReader | undefined, shown: [] as string[], members: [] as string[], reads: 0,
     restored: undefined as true | undefined, signIn: false, text: () => page.shown.at(-1), lists: () => lists.length,
     list: async (make: Answer) => { for (const resolve of lists.splice(0)) resolve(await make()); await turns(); },
     /** The list, served to `reader`. */
@@ -132,6 +132,7 @@ async function open(first: Answer | null, then: Server, { age = 0, saved = saved
   resetFilesClientCacheForTests(store);
   function Probe() {
     const team = useTeamView();
+    if (team?.mode === "team") page.members.push(`${team.me?.id} ${team.me?.role}`);
     page.signIn = useSignInRequired();
     useWorkspaces({ enabled: team?.mode === "team" });
     const data = useFiles(null);
@@ -182,6 +183,8 @@ for (const [change, after] of CHANGES) for (const slow of [null, TEAM, SPACES] a
     await pass(EARLY_READER_PATIENCE_MS);
     expect(page.shown).not.toContain("saved");
     expect(page.text()).toBe("empty");
+    // Nor does the page call the reader by A's name or role, unless both are theirs.
+    if (change !== "a project taken away") expect(page.members).not.toContain(`${A.id} ${A.role}`);
     if (after === signedOut) expect(page.signIn).toBe(true);
     if (after === signedOut) await page.list(() => refusal(401));
     expect(page.shown).not.toContain("saved");

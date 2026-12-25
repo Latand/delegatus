@@ -79,6 +79,8 @@ test("the first card is reported once, with the source of its rows and the time 
 });
 
 test("rows from the server say so, and a very long open stays inside the server's limit", () => {
+  // Saved rows standing elsewhere on the page are not the rows of this card.
+  board({}, { saved: true });
   notePhoneBoard(board({ inbox: [120] }));
   at = MAX_PHONE_OPEN_MS * 2;
   paint();
