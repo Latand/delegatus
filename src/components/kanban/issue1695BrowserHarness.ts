@@ -4086,6 +4086,7 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
   lane.git("update-ref", "refs/remotes/origin/main", mainTip);
   lane.git("checkout", "-q", LANE_BRANCH);
   lane.git("merge", "-q", "--no-edit", "main");
+  lane.git("restore", "--source=main", "assets/logo.bin");
   lane.write("src/long.ts", fs.readFileSync(path.join(lane.dir, "src/long.ts"), "utf8").replace("value10 = 10;", "value10 = 100;").replace("value110 = 110;", "value110 = 1100;"));
   const tip = lane.commit("long file edits");
   lane.git("checkout", "-q", "--detach");

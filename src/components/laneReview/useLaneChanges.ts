@@ -1,12 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import type { FileDiff } from "@/components/feed/diff";
 import type { LaneChangeFile, LaneChangeSummary } from "@/lib/pipelines/laneChanges";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { AlbumItem } from "@/lib/taskAlbum/album";
-import { readLane, readLaneFile, readLaneSummary, readTaskPictures, type FetchPort, type ReadFailure } from "./client";
+import { readLane, readLaneSummary, readTaskPictures, type FetchPort, type ReadFailure } from "./client";
 import { lanePictures, laneWords, wantsTaskPictures, type LanePicture, type LaneWords } from "./laneStory";
 
 /* The review's reads: the lane's changes, each file's lines, and the words and
@@ -26,16 +25,20 @@ export function useLaneChanges(port: FetchPort, pipelineId: string) {
   const retry = useCallback(() => { setLoad({ kind: "loading" }); setAsked((was) => was + 1); }, []);
   useEffect(() => {
     let live = true;
-    const read = () => void readLaneSummary(port, pipelineId).then((answer) => {
-      if (!live) return;
+    let latest = 0;
+    const read = async () => {
+      const request = ++latest;
+      const answer = await readLaneSummary(port, pipelineId);
+      if (!live || request !== latest) return;
       setLoad((current) => {
         if (current.kind !== "ready") return answer.ok ? { kind: "ready", summary: answer.value.summary } : { kind: "error", failure: answer };
         if (!answer.ok) return current;
-        const { base, head, uncommitted } = answer.value.summary;
-        return current.summary.head === head && current.summary.base === base && current.summary.uncommitted === uncommitted ? current : { kind: "ready", summary: answer.value.summary };
+        const { base, head, uncommitted, pullRequest, diffs } = answer.value.summary;
+        return current.summary.head === head && current.summary.base === base && current.summary.uncommitted === uncommitted
+          && current.summary.pullRequest === pullRequest && Boolean(current.summary.diffs) === Boolean(diffs) ? current : { kind: "ready", summary: answer.value.summary };
       });
-    });
-    read();
+    };
+    void read();
     window.addEventListener("focus", read);
     return () => {
       live = false;
@@ -43,31 +46,6 @@ export function useLaneChanges(port: FetchPort, pipelineId: string) {
     };
   }, [port, pipelineId, asked]);
   return { load, retry };
-}
-
-export type DiffEntry = { kind: "error"; failure: ReadFailure } | { kind: "ready"; file: FileDiff };
-
-/** Each file's lines over the pair of commits last asked for. A file is read
-    once for a pair; when the pair changes, its lines stay until the new ones
-    are here. A file with no entry yet is loading. */
-export function useLaneDiffs(port: FetchPort, pipelineId: string) {
-  const [entries, setEntries] = useState<Readonly<Record<string, DiffEntry>>>({});
-  const asked = useRef(new Map<string, string>());
-  const read = useCallback((base: string, head: string, path: string) => {
-    const pair = `${base}..${head}`;
-    if (asked.current.get(path) === pair) return;
-    asked.current.set(path, pair);
-    void readLaneFile(port, pipelineId, base, head, path).then((answer) => {
-      if (asked.current.get(path) !== pair) return;
-      setEntries((all) => ({ ...all, [path]: answer.ok ? { kind: "ready", file: answer.value.file } : { kind: "error", failure: answer } }));
-    });
-  }, [port, pipelineId]);
-  const again = useCallback((base: string, head: string, path: string) => {
-    asked.current.delete(path);
-    setEntries((all) => Object.fromEntries(Object.entries(all).filter(([held]) => held !== path)));
-    read(base, head, path);
-  }, [read]);
-  return { entries, read, again };
 }
 
 export interface LaneStory {
@@ -94,7 +72,7 @@ export function useLaneStory(port: FetchPort, pipelineId: string, head: string |
   }, [port, pipelineId, head]);
   const pipeline = lane.pipeline;
   const taskId = pipeline?.taskIds?.[0] ?? null;
-  const asks = Boolean(pipeline && taskId && wantsTaskPictures(pipeline, files));
+  const asks = Boolean(head && pipeline && taskId && wantsTaskPictures(pipeline, files));
   useEffect(() => {
     if (!asks || !taskId) return;
     let live = true;

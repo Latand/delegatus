@@ -3,7 +3,7 @@
 import { Waiting, type PaneZoom } from "@/components/preview/previewControls";
 import type { TFunction } from "@/lib/i18n";
 import { LaneFileView, LanePictureView } from "./LaneFileView";
-import { LaneOverview } from "./LaneOverview";
+import { LaneOverview, LargeChange } from "./LaneOverview";
 import { Refusal } from "./laneReviewParts";
 import type { LaneReview } from "./useLaneReview";
 
@@ -14,8 +14,9 @@ const ignore = () => {};
 export function LaneReviewBody({ t, review, phone, onBack, onZoom = ignore }: { t: TFunction; review: LaneReview; phone: boolean; onBack: () => void; onZoom?: (zoom: PaneZoom | null) => void }) {
   const { load, summary, story, page, address, step } = review;
   if (load.kind === "error") return <Refusal t={t} failure={load.failure} phone={phone} onRetry={review.retry} />;
-  /* The words and the files arrive together, so the list does not move under the pointer. */
-  if (!summary || !story.settled) return <Waiting />;
+  if (!summary) return <Waiting />;
+  if (!summary.diffs) return <LargeChange t={t} summary={summary} phone={phone} />;
+  if (!summary.total && !story.settled) return <Waiting />;
   if (page?.file) {
     return (
       <LaneFileView
@@ -24,10 +25,8 @@ export function LaneReviewBody({ t, review, phone, onBack, onZoom = ignore }: { 
         file={page.file}
         face={review.face}
         address={address}
-        entry={review.entry}
+        diff={review.diff}
         phone={phone}
-        onWhole={review.openWhole}
-        onAgain={review.readAgain}
         onStep={step}
         onBack={onBack}
         onZoom={onZoom}

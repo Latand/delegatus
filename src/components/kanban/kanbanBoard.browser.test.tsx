@@ -3300,16 +3300,16 @@ describe("lane changes", () => {
   }, 600_000);
 });
 
-/* The file preview and the lane review, on the files one agent made: every
-   kind of file, refusals, the review's words, pictures and files. */
 describe("what an agent made", () => {
-  browserTest("the file preview and the lane review, on a computer and on a phone", async () => {
-    const { captureMadeFiles } = await import("@/components/laneReview/madeFiles.fixture");
-    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", process.env.LLV_MADE_FILES_OUT ?? "made-files");
-    fs.mkdirSync(out, { recursive: true });
-    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
-    expect(await captureMadeFiles(browser, out)).toEqual([]);
-  }, 900_000);
+  for (const surface of ["review", "preview"] as const) {
+    browserTest(`${surface} on a computer and on a phone`, async () => {
+      const { captureMadeFiles } = await import("@/components/laneReview/madeFiles.fixture");
+      const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "made-files");
+      fs.mkdirSync(out, { recursive: true });
+      const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+      expect(await captureMadeFiles(browser, out, surface)).toEqual([]);
+    }, 900_000);
+  }
 });
 
 describe("retained worktree drilldown", () => {

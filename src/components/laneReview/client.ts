@@ -1,4 +1,3 @@
-import type { FileDiff } from "@/components/feed/diff";
 import type { ArtifactPreviewSource } from "@/components/preview/previewBus";
 import type { LaneChangeSummary } from "@/lib/pipelines/laneChanges";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -25,14 +24,8 @@ async function read<T>(fetchPort: FetchPort, url: string): Promise<ReadResult<T>
   }
 }
 
-const changesUrl = (pipelineId: string, query?: Record<string, string>) =>
-  `/api/pipelines/${encodeURIComponent(pipelineId)}/changes${query ? `?${new URLSearchParams(query).toString()}` : ""}`;
-
 export const readLaneSummary = (fetchPort: FetchPort, pipelineId: string) =>
-  read<{ summary: LaneChangeSummary }>(fetchPort, changesUrl(pipelineId));
-
-export const readLaneFile = (fetchPort: FetchPort, pipelineId: string, base: string, head: string, path: string) =>
-  read<{ file: FileDiff }>(fetchPort, changesUrl(pipelineId, { base, head, path }));
+  read<{ summary: LaneChangeSummary }>(fetchPort, `/api/pipelines/${encodeURIComponent(pipelineId)}/changes`);
 
 export const readLane = (fetchPort: FetchPort, pipelineId: string) =>
   read<{ pipeline: Pipeline }>(fetchPort, `/api/pipelines/${encodeURIComponent(pipelineId)}`);

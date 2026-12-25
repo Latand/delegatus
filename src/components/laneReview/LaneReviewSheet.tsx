@@ -57,7 +57,7 @@ export function LaneReviewSheet({ pipelineId, title, onClose, fetchPort }: { pip
       <section
         ref={sheetRef}
         tabIndex={-1}
-        className="flex min-h-0 w-full max-w-[1480px] flex-col overflow-hidden rounded-surface border border-border bg-card shadow-2 focus-visible:outline-none"
+        className={`flex min-h-0 w-full flex-col overflow-hidden rounded-surface border border-border bg-card shadow-2 focus-visible:outline-none ${review.summary?.pullRequest ? "max-w-[620px] self-center" : review.summary?.diffs === null ? "max-h-full max-w-[820px] self-center" : "max-w-[1480px]"}`}
         role="dialog"
         aria-modal="true"
         aria-label={t("laneReview.sheetAria", { title })}

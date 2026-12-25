@@ -29,7 +29,7 @@ export function LaneReviewPhoneSheet({ pipelineId, onClose, fetchPort }: { pipel
     <MobileSheet
       name="changes"
       title={named?.name ?? t("laneReview.what")}
-      full
+      full={!review.summary?.pullRequest}
       toEdge
       titleHidden={page !== null}
       onClose={onClose}

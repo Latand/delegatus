@@ -1,8 +1,11 @@
-import fs from "node:fs";
+import { access } from "node:fs/promises";
 
 import { diffFromGitFilePatch, REVIEW_DIFF_CAPS, type FileDiff } from "@/components/feed/diff";
+import { lanePullRequest, recordedLanePullRequest } from "@/lib/forge/resolve";
+import { boundedRepository, normalizeWorkLinkInput, workLinkUrl } from "@/lib/forge/workLinks";
+import { redactSecrets } from "@/lib/review";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import type { ExecOptions, ExecPort } from "@/lib/workflows/provision";
+import type { ExecPort } from "@/lib/workflows/provision";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineWorktreeChanges } from "./git";
 import type { Pipeline } from "./types";
 
@@ -14,8 +17,14 @@ import type { Pipeline } from "./types";
 
 export const LANE_CHANGE_LIMITS = { files: 200, uncommitted: 1_000 } as const;
 
-const GIT_OPTIONS: ExecOptions = { timeoutMs: 10_000 };
+const INLINE_LIMITS = { files: 10, lines: 400 } as const;
+const GIT_OPTIONS = { timeoutMs: 10_000 };
 const SHA_RE = /^[0-9a-f]{40}$/;
+
+function withDeadline(exec: ExecPort): ExecPort {
+  const signal = AbortSignal.timeout(GIT_OPTIONS.timeoutMs);
+  return (command, args, cwd, env, options) => exec(command, args, cwd, env, { ...options, signal });
+}
 
 export type LaneChangeOp = "add" | "update" | "delete";
 export type LaneChangeFile = { path: string; op: LaneChangeOp; added: number; removed: number; binary: boolean };
@@ -26,14 +35,19 @@ export type LaneChangeSummary = LaneRevisions & {
   branch: string;
   baseBranch: string;
   files: LaneChangeFile[];
+  added: number;
+  removed: number;
+  /** Null means counts only. The client never asks for individual patches. */
+  diffs: FileDiff[] | null;
+  pullRequest: string | null;
   /** Every changed file, listed or not. */
   total: number;
   truncated: boolean;
-  /** Paths the worktree holds uncommitted; never in the list. */
+  /** Uncommitted paths are counted only for inline reviews. */
   uncommitted: number;
 };
 
-export type LaneChangeError = { error: string; code: "head_unavailable" | "base_unavailable" | "git_failed" | "path_not_changed" };
+export type LaneChangeError = { error: string; code: "head_unavailable" | "base_unavailable" | "git_failed" | "path_not_changed" | "summary_only" };
 
 type LanePipeline = Pick<Pipeline, "repoDir" | "worktreeDir" | "branch" | "baseBranch" | "baseRef" | "lastPassedCommit">;
 
@@ -79,7 +93,7 @@ export async function laneChangeFiles(pipeline: LanePipeline, base: string, head
   const stats = new Map<string, { added: number; removed: number; binary: boolean }>();
   for (const record of counts) {
     const match = record.match(/^(-|\d+)\t(-|\d+)\t([\s\S]*)$/);
-    if (!match) return null;
+    if (!match || !match[3] || stats.has(match[3]) || (match[1] === "-") !== (match[2] === "-")) return null;
     const binary = match[1] === "-" && match[2] === "-";
     stats.set(match[3], { added: binary ? 0 : Number(match[1]), removed: binary ? 0 : Number(match[2]), binary });
   }
@@ -87,20 +101,94 @@ export async function laneChangeFiles(pipeline: LanePipeline, base: string, head
   for (let i = 0; i < statuses.length; i += 2) {
     const letter = statuses[i][0];
     const path = statuses[i + 1];
-    const stat = stats.get(path) ?? { added: 0, removed: 0, binary: false };
+    const stat = stats.get(path);
+    if (!stat || !Number.isSafeInteger(stat.added + stat.removed)) return null;
+    stats.delete(path);
     files.push({ path, op: letter === "A" ? "add" : letter === "D" ? "delete" : "update", ...stat });
   }
-  return files;
+  return stats.size ? null : files;
 }
 
-export async function laneChangeSummary(pipeline: LanePipeline, exec: ExecPort): Promise<LaneChangeSummary | LaneChangeError> {
+/** The decision covers the entire comparison, including the direct file route.
+    Check sizes without reading blobs: a generated single line can be enormous. */
+async function canShowDiff(pipeline: LanePipeline, base: string, head: string, files: LaneChangeFile[], changed: number, exec: ExecPort) {
+  if (files.length > INLINE_LIMITS.files || changed > INLINE_LIMITS.lines || files.some(file => file.binary)) return false;
+  if (!files.length) return true;
+  const sizes = await Promise.all([base, head].map(async revision => {
+    const paths = files.filter(file => file.op !== (revision === base ? "add" : "delete")).map(file => file.path);
+    if (!paths.length) return true;
+    const result = await exec("git", ["--literal-pathspecs", "ls-tree", "-l", "-z", revision, "--", ...paths], pipeline.repoDir, undefined, GIT_OPTIONS);
+    const entries = nulFields(result.stdout);
+    if (result.code !== 0 || !entries || entries.length !== paths.length) return false;
+    const expected = new Set(paths);
+    return entries.every(entry => {
+      const match = entry.match(/^\d+ blob [0-9a-f]+ +(\d+)\t([\s\S]+)$/);
+      return match && expected.delete(match[2]) && Number(match[1]) <= REVIEW_DIFF_CAPS.totalChars;
+    });
+  }));
+  return sizes.every(Boolean);
+}
+
+function pullRequestUrl(pipeline: Pipeline): string | null {
+  if (pipeline.delivery?.disposition === "comparison") return null;
+  const pr = recordedLanePullRequest(pipeline) ?? lanePullRequest(pipeline);
+  if (pr) return boundedRepository(pr.repository) && Number.isSafeInteger(pr.number) && pr.number > 0
+    ? workLinkUrl(pr.repository, pr.number, "pr") : null;
+
+  // Older lanes may keep only the observed URL, without a recorded project remote.
+  const urls = new Set<string>();
+  for (const run of pipeline.runs) for (const attempt of run.attempts) {
+    const seen = attempt.report?.provenance?.pullRequest;
+    if (!seen) continue;
+    const parsed = normalizeWorkLinkInput(seen.url, { repository: null });
+    if (parsed.ok && parsed.link.kind === "pr" && parsed.link.number === seen.number) {
+      urls.add(workLinkUrl(parsed.link.repository, seen.number, "pr"));
+    }
+  }
+  return urls.size === 1 ? [...urls][0] : null;
+}
+
+function totals(files: LaneChangeFile[]) {
+  let added = 0, removed = 0;
+  for (const file of files) {
+    added += file.added;
+    removed += file.removed;
+  }
+  return { added, removed };
+}
+
+async function readPatch(pipeline: LanePipeline, base: string, head: string, file: LaneChangeFile, exec: ExecPort): Promise<FileDiff | LaneChangeError> {
+  const patch = await exec("git", ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", base, head, "--", file.path], pipeline.repoDir, undefined, GIT_OPTIONS);
+  if (patch.code !== 0) return { error: "git could not read the file's diff", code: "git_failed" };
+  // Each changed line can have three context lines on either side. Both blobs fit the byte check.
+  const diff = diffFromGitFilePatch(file.path, file.op, patch.stdout, {
+    files: 1, hunksPerFile: INLINE_LIMITS.lines, linesPerFile: INLINE_LIMITS.lines * 7,
+    charsPerLine: REVIEW_DIFF_CAPS.totalChars, totalChars: REVIEW_DIFF_CAPS.totalChars * 2,
+  });
+  for (const hunk of diff.hunks) if (hunk.header) hunk.header = redactSecrets(hunk.header);
+  return { ...diff, added: file.added, removed: file.removed };
+}
+
+export async function laneChangeSummary(pipeline: Pipeline, run: ExecPort): Promise<LaneChangeSummary | LaneChangeError> {
   return withViewerOperation("pipelines.laneChanges", async () => {
+    const exec = withDeadline(run);
     const revisions = await resolveLaneRevisions(pipeline, exec);
     if ("error" in revisions) return revisions;
     const files = await laneChangeFiles(pipeline, revisions.base, revisions.head, exec);
     if (!files) return { error: "git could not list the lane's changes", code: "git_failed" };
+    const { added, removed } = totals(files);
+    const inline = await canShowDiff(pipeline, revisions.base, revisions.head, files, added + removed, exec);
+    const pullRequest = inline ? null : pullRequestUrl(pipeline);
+    const diffs: FileDiff[] | null = inline ? [] : null;
+    if (diffs) {
+      for (const file of files) {
+        const diff = await readPatch(pipeline, revisions.base, revisions.head, file, exec);
+        if ("error" in diff) return diff;
+        diffs.push(diff);
+      }
+    }
     let uncommitted = 0;
-    if (pipeline.worktreeDir && fs.existsSync(pipeline.worktreeDir)) {
+    if (inline && pipeline.worktreeDir && await access(pipeline.worktreeDir).then(() => true, () => false)) {
       const changes = await pipelineWorktreeChanges(pipeline, exec, LANE_CHANGE_LIMITS.uncommitted);
       if (changes.ok) uncommitted = changes.paths.length;
     }
@@ -108,9 +196,10 @@ export async function laneChangeSummary(pipeline: LanePipeline, exec: ExecPort):
       ...revisions,
       branch: pipeline.branch,
       baseBranch: pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH,
-      files: files.slice(0, LANE_CHANGE_LIMITS.files),
+      files: pullRequest ? [] : files,
+      added, removed, diffs, pullRequest,
       total: files.length,
-      truncated: files.length > LANE_CHANGE_LIMITS.files,
+      truncated: Boolean(pullRequest),
       uncommitted,
     };
   });
@@ -118,18 +207,19 @@ export async function laneChangeSummary(pipeline: LanePipeline, exec: ExecPort):
 
 /** One file's diff over exactly this pair. A path the pair does not change is
     refused before git sees it, and git reads it as a literal path. */
-export async function laneFileDiff(pipeline: LanePipeline, base: string, head: string, path: string, exec: ExecPort): Promise<FileDiff | LaneChangeError> {
+export async function laneFileDiff(pipeline: LanePipeline, base: string, head: string, path: string, run: ExecPort): Promise<FileDiff | LaneChangeError> {
   return withViewerOperation("pipelines.laneChanges", async () => {
+    const exec = withDeadline(run);
     if (!SHA_RE.test(base) || !SHA_RE.test(head)) return { error: "base and head must be full commit ids", code: "git_failed" };
     const files = await laneChangeFiles(pipeline, base, head, exec);
     if (!files) return { error: "git could not list the lane's changes", code: "git_failed" };
     const file = files.find((entry) => entry.path === path);
     if (!file) return { error: "this path is not changed between base and head", code: "path_not_changed" };
-    const patch = await exec("git", ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", base, head, "--", path], pipeline.repoDir, undefined, GIT_OPTIONS);
-    if (patch.code !== 0) return { error: "git could not read the file's diff", code: "git_failed" };
-    const diff = diffFromGitFilePatch(path, file.op, patch.stdout, REVIEW_DIFF_CAPS);
-    /* numstat's counts are the whole file's, before any cap. */
-    return file.binary ? { ...diff, binary: true, hunks: [] } : { ...diff, added: file.added, removed: file.removed };
+    const { added, removed } = totals(files);
+    if (!await canShowDiff(pipeline, base, head, files, added + removed, exec)) {
+      return { error: "this comparison has counts only", code: "summary_only" };
+    }
+    return readPatch(pipeline, base, head, file, exec);
   });
 }
 

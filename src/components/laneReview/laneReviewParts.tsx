@@ -79,12 +79,12 @@ function KindGlyph({ path }: { path: string }) {
 }
 
 /** Lines written and lines taken away. */
-export function LineCounts({ added, removed, className = "text-ui" }: { added: number; removed: number; className?: string }) {
-  if (!added && !removed) return null;
+export function LineCounts({ added, removed, both = false, className = "text-ui" }: { added: number; removed: number; both?: boolean; className?: string }) {
+  if (!both && !added && !removed) return null;
   return (
     <span className={`flex shrink-0 gap-1.5 tabular-nums ${className}`}>
-      {added ? <span className="text-diff-add">+{added}</span> : null}
-      {removed ? <span className="text-diff-del">−{removed}</span> : null}
+      {both || added ? <span className="text-diff-add">+{added}</span> : null}
+      {both || removed ? <span className="text-diff-del">−{removed}</span> : null}
     </span>
   );
 }
@@ -97,10 +97,11 @@ const GROUPS = ["pictures", "update", "add", "delete"] as const;
  * counts. `column` is the narrow list beside an open file; it follows the file
  * and also names the pictures that the overview shows as pictures.
  */
-export function LaneFileList({ t, pages, current = null, column = false, phone, onOpen }: {
+export function LaneFileList({ t, pages, current = null, column = false, phone, below, onOpen }: {
   t: TFunction;
   pages: readonly LanePage[];
   current?: string | null;
+  below?: (path: string) => ReactNode;
   column?: boolean;
   phone: boolean;
   onOpen: (key: string) => void;
@@ -118,11 +119,11 @@ export function LaneFileList({ t, pages, current = null, column = false, phone, 
     <div ref={listRef} className={`flex flex-col ${column ? "gap-3 p-2" : "-mx-2.5 gap-4"}`} data-lane-review-files={column ? "column" : "list"}>
       {groups.map(({ group, inside }) => (
         <section key={group} aria-label={t(group === "pictures" ? "laneReview.pictures" : `laneReview.group.${group}`)} data-lane-review-group={group}>
-          <h4 className={`flex items-baseline gap-1.5 px-2.5 text-ui font-semibold text-secondary ${phone ? "pb-0.5" : "pb-1"} ${column ? "pt-1" : ""}`}>
+          {column ? <h4 className="flex items-baseline gap-1.5 px-2.5 py-1 text-ui font-semibold text-secondary">
             {t(group === "pictures" ? "laneReview.pictures" : `laneReview.group.${group}`)}
             {groups.length > 1 ? <span className="font-normal tabular-nums">{inside.length}</span> : null}
-          </h4>
-          <ul className="flex list-none flex-col">
+          </h4> : null}
+          <ul className={`flex list-none flex-col ${column ? "" : "gap-4"}`}>
             {inside.map((page) => {
               const { name, folder } = splitPath(page.path);
               const { file } = page;
@@ -133,16 +134,17 @@ export function LaneFileList({ t, pages, current = null, column = false, phone, 
                     title={page.path}
                     data-lane-review-file={page.key}
                     aria-current={page.key === current ? "true" : undefined}
-                    className={`flex w-full min-w-0 items-center gap-2.5 rounded-control px-2.5 text-left text-body text-primary hover:bg-sunken ${FOCUS} ${phone ? "min-h-11" : column ? "min-h-8 scroll-my-12" : "min-h-9"} ${page.key === current ? "bg-sunken font-semibold" : ""}`}
+                    className={`flex w-full min-w-0 items-center gap-2.5 rounded-control px-2.5 text-left text-body text-primary hover:bg-sunken ${column ? "" : "font-semibold"} ${FOCUS} ${phone ? "min-h-11" : column ? "min-h-8 scroll-my-12" : "min-h-9"} ${page.key === current ? "bg-sunken font-semibold" : ""}`}
                     onClick={() => onOpen(page.key)}
                   >
                     <KindGlyph path={page.path} />
                     <FileName name={tight ? names.get(page.key)! : name} className={tight ? "flex-1" : "max-w-[60%] shrink-0"} />
                     {tight ? null : <FolderName folder={folder} className="flex-1 text-ui text-secondary" />}
-                    {file && (file.added || file.removed) ? <LineCounts added={file.added} removed={file.removed} />
+                    {file && (file.added || file.removed) ? <LineCounts added={file.added} removed={file.removed} className="text-ui font-normal" />
                       /* A picture or another file without lines still says that it is not the one it was. */
                       : file?.op === "update" ? <span className="shrink-0 text-ui text-secondary">{t("laneReview.changed")}</span> : null}
                   </button>
+                  {below?.(page.path)}
                 </li>
               );
             })}

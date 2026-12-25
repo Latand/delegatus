@@ -73,6 +73,10 @@ async function serve(input: string): Promise<Response> {
 
 beforeEach(() => {
   lane = createLaneRepo(SANDBOX);
+  lane.git("checkout", "-q", LANE_BRANCH);
+  lane.git("restore", "--source=main", "assets/logo.bin");
+  lane.commit("text only");
+  lane.git("checkout", "-q", "--detach");
   pipeline = lane.pipeline();
   summaryStatus = null;
   asked = [];
@@ -150,15 +154,15 @@ describe("on a computer", () => {
     pipeline = { ...pipeline, runs: reported({ taskSummary: { headline: "The empty page now helps", text: "It names the words it looked for.\n\nIt offers one button.", left: "Check it on a real board." } }) };
     mount();
     expect(state()).toBe("loading");
-    await until(() => Boolean($("[data-lane-review-overview]")), "the first page");
+    await until(() => Boolean($("[data-lane-review-words]")), "the first page");
     expect([...$("[data-lane-review-words]")!.children].map((part) => part.textContent)).toEqual(["The empty page now helps", "It names the words it looked for.", "It offers one button.", "Left to do: Check it on a real board."]);
     /* What changed, what is new, what is gone, each said once over its files. */
     expect($$("[data-lane-review-group]").map((group) => [group.getAttribute("data-lane-review-group"), [...group.querySelectorAll("[data-lane-review-file]")].map((row) => row.getAttribute("data-lane-review-file"))]))
-      .toEqual([["update", ["src/app.ts", "assets/logo.bin"]], ["add", ["src/added.ts"]], ["delete", ["src/gone.ts"]]]);
-    /* A file without lines says that it is not the one it was. */
-    expect($('[data-lane-review-file="assets/logo.bin"]')!.textContent).toBe("logo.binassetschanged");
+      .toEqual([["update", ["src/app.ts"]], ["add", ["src/added.ts"]], ["delete", ["src/gone.ts"]]]);
+    expect($$("[data-lane-review-rows]")).toHaveLength(3);
+    expect(rows()).toContain("line five");
     expect($('[data-lane-review-file="src/app.ts"]')!.textContent).toBe("app.tssrc+2−1");
-    expect($("[data-lane-review-count]")!.textContent).toBe("4 files+3−2");
+    expect($("[data-lane-review-count]")!.textContent).toBe("3 files+3−2");
     expect(compared()).toBe(pairOf("main", LANE_BRANCH));
   });
 
@@ -180,13 +184,11 @@ describe("on a computer", () => {
     expect($$("[data-lane-review-break]").map((gap) => gap.textContent)).toEqual(["1 unchanged line", "14 unchanged lines"]);
   });
 
-  test("the arrows step from file to file, and a file with no lines says why", async () => {
+  test("the arrows step from file to file", async () => {
     await ready();
     click('[data-lane-review-file="src/app.ts"]');
     press("[data-lane-review]", "ArrowRight");
-    expect(openFile()).toBe("assets/logo.bin");
-    await until(() => Boolean($("[data-lane-review-no-lines]")), "the binary file's note");
-    press("[data-lane-review]", "ArrowRight");
+    expect(openFile()).toBe("src/added.ts");
     press("[data-lane-review]", "ArrowRight");
     expect(openFile()).toBe("src/gone.ts");
     /* The last file is the end, and the first page stands before the first one. */
@@ -217,7 +219,7 @@ describe("on a computer", () => {
     /* The lines they were reading stay until the new ones are here. */
     await until(() => { expect(rows()).toContain("line five"); return rows().includes("line 0a"); }, "the new version");
     expect(openFile()).toBe("src/app.ts");
-    expect(asked.some((url) => url.includes(`head=${lane.git("rev-parse", LANE_BRANCH)}`))).toBe(true);
+    expect(asked.some((url) => url.includes("/changes?"))).toBe(false);
     /* A re-read that finds nothing new, or fails, leaves the page as it is. */
     const reads = asked.length;
     summaryStatus = 500;
@@ -228,19 +230,20 @@ describe("on a computer", () => {
 
   test("pictures: a pressed tile opens the review's own page of the picture, and Back returns to the tile", async () => {
     lane.git("checkout", "-q", LANE_BRANCH);
-    lane.write("evidence/board-1440.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]));
-    lane.write("evidence/board-390.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1]));
+    lane.write("evidence/board-1440.svg", "<svg/>");
+    lane.write("evidence/board-390.svg", "<svg/>");
     lane.commit("pictures");
     lane.git("checkout", "-q", "--detach");
     pipeline = { ...pipeline, taskIds: ["t-1"], runs: reported({ result: "Done." }) };
     await ready();
-    expect($$("[data-lane-review-picture]").map((tile) => tile.getAttribute("data-lane-review-picture"))).toEqual(["board-1440.png", "board-390.png"]);
-    click('[data-lane-review-picture="board-390.png"]');
-    expect(openFile()).toBe("evidence/board-390.png");
+    await until(() => Boolean($("[data-lane-review-picture]")), "picture tiles");
+    expect($$("[data-lane-review-picture]").map((tile) => tile.getAttribute("data-lane-review-picture"))).toEqual(["board-1440.svg", "board-390.svg"]);
+    click('[data-lane-review-picture="board-390.svg"]');
+    expect(openFile()).toBe("evidence/board-390.svg");
     expect($("[data-lane-review-whole]")).not.toBeNull();
-    expect($('[data-lane-review-files="column"] [aria-current="true"]')!.getAttribute("data-lane-review-file")).toBe("evidence/board-390.png");
+    expect($('[data-lane-review-files="column"] [aria-current="true"]')!.getAttribute("data-lane-review-file")).toBe("evidence/board-390.svg");
     click("[data-lane-review-back]");
-    await until(() => (dom.document.activeElement as unknown as HTMLElement | null)?.getAttribute("data-lane-review-picture") === "board-390.png", "the focus on the tile");
+    await until(() => (dom.document.activeElement as unknown as HTMLElement | null)?.getAttribute("data-lane-review-picture") === "board-390.svg", "the focus on the tile");
   });
 
   test("the whole file steps through the review's own pages, and closing it leaves the review on the last one", async () => {
@@ -254,27 +257,93 @@ describe("on a computer", () => {
       const { layer, siblings, onLeave } = opened[0]!;
       expect(layer).toBe("overlay");
       /* Every file has its number here, those with nothing to open too. */
-      expect(siblings!.map(({ path: name, refused }) => [name, refused])).toEqual([["src/app.ts", undefined], ["assets/logo.bin", "unsupported"], ["src/added.ts", undefined], ["src/gone.ts", "removed"]]);
+      expect(siblings!.map(({ path: name, refused }) => [name, refused])).toEqual([["src/app.ts", undefined], ["src/added.ts", undefined], ["src/gone.ts", "removed"]]);
       flushSync(() => onLeave!(siblings![0] as PreviewFile));
       expect(openFile()).toBe("src/app.ts");
-      flushSync(() => onLeave!(siblings![3] as PreviewFile));
+      flushSync(() => onLeave!(siblings![2] as PreviewFile));
       expect(openFile()).toBe("src/gone.ts");
     } finally {
       stop();
     }
   });
 
-  test("a file cut in the middle says so where it ends, and offers the rest", async () => {
+  test("a long line within the byte budget is shown in full", async () => {
     lane.git("checkout", "-q", LANE_BRANCH);
-    lane.write("src/export.min.json", `${"x".repeat(5_000)}\n`);
+    lane.write("src/export.min.json", `${"x".repeat(5_000)}tail\n`);
     lane.commit("one long line");
-    lane.git("checkout", "-q", "--detach");
-    pipeline = { ...pipeline, taskIds: ["t-1"] };
     await ready();
-    click('[data-lane-review-file="src/export.min.json"]');
-    await until(() => Boolean($("[data-lane-review-cut]")), "the end of the shown part");
-    expect($("[data-lane-review-cut]")!.textContent).toBe("Only the beginning is shown.Open the whole file");
-    expect($("[data-lane-review-cut-whole]")!.tagName).toBe("BUTTON");
+    expect(text()).toContain("tail");
+  });
+
+  test("all 400 changed lines appear under the ten filenames on open", async () => {
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.git("restore", "--source=main", "--staged", "--worktree", ".");
+    for (let i = 0; i < 10; i++) lane.write(`part-${i}.txt`, "line\n".repeat(40));
+    lane.commit("exact limit");
+    await ready();
+    expect($$("[data-lane-review-file]")).toHaveLength(10);
+    expect($$("[data-lane-review-row]")).toHaveLength(400);
+    expect($("[data-lane-review-pr]")).toBeNull();
+  });
+
+  test("large changes have no file pages and gain one GitHub link when a PR appears", async () => {
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.write("src/long.ts", "extra\n".repeat(401));
+    lane.commit("over budget");
+    mount();
+    await until(() => Boolean($("[data-lane-review-counts]")), "file counts");
+    expect($("[data-lane-review-count]")!.textContent).toBe("4 files+404−2");
+    expect($$("[data-lane-review-counts] li").map(row => row.textContent)).toEqual([
+      "src/added.ts+1", "src/app.ts+2−1", "src/gone.ts−1", "src/long.ts+401",
+    ]);
+    press("[data-lane-review]", "ArrowRight");
+    expect(openFile()).toBeNull();
+    expect($("[data-lane-review-large] :is(button,a)")).toBeNull();
+    expect(asked).toEqual([`/api/pipelines/${pipeline.id}/changes`]);
+    pipeline.workLinks = [{ kind: "pr", repository: "example/project", number: 42, addedAt: "2026-10-23T09:10:00.000Z", addedBy: "agent" }];
+    comeBack();
+    await until(() => Boolean($("[data-lane-review-pr]")), "PR link");
+    expect($$("[data-lane-review-large] a").map(link => link.getAttribute("href"))).toEqual(["https://github.com/example/project/pull/42"]);
+    expect($("[data-lane-review-counts], [data-lane-review-rows]")).toBeNull();
+    expect(asked.every(url => url.endsWith("/changes"))).toBe(true);
+  });
+
+  test("a delayed small reply cannot replace newer counts after focus returns", async () => {
+    const stale = await serve(`/api/pipelines/${pipeline.id}/changes`);
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    let first = true;
+    const fetchPort = (url: string) => {
+      if (!first) return serve(url);
+      first = false;
+      return pending;
+    };
+    root = createRoot(host);
+    flushSync(() => root!.render(<LaneReviewSheet pipelineId={pipeline.id} title="Lane fixture" onClose={() => {}} fetchPort={fetchPort} />));
+    await until(() => !first, "initial request");
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.write("extra.txt", "extra\n".repeat(401));
+    lane.commit("cross the limit");
+    comeBack();
+    await until(() => Boolean($("[data-lane-review-counts]")), "latest request");
+    release(stale);
+    await until(() => stale.bodyUsed, "older response");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect($("[data-lane-review-counts]")).not.toBeNull();
+    expect($("[data-lane-review-rows]")).toBeNull();
+  });
+
+  test("a binary added while a file is open replaces the diff with counts", async () => {
+    await ready();
+    click('[data-lane-review-file="src/app.ts"]');
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.write("image.bin", Buffer.from([0, 1]));
+    lane.commit("binary");
+    comeBack();
+    await until(() => Boolean($("[data-lane-review-counts]")), "binary summary");
+    expect(text()).toContain("image.binBinary");
+    expect(openFile()).toBeNull();
+    expect(text()).not.toContain("line five");
   });
 
   test("a lane that changed nothing says so in one sentence, and a refusal says why and what to do", async () => {
@@ -332,7 +401,7 @@ describe("on a phone", () => {
     click('[data-lane-review-file="src/accounts/index.ts"]');
     await until(() => rows().includes("export const accounts"), "the phone's lines");
     expect($("[data-lane-review-file]")).toBeNull();
-    expect($("[data-lane-review-place]")!.textContent).toBe("3 / 6");
+    expect($("[data-lane-review-place]")!.textContent).toBe("2 / 5");
     expect($("[data-lane-review-named]")!.textContent).toContain("src/accounts");
     expect($("textarea, input, [data-lane-review-rows] button")).toBeNull();
     /* Back is the list, not the board. */

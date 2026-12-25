@@ -2,10 +2,10 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { DiffLine } from "@/components/feed/diff";
+import type { DiffLine, FileDiff } from "@/components/feed/diff";
 import { ArtifactBody, documentKind, useArtifact } from "@/components/preview/ArtifactBody";
 import type { ArtifactFailure } from "@/components/preview/artifactResource";
-import { useAwake, ViewPill, Waiting, type PaneZoom } from "@/components/preview/previewControls";
+import { useAwake, ViewPill, type PaneZoom } from "@/components/preview/previewControls";
 import type { PreviewFile } from "@/components/preview/previewQueue";
 import { useDocumentHand } from "@/components/preview/useDocumentHand";
 import { classifyArtifact } from "@/lib/artifact/classify";
@@ -13,8 +13,7 @@ import type { TFunction } from "@/lib/i18n";
 import { numberRows, type NumberedRow } from "@/lib/laneReview/model";
 import type { LaneChangeFile } from "@/lib/pipelines/laneChanges";
 import { laneFileSource } from "./client";
-import { Notice, PRIMARY, Refusal } from "./laneReviewParts";
-import type { DiffEntry } from "./useLaneChanges";
+import { Notice } from "./laneReviewParts";
 
 /* One file of a lane: a picture, a PDF or a new document as itself, every
    other file as the lines that changed. */
@@ -55,16 +54,13 @@ export function facesOf(file: LaneChangeFile, address: PreviewFile | null): read
   return kind === "text" && file.op === "update" ? ["lines", "look"] : ["look", "lines"];
 }
 
-export function LaneFileView({ t, file, face, address, entry, phone, onWhole, onAgain, onStep, onBack, onZoom }: {
+export function LaneFileView({ t, file, face, address, diff, phone, onStep, onBack, onZoom }: {
   t: TFunction;
   file: LaneChangeFile;
   face: LaneFace;
   address: PreviewFile | null;
-  entry: DiffEntry | undefined;
+  diff: FileDiff | undefined;
   phone: boolean;
-  /** Opens the file over the whole window; null where it has no address. */
-  onWhole: (() => void) | null;
-  onAgain: () => void;
   onStep: (direction: -1 | 1) => void;
   onBack: () => void;
   onZoom: (zoom: PaneZoom | null) => void;
@@ -73,7 +69,7 @@ export function LaneFileView({ t, file, face, address, entry, phone, onWhole, on
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-lane-review-file-view={file.path} data-lane-review-face={face}>
       {face === "look" && address
         ? <LaneFileLook file={address} phone={phone} onStep={onStep} onBack={onBack} onZoom={onZoom} />
-        : <LaneFileLines t={t} file={file} entry={entry} refusable={address === null} phone={phone} onWhole={onWhole} onAgain={onAgain} onStep={onStep} onZoom={onZoom} />}
+        : <LaneFileLines t={t} file={file} diff={diff} phone={phone} onStep={onStep} onZoom={onZoom} />}
     </div>
   );
 }
@@ -93,15 +89,11 @@ function LaneFileLook({ file, phone, onStep, onBack, onZoom }: LookProps) {
   return <ArtifactBody file={file} read={read} mobile={phone} wide={!phone} onReload={() => setAgain((was) => was + 1)} onStep={onStep} onClose={onBack} onZoom={onZoom} onFacts={ignore} />;
 }
 
-function LaneFileLines({ t, file, entry, refusable, phone, onWhole, onAgain, onStep, onZoom }: {
+function LaneFileLines({ t, file, diff, phone, onStep, onZoom }: {
   t: TFunction;
   file: LaneChangeFile;
-  entry: DiffEntry | undefined;
-  /** The file has no address of its own, so its picture or document cannot be shown. */
-  refusable: boolean;
+  diff: FileDiff | undefined;
   phone: boolean;
-  onWhole: (() => void) | null;
-  onAgain: () => void;
   onStep: (direction: -1 | 1) => void;
   onZoom: (zoom: PaneZoom | null) => void;
 }) {
@@ -113,37 +105,29 @@ function LaneFileLines({ t, file, entry, refusable, phone, onWhole, onAgain, onS
     onZoom(zoom);
     return () => onZoom(null);
   }, [zoom, onZoom]);
-  const rows = useMemo(() => (entry?.kind === "ready" ? numberRows(entry.file.hunks) : []), [entry]);
-  /* One column counts one version: the new one, or, for a deleted file, the only one it had. */
-  const shown = file.op === "delete" ? "old" : "new";
-  const digits = useMemo(() => rows.reduce((most, row) => Math.max(most, String(row[shown] ?? "").length), 2), [rows, shown]);
-  const kind = classifyArtifact(file.path)?.kind;
-  const picturable = kind === "image" || kind === "pdf";
-  const said = entry?.kind === "ready" && (entry.file.binary || !rows.length)
-    ? t(file.op === "delete" ? "laneReview.deletedWhole" : entry.file.binary ? (picturable && refusable ? "laneReview.noTask" : "laneReview.noLines") : "laneReview.noText")
-    : null;
   return (
     <div ref={paneRef} className="relative flex min-h-0 flex-1 flex-col">
       <div ref={scrollRef} data-preview-scroll="" data-lane-review-diff="" className="flex min-h-0 flex-1 touch-pan-x touch-pan-y flex-col overflow-auto">
-        {!entry ? <Waiting /> : entry.kind === "error" ? <Refusal t={t} failure={entry.failure} phone={phone} onRetry={onAgain} />
-          : said ? <Notice phone={phone} say={said} mark="no-lines" /> : (
-            <div className="pb-[calc(0.5rem+var(--sheet-foot,0px))] pt-2 font-mono text-ui leading-6" style={{ zoom: scale }} data-lane-review-rows="">
-              {rows.map((row, at) => (
-                <Fragment key={at}>
-                  {row.start ? <Skipped t={t} count={skippedBefore(rows, at)} first={at === 0} /> : null}
-                  <Line line={row.line} number={row[shown]} digits={digits} phone={phone} />
-                </Fragment>
-              ))}
-              {entry.file.truncated ? (
-                <div className={`flex flex-wrap items-center gap-x-3 gap-y-2 pb-3 pt-5 font-sans ${phone ? "px-4" : "pl-14 pr-5"}`} data-lane-review-cut="">
-                  <p className="text-body text-primary">{t("laneReview.cut")}</p>
-                  {onWhole ? <button type="button" className={`${PRIMARY} ${phone ? "h-11" : "h-8"}`} data-lane-review-cut-whole="" onClick={onWhole}>{t("laneReview.wholeFile")}</button> : null}
-                </div>
-              ) : null}
-            </div>
-          )}
+        {diff?.hunks.length ? <DiffRows t={t} diff={diff} phone={phone} scale={scale} />
+          : <Notice phone={phone} say={t(file.op === "delete" ? "laneReview.deletedWhole" : "laneReview.noText")} mark="no-lines" />}
       </div>
       {scale === 1 ? null : <ViewPill zoom={zoom} scale={scale} zoomed awake={awake} mobile={phone} />}
+    </div>
+  );
+}
+
+export function DiffRows({ t, diff, phone, scale = 1 }: { t: TFunction; diff: FileDiff; phone: boolean; scale?: number }) {
+  const rows = useMemo(() => numberRows(diff.hunks), [diff]);
+  const shown = diff.op === "delete" ? "old" : "new";
+  const digits = rows.reduce((most, row) => Math.max(most, String(row[shown] ?? "").length), 2);
+  return (
+    <div className="pb-[calc(0.5rem+var(--sheet-foot,0px))] pt-2 font-mono text-ui leading-6" style={{ zoom: scale }} data-lane-review-rows="">
+      {rows.map((row, at) => (
+        <Fragment key={at}>
+          {row.start ? <Skipped t={t} count={skippedBefore(rows, at)} first={at === 0} /> : null}
+          <Line line={row.line} number={row[shown]} digits={digits} phone={phone} />
+        </Fragment>
+      ))}
     </div>
   );
 }

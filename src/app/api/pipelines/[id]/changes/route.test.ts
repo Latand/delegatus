@@ -35,6 +35,7 @@ let pipeline: Pipeline;
 beforeEach(() => {
   lane = createLaneRepo(SANDBOX);
   lane.git("checkout", "-q", LANE_BRANCH);
+  lane.git("restore", "--source=main", "assets/logo.bin");
   lane.write("src/config.ts", `const ${KEYWORD} = "${SECRET}";\n`);
   lane.commit("config");
   lane.git("checkout", "-q", "--detach");
@@ -100,6 +101,9 @@ describe("only a person reads a lane's changes", () => {
 describe("one file", () => {
   test("is read over the named pair, with its secrets covered; anything else is refused", async () => {
     const { base, head } = await pairOf();
+    const all = await (await read()).text();
+    expect(all).toContain("[redacted]");
+    expect(all).not.toContain(SECRET);
     const ok = await read({ base, head, path: "src/app.ts" });
     expect(ok.status).toBe(200);
     expect((await ok.json()).file).toMatchObject({ path: "src/app.ts", op: "update", added: 2, removed: 1 });
@@ -122,4 +126,15 @@ describe("one file", () => {
     expect((await (await read({ base, head, path: "src/app.ts" })).json()).file).toMatchObject({ added: 2, removed: 1 });
     expect((await pairOf()).head).not.toBe(head);
   });
+});
+
+test("a direct request for a tiny file in a large comparison cannot read a patch", async () => {
+  lane.git("checkout", "-q", LANE_BRANCH);
+  lane.write("huge.txt", "a line of text\n".repeat(401));
+  lane.commit("large change");
+  const { base, head } = await pairOf();
+  const response = await read({ base, head, path: "src/app.ts" });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ code: "summary_only" });
+  expect(await (await read()).text()).not.toContain("line five");
 });

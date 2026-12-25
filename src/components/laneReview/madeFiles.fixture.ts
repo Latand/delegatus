@@ -8,7 +8,6 @@ import type { Browser, Page } from "playwright-core";
 import { openFixture, serveEvidenceFixture } from "@/components/kanban/issue1695BrowserHarness";
 import { createLaneRepo, LANE_BRANCH } from "@/lib/laneReview/gitFixture";
 import { laneChangesGET } from "@/lib/laneReview/http";
-import type { Pipeline } from "@/lib/pipelines/types";
 import { createTaskFilesCaches } from "@/lib/taskFiles/cache";
 import { taskFileContentGET, taskFilesGET } from "@/lib/taskFiles/http";
 import { realExec } from "@/lib/workflows/provision";
@@ -117,18 +116,8 @@ const guide = (lang: Lang) => (lang === "uk" ? [
 
 const REPORT_HTML = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><body style="font:16px/1.5 sans-serif;max-width:720px;margin:32px auto;padding:0 16px"><h1>Timing report</h1><p>Every recorded query, before and after.</p><table border=1 cellpadding=8 style="border-collapse:collapse;width:100%"><tr><th>Query<th>Before<th>After${Array.from({ length: 48 }, (_, index) => `<tr><td>recorded query ${index + 1}<td>412 ms<td>${90 + index} ms`).join("")}</table>`;
 
-const LONG_NAME = "src/lib/search/a-really-long-file-name-that-somebody-gave-to-a-helper-of-the-search-ranking-tests.test.ts";
-
-type Scene = {
-  base: string;
-  stop: () => void;
-  /** Holds the review's first read until released. */
-  hold: () => () => void;
-  /** What the lane's branch, reports and refusals are for the next reads. */
-  set: (next: Partial<Phase>) => void;
-  moveBranch: () => void;
-};
-type Phase = { lang: Lang; branch: "work" | "empty" | "many" | "moved" | "pair" | "one" | "phones" | "gone" | "shown"; words: "summary" | "result" | "none" | "long"; refuse: null | "git" | "agent" };
+type Phase = { lang: Lang; branch: "small" | "large"; pr: boolean };
+type Scene = { base: string; stop: () => void; set: (next: Partial<Phase>) => void };
 
 export async function serveMadeFiles(out: string): Promise<Scene> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "made-files-"));
@@ -136,94 +125,30 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
   const picture = {
     desktop: { en: await screenPicture(2880, 1800, true, "Search", ["Nothing matches “invoice exprot”", "Did you mean: invoice export", "Search everywhere", "Recent: switch an account", "Recent: weekly limits"]), uk: await screenPicture(2880, 1800, true, "Пошук", ["Нічого не знайдено за «експорт рахунуків»", "Можливо, ви шукали: експорт рахунків", "Шукати всюди", "Недавнє: перемикання акаунта", "Недавнє: тижневі ліміти"]) },
     phone: { en: await screenPicture(780, 1688, false, "Search", ["Nothing matches", "Did you mean: export", "Search everywhere", "Recent: accounts", "Recent: limits"]), uk: await screenPicture(780, 1688, false, "Пошук", ["Нічого не знайдено", "Може, експорт?", "Шукати всюди", "Недавнє: акаунти", "Недавнє: ліміти"]) },
-    before: await screenPicture(2880, 1800, true, "Search", []),
     page: await screenPicture(1170, 9000, false, "Every recorded query", Array.from({ length: 38 }, (_, index) => `Query ${index + 1}: ${90 + index} ms`)),
     wide: await screenPicture(4800, 700, true, "Search", ["Nothing matches “invoice exprot”", "Did you mean: invoice export", "Search everywhere"]),
   };
   const pdf = plainPdf(Array.from({ length: 6 }, (_, page) => [`Search timings, part ${page + 1}`, ...Array.from({ length: 34 }, (_, row) => `Query ${page * 34 + row + 1}: 412 ms before, ${90 + row} ms after, measured on the same recorded board`)]));
 
   lane.git("checkout", "-q", "main");
-  lane.write("src/components/search/SearchResults.tsx", component(false));
-  lane.write("src/lib/search/rank.ts", Array.from({ length: 60 }, (_, index) => `export const rank${index + 1} = ${index + 1};`).join("\n") + "\n");
-  lane.write("public/empty-search.png", picture.before);
-  const mainTip = lane.commit("search as it was");
-  lane.git("update-ref", "refs/remotes/origin/main", mainTip);
-  lane.git("checkout", "-q", LANE_BRANCH);
-  lane.git("merge", "-q", "--no-edit", "main");
-  for (const lang of ["en", "uk"] as const) {
-    lane.write(`docs/search/empty-search-${lang}.md`, guide(lang));
-    lane.write(`evidence/search-empty-1440-${lang}-dark.png`, picture.desktop[lang]);
-    lane.write(`evidence/search-empty-390-${lang}-light.png`, picture.phone[lang]);
+  lane.write("src/search/results.ts", "export const pageSize = 20;\n\nexport function results(matches: string[]) {\n  return matches.slice(0, pageSize);\n}\n");
+  const base = lane.commit("search results");
+  lane.git("update-ref", "refs/remotes/origin/main", base);
+  lane.write("src/search/results.ts", "export const pageSize = 40;\n\nexport function results(matches: string[]) {\n  return matches.slice(0, pageSize);\n}\n");
+  lane.write("src/search/empty.ts", "export function empty(query: string) {\n  return `No results for ${query}`;\n}\n");
+  const small = lane.commit("show more results");
+  for (const name of ["filters", "sort", "ranking", "index", "links", "query", "history", "matches", "pages", "suggestions"]) {
+    lane.write(`src/search/${name}.test.ts`, "test case\n".repeat(12));
   }
-  lane.write("docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf", pdf);
-  lane.write("docs/search/timings.html", REPORT_HTML);
-  lane.write("public/empty-search.png", picture.desktop.en);
-  lane.write("src/components/search/SearchResults.tsx", component(true));
-  lane.write("src/components/search/EmptyResults.tsx", "export function EmptyResults({ query }: { query: { text: string } }) {\n  return <p>Nothing matches “{query.text}”.</p>;\n}\n");
-  lane.write("src/lib/search/rank.ts", Array.from({ length: 60 }, (_, index) => `export const rank${index + 1} = ${index === 30 ? 310 : index + 1};`).join("\n") + "\n");
-  const work = lane.commit("empty search says what to do");
-  for (const area of ["accounts", "agents", "alerts", "billing", "board", "history", "inbox", "limits", "members", "projects", "settings", "voice"]) {
-    lane.write(`src/features/${area}/index.ts`, `export { ${area}Search } from "./${area}Search";\n`);
-  }
-  lane.write("src/lib/search/export.min.json", `{"queries":[${Array.from({ length: 900 }, (_, index) => `{"id":${index + 1},"before":412,"after":${90 + (index % 40)}}`).join(",")}]}\n`);
-  for (let index = 0; index < 31; index += 1) lane.write(`src/lib/search/recorded/queries-of-the-week-${String(index + 1).padStart(2, "0")}.json`, `{ "week": ${index + 1} }\n`);
-  const many = lane.commit("recorded queries");
+  const large = lane.commit("search tests");
   lane.git("checkout", "-q", "--detach");
-  /* Small lanes: one picture of a computer, one of a phone, two of a phone, one
-     that deletes, with a strip, a page taken whole and a file nobody can read, and
-     one whose pictures are the task's and not the branch's. */
-  const from = (message: string, change: () => void) => { lane.git("checkout", "-q", mainTip); change(); return lane.commit(message); };
-  const pair = from("a picture and a guide", () => {
-    lane.write("public/empty-search.png", picture.desktop.uk);
-    lane.write("docs/search/empty-search-uk.md", guide("uk"));
-  });
-  const one = from("a phone's picture", () => {
-    lane.write("evidence/search-empty-390-uk-light.png", picture.phone.uk);
-    lane.write("src/components/search/SearchResults.tsx", component(true));
-  });
-  const phones = from("two pictures of a phone", () => {
-    for (const lang of ["uk", "en"] as const) lane.write(`evidence/search-empty-390-${lang}-light.png`, picture.phone[lang]);
-    lane.write("src/components/search/SearchResults.tsx", component(true));
-  });
-  const gone = from("takes the old search away", () => {
-    for (const name of ["src/components/search/SearchResults.tsx", "public/empty-search.png"]) fs.rmSync(path.join(lane.dir, name));
-    lane.write("assets/logo.bin", Buffer.from([0, 7, 7, 7, 0, 255]));
-    lane.write("evidence/whole-page-of-every-recorded-query-on-a-phone-1170.png", picture.page);
-    lane.write("evidence/side-by-side-of-all-widths.png", picture.wide);
-    lane.write("docs/search/timings.html", REPORT_HTML);
-    lane.write(LONG_NAME, Array.from({ length: 30 }, (_, index) => `test("query ${index + 1} is ranked above the older one even when the words come in another order and the reader has already opened it twice today", () => { expect(rankResults(recorded[${index}], { text: "invoice export", scope: "everywhere" })[0]?.id).toBe("hit-${index + 1}"); });`).join("\n") + "\n");
-  });
-  const shown = from("code alone", () => lane.write("src/components/search/SearchResults.tsx", component(true)));
-  const tips = { work, many, empty: mainTip, moved: work, pair, one, phones, gone, shown };
-
-  const phase: Phase = { lang: "en", branch: "work", words: "summary", refuse: null };
-  const words = () => {
-    const uk = phase.lang === "uk";
-    if (phase.words === "none") return {};
-    if (phase.words === "long") return { taskSummary: uk
-      ? { headline: "Порожній пошук у SearchResults більше не показує білу сторінку, а на телефоні підказка не ховається за клавіатурою", text: "Коли нічого не знайдено, пошук називає слова запиту й пропонує одну кнопку «Шукати всюди». Перша сторінка показує 40 результатів замість 20.\n\nПомилка сервера тепер не схожа на порожній результат: src/components/search/SearchResults.tsx розрізняє ці два стани. На телефоні підказка стоїть над клавіатурою, а поле не втрачає фокус після очищення. Відповідь приходить учетверо швидше, бо список упорядковується один раз на запит, а не під час кожного малювання. Старі посилання на пошук працюють, як і раніше, і відкриваються на тому самому місці списку.", left: "Перевірити на справжній дошці після оновлення і вирішити, чи лишати підказку схожого написання для запитів коротших за три літери." }
-      : { headline: "An empty search in SearchResults no longer shows a blank page, and on a phone the hint is not hidden by the keyboard", text: "When nothing matches, the search names the words it looked for and offers one button, “Search everywhere”. The first page shows 40 results instead of 20.\n\nA server error no longer looks like an empty result: src/components/search/SearchResults.tsx tells the two apart. On a phone the hint stands above the keyboard and the field keeps its focus after it is cleared. Answers come four times faster because the list is ordered once per query and not on every paint. Old links to the search work as before.", left: "Check it on a real board after the update and decide whether to keep the close spelling for queries shorter than three letters." } };
-    const result = uk ? "Порожній пошук тепер каже, чого не знайдено, і пропонує шукати всюди." : "An empty search now says what was not found and offers to search everywhere.";
-    return {
-      result,
-      ...(phase.words === "summary" ? { taskSummary: uk
-        ? { headline: "Порожній пошук більше не біла сторінка", text: "Коли нічого не знайдено, пошук називає слова запиту, пропонує схоже написання і одну кнопку «Шукати всюди». Перша сторінка показує 40 результатів замість 20, а відповідь приходить учетверо швидше. Помилка сервера тепер не схожа на порожній результат.", left: "Перевірити на справжній дошці після оновлення." }
-        : { headline: "An empty search is no longer a blank page", text: "When nothing matches, the search names the words it looked for, offers a close spelling and one button, “Search everywhere”. The first page shows 40 results instead of 20 and answers four times faster. A server error no longer looks like an empty result.", left: "Check it on a real board after the update." } } : {}),
-    };
-  };
-  const frames = () => (["pair", "one", "phones", "gone"].includes(phase.branch) ? [] : [["1440", "dark"], ["390", "light"]]).map(([width, theme]) => ({ path: `search/search-empty-${width}-${phase.lang}-${theme}.png`, sha256: "0".repeat(64), width: Number(width), lang: phase.lang, theme }));
+  const tips = { small, large };
+  const phase: Phase = { lang: "en", branch: "small", pr: false };
   const pipeline = () => lane.pipeline({
     id: MADE_LANE, taskIds: [MADE_TASK], project: "repo-fixture", state: "completed",
-    task: phase.lang === "uk" ? "Порожній пошук має пояснювати, що робити далі" : "An empty search should say what to do next",
-    stages: [{ id: "build", name: "build", outputs: ["docs/search"] }, { id: "critic", name: "critic" }],
-    runs: [
-      { stageId: "build", attempts: [{ n: 1, state: "passed", startedAt: "2026-10-23T08:00:00.000Z", completedAt: "2026-10-23T09:10:00.000Z", conversationId: "conversation-build", effectiveRole: { access: "read-write", engine: "claude" }, report: { seq: 1, at: "2026-10-23T09:10:00.000Z", verdict: { status: "pass", frames: frames() }, summary: phase.words === "none" ? null : "Show what an empty search looked for and one next step.", ...words() } }] },
-      { stageId: "critic", attempts: [{ n: 1, state: "passed", startedAt: "2026-10-23T09:11:00.000Z", completedAt: "2026-10-23T09:20:00.000Z", conversationId: "conversation-critic", effectiveRole: { access: "read-only", engine: "claude" }, report: { seq: 2, at: "2026-10-23T09:20:00.000Z", verdict: { status: "pass" }, summary: "Reads well.", result: phase.lang === "uk" ? "Екрани читаються на всіх розмірах." : "The screens read well at every size." } }] },
-    ],
-  } as unknown as Partial<Pipeline>);
-
+    workLinks: phase.pr ? [{ repository: "example/project", number: 42, kind: "pr", addedAt: "2026-10-23T09:10:00.000Z", addedBy: "agent" }] : [],
+  });
   let caches = createTaskFilesCaches();
-  let held: Promise<void> | null = null;
   const reviewDeps = { pipeline: (id: string) => (id === MADE_LANE ? pipeline() : null), exec: realExec };
   const fileDeps = () => ({ task: (id: string) => (id === MADE_TASK ? { id } : null), pipeline: reviewDeps.pipeline, scope: () => null, exec: realExec, caches });
 
@@ -264,25 +189,16 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
     const to = Math.min(Number(range[2]), bytes.length - 1);
     return new Response(bytes.slice(from, to + 1) as BodyInit, { status: 206, headers: { ...headers, "content-range": `bytes ${from}-${to}/${bytes.length}`, "content-length": String(to - from + 1) } });
   };
-  const album = () => {
-    const source = { key: "conversation-build", conversationId: "conversation-build", path: "/t/build.jsonl", stage: { pipelineId: MADE_LANE, stageId: "build", attempt: 1 } };
-    const items = frames().map((frame, index) => ({ id: `made-${index}`, src: `/api/artifact?path=${encodeURIComponent(`/e/${frame.path}`)}`, name: path.basename(frame.path), ts: 1790000000000 - index, via: "named", source, isNew: false }));
-    return Response.json({ items, total: items.length, nextCursor: null, indexing: false, lastOpenedAt: null, newCount: 0 });
-  };
-
   const server = await serveEvidenceFixture(out, undefined, {
     "/api/artifact": artifact,
     "/api/artifact/frame/scope/timings.html": () => new Response(REPORT_HTML, { headers: { "content-type": "text/html; charset=utf-8" } }),
     [`/api/pipelines/${MADE_LANE}`]: () => Response.json({ ok: true, pipeline: pipeline(), revision: "r1", stageDigests: {}, graphDigest: "g" }),
     [`/api/pipelines/${MADE_LANE}/changes`]: async (request: Request) => {
-      if (held) await held;
-      if (phase.refuse === "agent") return Response.json({ error: "only the operator reviews a lane's changes", code: "operator_only" }, { status: 403 });
-      if (phase.refuse === "git") return Response.json({ error: "the lane's base commit cannot be resolved", code: "base_unavailable" }, { status: 409 });
       return laneChangesGET(new NextRequest(request), MADE_LANE, reviewDeps);
     },
     [`/api/tasks/${MADE_TASK}/files`]: (request: Request) => taskFilesGET(new NextRequest(request), MADE_TASK, fileDeps()),
     [`/api/tasks/${MADE_TASK}/files/content`]: (request: Request) => taskFileContentGET(new NextRequest(request), MADE_TASK, fileDeps()),
-    [`/api/tasks/${MADE_TASK}/album`]: album,
+    [`/api/tasks/${MADE_TASK}/album`]: () => Response.json({ items: [] }),
     "/pdfjs-dist/build/pdf.worker.min.mjs": () => new Response(Bun.file(path.resolve("node_modules/pdfjs-dist/build/pdf.worker.min.mjs")), { headers: { "content-type": "text/javascript" } }),
   });
   return {
@@ -292,21 +208,10 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
       lane.cleanup();
       fs.rmSync(root, { recursive: true, force: true });
     },
-    hold: () => {
-      let release = () => {};
-      held = new Promise<void>((resolve) => { release = () => { held = null; resolve(); }; });
-      return release;
-    },
     set: (next) => {
       Object.assign(phase, next);
       caches = createTaskFilesCaches();
       lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, tips[phase.branch]);
-    },
-    moveBranch: () => {
-      lane.git("checkout", "-q", LANE_BRANCH);
-      lane.write("src/components/search/SearchResults.tsx", `// kept first\n${component(true).replace("const PAGE = 40;", "const PAGE = 60;")}`);
-      tips.moved = lane.commit("moves after the review began");
-      lane.git("checkout", "-q", "--detach");
     },
   };
 }
@@ -315,17 +220,13 @@ const VIEWS = ([[1440, 900], [1000, 700], [700, 900], [390, 844]] as const).flat
   (["uk", "en"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => ({ width, height, lang, theme }))));
 const USUAL = "1440-uk-dark,1440-en-light,1000-en-dark,700-uk-light,390-uk-light,390-en-dark";
 
-/** Frames of both surfaces. `LLV_MADE_FILES` names the views (`1440-uk-dark,390-en-dark`),
-    `LLV_MADE_FILES_SURFACE` the visits (`preview`, `review` or `lanes`). Each has a
-    lane and a server of its own, so four of them run side by side. */
-export async function captureMadeFiles(browser: Browser, out: string): Promise<string[]> {
+/** Each view has a lane and server of its own. */
+export async function captureMadeFiles(browser: Browser, out: string, surface: "review" | "preview"): Promise<string[]> {
   const failures: string[] = [];
-  const only = (process.env.LLV_MADE_FILES || USUAL).split(",");
-  const surfaces = process.env.LLV_MADE_FILES_SURFACE;
-  const visits = VIEWS.flatMap((view) => {
+  const visits = VIEWS.flatMap(view => {
     const label = `${view.width}-${view.lang}-${view.theme}`;
-    if (!only.includes(label)) return [];
-    return ([["preview", preview], ["review", review], ["lanes", lanes]] as const).flatMap(([surface, visit]) => (surfaces && !surfaces.split(",").includes(surface) ? [] : [{ ...view, label, surface, visit }]));
+    if (surface === "review" ? ![1440, 390].includes(view.width) : !USUAL.split(",").includes(label)) return [];
+    return [{ ...view, label, surface, visit: surface === "review" ? review : preview }];
   });
   const run = async ({ width, height, lang, theme, label, surface, visit }: (typeof visits)[number]) => {
     const phone = width < 640;
@@ -334,7 +235,7 @@ export async function captureMadeFiles(browser: Browser, out: string): Promise<s
       scene.set({ lang });
       const query = surface === "preview" ? "?runtime=structured&made-files=1#c=conversation_search-ver-2" : "?scenario=review-stops&made-files=1";
       const { context, page, pageErrors } = await openFixture(browser, `${scene.base}${query}`, { width, height }, theme, lang, "reduce", phone, phone ? 2 : 1);
-      const shot = async (name: string) => { await page.waitForTimeout(250); await page.screenshot({ path: path.join(out, `${surface === "lanes" ? "review" : surface}-${label}-${name}.png`) }); };
+      const shot = async (name: string) => { await page.waitForTimeout(250); await page.screenshot({ path: path.join(out, `${surface}-${label}-${name}.png`) }); };
       try {
         await visit(page, shot, scene, phone);
       } catch (error) {
@@ -538,266 +439,32 @@ const openReview = async (page: Page, phone: boolean) => {
   await page.locator('.menu [data-cm-shown] [data-cm-item="review-changes"]').click();
 };
 
-/** What both visits to the review do with it and hold it to. */
-const reviewHands = async (page: Page, shot: (name: string) => Promise<void>, scene: Scene, phone: boolean) => {
-  const file = (name: string) => page.locator(`[data-lane-review-files="list"] [data-lane-review-file="${name}"]`);
-  const height = page.viewportSize()!.height;
-  const lang = (await page.evaluate(() => localStorage.getItem("llv_lang"))) === "uk" ? "uk" : "en";
-  /* The width chosen beside a conversation says nothing about the review. */
-  await page.evaluate(() => localStorage.setItem("llvPreviewWide", "0"));
-  /* Every row of pictures starts at the column's left edge. It ends at the right
-     one, or where its pictures, each in its own shape, end. None holds one of several. */
-  const expectRows = async (name: string, onFirstScreen = height > 800) => {
-    const seen = await page.locator("[data-lane-review-pictures]").evaluate((section) => {
-      const own = section.getBoundingClientRect();
-      return {
-        kept: Number(section.getAttribute("data-lane-review-pictures")),
-        rows: [...section.children].map((row) => ({
-          left: Math.round(row.firstElementChild!.getBoundingClientRect().left - own.left),
-          right: Math.round(own.right - row.lastElementChild!.getBoundingClientRect().right),
-          tiles: [...row.children].map((tile) => {
-            const { width, height } = tile.getBoundingClientRect();
-            const { naturalWidth, naturalHeight } = tile.querySelector("img")!;
-            return { width: Math.round(width), height: Math.round(height), whole: Math.abs(width - (height * naturalWidth) / naturalHeight) <= 3 };
-          }),
-        })),
-        row: document.querySelector("[data-lane-review-file]")!.getBoundingClientRect().bottom,
-        foot: section.closest("[data-preview-scroll]")!.getBoundingClientRect().bottom,
-      };
-    });
-    if (seen.rows.some((row) => row.left !== 0 || (row.right > 1 && !row.tiles.every((tile) => tile.whole)) || row.right < 0 || (row.tiles.length < 2 && seen.kept > 1))) throw new Error(`${name}: ragged pictures ${JSON.stringify(seen)}`);
-    if (onFirstScreen && seen.row > seen.foot) throw new Error(`${name}: the first file ends at ${seen.row}, past the first screen`);
-  };
-  /** The file over the whole window has the review's number, and no place beside a conversation. */
-  /** A shortened name stays inside its line and is more than an ellipsis; with no room at all it is empty. */
-  const expectNames = async (line: string) => {
-    const wrong = await page.locator(`${line} [data-short-name]`).evaluateAll((names, line) => names.flatMap((name) => {
-      const over = name.getBoundingClientRect().right - name.closest(line)!.getBoundingClientRect().right;
-      return name.textContent && (name.textContent === "…" || over > 1) ? [`"${name.textContent}" ends ${Math.round(over)} px past its line`] : [];
-    }), line);
-    if (wrong.length) throw new Error(wrong.join("; "));
-  };
-  /** The two compared commits are read without a pointer: whole, on one line, inside the page. */
-  const expectPair = async (what: string) => {
-    const seen = await page.locator("[data-lane-review-pair]").evaluate((element) => { const box = element.getBoundingClientRect(); return { text: element.textContent ?? "", left: box.left, right: box.right, height: box.height, room: innerWidth }; });
-    if (!/^[0-9a-f]{10} → [0-9a-f]{10}$/.test(seen.text) || seen.left < 0 || seen.right > seen.room || seen.height > 24) throw new Error(`${what}: the compared commits read ${JSON.stringify(seen)}`);
-  };
-  const openWhole = async (selector = "[data-lane-review-whole]") => {
-    const here = await page.locator("[data-lane-review-place]").textContent();
-    await page.locator(selector).click();
-    await ready(page);
-    if ((await placeOf(page)) !== here) throw new Error(`the review says ${here} and the whole file ${await placeOf(page)}`);
-    if (phone) return;
-    await page.keyboard.press("f");
-    if (!(await isWide(page)) || (await page.locator("[data-preview-wide-toggle]").count())) throw new Error("the whole file stands beside a conversation that is not there");
-  };
-  const closeWhole = async () => { await page.keyboard.press("Escape"); await page.locator("[data-artifact-preview]").waitFor({ state: "detached" }); };
-  /** On a phone the last row of pixels is the file's. */
-  const expectEdge = async (what: string) => {
-    const foot = await page.locator("[data-mobile2-lane-review]").evaluate((element) => element.lastElementChild!.getBoundingClientRect().bottom);
-    if (Math.abs(foot - height) > 0.5) throw new Error(`${what} ends at ${foot} of ${height}`);
-  };
-  /** The row of the open file is in the column's view. */
-  const expectInColumn = async (name: string) => {
-    const column = page.locator("nav:has([data-lane-review-files='column'])");
-    if (!(await column.isVisible())) return;
-    const inside = await column.evaluate((nav) => { const row = nav.querySelector('[aria-current="true"]')!.getBoundingClientRect(); const box = nav.getBoundingClientRect(); return row.top >= box.top && row.bottom <= box.bottom; });
-    if (!inside) throw new Error(`${name} is open and its row is out of the column's view`);
-  };
-  const opened = async (name: string) => { await page.locator(`[data-lane-review-file-view="${name}"]`).waitFor(); await page.waitForTimeout(400); };
-  const CODE = "src/components/search/SearchResults.tsx";
-  /** Another lane, over the one that is open. */
-  const reopen = async (name: string, phase: Partial<Phase>, wait: string) => {
-    scene.set(phase);
-    if (!(await page.locator("[data-lane-review-state]").count())) await openReview(page, phone);
-    else if (phone) { await page.locator("[data-mobile2-close]").last().click(); await page.waitForTimeout(200); await openChanges(page); }
-    else {
-      /* Escape goes back to the first page, then out. */
-      if (await page.locator("[data-lane-review-file-view]").count()) { await page.keyboard.press("Escape"); await page.locator("[data-lane-review-overview]").waitFor(); }
-      await page.keyboard.press("Escape");
-      await page.locator("[data-lane-review]").waitFor({ state: "detached" });
-      await openReview(page, phone);
-    }
-    await page.locator(wait).first().waitFor({ timeout: 20_000 });
-    await page.waitForTimeout(500);
-    await shot(name);
-  };
-  return { file, opened, reopen, height, lang, CODE, expectRows, expectPair, expectInColumn, expectNames, openWhole, closeWhole, expectEdge };
-};
-
 const review: Visit = async (page, shot, scene, phone) => {
-  const { file, opened, reopen, lang, CODE, expectRows, expectPair, expectInColumn, openWhole, closeWhole, expectEdge } = await reviewHands(page, shot, scene, phone);
-  const release = scene.hold();
   await openReview(page, phone);
-  await page.waitForTimeout(500);
-  await shot("loading");
-  release();
-  await file(CODE).waitFor({ timeout: 20_000 });
-  await page.waitForTimeout(500);
-  await expectRows("overview");
-  await shot("overview");
-  await expectPair("overview");
-  await page.locator("[data-lane-review-picture]").first().click();
-  await page.locator("[data-lane-review-file-view] [data-preview-picture]").waitFor();
-  await page.waitForTimeout(400);
-  await shot("overview-picture");
-  if (phone) await expectEdge("the picture");
-  await openWhole();
-  await shot("overview-picture-whole");
-  await closeWhole();
-  await page.locator("[data-lane-review-back]").click();
-  await file(CODE).scrollIntoViewIfNeeded();
-  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await shot("overview-files");
-  await file(`docs/search/empty-search-${lang}.md`).click();
-  await opened(`docs/search/empty-search-${lang}.md`);
-  await shot("document");
-  /* From one file to the next as a person does it: a key, or a finger. */
-  const before = await page.locator("[data-lane-review-file-view]").getAttribute("data-lane-review-file-view");
-  if (phone) await drawFinger(page, { x: 330, y: 430 }, { x: 60, y: 440 }); else await page.keyboard.press("ArrowRight");
-  await page.waitForTimeout(700);
-  const after = await page.locator("[data-lane-review-file-view]").getAttribute("data-lane-review-file-view");
-  if (after === before) throw new Error(`the step stayed on ${before}`);
-  await page.locator("[data-lane-review-back]").click();
-  await file("docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf").click();
-  await page.waitForSelector("canvas");
-  await page.waitForTimeout(700);
-  await shot("pdf");
-  await page.locator("[data-lane-review-back]").click();
-  await file("public/empty-search.png").click();
-  await opened("public/empty-search.png");
-  await shot("picture");
-  await page.locator("[data-lane-review-back]").click();
-  await file(CODE).click();
-  await opened(CODE);
-  await shot("code");
-  if (phone) {
-    await spreadFingers(page, { x: 195, y: 420 }, 70);
-    await shot("code-zoomed");
-  }
-  /* The agent goes on working. A person who comes back to the window stays on their file and sees what it is now. */
-  scene.moveBranch();
-  scene.set({ branch: "moved" });
-  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
-  await page.locator("[data-lane-review-rows]", { hasText: "// kept first" }).waitFor();
-  await opened(CODE);
-  await shot("code-moved");
-  /* The other lanes a person can open: many files, said in one line, said nothing, none, refused. */
-  await reopen("sixty", { branch: "many", words: "summary" }, "[data-lane-review-words]");
-  await expectRows("sixty");
-  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.querySelector("[data-lane-review-count]")!.getBoundingClientRect().top - element.getBoundingClientRect().top - 12; });
-  await shot("sixty-files");
-  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await shot("sixty-end");
-  const header = () => page.locator(phone ? "[data-lane-review-named]" : "[data-lane-review-bar] h2").evaluate((element) => (element as HTMLElement).innerText);
-  await file("src/features/members/index.ts").click();
-  await opened("src/features/members/index.ts");
-  const named = await header();
-  await shot("sixty-same-name");
-  if (phone) await drawFinger(page, { x: 330, y: 430 }, { x: 60, y: 440 }); else await page.keyboard.press("ArrowRight");
-  await opened("src/features/projects/index.ts");
-  if ((await header()) === named) throw new Error(`two files are both called ${named}`);
-  await page.locator("[data-lane-review-back]").click();
-  const LATE = "src/lib/search/recorded/queries-of-the-week-30.json";
-  await file(LATE).click();
-  await opened(LATE);
-  await expectInColumn(LATE);
-  await shot("sixty-late-file");
-  await openWhole();
-  await page.locator("[data-preview-about]").click();
-  await page.waitForTimeout(300);
-  const menu = await page.locator("[data-preview-facts]").evaluate((element) => {
-    const box = element.getBoundingClientRect();
-    const list = element.querySelector("[data-preview-files]")!.getBoundingClientRect();
-    const inside = (selector: string, from: DOMRect) => { const at = element.querySelector(selector)!.getBoundingClientRect(); return at.top >= from.top - 1 && at.bottom <= from.bottom + 1; };
-    return { download: inside("[data-preview-download]", box), copy: inside("[data-preview-copy-path]", box), current: inside('[aria-current="true"]', list) };
-  });
-  if (!menu.download || !menu.copy || !menu.current) throw new Error(`the file menu hides something: ${JSON.stringify(menu)}`);
-  await shot("sixty-whole-about");
-  await page.keyboard.press("Escape");
-  await closeWhole();
-  await page.locator("[data-lane-review-back]").click();
-  await file("src/lib/search/export.min.json").click();
-  await opened("src/lib/search/export.min.json");
-  await page.locator("[data-lane-review-cut]").scrollIntoViewIfNeeded();
-  await shot("sixty-cut-end");
-  await openWhole("[data-lane-review-cut-whole]");
-  if (!(await page.locator("[data-artifact-preview]").innerText()).includes('"id":900')) throw new Error("the end of the cut file cannot be reached");
-  await shot("sixty-cut-whole");
-  await closeWhole();
-  await page.locator("[data-lane-review-back]").click();
-  await reopen("result-only", { branch: "many", words: "result" }, "[data-lane-review-words]");
-  await reopen("no-words", { branch: "work", words: "none" }, "[data-lane-review-no-words]");
-  await reopen("empty", { branch: "empty", words: "none" }, "[data-lane-review-empty]");
-  await expectPair("empty");
-  await reopen("empty-words", { branch: "empty", words: "result" }, "[data-lane-review-empty]");
-  await expectPair("empty-words");
-  await reopen("error-git", { branch: "work", words: "summary", refuse: "git" }, "[data-lane-review-error]");
-  await reopen("error-access", { refuse: "agent" }, "[data-lane-review-error]");
-  scene.set({ refuse: null });
-};
+  const inline = page.locator("[data-lane-review-overview]");
+  await inline.locator("[data-lane-review-row='+']", { hasText: "pageSize = 40" }).waitFor();
+  if (await inline.locator("[data-lane-review-rows]").count() !== 2) throw new Error("missing inline diff");
+  if (await inline.evaluate(el => el.scrollWidth > el.clientWidth)) throw new Error("inline diff overflows");
+  await shot("small");
 
-/** The small lanes, each with a shape of its own. */
-const lanes: Visit = async (page, shot, scene, phone) => {
-  const { file, opened, reopen, height, CODE, expectRows, expectNames, openWhole, closeWhole, expectEdge } = await reviewHands(page, shot, scene, phone);
-  /* Long words leave the pictures less room, and the files keep theirs. */
-  await reopen("pair", { branch: "pair", words: "long" }, "[data-lane-review-picture] img");
-  await expectRows("pair", !phone && height > 800);
-  const gaps = await page.locator("[data-lane-review-words]").evaluate((words) => [...words.children].map((part, at, all) => (at ? part.getBoundingClientRect().top - all[at - 1]!.getBoundingClientRect().bottom : 0)));
-  if (gaps.at(-1)! < gaps.at(-2)! + 8) throw new Error(`what is left stands as near as a paragraph: ${gaps.join(", ")}`);
-  await reopen("one", { branch: "one", words: "summary" }, "[data-lane-review-picture] img");
-  await expectRows("one");
-  await reopen("phones", { branch: "phones" }, "[data-lane-review-picture] img");
-  await expectRows("phones");
-  await reopen("shown", { branch: "shown" }, "[data-lane-review-picture] img");
-  await expectRows("shown");
-  await page.locator("[data-lane-review-picture]").last().click();
-  await page.locator("[data-lane-review-file-view] [data-preview-picture]").waitFor();
-  await openWhole();
-  await shot("shown-picture-whole");
-  await closeWhole();
-  await page.locator("[data-lane-review-back]").click();
-  await reopen("gone", { branch: "gone", words: "long" }, "[data-lane-review-picture] img");
-  await expectRows("gone", !phone && height > 800);
-  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
-  await shot("gone-end");
-  await expectNames("[data-lane-review-file]");
-  if (phone) await expectEdge("the list");
-  await file("evidence/side-by-side-of-all-widths.png").click();
-  await opened("evidence/side-by-side-of-all-widths.png");
-  await shot("gone-wide");
-  await page.locator("[data-lane-review-back]").click();
-  await file(LONG_NAME).click();
-  await opened(LONG_NAME);
-  await shot("gone-long-lines");
-  await expectNames(phone ? "[data-lane-review-named]" : "[data-lane-review-bar] h2");
-  /* The whole file steps through the review's own pages, the deleted ones too, and leaves the review on the last. */
-  await openWhole();
-  await shot("gone-long-lines-whole");
-  const pages = Number((await placeOf(page))!.split(" / ")[1]);
-  for (let step = 0; step < pages && !(await page.locator('[data-preview-failure="removed"]').count()); step += 1) {
-    if (phone) await drawFinger(page, { x: 330, y: 430 }, { x: 60, y: 440 }); else await page.keyboard.press("ArrowRight");
-    await ready(page);
-  }
-  const there = await placeOf(page);
-  await shot("gone-deleted-whole");
-  await closeWhole();
-  await opened(CODE);
-  if ((await page.locator("[data-lane-review-place]").textContent()) !== there) throw new Error(`closed at ${there}, the review is somewhere else`);
-  await shot("gone-deleted-code");
-  if (phone) {
-    /* A phone with a home indicator: the file runs under it, and its end clears it. */
-    const session = await page.context().newCDPSession(page);
-    await session.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top: 47, bottom: 34 } } as never);
-    await page.waitForTimeout(300);
-    const end = page.locator("[data-lane-review-diff]");
-    await end.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-    await expectEdge("the file over the indicator");
-    const last = await page.locator("[data-lane-review-row]").last().evaluate((row) => row.getBoundingClientRect().bottom);
-    if (last > height - 34) throw new Error(`the last line ends at ${last}, under the home indicator`);
-    await shot("indicator-code");
-    await page.locator("[data-lane-review-back]").click();
-    await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
-    await shot("indicator-list");
-  }
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  scene.set({ branch: "large", pr: true });
+  await refresh();
+  const large = page.locator("[data-lane-review-large]");
+  const pr = large.locator("a");
+  await pr.waitFor();
+  if (await pr.getAttribute("href") !== "https://github.com/example/project/pull/42" || await large.locator("li").count()) throw new Error("incorrect PR summary");
+  if (await pr.evaluate(el => el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth)) throw new Error("PR button clipped");
+  await shot("github");
+
+  scene.set({ pr: false });
+  await refresh();
+  const rows = large.locator("li");
+  await rows.first().waitFor();
+  if (await rows.count() !== 12 || await large.locator("a, button").count()) throw new Error("incorrect filename list");
+  if (await large.evaluate(el => el.scrollWidth > el.clientWidth)) throw new Error("filename list overflows");
+  await shot("files");
+  await rows.last().scrollIntoViewIfNeeded();
+  if (await rows.last().evaluate(el => el.getBoundingClientRect().bottom > innerHeight)) throw new Error("last file clipped");
+  if (await page.locator("[data-lane-review-rows]").count()) throw new Error("large change left a diff open");
 };

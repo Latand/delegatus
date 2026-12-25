@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, type RefObject } from "react";
+import { useCallback, type RefObject } from "react";
 
 import { browserFetch, type FetchPort } from "./client";
-import { useLaneChanges, useLaneDiffs, useLaneStory } from "./useLaneChanges";
+import { useLaneChanges, useLaneStory } from "./useLaneChanges";
 import { useLanePages } from "./useLanePages";
 
 const NOTHING: readonly never[] = [];
@@ -18,18 +18,13 @@ export function useLaneReview({ pipelineId, fetchPort = browserFetch, rootRef, o
   onShown: (opener: HTMLElement | null) => void;
 }) {
   const { load, retry } = useLaneChanges(fetchPort, pipelineId);
-  const { entries, read, again } = useLaneDiffs(fetchPort, pipelineId);
   const summary = load.kind === "ready" ? load.summary : null;
-  const base = summary?.base ?? null;
-  const head = summary?.head ?? null;
-  const listed = summary?.files ?? NOTHING;
+  const head = summary?.diffs ? summary.head : null;
+  const listed = summary?.diffs ? summary.files : NOTHING;
   const story = useLaneStory(fetchPort, pipelineId, head, listed);
   const { go, openerOf, openWhole, ...open } = useLanePages({ pipelineId, head, listed, story });
-  const { pages, at, page, face } = open;
-
-  const path = page?.file?.path ?? null;
-  useEffect(() => { if (base && head && path && face === "lines") read(base, head, path); }, [base, head, path, face, read]);
-  const readAgain = useCallback(() => { if (base && head && path) again(base, head, path); }, [base, head, path, again]);
+  const { pages, at, page } = open;
+  const diff = summary?.diffs?.find(file => file.path === page?.file?.path);
 
   const left = page?.key ?? null;
   const show = useCallback((next: string | null, tile = false) => {
@@ -44,10 +39,9 @@ export function useLaneReview({ pipelineId, fetchPort = browserFetch, rootRef, o
   }, [at, pages, show]);
 
   return {
-    ...open, load, retry, summary, story, show, step, readAgain,
+    ...open, load, retry, summary, story, show, step, diff,
     /* Closed on another file, it leaves the review on that file. */
     openWhole: openWhole ? () => openWhole(show) : null,
-    entry: path === null ? undefined : entries[path],
     state: load.kind === "ready" ? (load.summary.total ? "ready" as const : "empty" as const) : load.kind,
   };
 }

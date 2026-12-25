@@ -5,7 +5,7 @@ import path from "node:path";
 import { createLaneRepo, LANE_BRANCH, type LaneRepo } from "@/lib/laneReview/gitFixture";
 import { numberRows } from "@/lib/laneReview/model";
 import { realExec } from "@/lib/workflows/provision";
-import { LANE_CHANGE_LIMITS, laneChangeSummary, laneFileDiff, laneFileVersion, resolveLaneRevisions, type LaneChangeSummary } from "./laneChanges";
+import { laneChangeSummary, laneFileDiff, laneFileVersion, resolveLaneRevisions, type LaneChangeSummary } from "./laneChanges";
 import type { Pipeline } from "./types";
 
 const repos: LaneRepo[] = [];
@@ -41,15 +41,17 @@ describe("laneChangeSummary", () => {
     expect(summary).toMatchObject({ total: 4, truncated: false, uncommitted: 0, branch: LANE_BRANCH, baseBranch: "main" });
   });
 
-  test(`cuts the list at ${LANE_CHANGE_LIMITS.files} files and keeps the real total`, async () => {
+  test("without a pull request every filename and count survives the task album cap", async () => {
     const lane = repo();
     lane.git("checkout", "-q", LANE_BRANCH);
     for (let i = 0; i < 201; i += 1) lane.write(`many/f${String(i).padStart(3, "0")}.txt`, `${i}\n`);
     lane.commit("many files");
     const summary = await summaryOf(lane.pipeline());
     expect(summary.total).toBe(205);
-    expect(summary.files.length).toBe(200);
-    expect(summary.truncated).toBe(true);
+    expect(summary.files.length).toBe(205);
+    expect(summary.added).toBe(204);
+    expect(summary.removed).toBe(2);
+    expect(summary.diffs).toBeNull();
   });
 
   test("the base follows the merge base after main is merged into the lane", async () => {
@@ -85,6 +87,8 @@ describe("laneChangeSummary", () => {
   test("counts uncommitted paths in a worktree that still exists, and lists none of them", async () => {
     const lane = repo();
     lane.git("checkout", "-q", LANE_BRANCH);
+    lane.git("restore", "--source=main", "assets/logo.bin");
+    lane.commit("text only");
     lane.write("scratch.txt", "not committed\n");
     const summary = await summaryOf(lane.pipeline({ worktreeDir: lane.dir }));
     expect(summary.uncommitted).toBe(1);
@@ -95,6 +99,9 @@ describe("laneChangeSummary", () => {
 describe("laneFileDiff", () => {
   test("reads one file over exactly the pair, numbered from git's hunk headers", async () => {
     const lane = repo();
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.git("restore", "--source=main", "assets/logo.bin");
+    lane.commit("text only");
     const { base, head } = await summaryOf(lane.pipeline());
     const diff = await laneFileDiff(lane.pipeline(), base, head, "src/app.ts", realExec);
     if ("error" in diff) throw new Error(diff.error);
@@ -115,7 +122,7 @@ describe("laneFileDiff", () => {
     const lane = repo();
     const summary = await summaryOf(lane.pipeline());
     const { base, head } = summary;
-    expect(await laneFileDiff(lane.pipeline(), base, head, "assets/logo.bin", realExec)).toMatchObject({ binary: true, hunks: [] });
+    expect(await laneFileDiff(lane.pipeline(), base, head, "assets/logo.bin", realExec)).toMatchObject({ code: "summary_only" });
     const before = await laneFileVersion(lane.pipeline(), base, head, base, "assets/logo.bin", realExec, summary.files);
     const after = await laneFileVersion(lane.pipeline(), base, head, head, "assets/logo.bin", realExec, summary.files);
     expect(Buffer.isBuffer(before) && before.equals(Buffer.from([0, 1, 2, 3, 0, 255]))).toBe(true);
@@ -147,5 +154,106 @@ describe("laneFileDiff", () => {
     const lane = repo();
     const { head } = await summaryOf(lane.pipeline());
     expect(await laneFileDiff(lane.pipeline(), "HEAD~1", head, "src/app.ts", realExec)).toMatchObject({ code: "git_failed" });
+  });
+});
+
+describe("review budget", () => {
+  function change(files: number, lines: number, content?: string | Buffer) {
+    const lane = repo();
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.git("restore", "--source=main", "--staged", "--worktree", ".");
+    for (let i = 1; i <= files; i++) lane.write(`part-${i}.txt`, i === 1 ? content ?? "first\n".repeat(lines - files + 1) : "next\n");
+    lane.commit("review sample");
+    return lane;
+  }
+
+  test("all 10 files and 400 changed lines are available together", async () => {
+    const lane = change(10, 400);
+    const summary = await summaryOf(lane.pipeline());
+    expect(summary).toMatchObject({ added: 400, removed: 0, total: 10 });
+    expect(summary.diffs).toHaveLength(10);
+    expect(summary.diffs!.flatMap(file => file.hunks.flatMap(hunk => hunk.lines))).toHaveLength(400);
+    expect(summary.diffs!.every(file => !file.truncated)).toBe(true);
+  });
+
+  for (const [label, count, lines, content] of [
+    ["11 files", 11, 11, undefined],
+    ["401 lines", 1, 401, undefined],
+    ["one binary", 1, 0, Buffer.from([0, 1, 2])],
+    ["one huge line", 1, 1, "x".repeat(2 ** 20)],
+  ] as const) {
+    test(`${label}: neither the summary nor a direct request reads any patch`, async () => {
+      const lane = change(count, lines, content);
+      const calls: string[][] = [];
+      const exec: typeof realExec = (...args) => { calls.push(args[1]); return realExec(...args); };
+      const pipeline = lane.pipeline();
+      const summary = await laneChangeSummary(pipeline, exec);
+      if ("error" in summary) throw new Error(summary.error);
+      expect(summary).toMatchObject({ total: count, added: lines, removed: 0, diffs: null, pullRequest: null });
+      expect(summary.files).toHaveLength(count);
+      expect(await laneFileDiff(pipeline, summary.base, summary.head, "part-1.txt", exec)).toMatchObject({ code: "summary_only" });
+      expect(calls.filter(args => args.includes("--numstat"))).toHaveLength(2);
+      for (const args of calls) {
+        if (args.includes("diff")) {
+          expect(args.includes("--numstat") || args.includes("--name-status")).toBe(true);
+          expect(args.some(arg => /^(-[puU]|--patch)/.test(arg))).toBe(false);
+        } else expect(["rev-parse", "merge-base", "ls-tree"]).toContain(args.find(arg => !arg.startsWith("-"))!);
+      }
+    });
+  }
+
+  test("400 separated additions keep every hunk and context row", async () => {
+    const source = Array.from({ length: 3_200 }, (_, i) => `row ${i}\n`);
+    const lane = change(1, 1, source.join(""));
+    lane.git("update-ref", "refs/remotes/origin/main", lane.git("rev-parse", "HEAD"));
+    lane.write("part-1.txt", source.map((row, i) => i % 8 === 4 ? `new ${i}\n${row}` : row).join(""));
+    lane.commit("separated additions");
+    const { diffs } = await summaryOf(lane.pipeline());
+    expect(diffs?.[0]?.hunks).toHaveLength(400);
+    expect(diffs?.[0]?.truncated).toBe(false);
+    expect(diffs?.[0]?.hunks.at(-1)?.lines[3]).toMatchObject({ t: "+", text: "new 3196" });
+  });
+
+  test("missing counts or unverifiable blob sizes never authorize a patch", async () => {
+    const lane = change(1, 1);
+    for (const missing of ["--numstat", "ls-tree"]) {
+      let patches = 0;
+      const exec: typeof realExec = (...args) => {
+        if (args[1].includes(missing)) return { code: 0, stdout: "", stderr: "" };
+        if (args[1].includes("-U3")) patches++;
+        return realExec(...args);
+      };
+      const result = await laneChangeSummary(lane.pipeline(), exec);
+      expect(result).toMatchObject(missing === "--numstat" ? { code: "git_failed" } : { diffs: null });
+      expect(patches).toBe(0);
+    }
+  });
+
+  test("a large base blob also blocks a one-line replacement", async () => {
+    const lane = change(1, 1, "x".repeat(2 ** 20));
+    lane.git("update-ref", "refs/remotes/origin/main", lane.git("rev-parse", "HEAD"));
+    lane.write("part-1.txt", "short");
+    lane.commit("replace large line");
+    expect(await summaryOf(lane.pipeline())).toMatchObject({ added: 1, removed: 1, diffs: null });
+  });
+
+  test("a recorded GitHub PR is canonicalized and unrelated URLs do not become buttons", async () => {
+    const lane = change(11, 11);
+    for (const url of ["https://github.com/example/project/pull/42", "https://elsewhere.invalid/example/project/pull/42", "https://github.com/example/project/issues/42"]) {
+      const runs = [{ attempts: [{ report: { provenance: { pullRequest: { url, number: 42 } } } }] }] as unknown as Pipeline["runs"];
+      const summary = await summaryOf(lane.pipeline({ runs }));
+      expect(summary.pullRequest).toBe(url === "https://github.com/example/project/pull/42" ? url : null);
+      expect(summary.files.length).toBe(summary.pullRequest ? 0 : 11);
+    }
+  });
+
+  test("removed and added lines share one limit, even with a PR on a fork", async () => {
+    const lane = change(1, 371);
+    lane.git("rm", "-q", "src/app.ts");
+    lane.commit("remove thirty lines");
+    const pipeline = lane.pipeline({ delivery: { target: { remote: "https://github.com/example/fork", prRepository: "example/project", pr: 42 } } as Pipeline["delivery"] });
+    expect(await summaryOf(pipeline)).toMatchObject({
+      total: 2, added: 371, removed: 30, diffs: null, files: [], pullRequest: "https://github.com/example/project/pull/42",
+    });
   });
 });
