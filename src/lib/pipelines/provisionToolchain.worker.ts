@@ -79,7 +79,9 @@ async function prepare(): Promise<void> {
     return containedDependencyExec(command === "bun" ? process.execPath : command, argv, cwd, env, options);
   };
   const completed = await prepareLockedDependencies(checkout, {
-    exec, repository, budgetMs, privatePreparationFollows: true,
+    // The provisioning job's execution deadline bounds every phase of this
+    // worker, and a busy writer defers the job through cacheBusy.
+    exec, repository, budgetMs, installBudgetMs: budgetMs, writerWaitMs: budgetMs, privatePreparationFollows: true,
     payloadExec: async (...context) => {
       const result = await containedDependencyExec(...context);
       if (result.code === 0) await request("payloadScanComplete");

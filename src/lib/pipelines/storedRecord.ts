@@ -483,6 +483,13 @@ function isSpawnAdmissionBudget(value: unknown): boolean {
       || typeof budget[key] === "string" && (budget[key] as string).length <= 2_000);
 }
 
+function isDependencyWriterWait(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const wait = value as Record<string, unknown>;
+  return ["since", "retryAfter"].every(key => typeof wait[key] === "string" && Number.isFinite(Date.parse(wait[key] as string)));
+}
+
 function isSpawnActivation(value: unknown): boolean {
   if (value === undefined) return true;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -498,6 +505,7 @@ function isSpawnActivation(value: unknown): boolean {
     && (activation.prepareInput === undefined || typeof activation.prepareInput === "boolean")
     && (activation.cancelRequested === undefined || typeof activation.cancelRequested === "boolean")
     && (activation.closeRequested === undefined || typeof activation.closeRequested === "boolean")
+    && isDependencyWriterWait(activation.dependencyWriterWait)
     && (!owner || (Number.isSafeInteger(owner.pid) && Number(owner.pid) > 0
       && isNullableString(owner.startIdentity) && isNullableString(owner.bootEpoch)))
     && !!input && isEffectiveRole(input.role) && typeof input.prompt === "string"
