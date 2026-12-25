@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 
 /* Issue #1373: the reset-credit route against a scripted app-server child.
@@ -21,6 +21,7 @@ const { CodexAppServerClient } = await import("@/lib/accounts/codexAppServer");
 const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
 const { readResetCreditJournal } = await import("@/lib/accounts/resetCreditJournal");
 const { agentRegistry } = await import("@/lib/agent/registry");
+const { SqliteStateCollection } = await import("@/lib/state/sqliteStateStore");
 
 const NOW_S = Math.floor(Date.now() / 1000);
 const OLD_WINDOW_RESET = NOW_S + 5 * 86_400;
@@ -196,6 +197,45 @@ test("an app-server failure is a 502 with redacted detail, journaled as consume_
   expect(body.detail).not.toContain("not-a-real-token-value");
   expect(body.recorded).toBeTrue();
   expect(readResetCreditJournal().find((item) => item.accountId === created.id)).toMatchObject({ outcome: "consume_failed", idempotencyKey: "attempt-e", after: null });
+});
+
+const consumes = (children: FakeChild[]) => children.flatMap((child) => child.methods).filter((call) => call.method === "account/rateLimitResetCredit/consume").length;
+
+test("a repeat of a key whose answer was lost never asks again: the credits settle it, or it stays unknown", async () => {
+  const created = account("Account F");
+  const held = { usedPercent: 100, resetsAt: OLD_WINDOW_RESET, available: 2 };
+  const first = installRuntime({ reads: [held], consume: { error: "the connection closed" } });
+  expect((await POST(post({ id: created.id, idempotencyKey: "attempt-f" }))).status).toBe(502);
+  expect(consumes(first)).toBe(1);
+
+  const unspent = installRuntime({ reads: [held], consume: "reset" });
+  const unknown = await POST(post({ id: created.id, idempotencyKey: "attempt-f" }));
+  expect(unknown.status).toBe(502);
+  expect(await unknown.json()).toMatchObject({ code: "reset_unconfirmed", account: { id: created.id, resetCredits: { availableCount: 2 } } });
+
+  const spent = installRuntime({ reads: [{ usedPercent: 0, resetsAt: NEW_WINDOW_RESET, available: 1 }], consume: "reset" });
+  const settled = await POST(post({ id: created.id, idempotencyKey: "attempt-f" }));
+  expect(settled.status).toBe(200);
+  expect(await settled.json()).toMatchObject({ outcome: "reset", redeemed: true, settledFromCredits: true });
+  const replayed = await POST(post({ id: created.id, idempotencyKey: "attempt-f" }));
+  expect(await replayed.json()).toMatchObject({ outcome: "reset", redeemed: true, replayed: true });
+  expect(consumes(unspent) + consumes(spent)).toBe(0);
+  expect(readResetCreditJournal().filter((item) => item.accountId === created.id).map((item) => item.outcome)).toEqual(["reset", "consume_failed"]);
+});
+
+test("a request that could not be recorded first is not sent", async () => {
+  const created = account("Account G");
+  const children = installRuntime({ reads: [{ usedPercent: 100, resetsAt: OLD_WINDOW_RESET, available: 1 }], consume: "reset" });
+  const failing = spyOn(SqliteStateCollection.prototype, "patchSync").mockImplementation(() => { throw new Error("disk is full"); });
+  const quiet = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const response = await POST(post({ id: created.id, idempotencyKey: "attempt-g" }));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: "attempt_not_recorded" });
+  } finally { failing.mockRestore(); quiet.mockRestore(); }
+  expect(consumes(children)).toBe(0);
+  expect((await POST(post({ id: created.id, idempotencyKey: "attempt-g" }))).status).toBe(200);
+  expect(consumes(children)).toBe(1);
 });
 
 test("the route rejects cross-origin callers, unknown accounts and malformed keys before touching any account", async () => {

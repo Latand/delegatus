@@ -3,6 +3,7 @@ import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accou
 import { textLengthError } from "@/lib/textLimits";
 import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
+import { plainEqual } from "@/lib/plainEqual";
 import { readFindingKey } from "./finding";
 import { canonicalProject } from "@/lib/projects/aliases";
 
@@ -392,7 +393,7 @@ export function taskDuePatch(task: BoardTask, input: PatchTaskInput, now: string
       const admitted = admitDueMove(task, input, options, !!task.dueAt && next > Date.parse(task.dueAt), history.slips + 1);
       if (!admitted.ok) return admitted;
       patch.dueHistory = slip || admitted.counted ? { ...history, slips: history.slips + 1, last: {
-        at: now, from: task.dueAt!, to: patch.dueAt, by: options.actor ?? "operator",
+        at: now, from: task.dueAt!, to: patch.dueAt, by: options.statusActor?.kind ?? options.actor ?? "operator",
         ...(reason ? { reason } : {}), ...(options.conversationId ? { conversationId: options.conversationId } : {}),
         ...(admitted.step ? { step: admitted.step } : {}),
       } } : history;
@@ -1084,6 +1085,33 @@ export function removeAssignment(existing: BoardTask[], id: string, handle: stri
   return { ok: true, tasks: replaced.tasks, task: updated };
 }
 
+
+/** The row a handoff link writes, found as `applyAssignmentPatches` finds it. */
+export const taskLinkRow = (task: BoardTask, link: Pick<TaskAssignment, "path" | "conversationId">): TaskAssignment | null =>
+  task.assignments.find((assignment) => link.path !== null ? assignment.path === link.path : assignment.path === null && assignment.conversationId === link.conversationId) ?? null;
+/** What one link changed on its card; `status` only when the link moved it. */
+export interface TaskLinkState { link?: TaskAssignment | null; status?: TaskStatus }
+
+/**
+ * Puts a card back to before one link: its earlier row, or none, and the status
+ * the link moved. Nothing else is linked in its place, because nothing was
+ * before. Refused when the row or the status changed since.
+ */
+export function restoreTaskLink(existing: BoardTask[], id: string, link: Pick<TaskAssignment, "path" | "conversationId">, from: TaskLinkState, to: TaskLinkState, actor: PauseResumeActor, now = isoNow()): TaskCommandResult {
+  const index = existing.findIndex((task) => task.id === id);
+  if (index < 0) return { ok: false, error: "task not found", status: 404 };
+  const task = existing[index]!, held = taskLinkRow(task, link);
+  if (to.link !== undefined && !plainEqual(held, from.link) || to.status !== undefined && task.status !== from.status) {
+    return { ok: false, error: "the link changed since", status: 409 };
+  }
+  const earlier = to.link;
+  const assignments = earlier === undefined ? task.assignments : task.assignments.flatMap((assignment) => assignment !== held ? [assignment] : earlier ? [earlier] : []);
+  const moved = to.status !== undefined && to.status !== task.status;
+  const updated: BoardTask = withTaskCompletion({ ...task, assignments, updatedAt: now, ...(moved ? { status: to.status!, statusBy: { actor: structuredClone(actor), from: task.status, at: now } } : {}) }, task);
+  const tasks = existing.slice();
+  tasks[index] = updated;
+  return { ok: true, tasks, task: updated };
+}
 
 /**
  * Dismiss a launch that never produced a transcript (the card's «launch did

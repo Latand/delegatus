@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
-import { internalServiceClaim } from "@/lib/agent/callerClaims";
+import { operatorOrLegatusAuthority } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
 import { CorruptClaudeAccountsError, UnknownClaudeAccountError } from "@/lib/accounts/claude";
@@ -12,14 +11,14 @@ export const runtime = "nodejs";
 
 /**
  * The accounts panel's «Сховати» and «Показати»: hides one account from work or
- * shows it again. Only the operator may change it; bindings, home and sign-in
+ * shows it again. Only the operator, or Legatus on its
+ * live grant, may change it; bindings, home and sign-in
  * stay as they are.
  */
 export async function PATCH(req: NextRequest) {
   const rejected = rejectCrossOrigin(req); if (rejected) return rejected;
-  const authority = directOperatorActivityAuthority(req);
+  const authority = operatorOrLegatusAuthority(req);
   if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
-  if (internalServiceClaim(req).claim === "valid") return NextResponse.json({ error: "only the operator may hide or show an account", code: "operator_only" }, { status: 403 });
   let body: { engine?: unknown; accountId?: unknown; inactive?: unknown };
   try { body = await req.json(); } catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   if (!body || (body.engine !== "claude" && body.engine !== "codex") || typeof body.accountId !== "string" || !body.accountId || typeof body.inactive !== "boolean") {

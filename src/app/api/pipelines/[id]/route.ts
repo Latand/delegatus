@@ -22,6 +22,7 @@ import { loadPipelines, pipelineRevision } from "@/lib/pipelines/store";
 import { loadTasks } from "@/lib/tasks/store";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { PIPELINE_ACTIONS, type PatchPipelineRequest, type Pipeline, type PipelineAction, type PipelineGraphEdit, type PipelineGuardErrorCode, type PipelineGuardField, type PipelineRepoPreflightErrorCode } from "@/lib/pipelines/types";
+import { legatusActor } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ENGINE_NOT_CONNECTED, EngineNotConnectedDetails } from "@/lib/accounts/engineConnection";
 import { StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
@@ -53,6 +54,9 @@ type PipelineApiError = ApiError & {
 };
 
 function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor } | { refusal: NextResponse<PipelineApiError> } {
+  // An undo by Legatus arrives without its capability, on the grant it was admitted under.
+  const legatus = legatusActor();
+  if (legatus) return { actor: legatus };
   if (!req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) return { actor: OPERATOR_PAUSE_RESUME_ACTOR };
   const registry = agentRegistry();
   const caller = authenticatedAgentSpawnCaller(req, undefined, registry);
@@ -143,7 +147,8 @@ async function workspacePATCH(
         && registry.canonicalConversationId(seat.conversationId as `conversation_${string}`) === caller);
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
-    const actor = body.action === "skip-stage" ? skipActor
+    const actor = body.action === "skip-stage" ? skipActor : legatusActor()
+      ? admission.actor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
       || body.action === "publish"
       ? admission.actor

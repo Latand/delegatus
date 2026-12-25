@@ -14,6 +14,7 @@ import { resolveShortId } from "@/lib/shortIds";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
 import { readDeliveryProgress } from "@/lib/runtime/deliveryProgress";
+import type { LegatusCaller } from "@/lib/orchestrator/legatusAuthority";
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { actionGrantActive } from "@/lib/oauth/actionAuthority";
 import { existingTeamStore } from "@/lib/team/store";
@@ -23,8 +24,9 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
-import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
+import { callOnLegatusAuthority, recordLegatusCall, type LegatusTargetOf } from "./legatusManagement";
+import { McpToolRefusal, retainResponseAuthority, type McpToolArgs, type McpToolBindings, type McpToolCallContext, type McpToolResult, type McpToolService } from "./server";
+import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, resolveOrchestratorToolProject, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { SHOW_VISUAL } from "@/lib/visual/tool";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
@@ -93,10 +95,9 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity: () => string, legatusTargetOf: LegatusTargetOf): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
-    assertWorkspaceMcpCall();
-    return binding(...args);
+    return recordLegatusCall(name, args[0], () => { assertWorkspaceMcpCall(); return binding(...args); }, legatusTargetOf);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }
 
@@ -105,6 +106,19 @@ export function withWorkspaceMcpFence(
   dependencies: ViewerMcpDomainDependencies,
   prepareNativeCaller?: (signal?: AbortSignal) => Promise<void>,
 ): McpToolService {
+  const lookupOf = () => dependencies.workspaceConversation ?? ((id: string) => {
+    const current = dependencies.registrySnapshot();
+    return Object.hasOwn(current.conversations, id) ? current.conversations[id]!
+      : Object.values(current.conversations).find(row => row.generations.some(generation => generation.path === id) || row.continuityPaths?.includes(id)) ?? null;
+  });
+  // The seat's standing authority reads the same server evidence as the fence,
+  // resolved again at every use. A person on the OAuth endpoint never holds it.
+  const legatusCaller = (): LegatusCaller => runWithMcpCallerResolution(() => {
+    const authority = currentMcpHttpCaller()?.oauthMember ? null : dependencies.attentionAuthority();
+    // A deputy speaks under its own conversation, so the seat's grant is not its.
+    return authority && (authority.kind === "root" || authority.kind === "worker")
+      ? { conversationId: authority.conversationId, evidence: authority.evidence, nativeProof: authority.nativeProof } : { conversationId: null };
+  });
   return { async callTool(tool, input, context) {
     // Names no project and no record, reads and keeps nothing: there is no reach to check.
     if (tool === SHOW_VISUAL) return service.callTool(tool, input, context);
@@ -127,6 +141,10 @@ export function withWorkspaceMcpFence(
       }
       return runWithNativeCallProof(nativeCallerProof, tool, args, () => this.callTool(tool, args, context));
     }
+    return callOnLegatusAuthority(tool, input, context, legatusCaller, (args, scope) => fencedCall(tool, args, scope),
+      named => runWithMcpCallerResolution(() => resolveOrchestratorToolProject(named, dependencies, false)), lookupOf());
+  } };
+  async function fencedCall(tool: string, input: McpToolArgs, context: McpToolCallContext | undefined): Promise<McpToolResult> {
     const refuse = (check: string, retryable = false) => ({ ok: false as const, toolName: tool, clientRequestId: typeof input.clientRequestId === "string" ? input.clientRequestId : null,
       replayed: false, code: "workspace_forbidden", error: `workspace access denied (${check})`, retryable, details: { check, retryable } });
     const boardRead = tool === "list_tasks" || tool === "list_pipelines";
@@ -139,11 +157,7 @@ export function withWorkspaceMcpFence(
       const authority = dependencies.attentionAuthority();
       if (authority.kind === "unidentified" && ["capability-unresolved", "capability-conflict"].includes(authority.admission?.reason ?? "")) denied("caller");
       const callerId = authority.kind === "root" || authority.kind === "worker" ? authority.conversationId : null;
-      const lookup = dependencies.workspaceConversation ?? ((id: string) => {
-        const current = dependencies.registrySnapshot();
-        return Object.hasOwn(current.conversations, id) ? current.conversations[id]!
-          : Object.values(current.conversations).find(row => row.generations.some(generation => generation.path === id) || row.continuityPaths?.includes(id)) ?? null;
-      });
+      const lookup = lookupOf();
       const external = currentMcpHttpCaller()?.oauthMember ?? null;
       const legatus = external ? null : currentLegatusSeat(callerId);
       const resolvePrincipal = (team = existingTeamStore()) => external ? oauthMemberPrincipal(team, external.memberId)
@@ -513,5 +527,5 @@ export function withWorkspaceMcpFence(
       // A broken authority store cannot silently restore installation reach.
       return { ...refuse("authority-store", true), code: "workspace_unavailable", error: "workspace authority is unavailable" };
     }
-  } };
+  }
 }

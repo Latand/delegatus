@@ -182,3 +182,12 @@ test("settings report the cleaner off when the stored switch is malformed", asyn
     else fs.rmSync(file, { force: true });
   }
 });
+
+test("an undo returns a language to detected and either setting to unset; a plain detection still never replaces a choice", async () => {
+  await put({ locale: "uk", source: "chosen", timeZone: "Europe/Kyiv" });
+  expect(await (await put({ locale: "en", source: "detected" })).json()).toMatchObject({ locale: { value: "uk", source: "chosen" } });
+  expect(await (await put({ locale: "en", source: "detected", restore: true })).json()).toMatchObject({ locale: { value: "en", source: "detected" } });
+  expect(await (await put({ locale: null })).json()).toMatchObject({ locale: null, timeZone: { value: "Europe/Kyiv" } });
+  expect(await (await put({ timeZone: null })).json()).toMatchObject({ locale: null, timeZone: null });
+  expect((await put({ restore: "yes" })).status).toBe(400);
+});

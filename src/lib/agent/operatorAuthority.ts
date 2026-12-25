@@ -10,6 +10,7 @@ import { MEMBER_COOKIE, verifySessionValue } from "@/lib/team/sessions";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { agentRegistry } from "@/lib/agent/registry";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 
 export { internalServiceHeaders, type InternalViewerService } from "@/lib/agent/callerClaims";
 
@@ -66,6 +67,15 @@ const SERVICE_REFUSED: OperatorAuthority = {
 export function directOperatorActivityAuthority(request: Pick<NextRequest, "headers">): OperatorAuthority {
   if (internalServiceClaim(request).claim === "valid") return SERVICE_REFUSED;
   return requireOperatorAuthority(request);
+}
+
+/** The operator's own act, or Legatus on its live grant for the whole installation
+    (docs/design/legatus/authority.md). No other agent or service passes. */
+export function operatorOrLegatusAuthority(request: Pick<NextRequest, "headers">): OperatorAuthority {
+  const legatus = currentLegatusExecution();
+  if (!legatus) return directOperatorActivityAuthority(request);
+  try { legatus.installation(); return { ok: true }; }
+  catch (error) { return { ok: false, status: 403, error: error instanceof Error ? error.message : "Legatus's standing authority ended" }; }
 }
 
 /** Browser attribution requires a verified cookie. Fetch Metadata adds no

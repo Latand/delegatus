@@ -9,6 +9,8 @@ import {
   validMaxAgentNestingDepth,
   type SpawnNestingPolicy,
 } from "@/lib/agent/nestingPolicy";
+import { operatorOrLegatusAuthority } from "@/lib/agent/operatorAuthority";
+import { LEGATUS_CHANGE_HEADER } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -26,7 +28,7 @@ export async function GET(): Promise<NextResponse<SpawnNestingPolicy>> {
 export async function PATCH(req: NextRequest): Promise<NextResponse<SpawnNestingPolicy | ApiError>> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
-  if (isAgentInitiatedSpawn(req)) {
+  if (isAgentInitiatedSpawn(req) || !!req.headers.get(LEGATUS_CHANGE_HEADER) && !operatorOrLegatusAuthority(req).ok) {
     return NextResponse.json({ error: "spawn nesting policy changes require an operator session" }, { status: 403 });
   }
   let body: { maxAgentNestingDepth?: unknown };

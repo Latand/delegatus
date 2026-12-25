@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 
 /** What a restricted caller's stored images are held to: the projects it can
  * reach, and the upload owner whose own uploads it may use wherever they are. */
@@ -11,7 +12,11 @@ export interface ImageReach {
  * of authority lives here: the callback reads the current durable grant. */
 const execution = new AsyncLocalStorage<{ assert: (project?: string) => void; images: ImageReach }>();
 export function hasWorkspaceExecution(): boolean { return execution.getStore() !== undefined; }
-export function assertWorkspaceExecution(project?: string): void { execution.getStore()?.assert(project); }
+/** Rechecks what this call acts on: Legatus's live grant, then a member's reach. */
+export function assertWorkspaceExecution(project?: string): void {
+  currentLegatusExecution()?.assert(project);
+  execution.getStore()?.assert(project);
+}
 /** The stored images a restricted call may attach, or null when the call carries
  * no restriction. */
 export function workspaceExecutionImages(): ImageReach | null { return execution.getStore()?.images ?? null; }

@@ -267,3 +267,15 @@ test.each(["off", "sqlite"] as const)("the %s view follows routing and quota cha
     registry.close();
   }
 });
+
+test("an add may name the account the fallback; leaving it out keeps the place it has, and only a boolean is taken", async () => {
+  const place = () => accountProjectBindings().find(row => row.accountId === MAIN && row.project === ATLAS)?.fallback === true;
+  expect((await mutate({ action: "add", engine: "claude", accountId: MAIN, project: ATLAS, fallback: true })).status).toBe(200);
+  expect(place()).toBe(true);
+  expect((await mutate({ action: "add", engine: "claude", accountId: MAIN, project: ATLAS })).status).toBe(200);
+  expect(place()).toBe(true);
+  expect((await mutate({ action: "add", engine: "claude", accountId: MAIN, project: ATLAS, fallback: "no" })).status).toBe(400);
+  expect(place()).toBe(true);
+  expect((await mutate({ action: "add", engine: "claude", accountId: MAIN, project: ATLAS, fallback: false })).status).toBe(200);
+  expect(place()).toBe(false);
+});

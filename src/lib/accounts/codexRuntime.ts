@@ -4,6 +4,7 @@ import path from "node:path";
 import { listCodexAccounts, UnknownAccountError, type CodexAccount } from "./codex";
 import { accountProbeIdentity, accountProbeSnapshot, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "./accountMutation";
 import { showAccountAfterSignIn, signedInAccountIsHidden } from "./inactiveAccounts";
+import { assertLegatusEffect } from "@/lib/orchestrator/legatusExecution";
 import { statePath } from "../configDir";
 import { accountsCollectionRevision, CODEX_ACCOUNTS_SOURCE, CODEX_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
 import {
@@ -57,13 +58,22 @@ export interface CodexQuotaProbe {
 
 /** One redemption attempt (issue #1373): the reading taken just before, the
     backend's answer, and the reading taken right after so the new window is
-    visible without a second round trip. `refusedLocally` marks the case where
-    the pre-read showed no available credit and nothing was sent. */
+    visible without a second round trip. `after` is null when the backend
+    answered and only that second reading failed. `refusedLocally` marks the
+    case where the pre-read showed no available credit and nothing was sent. */
 export interface CodexResetCreditRedemption {
   outcome: AppServerResetCreditOutcome;
   refusedLocally: boolean;
   before: CodexQuotaProbe;
-  after: CodexQuotaProbe;
+  after: CodexQuotaProbe | null;
+}
+
+/** Told directly before the one request that can spend a credit. `sending`
+    throws to stop it; `withdrawn` says it was stopped after all. Any other
+    failure leaves the attempt open: the backend may have spent the credit. */
+export interface CodexResetCreditAttemptPort {
+  sending(before: CodexQuotaProbe): Promise<void>;
+  withdrawn(): Promise<void>;
 }
 
 type AttemptReason = "child-died" | "login-unsuccessful" | "cancelled" | "viewer-restarted" | "account-read-failed" | "start-failed";
@@ -445,32 +455,37 @@ export class ManagedCodexRuntime {
       single app-server client: read, consume, read again. A pre-read that
       shows zero available credits refuses locally and sends nothing — the
       backend is only asked to spend when the account is known to hold one. */
-  async redeemResetCredit(account: CodexAccount, idempotencyKey: string): Promise<CodexResetCreditRedemption> {
+  async redeemResetCredit(account: CodexAccount, idempotencyKey: string, attempt?: CodexResetCreditAttemptPort): Promise<CodexResetCreditRedemption> {
     const snapshot = await accountProbeSnapshot(() => currentCodexAccount(account), { holder: "Codex credit admission" });
     const recheck = () => withAccountMutationLockAsync(() => {
       if (accountsCollectionRevision() !== snapshot.revision || accountProbeIdentity(snapshot.account) !== snapshot.identity) throw new Error("Codex account changed during credit redemption");
     }, { holder: "Codex credit recheck" });
-    const result = await this.redeemResetCreditUnlocked(snapshot.account, idempotencyKey, recheck);
-    await recheck();
+    const result = await this.redeemResetCreditUnlocked(snapshot.account, idempotencyKey, recheck, attempt);
+    // The provider has answered: a changed account spoils the reading after it, never the answer.
+    try { await recheck(); } catch (error) { if (result.refusedLocally) throw error; return { ...result, after: null }; }
     return result;
   }
 
-  private async redeemResetCreditUnlocked(account: CodexAccount, idempotencyKey: string, recheck: () => Promise<void>): Promise<CodexResetCreditRedemption> {
+  private async redeemResetCreditUnlocked(account: CodexAccount, idempotencyKey: string, recheck: () => Promise<void>, attempt?: CodexResetCreditAttemptPort): Promise<CodexResetCreditRedemption> {
     const active = this.active.get(canonicalHome(account.home));
-    if (active?.client) return this.redeemResetCreditFrom(active.client, idempotencyKey, recheck);
+    if (active?.client) return this.redeemResetCreditFrom(active.client, idempotencyKey, recheck, attempt);
     const client = await this.startClient(account.home);
-    try { return await this.redeemResetCreditFrom(client, idempotencyKey, recheck); }
+    try { return await this.redeemResetCreditFrom(client, idempotencyKey, recheck, attempt); }
     finally { client.close(); }
   }
 
-  private async redeemResetCreditFrom(client: CodexAppServerClient, idempotencyKey: string, recheck: () => Promise<void>): Promise<CodexResetCreditRedemption> {
+  private async redeemResetCreditFrom(client: CodexAppServerClient, idempotencyKey: string, recheck: () => Promise<void>, attempt?: CodexResetCreditAttemptPort): Promise<CodexResetCreditRedemption> {
     const before = await this.probeQuotaFrom(client);
     if (before.resetCredits !== null && before.resetCredits.availableCount === 0) {
       return { outcome: "noCredit", refusedLocally: true, before, after: before };
     }
     await recheck();
+    assertLegatusEffect();
+    await attempt?.sending(before);
+    // The grant may have ended while the attempt was written; then nothing is sent.
+    try { assertLegatusEffect(); } catch (error) { await attempt?.withdrawn(); throw error; }
     const outcome = await client.consumeRateLimitResetCredit({ idempotencyKey });
-    const after = await this.probeQuotaFrom(client);
+    const after = await this.probeQuotaFrom(client).catch(() => null);
     return { outcome, refusedLocally: false, before, after };
   }
 

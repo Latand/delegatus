@@ -1,3 +1,4 @@
+import { withLegatusHandoff } from "@/lib/orchestrator/legatusHandoff";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, type NextResponse } from "next/server";
 
@@ -13,7 +14,7 @@ async function workspaceGET(req: NextRequest) {
 }
 
 const workspacePOST = Object.assign(
-  async (req: NextRequest): Promise<NextResponse<SpawnResponse | ApiError>> => await executeSpawnRequest(req),
+  withLegatusHandoff(async (req: NextRequest): Promise<NextResponse<SpawnResponse | ApiError>> => await executeSpawnRequest(req)),
   {
     withDependencies: executeSpawnRequest,
     productionDependencies: productionSpawnCommandDependencies,

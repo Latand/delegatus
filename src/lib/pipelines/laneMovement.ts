@@ -99,3 +99,8 @@ export function pipelineHiddenFromBoard(pipeline: Pipeline): boolean {
   if (pipeline.state !== "needs_decision" && pipeline.state !== "needs_review") return false;
   return laneMovedAt(pipeline) <= dismissed;
 }
+
+/** What a lane's dismissal records, or null while nobody dismissed it. */
+export type LaneDismissalMark = { dismissedAt: string; dismissedBy: NonNullable<Pipeline["dismissedBy"]> | null; dismissedNote: string | null };
+export const laneDismissalMark = (pipeline: Pick<Pipeline, "dismissedAt" | "dismissedBy" | "dismissedNote">): LaneDismissalMark | null => pipeline.dismissedAt
+  ? { dismissedAt: pipeline.dismissedAt, dismissedBy: pipeline.dismissedBy ?? null, dismissedNote: pipeline.dismissedNote ?? null } : null;

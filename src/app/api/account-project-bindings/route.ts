@@ -158,6 +158,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   if (action !== "add" && action !== "remove") {
     return NextResponse.json({ error: "INVALID_REQUEST", message: "action must be add or remove" }, { status: 400, headers });
   }
+  if (record?.fallback !== undefined && typeof record.fallback !== "boolean") {
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "fallback must be a boolean" }, { status: 400, headers });
+  }
   const project = typeof record?.project === "string" ? record.project.trim() : "";
   if (!project || project.length > 256) {
     return NextResponse.json({ error: "INVALID_PROJECT", message: "project is required" }, { status: 400, headers });
@@ -167,7 +170,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // The confirming view uses this mutation's returned bindings throughout.
   try {
     const result = await withAccountMutationLockAsync(() => action === "add"
-      ? bindAccountToProject(record?.engine, record?.accountId, canonical)
+      ? bindAccountToProject(record?.engine, record?.accountId, canonical, undefined, record?.fallback as boolean | undefined)
       : unbindAccountFromProject(record?.engine, record?.accountId, canonical));
     if (!result.ok) {
       return NextResponse.json(

@@ -16,6 +16,7 @@ import {
   type AccountChoiceActor,
   type AccountOverrideNotice,
 } from "@/lib/accounts/accountOverrides";
+import { assertLegatusEffect, LegatusRefusal } from "@/lib/orchestrator/legatusExecution";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { HistorySecurityError, MissingSourceAncestorError, sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
@@ -224,6 +225,7 @@ async function answerPermissionRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    assertLegatusEffect();
     const result = await client.command({
       kind: "answer",
       operationId,
@@ -238,6 +240,7 @@ async function answerPermissionRequest(
       body: { ok: true, structured: true, target: conversationId, operationId, receipt: result.receipt },
     };
   } catch (error) {
+    if (error instanceof LegatusRefusal) throw error;
     return { status: 503, body: { error: error instanceof Error ? error.message : String(error) } };
   }
 }
@@ -275,6 +278,7 @@ async function answerNativeRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    assertLegatusEffect();
     const result = await client.command({
       kind: "answer",
       operationId,
@@ -289,6 +293,7 @@ async function answerNativeRequest(
       body: { ok: true, structured: true, target: conversationId, operationId, receipt: result.receipt },
     };
   } catch (error) {
+    if (error instanceof LegatusRefusal) throw error;
     return { status: 503, body: { error: error instanceof Error ? error.message : String(error) } };
   }
 }
@@ -758,6 +763,7 @@ export async function dispatchStructuredControl(
         }
       }
     }
+    assertLegatusEffect();
     const result = await client.command(command);
     if (structuredKill && (!request.onlyIfIdle || result.receipt.status === "delivered")
       && ["pending", "queued", "delivering", "applying", "delivered"].includes(result.receipt.status)) {
@@ -780,6 +786,8 @@ export async function dispatchStructuredControl(
       },
     };
   } catch (error) {
+    // Nothing was sent: the grant ended before the command left.
+    if (error instanceof LegatusRefusal) throw error;
     if (error instanceof HistorySecurityError || error instanceof MissingSourceAncestorError) {
       const safe = sanitizeProviderError(error);
       return { status: 409, body: { error: safe.message, code: error instanceof HistorySecurityError ? error.code : "source-ancestor-missing" } };

@@ -1,3 +1,4 @@
+import { plainEqual } from "@/lib/plainEqual";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
@@ -5,6 +6,7 @@ import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./ac
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { reserveProactiveLane, recordProactiveScopeReview, proactiveScopeReviewEvidence } from "@/lib/tasks/proactiveLane";
 import { proactiveCandidateDecision } from "@/lib/tasks/proactive";
@@ -176,7 +178,7 @@ import {
   MIN_STARTED_PIPELINE_STAGES,
 } from "./limits";
 import * as legacyReview from "./legacyReviewDefinition";
-import { laneMovedSince } from "./laneMovement";
+import { laneDismissalMark, laneMovedSince, type LaneDismissalMark } from "./laneMovement";
 import { pipelineRepoPreflightError, pipelineRepoPreflightStatus } from "./preflight";
 import { creationIssueLinks, titleNamedPreviousPullRequest } from "@/lib/forge/issueDelivery";
 import { loadPipelinesForTasks } from "./store";
@@ -19153,6 +19155,9 @@ function mayAnswerPipelineDecision(pipeline: Pipeline, actor: PauseResumeActor |
   if (!actor) return false;
   if (actor.kind === "operator") return true;
   if (!actor.conversationId) return false;
+  // Legatus steers any lane it reaches while its own grant is live.
+  const legatus = currentLegatusExecution();
+  if (legatus?.designation.conversationId === actor.conversationId) { legatus.assert(pipeline.project); return true; }
   const file = readOrchestratorSeatFileOrNull();
   if (!file) return false;
   const project = canonicalOrchestratorProject(pipeline.project);
@@ -22035,6 +22040,25 @@ export async function setPipelineDismissal(
     if (refused) return refused;
     persist();
     return { pipeline };
+  });
+}
+
+/** Puts back the exact dismissal from before one write, only while the lane
+    still carries the one that write left. Answers whether it did. */
+export async function restorePipelineDismissal(id: string, from: unknown, to: LaneDismissalMark | null, assertCurrent: (pipeline: Pipeline) => void): Promise<boolean> {
+  return withPipelineRecordMutation<boolean>(id, (pipeline, persist) => {
+    if (!pipeline) return false;
+    assertCurrent(pipeline);
+    const held = laneDismissalMark(pipeline);
+    if (plainEqual(held, to)) return true;
+    if (!plainEqual(held, from)) return false;
+    pipeline.dismissedAt = to?.dismissedAt ?? null;
+    if (to?.dismissedBy) pipeline.dismissedBy = to.dismissedBy;
+    else delete pipeline.dismissedBy;
+    if (to?.dismissedNote) pipeline.dismissedNote = to.dismissedNote;
+    else delete pipeline.dismissedNote;
+    persist();
+    return true;
   });
 }
 

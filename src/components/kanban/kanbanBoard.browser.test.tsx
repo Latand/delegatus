@@ -24631,6 +24631,70 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /* docs/design/legatus/authority.md, over `&changes=1`: what Legatus changed, above its answers, at rest, with the
+     values open, undone in one tap and with an undo refused. Frames and `readings-changes-desktop.json` go beside these. */
+  browserTest("Legatus's changes above «Answered for you»: the values, one tap back and a refused undo", async () => {
+    const work = path.resolve(".artifacts/legatus-changes-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      for (const state of ["list", "values", "undone", "moved"] as const) for (const width of [1440, 1000, 768] as const) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-changes-${state}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&answered=list&changes=1&scenario=forms&forms=2`, { width, height: 900 }, theme, lang, "reduce");
+        try {
+          const page = opened.page;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector('[data-legatus-column] [data-decision-tab="answered"]', { timeout: 20_000 });
+          await page.click('[data-legatus-column] [data-decision-tab="answered"]');
+          await page.waitForSelector("[data-legatus-changes]", { timeout: 20_000 });
+          const row = (n: number, part = "") => `[data-legatus-change="chg_${n.toString(16).padStart(40, "0")}"] ${part}`;
+          let defining = row(5, "[data-legatus-reason]");
+          if (state === "values") { await page.click(row(5, "[data-legatus-values]")); defining = row(5, "dl"); }
+          if (state === "undone") { await page.click(row(5, "[data-legatus-undo]")); defining = row(5, '[data-legatus-state="undone"]'); }
+          if (state === "moved") { await page.click(row(4, "[data-legatus-undo]")); defining = row(4, "[data-legatus-undo-failed]"); }
+          await page.waitForSelector(defining, { timeout: 10_000 });
+          await page.locator(defining).evaluate((node) => node.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const region = document.querySelector<HTMLElement>("[data-legatus-changes]")!;
+            const frame = region.getBoundingClientRect();
+            const box = region.querySelector<HTMLElement>(selector)?.getBoundingClientRect();
+            const lines = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            return {
+              onScreen: Boolean(box && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight + 0.5),
+              rows: region.querySelectorAll("[data-legatus-change]").length,
+              undo: region.querySelectorAll("[data-legatus-undo]").length,
+              undone: region.querySelectorAll('[data-legatus-state="undone"]').length,
+              actions: [...region.querySelectorAll("button")].map((node) => Math.round(node.getBoundingClientRect().height)),
+              answered: Math.round(document.querySelector("[data-decision-answered]")?.getBoundingClientRect().height ?? 0),
+              cut: [...region.querySelectorAll<HTMLElement>("h3, p, time, button, dt, dd")].filter((node) => lines(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5)).map((node) => node.textContent ?? ""),
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.onScreen) fail(`${defining} is not whole on screen`);
+          if (reading.rows !== 5) fail(`${reading.rows} rows, not 5`);
+          if (reading.undo !== (state === "undone" ? 2 : 3) || reading.undone !== (state === "undone" ? 2 : 1)) fail(`${reading.undo} undo buttons, ${reading.undone} undone rows`);
+          if (reading.actions.some((height) => height < 24)) fail(`an action under 24 px ${JSON.stringify(reading.actions)}`);
+          if (reading.answered < 160) fail(`the answers below keep ${reading.answered} px`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-changes-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 1_800_000);
 });
 
 describe("Legatus answer timer: frames and readings over the real Viewer", () => {

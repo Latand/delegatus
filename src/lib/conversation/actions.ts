@@ -2,6 +2,7 @@ import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { BRANCH_SHARED_HOST_CODE, BRANCH_SHARED_HOST_ERROR, branchSharesRootHost } from "@/lib/conversation/branchControl";
 import { resumeConversation, type DeliveryOutcome } from "@/lib/delivery";
 import { DEPUTY_CONVERSATION_CLOSED, deputyDeliveryRefusal } from "@/lib/orchestrator/deputies";
+import { assertLegatusEffect } from "@/lib/orchestrator/legatusExecution";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { dispatchStructuredControl } from "@/lib/runtime/structuredControls";
 import type { PendingQuestion } from "@/lib/types";
@@ -179,6 +180,7 @@ export async function applyConversationAction(
   if (request.onlyIfIdle) return failure("automatic retirement requires the structured control channel", 409);
   if (!transcriptPath) return failure("conversationId or transcriptPath is required", 400);
   if (request.action === "resume") {
+    assertLegatusEffect();
     const outcome = await dependencies.resumeConversation(transcriptPath);
     if (outcome.ok && "outcome" in outcome && outcome.outcome === "resumed" && conversation) {
       void Promise.resolve().then(async () => {

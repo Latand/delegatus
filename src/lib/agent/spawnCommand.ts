@@ -1,4 +1,6 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { currentLegatusExecution, LegatusRefusal } from "@/lib/orchestrator/legatusExecution";
+import { legatusWorkProject } from "@/lib/orchestrator/legatusWork";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
@@ -673,10 +675,17 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (!stat.isDirectory()) {
     return NextResponse.json({ error: `not a directory: ${cwd}` }, { status: 400 });
   }
+  if (!legatusServiceLaunch && !currentLegatusExecution() && (legatusWorkProject(cwd) || legatusWorkProject(fs.realpathSync(cwd)))) {
+    return NextResponse.json({ error: "only the current Legatus launches agents in its own folder" }, { status: 403 });
+  }
   let relatedAuthority: (string | null)[] = [];
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
+  // Kept for the launch that outlives this request: a grant that ended stops it before the agent starts.
+  const legatusGrantOfLaunch = currentLegatusExecution();
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
+    // A reserved launch belongs to its receipt: a repeat that took the change over adopts this same launch.
+    if (receipt) legatusGrantOfLaunch?.standing(); else legatusGrantOfLaunch?.assert();
     if (workspacePrincipal) {
       const allows = workspacePrincipalAccess(workspacePrincipal);
       const cwdProject = projectForCwd(cwd);
@@ -1757,6 +1766,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     /* Typed terminal admission rejection (#393): the durable receipt already
        exists and no transcript or process was created. */
     if (error instanceof SpawnAdmissionError) return NextResponse.json(spawnRejectionResponse(error), { status: 403 });
+    if (error instanceof LegatusRefusal) throw error;
     if (error instanceof SpawnChildLimitError) return NextResponse.json({ error: error.message }, { status: 429 });
     if (error instanceof RuntimeImageStorageError) return NextResponse.json({ error: error.message }, { status: 503 });
     if (error instanceof UnknownAccountError || error instanceof UnknownClaudeAccountError) return NextResponse.json({ error: error.message }, { status: 400 });

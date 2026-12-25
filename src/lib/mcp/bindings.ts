@@ -22,7 +22,13 @@ import { AsyncResource } from "node:async_hooks";
 import { z } from "zod";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { conversationCatalogEntry } from "@/lib/scanner/conversationCatalog";
+import { currentLegatusExecution, LEGATUS_CHANGE_HEADER } from "@/lib/orchestrator/legatusExecution";
+import { readLegatusChange } from "@/lib/orchestrator/legatusChanges";
+import { taskState } from "@/lib/orchestrator/legatusSubjects";
 import { recordTeamEvent } from "@/lib/team/events";
+import type { LegatusTarget } from "./legatusManagement";
+import { mcpSpawnAttemptId } from "./legatusTools";
+import { legatusChangesTool, manageAccountsTool, manageSettingsTool } from "./legatusToolBindings";
 import { assertWorkspaceMcpCall, workspaceGuardedBindings } from "./workspaceFence";
 import { hasWorkspaceExecution, workspaceExecutionImages } from "@/lib/team/workspaceExecution";
 import { conversationWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
@@ -139,7 +145,7 @@ import {
   resolveDirectedAttentionView,
 } from "@/lib/attention/service";
 import { readAttentionFile } from "@/lib/attention/store";
-import { DismissalError, dismissAttention as dismissAttentionService, parseDismissalTarget, existingPrototypeDismissal, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
+import { DismissalError, dismissalMarkKeys, dismissAttention as dismissAttentionService, parseDismissalTarget, existingPrototypeDismissal, writeAttentionEscalation, type DismissalPorts } from "@/lib/attention/dismissals";
 import type { DismissalTarget, DismissedBy } from "@/lib/attention/dismissalTypes";
 import { conversationRouteKey, laneNeedKind, laneRouteKey, parseEscalation } from "@/lib/attention/routeTypes";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
@@ -305,7 +311,7 @@ import {
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import { overlaySessionTitles } from "@/lib/session/titleProjection";
 import { linkedContext, withOwnership } from "@/lib/links/linked";
-import { applyAssignmentPatches, createTask, patchTask, taskDuePatch, type CreateTaskInput, type PatchTaskInput, type PatchTaskOptions, type TaskCommandResult } from "@/lib/tasks/commands";
+import { applyAssignmentPatches, createTask, patchTask, taskDuePatch, taskLinkRow, type CreateTaskInput, type PatchTaskInput, type PatchTaskOptions, type TaskCommandResult } from "@/lib/tasks/commands";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
 import { agentBrowserAccess, hasConversationMessageAuthors, TeamError, recordAuthors, type AgentBrowserSeat, type RecordAuthor } from "@/lib/team";
 import { pipelineWorkLinks, pullRequestSummary, taskWorkLinkContext, taskWorkLinks } from "@/lib/forge/resolve";
@@ -483,6 +489,9 @@ async function waitForControlRetry(delayMs: number, signal?: AbortSignal, schedu
 function controlRequestHeaders(init: HeadersInit | undefined, token: string | null): Headers {
   const headers = new Headers(init);
   if (token && !headers.has("authorization")) headers.set("authorization", `Bearer ${token}`);
+  // A Legatus change travels as the row it was admitted under and its current token.
+  const change = currentLegatusExecution()?.change;
+  if (change && !headers.has(LEGATUS_CHANGE_HEADER)) headers.set(LEGATUS_CHANGE_HEADER, `${change.id}.${change.token}`);
   if (!headers.has(INTERNAL_SERVICE_HEADER)) {
     try {
       for (const [name, value] of Object.entries(existingInternalServiceHeaders("mcp"))) headers.set(name, value);
@@ -491,6 +500,15 @@ function controlRequestHeaders(init: HeadersInit | undefined, token: string | nu
     }
   }
   return headers;
+}
+
+/** The caller's checks once a request may have arrived: a grant that ended since proves nothing about what it did. */
+function assertCallerAfterSend(context: McpToolCallContext): void {
+  try { assertWorkspaceMcpCall(); context.assertCaller?.(); }
+  catch (error) {
+    if (currentLegatusExecution()) throw new McpDispatchUncertainError("Legatus's authority ended while the Viewer had the request; the request may have been received");
+    throw error;
+  }
 }
 
 async function requestViewerControl(
@@ -513,9 +531,9 @@ async function requestViewerControl(
   let lastFailure = "connection failed";
   let uncertainPriorPost = init.method === "POST" && context.priorAttemptUncertain === true;
   while (Date.now() < expiresAt) {
-    assertWorkspaceMcpCall();
+    if (uncertainPriorPost) assertCallerAfterSend(context); else assertWorkspaceMcpCall();
     if (context.signal?.aborted) throw context.signal.reason;
-    if (init.method === "POST") context.assertCaller?.();
+    if (init.method === "POST" && !uncertainPriorPost) context.assertCaller?.();
     attempts += 1;
     const remainingMs = Math.max(1, expiresAt - Date.now());
     const attempt = deadlineSignal(publication ? remainingMs : Math.min(CONTROL_ATTEMPT_TIMEOUT_MS, remainingMs), {
@@ -739,6 +757,11 @@ async function postViewerControl(
     if (pathname === "/api/forge/app-connect") throw new McpToolRefusal(message, {
       code: text(result.code) || "app_connection_unavailable", status: response.status, retryable: response.status >= 500,
     });
+    // The writer refused in its own words and wrote nothing. After a lost first answer that is not proof.
+    if ((pathname.startsWith("/api/legatus/changes/") || text(result.code).startsWith("legatus_")) && response.status >= 400 && response.status < 500) {
+      if (uncertainPriorPost) throw new McpDispatchUncertainError(message);
+      throw new McpToolRefusal(text(result.error) || message, { code: text(result.code) || "refused", status: response.status, retryable: false });
+    }
     const operationId = text(result.operationId);
     if (operationId) {
       throw new McpToolRefusal(message, {
@@ -854,7 +877,7 @@ async function dispatchViewerControl(
       // original packet can no longer execute. A completed response is read
       // back instead of dispatching another mutation.
       const evidence = await readControlEvidence(transportId, context, pinConfiguredEndpoint);
-      context.assertCaller?.();
+      assertCallerAfterSend(context);
       if (evidence?.state === "fenced") throw new McpDispatchNotExecutedError(
         "the Viewer fenced this request before route invocation; resend is safe",
         { evidence: "http-ingress-fence", requestId: transportId },
@@ -888,7 +911,7 @@ async function dispatchViewerControl(
       ...context,
       deadlineAt: Math.min(context.deadlineAt ?? expiresAt, expiresAt),
     }, pinConfiguredEndpoint);
-    context.assertCaller?.();
+    assertCallerAfterSend(context);
     if (evidence?.state === "seen" && typeof evidence.status === "number" && typeof evidence.outcome === "string") {
       response = new Response(evidence.outcome, { status: evidence.status, headers: { "content-type": "application/json" } });
       try {
@@ -912,6 +935,9 @@ async function dispatchViewerControl(
   }
   if (result.error || (!response.ok && result.state !== "busy")) {
     const message = controlFailureMessage(response.status, result.error);
+    if (text(result.code).startsWith("legatus_") && response.status === 403) {
+      throw new McpToolRefusal(text(result.error) || message, { code: text(result.code), status: response.status, retryable: false });
+    }
     const refusals = readTelegramBotRefusals(result.refusals);
     const operationId = text(result.operationId);
     const launchId = text(result.launchId);
@@ -2236,6 +2262,11 @@ function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolAr
   const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, ...evidence, retiredSeat });
   if (refusal) throw new McpToolRefusal(refusal.error, { code: refusal.code, field: refusal.field, status: 403 });
 }
+/** The card exactly as the locked write found and left it, for Legatus's change log. */
+function noteLegatusTask(before: BoardTask | null, after: BoardTask): void {
+  currentLegatusExecution()?.change?.note({ project: after.project, subject: { kind: "task", id: after.id }, before: before && taskState(before), after: taskState(after) });
+}
+
 function logMaintenanceWrite(caller: MaintainerCaller | null, tool: "create_task" | "update_task", before: BoardTask | undefined, after: BoardTask, fields: string[]): void {
   if (!caller?.run || fields.length === 0) return;
   try { recordMaintenanceChange(caller.run.runId, maintenanceChange(tool, before, after, fields)); }
@@ -2269,6 +2300,8 @@ function refuseCrossProjectFromSeat(
   dependencies: ViewerMcpDomainDependencies | undefined,
 ): void {
   if (!dependencies || text(args.crossProjectRequest)) return;
+  // Legatus stands over every project; its change is recorded and shown to that project's seat.
+  if (currentLegatusExecution()) return;
   let caller: CallerAttribution;
   try { caller = attributionOf(dependencies); } catch { return; }
   if (caller.kind !== "manager" || !caller.conversationId) return;
@@ -2714,6 +2747,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   }), { subject: "tasks" }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
+  noteLegatusTask(result.matched ? prior ?? null : null, result.task);
   if (!result.replay) recordActionTask("task.created", result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
   if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
@@ -2858,6 +2892,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     throw new Refusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
   }
   if (updated) {
+    if (prior) noteLegatusTask(prior, updated);
     recordActionTask("task.changed", updated);
     logMaintenanceWrite(maintainer, "update_task", prior, updated, changedFields);
     if (changedFields.includes("text") || changedFields.includes("details")) keepReportPicturesSoon([updated.text, updated.details]);
@@ -3427,7 +3462,8 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
     assertWorkspaceMcpCall(readMutationTask(tasks, taskId)?.project);
     assertWorkspaceMcpCall(pipeline.project);
     admitted();
-    const before = fieldValues(readMutationTask(tasks, taskId));
+    const prior = readMutationTask(tasks, taskId);
+    const before = fieldValues(prior);
     const outcome = applyAssignmentPatches(tasks, taskId, [{
       path: transcriptPath,
       conversationId,
@@ -3436,7 +3472,12 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
       error: null,
       at,
     }], at);
-    if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
+    if (outcome.ok) {
+      changedFields = changedFieldNames(before, outcome.task);
+      const link = { path: transcriptPath, conversationId: conversationId ?? null };
+      currentLegatusExecution()?.change?.note({ project: outcome.task.project, subject: { kind: "task-link", taskId: outcome.task.id, ...link },
+        before: prior ? { link: taskLinkRow(prior, link), status: prior.status } : null, after: { link: taskLinkRow(outcome.task, link), status: outcome.task.status } });
+    }
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   }));
   if (!result.ok) throw new Error(result.error);
@@ -5430,7 +5471,7 @@ function orchestratorDispatchRefusal(error: unknown): McpDispatchNotExecutedErro
 }
 
 /** Resolve names through the directory shared with voice and transcript search. */
-function resolveOrchestratorToolProject(named: string, dependencies: ViewerMcpDomainDependencies, requireActiveSeat = true): string {
+export function resolveOrchestratorToolProject(named: string, dependencies: ViewerMcpDomainDependencies, requireActiveSeat = true): string {
   try {
     if (isLegatusProject(named)) {
       if (named === localLegatusProject() && (!requireActiveSeat || orchestratorSeatFor(named).active)) return named;
@@ -5475,7 +5516,7 @@ function resolveSeatRelayProject(named: string, dependencies: ViewerMcpDomainDep
 async function namedLaunchProject(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, field: "cwd" | "repoDir"): Promise<McpToolArgs> {
   if (!text(args.project)) return args;
   const directory = field === "cwd" ? spawnCwd(args) : path.resolve(required(args, field));
-  const project = await resolveOrchestratorToolProject(text(args.project), dependencies);
+  const project = await resolveOrchestratorToolProject(text(args.project), dependencies, !currentLegatusExecution());
   const canonical = projectForCwd(directory);
   if (project !== (canonical ? canonicalProject(canonical) : null)) throw new McpToolRefusal(`project contradicts the canonical project of ${field}; omit it or name the launch directory's own project`, {
     code: "invalid_request", status: 400, canonicalProject: canonical,
@@ -5492,7 +5533,7 @@ function launchRecoveryBinding(args: McpToolArgs, dependencies: ViewerMcpDomainD
   return {
     caller,
     target: { project: null, identity: directory },
-    downstreamKey: field === "cwd" ? `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}` : `create_pipeline:${requestId(args)}`,
+    downstreamKey: field === "cwd" ? mcpSpawnAttemptId(requestId(args)) : `create_pipeline:${requestId(args)}`,
   };
 }
 
@@ -5510,7 +5551,7 @@ function orchestratorProjectBinding(
     const requested = required(args, "project");
     const indexedBoard = allowIndexedBoardWithoutSeat && /^(repo|dir)-[a-f0-9]{32}$/i.test(requested)
       && [...projectKeyIndexSnapshot()].some(project => project.toLowerCase() === requested.toLowerCase());
-    return { ...args, project: await resolveOrchestratorToolProject(requested, dependencies, requireActiveSeat && !indexedBoard) };
+    return { ...args, project: await resolveOrchestratorToolProject(requested, dependencies, requireActiveSeat && !indexedBoard && !currentLegatusExecution()) };
   };
   return Object.assign(
     async (args: McpToolArgs, context?: McpToolCallContext) => {
@@ -5547,6 +5588,8 @@ function orchestratorProjectBinding(
 
 function cloudEnvironmentWriteAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): void {
   if (args.action !== "set") return;
+  const legatus = currentLegatusExecution();
+  if (legatus) return legatus.assert(required(args, "project"));
   const caller = authorityOf(dependencies);
   /* The operator, unless the call carries a member's workspace restriction. */
   if (caller.kind === "root" && !hasWorkspaceExecution()) return;
@@ -6219,7 +6262,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (!reason || reason.length > 300) throw new Error("worker limit reason is required (1 to 300 characters)");
     if (input.project !== undefined && !text(input.project)) throw new Error("project must be non-empty");
     const { own, counts } = workerContext();
-    const project = input.project === undefined ? null : await resolveOrchestratorToolProject(text(input.project), dependencies);
+    const project = input.project === undefined ? null : await resolveOrchestratorToolProject(text(input.project), dependencies, !currentLegatusExecution());
     const actor = { kind: attribution.kind as "manager" | "gateway", conversationId: attribution.via?.deputy ?? attribution.conversationId, project: own ? canonicalOrchestratorProject(own) : null, via: "tool" };
     const result = project === null
       ? setMachineWorkerLimit(input.value as number | null, actor, reason, text(args.clientRequestId) || null)
@@ -6363,6 +6406,10 @@ async function autoUpdatesTool(
   let writer: { kind: "operator" | "seat"; conversationId: string | null };
   if (attribution.kind === "gateway") {
     writer = { kind: "operator", conversationId: attribution.conversationId };
+  } else if (currentLegatusExecution()?.change) {
+    // Recorded as the seat that switched, the one agent writer the dialog's history knows.
+    currentLegatusExecution()!.installation();
+    writer = { kind: "seat", conversationId: attribution.conversationId };
   } else {
     const authority = viewerSeatAuthority(dependencies);
     if (!authority.ok) {
@@ -8111,6 +8158,24 @@ function resolveArchiveTargetFromFiles(
   };
 }
 
+/** Each conversation a call names: from the registry, else from the completed
+    file scan. The whole batch resolves before any write, so a pending scan can
+    safely release admission and let the caller retry under the same key. */
+async function resolveArchiveTargets(inputs: readonly ConversationArchiveInput[], snapshot: RegistrySnapshot, dependencies: Pick<ViewerMcpDomainDependencies, "completedFileScan">) {
+  const known = inputs.map((input) => resolveArchiveTargetFromRegistry(input, snapshot));
+  let files: readonly FileEntry[] | null = null;
+  if (known.includes(null)) {
+    try { files = (await dependencies.completedFileScan({ allowStaleOnCap: false })).snapshot.files; }
+    catch (error) { if (error instanceof McpUnadmittedRefusal) throw error; }
+  }
+  return {
+    targets: inputs.map((input, index) => {
+      const target = known[index] ?? (files ? resolveArchiveTargetFromFiles(input, files) : null);
+      return target && { target, scanned: known[index] === null };
+    }),
+    scanFailed: known.includes(null) && files === null,
+  };
+}
 
 async function archiveConversationAction(
   args: McpToolArgs,
@@ -8120,7 +8185,8 @@ async function archiveConversationAction(
 ): Promise<McpToolPayload> {
   const { inputs, selectedTarget } = await conversationArchiveInputs(args, dependencies);
   const snapshot = dependencies.registrySnapshot();
-  const resolved = inputs.map((input) => resolveArchiveTargetFromRegistry(input, snapshot));
+  const { targets, scanFailed } = await resolveArchiveTargets(inputs, snapshot, dependencies);
+  throwIfCallEnded(context);
   const outcomes: Array<Record<string, unknown>> = [];
   const resolvedProjects = new Set<string>();
   const projectsTouched = new Set<string>();
@@ -8162,38 +8228,19 @@ async function archiveConversationAction(
     }
   };
 
-  const registryResolved = resolved.flatMap((target, index) => target ? [{ index, target }] : []);
-  const scanResolved: Array<{ index: number; target: ResolvedConversationArchiveTarget }> = [];
-  const unresolvedIndexes = resolved.flatMap((target, index) => target ? [] : [index]);
-  if (unresolvedIndexes.length > 0) {
-    let files: readonly FileEntry[] | null = null;
-    try {
-      files = (await dependencies.completedFileScan({ allowStaleOnCap: false })).snapshot.files;
-    } catch (error) {
-      // Resolve the whole batch before any write so a pending scan can safely
-      // release admission and let the caller retry under the same key.
-      if (error instanceof McpUnadmittedRefusal) throw error;
-      files = null;
-    }
-    throwIfCallEnded(context);
-    for (const index of unresolvedIndexes) {
-      const target = files ? resolveArchiveTargetFromFiles(inputs[index]!, files) : null;
-      if (target) {
-        resolved[index] = target;
-        scanResolved.push({ index, target });
-        continue;
-      }
-      outcomes[index] = {
-        conversationId: inputs[index]!.conversationId || null,
-        transcriptPath: inputs[index]!.transcriptPath || null,
-        paths: [],
-        project: null,
-        outcome: files ? "not-found" : "resolution-failed",
-      };
-    }
-  }
-  applyResolved(registryResolved);
-  applyResolved(scanResolved);
+  targets.forEach((found, index) => {
+    if (found) return;
+    outcomes[index] = {
+      conversationId: inputs[index]!.conversationId || null,
+      transcriptPath: inputs[index]!.transcriptPath || null,
+      paths: [],
+      project: null,
+      outcome: scanFailed ? "resolution-failed" : "not-found",
+    };
+  });
+  const members = targets.flatMap((found, index) => found ? [{ index, target: found.target, scanned: found.scanned }] : []);
+  applyResolved(members.filter((member) => !member.scanned));
+  applyResolved(members.filter((member) => member.scanned));
 
   const operationId = mcpOperationId("conversation_action", requestId(args));
   const projects = [...resolvedProjects];
@@ -8886,6 +8933,14 @@ async function requestAttention(
   return answer(raised.request, raised.adopted ? null : raised);
 }
 
+/** The seat gate of a dismissal; Legatus clears a flag in any project it reaches, seated or not. */
+function permitDismissal(...[authority, seats, project]: Parameters<typeof permitAttentionDismissal>): ReturnType<typeof permitAttentionDismissal> {
+  const legatus = currentLegatusExecution();
+  if (!legatus) return permitAttentionDismissal(authority, seats, project);
+  legatus.assert(project ?? undefined);
+  return { allowed: true, via: "orchestrator" };
+}
+
 /** Round reads and receipt replays retain the same current project/seat fence. */
 function prototypeDismissalAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): (() => void) | void {
   if (!args.target || (args.target as { kind?: unknown }).kind !== "prototype") return;
@@ -8894,43 +8949,20 @@ function prototypeDismissalAuthority(args: McpToolArgs, dependencies: ViewerMcpD
   const assert = () => {
     const authority = authorityOf(dependencies);
     const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
-    const admission = permitAttentionDismissal(authority, seats, null);
+    const admission = permitDismissal(authority, seats, null);
     if (!admission.allowed) throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED" });
     const owner = target.taskId === null ? mcpPrototypeRound(null, target.reviewId)
       : dependencies.loadTasks().find(task => task.id === target.taskId);
     if (!owner) throw new McpToolRefusal("prototype review not found", { code: "REVIEW_NOT_FOUND" });
-    const verdict = permitAttentionDismissal(authority, seats, canonicalOrchestratorProject(owner.project));
+    const verdict = permitDismissal(authority, seats, canonicalOrchestratorProject(owner.project));
     if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED" });
   };
   assert();
   return assert;
 }
 
-/**
- * Clear a needs-you flag through the one dismissal service
- * (docs/design/needs-attention.md §5), for `dismiss_attention` and for
- * `pipeline_action` dismiss/undismiss, which is the same write.
- *
- * The gate is `request_attention`'s, and it runs the same two phases: the
- * caller's identity before the target is read, then the target's project
- * against the seat. A refused caller writes nothing. Who dismissed is the
- * server's own attribution, never the caller's claim, and the MCP operation
- * rides on the record so a replay answers what the first run wrote.
- */
-async function dismissThroughService(
-  target: DismissalTarget,
-  undo: boolean,
-  operationKey: string,
-  dependencies: ViewerMcpDomainDependencies,
-  reason?: string,
-  assertCurrent?: () => void,
-) {
-  const authority = authorityOf(dependencies);
-  const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
-  const admission = permitAttentionDismissal(authority, seats, null);
-  if (!admission.allowed) {
-    throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: admission.refusedAs });
-  }
+/** The target as the service takes it, and the project it stands in. */
+async function resolveDismissal(target: DismissalTarget, dependencies: ViewerMcpDomainDependencies): Promise<{ target: DismissalTarget; project: string }> {
   let registryKnownTranscript = false;
   if (target.kind === "conversation" && target.conversationId) {
     const snapshot = dependencies.registrySnapshot();
@@ -8978,8 +9010,96 @@ async function dismissThroughService(
       ? { kind: "conversation", ...(target.conversationId ? { conversationId: target.conversationId } : {}), ...(target.path ? { path: target.path } : {}), reasonId: target.reasonId } : target, dependencies);
     rawProject = await focusTargetProject(focus, "", dependencies, registryKnownTranscript);
   }
-  const project = canonicalOrchestratorProject(rawProject);
-  const verdict = permitAttentionDismissal(authority, seats, project);
+  return {
+    /* A conversation named by id resolves to its current transcript, which
+       is how the service keys it when the registry does not. */
+    target: target.kind === "conversation" && focus?.kind === "conversation" ? { ...target, path: target.path ?? focus.path } : target,
+    project: canonicalOrchestratorProject(rawProject),
+  };
+}
+
+/** A dismissal's target as the caller sent it, checked, with its round's full id. */
+function dismissalTargetOf(value: unknown): DismissalTarget {
+  try {
+    const target = parseDismissalTarget(value, { allowSubjects: false });
+    const round = target.kind === "prototype" ? mcpPrototypeRound(target.taskId, target.reviewId) : null;
+    return round && target.kind === "prototype" ? { ...target, reviewId: round.id } : target;
+  } catch (error) {
+    if (error instanceof DismissalError) throw new McpToolRefusal(error.message, { code: error.code });
+    throw error;
+  }
+}
+
+/** The wait an escalation names, or null when the target names none. */
+function escalationKey(target: DismissalTarget, dependencies: ViewerMcpDomainDependencies): string | null {
+  if (target.kind === "conversation") return target.reasonId ? conversationRouteKey(target.reasonId) : null;
+  const lane = target.kind === "pipeline" ? readPipelineById(dependencies, target.pipelineId) : null, kind = lane && laneNeedKind(lane);
+  return kind ? laneRouteKey(lane, kind) : null;
+}
+
+/**
+ * Who and what a Legatus call reaches, resolved from every address its tool
+ * accepts, by the tool's own resolution (docs/design/legatus/authority.md).
+ */
+async function legatusTarget(tool: string, args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<LegatusTarget | null> {
+  if (tool === "legatus_changes") {
+    const undone = args.action === "undo" ? readLegatusChange(text(args.changeId)) : null;
+    return undone && { subject: { kind: "call" }, projects: undone.projects };
+  }
+  if (tool === "pipeline_action" && (args.action === "dismiss" || args.action === "undismiss")) {
+    const lane = readPipelineById(dependencies, text(args.pipelineId));
+    return lane ? { subject: { kind: "attention", keys: [`pipeline:${lane.id}`] }, projects: [lane.project] } : null;
+  }
+  if (tool === "conversation_action" || tool === "conversation_migration") {
+    const archive = tool === "conversation_action" && (args.action === "archive" || args.action === "unarchive");
+    const { inputs } = await conversationArchiveInputs(archive ? args : { ...args, targets: undefined }, dependencies);
+    const snapshot = dependencies.registrySnapshot();
+    if (!archive) {
+      const input = inputs[0]!, lookup = readOnlyConversationLookupFromSnapshot(snapshot);
+      const held = input.conversationId ? lookup.conversation(lookup.canonicalConversationId(input.conversationId as `conversation_${string}`)) : lookup.conversationForPath(input.transcriptPath);
+      const target = resolveArchiveTargetFromRegistry(input, snapshot) ?? (held ? null : (await resolveArchiveTargets(inputs, snapshot, dependencies)).targets[0]?.target);
+      return { subject: { kind: "agent", id: held?.id ?? target?.conversationId ?? (input.conversationId || input.transcriptPath) }, projects: target ? [target.project] : [] };
+    }
+    const found = (await resolveArchiveTargets(inputs, snapshot, dependencies)).targets.flatMap(row => row ? [row.target] : []);
+    return { subject: { kind: "archive", conversations: found.map(({ project, conversationId, transcriptPaths }) => ({ project, conversationId, paths: [...transcriptPaths] })) },
+      projects: found.map(target => target.project) };
+  }
+  if (tool !== "dismiss_attention") return null;
+  const { target, project } = await resolveDismissal(dismissalTargetOf(args.target), dependencies);
+  // An acknowledgement settles a delivery for good; an escalation that names no wait is the tool's to refuse.
+  if (args.acknowledge !== undefined) return { subject: { kind: "call" }, projects: [project] };
+  const wait = args.escalate !== undefined ? escalationKey(target, dependencies) : null;
+  if (args.escalate !== undefined && !wait) return { subject: { kind: "call" }, projects: [project] };
+  return { subject: { kind: "attention", keys: wait ? [`escalation:${wait}`] : await dismissalMarkKeys(target, dependencies.dismissalPorts) }, projects: [project] };
+}
+
+/**
+ * Clear a needs-you flag through the one dismissal service
+ * (docs/design/needs-attention.md §5), for `dismiss_attention` and for
+ * `pipeline_action` dismiss/undismiss, which is the same write.
+ *
+ * The gate is `request_attention`'s, and it runs the same two phases: the
+ * caller's identity before the target is read, then the target's project
+ * against the seat. A refused caller writes nothing. Who dismissed is the
+ * server's own attribution, never the caller's claim, and the MCP operation
+ * rides on the record so a replay answers what the first run wrote.
+ */
+async function dismissThroughService(
+  given: DismissalTarget,
+  undo: boolean,
+  operationKey: string,
+  dependencies: ViewerMcpDomainDependencies,
+  reason?: string,
+  assertCurrent?: () => void,
+) {
+  const authority = authorityOf(dependencies);
+  const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
+  const admission = permitDismissal(authority, seats, null);
+  if (!admission.allowed) {
+    throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: admission.refusedAs });
+  }
+  const { target, project } = await resolveDismissal(given, dependencies);
+  const verdict = permitDismissal(authority, seats, project);
   if (!verdict.allowed) {
     throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED", refusedAs: verdict.refusedAs,
       ...(target.kind === "pipeline" ? { retryable: false } : {}) });
@@ -8993,9 +9113,7 @@ async function dismissThroughService(
   };
   try {
     return await dismissAttentionService(
-      /* A conversation named by id resolves to its current transcript, which
-         is how the service keys it when the registry does not. */
-      target.kind === "conversation" && focus?.kind === "conversation" ? { ...target, path: target.path ?? focus.path } : target,
+      target,
       by,
       { undo, operationKey, project, reason, assertCurrent, ...(dependencies.dismissalPorts ? { ports: dependencies.dismissalPorts } : {}) },
     );
@@ -9034,7 +9152,7 @@ async function escalateThroughService(
   let focus: FocusTarget;
   if (target.kind === "conversation") {
     if (!target.reasonId) throw new McpToolRefusal("escalate names the reason it hands on: pass target.reasonId from the read", { code: "INVALID_TARGET" });
-    key = conversationRouteKey(target.reasonId);
+    key = escalationKey(target, dependencies)!;
     focus = focusTargetFromArgs({ kind: "conversation", ...(target.conversationId ? { conversationId: target.conversationId } : {}), ...(target.path ? { path: target.path } : {}) }, dependencies);
   } else if (target.kind === "pipeline") {
     const pipeline = dependencies.readPipelineRecord ? dependencies.readPipelineRecord(target.pipelineId) : dependencies.getPipelines().pipelines.find(row => row.id === target.pipelineId);
@@ -9165,7 +9283,7 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
       return await acknowledgePrototypeDelivery(target.taskId, round.id, hardenedRedact(evidence), round.decision?.delivery.clientMessageId, held => {
         context?.assertCaller?.();
         prototypeDismissalAuthority(args, dependencies);
-        const verdict = permitAttentionDismissal(authorityOf(dependencies), dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()), canonicalOrchestratorProject(held.project));
+        const verdict = permitDismissal(authorityOf(dependencies), dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()), canonicalOrchestratorProject(held.project));
         if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED" });
         const attribution = attributionOf(dependencies);
         return { kind: attribution.kind, conversationId: attribution.conversationId, role: attribution.role,
@@ -9184,26 +9302,18 @@ async function dismissAttentionTool(args: McpToolArgs, dependencies: ViewerMcpDo
     const caller = maintenanceCaller(dependencies);
     const maintainer = caller ? { ...caller, project: caller.project ? canonicalOrchestratorProject(caller.project) : null } : null;
     const normalizedSeats = seats.map(seat => ({ ...seat, project: seat.project ? canonicalOrchestratorProject(seat.project) : null }));
-    const admission = permitNeedsYouRead(authority, normalizedSeats, maintainer, null);
+    const legatus = currentLegatusExecution();
+    const admission = legatus ? { allowed: true as const } : permitNeedsYouRead(authority, normalizedSeats, maintainer, null);
     if (!admission.allowed) throw new McpToolRefusal(admission.error, { code: "NEEDS_YOU_READ_NOT_PERMITTED" });
     const ownProject = authority.kind !== "unidentified" ? normalizedSeats.find(s => s.conversationId === authority.conversationId)?.project ?? maintainer?.project : null;
     const project = canonicalOrchestratorProject(text(args.project) || ownProject || "");
     if (!project) throw new McpToolRefusal("name a project for the read", { code: "PROJECT_REQUIRED" });
-    const verdict = permitNeedsYouRead(authority, normalizedSeats, maintainer, project);
+    legatus?.assert(project);
+    const verdict = legatus ? { allowed: true as const } : permitNeedsYouRead(authority, normalizedSeats, maintainer, project);
     if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "NEEDS_YOU_READ_NOT_PERMITTED" });
     return redactPayload(await viewerControlForCall(control, context).post("/api/attention/needs-you", { project, kinds: args.kinds, full: args.full, cursor: args.cursor }, callerCapabilityHeaders()));
   }
-  let target: DismissalTarget;
-  try {
-    target = parseDismissalTarget(args.target, { allowSubjects: false });
-    if (target.kind === "prototype") {
-      const round = mcpPrototypeRound(target.taskId, target.reviewId);
-      if (round) target = { ...target, reviewId: round.id };
-    }
-  } catch (error) {
-    if (error instanceof DismissalError) throw new McpToolRefusal(error.message, { code: error.code });
-    throw error;
-  }
+  const target = dismissalTargetOf(args.target);
   if (args.escalate !== undefined) return escalateThroughService(target, args.escalate, args.undo === true, mcpOperationId("dismiss_attention", requestId(args)), dependencies);
   const outcome = await dismissThroughService(target, args.undo === true, mcpOperationId("dismiss_attention", requestId(args)), dependencies, args.reason as string | undefined, context?.assertCaller);
   return {
@@ -9743,7 +9853,7 @@ async function bindSpawn(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
   return {
     caller,
     target: { project, identity: cwd },
-    downstreamKey: `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}`,
+    downstreamKey: mcpSpawnAttemptId(requestId(args)),
   };
 }
 
@@ -10598,6 +10708,9 @@ export function viewerMcpBindings(
     role_presets: async (args) => waitForStateLock("mcp.role-presets", () => rolePresetsTool(args, domainDependencies)),
     auto_updates: (args, context) => autoUpdatesTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
     voice_tools: (args, context) => voiceTools(args, viewerControlForCall(controlDependencies, context), attributionOf(domainDependencies).conversationId ?? null),
+    manage_accounts: async (args, context) => manageAccountsTool(args, viewerControlForCall(controlDependencies, context)),
+    manage_settings: async (args, context) => manageSettingsTool(args, viewerControlForCall(controlDependencies, context)),
+    legatus_changes: async (args, context) => legatusChangesTool(args, viewerControlForCall(controlDependencies, context)),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
     show_visual: async (args) => showVisual(args),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),
@@ -10702,7 +10815,7 @@ export function viewerMcpBindings(
     link_check_address: (args, context) => linkedInstallsTool("check", args, viewerControlForCall(controlDependencies, context), context),
     link_propose: (args, context) => linkedInstallsTool("propose", args, viewerControlForCall(controlDependencies, context), context),
     link_share_project: (args, context) => linkedInstallsTool("share", args, viewerControlForCall(controlDependencies, context), context),
-  }, () => viewerReceiptIdentity(domainDependencies));
+  }, () => viewerReceiptIdentity(domainDependencies), (tool, args) => legatusTarget(tool, args, domainDependencies));
 }
 
 function resolvePrototypeReviewId(...args: Parameters<typeof resolveStoredReviewId>): ReturnType<typeof resolveStoredReviewId> {

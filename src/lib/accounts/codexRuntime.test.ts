@@ -660,8 +660,8 @@ test("redeeming a reset credit reads, consumes once with the caller's key, and r
   expect(redemption.outcome).toBe("reset");
   expect(redemption.refusedLocally).toBeFalse();
   expect(redemption.before.rateLimits.primary).toMatchObject({ usedPercent: 100, resetsAt: 1_788_768_514 });
-  expect(redemption.after.rateLimits.primary).toMatchObject({ usedPercent: 0, resetsAt: 1_788_900_000 });
-  expect(redemption.after.resetCredits).toEqual({ availableCount: 0, credits: null });
+  expect(redemption.after!.rateLimits.primary).toMatchObject({ usedPercent: 0, resetsAt: 1_788_900_000 });
+  expect(redemption.after!.resetCredits).toEqual({ availableCount: 0, credits: null });
   expect(children).toHaveLength(1);
   expect(children[0]!.methods).toEqual([
     "initialize", "initialized",
@@ -708,7 +708,7 @@ test("a login observation cannot settle credentials replaced during the read", a
 });
 
 for (const phase of ["before-consume", "after-consume"] as const) {
-  test(`credit redemption rejects a stale observation ${phase}`, async () => {
+  test(`credit redemption keeps no stale observation ${phase}`, async () => {
     const home = path.join(RUNTIME_SANDBOX, `credit-race-${phase}`);
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(path.join(home, "auth.json"), "before");
@@ -724,7 +724,10 @@ for (const phase of ["before-consume", "after-consume"] as const) {
       if (phase === "before-consume") fs.writeFileSync(path.join(home, "auth.json"), "after-reauthentication");
       return CodexAppServerClient.start({ launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1", home, spawn: () => child as never });
     } });
-    await expect(runtime.redeemResetCredit(account("credit-race", home), "preserved-attempt-key")).rejects.toThrow("account changed during credit redemption");
+    const redeemed = runtime.redeemResetCredit(account("credit-race", home), "preserved-attempt-key");
+    // Once the provider answered, only the reading after it is lost, never the answer.
+    if (phase === "before-consume") await expect(redeemed).rejects.toThrow("account changed during credit redemption");
+    else expect(await redeemed).toMatchObject({ outcome: "reset", after: null });
     expect(child.methods.filter((method) => method === "account/rateLimitResetCredit/consume")).toHaveLength(phase === "before-consume" ? 0 : 1);
   });
 }

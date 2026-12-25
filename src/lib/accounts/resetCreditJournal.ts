@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-import type { AppServerRateLimits, AppServerResetCreditOutcome } from "@/lib/accounts/codexAppServer";
+import type { AppServerRateLimits, AppServerResetCreditOutcome, AppServerResetCredits } from "@/lib/accounts/codexAppServer";
 import { statePath } from "@/lib/configDir";
 import {
   openJournalCollection,
@@ -26,14 +26,19 @@ import { readStateRowsPage, type SqliteStateCollection } from "@/lib/state/sqlit
  * Append-only record of every usage-limit reset redemption the Viewer attempted
  * (issue #1373): who asked, when, for which account, what the backend answered,
  * and the window before and after. A reset credit is a spend; the record is
- * what makes it accountable after the fact. Nothing decides from this journal —
- * it is a REPORT, so an unreadable journal answers with an empty list rather
- * than blocking a redemption or a read.
+ * what makes it accountable after the fact. Nothing decides from the entries —
+ * they are a REPORT, so an unreadable journal answers with an empty list rather
+ * than blocking a read.
+ *
+ * The attempts beside them do decide: one is written before the provider is
+ * asked, and a repeat of its key reads it, so a lost answer or a restart in
+ * between never leads to a second request.
  *
  * Stored in `state.sqlite` (#1870 slice 8), collection `reset_credits`:
  *
  *   meta        { nextSeq }
  *   e:<seq>     one entry, zero-padded so key order is the order of redemption
+ *   a:<digest>  the latest attempt under one account and idempotency key
  *
  * The legacy `codex-reset-credits.ndjson` rotated to `.1` past 2 MB and its
  * reader showed only the current file, so the import reads the current file
@@ -45,7 +50,10 @@ const JOURNAL_NAME = "codex-reset-credits.ndjson";
 export const RESET_CREDIT_COLLECTION = "reset_credits";
 const BUSY = "the reset credit journal is busy";
 const ENTRY_PREFIX = "e:";
+const ATTEMPT_PREFIX = "a:";
 const META_KEY = "meta";
+/** A settled attempt answers repeats of its key for this long. An unsettled one is never dropped. */
+const ATTEMPT_RETENTION_MS = 90 * 24 * 3_600_000;
 /** Entries kept; each is about 450 bytes, so this is the legacy 2 MB rotation. */
 export const RESET_CREDIT_RETENTION = 4_096;
 
@@ -108,14 +116,91 @@ function nextSeqOf(collection: SqliteStateCollection<JournalRow>): number {
   return Number.isSafeInteger(meta?.nextSeq) && (meta!.nextSeq as number) > 0 ? meta!.nextSeq as number : 1;
 }
 
+/** One request to the provider under one key, written before it is sent. */
+export interface ResetCreditAttempt {
+  at: string;
+  accountId: string;
+  idempotencyKey: string;
+  /** What the account held directly before the request. */
+  before: ResetCreditJournalEntry["before"];
+  /** When each of those credits lapses, Unix seconds; null when the provider listed none. */
+  expiries: (number | null)[] | null;
+  /** The provider's answer, or null while it is not known whether a credit was spent. */
+  outcome: AppServerResetCreditOutcome | null;
+}
+
+const spentOutcome = (outcome: AppServerResetCreditOutcome | null): boolean => outcome === "reset" || outcome === "alreadyRedeemed";
+const attemptKey = (accountId: string, idempotencyKey: string): string =>
+  `${ATTEMPT_PREFIX}${crypto.createHash("sha256").update(JSON.stringify([accountId, idempotencyKey])).digest("hex")}`;
+const attemptIn = (collection: SqliteStateCollection<JournalRow>, accountId: string, idempotencyKey: string): ResetCreditAttempt | null =>
+  (collection.get(attemptKey(accountId, idempotencyKey))?.value as ResetCreditAttempt | undefined) ?? null;
+
+/** Every attempt held. Resets are earned a few at a time, so this stays a short list. */
+function attemptRows(location: JournalLocation): { key: string; attempt: ResetCreditAttempt }[] {
+  return (readStateRowsPage(location.database, location.collection, { prefix: ATTEMPT_PREFIX, limit: RESET_CREDIT_RETENTION })?.rows ?? []).flatMap((row) => {
+    const attempt = (JSON.parse(row.valueJson ?? "null") as JournalRow | null)?.value as ResetCreditAttempt | undefined;
+    return attempt ? [{ key: row.key, attempt }] : [];
+  });
+}
+
+/** The attempt a key stands for, or null when nothing was sent under it. Throws when the store cannot say. */
+export function readResetCreditAttempt(accountId: string, idempotencyKey: string): ResetCreditAttempt | null {
+  const location = journalLocation();
+  const collection = readableJournal(location);
+  return collection && attemptIn(collection, accountId, idempotencyKey);
+}
+
+/** Writes the attempt before its request. Throws when it could not be written, or when an earlier one under the key is unsettled: then nothing may be sent. */
+export async function openResetCreditAttempt(attempt: Omit<ResetCreditAttempt, "outcome">): Promise<void> {
+  const location = journalLocation();
+  await waitForStateLock("reset-credits.attempt", () => {
+    const collection = writableJournal(location);
+    collection.patchSync(() => {
+      const held = attemptIn(collection, attempt.accountId, attempt.idempotencyKey);
+      if (held && (held.outcome === null || spentOutcome(held.outcome))) throw new Error("this reset was already asked for under the same key");
+      const floor = Date.parse(attempt.at) - ATTEMPT_RETENTION_MS;
+      return {
+        records: [{ key: attemptKey(attempt.accountId, attempt.idempotencyKey), value: { ...attempt, outcome: null } satisfies ResetCreditAttempt }],
+        deleteKeys: attemptRows(location).filter((row) => row.attempt.outcome !== null && Date.parse(row.attempt.at) < floor).map((row) => row.key),
+      };
+    });
+  }, { waitMs: 5_000, subject: RESET_CREDIT_COLLECTION });
+}
+
+/** Takes back an attempt whose request was never sent. */
+export async function withdrawResetCreditAttempt(accountId: string, idempotencyKey: string): Promise<void> {
+  const location = journalLocation();
+  await waitForStateLock("reset-credits.attempt", () => {
+    writableJournal(location).patchSync(() => ({ records: [], deleteKeys: [attemptKey(accountId, idempotencyKey)] }));
+  }, { waitMs: 5_000, subject: RESET_CREDIT_COLLECTION });
+}
+
+/**
+ * Whether the credits the account holds now prove that the attempt spent one:
+ * fewer than before, once those that lapsed and those other attempts may have
+ * spent since are taken out. Anything else proves nothing, since the provider
+ * can be late and a credit can be granted in between.
+ */
+export function resetCreditAttemptSpent(attempt: ResetCreditAttempt, now: AppServerResetCredits | null, at = Date.now()): boolean {
+  const had = attempt.before.availableCount;
+  if (had === null || !now) return false;
+  const lapsed = (attempt.expiries ?? []).filter((expiry) => expiry !== null && expiry * 1_000 <= at).length;
+  const others = attemptRows(journalLocation()).filter(({ attempt: other }) => other.accountId === attempt.accountId && other.idempotencyKey !== attempt.idempotencyKey
+    && other.at >= attempt.at && (other.outcome === null || spentOutcome(other.outcome))).length;
+  return now.availableCount < had - lapsed - others;
+}
+
 function appendPatch(location: JournalLocation, collection: SqliteStateCollection<JournalRow>, entry: ResetCreditJournalEntry) {
   const seq = nextSeqOf(collection);
   /* The new entry is the newest, so the committed ones past RETENTION - 1 go. */
   const deleteKeys = readStateRowsPage(location.database, location.collection, {
     prefix: ENTRY_PREFIX, descending: true, offset: RESET_CREDIT_RETENTION - 1, limit: 16, keysOnly: true,
   })?.rows.map((row) => row.key) ?? [];
+  // The provider's answer settles the attempt in the same write as its entry.
+  const attempt = entry.outcome === "consume_failed" || entry.refusedLocally ? null : attemptIn(collection, entry.accountId, entry.idempotencyKey);
   return {
-    records: [{ key: entryKey(seq), value: entry }, { key: META_KEY, value: { nextSeq: seq + 1 } }],
+    records: [{ key: entryKey(seq), value: entry }, { key: META_KEY, value: { nextSeq: seq + 1 } },
+      ...(attempt ? [{ key: attemptKey(entry.accountId, entry.idempotencyKey), value: { ...attempt, outcome: entry.outcome } }] : [])],
     deleteKeys,
   };
 }

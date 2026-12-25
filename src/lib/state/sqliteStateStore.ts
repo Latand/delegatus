@@ -1,5 +1,6 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
+import { legatusChangeSchema, legatusChangeSchemaNames } from "@/lib/orchestrator/legatusChangeSchema";
 import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisionSchemaNames, upgradeOperatorDecisionTables } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
@@ -890,9 +891,10 @@ stateSchema.push(...legatusDecisionSchema);
 // docs/design/operator-decisions-table.md §3.2–§3.4. Readiness admits a
 // database without these objects for processes that may not migrate it.
 stateSchema.push(...operatorDecisionSchema);
+stateSchema.push(...legatusChangeSchema);
 
 const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
-  .filter(name => !operatorDecisionSchemaNames.includes(name));
+  .filter(name => !operatorDecisionSchemaNames.includes(name) && !legatusChangeSchemaNames.includes(name));
 
 function taskDueIndexCurrent(db: Database): boolean {
   const sql = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='state_rows_task_due'").get()?.sql;
@@ -1027,6 +1029,7 @@ function openRawDatabase(filename: string): Database {
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
             || !mayRunStateStartupMutation(path.dirname(filename)))
+          && (legatusChangeSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
           && pipelineControllerReferenceIndexesCurrent(db)
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))

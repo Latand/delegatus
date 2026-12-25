@@ -16,6 +16,7 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { validUpdateId } from "@/lib/orchestrator/deployerGrant";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
+import { currentLegatusExecution } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 
 import { DIALOG_WRITER, type AutoWriter } from "./auto";
@@ -132,6 +133,8 @@ const WRITER_CONVERSATION = /^[A-Za-z0-9_-]{1,128}$/;
    a request carrying the MCP server's verified service tag, so a page or a
    script that writes one into the body is still recorded as the operator. */
 function autoWriter(request: NextRequest, claimed: unknown): AutoWriter {
+  const legatus = currentLegatusExecution();
+  if (legatus) return { kind: "seat", conversationId: legatus.designation.conversationId, via: "mcp" };
   const service = internalServiceClaim(request, { readOnly: true });
   if (service.claim !== "valid" || service.service !== "mcp") return DIALOG_WRITER;
   const writer = claimed && typeof claimed === "object" ? claimed as Record<string, unknown> : {};

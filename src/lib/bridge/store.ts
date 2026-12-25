@@ -2,6 +2,7 @@ import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { plainEqual } from "@/lib/plainEqual";
 
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
 import { statePath } from "@/lib/configDir";
@@ -1123,6 +1124,20 @@ export function resolveBridgeAsks(
     if (!result.resolved.length) return { result, changed: false };
     file.resolvedAsks = normalizeResolvedAsks([...held.values()]);
     return { result, changed: true };
+  });
+}
+
+/** Puts back the exact resolution from before one write, only while the report
+    still carries the one that write left. Answers whether it did. */
+export function restoreBridgeAsk(seq: number, from: unknown, to: unknown, assertCurrent: () => void): boolean {
+  return mutateLog((file) => {
+    assertCurrent();
+    const held = (file.resolvedAsks ?? []).find((entry) => entry.seq === seq) ?? null;
+    if (plainEqual(held, to)) return { result: true, changed: false };
+    const [earlier] = normalizeResolvedAsks([to]);
+    if (!plainEqual(held, from) || to !== null && earlier?.seq !== seq) return { result: false, changed: false };
+    file.resolvedAsks = normalizeResolvedAsks([...(file.resolvedAsks ?? []).filter((entry) => entry.seq !== seq), ...(earlier ? [earlier] : [])]);
+    return { result: true, changed: true };
   });
 }
 

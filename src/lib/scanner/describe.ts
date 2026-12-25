@@ -8,6 +8,7 @@ import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { readWorktreeRecoveries } from "@/lib/projects/worktreeRecoveryStore";
 
 import { stateDir } from "@/lib/configDir";
+import { legatusWorkProject } from "@/lib/orchestrator/legatusWork";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { readStateCollectionsRows } from "@/lib/state/sqliteStateStore";
 import {
@@ -878,6 +879,8 @@ function projectInfoFromHandoffDigest(cwd: string): ProjectInfo | null {
     human label from that repository's canonical remote. */
 export function projectInfoFromCwd(cwd: string, requestedState?: string, verifyLiveRepository = false): ProjectInfo | null {
   if (!cwd.trim()) return null;
+  const service = legatusWorkProject(cwd);
+  if (service) return { project: service, displayName: "Legatus" };
   /* Observation records facts before any early return. Grouping still uses
      the canonical pure recognizers first, followed by the live pointer. */
   const liveWorktree = worktreeFromGitFile(cwd);

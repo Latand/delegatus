@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { plainEqual } from "@/lib/plainEqual";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
 import { currentPrototypeSummary, prototypeReviewSummary } from "@/lib/prototypeReview/model";
@@ -482,6 +483,44 @@ function subjectsOf(target: DismissalTarget, ports: DismissalPorts): Array<Dismi
       ];
     }
   }
+}
+
+/** The marks a dismissal of this target writes: a record's own subject here,
+    `pipeline:<id>` on a lane and `report:<seq>` in the report log
+    (`./marks.ts` reads and restores them). */
+export async function dismissalMarkKeys(target: DismissalTarget, given?: DismissalPorts): Promise<string[]> {
+  const ports = given ?? await productionDismissalPorts();
+  return [...new Set(subjectsOf(target, ports).flatMap((request) => {
+    if (request.kind === "pipeline") return [`pipeline:${request.pipelineId}`];
+    if (request.kind === "report") return [`report:${request.seq}`];
+    if (request.kind === "prototype") return [`prototype:${request.reviewId}`];
+    const resolved = ports.resolveConversation(request);
+    const subject = resolved?.conversationId ?? resolved?.path;
+    return subject ? [subject] : [];
+  }))];
+}
+
+/**
+ * Put back the exact records from before one write, each only while the record
+ * is still the one that write left. Nothing is written when any of them moved.
+ */
+export function restoreDismissalRecords(changes: readonly { subject: string; from: unknown; to: unknown }[], assertCurrent: () => void, now = new Date()): boolean {
+  if (!changes.length) return true;
+  return mutate<boolean>((records) => {
+    assertCurrent();
+    let next = records;
+    for (const { subject, from, to } of changes) {
+      const held = next.find((record) => record.subject === subject) ?? null;
+      if (plainEqual(held, to)) continue;
+      const earlier = to === null ? null : parseRecord(to);
+      if (!plainEqual(held, from) || to !== null && earlier?.subject !== subject) return { result: false };
+      next = next.filter((record) => record !== held);
+      // Oldest first, as every write keeps them.
+      const place = earlier ? next.findIndex((record) => record.at > earlier.at) : -1;
+      if (earlier) next = place < 0 ? [...next, earlier] : [...next.slice(0, place), earlier, ...next.slice(place)];
+    }
+    return { ...(next === records ? {} : { records: next }), result: true };
+  }, now);
 }
 
 /**

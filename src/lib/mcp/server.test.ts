@@ -2122,6 +2122,9 @@ describe("MCP tool service", () => {
         "link_check_address",
         "link_propose",
         "link_share_project",
+        "manage_accounts",
+        "manage_settings",
+        "legatus_changes",
         "show_visual",
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
