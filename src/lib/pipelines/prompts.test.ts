@@ -9,7 +9,7 @@ import { clearRoleOverrides, saveRoleOverrides } from "@/lib/roles/store";
 import { convertNewLegacyReviewStages } from "./legacyReviewDefinition";
 import { buildPipeline } from "./store";
 import { effectiveWorkerLimit, setMachineWorkerLimit, setProjectWorkerLimit } from "@/lib/operator/workerLimit";
-import { renderStagePrompt } from "./prompts";
+import { renderStagePrompt, stageCheckSchedule } from "./prompts";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
 import { parseStageVerdict } from "./verdict";
 import { pipelineRoleLookup, resolvePipelineRole } from "./roles";
@@ -61,6 +61,29 @@ test.each(["vitest", "delegatus", "missing"])("assembled test guidance uses inst
 
 test("role and workflow defaults leave gate location and test runner to assembly and project rules", () => {
   for (const template of seededTemplatesFromRoles()) expect(template.verify).toBeUndefined();
+});
+
+test("a lane that checks after its last review lets only its frame-making stages run capture drivers", () => {
+  const stage = (id: string, roleId: NonNullable<PipelineStage["role"]>["roleId"], params?: Record<string, string>): PipelineStage => ({
+    id, kind: "run", prompt: id, next: null, role: { roleId, ...(params ? { params } : {}) },
+    effectiveRole: { roleId, engine: "claude", model: null, effort: null, access: "read-write", promptScaffold: null } });
+  const schedules = (stages: PipelineStage[], change: (pipeline: ReturnType<typeof buildPipeline>) => void = () => {}) => {
+    const pipeline = buildPipeline({ id: "schedule", task: "Change a screen", project: "fixture", repoDir: "/repo", stages,
+      srcPath: null, srcConversationId: null, now: "2026-11-11T12:00:00.000Z" });
+    pipeline.delivery = { target: { repository: "repo-fixture", remote: "https://example.invalid/widgets.git", branch: "refs/heads/change" },
+      disposition: "owner", publish: "enabled", active: true, ownerId: pipeline.id, epoch: 1, journal: [] };
+    change(pipeline);
+    return pipeline.stages.map(item => stageCheckSchedule(pipeline, item.effectiveRole));
+  };
+  const ordinary = [stage("build", "builder"), stage("fix", "builder", { mode: "apply-fixes" }), stage("review", "reviewer"), stage("critic", "visual-critic")];
+  expect(schedules(ordinary)).toEqual(["after-review", "after-review", "after-review", "capture-only"]);
+  expect(schedules([stage("prototype", "builder", { mode: "prototype" }), stage("fix", "builder", { mode: "apply-fixes" }), stage("review", "reviewer")]))
+    .toEqual(["capture-only", "capture-only", "after-review"]);
+  const inStage = ["in-stage", "in-stage", "in-stage", "in-stage"] as const;
+  expect(schedules(ordinary, pipeline => { delete pipeline.publishAfterReview; })).toEqual([...inStage]);
+  expect(schedules(ordinary, pipeline => { pipeline.publication = "internal"; })).toEqual([...inStage]);
+  expect(schedules(ordinary, pipeline => { pipeline.delivery!.disposition = "comparison"; })).toEqual([...inStage]);
+  expect(schedules(ordinary, pipeline => { pipeline.delivery!.target.remote = ""; })).toEqual([...inStage]);
 });
 
 test("comparison guidance names the owner while preserving full host capabilities", () => {

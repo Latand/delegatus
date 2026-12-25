@@ -82,13 +82,16 @@ export function renderKeptReportInput(previousInput: string | null, attempt: Pic
     builder. */
 const PROTOTYPE_STAGE_ROLES: readonly (string | null)[] = [null, "builder", "architect", "visual-critic"];
 
+const isPrototypeLane = (pipeline: Pipeline) =>
+  pipeline.stages.some((candidate) => candidate.role?.roleId === "builder" && candidate.role.params?.mode === "prototype");
+
 /** A prototype lane has a Builder stage in prototype mode. Its frame-making
     stages name their frames so the critic can tell variant, state and theme
     apart, and frame today's surface as the base for its counted rules (8)
     and (12) (docs/design/visual-critic-slop-patterns.md §5.2); the file names
     fit the publication parser (src/lib/prototypeReview/input.ts). */
 function prototypeFrameLines(pipeline: Pipeline, role: EffectivePipelineRole): string[] {
-  if (!pipeline.stages.some((candidate) => candidate.role?.roleId === "builder" && candidate.role.params?.mode === "prototype")) return [];
+  if (!isPrototypeLane(pipeline)) return [];
   return role.roleId === "visual-critic"
     ? ["In this prototype lane, frames in the today/ subdirectory show the surface as it is now: they are the base frames for rules (8) and (12)."]
     : ["When this stage writes prototype frames, name each v<N>-<state>-<width>-<lang>-<theme>.png. Where the surface exists today, also frame it as it is now, as today-<state>-<width>-<lang>-<theme>.png in a today/ subdirectory, which publishing skips."];
@@ -120,6 +123,18 @@ export function isStagePromptContext(value: unknown): value is StagePromptContex
         && !/^(?:[/\\]|[A-Za-z]:)/.test(skill) && !skill.includes("\0") && !skill.split(/[/\\]/).includes("..")));
 }
 
+/** What a stage may run itself. A lane that publishes after its last review
+    leaves every check to that publication. Its stages that must show rendered
+    screens still run the project's capture drivers: the frames are what they
+    judge or hand over, and no later step makes them. */
+export function stageCheckSchedule(pipeline: Pipeline, role: Pick<EffectivePipelineRole, "roleId">): "in-stage" | "after-review" | "capture-only" {
+  if (!pipeline.publishAfterReview || pipeline.publication === "internal" || pipeline.delivery?.disposition !== "owner"
+    || !pipeline.delivery.target.remote) return "in-stage";
+  return role.roleId === "visual-critic" || (isPrototypeLane(pipeline) && PROTOTYPE_STAGE_ROLES.includes(role.roleId))
+    ? "capture-only" : "after-review";
+}
+
+const CAPTURE_ONLY_GUIDANCE = "The controller runs all tests and full checks once after the final review, so leave them to it. Capturing frames is this stage's own work: run the capture drivers the project's instruction files name, including drivers written as test files, for the screens this stage has to show, with whatever build or server the driver itself needs. Start no other tests, project builds or whole-project types. This schedule overrides earlier requests for in-stage test runs. The guidance below on checkouts, isolated state and the gate wrapper applies to those driver runs.";
 const AFTER_REVIEW_GUIDANCE = "The controller runs all tests and full checks once after the final review. During this stage write or inspect tests and report the paths and cases for publication. Only parse or compile the changed sources in isolated scratch. Do not start tests, project builds, whole-project types or heavy-check admission. This schedule overrides earlier requests for in-stage test runs.";
 
 export function renderStagePrompt(
@@ -180,6 +195,7 @@ export function renderStagePrompt(
     : [];
   const acceptedSkipHead = pipeline.cursor?.stageId === stage.id ? acceptedSkipInputHead(pipeline, pipeline.cursor.activatedBy) : undefined;
   const merger = isMergerBatchStage(stage, role);
+  const schedule = stageCheckSchedule(pipeline, role);
   const branchContract = [
     `Pipeline branch: ${pipeline.branch}. ${merger
       ? "Keep this pipeline worktree on its assigned branch; never switch it. The repository's batch procedure may create its own temporary branch and worktrees under this stage's TMPDIR."
@@ -227,8 +243,7 @@ export function renderStagePrompt(
     ...pipelineDeliveryGuidance(pipeline),
     "Pipeline nesting is forbidden. Never create or start another pipeline from this stage.",
     DELEGATUS_MECHANICS,
-    pipeline.publishAfterReview && pipeline.publication !== "internal" && pipeline.delivery?.disposition === "owner"
-      && pipeline.delivery.target.remote ? AFTER_REVIEW_GUIDANCE : testGuidance,
+    ...(schedule === "after-review" ? [AFTER_REVIEW_GUIDANCE] : schedule === "capture-only" ? [CAPTURE_ONLY_GUIDANCE, testGuidance] : [testGuidance]),
     "",
     /* One completion channel, one fallback (#1797): asking for the call AND an
        unconditional fenced block let a stage treat the block as the real answer

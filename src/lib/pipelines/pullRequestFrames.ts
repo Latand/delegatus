@@ -129,9 +129,12 @@ type Target = NonNullable<ReturnType<typeof targetOf>>;
 
 /** An edit of the description restarts the checks that read it, so a pull
     request on its way to the base branch is left alone until it lands. A stage
-    being settled edits the description itself. */
+    being settled edits the description itself. A lane that publishes after its
+    last review can hold a newer accepted commit than its early draft shows; the
+    section waits until the pull request has that commit. */
 function mustWait(pipeline: Pipeline, now: number): boolean {
   if (pipeline.cursor?.state === "committing") return true;
+  if (pipeline.publishAfterReview && pipeline.state !== "completed" && pipeline.publishedCommit !== pipeline.lastPassedCommit) return true;
   const merge = pipeline.merge?.state;
   if (merge) return merge === "refreshing" || PIPELINE_MERGE_LIVE_STATES.has(merge);
   if (pipeline.state !== "completed") return false;
@@ -189,8 +192,9 @@ export async function sweepPullRequestFrames(ports: FramePorts): Promise<void> {
     if (!target) continue;
     const pull = `${target.pull}#${target.number}`;
     if ((newest.get(pull) ?? "") < delivery.at) newest.set(pull, delivery.at);
-    // Images settled for the checked head are relabelled once, when it moves.
-    const moved = Boolean(delivery.result?.commit) && delivery.settled === delivery.head && headOf(pipeline) !== delivery.head;
+    // Settled images are relabelled once each time the lane leaves the checked head or returns to it.
+    const moved = Boolean(delivery.result?.commit) && delivery.settled !== undefined
+      && (delivery.settled === delivery.head) !== (headOf(pipeline) === delivery.head);
     if ((delivery.settled === undefined || moved) && (delivery.nextAt ?? 0) <= now && !mustWait(pipeline, now)) due.push({ pipeline, target, delivery });
   }
   for (const id of Object.keys(store.lanes)) if (!known.has(id)) { delete store.lanes[id]; changed = true; }

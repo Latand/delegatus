@@ -319,9 +319,13 @@ After two unsuccessful fresh repairs the lane parks with the cause first.
 An authorized early push opens a privacy-checked draft labelled “not tested
 yet”. The card reports the outstanding full check. Final publication still
 runs the full plan once. Before review, allow only parse and compile checks.
-Remove early test instructions from conflict refresh as well. After release,
-the operator can compare the first ten lanes’ gate decisions with their
-publication journals to audit this order.
+Remove early test instructions from conflict refresh as well. A stage that
+must show rendered screens, meaning a visual critic or a frame-making stage of
+a prototype lane, still runs the project's capture drivers in isolated state
+through the gate wrapper, even where a driver is a test file. Its frames are
+the evidence of the review itself, and the final checks do not produce them.
+After release, the operator can compare the first ten lanes’ gate decisions
+with their publication journals to audit this order.
 
 ## 6. Decisions of December 15
 

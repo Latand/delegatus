@@ -232,6 +232,55 @@ test("two driver frames reach the description from a ref no branch list or clone
   expect((await f.refs()).split("\n")).toHaveLength(1);
 });
 
+test("an early draft gets its images when the checked commit is published, and a later commit relabels them once", async () => {
+  const f = await lane({ frames: [reported("one")] });
+  f.capture(["one"]);
+  // The draft shows the build; the fix the critic passed is accepted locally.
+  f.change({ publishAfterReview: true, publishedCommit: f.base });
+  await f.sweep();
+  await f.sweep(60);
+  expect(f.calls).toEqual([]);
+  expect(f.body()).toBe("Original  \r\n");
+  f.change({ publishedCommit: f.head, state: "completed", cursor: null });
+  for (let i = 0; i < 6; i++) await f.sweep(60);
+  expect(f.body()).toContain(`Final visual check, taken at \`${f.head.slice(0, 10)}\``);
+  expect(f.calls).toEqual(["visibility", "push", "read", "edit", "read"]);
+
+  // A commit accepted after the check counts once the pull request has it.
+  const later = "3".repeat(40);
+  f.change({ state: "running", lastPassedCommit: later });
+  await f.sweep(60);
+  expect(f.calls).toHaveLength(5);
+  f.change({ publishedCommit: later });
+  for (let i = 0; i < 3; i++) await f.sweep(60);
+  expect(f.body()).toContain("From an earlier commit");
+  expect(f.calls.slice(5)).toEqual(["read", "edit", "read"]);
+});
+
+test("the accepted commit moving ahead during the upload holds the description", async () => {
+  const f = await lane({ frames: [reported("one")] });
+  f.capture(["one"]);
+  f.change({ publishAfterReview: true });
+  f.forge({ duringPush: () => f.change({ lastPassedCommit: "3".repeat(40) }) });
+  await f.sweep();
+  expect(f.calls).toEqual(["visibility", "push", "read"]);
+});
+
+test("a section settled under another commit is corrected when the pull request returns to the checked one", async () => {
+  const f = await lane({ frames: [reported("one")] });
+  f.capture(["one"]);
+  f.change({ publishedCommit: f.base });
+  await f.sweep();
+  await f.sweep(1);
+  expect(f.saved().settled).toBe(f.base);
+  expect(f.body()).toContain("From an earlier commit");
+  f.change({ publishedCommit: f.head });
+  for (let i = 0; i < 3; i++) await f.sweep(60);
+  expect(f.body()).toContain("Final visual check, taken at");
+  expect(f.calls.filter(call => call === "push")).toHaveLength(1);
+  expect(f.calls.filter(call => call === "edit")).toHaveLength(2);
+});
+
 test("a frame of unknown origin stays out of a public repository, and the description says where it is", async () => {
   const f = await lane({ frames: [reported("known"), reported("unknown")] });
   f.capture(["known"]);
