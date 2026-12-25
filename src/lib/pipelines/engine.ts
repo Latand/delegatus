@@ -10537,6 +10537,7 @@ async function spawnCorrelatedRunStage(
       if (bookControllerWaitRound(attempt, admissionStartedAt, failedAt, ports, spawnWaitBudget(controllerFailure)) === "exhausted") {
         throw new SpawnAdmissionBudgetExhausted(spawnAdmissionFailure(attempt) ?? controllerFailure);
       }
+      delete attempt.launchMemoryWait;
       attempt.state = "pending";
       setCursorState(pipeline, stage.id, "pending");
       syncControllerWaitStateDetail(pipeline, attempt, controllerFailure);
@@ -10617,6 +10618,8 @@ async function spawnCorrelatedRunStage(
       || pipeline.stateDetail?.startsWith("stage spawn deferred: ")) pipeline.stateDetail = null;
   } catch (error) {
     if (error instanceof ActivationSuperseded) throw error;
+    // Anything thrown here is another hold or a park, never a memory refusal.
+    delete attempt.launchMemoryWait;
     if (roleMemoryDeferralReason(error)) {
       if (attempt.launchId) {
         attempt.roleMemoryDispatchWait ??= { launchId: attempt.launchId,
@@ -12659,6 +12662,8 @@ async function tickRunStage(
     }
   }
   if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist)) return;
+  // Every way a launch can settle as running ends its memory wait.
+  if (attempt.state === "running") delete attempt.launchMemoryWait;
   if (attempt.launchId && attempt.state === "spawning") {
     const receipt = ports.spawnReceipt(attempt.launchId);
     const recovery = receipt?.state === "path-pending" ? stagedLaunchRecovery(receipt) : null;
@@ -12708,6 +12713,7 @@ async function tickRunStage(
       return;
     }
     if (await holdStageLaunchForUpdate(pipeline, ports, persist)) return;
+    const launchMemoryWait = attempt.launchMemoryWait;
     if (await holdForLaunchMemory(pipeline, attempt, ports)) {
       ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
       return;
@@ -12886,6 +12892,10 @@ async function tickRunStage(
     bindAttemptDefinition(stage, attempt, ports);
     attempt.executionRuntime ??= "local";
     const bound = attemptStage(stage, attempt);
+    /* A healthy sample here is not the last word: the launch measures again
+       right before exec. Its refusal continues this wait, so the deadline
+       stays the first one. A hold above ended the wait for good. */
+    if (launchMemoryWait) attempt.launchMemoryWait = launchMemoryWait;
     attempt.state = "spawning";
     attempt.startedAt = activationNow;
     if (attempt.accounting) attempt.accounting.startedAt ??= activationNow;
@@ -14994,6 +15004,7 @@ async function deferRetiredLaunchRetry(
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
   const memoryMiB = refusedLaunchMemory(receipt);
+  if (memoryMiB === null) delete attempt.launchMemoryWait;
   const memoryRetry = memoryMiB === null ? null : launchMemoryRetry(attempt, now);
   const fencedFirstMessage = failure === SEND_LOST_REASON;
   const prepublicationInterruption = isPrepublicationSpawnFailure(failure);

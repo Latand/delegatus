@@ -540,7 +540,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
     : start("python3", [launcher, "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   let stderr = "", failure: Error | undefined, closed = false;
   let guardedFallback: ProcessIdentity | undefined;
-  let execAckAttempted = false;
+  let execAckAttempted = false, waitingFallback = false;
   let waitingDomain: AgentSignalDomain | undefined;
   // The head of the output keeps a secret's opening marker with its payload;
   // a clipped tail could start inside one and defeat redaction.
@@ -560,6 +560,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       if (fs.existsSync(receipt)) {
         const parsed = readReceipt(receipt);
         if ("off" in parsed) {
+          waitingFallback = requiresExecAck && !!parsed.execAck;
           if (assertCurrent && parsed.execAck && child.pid && structuredSetupCustodyActive()) {
             guardedFallback = captureProcessIdentity(child.pid);
           }
@@ -607,17 +608,29 @@ export async function spawnSignalSandbox(command: string, args: string[], option
   } catch (error) {
     // This handle was created here. Its monitor binds Bubblewrap's lifetime;
     // no lookup by process name or port is used on a partial setup failure.
-    const tree = !closed && guardedFallback && !execAckAttempted ? guardedFallbackTree(child, guardedFallback) : undefined;
+    let tree: ReturnType<typeof guardedFallbackTree>;
+    // A shell launcher waits in short sleeps, and one can end mid-capture.
+    for (let capture = 0; capture < 3 && !tree && !closed && guardedFallback && !execAckAttempted; capture++) tree = guardedFallbackTree(child, guardedFallback);
     if (!closed && child.pid) {
       const reaped = new Promise<void>(resolve => child.once("close", () => resolve()));
       let timer: ReturnType<typeof setTimeout> | undefined;
-      child.kill("SIGKILL");
+      // A bridge shell must be allowed to reap its sleep before it exits.
+      // Refuse the launch explicitly, with a bounded wait before forced cleanup.
+      if (bridged && waitingFallback && !execAckAttempted) {
+        try {
+          fs.writeFileSync(path.join(directory, "exec.json"), "false", { flag: "wx", mode: 0o600 });
+          await Promise.race([reaped, pause(1_200)]);
+        } catch { /* The launcher may have exited already. */ }
+      }
+      if (!closed) child.kill("SIGKILL");
       try {
         await Promise.race([reaped, new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => reject(new Error("agent signal sandbox setup cleanup did not settle", { cause: error })), 3_000);
         })]);
       } finally { if (timer) clearTimeout(timer); }
     }
+    const settled = performance.now() + 1_000;
+    while (tree?.identities.some(identity => processIdentityStatus(identity) !== "dead") && performance.now() < settled) await pause(10);
     if (tree?.identities.every(identity => processIdentityStatus(identity) === "dead")) {
       reapedGuardedFallbacks.add(child);
       recordStructuredSetupExecAckWithheld(tree.roots);

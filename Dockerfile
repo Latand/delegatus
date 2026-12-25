@@ -114,8 +114,9 @@ gid=\$(id -g)
 groups=\$(id -G | tr ' ' ',')
 # The host cgroup mount and /proc membership paths need the same namespace.
 # Compose shares the host PID namespace. Keep the launch handle through exec.
-# A host without python3 reports an unprotected launch. Guarded launches need
-# the Python exec acknowledgement and refuse when it is unavailable.
+# A host without python3 reports an unprotected launch. A guarded one reports
+# it first and execs the engine only on the acknowledgement the Viewer writes
+# after its last ownership and memory check, as the Python launcher does.
 # nsenter is setuid, so glibc starts it in secure-execution mode and drops
 # TMPDIR from its environment. A stage's TMPDIR names its on-disk attempt
 # scratch; carry it across under another name and restore it on the host.
@@ -129,8 +130,21 @@ if [ -n "\${LLV_SIGNAL_LAUNCHER:-}" ]; then
     exec /usr/bin/python3 "\$launcher" --receipt "\$receipt" -- "\$@"
   fi
   reason="required host dependency is missing: python3"
-  if [ "\${LLV_SIGNAL_EXEC_ACK:-}" = 1 ]; then echo "agent signal sandbox unavailable: guarded fallback requires python3" >&2; exit 69; fi
-  if [ -n "\$receipt" ] && mkdir -p "\${receipt%/*}"; then printf "{\"policyVersion\":1,\"boundary\":\"off\",\"reason\":\"%s\"}" "\$reason" > "\$receipt.new" && mv -f "\$receipt.new" "\$receipt"; fi
+  signal_guard=""
+  if [ "\${LLV_SIGNAL_EXEC_ACK:-}" = 1 ]; then signal_guard=",\"execAck\":true"; fi
+  if [ -n "\$receipt" ] && mkdir -p "\${receipt%/*}"; then printf "{\"policyVersion\":1,\"boundary\":\"off\",\"reason\":\"%s\"%s}" "\$reason" "\$signal_guard" > "\$receipt.new" && mv -f "\$receipt.new" "\$receipt"; fi
+  if [ -n "\$signal_guard" ]; then
+    signal_ack="" signal_left=\$((\${LLV_SIGNAL_READINESS_MS:-0} + 2 * \${LLV_SIGNAL_ACK_MS:-0}))
+    while [ -n "\$receipt" ] && [ ! -s "\${receipt%/*}/exec.json" ] && [ "\$signal_left" -gt 0 ]; do
+      if sleep 0.2 2>/dev/null; then signal_left=\$((signal_left - 200)); else sleep 1; signal_left=\$((signal_left - 1000)); fi
+    done
+    if [ -n "\$receipt" ]; then
+      if [ -s "\${receipt%/*}/exec.json" ]; then read -r signal_ack < "\${receipt%/*}/exec.json"; fi
+      rm -f -- "\$receipt" "\${receipt%/*}/exec.json"
+      rmdir -- "\${receipt%/*}" 2>/dev/null || :
+    fi
+    if [ "\$signal_ack" != true ]; then echo "agent signal sandbox unavailable: guarded fallback exec acknowledgement was refused or never came" >&2; exit 69; fi
+  fi
   if [ "\${LLV_SIGNAL_AUTOMATIC:-}" = 1 ]; then echo "agent signal sandbox: boundary off, running unprotected: \$reason" >&2; fi
   if [ -n "\${LLV_SIGNAL_OOM_SCORE:-}" ]; then
     if ! { echo "\$LLV_SIGNAL_OOM_SCORE" >/proc/self/oom_score_adj; } 2>/dev/null; then echo "Delegatus: workload OOM score unavailable; continuing with inherited score" >&2; fi
@@ -139,7 +153,7 @@ if [ -n "\${LLV_SIGNAL_LAUNCHER:-}" ]; then
   if [ "\${LLV_SIGNAL_IGNORE_NATIVE_STDIO:-}" = 1 ]; then
     if [ "\${LLV_SIGNAL_KEEP_NATIVE_STDERR:-}" = 1 ]; then exec </dev/null >/dev/null; else exec </dev/null >/dev/null 2>&1; fi
   fi
-  unset LLV_SIGNAL_AUTOMATIC LLV_SIGNAL_DIAGNOSTIC LLV_SIGNAL_IGNORE_NATIVE_STDIO LLV_SIGNAL_KEEP_NATIVE_STDERR LLV_SIGNAL_READINESS_MS LLV_SIGNAL_ACK_MS
+  unset LLV_SIGNAL_AUTOMATIC LLV_SIGNAL_EXEC_ACK LLV_SIGNAL_DIAGNOSTIC LLV_SIGNAL_IGNORE_NATIVE_STDIO LLV_SIGNAL_KEEP_NATIVE_STDERR LLV_SIGNAL_READINESS_MS LLV_SIGNAL_ACK_MS
 fi
 exec "\$@"' sh "\$wd" "$host_path" "\$@"
 WRAPPER

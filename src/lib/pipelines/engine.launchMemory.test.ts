@@ -1,6 +1,8 @@
 import "./engineEnvironment.fixture";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { spyOn } from "bun:test";
+import { agentRegistry } from "@/lib/agent/registry";
 import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { BUILD_ONLY, create, expect, harness, loadPipelines, patchPipeline, test, tickPipelines } from "./engine.fixture";
 
@@ -140,4 +142,78 @@ test.each([true, false])("a memory refusal after reservation requires proof of n
   expect(requestIds[1]).not.toBe(requestIds[0]!);
   expect(h.spawnInputs).toHaveLength(1);
   expect(current()).toMatchObject({ state: "running", cursor: { state: "running" }, stateDetail: null });
+});
+
+/** A launch whose preflight is healthy and whose last check before exec refuses. */
+function lateRefusals(h: ReturnType<typeof harness>, clock: () => number) {
+  const failed = new Map<string, Record<string, unknown>>();
+  const spies = [
+    spyOn(agentRegistry(), "spawnReceipt").mockImplementation(id => (failed.get(id) ?? null) as never),
+    spyOn(agentRegistry(), "spawnReceiptForClientAttempt").mockImplementation(id =>
+      ([...failed.values()].find(row => row.clientAttemptId === id) ?? null) as never),
+  ];
+  const launch = h.ports.spawnAgent;
+  const control = { calls: 0, healthy: false, failed, restore: () => spies.forEach(spy => spy.mockRestore()) };
+  h.ports.now = () => stamp(clock());
+  h.ports.deferStageGit = true;
+  h.ports.launchMemoryShortage = () => null;
+  h.ports.claimSpawnRetry = (id, claimId) => { Object.assign(failed.get(id)!, { retryClaimId: claimId, retryClaim: { claimId } }); return "claimed"; };
+  h.ports.spawnReceipt = id => (failed.get(id) ?? null) as never;
+  h.ports.spawnAgent = async (input, reserve) => {
+    if (control.healthy) return launch(input, reserve);
+    const row = { launchId: `refusal-${++control.calls}`, conversationId: `conversation_refused_${control.calls}` };
+    await reserve(row);
+    failed.set(row.launchId, { ...row, clientAttemptId: input.clientAttemptId, engine: input.role.engine, cwd: input.cwd,
+      transport: "structured", membershipAdmitted: false, state: "failed", neverBegan: true, error: REASON,
+      sessionId: null, transcript: null, paneId: null });
+    throw new Error(REASON);
+  };
+  return control;
+}
+
+test("repeated refusals at the last check share one backoff and the first deadline", async () => {
+  const h = harness();
+  let now = START;
+  const launches = lateRefusals(h, () => now);
+  try {
+    await create(h.ports, BUILD_ONLY as never);
+    await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
+    for (const [index, backoff] of [5_000, 10_000, 20_000, 30_000, 30_000].entries()) {
+      expect(launches.calls).toBe(index + 1);
+      expect(attempt().launchMemoryWait).toMatchObject({ startedAt: stamp(START), rounds: index + 1, retryAfter: stamp(now + backoff) });
+      now += backoff;
+      await tickPipelines([], h.ports);
+    }
+    now = DEADLINE;
+    await tickPipelines([], h.ports);
+    expect(current().state).toBe("needs_decision");
+    expect(current().stateDetail).toContain("Launch memory did not recover within 30 minutes (1536 MiB RAM available, 2048 MiB required)");
+    expect(h.spawnInputs).toHaveLength(0);
+  } finally { launches.restore(); }
+});
+
+test("a launch that starts, or another hold, ends the carried memory wait", async () => {
+  const h = harness();
+  let now = START;
+  const launches = lateRefusals(h, () => now);
+  try {
+    await create(h.ports, BUILD_ONLY as never);
+    await tickPipelines([], h.ports);
+    await tickPipelines([], h.ports);
+    now += 5_000;
+    h.ports.cpuPressureHold = () => ({ since: now, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY });
+    await tickPipelines([], h.ports);
+    expect(attempt().launchMemoryWait).toBeUndefined();
+    delete h.ports.cpuPressureHold;
+    await tickPipelines([], h.ports);
+    expect(launches.calls).toBe(2);
+    expect(attempt().launchMemoryWait).toMatchObject({ startedAt: stamp(now), rounds: 1 });
+    now += 5_000;
+    launches.healthy = true;
+    await tickPipelines([], h.ports);
+    expect(h.spawnInputs).toHaveLength(1);
+    expect(current()).toMatchObject({ state: "running", cursor: { state: "running" } });
+    expect(attempt().launchMemoryWait).toBeUndefined();
+  } finally { launches.restore(); }
 });
