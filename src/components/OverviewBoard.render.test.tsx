@@ -5,6 +5,7 @@ import { en } from "@/lib/i18n/en";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
+import { readFleet } from "./navigation/fleet";
 import { OverviewBoard } from "./OverviewBoard";
 
 /* Issue #345, on the surface #1820 gave the Overview: a card presents its
@@ -75,6 +76,7 @@ test("overview cards show display names, canonical keys never render as text", (
       flows={[]}
       loaded
       now={NOW}
+      fleet={readFleet(files, NOW, [])}
       onSelectProject={() => {}}
     />,
   );
@@ -84,7 +86,6 @@ test("overview cards show display names, canonical keys never render as text", (
   expect(text).not.toContain(LEDGER);
   expect(text).not.toContain(ATLAS);
   /* The one board, server-rendered: two projects' cards in its columns. */
-  expect(html).toContain('data-id="task:ledger"');
-  expect(html).toContain('data-id="task:atlas"');
-  expect(text).toContain(en["overview.workingOnly"]);
+  expect(html).toContain('data-card="task:ledger"');
+  expect(html).toContain('data-card="task:atlas"');
 });

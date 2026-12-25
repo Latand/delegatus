@@ -165,10 +165,10 @@ test("the memory frame's example rules fit the product's limits in both language
   }
 });
 
-test("the new sections' fallback text is the English copy", () => {
+test("the later sections' and the release note's fallback text is the English copy", () => {
   const { en } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  for (const key of Object.keys(en).filter((name) => /^(auto|mem|use)\.(title|c\d|tab\d|note)$/.test(name))) {
+  for (const key of Object.keys(en).filter((name) => /^(auto|mem|news|use)\.(title|c\d|tab\d|note)$/.test(name))) {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });

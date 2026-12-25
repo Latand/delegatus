@@ -390,11 +390,17 @@ export function pipelineReason(t: TFunction, pipeline: Pipeline, nameOf: (stage:
 
 /* ── The merge runner's record on a completed lane (#2187 §6) ─────────── */
 
-/** The word a completed lane's merge adds after "done", or null when the lane
-    has no merge to speak of (none taken, or cancelled by the setting). */
-export type LaneMergeWord = "waiting" | "updating" | "merging" | "stopped" | "merged";
+/** The existing progress and merge text share the same localized role. */
+export function mergeHoldText(t: TFunction, holder: Pipeline["mergeHeldBy"]): string | null {
+  if (!holder) return null;
+  return t(holder === "project seat" ? "pipelineBlock.merge.heldSeat"
+    : holder === "creator" ? "pipelineBlock.merge.heldCreator" : "pipelineBlock.merge.heldOperator");
+}
 
-export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge">): LaneMergeWord | null {
+export type LaneMergeWord = "held" | "waiting" | "updating" | "merging" | "stopped" | "merged";
+
+export function laneMergeWord(pipeline: Pick<Pipeline, "state" | "merge" | "mergeHeldBy">): LaneMergeWord | null {
+  if (pipeline.mergeHeldBy) return "held";
   const merge = pipeline.merge;
   if (pipeline.state !== "completed" || !merge) return null;
   switch (merge.state) {
@@ -432,9 +438,9 @@ export function mergeNeedsYou(pipeline: Pick<Pipeline, "state" | "merge" | "dism
 /** A completed lane whose merge is still moving or stopped on the operator is
     not finished business: the boards keep it out of the fold of finished
     lanes, so "waiting for checks" and a stopped merge's answers stay in view. */
-export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | "dismissedAt">): boolean {
+export function laneMergeUnsettled(pipeline: Pick<Pipeline, "state" | "merge" | "mergeHeldBy" | "dismissedAt">): boolean {
   const word = laneMergeWord(pipeline);
-  return word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
+  return word === "held" || word === "waiting" || word === "updating" || word === "merging" || mergeNeedsYou(pipeline);
 }
 
 export { pendingCheckNames } from "@/lib/forge/mergeReasons";

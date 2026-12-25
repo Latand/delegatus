@@ -94,7 +94,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
-import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { canonicalRepository, indexMergeHolds, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
@@ -2414,11 +2414,13 @@ async function unmergedPullRequests(context: {
     return failed("lanes-unreadable");
   }
   canonicalProject = seatProjectResolver();
-  const projectLanes = [...context.sources.pipelines(), ...archived]
-    .filter((pipeline) => canonicalProject(pipeline.project) === context.project && !pipeline.hiddenAt);
+  const allLanes = [...context.sources.pipelines(), ...archived]
+    .filter((pipeline) => canonicalProject(pipeline.project) === context.project);
+  const heldBy = indexMergeHolds(allLanes);
+  const projectLanes = allLanes.filter(pipeline => !pipeline.hiddenAt);
   const finished = projectLanes.filter(isFinished);
   if (finished.length === 0) return unasked;
-  const localScan = await localFinishedLaneSignals(context.project, projectLanes, localScanCursor);
+  const localScan = await localFinishedLaneSignals(context.project, projectLanes.filter(lane => !heldBy(lane)), localScanCursor);
   const localPending = localScan.signals;
   localScanCursor = localScan.cursor;
   const cwd = repoDirForProject(context.project, context.sources, archived);
@@ -2482,7 +2484,7 @@ async function unmergedPullRequests(context: {
       return Number.isFinite(bornAt) && openedAt >= bornAt;
     });
     const lane = lanes.find(named) ?? owner;
-    if (!lane || !isFinished(lane)) continue;
+    if (!lane || !isFinished(lane) || heldBy(lane)) continue;
     /* #2187 §4.6: a pull request the merge runner is working on is the
        runner's, not the seat's; one it stopped on comes back with its reason. */
     if (lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")) continue;
@@ -3515,9 +3517,10 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
     const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
-    return new Map(currentLanes.map(lane => {
-      const delivery = lane.hiddenAt ? "none"
+      .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
+    const heldBy = indexMergeHolds(currentLanes);
+    return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
+      const delivery = heldBy(lane) ? "owned" : lane.hiddenAt ? "none"
         : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
           ? "owned" : localLaneDelivery(lane, cache);
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;

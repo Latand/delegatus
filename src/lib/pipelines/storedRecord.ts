@@ -1205,6 +1205,8 @@ function isPipelineShape(value: unknown): value is Pipeline {
     (pipeline.reviewPending === undefined || isReviewPending(pipeline.reviewPending)) &&
     (pipeline.reviewGrants === undefined || (Array.isArray(pipeline.reviewGrants) && pipeline.reviewGrants.every(isReviewGrant))) &&
     (pipeline.reviewAcceptances === undefined || (Array.isArray(pipeline.reviewAcceptances) && pipeline.reviewAcceptances.every(isReviewAcceptance))) &&
+    (pipeline.mergeHeldBy === undefined || pipeline.mergeHeldBy === "creator" || pipeline.mergeHeldBy === "project seat" || pipeline.mergeHeldBy === "operator") &&
+    (pipeline.mergeReleasedAt === undefined || typeof pipeline.mergeReleasedAt === "string" && Number.isFinite(Date.parse(pipeline.mergeReleasedAt))) &&
     (pipeline.merge === undefined || isPipelineMerge(pipeline.merge)) &&
     (pipeline.issueDelivery === undefined || (Array.isArray(pipeline.issueDelivery) && pipeline.issueDelivery.every(isIssueDelivery))) &&
     (pipeline.finishesTaskIds === undefined || (isStringList(pipeline.finishesTaskIds) && new Set(pipeline.finishesTaskIds).size === pipeline.finishesTaskIds.length)) &&

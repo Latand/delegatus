@@ -7,7 +7,7 @@ import { EngineBadge } from "@/components/EngineMark";
 import { ChevronRight } from "@/components/icons";
 import { KanbanMenu, type KanbanMenuItem } from "@/components/kanban/kanbanMenus";
 import { SeatTickChip } from "@/components/orchestrator/SeatTickChip";
-import { NeedsMark } from "@/components/ProjectRail";
+import { NeedsMark } from "@/components/NeedsMark";
 import { activityDot } from "@/components/utils";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { LegatusOrchestratorCard } from "@/lib/orchestrator/legatusScreen";
