@@ -375,3 +375,24 @@ test("thousands of retained and opaque records survive promotion and offline res
   initializeStateCollections(restored, strict);
   expect(rows(restored)).toEqual(before);
 }));
+
+test("six rejects legacy schema replacement and cascading collection deletion inside SQLite", async () => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  initializeStateCollections(filename, pipelineStateCollectionSeeds());
+  const before = snapshot(root);
+  const db = new Database(filename);
+  try {
+    db.exec("PRAGMA foreign_keys=ON");
+    for (const name of ["pipelines", "pipelines_archive"]) {
+      expect(() => db.query("DELETE FROM state_collections WHERE collection=?").run(name)).toThrow("unsupported pipelines SQLite schema: 6");
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec("DROP TABLE pipeline_ref_inputs; CREATE TABLE pipeline_ref_inputs(row_key TEXT PRIMARY KEY, value_json BLOB NOT NULL)");
+      expect(() => db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)")).toThrow("unsupported pipelines SQLite schema: 6");
+    } finally { db.exec("ROLLBACK"); }
+    db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)");
+  } finally { db.close(); }
+  expect(snapshot(root)).toEqual(before);
+}));

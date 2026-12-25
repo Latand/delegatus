@@ -46,8 +46,20 @@ safely resume them.
 Before schema repair or the joint upgrade of an existing format-five pair,
 the startup owner saves a consistent SQLite snapshot including committed WAL
 pages in `state.sqlite.pre-format-six` beside the database. It checks integrity
-and both collection markers and flushes the file and directory. A failed
-backup stops the upgrade. A retry verifies and keeps the original snapshot.
+and both collection markers, compares the active and archived rows in key
+order, and flushes the file and directory. The SQLite writer lock protects
+the unpublished partial file. A retry can discard that partial file and
+must verify the published snapshot again. If retained rows differ, preserve
+both files and reconcile them offline before attempting another migration.
+
+A strict format-five reader must stop at the format-six markers. The
+database also refuses cascading deletion of those markers and aborts
+the older schema installer when it tries to seed the evidence clock
+after replacing archive-aware references with active-only references.
+Verify that the designated rollback build supports both the markers and
+archive references before rollout. Run the older build against isolated
+state and check the refusal and an unchanged SQLite data version from
+a second connection.
 
 For an offline restore, fence all writers, stop the services and preserve
 the current database with its WAL and SHM files. Reconcile any work accepted

@@ -75,7 +75,7 @@ test.each(["malformed", "invalid-json", "duplicate", "tracking", "partial"] as c
     if (kind === "duplicate") f.db.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
       SELECT 'pipelines_archive',row_key,value_json,row_order,row_revision,controller_active FROM state_rows WHERE collection='pipelines'`).run();
     if (kind === "tracking") f.db.exec("DROP TRIGGER pipeline_evidence_update");
-    if (kind === "partial") f.db.query("DELETE FROM state_collections WHERE collection='pipelines_archive'").run();
+    if (kind === "partial") f.db.exec("DROP TRIGGER pipeline_keep_format_six; DELETE FROM state_collections WHERE collection='pipelines_archive'");
     expect(() => reader(target)).toThrow("changed");
     await expect(pipelineRetirementReader()).rejects.toThrow();
     if (kind === "malformed" || kind === "invalid-json" || kind === "duplicate") {

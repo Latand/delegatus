@@ -689,6 +689,10 @@ const stateSchema = [
     migration_id TEXT NOT NULL,
     imported_at TEXT NOT NULL
   )`,
+  // Legacy reimport deletes the collection and cascades to every retained row.
+  `CREATE TRIGGER IF NOT EXISTS pipeline_keep_format_six BEFORE DELETE ON state_collections
+    WHEN OLD.collection IN ('pipelines','pipelines_archive') AND OLD.schema_version=6
+    BEGIN SELECT RAISE(ABORT, 'unsupported pipelines SQLite schema: 6 requires offline restore'); END`,
   `CREATE TABLE IF NOT EXISTS state_rows (
     collection TEXT NOT NULL,
     row_key TEXT NOT NULL,
@@ -898,7 +902,17 @@ stateSchema.push(...legatusDecisionSchema);
 // database without these objects for processes that may not migrate it.
 stateSchema.push(...operatorDecisionSchema);
 
-const stateSchemaNames = ["task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
+// A pre-bridge release rebuilds active-only references before reading the
+// collection markers. Its next step seeds the evidence clock, in the same
+// transaction. Abort that schema downgrade before it can commit, including
+// on an empty store. Current installers rebuild both collections first.
+const pipelineReferenceGuard = `CREATE TRIGGER IF NOT EXISTS pipeline_require_archive_references
+  BEFORE INSERT ON pipeline_evidence_clock
+  WHEN EXISTS (SELECT 1 FROM state_collections WHERE collection='pipelines' AND schema_version=6)
+    AND NOT EXISTS (SELECT 1 FROM pragma_table_info('pipeline_ref_inputs') WHERE name='collection')
+  BEGIN SELECT RAISE(ABORT, 'unsupported pipelines SQLite schema: 6 requires archive references'); END`;
+
+const stateSchemaNames = ["pipeline_require_archive_references", "task_time_pending", "task_time_insert", "task_time_update", "task_time_delete", ...stateSchema.map(sql => /^CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) IF NOT EXISTS (\w+)/.exec(sql)![1]!)]
   .filter(name => !operatorDecisionSchemaNames.includes(name));
 
 function taskDueIndexCurrent(db: Database): boolean {
@@ -1190,6 +1204,7 @@ function openRawDatabase(filename: string): Database {
         installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
         installPipelineControllerReferences(db, path.dirname(filename));
         installPipelineEvidenceIndex(db, path.dirname(filename));
+        db.exec(pipelineReferenceGuard);
         installPipelineTaskMembership(db, names);
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
@@ -1363,13 +1378,13 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     backupFormatFive(filename, db);
     const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
       "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
-      "pipeline_integration_format", "pipeline_repository_resolver_capacity"];
+      "pipeline_integration_format", "pipeline_repository_resolver_capacity", "pipeline_keep_format_six", "pipeline_require_archive_references"];
     const installed = new Map(prepare<{ name: string; sql: string | null }, SQLQueryBindings[]>(
       `SELECT name,sql FROM sqlite_master WHERE name IN (${names.map(() => "?").join(",")})`,
     ).all(...names).map(row => [row.name, row.sql]));
     const normalize = (sql: string) => sql.replace("IF NOT EXISTS ", "").replace(/\s+/g, " ").trim();
     for (const name of names) {
-      const declared = stateSchema.find(sql => sql.includes("IF NOT EXISTS " + name + " ") || sql.includes("IF NOT EXISTS " + name + "\n")), current = installed.get(name);
+      const declared = [pipelineReferenceGuard, ...stateSchema].find(sql => sql.includes("IF NOT EXISTS " + name + " ") || sql.includes("IF NOT EXISTS " + name + "\n")), current = installed.get(name);
       if (!declared || !current || normalize(current) !== normalize(declared)) {
         throw new Error(`pipeline format upgrade requires the verified ${name} schema`);
       }
