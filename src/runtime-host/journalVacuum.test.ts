@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus } from "@/lib/processIdentity";
 import { smokeJournalVacuum } from "../../scripts/npm-package-smoke.mjs";
 import { RuntimeJournal } from "./journal";
 import {
@@ -76,16 +77,20 @@ test("the maintenance child reclaims compacted event pages without changing the 
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+function buildHostBundle(directory: string) {
+  const bundle = path.join(directory, "dist", "runtime-host.mjs");
+  const build = Bun.spawnSync([
+    process.execPath, "build", "src/runtime-host/main.ts",
+    "--target=bun", "--format=esm", `--outfile=${bundle}`,
+  ], { cwd: path.resolve(import.meta.dir, "../.."), timeout: 15_000 });
+  if (!build.success) throw new Error(build.stderr.toString());
+  return bundle;
+}
+
 test("the packaged runtime host vacuums its journal from the bundle", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-bundled-vacuum-"));
   try {
-    const bundle = path.join(directory, "dist", "runtime-host.mjs");
-    const build = Bun.spawnSync([
-      process.execPath, "build", "src/runtime-host/main.ts",
-      "--target=bun", "--format=esm", `--outfile=${bundle}`,
-    ], { cwd: path.resolve(import.meta.dir, "../.."), timeout: 15_000 });
-    if (!build.success) throw new Error(build.stderr.toString());
-
+    const bundle = buildHostBundle(directory);
     const filename = path.join(directory, "events.sqlite");
     new RuntimeJournal(filename).close();
     const database = new Database(filename);
@@ -183,3 +188,98 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }, 35_000);
+
+async function waitUntil(check: () => boolean) {
+  const end = performance.now() + 5_000;
+  while (!check() && performance.now() < end) await Bun.sleep(10);
+  expect(check()).toBe(true);
+}
+
+for (const mode of ["setpriv", "ipc"]) {
+  test.skipIf(mode === "setpriv" && !fs.existsSync("/usr/bin/setpriv"))(
+    `the bundled ${mode} vacuum exits with its parent while SQLite is blocked`, async () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-vacuum-parent-"));
+      const filename = path.join(directory, "events.sqlite");
+      const pidFile = path.join(directory, "child.pid");
+      const database = new Database(filename);
+      try {
+        const bundle = buildHostBundle(directory);
+        const command = [process.execPath, "run", bundle, "--journal-vacuum", filename];
+        database.exec(`
+          PRAGMA journal_mode = WAL;
+          PRAGMA wal_autocheckpoint = 0;
+          CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT);
+          CREATE TABLE events (seq INTEGER PRIMARY KEY, payload BLOB);
+          INSERT INTO events VALUES (1, zeroblob(1024 * 1024)), (2, 'retained');
+          DELETE FROM events WHERE seq = 1;
+          PRAGMA wal_checkpoint(TRUNCATE);
+        `);
+        const initial = fs.statSync(filename).size;
+
+        // A reparented setpriv child or a lost IPC channel must fail closed
+        // before opening even an unlocked journal.
+        const orphan = Bun.spawnSync([...command, mode === "ipc" ? "ipc" : "0"], {
+          cwd: directory, timeout: 5_000,
+        });
+        expect(orphan.exitCode).toBe(1);
+        expect(orphan.stderr.toString()).toContain("journal vacuum host");
+        expect(fs.statSync(filename).size).toBe(initial);
+        expect(inspectRuntimeJournalFreelist(filename).lastVacuumAt).toBeNull();
+
+        // Leave committed frames in the WAL. Only the child's passive
+        // checkpoint can grow the main file while we hold the writer lock.
+        database.exec(`
+          INSERT INTO events VALUES (3, zeroblob(2 * 1024 * 1024));
+          DELETE FROM events WHERE seq = 3;
+          BEGIN IMMEDIATE;
+        `);
+        expect(fs.statSync(filename).size).toBe(initial);
+        const { pageSize, pageCount } = inspectRuntimeJournalFreelist(filename);
+        const checkpointBytes = pageSize * pageCount;
+        expect(checkpointBytes).toBeGreaterThan(initial);
+        const launch = () => Bun.spawn([process.execPath, "-e", `
+          import fs from "node:fs";
+          import { spawnRuntimeJournalVacuum } from "./journalVacuum.ts";
+          const exists = fs.existsSync;
+          if (process.argv[1] === "ipc") fs.existsSync = p => p !== "/usr/bin/setpriv" && exists(p);
+          const spawn = Bun.spawn;
+          Bun.spawn = (...args) => {
+            const child = spawn(...args);
+            fs.writeFileSync(process.argv[4], String(child.pid));
+            return child;
+          };
+          await spawnRuntimeJournalVacuum(process.argv[2], process.argv[3]);
+        `, mode, filename, bundle, pidFile], {
+          cwd: import.meta.dir, stderr: "inherit", timeout: 15_000, killSignal: "SIGKILL",
+        });
+        const parent = launch();
+        try {
+          await waitUntil(() => fs.existsSync(pidFile) && fs.statSync(filename).size === checkpointBytes);
+          const worker = captureProcessIdentity(Number(fs.readFileSync(pidFile, "utf8")));
+          expect(processIdentityStatus(worker)).toBe("alive");
+          expect(parent.exitCode).toBeNull();
+          parent.kill("SIGKILL");
+          await parent.exited;
+          await waitUntil(() => !processIdentityMayRun(worker));
+        } finally {
+          if (parent.exitCode === null && !parent.signalCode) parent.kill("SIGKILL");
+          await parent.exited;
+          database.exec("ROLLBACK");
+        }
+        expect(inspectRuntimeJournalFreelist(filename).lastVacuumAt).toBeNull();
+        expect(fs.statSync(filename).size).toBe(checkpointBytes);
+        expect(database.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+        database.exec("INSERT INTO events VALUES (4, 'new')");
+        expect(database.query("SELECT seq, payload FROM events ORDER BY seq").all()).toEqual([
+          { seq: 2, payload: "retained" }, { seq: 4, payload: "new" },
+        ]);
+        expect(await launch().exited).toBe(0);
+        expect(inspectRuntimeJournalFreelist(filename).lastVacuumAt).not.toBeNull();
+        expect(fs.statSync(filename).size).toBeLessThan(checkpointBytes);
+      } finally {
+        database.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    }, 35_000,
+  );
+}

@@ -1,11 +1,19 @@
 
 // The vacuum child reuses this entry point in both source and bundle layouts.
 // Dispatch before importing any host code or claiming host state.
-if (process.argv[2] === "--journal-vacuum") {
-  const filename = process.argv[3];
+const threadJournal = Bun.isMainThread ? undefined : (await import("node:worker_threads")).workerData?.journalVacuum;
+if (threadJournal || process.argv[2] === "--journal-vacuum") {
+  const filename = threadJournal ?? process.argv[3];
   if (!filename) throw new Error("runtime journal filename is required");
-  const { vacuumRuntimeJournal } = await import("./journalVacuum");
-  vacuumRuntimeJournal(filename);
+  const { supervisedJournalVacuum, vacuumRuntimeJournal } = await import("./journalVacuum");
+  const parent = threadJournal ? undefined : process.argv[4];
+  if (parent === "ipc") {
+    await supervisedJournalVacuum(filename, import.meta.path);
+  } else {
+    // The host may have died before setpriv armed its parent-death signal.
+    if (parent !== undefined && parent !== String(process.ppid)) throw new Error("journal vacuum host changed");
+    vacuumRuntimeJournal(filename);
+  }
   process.exit(0);
 }
 

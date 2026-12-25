@@ -89,6 +89,32 @@ export function vacuumRuntimeJournal(filename: string, completedAt?: number): Ru
   }
 }
 
+// Keep the child's event loop free to observe a dead host even while SQLite
+// waits for a writer. Require a live round trip before opening the journal.
+export async function supervisedJournalVacuum(filename: string, hostEntry: string): Promise<void> {
+  const { Worker } = await import("node:worker_threads");
+  process.once("disconnect", () => process.kill(process.pid, "SIGKILL"));
+  if (!process.connected || !process.send) throw new Error("journal vacuum host disconnected");
+  const ready = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("journal vacuum host did not reply")), 10_000);
+    process.once("message", message => {
+      clearTimeout(timer);
+      if (message === "start") resolve();
+      else reject(new Error("invalid journal vacuum host reply"));
+    });
+  });
+  process.send("ready");
+  await ready;
+  await new Promise<void>((resolve, reject) => {
+    const worker = new Worker(hostEntry, { workerData: { journalVacuum: filename } });
+    worker.once("error", reject);
+    worker.once("exit", code => {
+      if (code === 0) resolve();
+      else reject(new Error(`journal vacuum thread exited with status ${code}`));
+    });
+  });
+}
+
 export async function spawnRuntimeJournalVacuum(filename: string, hostEntry: string): Promise<void> {
   const runtime = fs.existsSync("/usr/local/bin/bun-container")
     ? "/usr/local/bin/bun-container"
@@ -100,14 +126,21 @@ export async function spawnRuntimeJournalVacuum(filename: string, hostEntry: str
     "--journal-vacuum",
     filename,
   ];
-  const command = fs.existsSync("/usr/bin/setpriv")
-    ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...vacuumCommand]
-    : vacuumCommand;
+  const setpriv = fs.existsSync("/usr/bin/setpriv");
+  const command = setpriv
+    ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...vacuumCommand, String(process.pid)]
+    : [...vacuumCommand, "ipc"];
   const child = Bun.spawn(command, {
     cwd: process.cwd(),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
+    ipc: setpriv ? undefined : (message, worker) => {
+      if (message !== "ready") return;
+      // The child can exit between sending ready and receiving the reply.
+      // Its exit status (or handshake timeout) reports failure to maintenance.
+      try { worker.send("start"); } catch { /* channel closed */ }
+    },
   });
   const [exitCode, stderr] = await Promise.all([
     child.exited,
