@@ -21,7 +21,7 @@ import { adoptComposerState, appendComposerDraft, ConversationComposer } from ".
 import { CONTEXT_AUTO_STORAGE_KEY } from "./composerContextMode";
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 import { enqueueOutbox, readOutbox, resetOutboxForTests } from "./conversation/outbox";
-import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import { conversationComposerRuntimeDependencies, setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
 
 /**
  * The composer's injection action, driven through the real component (#1560).
@@ -1682,6 +1682,59 @@ test("not-executed cannot restore over a newer generation even when it was clear
     expect(textarea(host).value).toBe("");
     expect(readOutbox(CARD)).toMatchObject([{ state: "failed", text: "first" }]);
     expect(injections).toHaveLength(1);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test.each(["inject", "send"] as const)("Check confirms live %s after remount with one POST", async kind => {
+  turn = "running";
+  const { injectRuntimeContext, sendRuntimeMessage } = await import("@/hooks/useRuntime");
+  const { OperatorMessageRow } = await import("./conversation/OperatorMessageRow");
+  setConversationComposerRuntimeDependenciesForTests({ ...conversationComposerRuntimeDependencies(), injectRuntimeContext, sendRuntimeMessage });
+  const posts: string[] = [];
+  const reads: string[] = [];
+  const operationId = "live-" + kind;
+  let ready = false;
+  let key = "";
+  const transport = (async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    if (init?.method === "POST") {
+      posts.push(url.pathname);
+      const body = JSON.parse(String(init.body));
+      key = body.idempotencyKey;
+      return Response.json({ operationId, receipt: { operationId, conversationId: CARD, kind, idempotencyKey: key,
+        turnId: body.turnId, status: "queued", revision: 1, at: "2026-09-28T10:00:00.000Z" } }, { status: 202 });
+    }
+    if (url.pathname === "/api/runtime/delivery-progress") {
+      const submissionId = url.searchParams.get("submissionId");
+      reads.push(String(submissionId));
+      return Response.json({ operatorMessages: [{ conversationId: CARD, submissionId, operationId,
+        ...(ready ? { state: "confirmed", proof: "codex-live" } : { state: "unknown" }) }] });
+    }
+    return Response.json({}, { status: 503 });
+  }) as typeof fetch;
+  const first = await mount(transport);
+  try {
+    await type(first.host, "one live request");
+    await openSendMenu(first.host);
+    await settleUntil(() => posts.length > 0, () => menuAction(first.host,
+      kind === "inject" ? "Add to context" : "Steer the running turn")!.click());
+    expect(posts).toEqual(["/api/runtime/" + kind]);
+  } finally { await act(async () => first.root.unmount()); }
+  resetOutboxForTests();
+  const entry = readOutbox(CARD).find(item => item.id === key)!;
+  expect(entry).toMatchObject({ operationId, turnId: "turn-live" });
+  const { root, host } = await mount(transport);
+  try {
+    await settle(() => root.render(<><ConversationComposer file={file} />
+      <OperatorMessageRow conversationId={CARD} submissionId={key} entry={entry} canonical={{ text: entry.text }} /></>));
+    expect(host.querySelector("[data-operator-delivery=unknown]")).not.toBeNull();
+    ready = true;
+    await settle(() => host.querySelector<HTMLButtonElement>("[data-outbox-check]")!.click());
+    expect(host.querySelector("[data-operator-delivery=confirmed] [data-delivery-evidence]")?.textContent).toContain("Codex");
+    expect(host.querySelector("[data-outbox-check]")).toBeNull();
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(reads)).toEqual(new Set([key]));
+    expect(posts).toEqual(["/api/runtime/" + kind]);
   } finally { await act(async () => root.unmount()); }
 });
 

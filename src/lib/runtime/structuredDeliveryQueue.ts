@@ -455,6 +455,20 @@ function neverDispatched(receipt: StructuredOperationStatus | null | undefined):
   return receipt?.revision === 1 && (receipt.status === "queued" || receipt.status === "pending");
 }
 
+/** Input written into the running turn it names, by a host that verifies that
+    turn itself. It can never start a turn or be read by a later one. */
+function joinsNamedTurn(effect: DeliveryEffect, turnId: string): boolean {
+  return (effect.kind === "inject" || effect.kind === "steer" || (effect.kind === "send" && effect.policy === "steer-if-active"))
+    && effect.turnId === turnId;
+}
+
+/** A message that waits for its own turn and that no executor ever handed over. */
+function waitsUnsentForIdle(effect: DeliveryEffect, receipt: StructuredOperationStatus | null | undefined): boolean {
+  return effect.kind === "send" && !effect.onlyIfIdle && !effect.operationId.startsWith("spawn_message_")
+    && effect.policy === "queue" && neverDispatched(receipt)
+    && receipt?.deliveryUnverified !== true && receipt?.reason !== "delivery-auto-retry";
+}
+
 /** What engages a conversation: a message for its next turn. */
 function isEngagement(effect: DeliveryEffect): boolean {
   return effect.kind === "send" || effect.kind === "steer" || effect.kind === "native-queue";
@@ -2288,6 +2302,10 @@ export class StructuredDeliveryQueue {
       }
       return settle(await receive());
     });
+    /* The running turn a message was left waiting for while live input behind it
+       goes first. From then on this pass hands over only input for that turn: a
+       note further back must not overtake the waiting one if the turn ends now. */
+    let passedTurn: { id: string; host: EngineHost; assertOwner: () => void } | null = null;
     try {
     for (const [index, effect] of effects.entries()) {
       const priorityRuntimeCanJoin = effect.kind === "send" && effect.policy === "interrupt-active" && effect.origin?.kind === "operator"
@@ -2314,6 +2332,13 @@ export class StructuredDeliveryQueue {
           replacesTurn: effect.kind !== "inject" && (effect.policy === "interrupt-active" || effect.policy === "replace-turn") };
       }
       if (this.port.handoffHeld?.()) { blockRest("update-handoff"); this.noteWait(effect, "update-handoff"); return true; }
+      if (passedTurn !== null && !joinsNamedTurn(effect, passedTurn.id)) {
+        this.noteWait(effect, "awaiting-turn");
+        // Nothing passes a switch, a replacement or a possibly sent message.
+        if (waitsUnsentForIdle(effect, durableStatuses.get(effect.operationId))) continue;
+        blockRest("awaiting-turn");
+        return true;
+      }
       const seat = !isControlEffect(effect) && !isReconfigureEffect(effect)
         && !(effect.kind === "native-queue" && (effect.action === "delete" || effect.action === "reorder")) ? await (this.port.seatRecipientAsync?.(effect.conversationId) ?? this.port.seatRecipient?.(effect.conversationId)) : undefined;
       if (seat?.kind === "unknown") {
@@ -2588,6 +2613,17 @@ export class StructuredDeliveryQueue {
         continue;
       }
       const host = this.resolveHost(effect.conversationId);
+      if (passedTurn) {
+        try {
+          passedTurn.assertOwner();
+          if (host !== passedTurn.host) throw new StructuredDispatchDeferredError("host changed while waiting for live input");
+        } catch (error) {
+          this.noteWait(effect, "awaiting-host", { wake: "retry", detail: failureReason(error) });
+          blockRest("awaiting-host", "retry");
+          this.retrySoon();
+          return true;
+        }
+      }
       const heldForUpdate = () => (effect.kind === "send" || effect.kind === "steer") && effect.origin?.kind === "agent"
         && !!this.port.autonomousTurnHeld?.(effect.operationId, durableStatuses.get(effect.operationId)?.admittedAt
           ?? durableStatuses.get(effect.operationId)?.at);
@@ -2805,8 +2841,15 @@ export class StructuredDeliveryQueue {
         if (reconciled === "delivered") continue;
         if (reconciled === "wait") this.noteWait(effect, interrupted ? "interrupting" : "awaiting-turn", interrupted ? { lane }
           : { detail: awaitingTurnDetail(effect, host, health, { seatInbox: canCoalesce(effect), relay: legatusRelay || effect.origin?.role === "owner-relay" }) });
-        blockRest("awaiting-turn");
         if (health.turnId) this.renewTurnBoundary(effects.slice(index));
+        if (reconciled === "wait" && health.status === "active" && health.turnId && waitsUnsentForIdle(effect, durable)) {
+          const next = effects.slice(index + 1).find(later => !waitsUnsentForIdle(later, durableStatuses.get(later.operationId)));
+          if (next && hostSupportsInject(host) && joinsNamedTurn(next, health.turnId)) {
+            passedTurn = { id: health.turnId, host, assertOwner };
+            continue;
+          }
+        }
+        blockRest("awaiting-turn");
         return true;
       }
       if (!replacesTurn && [...this.activeSteers.values()].some(steer =>
@@ -3138,7 +3181,7 @@ export class StructuredDeliveryQueue {
       }
       if (await this.settleSendOutcome(effect, host, sent, settlement) === "stop") return true;
     }
-    return await flushBatch() || Boolean(switchDeferred) || nativeReceiptUnavailable || updateHeld;
+    return await flushBatch() || passedTurn !== null || Boolean(switchDeferred) || nativeReceiptUnavailable || updateHeld;
     } finally {
       // A failed/unknown check while gathering can never dispatch a partial run.
       if (pendingBatch.length) await releaseBatch("inbox preparation deferred");

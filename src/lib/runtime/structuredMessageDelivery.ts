@@ -678,6 +678,45 @@ function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine):
   return retired.kind === "known" && retired.ids.has(routed) ? null : routed;
 }
 
+/** A host or turn refusal only applies to a new key. Check the original
+ * payload without publishing images, rearming a reservation or dispatching. */
+function admittedReplay(
+  request: StructuredMessageRequest,
+  registry: AgentRegistry,
+  admission: SynchronizationImageAdmission,
+): StructuredMessageResult | null {
+  const key = request.clientMessageId?.trim();
+  if (!key) return null;
+  const conversation = request.conversationId?.startsWith("conversation_")
+    ? registry.conversation(request.conversationId as ViewerConversationId)
+    : registry.conversationForPath(request.path);
+  if (!conversation) return null;
+  const admitted = registry.deliveryAdmissionForKey(conversation.id, key);
+  if (admitted.outcome !== "admitted") return null;
+  const { operationId } = admitted;
+  try {
+    const raw = admission.rawImages ?? [];
+    const refs = raw.length ? (admission.previewImageRefs ?? runtimeImageRefsForUploads)(raw) : request.imageRefs ?? [];
+    if ((raw.length && request.imageRefs?.length) || (request.hasImages && !refs.length)) throw new DeliveryReservationConflictError();
+    const { content, contentDigest } = structuredContent(request.text, refs);
+    // Naming the operation also checks the retained owner after compaction.
+    const replay = registry.preflightDeliveryReservation(conversation.id, content.text, key,
+      refs.length ? "runtime-images" : "text", refs, contentDigest,
+      { ...commandInput(request, conversation.engine), operationId });
+    if (replay?.state === "delivered") return deliveredReservationReplay(replay, key, conversation.id, false);
+    // A failed reservation can normally be rearmed. A lookup never rearms it.
+    const failed = replay ?? (admitted.state === "failed" ? registry.heldDeliveryById(admitted.deliveryId) : null);
+    if (failed?.state === "failed" && failed.command.operationId === operationId) {
+      return { ok: false, structured: true, outcome: "failed", error: failed.error || "delivery target is unavailable",
+        status: 409, operationId };
+    }
+  } catch (error) {
+    return deliveryFailure(error);
+  }
+  return { ok: false, structured: true, outcome: "failed", error: "this message was already admitted and its delivery is not confirmed yet",
+    status: 503, operationId, transportUncertain: true };
+}
+
 async function holdDuringRuntimeSynchronization(
   request: StructuredMessageRequest,
   registry: AgentRegistry,
@@ -702,6 +741,8 @@ async function holdDuringRuntimeSynchronization(
     && activeAccountId !== null
     && unresolvedGeneration.accountId !== activeAccountId;
   if (!owner && !accountReseatWithoutOwner && !allowReclaimed) {
+    const replayed = admittedReplay(request, registry, admission);
+    if (replayed) return replayed;
     const deliverability = await conversationDeliverabilityFromRecord(registry.conversationDeliverySnapshot(request), {
       conversationId: request.conversationId,
       transcriptPath: request.path,
@@ -730,6 +771,8 @@ async function holdDuringRuntimeSynchronization(
       || conversation.engine !== "codex" || deliveryFence(conversation) === "held"))
     || (conversation.engine === "codex" && request.origin?.kind === "operator"
       && (request.policy === "interrupt-active" || request.policy === "steer-if-active" || request.kind === "steer"))) {
+    const replayed = admittedReplay(request, registry, admission);
+    if (replayed) return replayed;
     return refusedBeforeReservation({
       ok: false,
       structured: true,
@@ -1735,6 +1778,8 @@ export async function enqueueStructuredMessage(
   const recoverIdle = request.kind === "send" && request.policy === "idle-only" && request.turnId === null
     && canRecoverIdleCodexSend(session);
   if (boundPlacement && !recoverIdle && (!session || session.hostKind !== "codex-app-server")) {
+    const replayed = admittedReplay(request, registry, synchronizationImageAdmission(dependencies, rawImages));
+    if (replayed) return replayed;
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "stale-turn", status: 409 });
   }
   recordStructuredRuntimeRecovery(session, dependencies.startupRecovered ?? markStructuredRuntimeSessionRecovered);
@@ -1763,6 +1808,8 @@ export async function enqueueStructuredMessage(
     if (deliverabilityRequiresRecovery(deliverability.condition)) {
       return recoverReclaimedMessage(request, registry, client, dependencies, rawImages);
     }
+    const replayed = admittedReplay(request, registry, synchronizationImageAdmission(dependencies, rawImages));
+    if (replayed) return replayed;
     return ownershipUnavailable(deliverability.condition);
   }
   try {

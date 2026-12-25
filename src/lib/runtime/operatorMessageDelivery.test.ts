@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,7 @@ import { DeliveryProgressStore, setDeliveryProgressStoreForTests } from "./deliv
 import { runtimeJournalPath } from "./deploymentLedger";
 import { composeBatch } from "./inboxBatch";
 import { operatorMessageDelivery } from "./operatorMessageDelivery";
+import { parseOperatorState } from "./operatorMessageState";
 import { SEND_LOST_REASON } from "./sendSettlement";
 import { structuredContent, structuredContentDigest } from "./structuredContent";
 
@@ -228,6 +230,59 @@ test("only an actual admission refusal or a closed pristine journal effect prove
     fs.appendFileSync(history, JSON.stringify({ payload: { type: "user_message", message: conflict } }) + "\n");
     expect(await read("first")).toMatchObject([{ state: "unknown" }]);
   } finally { journal.close(); }
+});
+
+test("input for a chosen running turn is confirmed by its settled host receipt, never by the transcript alone", async () => {
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  const publish = (conversationId: string) => journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+    conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "running",
+    activeTurnId: "chosen", writerClaim: "owner:1", provenance: "structured", capabilities: { steer: true, inject: true, structuredAttention: true },
+  } });
+  const admit = async (id: string, kind: "inject" | "send") => {
+    const { id: conversationId } = registry.ensureConversation("codex", history, null);
+    publish(conversationId);
+    const policy = kind === "send" ? "steer-if-active" as const : "queue" as const;
+    const row = registry.holdDelivery(conversationId, input.content.text, "key-" + id, "text", [], input.contentDigest,
+      { operationId: id, origin, policy, kind, turnId: "chosen" });
+    registry.beginDeliveryAttempt(row.id, sessionId);
+    journal.executeOperation({ kind, operationId: id, conversationId, origin, idempotencyKey: "key-" + id, text: input.content.text,
+      turnId: "chosen", ...(kind === "send" ? { policy } : {}) } as Parameters<RuntimeJournal["executeOperation"]>[0]);
+    journal.transitionOperation(id, "delivering");
+    const message = await encodeCodexStructuredUserText(input.content.text, input.contentDigest, null, origin, deliveryDedupToken(id));
+    fs.appendFileSync(history, JSON.stringify({ payload: { type: "user_message", message } }) + "\n");
+    return row;
+  };
+  try {
+    for (const [kind, id] of [["inject", "context"], ["send", "steering"]] as const) {
+      const row = await admit(id, kind);
+      // The rollout already shows the words; the host has not settled them.
+      expect(await read(id)).toMatchObject([{ state: "accepted" }]);
+      journal.transitionOperation(id, "delivered", { turnId: "chosen" });
+      registry.recordDeliveryOutcome(row.id, "delivered");
+      const confirmed = { operationId: id, state: "confirmed", proof: "codex-live" } as const;
+      expect(await read(id)).toEqual([confirmed]);
+      registry.close();
+      open(); // The answer comes from stored records, as after a reload.
+      const ref = { conversationId: row.conversationId, submissionId: "key-" + id, operationId: id };
+      const response = await get(new URLSearchParams(ref).toString());
+      expect(await response.json()).toMatchObject({ operatorMessages: [{ ...ref, ...confirmed }] });
+      expect(parseOperatorState(confirmed)).toEqual({ state: "confirmed", proof: "codex-live" });
+    }
+    const mismatched = await admit("mismatched", "inject");
+    journal.transitionOperation("mismatched", "delivered", { turnId: "chosen" });
+    registry.recordDeliveryOutcome(mismatched.id, "delivered");
+    const uncertain = await admit("uncertain", "inject");
+    journal.transitionOperation("uncertain", "uncertain", { reason: "acknowledged, never observed" });
+    registry.recordDeliveryOutcome(uncertain.id, "failed", "acknowledged, never observed", "unverified");
+    expect(await read("uncertain")).toMatchObject([{ state: "unknown" }]);
+  } finally { journal.close(); }
+  const db = new Database(runtimeJournalPath());
+  try {
+    db.query("UPDATE operations SET receipt_json = json_set(receipt_json, '$.conversationId', 'conversation_other') WHERE operation_id = 'mismatched'").run();
+    db.query("UPDATE operations SET receipt_json = json_set(receipt_json, '$.turnId', 'another') WHERE operation_id = 'context'").run();
+    db.query("UPDATE operations SET receipt_json = json_set(receipt_json, '$.deliveryUnverified', json('true')) WHERE operation_id = 'steering'").run();
+  } finally { db.close(); }
+  expect((await read("context", "steering", "mismatched")).map(row => row.state)).toEqual(["unknown", "unknown", "unknown"]);
 });
 
 test("native queue observation alone leaves the add open until the exact dispatched revision is proven", async () => {

@@ -1,4 +1,4 @@
-export type ArrivalProof = "claude-echo" | "claude-result" | "claude-input" | "claude-transcript" | "codex-rollout" | "codex-queue";
+export type ArrivalProof = "claude-echo" | "claude-result" | "claude-input" | "claude-transcript" | "codex-rollout" | "codex-queue" | "codex-live";
 export type RefusalProof = "rejected" | "journal-fence" | "reservation-fence";
 
 export type OperatorMessageState =
@@ -18,7 +18,7 @@ export function parseOperatorState(value: unknown): OperatorMessageState {
   if (row?.state === "accepted") return row.wait === "awaiting-turn"
     ? { state: row.state, wait: row.wait } : { state: row.state };
   if (row?.state === "confirmed" && row.proof
-    && ["claude-echo", "claude-result", "claude-input", "claude-transcript", "codex-rollout", "codex-queue"].includes(row.proof))
+    && ["claude-echo", "claude-result", "claude-input", "claude-transcript", "codex-rollout", "codex-queue", "codex-live"].includes(row.proof))
     return { state: row.state, proof: row.proof };
   if (row?.state === "lost" && row.proof && ["rejected", "journal-fence", "reservation-fence"].includes(row.proof))
     return { state: row.state, proof: row.proof };

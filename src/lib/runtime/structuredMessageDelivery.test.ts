@@ -3557,6 +3557,48 @@ test("a targeted message resent after its turn moved names the standing operatio
   }
 });
 
+const lostHosts = {
+  "the session is gone": () => ({ readSession: sessionReader(async () => ({ ...snapshot(conversationId), sessions: [] })) }),
+  "the session cannot be read": () => ({ readSession: sessionReader(async () => { throw new Error("runtime socket timed out"); }) }),
+  "the runtime host is unreachable": () => null,
+} as const;
+test.each(Object.keys(lostHosts).flatMap(host => ([
+  { kind: "send", policy: "idle-only", turnId: null },
+  { kind: "send", policy: "steer-if-active", turnId: "turn-chosen" },
+  { kind: "inject", turnId: "turn-chosen" },
+] as const).flatMap(command => (["pending", "delivered", "failed"] as const).map(state => [host as keyof typeof lostHosts, command, state] as const))))(
+  "when %s, a resend of %j whose original is %s names that original and sends nothing", async (host, command, state) => {
+    const { registry, conversation } = registryWithConversation();
+    recordStructuredOwner(registry, conversation);
+    const text = "words already handed over";
+    const target = { ...command, origin: { kind: "operator" as const } };
+    const original = registry.holdDelivery(conversation.id, text, "kept-key", "text", [], structuredContentDigest({ text, images: [] }), target);
+    registry.beginDeliveryAttempt(original.id, conversation.generations.at(-1)!.id);
+    if (state !== "pending") registry.recordDeliveryOutcome(original.id, state, state === "failed" ? "the writer refused it" : undefined);
+    let commands = 0;
+    const send = (clientMessageId: string, words = text) => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId, ...target, text: words }, {
+      enabled: () => true, registry: () => registry, progress: null, kick: () => {}, requestMigrationTick: () => {},
+      client: () => { const client = lostHosts[host](); return client && { ...client,
+        command: async () => { commands += 1; throw new Error("nothing may be commanded"); } } as unknown as RuntimeHostClient; },
+    });
+    try {
+      const again = await send("kept-key");
+      expect(again).toMatchObject({ operationId: original.command.operationId, ...(state === "delivered" ? { ok: true, outcome: "delivered" }
+        : state === "failed" ? { ok: false, status: 409, error: "the writer refused it" }
+          : { ok: false, status: 503, transportUncertain: true }) });
+      expect(again).not.toHaveProperty("admission");
+      expect(await send("kept-key", "other words")).toMatchObject({ ok: false, status: 409, error: expect.stringContaining("already reserved") });
+      const fresh = await send("new-key");
+      expect(fresh).toMatchObject({ ok: false, admission: "refused" });
+      expect(fresh).not.toHaveProperty("operationId");
+      expect(commands).toBe(0);
+      expect(Object.keys(registry.snapshot().heldDeliveries)).toEqual([original.id]);
+    } finally {
+      registry.close();
+    }
+  });
+
 test("held delivery stays uncertain during a transient structured snapshot failure", async () => {
   const client = {
     readSession: sessionReader(async () => { throw new Error("runtime socket timed out"); }),

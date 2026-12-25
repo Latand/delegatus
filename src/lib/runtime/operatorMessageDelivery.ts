@@ -201,9 +201,10 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
         if (!prior || JSON.stringify(prior) !== JSON.stringify(read(page[index]!))) continue;
         const outcomes = prior.attempts.map((attempt): OperatorMessageState | null => {
           const { id, owner, held, target } = attempt;
-          const journal = owner && target ? facts(owner, held) : {};
-          const proof = journal.nativeArrival === undefined ? arrivals.get(id)
-            : journal.nativeArrival ? "codex-queue" : undefined;
+          const journal = owner && target ? facts(owner, held, target) : {};
+          const proof = journal.liveArrival ? "codex-live"
+            : journal.nativeArrival === undefined ? arrivals.get(id)
+              : journal.nativeArrival ? "codex-queue" : undefined;
           if (journal.conflict || (journal.refusal && proof)) return null;
           if (proof) return { state: "confirmed", proof };
           if (journal.refusal && options.poll) return unknown;
