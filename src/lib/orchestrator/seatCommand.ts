@@ -57,14 +57,13 @@ import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepa
 import {
   boundHistoryBody,
   composeSuccessorMandate,
-  deliveryPreflight,
   fallbackHistory,
   HANDOFF_BOARD_REPORT_POINTER,
-  launchOverheadBytes,
   linkedRotationText,
   mandatePreflight,
   mandateTooLargeBody,
-  rotationPromptBytes,
+  rotationPreflight,
+  rotationSpawnRole,
   splitMandate,
   summarizeHandoffsHeadless,
   type HandoffDigestOutcome,
@@ -171,6 +170,7 @@ export interface SeatLaunchAdmission {
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
   seatRecovery?: boolean;
+  seatRulesInFile?: boolean;
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
@@ -366,6 +366,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
     autonomousAdmissionHeld: () => autonomous && !!activeDrain(),
     seatRecovery: admission?.seatRecovery,
+    seatRulesInFile: admission?.seatRulesInFile,
     assertAccountAdmission: admission?.assertAccount,
     assertLaunchReservation: admission?.assertReservation,
     prepareAccountAdmission: admission?.prepareAccount });
@@ -1353,8 +1354,8 @@ async function runOrchestratorSeatRequest(
      before either begin, so no durable intent can exist for a mandate that
      cannot be delivered. */
   const preflight = rotation
-    ? deliveryPreflight(rotationPromptBytes(seatDelivery({ mandate, ...rotation }), role),
-      launchOverheadBytes("spawn", rawBody.roleParams, project, role))
+    ? rotationPreflight(seatDelivery({ mandate, ...rotation }),
+      rotationSpawnRole(role, rawBody.roleParams, project), rotation.linkedRotation)
     : mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
   /* A retry of this key's own intent replays the bytes its first attempt
      admitted, which a later release's upgrade can push past the bound; it is
@@ -1673,6 +1674,7 @@ async function runOrchestratorSeatRequest(
     clientAttemptId: clientRequestId,
   };
   const spawnAdmission: SeatLaunchAdmission = { ...admission,
+    seatRulesInFile: begun.seat.linkedRotation === "file",
     assertReservation: () => {
       const current = orchestratorSeatFor(project);
       const owns = [current.pending, current.active].some(seat => seat?.seatEpoch === begun.seat.seatEpoch
@@ -2132,7 +2134,6 @@ async function runOrchestratorRotation(
     core,
     handoff,
     predecessor: predecessor ? { path: predecessor.path, engine: predecessor.engine } : null,
-    roleParams: rawBody.roleParams,
     autonomousAdmissionHeld: admission?.autonomous || triggeredBy?.kind === "agent" ? () => !!activeDrain() : undefined,
   }, dependencies);
   const composed = composition instanceof Promise ? await composition : composition;
@@ -2276,7 +2277,6 @@ interface RotationComposition {
   core: string;
   handoff: HandoffParts;
   predecessor: { path: string; engine: "claude" | "codex" } | null;
-  roleParams: unknown;
 }
 
 function composeRotationMandate(
@@ -2330,15 +2330,15 @@ function renderRotationMandate(
 ): RotationMandate {
   const legatus = isLegatusProject(input.project);
   const role = legatus ? "legatus" : "orchestrator";
-  const overhead = launchOverheadBytes("spawn", input.roleParams, input.project, role);
   const composed = composeSuccessorMandate({
     project: input.project,
     core,
     history,
     handoff: input.handoff,
-    budgetBytes: MAX_STRUCTURED_TEXT_BYTES - overhead,
+    budgetBytes: MAX_STRUCTURED_TEXT_BYTES,
     roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(input.project)),
-    linkedBytes: text => rotationPromptBytes(text, role),
+    // Rotation launches with the seat defaults, just like its preflight.
+    spawnRole: rotationSpawnRole(role, undefined, input.project),
     deliver: (mandate, table) => orchestratorMandateWithRoleTable(legatus ? mandate : orchestratorMandateUpgraded(mandate), table),
   });
   if (composed.kind === "too_large") {
@@ -2347,7 +2347,7 @@ function renderRotationMandate(
       body: mandateTooLargeBody({
         ok: false,
         bytes: composed.bytes,
-        overhead,
+        overhead: MAX_STRUCTURED_TEXT_BYTES - composed.budgetBytes,
         bound: MAX_STRUCTURED_TEXT_BYTES,
         excess: composed.bytes - composed.budgetBytes,
       }, "core mandate"),

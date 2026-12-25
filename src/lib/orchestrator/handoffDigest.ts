@@ -192,14 +192,15 @@ export interface ComposeInput {
   /** Rendered digest or fallback body, already within HISTORY_BUDGET_BYTES. */
   history: string | null;
   handoff: HandoffParts;
-  /** Structured envelope minus the launch overhead of the delivering mode. */
+  /** Whole launch envelope, including the resolved spawn role when supplied. */
   budgetBytes: number;
   roleTable?: string | null;
-  /** A linked delivery can trigger additional launch rules. */
-  linkedBytes?: (text: string) => number;
+  spawnRole?: SeatRole;
   /** Measure the same table the intent will freeze, including a file link. */
   deliver: (mandate: string, roleTable: string | null) => string;
 }
+
+type SeatRole = { role: "orchestrator" | "legatus"; scaffold: string };
 
 type LinkedRotation = NonNullable<import("./seatRecords").OrchestratorSeat["linkedRotation"]>;
 
@@ -226,8 +227,10 @@ export function linkedRotationText(mandate: string, mode: LinkedRotation): strin
 }
 
 /** The spawn renderer can add fallback rules to a link-only message. */
-export function rotationPromptBytes(text: string, role: "orchestrator" | "legatus"): number {
-  return byteLength(roleSpawnPrompt({ role, scaffold: "" }, text));
+export function rotationPreflight(text: string, role: SeatRole | null, mode?: LinkedRotation): MandatePreflight {
+  const overhead = role && mode !== "file" ? scaffoldBytes(role) : 0;
+  const launch = roleSpawnPrompt(role, text.trim(), mode === "file");
+  return deliveryPreflight(byteLength(launch) - overhead, overhead);
 }
 
 /** First try the unchanged rendering. Only overflow spends the reserve and
@@ -237,6 +240,9 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const { header, compactHeader, tasks, notes } = input.handoff;
   const fullHeader = header.join("\n\n");
   const history = input.history && normalizeMarkers(input.history);
+  const spawnRole = input.spawnRole ?? null;
+  const overhead = spawnRole ? scaffoldBytes(spawnRole) : 0;
+  const coreBudget = input.budgetBytes - overhead;
   const budget = input.budgetBytes - ROTATION_RESERVE_BYTES;
   const files: string[] = [];
   function link(body: string): string {
@@ -245,7 +251,8 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
 
   let historyBody = history && `${HISTORY_HEADING}\n${history}`;
   let historyLink = "";
-  let instructions = header.map(normalizeMarkers).join("\n\n");
+  const originalInstructions = header.map(normalizeMarkers).join("\n\n");
+  let instructions = originalInstructions;
   let board = tasks && normalizeMarkers(tasks);
   let roleTable = input.roleTable ?? null;
   let kept: number | null = null;
@@ -256,9 +263,9 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
       .filter(Boolean).join("\n\n");
     const mandate = [core, ...(historyBody ? [historyBody] : []), block].join("\n\n");
     const delivered = input.deliver(mandate, roleTable);
-    const bytes = byteLength(delivered);
+    const { bytes, overhead } = rotationPreflight(delivered, spawnRole);
     noteRewritten = !!note && !delivered.includes(notesBlock(note));
-    if (bytes > limit || noteRewritten) return null;
+    if (bytes + overhead > limit || noteRewritten) return null;
     return { kind: "fits", mandate, roleTable, files, bytes,
       historyDropped: !!history && !historyBody, notesTruncatedTo: kept };
   }
@@ -274,6 +281,10 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   }
   const full = measure(input.budgetBytes);
   if (full) return full;
+
+  // The legacy long-note preview used compact instructions. Keep a fitting
+  // launch byte-identical, but start overflow reduction with the full header.
+  instructions = originalInstructions;
 
   if (history && input.history) {
     historyBody = null;
@@ -306,7 +317,7 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
     const pointer = "Predecessor instructions" + link(fullHeader);
     if (byteLength(pointer) < byteLength(instructions)) {
       files.push(fullHeader);
-      if (compactHeader && !longNote) {
+      if (compactHeader) {
         instructions = [...compactHeader.map(normalizeMarkers), pointer].join("\n\n");
         const shorter = measure();
         if (shorter) return shorter;
@@ -326,16 +337,27 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   // Even the links or the directives added to bespoke mandates may overflow.
   // One file carries the complete delivery and the caller's verbatim notes.
   const bytes = byteLength(core);
-  if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
+  if (bytes > coreBudget) return { kind: "too_large", bytes, budgetBytes: coreBudget };
   const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
     fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
-  const mandate = [core, HANDOFF_HEADING,
-    "Read the complete mandate, rules and handoff before acting." + link(complete)].join("\n\n");
-  const linkedBytes = input.linkedBytes ?? byteLength;
-  const linkedRotation = linkedBytes(mandate) <= budget ? "with-core" : "link-only";
-  return { kind: "fits", mandate, linkedRotation, roleTable: null, files: [complete],
-    bytes: linkedBytes(linkedRotationText(mandate, linkedRotation)),
-    historyDropped: !!history, notesTruncatedTo: notes ? 0 : null };
+  function linked(body: string, mode: LinkedRotation): ComposedMandate | null {
+    const mandate = [core, HANDOFF_HEADING,
+      "Read the complete mandate, rules and handoff before acting." + link(body)].join("\n\n");
+    const text = linkedRotationText(mandate, mode);
+    const size = rotationPreflight(text, spawnRole, mode);
+    if (size.bytes + size.overhead > budget) return null;
+    return { kind: "fits", mandate, linkedRotation: mode, roleTable: null, files: [body],
+      bytes: size.bytes,
+      historyDropped: !!history, notesTruncatedTo: notes ? 0 : null };
+  }
+  const ordinary = linked(complete, "with-core") ?? linked(complete, "link-only");
+  if (ordinary) return ordinary;
+
+  // Even the link triggers fallback rules. Freeze those and the rendered
+  // scaffold in the same file. Only the safety fences travel with the link.
+  const file = linked([roleSpawnPrompt(spawnRole, ""), complete].filter(Boolean).join("\n\n"), "file");
+  if (!file) throw new Error("rotation file link and safety fences exceed the launch budget");
+  return file;
 }
 
 /** Normalize and bound a digest body, so the history section costs the same
@@ -383,9 +405,16 @@ export function fallbackHistory(priorHistory: string | null, priorHandoffs: stri
  */
 export function launchOverheadBytes(mode: "spawn" | "existing", roleParams: unknown, project = "", name: "orchestrator" | "legatus" = "orchestrator"): number {
   if (mode === "existing") return 0;
+  return scaffoldBytes(rotationSpawnRole(name, roleParams, project));
+}
+
+export function rotationSpawnRole(name: SeatRole["role"], roleParams: unknown, project: string): SeatRole {
   const role = resolveSpawnRole({ role: name, project, roleParams: roleParams ?? (name === "legatus" ? {} : { mode: "standard" }) });
-  if (!role.ok || !role.value) return 0;
-  return byteLength(role.value.scaffold) + 2;
+  return { role: name, scaffold: role.ok && role.value ? role.value.scaffold : "" };
+}
+
+function scaffoldBytes(role: SeatRole): number {
+  return role.scaffold ? byteLength(role.scaffold) + 2 : 0;
 }
 
 export type MandatePreflight =

@@ -327,6 +327,28 @@ test("a fitting handoff is unchanged down to its last byte", () => {
   expect(result).toMatchObject({ kind: "fits", mandate: expected, roleTable, bytes: budgetBytes, files: [] });
 });
 
+test("long notes keep a fitting preview unchanged and link the full instructions when overflow forces compaction", () => {
+  const project = "proj-a";
+  const notes = "n".repeat(2_001);
+  const history = "d".repeat(HISTORY_BUDGET_BYTES);
+  const header = "h".repeat(1_500);
+  const compact = "read";
+  const input = {
+    project, core: "core", handoff: { header: [header], compactHeader: [compact], tasks: null, notes },
+    deliver: (mandate: string) => mandate,
+  };
+  const link = (text: string) => seatTextLink(handoffTextPath(project, text));
+  const preview = (count: number) => `Notes from the caller (3 lines):\n${notes.slice(0, count)}…${link(notes)}`;
+  const original = ["core", HANDOFF_HEADING, compact, preview(256)].join("\n\n");
+  const fits = composeSuccessorMandate({ ...input, history: null, budgetBytes: Buffer.byteLength(original) });
+  expect(fits).toMatchObject({ kind: "fits", mandate: original, files: [notes] });
+
+  const reduced = ["core", HANDOFF_HEADING, compact, "Predecessor instructions" + link(header),
+    preview(0), "Earlier history" + link(history)].join("\n\n");
+  const result = composeSuccessorMandate({ ...input, history, budgetBytes: Buffer.byteLength(reduced) + 128 });
+  expect(result).toMatchObject({ kind: "fits", mandate: reduced, files: [notes, history, header] });
+});
+
 for (const part of ["tasks", "roles"] as const) {
   test(`one byte over with long ${part} links the complete section and reserves space`, () => {
     const project = "proj-a";

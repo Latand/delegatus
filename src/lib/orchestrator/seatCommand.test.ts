@@ -11,7 +11,7 @@ import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
+import { resolveSpawnRole, roleFenceBlock, roleSpawnPrompt } from "@/lib/roles/registry";
 import { changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
@@ -1143,9 +1143,11 @@ test("a no-mandate rotation refreshes the version and retains bounded handoff hi
   expect(active).toMatchObject({ conversationId: successor, promptVersion: ORCHESTRATOR_PROMPT_VERSION });
   expect(result.body.mandateDisposition).toBe("replaced");
   expect(recorded.digests).toHaveLength(1);
-  expect(active!.mandate).toContain("merged the exporter lane");
-  expect(active!.mandate).toContain("digest lane parked on review");
   expect(recorded.spawns).toHaveLength(1);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  const delivered = [prompt, ...await readHandoffFiles("proj-a", prompt)].join("\n\n");
+  expect(delivered).toContain("merged the exporter lane");
+  expect(delivered).toContain("digest lane parked on review");
 });
 
 test("an EDITED mandate over a stale seat records no version, so the successor is neither flagged stale nor prefilled over on the next rotation (#1452)", async () => {
@@ -2404,6 +2406,108 @@ test("rotation freezes the linked role table before launch and replays it after 
   expect(orchestratorSeatFor(project).active?.roleTable).toBe(pending.roleTable);
 });
 
+async function readLinkedText(project: string, file: string): Promise<string> {
+  let full = "";
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page = await readSeatText(project, file, offset);
+    if (!page) throw new Error("unreadable linked rotation");
+    full += page.text;
+    offset = page.nextByteOffset;
+  }
+  return full;
+}
+
+function readHandoffFiles(project: string, prompt: string): Promise<string[]> {
+  return Promise.all([...prompt.matchAll(/^full text: (.+)$/gm)].map(match => readLinkedText(project, match[1]!)));
+}
+
+test("rotation budgets fallback rules with a multibyte scaffold and replays the frozen file", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_scaffold_seed");
+  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(10_000) } });
+  const request = { project, clientRequestId: "req_scaffold_rotate", mandate: "own the board" };
+  const roles = loadRoleDefinitionsOrDefaults(project);
+  const role = resolveSpawnRole({ role: "orchestrator", roleParams: { mode: "standard" }, project });
+  if (!role.ok || !role.value) throw new Error("missing spawn role");
+  const rules = roleSpawnPrompt(role.value, "");
+  const fences = roleFenceBlock(roles.find(row => row.id === "orchestrator")!).trimStart();
+  const launches: string[] = [];
+  const { deps } = dependencies({
+    spawn: async (body, _, admission) => {
+      const current = resolveSpawnRole(body);
+      if (!current.ok || !current.value) throw new Error("missing replay role");
+      launches.push(roleSpawnPrompt(current.value, String(body.prompt), admission?.seatRulesInFile));
+      if (launches.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+      return { status: 200, body: { ok: true, conversationId: successorId(83) } };
+    },
+  });
+  const refused = await executeOrchestratorRotation({ ...request, clientRequestId: "req_scaffold_refuse",
+    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined, project) + 1) }, deps);
+  expect(refused.body).toMatchObject({ code: "mandate_too_large", excess: 1 });
+  expect(refused.body.error).toContain("core mandate");
+  expect(launches).toHaveLength(0);
+  expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+  expect(orchestratorSeatFor(project).pending?.linkedRotation).toBe("file");
+  expect(Buffer.byteLength(launches[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  expect(launches[0]).toStartWith(fences);
+  const file = /^full text: (.+)$/m.exec(launches[0]!)![1]!;
+  const full = await readLinkedText(project, file);
+  expect(full).toContain(rules);
+  expect(full).toContain(orchestratorMandateForDelivery(request.mandate, roles));
+  saveRoleOverrides({ orchestrator: { promptScaffold: "replacement" } });
+  expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+  expect(launches).toEqual([launches[0]!, launches[0]!]);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe("file");
+  expect(await readLinkedText(project, file)).toBe(full);
+});
+
+test("rotation with long notes and a full digest retains the complete readable predecessor instructions", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_header_seed");
+  const history = "d".repeat(HISTORY_BUDGET_BYTES);
+  const notes = "n".repeat(2_001);
+  const prompts: string[] = [];
+  const { deps } = dependencies({
+    spawn: async body => {
+      prompts.push(String(body.prompt));
+      return { status: 200, body: { ok: true, conversationId: successorId(84 + prompts.length) } };
+    },
+    summarizeHandoffs: async () => ({ kind: "digest", text: history }),
+  });
+  expect((await executeOrchestratorRotation({ project, clientRequestId: "req_header_reference" }, deps)).status).toBe(200);
+  const header = prompts[0]!.split(HANDOFF_HEADING)[1]!.split(HANDOFF_BOARD_REPORT_POINTER)[0]!.trim()
+    .replaceAll(NEW_ID, successorId(85));
+  expect(header).toContain(successorId(85));
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_header_overflow", handoffNotes: notes }, deps);
+  expect(result.status).toBe(200);
+  expect(launchBytes(prompts[1]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  const files = await readHandoffFiles(project, prompts[1]!);
+  expect(files).toContain(notes);
+  expect(files).toContain(history);
+  expect([prompts[1], ...files].some(text => text?.includes(header))).toBe(true);
+});
+
+test("link-only rotation preserves an inline role-table quotation through paged reads", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_quotation_seed");
+  const order = `When you see "${ORCHESTRATOR_ROLE_TABLE_HEADING}", check prior order before proceeding.\n\n`;
+  const core = order + "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined, project) - Buffer.byteLength(order));
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(87) } };
+    },
+  });
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_quotation", mandate: core }, deps);
+  expect(result.status).toBe(200);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe("link-only");
+  const file = /^full text: (.+)$/m.exec(String(recorded.spawns[0]!.prompt))![1]!;
+  const full = await readLinkedText(project, file);
+  expect(full).toStartWith(core);
+  expect(full).toContain(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)));
+});
+
 const fallbackBytes = Buffer.byteLength(roleSpawnPrompt({ role: "orchestrator", scaffold: "" }, "x")) - 1;
 for (const room of [0, fallbackBytes + 1_000]) {
   test(`linked rotation keeps the full core with ${room} bytes left for delivery`, async () => {
@@ -2425,14 +2529,7 @@ for (const room of [0, fallbackBytes + 1_000]) {
     expect(pending.mandate).toStartWith(core);
     expect(pending.linkedRotation).toBe(room ? "with-core" : "link-only");
     const file = /^full text: (.+)$/m.exec(prompts[0]!)![1]!;
-    let full = "";
-    let offset: number | null = 0;
-    while (offset !== null) {
-      const page = await readSeatText(project, file, offset);
-      if (!page) throw new Error("unreadable linked rotation");
-      full += page.text;
-      offset = page.nextByteOffset;
-    }
+    const full = await readLinkedText(project, file);
     expect(full).toStartWith(core);
     expect(full).toContain(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)));
     expect(full).toContain(notes);

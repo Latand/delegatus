@@ -729,6 +729,9 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
     whole, so it always shows the registry as it is at delivery. */
 export const ORCHESTRATOR_ROLE_TABLE_HEADING = "## Role table — what a stage runs when you name no runtime";
 
+const ROLE_TABLE_COLUMNS = "| role | engine | model | effort | access | for |";
+const ROLE_TABLE_DIVIDER = "| --- | --- | --- | --- | --- | --- |";
+
 function runtimeLabel(config: RoleConfig): string {
   return `${config.engine}/${config.model}/${config.effort}`;
 }
@@ -784,8 +787,8 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
     "Omitting engine, model and effort runs the role's row, read when the stage starts.",
-    "| role | engine | model | effort | access | for |",
-    "| --- | --- | --- | --- | --- | --- |",
+    ROLE_TABLE_COLUMNS,
+    ROLE_TABLE_DIVIDER,
     ...roles.map(roleTableRow),
     ...projectRowsNote(registry?.projectRows),
     "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.",
@@ -797,14 +800,17 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   ].join("\n");
 }
 
-/** Removes every role table a mandate carries, with the blank line before it. */
+/** Only a generated paragraph owns the heading. A quotation can occur
+    anywhere in the operator's orders, even before a real stale table. */
 function withoutRoleTable(text: string): string {
-  const start = text.indexOf(ORCHESTRATOR_ROLE_TABLE_HEADING);
-  if (start < 0) return text;
-  const end = text.indexOf("\n\n", start);
-  const before = text.slice(0, start).replace(/\n\n$/, "");
-  const after = end < 0 ? "" : text.slice(end);
-  return withoutRoleTable(before ? before + after : after.replace(/^\n\n/, ""));
+  if (!text.includes(ORCHESTRATOR_ROLE_TABLE_HEADING)) return text;
+  return text.split("\n\n").filter(section => {
+    if (!section.startsWith(ORCHESTRATOR_ROLE_TABLE_HEADING + "\n")) return true;
+    const [, intro, columns, divider] = section.split("\n", 4);
+    const table = columns === ROLE_TABLE_COLUMNS && divider === ROLE_TABLE_DIVIDER;
+    const link = intro?.startsWith("full text: ") && columns === "Sandbox read via get_orchestrator(project, seatTextPath).";
+    return !table && !link;
+  }).join("\n\n");
 }
 
 /** What delivery appends, in order, and the text each is recognized by: a

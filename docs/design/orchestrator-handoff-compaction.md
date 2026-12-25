@@ -63,16 +63,22 @@ Rotation tries the whole note up to 2,000 UTF-16 code units. Longer notes
 start with the usual preview and a separate `full text: <path>` line.
 When the message overflows, the composer moves history to a file, halves
 the note preview down to zero characters, then tries file links for the
-task list, predecessor instructions and role table, in that order. The
-seat intent records the exact table or link so a registry edit cannot
-change a pending delivery.
+task list, predecessor instructions and role table, in that order. After
+the first overflow, the full predecessor instructions stay inline until
+their turn. A compact replacement links the complete instructions.
+Delivery replaces generated table sections and preserves quotations of
+the heading in operator orders. The seat intent records the exact table
+or link so a registry edit cannot change a pending delivery.
 
 If even those links and the mandatory delivery directives take too much
 space, one file holds the complete mandate, rules and handoff. The seat
 keeps the core and the link. Its `linkedRotation` field records whether
 the message included the core alongside the link or only the instruction
-to read the file before acting. A `mandate_too_large` refusal names the
-core and measures its excess with launch overhead alone.
+to read the file before acting. If the role scaffold and fallback rules
+would overflow even with the link alone, the file also holds both of
+them. The trusted seat intent selects this format on launch and replay.
+Safety fences stay in the launch message. A `mandate_too_large` refusal
+names the core and measures its excess with launch overhead alone.
 
 Legatus messages use the same file delivery above 1,200 UTF-16 code units or
 1,400 units after JSON quoting. This applies to both the ordinary agenda and
