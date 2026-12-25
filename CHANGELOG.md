@@ -86,9 +86,6 @@ compatibility raises the major version.
   [#5512]).
 - **One slow write no longer blocks agent messages until a restart.** Only the
   calls in progress are refused, and the next one goes through ([#5437]).
-- **A person's message shows who sent it and when,** also after a reload and
-  for a message with only pictures
-  ([#5565](https://github.com/Latand/delegatus/pull/5565)).
 - **Claude Code 2.1.354 takes messages during a turn.** On a version that is
   not verified for this, a message waits for the turn to end ([#5459]).
 - **Messages reach an orchestrator after a service restart** even when it was
@@ -101,9 +98,11 @@ compatibility raises the major version.
   and the refusal shows the command that sets it aside ([#5535]).
 - **A conversation resumes at once when only leftover background processes hold
   it** ([#5523]).
-- **One runaway agent no longer takes the whole machine.** On Linux an agent
-  can start up to 1,024 processes and use up to 75% of the CPUs, and what it
-  leaves running is stopped once it has ended. Both limits can be changed
+- **A runaway agent is held back on Linux with systemd.** Where agents run in
+  their own systemd scopes, each has by default a limit of 1,024 tasks, which
+  counts processes and threads, and a CPU ceiling. What it leaves running is
+  stopped once it has ended. Both limits can be changed or turned off. They do
+  not apply in a container; set limits in the container runtime there
   ([#5246]).
 - **Pipeline stages continue after a restart cut them.** A stage whose
   background task died is resumed, a report it already filed counts, and a
@@ -117,9 +116,18 @@ compatibility raises the major version.
   is allowed and has room ([#5446]).
 - **Codex Cloud and Claude Cloud stages finish more often.** A long remote turn
   is followed to its end, failed reads are tried again, and a result stays when
-  another reply follows it. A Codex Cloud environment counts as ready only
-  after its setup was approved, and an unreadable one no longer stops the
-  search ([#5293], [#5335], [#5340], [#5362], [#5390], [#5438], [#5499]).
+  another reply follows it. An unreadable Codex Cloud environment no longer
+  stops the search for a usable one ([#5293], [#5335], [#5340], [#5438],
+  [#5499]).
+- **A Codex Cloud environment that Delegatus created counts as ready only after
+  its setup was approved.** For an environment you selected, or an existing one
+  that Delegatus adopted, it checks the setup script and Codex Cloud's own
+  ready flag, which does not prove that the setup ran ([#5362]).
+- **Partial work of a failed Cloud stage can be continued.** Commit it in the
+  pipeline's checkout, then have the project's orchestrator publish that commit
+  and, once it is published, retry the stage. The new attempt starts from the
+  commit. The failed result stays failed, and the commit does not count as
+  accepted or reviewed ([#5390]).
 - **The merge queue moves on.** A pull request with a red check, or a closed
   one, gives up its place in the queue ([#5451]).
 - **A conversation search answers while new conversations keep starting.** If
@@ -156,9 +164,6 @@ compatibility raises the major version.
 - **Deployments.** Finished lanes no longer count as work a deployment must
   protect, and the handoff is confirmed as soon as the interrupted agents are
   known ([#5384], [#5409]).
-- **Installed updaters.** CI checks the production build with the updater of the
-  latest release, so a build that an installed Delegatus would refuse fails
-  there first ([#5561]).
 - **Test machine and checkouts.** Stages share one checkout for comparison, and
   queue time is estimated from the machine's measured pace ([#5447], [#5464],
   [#5467]).
@@ -8971,5 +8976,4 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5533]: https://github.com/Latand/delegatus/pull/5533
 [#5535]: https://github.com/Latand/delegatus/pull/5535
 [#5547]: https://github.com/Latand/delegatus/pull/5547
-[#5561]: https://github.com/Latand/delegatus/pull/5561
 [#5567]: https://github.com/Latand/delegatus/pull/5567
