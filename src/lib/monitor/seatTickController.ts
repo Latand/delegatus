@@ -1565,6 +1565,7 @@ const reconcileQuotaPendingRotation = async (project: string, admission?: Pick<i
   (await import("@/lib/orchestrator/seatCommand")).reconcileOrchestratorSeatLaunch(project, undefined, admission);
 const SEAT_QUOTA_CARD = "seat-quota-recovery";
 const SEAT_QUOTA_WAIT = "Seat quota recovery is waiting.";
+const SUCCESSOR_LAUNCH_HOLD = "a successor launch is pending; the wake waits until it settles";
 
 /** Each check owns its deadline. A late source can finish, but its old
  * continuation cannot mutate accounting or enter delivery after this scope. */
@@ -2433,6 +2434,14 @@ async function check(
       console.error("[seat tick] host recovery alarm write deferred", error instanceof Error ? error.name : "unknown");
     });
   };
+  /* A successor receives its mandate while the incumbent still holds the seat
+     (#5490). While that launch is under way the tick sends the incumbent
+     nothing new: the wake stays owed, to the successor or, when the launch
+     fails, to the incumbent. A dead intent carries its error or an older epoch. */
+  const successorLaunching = () => {
+    const { active, pending } = sources.seatFor(canonical);
+    return !!pending && pending.intent.error === null && (!active || pending.seatEpoch > active.seatEpoch);
+  };
   const deliverWake: typeof deliverConversationMessage = async message => {
     const dispatchState = readState(canonical);
     const caller = dispatchCall.getStore();
@@ -2442,6 +2451,9 @@ async function check(
       assertSeatTickWork();
       if (caller && (!dispatchStore || !dispatchStore.dispatchAdmitted(caller.clientMessageId, caller.token)))
         throw new DeliveryAdmissionRefusedError("wake-dispatch-fenced");
+      // After the token fence: a guard replayed once its dispatch returned must
+      // answer for the token, and this check's sources are closed by then.
+      if (successorLaunching()) throw new DeliveryAdmissionRefusedError("successor-launch-pending");
     };
     const admissionGuard = message.admissionGuard;
     const recoveryAuthorityGuard = message.recoveryAuthorityGuard;
@@ -2846,6 +2858,7 @@ async function check(
     },
     mayDispatch: async wake => {
       if (quotaHeld) { admissionDetail = "seat quota recovery retains the original request"; return false; }
+      if (successorLaunching()) { admissionDetail = SUCCESSOR_LAUNCH_HOLD; return false; }
       if (sources.wakeResponse && readState(canonical).wakeResponse && !wake.commit.urgentLegatus) {
         admissionDetail = "delivered wake response remains owed"; return false;
       }
@@ -3022,7 +3035,7 @@ async function check(
       console.error("[seat wakes] sign-in notice deferred", error instanceof Error ? error.name : "unknown");
     }
   }
-  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
+  const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliverWake, dependencies.seatAutoRotation ?? {});
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
   if (responseHeld && !(agendaDecision.verdict.kind === "wake" && agendaDecision.verdict.urgentLegatus)) {
@@ -3194,6 +3207,10 @@ async function check(
     // The prepared wake keeps its key until the holder proves its outcome.
     if (rotated) {
       delivery = { clientMessageId, outcome: "seat-rotated" };
+    } else if (successorLaunching()) {
+      // The same check may have launched it: auto-rotation runs above.
+      delivery = { clientMessageId, outcome: "successor-pending" };
+      fenceDetail = SUCCESSOR_LAUNCH_HOLD;
     } else if (activeDrain()) {
       // Proposal preparation may have awaited the forge while admission closed.
       // No attempt has entered transport; leave its work for the release tick.
@@ -3254,8 +3271,10 @@ async function check(
         if (!accounting) await seatTickMutation("writeState", () => writeState(input.project, state));
         // Preparation is durable before transport, and seat authority is re-read afterward.
         const authority = sources.seatFor(input.project).active;
-        if (!authority || authority.seatEpoch !== wake.seatEpoch || authority.conversationId !== wake.conversationId) {
-          delivery = { clientMessageId, outcome: "seat-rotated" };
+        const launching = successorLaunching();
+        if (launching || !authority || authority.seatEpoch !== wake.seatEpoch || authority.conversationId !== wake.conversationId) {
+          delivery = { clientMessageId, outcome: launching ? "successor-pending" : "seat-rotated" };
+          if (launching) fenceDetail = SUCCESSOR_LAUNCH_HOLD;
           // This invocation has not entered transport, so non-delivery is proven.
           if (accounting) {
             await seatTickMutation("cancelUndispatched", () => accounting.cancelUndispatched(wake));

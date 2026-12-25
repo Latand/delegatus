@@ -2385,3 +2385,84 @@ test("the final wake admission rechecks engine denial after asynchronous prepara
     if (deny) expect(result?.delivery?.outcome).toBe("seat-mcp-unavailable");
   }
 });
+
+/* #5490: a successor receives its mandate while the incumbent is still the
+   designated seat, and the tick compared only the active seat before sending. */
+const successorIntent = (seatEpoch: number, error: string | null = null) =>
+  ({ project: PROJECT, seatEpoch, intent: { clientRequestId: "successor_fixture", mode: "spawn", error } }) as never;
+function launchRig(over: Parameters<typeof harness>[0] = {}) {
+  let pending: ReturnType<typeof successorIntent> | null = null;
+  const incumbent = { conversationId: CONVERSATION, seatEpoch: 7, path: "/srv/seat.jsonl", intent: { clientRequestId: "seat_fixture" } };
+  const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, seat: incumbent, ...over });
+  rig.deps.sources!.seatFor = () => ({ active: rig.seat as never, pending, history: [] });
+  return { rig, launch: (seatEpoch = 8, error: string | null = null) => { pending = successorIntent(seatEpoch, error); }, end: () => { pending = null; } };
+}
+
+test("the check that launches a successor sends the incumbent no wake, and a failed launch leaves the wake owed", async () => {
+  const actor = { kind: "gateway", conversationId: null, project: null, seatEpoch: null } as const;
+  const { rig, launch, end } = launchRig({ settings: { ...defaultSeatTickSettings(PROJECT),
+    autoRotate: { enabled: true, thresholdPercent: 50, updatedAt: new Date(NOW).toISOString(), setBy: actor, why: null } } });
+  let launches = 0;
+  rig.deps.sources!.seatContextUsage = () => ({ engine: "claude", model: "opus", tokens: 610_000, windowTokens: 1_000_000, estimated: false });
+  rig.deps.seatAutoRotation = { rotate: (async () => {
+    if (!launches++) { launch(); return { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending" } }; }
+    return { status: 409, body: { ok: false, error: "fixture launch failed" } };
+  }) as never };
+  const first = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(launches).toBe(1);
+  expect(rig.sent).toEqual([]);
+  expect(first?.delivery?.outcome).toBe("successor-pending");
+  expect(rig.written.at(-1)).toMatchObject({ outstandingWake: null, lastWakeAt: OVERDUE.lastWakeAt });
+  // The launch dies and leaves the slot. The held attempt replays its key, fails, and the incumbent is woken after all.
+  end();
+  const second = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(launches).toBe(2);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]).toMatchObject({ conversationId: CONVERSATION });
+  expect(second?.delivery?.outcome).toBe("delivered");
+});
+
+test("a successor launched while the wake is being prepared cancels the send", async () => {
+  const { rig, launch } = launchRig();
+  rig.deps.sources!.wakeResponseStart = async () => { launch(); return undefined; };
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toEqual([]);
+  expect(record?.delivery?.outcome).toBe("successor-pending");
+  expect(rig.written.at(-1)?.outstandingWake ?? null).toBeNull();
+});
+
+test("a successor launched while the transport admits the wake stops it there", async () => {
+  const { rig, launch } = launchRig();
+  rig.deps.ownsTraffic = () => { launch(); return true; };
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toEqual([]);
+  expect(record?.detail).toContain("successor-launch-pending");
+});
+
+test.each([["a failed launch's intent", 8, "launch failed"], ["an intent older than the seat", 6, null]] as const)("%s holds no wake", async (_name, epoch, error) => {
+  const { rig, launch } = launchRig();
+  launch(epoch, error);
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+});
+
+test("a refused wake is not re-dispatched while a successor launches, and goes out under its key once that launch fails", async () => {
+  const fixture = childFixture("successor-launch-redispatch");
+  setAgentRegistryForTests(fixture.registry);
+  fixture.spawn({ title: "owed worker", turn: "terminal" });
+  fixture.seed();
+  await runSeatTickCheck(fixture.project, childRig(fixture, { realWakeState: true, deliverWith: refuseBeforeReservation(503) }).deps);
+  const held = fixture.row().outstandingWake!;
+  expect(held).toMatchObject({ operationId: null, dispatch: { state: "refused" } });
+
+  const launching = childRig(fixture, { realWakeState: true, now: fixture.now + 5 * MINUTE });
+  launching.deps.sources!.seatFor = () => ({ active: fixture.seat as never, pending: successorIntent(fixture.seat.seatEpoch + 1), history: [] });
+  await runSeatTickCheck(fixture.project, launching.deps);
+  expect(launching.sent).toEqual([]);
+  expect(fixture.row().outstandingWake?.clientMessageId).toBe(held.clientMessageId);
+
+  const failed = childRig(fixture, { realWakeState: true, now: fixture.now + 10 * MINUTE });
+  await runSeatTickCheck(fixture.project, failed.deps);
+  expect(failed.sent).toHaveLength(1);
+  expect(failed.sent[0]).toMatchObject({ clientMessageId: held.clientMessageId });
+});

@@ -405,6 +405,11 @@ export const AUTO_ROTATE_NUDGE_AFTER_MS = 15 * 60_000;
 /** Below a compaction point Claude is known to use, the rotation trigger sits at
     this share of it, so a seat between ticks still rotates before Claude compacts. */
 export const AUTO_ROTATE_COMPACTION_MARGIN = 0.9;
+/** A seat worked when its context grew by this share of its trigger since it
+    started. A successor that starts just under the trigger does not (#5490). */
+export const AUTO_ROTATE_WORK_SHARE = 0.5;
+/** Automatic replacements in a row of seats that did not work, before the next one waits for work. */
+export const AUTO_ROTATE_IDLE_REPLACEMENTS = 3;
 
 export function seatTurnProgressing(seat: SeatTickSeatInput): boolean {
   if (seat.turn !== "busy") return false;

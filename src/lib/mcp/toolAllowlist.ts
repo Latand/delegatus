@@ -32,6 +32,10 @@ import type { McpToolArgs, McpToolName } from "./server";
  *  - REPORTER WRITES. An issue reporter reads evidence and stores a scrubbed
  *    issue preview; every agent may also propose voice tools without executing them.
  *
+ *  - REPLACED SEATS. A seat whose revocation is recorded changes nothing: it
+ *    reads, hands off to its successor and may repeat the rotation that
+ *    replaced it (#5490, #1509).
+ *
  * The exact-SHA deploy contract, idempotency keys, typed-target validation,
  * receipts and redaction are all enforced in their own layers and are
  * untouched by this policy.
@@ -75,7 +79,8 @@ export type McpCallerIdentity =
 
 export type McpToolVerdict =
   | { allowed: true }
-  | { allowed: false; code: "tool_not_permitted" | "maintainer_tool_refused" | "issue_reporter_write_refused" | "curator_write_refused"; error: string };
+  | { allowed: false; code: "tool_not_permitted" | "maintainer_tool_refused" | "issue_reporter_write_refused" | "curator_write_refused" | "orchestrator_seat_revoked"; error: string; retryable?: false }
+  | { allowed: false; code: "orchestrator_seat_authority_unavailable"; error: string; retryable: true };
 
 const ALLOWED: McpToolVerdict = { allowed: true };
 
@@ -309,6 +314,33 @@ export function permitCuratorTool(tool: McpToolName, args: McpToolArgs): McpTool
   const fields = MUTATING_TOOL_READ_FIELDS[tool];
   if (fields && !fields.some(field => args[field] !== undefined)) return ALLOWED;
   return { allowed: false, code: "curator_write_refused", error: `A curator changes memory only through curate_rules; ${tool} would change something else.` };
+}
+
+/* The fields that only select what these settings tools answer with. */
+const SETTINGS_READ_KEYS: ReadonlySet<string> = new Set(["clientRequestId", "project", "repository", "verbose", "full", "compact", "detail", "includeHints"]);
+const SETTINGS_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["seat_tick_settings", "role_presets", "auto_updates"]);
+/* The tools whose `recoveryOnly` call only looks up an earlier dispatch. */
+const RECOVERY_LOOKUP_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["send_message", "send_message_to_orchestrator", "spawn_agent"]);
+
+/** What a seat whose revocation is recorded keeps (#5490): the calls that change
+    no board, which are reads, lookups of what it already sent, its lessons and a
+    stage report. They need no seat record, so an unreadable one stops none of
+    them. The handoff to its successor is decided by the caller, which knows who
+    that is. Every other mutating call, a new one included, is a write. */
+export function revokedSeatMayCall(tool: McpToolName, args: McpToolArgs): boolean {
+  if (tool === "leave_lesson" || tool === "stage_report" || tool === "agent_activity" || tool === "lifecycle_events") return true;
+  // The pipeline bindings refuse a revoked seat themselves, and stay closed when its record cannot be read.
+  if (tool === "create_pipeline" || tool === "pipeline_action" || tool === "pipeline_checks") return true;
+  if (voiceToolsProposalOrRead(tool, args)) return true;
+  if (args.recoveryOnly === true && RECOVERY_LOOKUP_TOOLS.has(tool)) return true;
+  if ((tool === "claude_cloud_task" || tool === "codex_cloud_environment" || tool === "recorded_check" || tool === "curate_rules") && args.action === "read") return true;
+  if (tool === "account_project_binding" && (args.action === undefined || args.action === "list")) return true;
+  if (tool === "relay_clones" && (args.action === "list" || args.action === "status")) return true;
+  if (tool === "issue_report" && (args.action === "hints" || args.action === "show")) return true;
+  if (tool === "backfill_worktree_projects" && args.dryRun !== false) return true;
+  return SETTINGS_TOOLS.has(tool) && Object.keys(args).every(key => SETTINGS_READ_KEYS.has(key)
+    // Selects the local problem report a wake named; the note is written by other fields.
+    || tool === "seat_tick_settings" && key === "problemId");
 }
 
 /** The operator permits every agent to propose; execution still needs their click. */

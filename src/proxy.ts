@@ -6,6 +6,7 @@ import { isNativeFormMediaRead, isOAuthEndpoint, isTeamAuthPage, teamGate, teamP
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
 import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
+import { seatMutationRefusal } from "@/lib/orchestrator/seatMutationGate";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
 import { isAlertRouteRequest } from "@/lib/telegram/bot/alertRoute";
 import { DIAGRAM_FRAME_BASE } from "@/diagram-frame/protocol";
@@ -110,6 +111,9 @@ export function proxy(request: NextRequest): NextResponse {
   if (isPeerRoute(request.nextUrl.pathname) || isAlertRouteRequest(request)) return handoffBlock(request) ?? NextResponse.next();
   const gated = teamGate(request, { bearerAuthenticated: perimeter.bearer });
   if (gated) return gated;
+  // A replaced orchestrator changes nothing, on any API route (#5490).
+  const replaced = seatMutationRefusal(request, request.nextUrl.pathname);
+  if (replaced) return replaced;
   const held = handoffBlock(request);
   if (held) return held;
   const response = NextResponse.next();

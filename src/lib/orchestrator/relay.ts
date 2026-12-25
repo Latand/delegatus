@@ -19,6 +19,7 @@ import { productionManagerAuthoritySources } from "./managerAuthoritySources";
 import { linkedSeatRelayMessageText, relayMessageText } from "./relayText";
 import { canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor } from "./seats";
 import { nativeRelayConversation } from "./nativeRelayHandoff";
+import { formerSeatHandoff, registryIdentities } from "./seatAuthority";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 /** Why a relay was refused under the stable `orchestrator_relay_refused` code.
@@ -34,7 +35,8 @@ export type OrchestratorRelayRefusalReason =
   | "sender_seat_without_project"
   /** Between admission and delivery the request resolved to another caller. */
   | "caller_changed"
-  /** Between admission and delivery the sender stopped being a designated seat. */
+  /** Between admission and delivery the sender stopped being the seat, or the
+      replaced seat of this project, it was admitted as. */
   | "sender_seat_revoked"
   /** Between admission and delivery the sender's seat moved to another project. */
   | "sender_project_changed"
@@ -115,15 +117,23 @@ export function admitOrchestratorRelay(
   const requester = handoff?.requester === true;
   if ((requester && !relayPayload) || (expectedRequesterRequestId !== undefined && expectedRequesterRequestId !== relayPayload?.requesterRequestId))
     return relayRefused("sender_not_authorized", "the trusted requester relay turn is no longer authorized");
-  const seat = conversationId && !requester
+  const designated = conversationId && !requester
     ? authorizedManagerSeats(productionManagerAuthoritySources()).find((candidate) => candidate.conversationId === conversationId)
     : null;
-  const gateway = conversationId && !seat && !requester ? deputyAskerOf(request) : null;
-  const owner = !seat && !gateway?.ok ? relayPayload : null;
+  const gateway = conversationId && !designated && !requester ? deputyAskerOf(request) : null;
+  const owner = !designated && !gateway?.ok ? relayPayload : null;
   const operator = !conversationId && (inProcessPerson || operatorBrowserRequest(request));
+  /* A replaced seat still hands off to the one that holds its own project now
+     (#5490). It holds no authority there: it is a sender, to one recipient. */
+  let former: AuthorizedManagerSeat | null = null;
+  if (conversationId && !designated && !gateway?.ok && !owner && !requester) {
+    try { former = formerSeatHandoff(conversationId, project, registryIdentities); }
+    catch { return relayRefused("authority_unreadable", "the relay sender's seat could not be read; retry the same request"); }
+  }
+  const seat = designated ?? former;
   if ((!seat && !gateway?.ok && !owner && !operator) || (seat && !seat.project)) {
     return relayRefused(seat ? "sender_seat_without_project" : "sender_not_authorized",
-      "only a designated orchestrator seat, the voice gateway, a verified owner relay or the operator may send to an orchestrator");
+      "only a designated orchestrator seat, a replaced seat writing to its successor, the voice gateway, a verified owner relay or the operator may send to an orchestrator");
   }
   const forward = owner ? handoff?.forward : undefined;
   if (forward && (canonicalOrchestratorProject(forward.project) !== canonicalOrchestratorProject(project) || !forward.messages.length))
@@ -170,7 +180,8 @@ export function admitOrchestratorRelay(
     try {
       if (caller !== conversationId) return "caller_changed";
       if (hasRequesterRelayCustody(conversationId!)) return "sender_not_authorized";
-      const current = authorizedManagerSeats(productionManagerAuthoritySources()).find(candidate => candidate.conversationId === conversationId);
+      const current = former ? formerSeatHandoff(conversationId, project, registryIdentities)
+        : authorizedManagerSeats(productionManagerAuthoritySources()).find(candidate => candidate.conversationId === conversationId);
       if (!current) return "sender_seat_revoked";
       if (current.project !== seat.project) return "sender_project_changed";
       if (orchestratorSeatFor(seat.project!).active?.seatEpoch !== epoch) return "sender_seat_rotated";

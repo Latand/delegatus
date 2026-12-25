@@ -3172,7 +3172,7 @@ export function createMcpToolService(
       if (!requestId || !scope) return null;
       const permit = () => policy?.permit(tool, effective);
       const verdict = permit();
-      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, false);
+      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, verdict.retryable === true);
       let record: McpReceiptRecord | null;
       try { record = await receipts.lookup(receiptKey(tool, requestId, scope)); }
       catch { return failure(tool, requestId, "receipt_unavailable", "the caller's receipt could not be read", true, false, { check: "receipt-store" }); }
@@ -3338,7 +3338,7 @@ export function createMcpToolService(
         const responseRequestId = recordedRead || liveHistory ? requestId : null;
         if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
-        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
+        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
         try {
           await measure("caller", async () => bindings[typedTool].authorizeReceipt?.(effectiveArgs));
           context.boardRead?.assert();
@@ -3361,13 +3361,31 @@ export function createMcpToolService(
       const recoveryStore = recoverable && supportsMcpRecovery(receipts) ? receipts : null;
       if (recoverable && !recoveryStore) throw new Error(`MCP receipt store cannot recover ${typedTool}`);
 
+      /* A replaced seat may have lost the answer to its own rotation, and the
+         seat record names that rotation only until the next one (#5490). The
+         answer this caller was given under this key, for these arguments, is
+         read back; nothing is claimed or dispatched, and any other receipt
+         answers with the refusal alone. */
+      const finishedRotationReceipt = async (): Promise<McpToolResult | null> => {
+        const lookup = (receipts as Partial<McpRecoveryReceiptStore>).lookup;
+        if (!lookup || receiptIdentity === undefined) return null;
+        try {
+          const digest = callerBoundDigest(requestDigest(typedTool, binding.canonicalizeReceiptArgs?.(effectiveArgs) ?? effectiveArgs), receiptIdentity);
+          const record = await lookup.call(receipts, receiptKey(typedTool, requestId, null));
+          return record?.digest === digest && record.result?.ok && !rotationOutcomeOpen(effectiveArgs, record.result)
+            && runWithMcpCallerResolution(() => binding.receiptIdentity?.()) === receiptIdentity ? { ...record.result, replayed: true } : null;
+        } catch { return null; }
+      };
+
       /* Refused before the receipt is claimed, on purpose. A refusal is a
          property of who is calling, not of the operation, so it must not burn the
          clientRequestId — the same call becomes legitimate the moment the operator
          grants the tool, and a spent receipt would answer it with a stale no. */
       const verdict = permit();
       if (verdict && !verdict.allowed) {
-        return finish(failure(typedTool, requestId, verdict.code, verdict.error, false), "failure");
+        const recorded = verdict.code === "orchestrator_seat_revoked" && typedTool === "rotate_orchestrator" ? await finishedRotationReceipt() : null;
+        return recorded ? finish(recorded, "replay")
+          : finish(failure(typedTool, requestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
       }
       let receiptTarget: McpReceiptAccess | undefined;
       // Identity is pinned to this invocation and rechecked at claim admission.
@@ -5699,6 +5717,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema.optional(),
     project: z.string().min(1).describe("Project key, display name or repository name whose designated orchestrator to report on. Case and surrounding whitespace are ignored; lookup never waits for a completed catalog scan."),
     full: z.boolean().optional().describe("Compact by default: the seat without its mandate and role table, and counts for intentHistory and lineage. true returns every record whole."),
+    designation: z.string().trim().min(1).max(128).optional().describe("The request key a rotation handoff names. The answer adds designation.state: committed, pending with recheckAfterSeconds and giveUpAt, late, abandoned with its reason, or unknown while the seat record cannot be read."),
   }).passthrough(),
   create_orchestrator: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -5775,7 +5794,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("Automatic releases: off until enabled, 30 visible changes, 12-hour gap, six-hour production soak and screenshots every time. why is required from agents. requestNow skips amount/gap but keeps every blocker; hold names an incident, null clears it. Only the project seat or operator may turn askBeforePublish off, quoting the operator request. Read release status here."),
     problemId: z.string().trim().min(1).max(128).optional().describe("Read the full local problem report named by a wake, including after delivery. Undo or replacement returns null for the old identity."),
     autoRotate: z.object({ enabled: z.boolean().optional(), thresholdPercent: z.union([z.number(), z.string(), z.null()]).optional(), maxAgeHours: z.union([z.number(), z.string(), z.null()]).optional(), why: z.string().nullable().optional() }).optional()
-      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90 (default 50; null restores it); once Claude has compacted a seat on its own, the seat rotates and the trigger moves under that compaction point. maxAgeHours rotates a seat conversation older than that, 0–168 (default 6; 0 off; null restores it). Every non-gateway change requires why, naming the request."),
+      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90 (default 50; null restores it); once Claude has compacted a seat on its own, the seat rotates and the trigger moves under that compaction point, until a seat of the same model is measured past it without compacting. maxAgeHours rotates a seat conversation older than that, 0–168 (default 6; 0 off; null restores it). Every non-gateway change requires why, naming the request."),
     curation: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional() }).optional()
       .describe("Role memory curator: independent per-project timer, enabled by default, minimum gap 1–168 hours, default 6; null restores 6. Every trigger respects this gap. Needs no reason."),
     maintenance: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional(), window: z.object({ timeZone: z.string(), weekdays: z.array(z.number()), startHour: z.number(), endHour: z.number() }).nullable().optional() }).optional()

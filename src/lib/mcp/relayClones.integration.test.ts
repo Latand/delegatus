@@ -649,7 +649,7 @@ test.each(["http", "stdio"] as const)("SDK %s enforces live seats, open request 
       ok: false, code: "clone_daily_limit", details: { retryAfterSeconds: 120 },
     });
     f.replaceSeat();
-    expect(await seat(create)).toMatchObject({ ok: false, code: "relay_clones_refused" });
+    expect(await seat(create)).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
     f.designateWorkspaceSeat();
     const scoped = await fetch(new URL(COLLECTION, f.viewer.url), {
       method: "POST", headers: { ...headers, [VIEWER_SPAWN_CAPABILITY_HEADER]: f.workspaceSeat.capability }, body: "{}",

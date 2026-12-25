@@ -2103,7 +2103,7 @@ async function seatIncumbent(mandate: string, clientRequestId: string): Promise<
 
 /* Keep a minimal nonempty digest and drop oversized digests within the
    delivered envelope. The default mandate's own text also consumes room. */
-test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: false }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
+test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 400, dropped: false }, { historyBytes: 900, dropped: true }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
   await seatIncumbent(stackedMandate(ORCHESTRATOR_SYSTEM_PROMPT, 1), "req_00002301");
   const prompts: string[] = [];
   const { deps } = dependencies({
@@ -2117,9 +2117,13 @@ test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: fa
 
   expect(rotated.status).toBe(200);
   expect((rotated.body.handoff as { historyDropped?: boolean }).historyDropped).toBe(dropped);
-  if (dropped) expect(historySection(prompts[0]!)).toBe("");
-  else expect(historySection(prompts[0]!)).toContain("d".repeat(historyBytes));
+  if (dropped) {
+    expect(historySection(prompts[0]!)).toBe("");
+    expect(await readHandoffFiles("proj-a", prompts[0]!)).toContain("d".repeat(historyBytes));
+  } else expect(historySection(prompts[0]!)).toContain("d".repeat(historyBytes));
   expect(prompts[0]).toContain(`"conversationId":"${NEW_ID}"`);
+  // #5490: the pending designation takes the room the 900-byte history had inline.
+  expect(prompts[0]).toContain('"designation":"req_00002302"');
   expect(launchBytes(prompts[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
 });
 
@@ -2265,6 +2269,56 @@ test("AC3: a failed summarizer falls back to the latest two handoffs, verbatim a
   expect(Buffer.byteLength(historySection(prompt), "utf8"))
     .toBeLessThanOrEqual(HISTORY_BUDGET_BYTES + Buffer.byteLength(`${HISTORY_HEADING}\n`, "utf8"));
   expect(rotated.body.handoff).toMatchObject({ history: "fallback", reason: "timeout", historyDropped: false });
+});
+
+/* #5490: each successor is told to ask about its own request. That request is
+   over for the next one, which would be told `abandoned` and end its turn. */
+test.each([
+  ["the default mandate", undefined, undefined],
+  ["the stored mandate posted back", "own the board", undefined],
+  ["a mandate that only fits as a link", "c".repeat(MAX_STRUCTURED_TEXT_BYTES), "link-only"],
+] as const)("rotations in a row with a failing summarizer quote no earlier pending designation: %s", async (_name, core, mode) => {
+  const project = "proj-a";
+  await seatIncumbent("own the board", "req_wait_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(900 + recorded.spawns.length), path: "/tmp/successor.jsonl" } };
+    },
+    summarizeHandoffs: async request => {
+      recorded.digests.push(request);
+      return { kind: "fallback", reason: "timeout" };
+    },
+  });
+  const rotate = async (clientRequestId: string, mandate: string | undefined, handoffNotes: string) => {
+    const rotated = await executeOrchestratorRotation({ project, clientRequestId, handoffNotes, ...(mandate ? { mandate } : {}) }, deps);
+    expect(rotated.status).toBe(200);
+    const prompt = String(recorded.spawns.at(-1)!.prompt);
+    const files = await readHandoffFiles(project, prompt);
+    // Its own request, once, inline.
+    expect(prompt.split(`"designation":"${clientRequestId}"`)).toHaveLength(2);
+    expect(prompt.split("Your designation is pending")).toHaveLength(2);
+    expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+    return { mandate: orchestratorSeatFor(project).active!.mandate, everything: [prompt, ...files].join("\n"), files };
+  };
+  const first = await rotate("req_wait_first", core, "Lane 7 waits for review.");
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe(mode);
+  const second = await rotate("req_wait_second", core && first.mandate, "Lane 8 is merged.");
+  const third = await rotate("req_wait_third", core && second.mandate, "Lane 9 is parked.");
+
+  // Whatever the earlier handoff said besides is quoted word for word.
+  const end = mode ? "Read the complete mandate, rules and handoff before acting." : "Lane 7 waits for review.";
+  const [, designation, rest] = new RegExp(`^([^\\n]+)\\n\\n([^]*${end})`).exec(first.mandate.split(`${HANDOFF_HEADING}\n\n`)[1]!)!;
+  expect(designation).toStartWith("Your designation is pending");
+  expect(second.everything).toMatch(/- Earlier handoff\n|### Earlier handoff\n/);
+  expect(second.everything).toContain(rest!);
+  expect(second.everything).not.toContain("req_wait_first");
+  for (const spent of ["req_wait_first", "req_wait_second"]) expect(third.everything).not.toContain(spent);
+  // Nor does the summarizer get to repeat it.
+  expect(recorded.digests).toHaveLength(2);
+  expect(JSON.stringify(recorded.digests)).not.toContain("designation is pending");
+  // The file an earlier link still opens is no way back to the spent request either.
+  expect([...first.files, ...second.files].join("\n")).not.toContain("req_wait_");
 });
 
 test("AC3: a throwing summarizer never blocks the rotation", async () => {
@@ -2464,6 +2518,7 @@ test.each([
   expect(orchestratorSeatFor(project).pending?.linkedRotation).toBe("file");
   expect(Buffer.byteLength(launches[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
   expect(launches[0]).toStartWith(fences);
+  expect(launches[0]).toContain('"designation":"req_scaffold_rotate"');
   const file = /^full text: (.+)$/m.exec(launches[0]!)![1]!;
   const full = await readLinkedText(project, file);
   expect(full).toContain(rules);
@@ -2489,12 +2544,15 @@ test("rotation with long notes and a full digest retains the complete readable p
     summarizeHandoffs: async () => ({ kind: "digest", text: history }),
   });
   expect((await executeOrchestratorRotation({ project, clientRequestId: "req_header_reference" }, deps)).status).toBe(200);
-  const header = prompts[0]!.split(HANDOFF_HEADING)[1]!.split(HANDOFF_BOARD_REPORT_POINTER)[0]!.trim()
-    .replaceAll(NEW_ID, successorId(85));
+  // The pending designation opens the handoff and names its own request, so only the rest may move to a file.
+  const [designation, ...instructions] = prompts[0]!.split(HANDOFF_HEADING)[1]!.split(HANDOFF_BOARD_REPORT_POINTER)[0]!.trim().split("\n\n");
+  expect(designation).toContain('"designation":"req_header_reference"');
+  const header = instructions.join("\n\n").replaceAll(NEW_ID, successorId(85));
   expect(header).toContain(successorId(85));
   const result = await executeOrchestratorRotation({ project, clientRequestId: "req_header_overflow", handoffNotes: notes }, deps);
   expect(result.status).toBe(200);
   expect(launchBytes(prompts[1]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  expect(prompts[1]).toContain('"designation":"req_header_overflow"');
   const files = await readHandoffFiles(project, prompts[1]!);
   expect(files).toContain(notes);
   expect(files).toContain(history);
@@ -2554,7 +2612,8 @@ test("link-only rotation preserves an inline role-table quotation through paged 
 });
 
 const fallbackBytes = Buffer.byteLength(roleSpawnPrompt({ role: "orchestrator", scaffold: "" }, "x")) - 1;
-for (const room of [0, fallbackBytes + 1_000]) {
+// Besides the link, the core travels with the pending designation (#5490).
+for (const room of [0, fallbackBytes + 1_400]) {
   test(`linked rotation keeps the full core with ${room} bytes left for delivery`, async () => {
     const project = "proj-a";
     await seatIncumbent("own the board", "req_core_seed");
@@ -2573,6 +2632,7 @@ for (const room of [0, fallbackBytes + 1_000]) {
     const pending = orchestratorSeatFor(project).pending!;
     expect(pending.mandate).toStartWith(core);
     expect(pending.linkedRotation).toBe(room ? "with-core" : "link-only");
+    expect(prompts[0]).toContain('"designation":"req_core_rotation"');
     const file = /^full text: (.+)$/m.exec(prompts[0]!)![1]!;
     const full = await readLinkedText(project, file);
     expect(full).toStartWith(core);
@@ -2609,8 +2669,8 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
        reserve left over is enough for a TRIMMED handoff and not enough for the
        history, which is the band this case has to land in; the assertions
        below fail loudly in either direction if it does not. */
-    // Include the new history pointer and reserve in the preview band.
-    mandate: stackedMandate("c".repeat(trimBandCoreBytes(1_950)), 2),
+    // Include the history pointer, the pending designation and the reserve in the preview band.
+    mandate: stackedMandate("c".repeat(trimBandCoreBytes(2_250)), 2),
     handoffNotes: "n".repeat(2_000),
   }, deps);
 
@@ -2642,6 +2702,35 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
   const { active, pending } = orchestratorSeatFor("proj-a");
   expect(pending).toBeNull();
   expect(active?.conversationId).toBe(seatedBefore);
+});
+
+/* One byte past the envelope, the first part that is longer than its link moves
+   to a file. What the successor may do before it commits stays (#5490). */
+test.each([["a whole note", "n".repeat(900)], ["no note", undefined]] as const)("a rotation one byte short of its full handoff with %s links a part and keeps the pending designation inline", async (_name, handoffNotes) => {
+  await seatIncumbent("own the board", "req_header_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(300 + recorded.spawns.length), path: "/tmp/successor.jsonl" } };
+    },
+  });
+  // Every id here has one length, so only the core moves the size.
+  const rotate = (clientRequestId: string, core: number) =>
+    executeOrchestratorRotation({ project: "proj-a", clientRequestId, mandate: "c".repeat(core), ...(handoffNotes ? { handoffNotes } : {}) }, deps);
+  expect((await rotate("req_header_one", 1_000)).status).toBe(200);
+  const room = MAX_STRUCTURED_TEXT_BYTES - launchBytes(String(recorded.spawns[0]!.prompt));
+  expect((await rotate("req_header_two", 1_000 + room)).status).toBe(200);
+  expect(launchBytes(String(recorded.spawns[1]!.prompt))).toBe(MAX_STRUCTURED_TEXT_BYTES);
+
+  const short = await rotate("req_header_six", 1_001 + room);
+  expect(short.status).toBe(200);
+  const prompt = String(recorded.spawns[2]!.prompt);
+  expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  const files = await readHandoffFiles("proj-a", prompt);
+  expect(files).toHaveLength(1);
+  if (handoffNotes) expect(files).toEqual([handoffNotes]);
+  else expect(files[0]).toContain("You are replacing orchestrator conversation");
+  expect(prompt).toContain('"designation":"req_header_six"');
 });
 
 test("AC5: a designation whose delivery fails is terminal and the next rotation clears it", async () => {
