@@ -2912,6 +2912,10 @@ if (OVERVIEW_SCOPE) {
     task("t-mesh-quiet", "done", "Write the migration notes", "", 6 * 60 * MIN, [meshQuiet!], { project: MESH }),
   );
 }
+/* `&done=idle`: nobody works on a Done card, so the Overview empties that column while the others hold work. */
+if (OVERVIEW_SCOPE && new URLSearchParams(location.search).get("done") === "idle") {
+  tasks.find((entry) => entry.id === "t-attach")!.status = "assigned";
+}
 if (ICONS) {
   const stored: Record<string, string> = {
     "t-upload": "cloud-upload", "t-disk": "hard-drive", "t-auth": "key-round", "t-interrupt": "hand",

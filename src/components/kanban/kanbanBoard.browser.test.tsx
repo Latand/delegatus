@@ -14076,6 +14076,55 @@ describe("#1820 the Overview is the project board over every project", () => {
     fs.writeFileSync(path.join(EVIDENCE, "overview.json"), `${JSON.stringify({ frames, failures }, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
   }, 900_000);
+
+  browserTest("#1820: an empty desktop column names itself while agents work in other columns", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(OUT);
+    const browser: Browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) {
+        for (const theme of ["light", "dark"] as const) {
+          const label = `desktop-1440-empty-column-${lang}-${theme}`;
+          const opened = await openFixture(browser, `${server.base}?scenario=issue1820&done=idle`, { width: 1440, height: 900 }, theme, lang);
+          try {
+            await opened.page.waitForSelector('section.column[data-status="done"] .empty', { timeout: 30_000 });
+            await opened.page.waitForTimeout(700);
+            /* Done stands past the board's right edge at this width: scroll to it, as a person does. */
+            await opened.page.locator('section.column[data-status="done"]').evaluate((column) => column.scrollIntoView({ inline: "end", block: "nearest" }));
+            await opened.page.waitForTimeout(400);
+            const measured = await opened.page.evaluate(() => {
+              const empty = document.querySelector<HTMLElement>('section.column[data-status="done"] .empty')!;
+              const column = empty.closest("section.column")!.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(empty);
+              const lines = [...range.getClientRects()];
+              return {
+                title: empty.querySelector("strong")?.textContent ?? "",
+                body: empty.querySelector("span")?.textContent ?? "",
+                cardsElsewhere: document.querySelectorAll('section.column:not([data-status="done"]) .card').length,
+                cardsHere: document.querySelectorAll('section.column[data-status="done"] .card').length,
+                cut: lines.length === 0 || lines.some((line) => line.left < column.left || line.right > column.right || line.right > innerWidth || line.bottom > innerHeight),
+              };
+            });
+            await opened.page.screenshot({ path: path.join(OUT, `issue-1820-${label}.png`) });
+            const title = translate(lang, "mobile2.overview.emptyColumn", { column: translate(lang, "kanban.status.done") });
+            if (measured.title !== title) failures.push(`${label}: the empty column reads ${JSON.stringify(measured.title)}`);
+            if (measured.body !== translate(lang, "overview.noneWorkingHint")) failures.push(`${label}: the empty column's hint reads ${JSON.stringify(measured.body)}`);
+            if (measured.cardsHere || !measured.cardsElsewhere) failures.push(`${label}: ${measured.cardsHere} card(s) in Done, ${measured.cardsElsewhere} elsewhere`);
+            if (measured.cut) failures.push(`${label}: the sentence is cut`);
+            if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
+          } finally {
+            await opened.context.close();
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 300_000);
 });
 
 describe("#1796 per-model limits", () => {

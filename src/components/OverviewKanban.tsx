@@ -184,6 +184,7 @@ export function OverviewKanban({ projects, displayNames, files, tasks, flows, pi
     <KanbanBoard
       project={OVERVIEW}
       overview={scope}
+      emptyCopy={emptyCopy}
       groups={groups}
       manual={NO_FILES}
       files={files}
