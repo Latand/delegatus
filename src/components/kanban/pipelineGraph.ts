@@ -1,9 +1,11 @@
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
+import { attemptConversation } from "@/components/pipelines/pipelineModel";
+import { cloudTurnRunning } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineEdgeKind, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { edgeRoundsUsed } from "@/lib/pipelines/failEdgeBudget";
 import { LIVE_ATTEMPT_STATES, latestAttempt, pipelineCursorActive, stageAttempts, stageChipState, type StageChipState } from "@/lib/pipelines/stageChip";
 
-import type { GlyphMotion, GlyphTier } from "./modelGlyph";
+import { glyphTier, type GlyphMotion, type GlyphTier } from "./modelGlyph";
 
 /**
  * The stage graph a kanban card draws for its pipeline (#1695 K5a), ported from
@@ -122,6 +124,11 @@ function workingTier(attempt: PipelineStageAttempt | null, working: WorkingConve
   return (attempt.agentPath ? working.get(attempt.agentPath) : undefined) ?? (attempt.conversationId ? working.get(attempt.conversationId) : undefined);
 }
 
+function cloudTier(pipeline: Pipeline, attempt: PipelineStageAttempt | null): GlyphTier | undefined {
+  if (!attempt?.cloud?.taskId || attempt.agentPath || attempt.conversationId || !cloudTurnRunning(pipeline, attempt)) return undefined;
+  return glyphTier(attempt.effectiveRole.engine, attempt.effectiveRole.serviceTier);
+}
+
 /**
  * How a stage's model glyph moves (docs/design/model-icon-motion-brief.md).
  * It moves only while the stage's agent works: the stage runs or reviews, the
@@ -137,7 +144,8 @@ function workingTier(attempt: PipelineStageAttempt | null, working: WorkingConve
  */
 export function stageGlyphMotion(pipeline: Pipeline, state: StageChipState, attempt: PipelineStageAttempt | null, rework: boolean, working: WorkingConversations): GlyphMotion {
   const paused = pipeline.state === "paused";
-  const tier = workingTier(attempt, working);
+  /* A cloud attempt is no scanned conversation: its turn running is what says its agent works. */
+  const tier = workingTier(attempt, working) ?? cloudTier(pipeline, attempt);
   if (!paused && tier && (rework || state === "running" || state === "reviewing")) return tier;
   if (state !== "running" && state !== "reviewing" && state !== "committing") return "still";
   return paused || !attempt || attempt.state === "pending" || attempt.state === "spawning" ? "waiting" : "still";
@@ -709,7 +717,7 @@ export function pastAttempts(pipelines: readonly Pipeline[], flowsById: Readonly
             state: attempt.state,
             verdict: attempt.verdict?.status ?? null,
             atMs: ms(attempt.completedAt ?? attempt.startedAt),
-            conversation: { path: attempt.agentPath, conversationId: attempt.conversationId },
+            conversation: { path: attemptConversation(pipeline, stage.id, attempt)?.agentPath ?? attempt.agentPath, conversationId: attempt.conversationId },
           });
         }
         const flow = stage.kind === "review-loop" && attempt.flowId ? flowsById.get(attempt.flowId) : undefined;

@@ -27,6 +27,7 @@ import type { FileEntry } from "@/lib/types";
  *     to the board's menu.
  */
 
+const { MOBILE_LAYOUT_QUERY } = await import("@/lib/attention/eligibility");
 const actualRuntimeHooks = await import("@/hooks/useRuntime");
 const runtime = {
   enabled: false,
@@ -53,7 +54,9 @@ const { receipts } = await import("./MobileReceipt");
 const { setLocale } = await import("@/lib/i18n");
 
 const dom = new Window({ url: "http://localhost/", width: 390, height: 844 });
-(dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} });
+/* The pane under the screen is the desktop's unless a case asks for the phone's layout. */
+let phoneLayout = false;
+(dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({ matches: phoneLayout && query === MOBILE_LAYOUT_QUERY, media: query, addEventListener() {}, removeEventListener() {} });
 const G = globalThis as Record<string, unknown>;
 const OVERRIDES: Record<string, unknown> = {
   window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node, HTMLElement: dom.HTMLElement,
@@ -82,7 +85,7 @@ afterAll(async () => {
 
 let roots: Root[] = [];
 beforeEach(() => { dom.document.body.replaceChildren(); roots = []; receipts.dismiss(); });
-afterEach(() => { for (const root of roots) flushSync(() => root.unmount()); roots = []; receipts.dismiss(); setLocale("en"); });
+afterEach(() => { for (const root of roots) flushSync(() => root.unmount()); roots = []; receipts.dismiss(); setLocale("en"); phoneLayout = false; });
 
 function nav() {
   return createMobileNav(fakeHistory("http://localhost/#p=atlas").host);
@@ -972,22 +975,64 @@ test.each(["running", "passed", "failed", "needs_decision"] as const)("a single 
   expect(q(stage, '[data-attempt="1"]')!.getAttribute("aria-pressed")).toBe("true");
 });
 
-test("a stage that ran in the cloud opens its stored cloud task from its pane, in both languages", () => {
+test("a stage that ran in the cloud shows its conversation in its pane and opens it on the conversation screen, in both languages", async () => {
   const taskUrl = "https://example.com/cloud/tasks/task_abc123";
   const cloudPipeline = (cloud: Record<string, unknown>) => parkedPipeline({
     stages: [STAGES[0]!], state: "completed", cursor: null,
     runs: [{ stageId: "design", attempts: [attempt({ n: 1, state: "passed", agentPath: null, conversationId: null, definition: { runtime: "codex-cloud" }, cloud })] }],
   } as unknown as Partial<Pipeline>);
-  for (const lang of ["en", "uk"] as const) {
-    setLocale(lang);
-    const host = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "completed", taskId: "task_abc123", taskUrl })} files={[]} now={NOW} onOpenConversation={() => { throw new Error("cloud stages have no transcript"); }} />);
-    const link = q(host, '.pane[data-stage="design"] a[data-open-cloud="design"]') as HTMLAnchorElement;
-    expect(link.getAttribute("href")).toBe(taskUrl);
-    expect(link.textContent).toBe(translate(lang, "pipelineStage.openCloudTask"));
-    expect(q(host, "[data-open-conversation]")).toBeNull();
-    const bare = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "failed", taskId: null, taskUrl: null, error: "refused", submissionUnresolved: false })} files={[]} now={NOW} onOpenConversation={() => {}} />);
-    expect(q(bare, "[data-open-cloud]")).toBeNull();
-  }
+  const asked: string[] = [], kept = globalThis.fetch;
+  globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
+    const url = String(target instanceof Request ? target.url : target);
+    if (!url.includes("/transcript?")) return kept(target, init);
+    asked.push(url);
+    return Response.json({ steps: [], before: null, live: false });
+  }) as typeof fetch;
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      setLocale(lang);
+      const opened: FileEntry[] = [];
+      const bound = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "completed", taskId: "task_abc123", taskUrl, thread: { threadId: "task_abc123", turnId: "turn_1" } })} files={[]} now={NOW} onOpenConversation={(file) => opened.push(file)} />);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const reader = q(bound, '.pane[data-stage="design"] [data-kanban-reader]')!;
+      expect(reader.getAttribute("data-kanban-reader")).toBe("cloud:p2:design:1");
+      expect(reader.querySelector("[data-cloud-label]")!.textContent).toBe(translate(lang, "kanban.identity.inCloud"));
+      expect(q(bound, "textarea")).toBeNull();
+      expect(q(bound, `a[href="${taskUrl}"]`)).toBeNull();
+      click(q(bound, '[data-open-conversation="design"]'));
+      expect(opened.map((file) => [file.path, file.cloudAttempt?.taskUrl])).toEqual([["cloud:p2:design:1", taskUrl]]);
+      const bare = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "failed", taskId: null, taskUrl: null, error: "refused", submissionUnresolved: false })} files={[]} now={NOW} onOpenConversation={() => {}} />);
+      expect(q(bare, "[data-open-conversation], [data-kanban-reader]")).toBeNull();
+    }
+    expect(asked.length).toBeGreaterThan(0);
+  } finally { globalThis.fetch = kept; }
+});
+
+test("on the phone, where no header stands over the conversation, the pane itself says it runs in the cloud, once", async () => {
+  phoneLayout = true;
+  const local = parkedPipeline({ stages: [STAGES[0]!], state: "completed", cursor: null, runs: [{ stageId: "design", attempts: [attempt({ agentPath: IMPLEMENT.path })] }] } as unknown as Partial<Pipeline>);
+  const cloud = parkedPipeline({
+    stages: [{ ...STAGES[0]!, runtime: "codex-cloud" }], state: "completed", cursor: null,
+    runs: [{ stageId: "design", attempts: [attempt({ agentPath: null, definition: { runtime: "codex-cloud" },
+      cloud: { phase: "completed", taskId: "task_abc123", taskUrl: "https://example.com/cloud/tasks/task_abc123", thread: { threadId: "task_abc123", turnId: "turn_1" } } })] }],
+  } as unknown as Partial<Pipeline>);
+  const kept = globalThis.fetch;
+  globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => String(target instanceof Request ? target.url : target).includes("/transcript?")
+    ? Response.json({ steps: [], before: null, live: false }) : kept(target, init)) as typeof fetch;
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      setLocale(lang);
+      const host = mount(<MobilePipelineScreen pipeline={cloud} files={[]} now={NOW} onOpenConversation={() => {}} />);
+      await settle();
+      const pane = paneOf(host, "design")!;
+      expect(q(pane, "[data-kanban-reader]")).not.toBeNull();
+      expect(q(pane, ".conv-head")).toBeNull();
+      expect(qa(host, "[data-cloud-label]").map((label) => label.textContent)).toEqual([translate(lang, "kanban.identity.inCloud")]);
+      expect(q(pane, "[data-cloud-label] svg")).not.toBeNull();
+      /* The one difference: a local stage's pane wears no label. */
+      expect(q(mount(<MobilePipelineScreen pipeline={local} files={[IMPLEMENT]} now={NOW} onOpenConversation={() => {}} />), "[data-cloud-label]")).toBeNull();
+    }
+  } finally { globalThis.fetch = kept; }
 });
 
 test("a conversation id missing from the scan still offers Open agent and uses the normal reader link in Ukrainian", () => {

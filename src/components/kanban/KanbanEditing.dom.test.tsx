@@ -1099,6 +1099,19 @@ test("the status menu opens an inline reason editor and saves a Waiting hold", a
 });
 
 
+test("clearing a hold returns a task a cloud stage works on to In progress, and one nobody works on to the Inbox", async () => {
+  const hold = { kind: "operator" as const, note: "Choose the release", since: "2026-09-14T10:00:00.000Z", by: "operator" as const };
+  const view = mount([task("hold-cloud", "blocked", "Cloud work", { hold, cloudStarts: [{ key: "cloud-attempt", from: "inbox" }] }), task("hold-idle", "blocked", "Idle work", { hold })]);
+  for (const id of ["hold-cloud", "hold-idle"]) {
+    click(cardEl(view.host, id)?.querySelector("[data-menu]"));
+    click(view.host.querySelector('.menu [data-cm-section="more"]'));
+    click([...view.host.querySelectorAll('[role="menuitem"]')].find(node => node.textContent === "Set waiting reason"));
+    click([...view.host.querySelectorAll("[data-hold-editor] button")].find(node => node.textContent === "Clear reason"));
+    await tick();
+  }
+  expect(view.server.patches.map(patch => patch.body)).toMatchObject([{ status: "assigned", hold: null }, { status: "inbox", hold: null }]);
+});
+
 test("a step operator hold displays its note and age in the collapsed card in both locales", () => {
   for (const locale of ["en", "uk"] as const) {
     setLocale(locale);

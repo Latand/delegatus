@@ -257,6 +257,21 @@ test("the status is a sheet: a choice moves the task with a guarded write and a 
   expect(patches.map((entry) => (entry.body as { status?: string }).status)).toEqual(["blocked", "assigned"]);
 });
 
+test("clearing a hold returns a task a cloud stage works on to In progress, and one nobody works on to the Inbox", async () => {
+  const patches: Array<{ id: string; body: PatchBody }> = [];
+  const held = { ...theTask, status: "blocked", assignments: [], hold: { kind: "operator", note: "Choose the release", since: iso(60), by: "operator" } } as unknown as BoardTask;
+  for (const subject of [{ ...held, cloudStarts: [{ key: "cloud-attempt", from: "inbox" as const }] }, held]) {
+    const { host } = mount(taskPorts(patches), noPipelinePorts, subject);
+    click(q(host, "[data-phone-task-status-pill]"));
+    const sheets = qa(dom.document.body as unknown as HTMLElement, "[data-phone-task-status-sheet]");
+    click(q(sheets.at(-1)!, '[data-phone-task-status="blocked"]'));
+    const form = qa(dom.document.body as unknown as HTMLElement, "[data-hold-editor]").at(-1)!;
+    click(qa(form, "button").find((button) => button.textContent === en("kanban.hold.clear"))!);
+    await sleep(20);
+  }
+  expect(patches.map((entry) => entry.body)).toMatchObject([{ status: "assigned", hold: null }, { status: "inbox", hold: null }]);
+});
+
 test("the title is edited in place and written as the task's text, the description kept", async () => {
   const patches: Array<{ id: string; body: PatchBody }> = [];
   const { host } = mount(taskPorts(patches), noPipelinePorts);
@@ -506,6 +521,23 @@ test("a live lane is its numbered stage list: who runs each stage once, the curr
   expect(done.classList.contains("phone-lane")).toBe(true);
   expect(done.querySelector(".pb-chain")).not.toBeNull();
   expect(done.querySelector("ol.pb-stages")).toBeNull();
+});
+
+test("a cloud attempt opens the conversation screen from its lane and from the chronology, as a local one does", () => {
+  const running = lane("running-a", "running", "running", 420);
+  Object.assign(running.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "polling", taskId: "session_fixture", taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn" } } });
+  const done = lane("done-a", "completed", "passed", 3_600);
+  Object.assign(done.runs[0]!.attempts[0]!, { definition: { runtime: "claude-cloud" }, conversationId: null, agentPath: null,
+    cloud: { phase: "completed", taskId: "session_done", taskUrl: "https://example.com/cloud/session_done", thread: { threadId: "session_done", turnId: "turn" } } });
+  const opened: FileEntry[] = [];
+  const { host } = mount(taskPorts([]), noPipelinePorts, theTask, { pipelines: [running, done], onOpen: (entry) => opened.push(entry) });
+  click(q(host, '[data-phone-task-lane="running-a"] [data-open-conversation="implement"]'));
+  for (const row of qa(host, "button.chronology-open")) click(row);
+  const paths = [...new Set(opened.map((entry) => entry.path))];
+  expect(paths).toContain("cloud:running-a:implement:1");
+  expect(paths).toContain("cloud:done-a:implement:1");
+  expect(opened.every((entry) => entry.cloudAttempt !== undefined)).toBe(true);
 });
 
 test("the task screen groups what it holds: 24 px between the stages, the task with its agents and its history, 8 px inside each (#2148)", () => {

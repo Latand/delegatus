@@ -42,7 +42,9 @@ import { remoteLaneNote, remoteLaneSummary } from "@/components/pipelines/remote
 import { cardWaitsForCpu, pipelineTitle } from "@/components/kanban/PipelineSection";
 import { useTaskMutations, type StatusMoveOutcome, type StatusMoveOptions, type TaskMutationPorts } from "@/components/kanban/useTaskMutations";
 import { PipelineBlock, PipelineCreationBlock, stageAt } from "@/components/pipelines/PipelineBlock";
-import { attemptNavTarget, resolveStageNavFile } from "@/components/pipelines/pipelineModel";
+import { attemptConversation } from "@/components/pipelines/pipelineModel";
+import { stageConversationFile } from "@/components/pipelines/cloudConversation";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
 import { formatConversationHash } from "@/lib/accounts/identity";
 import { notePhoneBoard } from "@/lib/client/phoneOpen";
@@ -1435,11 +1437,11 @@ export function MobileKanban(props: MobileKanbanProps) {
 
   /* A stage's agent from its pill on the card: the conversation the board already holds, or its link when this board does not carry it. */
   const openStage = (pipeline: Pipeline, stage: PipelineStage): void => {
-    const target = attemptNavTarget(latestAttempt(pipeline, stage.id));
+    const target = attemptConversation(pipeline, stage.id, latestAttempt(pipeline, stage.id));
     if (!target) return;
-    const file = resolveStageNavFile(target, props.files);
+    const file = stageConversationFile(t, [pipeline], props.files, target);
     if (file) props.onOpenConversation(file);
-    else window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
+    else if (!isCloudConversationPath(target.agentPath)) window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
   };
 
   const open = (item: PhoneCard): (() => void) | null => {
@@ -1534,9 +1536,9 @@ export function MobileKanban(props: MobileKanbanProps) {
         <BoardTimeline project={project} cards={timelineCards} members={timelineMembers}
           pipelines={props.pipelines} nowMs={now * 1000} preference={timeline.preference} onPreference={timeline.update} phone
           onOpenConversation={target => {
-            const file = resolveStageNavFile(target, props.files);
+            const file = stageConversationFile(t, props.pipelines, props.files, target);
             if (file) props.onOpenConversation(file);
-            else window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
+            else if (!isCloudConversationPath(target.agentPath)) window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
           }} />
       </div> : null}
       <div

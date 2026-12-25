@@ -8,7 +8,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import { ordinal, parseCpuQueueDetail } from "@/lib/runtime/cpuQueueText";
 import { edgeRoundsUsed, failEdgeExhaustion, failEdgeMaxRounds } from "@/lib/pipelines/failEdgeBudget";
 import { PIPELINE_CONTROLLER_ROLE, PIPELINE_GRAPH_EDIT_CAUSES, type Pipeline, type PipelineGraphEdit, type PipelineStage, type PipelineStageReportEntry, type StageFinding } from "@/lib/pipelines/types";
-import { attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLabel, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, attemptStateLabel, latestAttempt, pipelineReviewHeads, pipelineStateLabel, type StageChipState } from "@/components/pipelines/pipelineModel";
 
 /* The stage-name rule lives beside `stageChipLabel` so the phone reads it
    without pulling a kanban component (#1865). */
@@ -417,7 +417,7 @@ export function PipelineGraph({ summary, names, available, selected, onOpenStage
   const arcs = new Map(loopArcs(summary).map((arc) => [arc.id, arc] as const));
   const openableStage = (stage: PipelineStage) => {
     const attempt = views.get(stage.id)?.attempt ?? null;
-    const conversation = Boolean(attempt?.conversationId || attempt?.agentPath);
+    const conversation = Boolean(attemptConversation(pipeline, stage.id, attempt));
     const draftable = !attempt && stageDraftable(pipeline, stage.id);
     return { conversation, draftable, openable: navigate || conversation || draftable };
   };

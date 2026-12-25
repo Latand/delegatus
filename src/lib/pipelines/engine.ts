@@ -23,6 +23,7 @@ import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudH
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
+import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
@@ -37,6 +38,8 @@ import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelecte
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
 import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { recordCloudSessionUsage } from "@/lib/activity/cloudUsage";
+import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import { assertOperationLease, awaitLeasedOperation, currentOperationLease, leasedOperationPorts, OperationLease, OperationLeaseExpiredError, operationPortIdentity, withoutOperationLease } from "@/lib/operationLease";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { pipelineRuntimeReads } from "./runtimeReads";
@@ -12400,6 +12403,38 @@ async function updateCloudTask(pipelineId: string, stageId: string, n: number, c
   }, undefined, true));
 }
 
+/** A busy writer is waited out for a moment, never inside a mutation. Null when
+ * it stayed busy. */
+async function updateCloudTaskWhenFree(pipelineId: string, stageId: string, n: number, cloud: CloudStageAttempt,
+  update: (held: CloudStageAttempt) => boolean, assertCurrent: () => void = () => {}): Promise<boolean | null> {
+  // The controller takes a zero-wait lease. Never sleep inside a mutation,
+  // and re-read custody and credentials after each asynchronous wait.
+  const deadline = performance.now() + 2_000;
+  for (let delay = 25; ; delay = Math.min(400, delay * 2)) {
+    assertCurrent();
+    try {
+      return await updateCloudTask(pipelineId, stageId, n, cloud, update);
+    } catch (error) {
+      if (!(error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError)) throw error;
+      if (performance.now() + delay > deadline) return null;
+      await withViewerOperation("pipelines.controller-checkpoint", () => new Promise<void>(resolve => setTimeout(resolve, delay)));
+    }
+  }
+}
+
+/** The board counts a task as cloud work until its record says the turn ended.
+ * Collecting can wait for an export slot and then read the container for an
+ * hour, so the end is written first, once. A store that stays busy leaves it to
+ * the next checkpoint, which carries the same answer. */
+async function recordCloudTurnEnd(pipelineId: string, stageId: string, n: number, cloud: CloudStageAttempt): Promise<boolean> {
+  const observed = cloud.observed!;
+  return await updateCloudTaskWhenFree(pipelineId, stageId, n, cloud, held => {
+    if (held.observed?.state === observed.state) return false;
+    held.observed = structuredClone(observed);
+    return true;
+  }) === true;
+}
+
 function cloudDiffJournal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) {
   return pendingCloudDiff(cloudPatchDirectory(pipeline, stage, attempt), JSON.stringify([
     pipeline.id, stage.id, attempt.n, cloud.taskId, cloud.thread?.threadId, cloud.thread?.turnId,
@@ -12453,31 +12488,16 @@ async function saveCloudDiff(pipeline: Pipeline, stage: PipelineStage, attempt: 
       await journal.save(prepared, assertCurrent);
     }
     const { patch, observed } = prepared;
-    // The controller takes a zero-wait lease. Never sleep inside a mutation,
-    // and re-read custody and credentials after each asynchronous wait.
-    const deadline = performance.now() + 2_000;
-    for (let delay = 25; ; delay = Math.min(400, delay * 2)) {
+    const saved = await updateCloudTaskWhenFree(pipeline.id, stage.id, attempt.n, cloud, held => {
       assertCurrent();
-      try {
-        const saved = await updateCloudTask(pipeline.id, stage.id, attempt.n, cloud, held => {
-          assertCurrent();
-          if (hasCloudDiff(held)) return false;
-          held.observed = observed;
-          held.patch = structuredClone(patch);
-          delete held.save;
-          return true;
-        });
-        if (!saved) return null;
-        break;
-      } catch (error) {
-        if (!(error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError)) throw error;
-        if (performance.now() + delay > deadline) {
-          console.warn("[pipelines] cloud diff checkpoint busy, prepared receipt retained", pipeline.id);
-          return null;
-        }
-        await withViewerOperation("pipelines.controller-checkpoint", () => new Promise<void>(resolve => setTimeout(resolve, delay)));
-      }
-    }
+      if (hasCloudDiff(held)) return false;
+      held.observed = observed;
+      held.patch = structuredClone(patch);
+      delete held.save;
+      return true;
+    }, assertCurrent);
+    if (saved === null) console.warn("[pipelines] cloud diff checkpoint busy, prepared receipt retained", pipeline.id);
+    if (!saved) return null;
     await journal.clear().catch(error => console.warn("[pipelines] could not retire cloud diff receipt", error));
     return patch;
   } catch (error) {
@@ -12542,6 +12562,8 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
       clearTimeout(timer); // Only the poll uses this deadline. The export has its own.
       held.observed = { state: observed.state, at: ports.now() };
       if (observed.state !== "pending") {
+        // A resume during the export must not count the finished turn as cloud work.
+        await recordCloudTurnEnd(id, stage.id, attempt.n, held);
         await saveCloudDiff(pipeline, stage, attempt, held, ports);
         return;
       }
@@ -12561,6 +12583,31 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
       });
     } finally { clearTimeout(timer); }
   }, async () => controllerPipelineVersionNow(id), "cloud-export");
+}
+
+/** Applies the task rule to the cloud attempt at the cursor and to those the
+ * lane has left: a close, a skip or a retry can move the cursor before a start
+ * that never ran is taken back. A busy task store never stops the pass: the
+ * attempt stays `owed`, and the tick asked for here keeps the lane in the walk. */
+async function syncCloudStageTasks(pipeline: Pipeline, ports: PipelinePorts, runs = controllerRuns(pipeline)): Promise<{ changed: boolean; owed: boolean }> {
+  const stageId = pipeline.cursor?.stageId;
+  const current = stageId ? currentAttempt(pipeline, stageId) : null;
+  const attempts = runs.flatMap(run => run.attempts.map(attempt => ({ stageId: run.stageId, attempt })));
+  // An attempt created during this pass is not in its window yet.
+  if (current && !attempts.some(item => item.attempt === current)) attempts.push({ stageId: stageId!, attempt: current });
+  const result = { changed: false, owed: false };
+  for (const item of attempts) {
+    try {
+      result.changed = await syncCloudTaskStart(pipeline, item.stageId, item.attempt, item.attempt === current, taskNoteAuthority.get(pipeline)) || result.changed;
+    } catch (error) {
+      if (error instanceof StateSnapshotChangedError) throw error;
+      console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
+      result.owed = true;
+      ports.scheduleTick?.(1_000);
+      break; // The next attempt would wait for the same store.
+    }
+  }
+  return result;
 }
 
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
@@ -12593,6 +12640,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (!lane || !current || current.n !== n || current.historical || lane.cursor?.stageId !== stageId
           || receiptFence(lane) !== originalReceiptFence || JSON.stringify(comparable) !== JSON.stringify(expected)
           || !receiptOnly && !sameCloudIntent(lane, stageId, n, expected, authority)) return false;
+        // A new submission applies the task rule again, whatever an earlier one of
+        // this attempt recorded: a withdrawal may have been lost with its save.
+        if (current.cloud?.phase === "reserved" && next.phase === "submitting") delete current.cloudTaskSync;
         current.cloud = structuredClone(next);
         if (failedReceipt) { current.cloud.phase = "failed"; current.cloud.error = priorError ?? current.error ?? `${label} stage failed`; }
         if (accountId) current.accountId = accountId;
@@ -12768,10 +12818,18 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // Persist before submission. A crash after this point is ambiguous and
         // must never silently submit the same paid work a second time.
         cloud.phase = "submitting"; cloud.accountId = account.accountId; cloud.submissionUnresolved = true;
+        // An earlier round's error is not this dispatch's: a submitting record with one has failed.
+        if (!recovering) delete cloud.error;
         if (runtime === "claude-cloud" && !recovering) cloud.claudeSubmission = {
           format: CLAUDE_SUBMISSION_FORMAT, nonce: crypto.randomBytes(16).toString("hex"), startedAt: unixMs(ports.now()), sent: [],
         };
         if (!await checkpoint(cloud, account.accountId)) return;
+        /* The submission is durable and nothing was sent yet: its tasks start
+           now, as a launch's do. A refused write is left to the next pass. */
+        await withControllerPipelineScope([id], () => withAllPipelineControllerMutation(async (lanes, persist) => {
+          const lane = lanes.find(item => item.id === id);
+          if (lane && (await syncCloudStageTasks(lane, ports)).changed) await persist([lane]);
+        }, undefined, true)).catch(error => console.warn("[pipelines] cloud stage start not recorded on the lane", id, error));
         const head = await currentPipelineBranchHead(pipeline, execute);
         let remote = await currentPipelineRemoteBranchHead(pipeline, execute);
         // A Cloud builder may be the lane's first stage. Publish its accepted
@@ -12879,11 +12937,26 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       } else {
         const access = { taskId: cloud.taskId!, ...(cloud.thread ? { thread: structuredClone(cloud.thread) } : {}),
           environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
+        // The session has spent these whatever this job decides next.
+        const spent = async (usage: CloudSessionUsage | undefined) => {
+          if (usage) await recordCloudSessionUsage({ pipeline, stageId: stage.id, role: attempt.effectiveRole.roleId ?? "agent",
+            accountId: account.accountId, sessionId: access.taskId }, usage, unixMs(ports.now()));
+        };
+        /* The final message and diff reads see the session again, possibly after a later turn. */
+        const readCounted = async <T>(read: (counted: CloudTaskAccess) => Promise<T>): Promise<T> => {
+          let usage: CloudSessionUsage | undefined;
+          try { return await boundedCloudCall(() => { assertCurrent(); return read({ ...access, onUsage: seen => { usage = seen; } }); }, abort.signal); }
+          finally { await spent(usage); }
+        };
         const observed = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.poll(access); }, abort.signal));
+        await spent(observed.usage);
         assertCurrent();
-        if (runtime === "codex-cloud") cloud.observed = { state: observed.state, at: ports.now() };
+        // Kept for both providers: a turn that completed and whose stage then
+        // failed must not read later as one that stopped or may still run.
+        cloud.observed = { state: observed.state, at: ports.now() };
         cloud.model = observed.model ?? cloud.model;
         if (cloud.model && !modelMatches(cloud.model)) throw new Error(`${label} task model differs from the explicit stage model`);
+        if (observed.state !== "pending" && await recordCloudTurnEnd(id, stageId, n, cloud)) expected = { ...expected, observed: cloud.observed };
         // Save the finished turn's diff before anything else can refuse: the
         // container that holds it does not outlive the turn for long (#4797).
         const saves = savesCloudDiff(stage, attempt);
@@ -12916,7 +12989,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           const held = cloud.result;
           let final: Awaited<ReturnType<CloudStageClient["readFinalMessage"]>> | undefined;
           if (!held) {
-            final = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.readFinalMessage(access); }, abort.signal));
+            final = await performanceSpans.wait("controller.job-wait", () => readCounted(counted => client.readFinalMessage(counted)));
             assertCurrent();
             cloud.model = final.model;
             if (!modelMatches(final.model)) throw new Error(`${label} final message does not confirm the explicit stage model`);
@@ -12942,7 +13015,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
               throw new Error(`Codex Cloud task ${cloud.taskId}: incomplete provider record, reconcile the changes manually. ${cloud.save?.ended ?? ""}`);
             }
             if (saves) throw unsavedCloudDiff(cloud.taskId!, unsaved);
-            const patch = await boundedCloudCall(() => { assertCurrent(); return client.readDiff(access); }, abort.signal);
+            const patch = await readCounted(counted => client.readDiff(counted));
             assertCurrent();
             cloud.patch = await prepareCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), patch, cloud.headSha,
               pipeline.worktreeDir, execute, assertCurrent, label);
@@ -17729,6 +17802,10 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         // The delivery request owns this boundary until its durable outcome.
         // A comparison must not finish locally while takeover is pending.
         if (pipeline.remoteAction?.state === "pending" && pipeline.remoteAction.action === "takeover") return;
+        if ((await syncCloudStageTasks(pipeline, lanePorts)).changed) {
+          changed = true;
+          await persistPipeline();
+        }
         const operation = pipeline.delivery?.operation;
         const passed = pipeline.cursor?.state === "committing" ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
         const deliveryRefusalCleared = pipeline.delivery
@@ -19640,7 +19717,10 @@ async function drainPipelineCloses(ports: PipelinePorts): Promise<void> {
         report.pending = report.pending.filter(item => item !== target);
         await checkpoint(candidate);
       }
-      if (report.pending.length || report.pendingContinuations?.length) {
+      // A settled close leaves the controller schedule, so it first gives back the
+      // tasks of every cloud submission that proved it never started.
+      const { owed } = await syncCloudStageTasks(claimed, ports, claimed.runs);
+      if (owed || report.pending.length || report.pendingContinuations?.length) {
         plan.phase = "pending";
         delete plan.owner;
         await checkpoint();
