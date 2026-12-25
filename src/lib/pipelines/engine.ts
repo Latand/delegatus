@@ -418,7 +418,7 @@ export interface PipelinePorts {
   failStageLaunch?(launchId: string, conversationId: string, reason: string): boolean;
   /** After identity-confirmed termination, fence the original first delivery. */
   failStoppedStageLaunch?(launchId: string, conversationId: string, reason: string, eligible: () => boolean,
-    options?: { manualRetry?: boolean; retryClaimId?: string }): Promise<boolean>;
+    options?: { manualRetry?: boolean; retryClaimId?: string; expiredDispatch?: { delivered(): void } }): Promise<boolean>;
   /** Release only a continuation whose exact durable launch receipt is failed. */
   releaseFailedStageLaunchContinuation?(launchId: string, conversationId: string): boolean;
   claimSpawnRetry(launchId: string, claimId: string): "claimed" | "settled" | "conflict" | Promise<"claimed" | "settled" | "conflict">;
@@ -2475,6 +2475,7 @@ export function defaultPipelinePorts(
         const evidence = await durableStageTurnEvidence(before.engine, before.artifactPath!);
         if (!provesNoNativeStageTurn(evidence) || stageArtifactStamp(before.artifactPath) !== stamp) return false;
       }
+      let absentDispatch = false;
       if (roleMemory) {
         const source = dependencies.spawnRecoveryClient ? dependencies.spawnRecoveryClient() : runtimeHostClient();
         if (!source) return false;
@@ -2482,17 +2483,40 @@ export function defaultPipelinePorts(
         // Observe the original first-message identity. Only absence or a
         // terminal refusal proves non-execution; every live or uncertain send
         // retains custody even before its transcript materializes.
-        const client = withRuntimeRecoveryReads(source, AbortSignal.timeout(10_000));
+        const signal = AbortSignal.timeout(10_000);
+        const client = withRuntimeRecoveryReads(source, signal);
         try {
           const id = `spawn_message_${launchId}`;
           const message = await client.operationStatus(id);
           if (!eligible()) return false;
           if (message && (message.operationId !== id || message.receipt.operationId !== id
-            || message.receipt.conversationId !== conversationId || message.receipt.kind !== "send"
-            || !(options?.manualRetry && (message.receipt.status === "uncertain"
+            || message.receipt.conversationId !== conversationId || message.receipt.kind !== "send")) return false;
+          // A failed delivery with an owner has its own settlement rules below.
+          // Without that record, check the original admission and retained events.
+          const missingDelivery = options?.expiredDispatch && message === null
+            && (before.error === ROLE_MEMORY_CHANGED_MESSAGE || !registry.deliverySnapshotForOperation(id).deliveryOperationOwners[id]);
+          if (options?.expiredDispatch && (message?.receipt.status === "delivered" || missingDelivery)) {
+            const launch = await client.operationStatus(launchId);
+            if (!eligible() || signal.aborted || launch && (launch.operationId !== launchId || launch.receipt.operationId !== launchId
+              || launch.receipt.kind !== "spawn" || launch.receipt.conversationId !== conversationId)) return false;
+            if (message) {
+              if (launch && !message.receipt.deliveryUnverified) options.expiredDispatch.delivered();
+              return false;
+            }
+            if (!client.launchDispatchEvidence || launch && !["failed", "rejected"].includes(launch.receipt.status)) return false;
+            const evidence = await client.launchDispatchEvidence(conversationId, launchId, id, { signal });
+            // An empty journal has no admission to anchor completeness. Only
+            // an unpruned history can establish absence in that case.
+            if (!eligible() || signal.aborted || evidence.messageSeen || evidence.nativeTurnSeen
+              || evidence.sessionHost === "hosted" || (launch ? !evidence.complete
+                : evidence.admissionSeq !== null || evidence.retentionFloorSeq !== 0 || evidence.sessionPresent)) return false;
+            absentDispatch = true;
+          }
+          if (message && !(options?.manualRetry && before.error !== ROLE_MEMORY_CHANGED_MESSAGE
+              && (message.receipt.status === "uncertain"
                 || message.receipt.status === "failed" && message.receipt.deliveryUnverified === true)
               || message.receipt.deliveryUnverified !== true && (message.receipt.status === "rejected"
-                || message.receipt.status === "failed" && message.receipt.reason === reason)))) return false;
+                || message.receipt.status === "failed" && message.receipt.reason === reason))) return false;
         } catch { return false; }
       }
       const safe = (file: RegistryFile, receipt: RegistryFile["receipts"][string]) => {
@@ -2504,7 +2528,17 @@ export function defaultPipelinePorts(
         const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
         const generation = conversation?.generations.at(-1);
         const entry = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
-        if (roleMemory && receipt.state === "failed" && !isRoleMemoryDeferralReason(receipt.error)) {
+        if (absentDispatch) {
+          const id = `spawn_message_${launchId}`;
+          if (!roleMemoryDispatchFailed(receipt) || receipt.rejection || receipt.verifiedHost
+            || !receipt.key && (receipt.artifactPath || receipt.hostSetupStartedAt || receipt.hostSetup || conversation)
+            || receipt.retryClaim?.claimId !== before.retryClaim?.claimId
+            || receipt.hostSetup?.processes.some(identity => processIdentityMayRun(identity))
+            || file.deliveryEvidenceCompactions[receipt.conversationId]
+            || file.deliveryOperationOwners[id] || registryRowsMatching(file, "heldDeliveries", "command.operationId", id).length
+            || registryRowsMatching(file, "heldDeliveries", "conversationId", receipt.conversationId).length
+            || registryRowsMatching(file, "deliveryOperationOwners", "conversationId", receipt.conversationId).length) return false;
+        } else if (roleMemory && receipt.state === "failed" && !isRoleMemoryDeferralReason(receipt.error)) {
           // Automatic retirement accepts only the unchanged first delivery.
           // Explicit retry also permits failed later claims, with journal,
           // native-turn and process proof checked on both sides of its claim.
@@ -10049,15 +10083,23 @@ async function reconcileRoleMemoryDispatch(
   };
   const retryClaimId = `${pipeline.id}:${stage.id}:${launchId}`;
   const openReceipt = launchId ? ports.spawnReceipt(launchId) : null;
+  const expired = unixMs(ports.now()) >= unixMs(wait.deadline);
+  const expiredDispatch = expired && wait.launchId === launchId && matches(openReceipt) && roleMemoryDispatchFailed(openReceipt)
+    && !openReceipt.neverBegan && !openReceipt.roleMemoryRetrySafe;
+  const noTurn = (candidate: PipelineSpawnReceipt, turn: { nonExecution?: boolean } | null) =>
+    candidate.neverBegan === true || turn?.nonExecution === true
+    || expiredDispatch && confirmedStopped && candidate.staged === false && !candidate.stagedTranscript && !attempt.agentPath;
+  const delivery = () => launchId ? firstMessageBound(ports, launchId) : null;
   const needsStoppedProof = (candidate: PipelineSpawnReceipt | null) => matches(candidate)
     && (["starting", "path-pending"].includes(candidate.state)
-      || roleMemoryDispatchFailed(candidate) && candidate.error !== ROLE_MEMORY_CHANGED_MESSAGE);
+      || roleMemoryDispatchFailed(candidate) && (candidate.error !== ROLE_MEMORY_CHANGED_MESSAGE || expiredDispatch));
   const stoppedReason = openReceipt?.error === ROLE_MEMORY_PREPARATION_MESSAGE || wait.reason === ROLE_MEMORY_PREPARATION_MESSAGE
     ? ROLE_MEMORY_PREPARATION_MESSAGE : ROLE_MEMORY_CHANGED_MESSAGE;
+  let journalDelivered = false;
   const proveStopped = async () => await ports.failStoppedStageLaunch?.(launchId!, conversationId!, stoppedReason, () => {
     assertCurrent();
     return wait.launchId === launchId;
-  }, { manualRetry }) === true;
+  }, { manualRetry, expiredDispatch: expiredDispatch ? { delivered: () => { journalDelivered = true; } } : undefined }) === true;
   if (needsStoppedProof(openReceipt) && !attempt.report) {
     confirmedStopped = await proveStopped();
     assertCurrent();
@@ -10081,12 +10123,20 @@ async function reconcileRoleMemoryDispatch(
     && receipt.stagedTranscript && ports.sourcePathAllowed(receipt.stagedTranscript)
     ? receipt.stagedTranscript : null;
   assertCurrent();
-  if (reportedPath && JSON.stringify(ports.spawnReceipt(launchId!)) !== JSON.stringify(receipt)) throw new ActivationSuperseded();
+  const delivered = expired && wait.launchId === launchId ? delivery()?.receipt : null;
+  const deliveryConfirmed = delivered ? delivered.state === "delivered" && delivered.kind === "send" && !delivered.redirectedTo
+    && delivered.operationId === `spawn_message_${launchId}` && delivered.conversationId === conversationId : journalDelivered;
+  const deliveredPath = deliveryConfirmed && roleMemoryDispatchFailed(receipt) && receipt?.generationMatches
+    && receipt.stagedTranscript && receipt.stagedTranscript === openReceipt?.stagedTranscript
+    && (ports.sourcePathAllowed(receipt.stagedTranscript) || absentStagedTranscriptAllowed(receipt.stagedTranscript))
+    ? receipt.stagedTranscript : null;
+  if ((reportedPath || deliveredPath) && JSON.stringify(ports.spawnReceipt(launchId!)) !== JSON.stringify(receipt)) throw new ActivationSuperseded();
   const pathname = matches(receipt) && (receipt.currentGeneration !== false || claimedGeneration)
     && !turn?.operationConflict && !turn?.operationRejected
-    ? reportedPath ?? receipt!.transcript ?? turn?.pathname : null;
+    ? reportedPath ?? receipt!.transcript ?? turn?.pathname ?? deliveredPath : null;
   const otherFailure = matches(receipt) && receipt.state === "failed" && !roleMemoryDispatchFailed(receipt) && !attempt.report;
-  if (pathname && !retirementOnly && !otherFailure) {
+  const canAdopt = !retirementOnly || expired && wait.launchId === launchId && roleMemoryDispatchFailed(receipt);
+  if (pathname && canAdopt && !otherFailure) {
     adopt(receipt!, pathname);
     return null;
   }
@@ -10099,7 +10149,10 @@ async function reconcileRoleMemoryDispatch(
     return undefined;
   }
   if (!attempt.report && wait.launchId === launchId && retrySafe(receipt)
-    && (!needsStoppedProof(openReceipt) || confirmedStopped) && (receipt.neverBegan === true || turn?.nonExecution === true)
+    && (!needsStoppedProof(openReceipt) || confirmedStopped) && noTurn(receipt, turn)
+    // Bound automatic recovery to one replacement. An explicit retry can
+    // settle another failure using the same evidence and a fresh launch.
+    && (!expiredDispatch || manualRetry || !attempt.retiredLaunches?.length) && delivery()?.kind !== "arrived"
     && !turn?.operationConflict && !turn?.operationRejected) {
     let claim: Awaited<ReturnType<PipelinePorts["claimSpawnRetry"]>> | null = null;
     try {
@@ -10122,13 +10175,13 @@ async function reconcileRoleMemoryDispatch(
     const claimedPath = matches(current) && (current.currentGeneration !== false || claimedGeneration)
       && !claimedTurn?.operationConflict && !claimedTurn?.operationRejected
       ? current.transcript ?? claimedTurn?.pathname : null;
-    if (claimedPath && !retirementOnly) {
+    if (claimedPath && canAdopt) {
       adopt(current!, claimedPath);
       return null;
     }
     if (claim === "claimed" && retrySafe(current) && current.error === receipt.error
       && (!needsStoppedProof(openReceipt) || confirmedStopped)
-      && (current.neverBegan === true || claimedTurn?.nonExecution === true)
+      && noTurn(current, claimedTurn) && delivery()?.kind !== "arrived"
       && !claimedTurn?.operationConflict && !claimedTurn?.operationRejected) {
       // The retry claim is the terminal handoff: until this proof exists the
       // original launch may still be adopted as a live turn.
