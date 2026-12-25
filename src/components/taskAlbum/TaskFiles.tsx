@@ -66,11 +66,13 @@ function previewBase(taskId: string, lane: string, head: string, file: string): 
 }
 
 function openFile(taskId: string, lane: Extract<TaskFilesLane, { status: "ok" }>, file: TaskFile): void {
-  const base = previewBase(taskId, lane.lane, lane.head, file.path);
-  openArtifactPreview(file.path, { kind: "file", path: file.path, line: null, column: null, anchor: null }, {
-    source: { metaUrl: `${base}&mode=meta`, contentUrl: base },
-    layer: "overlay",
-  });
+  const listed = ({ path }: TaskFile) => {
+    const base = previewBase(taskId, lane.lane, lane.head, path);
+    return { path, target: { kind: "file" as const, path, line: null, column: null, anchor: null }, source: { metaUrl: `${base}&mode=meta`, contentUrl: base } };
+  };
+  const { path, target, source } = listed(file);
+  /* The preview steps through the lane's other files, in this list's order. */
+  openArtifactPreview(path, target, { source, layer: "overlay", siblings: lane.files.filter((entry) => entry.previewable).map(listed) });
 }
 
 export function TaskFiles({ taskId, pipelines, taskTitle = "" }: { taskId: string; pipelines: readonly Pipeline[]; taskTitle?: string }) {

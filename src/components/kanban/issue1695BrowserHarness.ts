@@ -2882,13 +2882,12 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
             if (entry.dot[0]! < 44 || entry.dot[1]! < 44 || !entry.opens) throw new Error(`rail Telegram dot ${JSON.stringify(entry)}`);
             railDot = entry;
           } else {
-            const footer = page.locator("[data-rail-footer]").first();
-            await footer.waitFor();
-            if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
-            await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
+            await page.locator("[data-rail-menu]").click();
+            await page.locator("[data-rail-menu-settings]").click();
+            await page.locator('[data-settings-section-row="telegram"]').click();
           }
-          /* The panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
-          await page.locator("[data-telegram-bot-open]").click();
+          /* The phone panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
+          if (phone) await page.locator("[data-telegram-bot-open]").click();
           const panel = page.locator("[data-settings-window], [data-mobile2-sheet='settings']");
           await panel.locator("[data-telegram-settings]").waitFor();
           const row = panel.locator("[data-telegram-chat-row]").filter({ hasText: "Team Reports" }).first();
@@ -4066,23 +4065,20 @@ export async function captureProjectSetupHosts(browser: Browser, base: string, o
     [file, createHash("sha256").update(fs.readFileSync(file)).digest("hex")])), readings };
 }
 
-/** The lane review sheet (docs/design/lane-diff-comments.md §6–§7), shared by
- * the board and phone drivers. The fixture's lane `p-stop-once` reads a real
- * repository through the real route handlers; only the delivery to a
- * conversation and the runtime receipt are stubbed. Desktop: every state at
- * 1440, 1024 and 640 px. Phone: the read-only list and one open file at 390 px.
- * Each frame is checked for its state's text in view and not covered, the
- * gutter targets for 24 px, the footer clear of the last diff row and the
- * board behind the sheet inert. */
+/** What a lane changed (docs/design/lane-diff-comments.md), shared by the board
+ * and phone drivers. The fixture's lane `p-stop-once` reads a real repository
+ * through the real route handler. Desktop: every state at 1440, 1024 and
+ * 640 px. Phone: the first page and one open file at 390 px. Each frame is
+ * checked for its state's text in view and not covered, and the board behind
+ * the sheet inert. */
 export async function captureLaneReviewFrames(browser: Browser, out: string, phone: boolean) {
   const os = await import("node:os");
   const { NextRequest } = await import("next/server");
   const { translate } = await import("@/lib/i18n");
   const { createLaneRepo, LANE_BRANCH } = await import("@/lib/laneReview/gitFixture");
-  const { laneChangesGET, laneReviewPOST } = await import("@/lib/laneReview/http");
+  const { laneChangesGET } = await import("@/lib/laneReview/http");
   const { realExec } = await import("@/lib/workflows/provision");
   type PipelineRecord = import("@/lib/pipelines/types").Pipeline;
-  type Attempt = import("@/lib/pipelines/types").PipelineStageAttempt;
 
   const ID = "p-stop-once";
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lane-review-driver-"));
@@ -4094,37 +4090,25 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
   lane.git("update-ref", "refs/remotes/origin/main", mainTip);
   lane.git("checkout", "-q", LANE_BRANCH);
   lane.git("merge", "-q", "--no-edit", "main");
+  lane.git("restore", "--source=main", "assets/logo.bin");
   lane.write("src/long.ts", fs.readFileSync(path.join(lane.dir, "src/long.ts"), "utf8").replace("value10 = 10;", "value10 = 100;").replace("value110 = 110;", "value110 = 1100;"));
   const tip = lane.commit("long file edits");
   lane.git("checkout", "-q", "--detach");
-  const writer = { n: 1, startedAt: "2026-10-23T08:00:00.000Z", conversationId: "conversation-build", effectiveRole: { access: "read-write", engine: "claude" } } as unknown as Attempt;
-  const pipeline = lane.pipeline({ id: ID, runs: [{ stageId: "build", attempts: [writer] }] }) as PipelineRecord;
-  let deliverStatus = 200;
+  const pipeline = lane.pipeline({ id: ID }) as PipelineRecord;
   let hold: Promise<void> | null = null;
-  let operationReceipt: { status: string; resend?: string } = { status: "delivered" };
-  const deps = {
-    pipeline: (id: string) => (id === ID ? pipeline : null),
-    exec: realExec,
-    deliver: async () => deliverStatus === 200
-      ? Response.json({ ok: true, operationId: "op-lane-review", receipt: { status: "queued" } })
-      : Response.json({ error: "runtime host is unavailable" }, { status: deliverStatus }),
-  };
+  const deps = { pipeline: (id: string) => (id === ID ? pipeline : null), exec: realExec };
   const server = await serveEvidenceFixture(out, undefined, {
     [`/api/pipelines/${ID}/changes`]: async (request: Request) => {
       if (hold) await hold;
       return laneChangesGET(new NextRequest(request), ID, deps);
     },
-    [`/api/pipelines/${ID}/review`]: (request: Request) => laneReviewPOST(new NextRequest(request), ID, deps),
-    "/api/runtime/operations/op-lane-review": () => Response.json({ operationId: "op-lane-review", receipt: operationReceipt }),
   });
-  const short = (sha: string) => sha.slice(0, 10);
   const readings: unknown[] = [];
   const failures: string[] = [];
   const widths = phone ? [390] : [1440, 1024, 640];
   try {
     for (const width of widths) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
       lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, tip);
-      operationReceipt = { status: "delivered" };
       const height = phone ? 844 : 900;
       const label = `${phone ? "phone" : "desktop"}-${width}-${lang}-${theme}`;
       const fail = (text: string) => failures.push(`${label}: ${text}`);
@@ -4145,42 +4129,10 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
         if (!reading.inView) fail(`${state}: ${selector} is not on the first screen (${reading.box.join(",")})`);
         if (!reading.hitInside) fail(`${state}: ${selector} is covered at its centre`);
         const geometry = phone ? null : await page.evaluate(() => {
-          const sheet = document.querySelector("[data-lane-review]");
-          const footer = document.querySelector("[data-lane-review-footer]")?.getBoundingClientRect();
-          const scroller = document.querySelector<HTMLElement>("[data-lane-review-diff]");
-          const gutters = [...document.querySelectorAll("[data-lane-review-line]")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0);
-          /* Edit and Delete under a saved comment: each a 24 px target, with room between them. */
-          const actionBoxes = [...document.querySelectorAll("[data-lane-review-comment-actions] button")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0);
-          const actionGap = [...document.querySelectorAll("[data-lane-review-comment-actions]")].map((group) => {
-            const [edit, remove] = [...group.querySelectorAll("button")].map((button) => button.getBoundingClientRect());
-            return edit && remove ? remove.left - edit.right : null;
-          }).filter((gap): gap is number => gap !== null);
-          let lastRowClear = true;
-          if (scroller && footer) {
-            const before = scroller.scrollTop;
-            scroller.scrollTop = scroller.scrollHeight;
-            const rows = scroller.querySelectorAll("[data-lane-review-rows] > div");
-            const last = rows[rows.length - 1]?.getBoundingClientRect();
-            lastRowClear = !last || last.bottom <= footer.top + 0.5;
-            scroller.scrollTop = before;
-          }
           const board = document.querySelector(".kb-body");
-          return {
-            open: Boolean(sheet),
-            gutterMin: gutters.length ? Math.min(...gutters.map((box) => Math.min(box.width, box.height))) : null,
-            actionMin: actionBoxes.length ? Math.min(...actionBoxes.map((box) => Math.min(box.width, box.height))) : null,
-            actionGapMin: actionGap.length ? Math.min(...actionGap) : null,
-            lastRowClear,
-            boardInert: Boolean(board?.closest("[inert]")),
-          };
+          return { open: Boolean(document.querySelector("[data-lane-review]")), boardInert: Boolean(board?.closest("[inert]")) };
         });
-        if (geometry) {
-          if (geometry.gutterMin !== null && geometry.gutterMin < 24) fail(`${state}: a gutter target is ${geometry.gutterMin}px`);
-          if (geometry.actionMin !== null && geometry.actionMin < 24) fail(`${state}: an Edit or Delete target is ${geometry.actionMin}px`);
-          if (geometry.actionGapMin !== null && geometry.actionGapMin < 8) fail(`${state}: Edit and Delete are ${geometry.actionGapMin}px apart`);
-          if (!geometry.lastRowClear) fail(`${state}: the footer covers the last diff row`);
-          if (!geometry.boardInert) fail(`${state}: the board behind the sheet is not inert`);
-        }
+        if (geometry && !geometry.boardInert) fail(`${state}: the board behind the sheet is not inert`);
         const file = `${label}-${state}.png`;
         await page.screenshot({ path: path.join(out, file) });
         readings.push({ label, state, file, ...reading, ...(geometry ?? {}) });
@@ -4191,19 +4143,14 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
           await page.locator(`[data-phone-task-lane="${ID}"] [data-open-stages="${ID}"]`).first().click();
           await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').click();
           await page.locator('[data-mobile2-menu-row="changes"]').click();
-          await frame("list", "[data-lane-review-phone-note]", tr("laneReview.phoneNote"));
-          await page.locator('[data-lane-review-phone-file="src/app.ts"]').click();
-          await frame("file", '[data-mobile2-lane-review] li:has([data-lane-review-phone-file="src/app.ts"])', "line five");
-          const opened = await page.locator("[data-mobile2-lane-review]").evaluate((element) => ({
-            paths: (element.textContent ?? "").split("src/app.ts").length - 1,
-            marked: element.querySelector('[data-lane-review-phone-file="src/app.ts"]')?.getAttribute("aria-expanded"),
-            chevron: Boolean(element.querySelector('[data-lane-review-phone-file="src/app.ts"] svg')),
-          }));
-          if (opened.paths !== 1 || opened.marked !== "true" || !opened.chevron) fail(`the opened phone file is repeated or unmarked: ${JSON.stringify(opened)}`);
-          const controls = await page.locator("[data-mobile2-lane-review] [data-lane-review-line], [data-mobile2-lane-review] textarea, [data-lane-review-send]").count();
-          if (controls) fail(`the phone draws ${controls} comment controls`);
-          const rows = await page.locator("[data-lane-review-phone-file]").evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height));
+          await frame("list", '[data-lane-review-file="src/app.ts"]', "app.ts");
+          const rows = await page.locator("[data-lane-review-file]").evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height));
           if (rows.some((h) => h < 44)) fail(`a phone row is under 44 px: ${rows.join(", ")}`);
+          await page.locator('[data-lane-review-file="src/app.ts"]').click();
+          await page.locator("[data-lane-review-rows]", { hasText: "line five" }).waitFor({ timeout: 15_000 });
+          await frame("file", '[data-lane-review-file-view="src/app.ts"]', "line five");
+          const sideways = await page.locator("[data-lane-review-diff]").evaluate((element) => element.scrollWidth - element.clientWidth);
+          if (sideways > 0) fail(`the phone's lines scroll sideways by ${sideways} px`);
         } else {
           const card = page.locator('[data-kanban-board] .card[data-id="task:t-stop-once"]');
           await card.waitFor({ state: "attached", timeout: 30_000 });
@@ -4217,66 +4164,28 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
           await page.locator('[data-menu="task:t-stop-once"]').click();
           await page.locator(`.menu [data-cm-shown] [data-cm-section="lane:${ID}"]`).click();
           await page.locator('.menu [data-cm-shown] [data-cm-item="review-changes"]').click();
-          await frame("loading", "[data-lane-review-files]", tr("laneReview.loading"));
+          /* A read that answers at once says nothing; one that lasts says it is loading. */
+          await page.locator("[data-lane-review] [role=status]", { hasText: tr("preview.loading") }).waitFor();
+          await frame("loading", "[data-lane-review] [role=status]", tr("preview.loading"));
           hold = null;
           release();
           await page.locator('[data-lane-review-state="ready"]').waitFor({ timeout: 15_000 });
           await page.locator('[data-lane-review-file="src/app.ts"]').click();
-          await page.locator('[data-lane-review-line="new:5"]').click();
-          await page.locator("[data-lane-review-editor] textarea").fill(lang === "en" ? "Keep the old name: callers still import it." : "Залиште стару назву: її ще імпортують.");
-          await frame("editor", "[data-lane-review-editor]", lang === "en" ? "Save" : "Зберегти");
-          const editorFooter = (await page.locator("[data-lane-review-status]").textContent()) ?? "";
-          if (/(^|\s)0\s/.test(editorFooter) || editorFooter !== tr("laneReview.footerTarget", { stage: "build", engine: "Claude" })) fail(`editor: the footer reads ${JSON.stringify(editorFooter)}, expected only the target`);
-          await page.locator("[data-lane-review-save]").click();
-          await page.locator('[data-lane-review-line="new:26"]').click();
-          await page.locator("[data-lane-review-editor] textarea").fill(lang === "en" ? "Why the extra line?" : "Навіщо додатковий рядок?");
-          await page.locator("[data-lane-review-save]").click();
-          await frame("ready", "[data-lane-review-status]", tr("laneReview.footer", { count: 2, stage: "build", engine: "Claude" }));
+          await frame("ready", "[data-lane-review-rows]", "line five");
 
-          /* The branch moves: two lines on top, and the commented 25b edited. */
+          /* The branch moves: a person who comes back stays on the file and sees its new lines. */
           lane.git("checkout", "-q", LANE_BRANCH);
-          lane.write("src/app.ts", `line 0a\nline 0b\n${fs.readFileSync(path.join(lane.dir, "src/app.ts"), "utf8").replace("line 25b\n", "line 25c\n")}`);
-          const moved = lane.commit("moves after the review began");
+          lane.write("src/app.ts", `line 0a\nline 0b\n${fs.readFileSync(path.join(lane.dir, "src/app.ts"), "utf8")}`);
+          lane.commit("moves while the review is open");
           lane.git("checkout", "-q", "--detach");
           await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-          await frame("stale", "[data-lane-review-stale]", tr("laneReview.stale", { old: short(tip), new: short(moved), count: 2 }));
-          await page.locator("[data-lane-review-reanchor]").click();
-          await frame("reanchored", "[data-lane-review-reanchored]", tr("laneReview.reanchored", { moved: 1, detached: 1 }));
-          await page.locator("[data-lane-review-needs-line]").waitFor();
-
-          deliverStatus = 503;
-          await page.locator("[data-lane-review-send]").click();
-          await frame("failed", "[data-lane-review-failed]", tr("laneReview.failed", { reason: tr("laneReview.reason.unavailable") }));
-          deliverStatus = 200;
-          await page.locator("[data-lane-review-send]").click();
-          await page.locator("[data-lane-review-sent]").waitFor({ timeout: 15_000 });
-          await page.waitForFunction(() => document.querySelector("[data-lane-review-sent]")?.getAttribute("data-receipt") === "delivered");
-          await frame("sent", "[data-lane-review-sent]", new RegExp(`build.*${tr("laneReview.delivered")}`));
-          const footerStyle = () => page.locator("[data-lane-review-sent]").evaluate((element) => {
-            const style = getComputedStyle(element);
-            return { color: style.color, weight: Number(style.fontWeight), size: style.fontSize };
-          });
-          const delivered = await footerStyle();
-          /* A send that was not delivered or not confirmed leads with the outcome in its own tone and weight. */
-          for (const [state, receipt, expected] of [
-            ["unconfirmed", { status: "uncertain", resend: "verify-first" }, new RegExp(`^${tr("laneReview.sentUnconfirmed", { stage: "build", time: "" }).split("(")[0]!.trim()}`)],
-            ["rejected", { status: "rejected", resend: "safe" }, new RegExp(`^${tr("laneReview.sentFailed", { stage: "build", time: "" }).split("(")[0]!.trim()}`)],
-          ] as const) {
-            operationReceipt = receipt;
-            await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-            await page.waitForFunction((name) => document.querySelector("[data-lane-review-sent]")?.getAttribute("data-receipt") === name, state === "rejected" ? "failed" : state);
-            await frame(state, "[data-lane-review-sent]", expected);
-            const style = await footerStyle();
-            if (style.color === delivered.color || style.weight <= delivered.weight) fail(`${state}: the receipt line keeps the delivered line's colour ${delivered.color} or weight ${delivered.weight}: ${JSON.stringify(style)}`);
-          }
+          await page.locator("[data-lane-review-rows]", { hasText: "line 0a" }).waitFor();
+          await frame("moved", '[data-lane-review-file-view="src/app.ts"]', "line 0a");
 
           lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, lane.git("rev-parse", "main"));
           await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-          const main = lane.git("rev-parse", "main");
           await frame("empty", "[data-lane-review-empty]", tr("laneReview.empty"));
-          const emptySheet = await page.locator("[data-lane-review]").evaluate((element) => ({ text: element.textContent ?? "", files: element.querySelectorAll("[data-lane-review-files]").length }));
-          if (emptySheet.text.split(short(main)).length - 1 > 2) fail(`empty: the pair ${short(main)} is named more than twice`);
-          if (emptySheet.files) fail("empty: an empty file column remains");
+          if (await page.locator("[data-lane-review-files]").count()) fail("empty: an empty file column remains");
         }
         if (pageErrors.length) fail(`page errors: ${pageErrors.join(" | ")}`);
       } catch (error) {
@@ -4526,7 +4435,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
             const probeX = Math.min(w - 2, Math.max(box.left + 2, isPhone ? w / 2 : box.left + 20));
             const probeY = Math.max(0, Math.min(h - 2, box.top + box.height / 2));
             const hit = document.elementFromPoint(probeX, probeY);
-            const controls = [...sheet.querySelectorAll<HTMLElement>("header a, header button, :scope > div:first-of-type a, :scope > div:first-of-type button")].map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0);
+            const controls = [...sheet.querySelectorAll<HTMLElement>("[data-preview-bar] a, [data-preview-bar] button")].map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0);
             const md = sheet.querySelector<HTMLElement>("[data-md-scroll]");
             return {
               state: sheet.dataset.artifactState, kind: sheet.dataset.artifactKind, z: Number(getComputedStyle(sheet).zIndex),
@@ -4559,10 +4468,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
         const tableFits = await page.evaluate(() => { const md = document.querySelector<HTMLElement>("[data-md-scroll]")!; return md.scrollWidth <= md.clientWidth + 1; });
         if (!tableFits) fail("markdown: the table widens the document");
         await page.locator("[data-preview-mode='source']").click();
-        await page.waitForSelector("[data-line-number]", { timeout: 10_000 });
-        /* The frame shows the source, not the moment it starts loading: wait until the footer no longer reads zero bytes loaded. */
-        const nothingLoaded = tr("preview.loadedOf", { loaded: "0 B", size: "" }).trim();
-        await page.waitForFunction((zero) => { const sheet = document.querySelector("[data-artifact-preview]"); return Boolean(sheet && !(sheet.textContent ?? "").includes(zero)); }, nothingLoaded, { timeout: 20_000 });
+        await page.waitForSelector("[data-line-number]", { timeout: 20_000 });
         await shot("markdown-source");
         /* Modal: Tab from the sheet never reaches the album rows behind it. */
         for (let press = 0; press < 14; press += 1) await page.keyboard.press("Tab");
@@ -4585,7 +4491,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
         }
         /* A binary file with a text extension lists as a row that cannot open, so it never reaches a sheet whose header and body disagree. */
         if ((await page.locator("[data-task-file='docs/binary.md'] button").count()) !== 0) fail("list: the binary file with a text extension is a button");
-        for (const [state, file, expected] of [["denied", "link.md", "denied"], ["oversized", "data/huge.txt", "oversized"]] as const) {
+        for (const [state, file, expected] of [["link", "link.md", "link"], ["oversized", "data/huge.txt", "oversized"]] as const) {
           await open(file);
           await page.waitForSelector(`[data-artifact-state="${expected}"]`, { timeout: 20_000 });
           const reading = await sheetReading(state);
