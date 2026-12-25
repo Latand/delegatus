@@ -1015,6 +1015,8 @@ function ViewerApp() {
       applyProject(key);
       recordFocusNavigation(file, key);
       setOpenNonce((value) => value + 1);
+      focusNonceRef.current += 1;
+      setFocusRequest({ path: file.path, nonce: focusNonceRef.current, catalog: false });
     },
     [applyProject],
   );
@@ -1811,7 +1813,12 @@ function ViewerApp() {
         const file = firstFileAtPath(allFiles, target.path);
         if (file) {
           if (project === OVERVIEW) openOverOverview(file);
-          else openFile(file);
+          else {
+            openFile(file);
+            /* Replace the closing sheet in this tap. Waiting for the dashboard's
+               focus effect lets Back land on the previous chat first. */
+            mobileNav.push({ kind: "chat", id: file.path });
+          }
         }
       } else if (target.kind === "pipeline" || target.kind === "stage") {
         mobileNav.push({ kind: "pipeline", id: target.pipelineId });

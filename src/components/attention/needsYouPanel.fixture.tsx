@@ -88,6 +88,7 @@
  *   &asks=one             with `scenario=stops`: one form beside five stopped
  *                         lanes and no request; answering it takes it away
  */
+import { viewBus } from "@/hooks/viewPresenceBus";
 import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
 import type { AttentionRequestV1 } from "@/lib/attention/types";
 import { createRoot } from "react-dom/client";
@@ -723,6 +724,22 @@ function tickAnswer(project: string) {
   };
 }
 let agentAsk: AttentionRequestV1 | null = null;
+/* Hold the poll with the request already in it while the reader changes screens. */
+const writing = params.get("writing");
+const reply = Promise.withResolvers<void>();
+const attention = {
+  project: () => viewBus.getContext().project,
+  reader: voice,
+  target: writing === "other" ? plan : prose,
+  get conversationId() { return idOf(this.target); },
+  waiting: false,
+  release: reply.resolve,
+};
+export type WritingWindow = typeof window & { attention: typeof attention; __fixtureRaise: boolean; __fixtureAsk?: string[] };
+if (writing) {
+  setKanbanCardsOpenByDefault(true);
+  Object.assign(window, { attention });
+}
 /* What Legatus said in its chat: the operator's ask, then its answers, in the transcript's own lines. */
 function legatusTranscript(): string {
   const line = (secondsAgo: number, body: Record<string, unknown>) => JSON.stringify({ timestamp: iso(secondsAgo), ...body });
@@ -1106,10 +1123,17 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const at = new Date();
     if (!agentAsk && (window as unknown as { __fixtureRaise?: boolean }).__fixtureRaise) agentAsk = {
       id: "attention_fixture", createdAt: at.toISOString(), requestedBy: { rootId: "root-fixture" }, origin: "root-agent",
-      target: { kind: "conversation", path: prose }, frameAtCreation: { project: D, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
-      intent: "open", zoom: "inspect", reason: say("Експорт звітів готовий до перегляду", "The report export is ready to look at"), state: "accepted", stateChangedAt: at.toISOString(),
-      expiresAt: new Date(at.getTime() + 600_000).toISOString(), offeredTo: device ? [device] : [], ...(device ? { acknowledgedBy: device, acceptedVia: "auto-follow" } : {}), returnPoints: [], revision: 1,
+      target: { kind: "conversation", path: attention.target }, frameAtCreation: { project: attention.target === plan ? S : D, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason: say("Експорт звітів готовий до перегляду", "The report export is ready to look at"), stateChangedAt: at.toISOString(),
+      expiresAt: new Date(at.getTime() + 600_000).toISOString(), returnPoints: [], revision: 1,
+      ...(writing && writing !== "directed"
+        ? { state: "pending", delivery: "notice", offeredTo: [] }
+        : { state: "accepted", offeredTo: device ? [device] : [], ...(device ? { acknowledgedBy: device, acceptedVia: "auto-follow" } : {}) }),
     };
+    if (writing && agentAsk && url.pathname === "/api/attention") {
+      attention.waiting = true;
+      await reply.promise;
+    }
     if (url.pathname === "/api/attention/attention_fixture" && method === "POST" && agentAsk) {
       const event = JSON.parse(String(init?.body)) as AttentionEvent;
       const outcome = applyAttentionEvent(agentAsk, event, { now: at });
