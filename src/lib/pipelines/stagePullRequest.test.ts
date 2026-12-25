@@ -3,7 +3,7 @@ import { ensureStagePullRequest } from "./stagePullRequest";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { pipelineArtifactsDir } from "./store";
 import { fs, os, path, realExec, engineModule, tickPipelines, loadPipelines, savePipelines, finishReported } from "./engine.fixture";
-import { REMOTE, isBodyPatch, fixture, publishedHeadFixture } from "./stagePullRequest.fixture";
+import { REMOTE, isBodyPatch, fixture, unsafeSummary, publishedHeadFixture } from "./stagePullRequest.fixture";
 
 test.each(["publisher", "conflicting"])("native stage fixtures choose their own Git identity in the %s environment", async (mode) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "stage-git-environment-"));
@@ -447,5 +447,22 @@ test("C: retrying a legacy terminal-output forge refusal never publishes its loc
     expect(retried.runs[1]!.attempts[0]!.terminalOutputPublication).toBeUndefined();
     expect(retried.delivery?.target.pr).toBe(17);
     expect(retried.state).toBe("completed");
+  } finally { f.close(); }
+});
+
+test.each([true, false])("a missing report uses only a safe lane commit (safe %s)", async safe => {
+  const f = await fixture("Зменшити розмір кешу");
+  try {
+    const title = "Limit the cache";
+    const description = "Keep the last ten results.";
+    await f.git(f.worktree, "commit", "--allow-empty", "-m", title, "-m", safe ? description : unsafeSummary,
+      "-m", "Reviewed-by: fixture");
+    const body = safe ? title + "\n\n" + description : "Implementation completed; see the committed changes and checks.";
+    f.setExpectedBody(body);
+    f.h.setConversationActive(false);
+    await tickPipelines([finishReported(f.h, "/codex/stage-1.jsonl", "pass", "Internal transcript detail.")], f.h.ports);
+    const create = f.calls.find(args => args[1] === "create")!;
+    expect(create[create.indexOf("--title") + 1]).toBe(safe ? title : "Implement project changes");
+    expect(f.body()).toBe(body);
   } finally { f.close(); }
 });
