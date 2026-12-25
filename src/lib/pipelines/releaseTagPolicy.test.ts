@@ -8,6 +8,7 @@ import { prepareStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageA
 import { releasePublishStages, releaseStages } from "@/lib/release/stages";
 import { assignPipelineDelivery, buildPipeline, savePipelines } from "./store";
 import { pipelineRoleLookup } from "./roles";
+import { mutateReleaseProject } from "@/lib/release/store";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
 import type { PipelineRoleId, PipelineStageAttempt } from "./types";
 import { accountManager } from "@/lib/accounts/manager";
@@ -121,6 +122,12 @@ async function fixture(standalone = false) {
   const stages = normalized.stages!;
   const pipeline = buildPipeline({ id, task: "Release", project: "fixture", repoDir: path.join(root, "repo"),
     stages, srcPath: null, srcConversationId: null, now: NOW });
+  const verify = (commit?: string) => mutateReleaseProject(pipeline.project, row => ({ ...row, live: {
+    key: id, phase: "publish", cut: ancestor, lastTag: "v1.2.2", trigger: "requested", startedAt: 0,
+    pipelineId: id, taskId: null, request: null,
+    verifiedCapture: commit ? { commit, seal: "llv-readme-test:" + "a".repeat(64) } : undefined,
+  } }));
+  verify(head);
   pipeline.lastPassedCommit = head;
   pipeline.publishedCommit = head;
   const review = pipeline.stages.find(item => item.id === "review")!;
@@ -164,8 +171,20 @@ async function fixture(standalone = false) {
   const tag = (target = head, name = "v1.2.3") => git("tag", "-a", name, target, "-m", `Release ${name}`);
   const push = (...args: string[]) => run(lane, ["push", ...args]);
   const close = async () => { for (const receipt of receipts) await fs.rm(receipt, { recursive: true, force: true }); await fs.rm(root, { recursive: true, force: true }); };
-  return { root, lane, remote, source, nativeGit, pipeline, stage, reviewedAttempt, acceptFix, ancestor, head, bind, git, run, tag, push, close, environment: () => env };
+  return { verify, root, lane, remote, source, nativeGit, pipeline, stage, reviewedAttempt, acceptFix, ancestor, head, bind, git, run, tag, push, close, environment: () => env };
 }
+
+test("tag admission requires controller capture verification of the same head", async () => {
+  const f = await fixture(true);
+  try {
+    for (const commit of [undefined, f.ancestor]) {
+      f.verify(commit);
+      expect(buildReleaseTagPolicy(f.pipeline, f.stage)).toHaveProperty("refused");
+    }
+    f.verify(f.head);
+    expect(buildReleaseTagPolicy(f.pipeline, f.stage)).toHaveProperty("head", f.head);
+  } finally { await f.close(); }
+});
 
 async function dropReleaseProof(f: Awaited<ReturnType<typeof fixture>>, change: string, receipt: string) {
   if (change === "owner proof removed") {
@@ -360,6 +379,7 @@ test.each(["unreviewed", "stale review", "stale acceptance", "reviewed final hea
       const fixedHead = await f.git("rev-parse", "HEAD");
       expect(fixedHead).not.toBe(f.head);
       await f.git("push", "origin", "HEAD:refs/heads/main");
+      f.verify(fixedHead);
       f.pipeline.lastPassedCommit = fixedHead;
       f.pipeline.publishedCommit = fixedHead;
       if (scenario === "reviewed final head" || scenario === "stale review") {

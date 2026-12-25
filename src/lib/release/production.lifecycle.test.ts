@@ -70,7 +70,7 @@ function fixture() {
     updatedAt: at, setBy: { kind: "gateway", project, conversationId: null, seatEpoch: null }, why: null });
   adapter.ports.observe = async () => ({
     policy: { ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] },
-    repoDir: process.cwd(), src: "seat", recoveryForPipeline: parent.id,
+    repoDir: process.cwd(), src: "seat", captureSeal: "llv-readme-test:" + "a".repeat(64), recoveryForPipeline: parent.id,
     recovery: child.merge?.state === "merged" && child.merge.mergeCommit && child.merge.prNumber
       ? { commit: child.merge.mergeCommit, pr: child.merge.prNumber, cut: brief.cut } : null,
   });
@@ -739,7 +739,7 @@ test("a lost successor handoff receipt recovers one real publish lane across pro
     spy.mockRestore();
     ports.supersedingTag = async () => null;
     ports.observe = async()=>({policy:{...${JSON.stringify({ ...ready(), mainVersion: "1.1.0", deployments: [{ revision: brief.cut, at: 0 }] })},isAncestor:()=>true},
-      repoDir:process.cwd(),src:"seat",recoveryForPipeline:rows[0].id,
+      repoDir:process.cwd(),src:"seat",captureSeal: "llv-readme-test:" + "a".repeat(64), recoveryForPipeline:rows[0].id,
       recovery:{commit:${JSON.stringify(head)},pr:7,cut:${JSON.stringify(brief.cut)}}});
     const enginePorts = {roleLookup:pipelineRoleLookup,projectForCwd:()=>project,sourcePathAllowed:()=>true,conversationIdForPath:()=>"creator",now:()=>at,
       preflightRepo:async()=>({ok:true,repoDir:process.cwd(),gitCommonDir:process.cwd()+"/.git",worktreeParent:process.cwd()}),

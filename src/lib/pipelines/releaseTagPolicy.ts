@@ -1,3 +1,4 @@
+import { readReleaseProject } from "@/lib/release/store";
 import type { EffectivePipelineRole, Pipeline, PipelineStage } from "./types";
 
 export function isReleasePublishStage(stage: PipelineStage, role: EffectivePipelineRole = stage.effectiveRole): boolean {
@@ -36,6 +37,11 @@ export function buildReleaseTagPolicy(pipeline: Pipeline | null | undefined, sta
   // acceptance of the fix's resulting head.
   if (!passed && !accepted) {
     return { refused: "release tag requires an accepted review checkpoint for the exact published head" };
+  }
+  const run = readReleaseProject(pipeline.project).live;
+  if (run?.phase !== "publish" || run.pipelineId !== pipeline.id || run.verifiedCapture?.commit !== pipeline.lastPassedCommit
+    || !/^llv-readme-[a-zA-Z0-9_-]+:[a-f0-9]{64}$/.test(run.verifiedCapture.seal)) {
+    return { refused: "release tag requires a verified README capture for the reviewed commit" };
   }
   return { head: pipeline.lastPassedCommit, remote: delivery.target.remote, branch: delivery.target.branch };
 }

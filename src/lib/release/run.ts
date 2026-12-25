@@ -7,6 +7,7 @@ import { releasePublishStages, releaseStages } from "./stages";
 import { appendReleaseOutcome, mutateReleaseProject, readReleaseProject, RELEASE_VERSION_REVERTED, type ReleaseRun, type ReleaseProject } from "./store";
 import type { ReleaseSetting } from "./settings";
 
+const capturePattern = /^llv-readme-[a-zA-Z0-9_-]+:[a-f0-9]{64}$/;
 export interface ReleasePorts {
   now: () => number;
   settings: (project: string) => ReleaseSetting | null | undefined;
@@ -81,6 +82,8 @@ async function admit(project: string, ports: ReleasePorts): Promise<string | nul
       if (ports.lookup?.(run.key)) return "release: release-in-flight";
       return settle(project, ports, run, "failed", RELEASE_VERSION_REVERTED) ? `release: ${RELEASE_VERSION_REVERTED}` : null;
     }
+    if (releasePrMerged && (!run.verifiedCapture || run.verifiedCapture.commit !== candidate.commit
+      || run.verifiedCapture.seal !== observed.captureSeal)) return "release: awaiting verified README capture";
     if (!releasePrMerged) {
       return settle(project, ports, run, "failed", "release-recovery-evidence-changed") ? "release: recovery-candidate-changed" : null;
     }
@@ -232,6 +235,7 @@ async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, 
   lane: NonNullable<ReturnType<ReleasePorts["pipeline"]>>, captureSeal?: string): Promise<string | null> {
   const { commit, pr } = proof;
   if (!/^[a-f0-9]{40}$/.test(commit) || !Number.isSafeInteger(pr) || pr < 1 || !claim.request || !claim.pipelineId) return null;
+  if (!captureSeal || !capturePattern.test(captureSeal)) return "release: awaiting verified README capture";
   const setting = ports.settings(project);
   if (!setting?.enabled) return null;
   const request: CreatePipelineRequest = { ...claim.request, task: `${claim.request.task}: публікація`, baseRef: commit, finishesTask: true,
@@ -242,7 +246,7 @@ async function handoff(project: string, ports: ReleasePorts, claim: ReleaseRun, 
   const key = `${claim.key}:publish`;
   const transitioned = mutateReleaseProject(project, current => current.live?.key === claim.key && current.live.cut === claim.cut
     && current.live.taskId === claim.taskId && current.live.pipelineId === claim.pipelineId && current.live.phase !== "publish"
-    ? { ...current, live: { ...current.live, key, phase: "publish", releasePipelineId: claim.pipelineId!, pipelineId: null, request,
+    ? { ...current, live: { ...current.live, key, phase: "publish", verifiedCapture: { commit, seal: captureSeal }, releasePipelineId: claim.pipelineId!, pipelineId: null, request,
         trigger: fromEngine ? claim.trigger : "recovery" } } : current);
   if (transitioned.live?.key !== key) return null;
   return admit(project, ports);
@@ -280,6 +284,8 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
       if (recovery) {
         if (decision.state !== "due" || !decision.cut) return `release: ${decision.reason}`;
         if (!/^[a-f0-9]{40}$/.test(recovery.commit) || !Number.isSafeInteger(recovery.pr) || recovery.pr < 1) return "release: recovery-candidate-invalid";
+        const seal = observed.captureSeal;
+        if (!seal || !capturePattern.test(seal)) return "release: awaiting verified README capture";
         const runCut = recovery.cut!;
         const key = `release-recovery:${observed.policy.mainVersion}:${recovery.commit}`;
         const request: CreatePipelineRequest = { task: `Release ${observed.policy.mainVersion}: publication recovery`, repoDir: observed.repoDir,
@@ -290,7 +296,7 @@ export function productionReleaseController(ports: ReleasePorts): ReleaseControl
             approval: !setting.askBeforePublish ? JSON.stringify(setting.publishApproval ?? { at: setting.updatedAt, by: setting.setBy, why: setting.why }) : undefined }) };
         mutateReleaseProject(project, current => current.live ? current : { ...current, live: { key, cut: runCut,
           lastTag: observed.policy.lastTag.name, trigger: "recovery", phase: "publish", startedAt: now,
-          releasePipelineId: observed.recoveryForPipeline,
+          releasePipelineId: observed.recoveryForPipeline, verifiedCapture: { commit: recovery.commit, seal },
           requestedAt: row.request?.at ?? null, taskId: null, pipelineId: null, request } });
         return admit(project, ports);
       }

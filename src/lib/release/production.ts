@@ -13,7 +13,8 @@ import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSucce
 import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
-import { captureSealAt, releaseCutFromTag } from "../../../scripts/release-verify";
+import { statePath } from "@/lib/configDir";
+import { verifiedCaptureSeal, releaseCutFromTag } from "../../../scripts/release-verify";
 import { readReleaseProject, terminalReleasePreparation } from "./store";
 import type { CreatePipelineRequest, Pipeline } from "@/lib/pipelines/types";
 import { MAX_STAGE_PROMPT_LENGTH } from "@/lib/pipelines/limits";
@@ -246,12 +247,13 @@ function mergeActive(lane: Pipeline): boolean {
 }
 
 /** Once a recapture starts its outcome owns the pictures, including failure. */
-export async function approvedReadmeCapture(repoDir: string, lane: Pipeline) {
+export async function approvedReadmeCapture(repoDir: string, lane: Pipeline, integrated: string,
+  directory = statePath("evidence", lane.id, "readme")) {
   const fix = latestOperationalStageAttempt(lane, "shots-fix");
   const source = fix ?? latestOperationalStageAttempt(lane, "capture");
   const proof = source?.report?.provenance;
   if (source?.state !== "passed" || !proof?.head || proof.uncommitted?.length !== 0) return undefined;
-  try { return await captureSealAt(repoDir, proof.head); }
+  try { return await verifiedCaptureSeal(repoDir, proof.head, integrated, directory); }
   catch { return undefined; }
 }
 
@@ -358,7 +360,7 @@ export function releaseControllerForSources(sources: SeatTickSources) {
           recovery = { commit: proof.commit, pr: proof.pr, cut: proof.cut };
           recoveryForPipeline = proof.preparationId;
           const preparation = snapshot.find(proof.preparationId);
-          if (preparation) captureSeal = await approvedReadmeCapture(repoDir, preparation);
+          if (preparation) captureSeal = await approvedReadmeCapture(repoDir, preparation, proof.commit);
         } else if (versionMismatch && releasePrs.length === 1) {
           // Preserve the named missing-cut blocker when GitHub has a candidate
           // but no recorded preparation proves it.

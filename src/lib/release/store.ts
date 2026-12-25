@@ -14,6 +14,7 @@ export interface ReleaseRun {
   /** Absent on legacy preparation lanes. One live record owns both phases. */
   phase?: "publish";
   releasePipelineId?: string;
+  verifiedCapture?: { commit: string; seal: string };
   taskId: string | null; pipelineId: string | null; request: CreatePipelineRequest | null;
 }
 export interface ReleaseProject {

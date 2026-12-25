@@ -71,6 +71,15 @@ export async function captureSealAt(root: string, revision: string): Promise<str
   return captureIdentity(await gitObject(root, "cat-file", "blob", revision + ":" + mediaPath + "/capture-run.json"));
 }
 
+export async function verifiedCaptureSeal(root: string, source: string, integrated: string, directory: string) {
+  const seal = await captureSealAt(root, source);
+  const inputs = {
+    generatorSha256: digest(await gitObject(root, "cat-file", "blob", source + ":scripts/capture-readme-media.ts")),
+    seedSha256: digest(await gitObject(root, "cat-file", "blob", source + ":scripts/readme-demo-state.ts")),
+  };
+  return await verifyCapturedTree(root, integrated, inputs, seal, directory) ? seal : undefined;
+}
+
 function validCapture(root: string, inputs: CaptureInputs, evidenceDir: string | undefined, files: Map<string, Buffer>): boolean {
   const record = files.get("capture-run.json")!;
   if (!record.equals(files.get("provenance.json")!)) return false;
