@@ -11811,9 +11811,16 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     const cloud = structuredClone(original);
     let submissionDispatched = false;
     let recordConnectFailure: ((code: NonNullable<CloudSubmissionNotStartedError["environmentFailure"]>) => Promise<void>) | undefined;
+    let holdsExportSlot = false;
     try {
-      if (observing && savesCloudDiff(stage, attempt) && !hasCloudDiff(original)
-        && await recoverCloudDiff(pipeline, stage, attempt, original, ports)) return;
+      if (observing && savesCloudDiff(stage, attempt) && !hasCloudDiff(original)) {
+        if (await recoverCloudDiff(pipeline, stage, attempt, original, ports)) return;
+        // A turn already seen finished is read again only by a job that holds
+        // the slot its export needs, so waiting for one costs no provider read.
+        if (original.observed && original.observed.state !== "pending" && !(holdsExportSlot = takeExportSlot())) {
+          ports.scheduleTick?.(1000); return;
+        }
+      }
       if (remaining <= 0 && !observing) throw new Error(`${label} stage timed out`);
       if (recovering) {
         cloud.submissionRecovery = { state: "running", deadlineAt: new Date(unixMs(ports.now()) + Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining)).toISOString() };
@@ -12059,7 +12066,12 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         const saves = savesCloudDiff(stage, attempt);
         let unsaved: unknown;
         if (observed.state !== "pending" && saves && !hasCloudDiff(cloud)) {
-          if (!takeExportSlot()) { ports.scheduleTick?.(1000); return; }
+          if (!holdsExportSlot && !takeExportSlot()) {
+            // Keep the answer for the wait above. The read succeeded, so
+            // earlier failed reads no longer count.
+            delete cloud.failures; delete cloud.error;
+            await checkpoint(cloud); ports.scheduleTick?.(1000); return;
+          }
           clearTimeout(timer);
           try {
             const patch = await saveCloudDiff(pipeline, stage, attempt, cloud, ports);
