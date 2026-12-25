@@ -141,7 +141,7 @@ export type CloudStageAttempt = {
    * spend `refusals`, and `offline` counts consecutive offline responses. `ended`
    * names why watching stopped without a diff. */
   save?: { failures: number; nextAt: string; completed?: true; offline?: number; refusals?: number; headChanged?: true; ended?: string };
-  /** The provider's last answer about a Codex task, and when it was read (#4773). */
+  /** The provider's last answer about the task, and when it was read (#4773). */
   observed?: { state: CloudTaskObservation["state"]; at: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
