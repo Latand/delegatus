@@ -79,13 +79,13 @@ This section states what the code does now.
 **The rule.** When work starts on a task in `inbox`, it becomes `assigned`. A task in `assigned`, `blocked` or `done` keeps its status. No writer is recorded for the move (`statusBy` is cleared), so it is never attributed to a person. The rule is `statusOnStart` in `src/lib/tasks/membership.ts`, and both kinds of start use it.
 
 - **A local launch** applies it when the launch receipt is reserved, before the process opens, and records an assignment row.
-- **A stage in Claude Cloud or Codex Cloud** opens no launch. It applies the rule to every task its pipeline lists once the submission is durable, before the provider is called, and records no assignment row (`src/lib/pipelines/cloudTaskStart.ts`). A submission whose outcome is unknown counts as started.
+- **A stage in Claude Cloud or Codex Cloud** opens no launch. It applies the rule to every task its pipeline lists once the submission is durable, before the provider is called, and records no assignment row (`src/lib/pipelines/cloudTaskStart.ts`). The task keeps the start in `cloudStarts`, with the status it had before. A submission whose outcome is unknown counts as started.
 
-**Once per attempt.** The cloud attempt records the tasks it has applied the rule to (`cloudTaskStarts`). A person or an agent who returns one to the Inbox is left alone by later passes and restarts; the next attempt or stage moves it again. A lane that was already running in the cloud is caught up on the first controller pass, and a task linked while the stage runs is moved on the next one.
+**Once per attempt.** The task records the start in the same transaction as its status, so a lane save that fails afterwards loses nothing: the next pass repeats the write and it changes nothing. The attempt keeps `cloudTaskSync`, what the controller last applied, only so later passes read no task. A person or an agent who returns one to the Inbox is left alone by later passes and restarts; the next attempt or stage moves it again. A lane that was already running in the cloud is caught up on the first controller pass, and a task linked while the stage runs is moved on the next one.
 
 **A start that never ran is taken back.** A refused local launch and a cloud submission that proved it never started follow the same rule: the task returns to the Inbox only if that start moved it and nothing else holds it, either a live assignment row or another cloud start. A draft, or a paused or parked lane that never submitted, starts nothing. A cloud submission with a retry still due keeps the task where it is.
 
-**One limit.** Clearing a hold and changing assignments read the column from assignment rows alone. Either can return a task to the Inbox while only a cloud stage is working on it, and the next attempt moves it again.
+**A column chosen from the task's own state.** Clearing a hold, on the server and in both board editors, and changing assignments ask `taskHasOwner` in `src/lib/tasks/types.ts`: a live assignment row or a recorded cloud start keeps the task in `assigned`. As with an assignment row, a cloud start stays on the task after its stage ends. A changed assignment never takes a task out of the Inbox because of a cloud start alone, so an explicit return to the Inbox stands.
 
 ## Question 1. Which states the operator reads at a glance
 

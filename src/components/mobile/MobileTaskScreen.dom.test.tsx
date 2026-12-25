@@ -257,6 +257,21 @@ test("the status is a sheet: a choice moves the task with a guarded write and a 
   expect(patches.map((entry) => (entry.body as { status?: string }).status)).toEqual(["blocked", "assigned"]);
 });
 
+test("clearing a hold returns a task a cloud stage works on to In progress, and one nobody works on to the Inbox", async () => {
+  const patches: Array<{ id: string; body: PatchBody }> = [];
+  const held = { ...theTask, status: "blocked", assignments: [], hold: { kind: "operator", note: "Choose the release", since: iso(60), by: "operator" } } as unknown as BoardTask;
+  for (const subject of [{ ...held, cloudStarts: [{ key: "cloud-attempt", from: "inbox" as const }] }, held]) {
+    const { host } = mount(taskPorts(patches), noPipelinePorts, subject);
+    click(q(host, "[data-phone-task-status-pill]"));
+    const sheets = qa(dom.document.body as unknown as HTMLElement, "[data-phone-task-status-sheet]");
+    click(q(sheets.at(-1)!, '[data-phone-task-status="blocked"]'));
+    const form = qa(dom.document.body as unknown as HTMLElement, "[data-hold-editor]").at(-1)!;
+    click(qa(form, "button").find((button) => button.textContent === en("kanban.hold.clear"))!);
+    await sleep(20);
+  }
+  expect(patches.map((entry) => entry.body)).toMatchObject([{ status: "assigned", hold: null }, { status: "inbox", hold: null }]);
+});
+
 test("the title is edited in place and written as the task's text, the description kept", async () => {
   const patches: Array<{ id: string; body: PatchBody }> = [];
   const { host } = mount(taskPorts(patches), noPipelinePorts);

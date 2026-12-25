@@ -11763,7 +11763,7 @@ async function syncCloudStageTasks(pipeline: Pipeline): Promise<boolean> {
   const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
   if (!attempt) return false;
   try {
-    return await syncCloudTaskStart(pipeline, attempt, taskNoteAuthority.get(pipeline));
+    return await syncCloudTaskStart(pipeline, pipeline.cursor!.stageId, attempt, taskNoteAuthority.get(pipeline));
   } catch (error) {
     if (error instanceof StateSnapshotChangedError) throw error;
     console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
@@ -11801,6 +11801,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (!lane || !current || current.n !== n || current.historical || lane.cursor?.stageId !== stageId
           || receiptFence(lane) !== originalReceiptFence || JSON.stringify(comparable) !== JSON.stringify(expected)
           || !receiptOnly && !sameCloudIntent(lane, stageId, n, expected, authority)) return false;
+        // A new submission applies the task rule again, whatever an earlier one of
+        // this attempt recorded: a withdrawal may have been lost with its save.
+        if (current.cloud?.phase === "reserved" && next.phase === "submitting") delete current.cloudTaskSync;
         current.cloud = structuredClone(next);
         if (failedReceipt) { current.cloud.phase = "failed"; current.cloud.error = priorError ?? current.error ?? `${label} stage failed`; }
         if (accountId) current.accountId = accountId;

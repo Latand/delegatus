@@ -1,5 +1,7 @@
 import { expect, test, boardTask, createPipelineFromRequest, loadPipelines, loadTasks, patchPipeline, path, savePipelines, saveTasks, spawnSync } from "./engine.fixture";
-import { patchTask } from "@/lib/tasks/commands";
+import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
+import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
+import { applyAssignmentPatches, patchTask } from "@/lib/tasks/commands";
 import { admitReservedLaunch, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -44,12 +46,49 @@ async function passUntil(h: Harness, done: () => boolean) {
   expect(done()).toBe(true);
 }
 
-function returnToInbox(id: string, at: string) {
+function edit(id: string, input: Parameters<typeof patchTask>[2], at: string) {
   mutateTasks(tasks => {
-    const moved = patchTask(tasks, id, { status: "inbox" }, at, { statusActor: { kind: "operator" } });
+    const moved = patchTask(tasks, id, input, at, { statusActor: { kind: "operator" } });
     if (!moved.ok) throw new Error(moved.error);
     return { tasks: moved.tasks, result: null };
   });
+}
+
+const returnToInbox = (id: string, at: string) => edit(id, { status: "inbox" }, at);
+function setHold(h: Harness) {
+  edit("task-a", { hold: { kind: "operator", note: "Choose the release" } }, h.ports.now());
+  expect(task("task-a").status).toBe("blocked");
+}
+const clearHold = (h: Harness) => edit("task-a", { hold: null }, h.ports.now());
+
+/** A message to another agent that never arrived, as the assign route records it. */
+function failedSend(h: Harness) {
+  mutateTasks(tasks => {
+    const sent = applyAssignmentPatches(tasks, "task-a", [{ launchId: "launch-other", path: null, panePid: null, state: "failed",
+      error: "the fixture refused the send", at: h.ports.now() }], h.ports.now());
+    if (!sent.ok) throw new Error(sent.error);
+    return { tasks: sent.tasks, result: null };
+  });
+}
+
+/** Another writer takes the pipeline lease right after a pass moved a task, so
+    the lane save that follows each such write fails once, up to `limit` times. */
+type LeasePort = { acquireLease(waitMs?: number): Promise<string> };
+const leasePort = SqliteStateCollection.prototype as unknown as LeasePort;
+const acquireLease = leasePort.acquireLease;
+async function collidingAfterTaskMoves(run: () => Promise<void>, limit = Infinity): Promise<number> {
+  let seen = JSON.stringify(statuses()), collisions = 0;
+  leasePort.acquireLease = async function (this: LeasePort, waitMs) {
+    // A controller pass saves with no wait; every other writer queues.
+    if (waitMs === 0 && collisions < limit && JSON.stringify(statuses()) !== seen) {
+      seen = JSON.stringify(statuses());
+      collisions++;
+      throw new FileTransactionBusyError("the fixture holds the pipeline lease");
+    }
+    return acquireLease.call(this, waitMs);
+  };
+  try { await run(); } finally { leasePort.acquireLease = acquireLease; }
+  return collisions;
 }
 
 /** The harness spawn is a fake; this adds the launch admission the registry runs
@@ -280,5 +319,88 @@ test("a task of two cloud pipelines stays assigned while either of them holds it
   await act(h, { action: "pause" }, first);
   await passes(h);
   expect(state(first)).toBe("paused");
-  expect(task("task-a")).toEqual(moved);
+  // Its record of who holds it changes; the column, its author and its age do not.
+  expect(task("task-a")).toMatchObject({ status: "assigned", updatedAt: moved.updatedAt });
+  expect(task("task-a").statusBy).toBeUndefined();
+});
+
+test.each([
+  ["a hold set and cleared while the stage runs", async (h: Harness) => { await submitted(h); setHold(h); await passes(h, 1); clearHold(h); }],
+  ["a hold present at the start and cleared later", async (h: Harness) => {
+    setHold(h); await submitted(h);
+    expect(task("task-a").status).toBe("blocked");
+    clearHold(h);
+  }],
+  ["a failed send to another agent", async (h: Harness) => { await submitted(h); failedSend(h); }],
+  ["a park, a hold set and cleared, and retry-stage on the same task", async (h: Harness) => {
+    await submitted(h);
+    h.advanceWallClock!(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(h.ports.now()));
+    await passUntil(h, () => lane().state === "needs_decision");
+    setHold(h); clearHold(h);
+    await act(h, { action: "retry-stage" });
+  }],
+] as const)("a cloud stage keeps its task assigned through %s", async (_name, scenario) => {
+  const { h } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  await scenario(h);
+  await passes(h);
+  expect(task("task-a").status).toBe("assigned");
+  expect(lane().state).toBe("running");
+  expect(lane().runs[0]!.attempts).toHaveLength(1);
+  expect(attempt().cloud!.phase).toBe("polling");
+});
+
+test("a task returned to the Inbox stays there through a failed send and later passes", async () => {
+  const { h } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  await submitted(h);
+  returnToInbox("task-a", h.ports.now());
+  await passes(h, 1);
+  failedSend(h);
+  await passes(h);
+  expect(task("task-a").status).toBe("inbox");
+});
+
+test("a start whose lane save collided is still taken back when the submission proves it never started", async () => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }, { id: "task-b", status: "assigned" }]);
+  let atSubmit = "";
+  client.submit = async () => { atSubmit = task("task-a").status; throw new CloudSubmissionNotStartedError("Codex Cloud refused the task", "cloud-limit"); };
+  // The start and the return each lose one lane save.
+  expect(await collidingAfterTaskMoves(async () => {
+    await passUntil(h, () => lane().state === "needs_decision");
+    await passes(h);
+  })).toBe(2);
+  expect(atSubmit).toBe("assigned");
+  expect(attempt().cloud!.submissionUnresolved).toBe(false);
+  expect(statuses()).toEqual({ "task-a": "inbox", "task-b": "assigned" });
+});
+
+test("a return whose lane save collided during a pause does not stop the resumed submission from moving the task", async () => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a" }]);
+  const submit = client.submit;
+  let refusals = 0;
+  client.submit = async input => {
+    if (refusals) return submit(input);
+    refusals++;
+    throw new CloudSubmissionNotStartedError("Codex Cloud is unavailable", "unavailable");
+  };
+  await passUntil(h, () => refusals === 1);
+  await act(h, { action: "pause" });
+  expect(await collidingAfterTaskMoves(() => passes(h, 1))).toBe(1);
+  expect(task("task-a").status).toBe("inbox");
+  // Resumed before any pass could record the return on the lane.
+  await act(h, { action: "resume" });
+  h.advanceWallClock!(60_000);
+  await submitted(h);
+  await passes(h);
+  expect(task("task-a").status).toBe("assigned");
+  expect(attempt().cloud!.phase).toBe("polling");
+});
+
+test.each(["inbox", "assigned"] as const)("a person's return of a task that started in %s, made while the lane save was lost, is not overruled", async status => {
+  const { h, client } = await cloudLane("codex-cloud", [{ id: "task-a", status }, { id: "task-b" }]);
+  const submit = client.submit;
+  // Nothing has recorded the start on the lane when the person acts.
+  client.submit = async input => { returnToInbox("task-a", h.ports.now()); return submit(input); };
+  expect(await collidingAfterTaskMoves(() => submitted(h), 1)).toBe(1);
+  await passes(h);
+  expect(statuses()).toEqual({ "task-a": "inbox", "task-b": "assigned" });
 });

@@ -41,7 +41,7 @@ import { formatConversationHash } from "@/lib/accounts/identity";
 import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
-import { TASK_COLORS, TASK_PRIORITIES, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
+import { TASK_COLORS, TASK_PRIORITIES, taskHasOwner, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
@@ -981,8 +981,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
         <MobileSheet name="status" title={t("mobile2.task.statusTitle")} onClose={() => { setHoldEditing(false); close(); }}>
           {holdEditing ? <div className="px-4"><TaskHoldEditor hold={task?.hold} onCancel={() => setHoldEditing(false)} onSave={(hold: Partial<TaskHold> | null) => {
             setHoldEditing(false); close();
-            const hasOwner = task?.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state));
-            move(status, hold ? "blocked" : hasOwner ? "assigned" : "inbox", true, { hold });
+            move(status, hold ? "blocked" : task && taskHasOwner(task) ? "assigned" : "inbox", true, { hold });
           }} /></div> : <div role="menu" aria-label={t("mobile2.task.statusTitle")} data-phone-task-status-sheet="" className="flex flex-col py-1">
             {KANBAN_STATUSES.map((entry) => {
               const Icon = STATUS_ICON[entry];
