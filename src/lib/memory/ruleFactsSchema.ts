@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { requestRows, ruleRows, scopeRows, validJson } from "./rolePanelSchema";
+import { CHANGE_KINDS, type StoredChangeKind } from "./roleTypes";
 
 /* What the learned rules window counts, orders and marks rules by, as narrow
    rows beside the canonical ones (docs/design/role-memory-panel-reads.md).
@@ -21,39 +22,48 @@ const facts = (prefix: string, from = "") => {
   const json = validJson(prefix), field = (path: string) => `json_extract(${json}, '$.${path}')`;
   const changedAt = `coalesce(${field("changedAt")}, '')`, createdAt = `coalesce(${field("createdAt")}, '')`;
   const mergedAt = `coalesce(${field("mergedAt")}, ${changedAt})`;
+  /* Texts that an import brought stand before the rule's own earlier ones and displaced nothing. */
+  const displacing = `coalesce(json_array_length(${json}, '$.versions'), 0) > coalesce(${field("importedVersions")}, 0)`;
   return `INSERT INTO role_memory_rule_facts
   SELECT substr(${prefix}row_key, 3), ${field("scope")}, ${family(field("scope"))},
     CASE WHEN ${field("state")}='active' THEN 0 WHEN ${field("state")}='merged' AND ${mergedAt}=${createdAt} THEN 2 ELSE 1 END,
     ${createdAt},
-    /* The wording in force began when the last displaced one was saved. */
-    CASE WHEN json_array_length(${json}, '$.versions') > 0 THEN coalesce((SELECT json_extract(displaced.value_json, '$.changedAt')
+    /* The wording in force began when the last displaced one was saved, and that one's id names it. */
+    CASE WHEN ${displacing} THEN coalesce((SELECT json_extract(displaced.value_json, '$.changedAt')
       FROM state_rows displaced WHERE displaced.collection='role_memory' AND json_valid(displaced.value_json)
         AND displaced.row_key='r:' || ${field("versions[#-1]")}), ${changedAt}) ELSE ${createdAt} END,
     CASE ${field("state")} WHEN 'active' THEN '' WHEN 'merged' THEN ${mergedAt} ELSE coalesce(${field("departures[#-1].at")}, ${changedAt}) END,
-    coalesce(json_array_length(${json}, '$.hints'), 0) > 0, ${field("privateSince")}, ${field("check.at")}, ${field("check.through")}, ${field("check.reports")},
-    NULL, 0, NULL, 0
+    CASE WHEN ${displacing} THEN ${field("versions[#-1]")} ELSE '' END, coalesce(json_array_length(${json}, '$.hints'), 0) > 0, ${field("privateSince")}, ${field("check.wording")},
+    coalesce(${field("check.through")}, ''), ${field("check.reports")}, NULL, 0, NULL, 0
   ${from} WHERE ${ruleRows(prefix)} AND ${field("kind")}='rule' AND ${field("versionOf")} IS NULL AND ${field("scope")} IS NOT NULL`;
 };
 
 /** A report the curator's last decision did not cover. Two reports of one
  * millisecond are told apart by the requests that gave them. */
-export const openReport = (rule: string, report: string) => `NOT (${report}.at < coalesce(${rule}.covered_at, '')
-    OR ${report}.at = coalesce(${rule}.covered_at, '') AND ${report}.row_key IN (SELECT value FROM json_each(coalesce(${rule}.covered_reports, '[]'))))`;
+export const openReport = (rule: string, report: string) => `(${report}.at >= ${rule}.covered_at
+    AND NOT (${report}.at = ${rule}.covered_at AND ${report}.row_key IN (SELECT value FROM json_each(coalesce(${rule}.covered_reports, '[]')))))`;
+/** When a rule was last reported, as one step along the reports' own order. */
+export const latestReport = (rule: string, misled: 0 | 1) => `(SELECT given.at FROM role_memory_rule_usage given WHERE given.rule_id=${rule} AND given.misled=${misled} ORDER BY given.at DESC LIMIT 1)`;
 /* "Worth a check", for the one rule: since when its wording waits for a
    decision, and the reports that came after the last one. A wait that an edit
-   carried over is the older of the two. Only a rule in use is marked. */
-const mark = (rule: string) => `UPDATE role_memory_rule_facts SET
-      private_at=CASE WHEN private_since > coalesce(checked_at, '') THEN private_since WHEN hinted AND worded_at > coalesce(checked_at, '') THEN worded_at END,
-      (misled, misled_at)=(SELECT count(*), max(report.at) FROM role_memory_rule_usage report WHERE report.rule_id=role_memory_rule_facts.rule_id AND report.misled=1
-        AND ${openReport("role_memory_rule_facts", "report")}) WHERE rule_id=${rule};
+   carried over is the older of the two. Only a rule in use is marked. The
+   open reports are kept as a number: they are counted anew only when the
+   decision that covers the older ones is another one. */
+const mark = (rule: string) => `UPDATE role_memory_rule_uses SET (covered_at, covered_reports, open)=(SELECT f.covered_at, f.covered_reports,
+        (SELECT count(*) FROM role_memory_rule_usage report WHERE report.rule_id=f.rule_id AND report.misled=1 AND ${openReport("f", "report")}) FROM role_memory_rule_facts f WHERE f.rule_id=role_memory_rule_uses.rule_id)
+        WHERE rule_id=${rule} AND EXISTS (SELECT 1 FROM role_memory_rule_facts f WHERE f.rule_id=role_memory_rule_uses.rule_id
+          AND (f.covered_at IS NOT role_memory_rule_uses.covered_at OR f.covered_reports IS NOT role_memory_rule_uses.covered_reports));
+      UPDATE role_memory_rule_facts SET
+      private_at=CASE WHEN private_since IS NOT NULL THEN private_since WHEN hinted AND checked_wording IS NOT wording THEN worded_at END,
+      misled=coalesce((SELECT open FROM role_memory_rule_uses uses WHERE uses.rule_id=role_memory_rule_facts.rule_id), 0),
+      misled_at=(SELECT CASE WHEN open > 0 THEN ${latestReport("uses.rule_id", 1)} END FROM role_memory_rule_uses uses WHERE uses.rule_id=role_memory_rule_facts.rule_id) WHERE rule_id=${rule};
       UPDATE role_memory_rule_facts SET marked=(gone=${IN_USE} AND (private_at IS NOT NULL OR misled > 0)) WHERE rule_id=${rule}`;
 
 /* A copied store can bring a rule before the wording it displaced. */
 const displaced = (prefix: string) => {
   const json = validJson(prefix), owner = `json_extract(${json}, '$.versionOf')`;
   return `UPDATE role_memory_rule_facts SET worded_at=coalesce(json_extract(${json}, '$.changedAt'), worded_at)
-    WHERE rule_id=${owner} AND EXISTS (SELECT 1 FROM state_rows owner WHERE owner.collection='role_memory'
-      AND owner.row_key='r:' || rule_id AND json_extract(${validJson("owner.")}, '$.versions[#-1]')=substr(${prefix}row_key, 3))`;
+    WHERE rule_id=${owner} AND wording=substr(${prefix}row_key, 3)`;
 };
 
 /* A report counts from when it was given: the request itself is older. */
@@ -87,9 +97,6 @@ const entry = (scope: string, source: string) => {
   GROUP BY 1) AS found WHERE NOT EXISTS (SELECT 1 FROM role_memory_rule_entries held WHERE held.entry_key=found.entry_key)`;
 };
 
-/** What can happen to a rule, in the order a run tells it. */
-export const CHANGE_KINDS = ["joined", "reworded", "moved", "split", "added", "restored", "removed", "kept"] as const;
-export type StoredChangeKind = (typeof CHANGE_KINDS)[number];
 /* The changes of one entry, a row for each rule it touched. A join words its
    target anew and a split words its parts; both belong to that change. The key
    puts an entry's changes in reading order when keys go down. */
@@ -107,16 +114,37 @@ const changes = () => {
     read("added", "created", "item.value", { where: `item.value NOT IN (${parts})`, after: 50_000 }),
     read("restored", "restored", "item.value"), read("removed", "archived", "item.value"), read("kept", "kept", "item.value", { where: "NEW.by='curator'" }),
   ];
+  const kind = `json_extract('${JSON.stringify(CHANGE_KINDS)}', '$[' || did || ']')`;
   return `INSERT INTO role_memory_rule_changes SELECT 'c ' || NEW.entry_key || ' ' || (${CHANGE_KINDS.length} - did) || printf('%06d', 999999 - place),
       ${family("NEW.scope")}, NEW.scope, NEW.at, NEW.by, NEW.pass, did, rule_id, version, detail,
-      (SELECT json_extract(note.value, '$.note') FROM ${list("notes")} AS note WHERE json_extract(note.value, '$.id')=rule_id LIMIT 1)
+      /* A call can do two things to one rule, each with its own reason. */
+      (SELECT json_extract(note.value, '$.note') FROM ${list("notes")} AS note WHERE json_extract(note.value, '$.id')=rule_id
+        AND coalesce(json_extract(note.value, '$.did'), ${kind})=${kind} ORDER BY json_extract(note.value, '$.did') IS NULL LIMIT 1)
     FROM (${all.join(" UNION ALL ")}) WHERE typeof(rule_id)='text'`;
 };
 /* A run stands in the feed once, at its latest call. */
-const run = `INSERT INTO role_memory_rule_runs SELECT NEW.pass, ${family("NEW.scope")}, 'r ' || NEW.pass, NEW.at, 0, 0
+const run = `INSERT INTO role_memory_rule_runs SELECT NEW.pass, ${family("NEW.scope")}, 'r ' || NEW.pass, NEW.at, 0
       WHERE NEW.pass IS NOT NULL AND NOT EXISTS (SELECT 1 FROM role_memory_rule_runs WHERE pass=NEW.pass AND family=${family("NEW.scope")});
-      UPDATE role_memory_rule_runs SET at=max(at, NEW.at), changes=changes + (SELECT count(*) FROM role_memory_rule_changes WHERE change_key > 'c ' || NEW.entry_key || ' ' AND change_key < 'c ' || NEW.entry_key || '!'),
-        reordered=max(reordered, coalesce(json_extract(NEW.lists_json, '$[${LISTS.indexOf("reordered")}]'), 0)) WHERE pass=NEW.pass AND family=${family("NEW.scope")}`;
+      UPDATE role_memory_rule_runs SET at=max(at, NEW.at), reordered=max(reordered, coalesce(json_extract(NEW.lists_json, '$[${LISTS.indexOf("reordered")}]'), 0)) WHERE pass=NEW.pass AND family=${family("NEW.scope")}`;
+
+/* The rules a run touched, each once for a kind of change, with the family the
+   rule is of now (`home`) and the families whose entries told of it. A level's
+   entry repeats the run's joins and removals, a rule can change twice, and a
+   project shows a rule only when both are its own, so the counts beside them
+   keep the two apart: a run of any size is counted by reading a few of them. */
+const touched = `INSERT INTO role_memory_rule_run_rules SELECT NEW.pass, NEW.did, NEW.rule_id, coalesce((SELECT family FROM role_memory_rule_facts WHERE rule_id=NEW.rule_id), ''), json_array(NEW.family)
+      WHERE NOT EXISTS (SELECT 1 FROM role_memory_rule_run_rules held WHERE held.pass=NEW.pass AND held.did=NEW.did AND held.rule_id=NEW.rule_id);
+      UPDATE role_memory_rule_run_rules SET families=(SELECT json_group_array(value) FROM (SELECT value FROM json_each(families) UNION SELECT NEW.family ORDER BY 1))
+        WHERE pass=NEW.pass AND did=NEW.did AND rule_id=NEW.rule_id AND NOT EXISTS (SELECT 1 FROM json_each(families) WHERE value=NEW.family)`;
+const RUN_COUNT = ["pass", "did", "home", "families"];
+const runCount = (row: string, step: 1 | -1) => { const same = RUN_COUNT.map(name => `${name}=${row}.${name}`).join(" AND ");
+  return step > 0 ? `INSERT INTO role_memory_rule_run_counts SELECT ${RUN_COUNT.map(name => `${row}.${name}`).join(", ")}, 0 WHERE NOT EXISTS (SELECT 1 FROM role_memory_rule_run_counts WHERE ${same});
+      UPDATE role_memory_rule_run_counts SET count=count+1 WHERE ${same}`
+    : `UPDATE role_memory_rule_run_counts SET count=count-1 WHERE ${same};
+      DELETE FROM role_memory_rule_run_counts WHERE ${same} AND count=0`; };
+/* A rule that moved, came later than its history or is gone. Its runs are looked for on both sides of its family, so a write that leaves it there finds none. */
+const rehome = (rule: string) => { const home = `coalesce((SELECT family FROM role_memory_rule_facts WHERE rule_id=${rule}), '')`;
+  return ["<", ">"].map(side => `UPDATE role_memory_rule_run_rules SET home=${home} WHERE rule_id=${rule} AND home${side}${home}`).join(";\n      "); };
 
 /* When a curator last read a level. The level's own row says it too, beside a history that can hold megabytes. */
 const level = (prefix: string, from = "") => `INSERT INTO role_memory_rule_levels
@@ -135,9 +163,12 @@ const signal = (row: string) => `INSERT INTO role_memory_rule_signals SELECT sco
         AND NOT EXISTS (SELECT 1 FROM role_memory_rule_signals held WHERE held.scope=role_memory_rule_facts.scope);
       UPDATE role_memory_rule_signals SET used=used+1 WHERE scope=(SELECT scope FROM role_memory_rule_facts WHERE rule_id=${row}.rule_id)`;
 
+const reported = (row: string, step: 1 | -1) => `UPDATE role_memory_rule_uses SET applied=applied+(${step})*(${row}.misled=0), misled=misled+(${step})*(${row}.misled=1),
+        open=open+(${step})*(${row}.misled=1 AND ${openReport("role_memory_rule_uses", row)}) WHERE rule_id=${row}.rule_id`;
+
 const projection: Record<string, string> = {
   ...table("role_memory_rule_facts", `rule_id TEXT PRIMARY KEY, scope TEXT NOT NULL, family TEXT NOT NULL, gone INTEGER NOT NULL, created_at TEXT NOT NULL, worded_at TEXT NOT NULL,
-    left_at TEXT NOT NULL, hinted INTEGER NOT NULL, private_since TEXT, checked_at TEXT, covered_at TEXT, covered_reports TEXT,
+    left_at TEXT NOT NULL, wording TEXT NOT NULL, hinted INTEGER NOT NULL, private_since TEXT, checked_wording TEXT, covered_at TEXT NOT NULL, covered_reports TEXT,
     private_at TEXT, misled INTEGER NOT NULL, misled_at TEXT, marked INTEGER NOT NULL`),
   ...Object.fromEntries((["scope", "family"] as const).flatMap(range => [
     ...Object.entries(index(`role_memory_rule_facts_${range}`, `role_memory_rule_facts(${range}, gone, created_at, rule_id)`)),
@@ -149,11 +180,14 @@ const projection: Record<string, string> = {
       ${facts("NEW.")};
       ${displaced("NEW.")};
       ${mark("substr(NEW.row_key, 3)")};
-      ${mark(`json_extract(${validJson("NEW.")}, '$.versionOf')`)}`),
+      ${mark(`json_extract(${validJson("NEW.")}, '$.versionOf')`)};
+      ${rehome("substr(NEW.row_key, 3)")}`),
   ...trigger("role_memory_rule_facts_update", `UPDATE ON state_rows WHEN (${ruleRows("OLD.")}) OR (${ruleRows("NEW.")})`, `DELETE FROM role_memory_rule_facts WHERE rule_id=substr(OLD.row_key, 3) AND ${ruleRows("OLD.")};
       ${facts("NEW.")};
-      ${mark("substr(NEW.row_key, 3)")}`),
-  ...trigger("role_memory_rule_facts_delete", `DELETE ON state_rows WHEN ${ruleRows("OLD.")}`, "DELETE FROM role_memory_rule_facts WHERE rule_id=substr(OLD.row_key, 3)"),
+      ${mark("substr(NEW.row_key, 3)")};
+      ${rehome("substr(OLD.row_key, 3)")}`),
+  ...trigger("role_memory_rule_facts_delete", `DELETE ON state_rows WHEN ${ruleRows("OLD.")}`, `DELETE FROM role_memory_rule_facts WHERE rule_id=substr(OLD.row_key, 3);
+      ${rehome("substr(OLD.row_key, 3)")}`),
   ...table("role_memory_rule_counts", "family TEXT, scope TEXT, gone INTEGER, count INTEGER NOT NULL, PRIMARY KEY(family, scope, gone)"),
   ...trigger("role_memory_rule_counts_add", "INSERT ON role_memory_rule_facts", `${counted("NEW.scope")};
       ${counted("''")};
@@ -162,9 +196,16 @@ const projection: Record<string, string> = {
   ...table("role_memory_rule_usage", "rule_id TEXT, misled INTEGER, at TEXT, row_key TEXT, PRIMARY KEY(rule_id, misled, at, row_key)"),
   ...index("role_memory_rule_usage_request", "role_memory_rule_usage(row_key)"),
   ...table("role_memory_rule_signals", "scope TEXT PRIMARY KEY, used INTEGER NOT NULL"),
-  ...trigger("role_memory_rule_usage_given", "INSERT ON role_memory_rule_usage", `${mark("NEW.rule_id")};
+  /* How often a rule was reported, and how many of the reports that it misled still wait. A shared rule can be in every report there is, so no reader and no writer counts them. */
+  ...table("role_memory_rule_uses", "rule_id TEXT PRIMARY KEY, applied INTEGER NOT NULL, misled INTEGER NOT NULL, open INTEGER NOT NULL, covered_at TEXT NOT NULL, covered_reports TEXT"),
+  ...trigger("role_memory_rule_usage_given", "INSERT ON role_memory_rule_usage", `INSERT INTO role_memory_rule_uses SELECT NEW.rule_id, 0, 0, 0, coalesce(max(f.covered_at), ''), max(f.covered_reports) FROM role_memory_rule_facts f
+        WHERE f.rule_id=NEW.rule_id HAVING NOT EXISTS (SELECT 1 FROM role_memory_rule_uses held WHERE held.rule_id=NEW.rule_id);
+      ${reported("NEW", 1)};
+      ${mark("NEW.rule_id")};
       ${signal("NEW")}`),
-  ...trigger("role_memory_rule_usage_taken", "DELETE ON role_memory_rule_usage", `${mark("OLD.rule_id")};
+  ...trigger("role_memory_rule_usage_taken", "DELETE ON role_memory_rule_usage", `${reported("OLD", -1)};
+      DELETE FROM role_memory_rule_uses WHERE rule_id=OLD.rule_id AND applied=0 AND misled=0;
+      ${mark("OLD.rule_id")};
       ${signal("OLD")}`),
   ...trigger("role_memory_rule_usage_insert", `INSERT ON state_rows WHEN ${requestRows("NEW.")}`, `DELETE FROM role_memory_rule_usage WHERE row_key=NEW.row_key;
       ${usage("NEW.")}`),
@@ -185,8 +226,16 @@ const projection: Record<string, string> = {
   ...index("role_memory_rule_changes_kind", "role_memory_rule_changes(family, did, at, change_key) WHERE pass IS NULL"),
   ...index("role_memory_rule_changes_run", "role_memory_rule_changes(pass, did, rule_id, at, change_key, family) WHERE pass IS NOT NULL"),
   ...index("role_memory_rule_changes_version", "role_memory_rule_changes(version) WHERE version IS NOT NULL"),
-  ...table("role_memory_rule_runs", "pass TEXT, family TEXT, run_key TEXT NOT NULL, at TEXT NOT NULL, changes INTEGER NOT NULL, reordered INTEGER NOT NULL, PRIMARY KEY(pass, family)"),
+  ...table("role_memory_rule_runs", "pass TEXT, family TEXT, run_key TEXT NOT NULL, at TEXT NOT NULL, reordered INTEGER NOT NULL, PRIMARY KEY(pass, family)"),
   ...index("role_memory_rule_runs_family", "role_memory_rule_runs(family, at, run_key)"),
+  ...table("role_memory_rule_run_rules", "pass TEXT, did INTEGER, rule_id TEXT, home TEXT NOT NULL, families TEXT NOT NULL, PRIMARY KEY(pass, did, rule_id)"),
+  ...index("role_memory_rule_run_rules_home", "role_memory_rule_run_rules(pass, did, home, families, rule_id)"),
+  ...index("role_memory_rule_run_rules_rule", "role_memory_rule_run_rules(rule_id, home)"),
+  ...table("role_memory_rule_run_counts", `${RUN_COUNT.map(name => `${name} ${name === "did" ? "INTEGER" : "TEXT"}`).join(", ")}, count INTEGER NOT NULL, PRIMARY KEY(${RUN_COUNT.join(", ")})`),
+  ...trigger("role_memory_rule_run_rules_add", "INSERT ON role_memory_rule_run_rules", runCount("NEW", 1)),
+  ...trigger("role_memory_rule_run_rules_change", "UPDATE ON role_memory_rule_run_rules", `${runCount("OLD", -1)};
+      ${runCount("NEW", 1)}`),
+  ...trigger("role_memory_rule_changes_run_rule", "INSERT ON role_memory_rule_changes WHEN NEW.pass IS NOT NULL", touched),
   ...trigger("role_memory_rule_entries_told", "INSERT ON role_memory_rule_entries", `${changes()};
       ${run}`),
   ...trigger("role_memory_rule_entries_insert", `INSERT ON state_rows WHEN ${scopeRows("NEW.")}`, `DELETE FROM role_memory_rule_levels WHERE scope=substr(NEW.row_key, 3);
@@ -203,11 +252,18 @@ const TABLES = Object.keys(projection).filter(name => projection[name]!.startsWi
 
 export function backfillRuleFacts(db: Database, prior: ReadonlySet<string>) {
   if (Object.keys(projection).every(name => prior.has(name))) return;
+  /* The reports are counted once for each rule here, so what counts them one by one stands aside meanwhile. */
+  const given = "role_memory_rule_usage_given";
   db.exec(`${TABLES.map(name => `DELETE FROM ${name}`).join(";\n    ")};
     ${level("s.", "FROM state_rows AS s")};
     ${facts("s.", "FROM state_rows AS s")};
-    ${mark("rule_id")};
+    DROP TRIGGER ${given};
     ${usage("s.", "state_rows AS s")};
+    ${projection[given]};
+    INSERT INTO role_memory_rule_uses SELECT report.rule_id, sum(report.misled=0), sum(report.misled=1), sum(report.misled=1 AND ${openReport("covers", "report")}), covers.covered_at, covers.covered_reports
+      FROM role_memory_rule_usage report JOIN (SELECT u.rule_id, coalesce(f.covered_at, '') AS covered_at, f.covered_reports FROM (SELECT DISTINCT rule_id FROM role_memory_rule_usage) u
+        LEFT JOIN role_memory_rule_facts f ON f.rule_id=u.rule_id) covers ON covers.rule_id=report.rule_id GROUP BY report.rule_id;
+    ${mark("rule_id")};
     DELETE FROM role_memory_rule_signals;
     ${entry("substr(s.row_key, 3)", `(SELECT row_key, value_json FROM state_rows WHERE ${scopeRows()}) AS s CROSS JOIN json_each(${validJson("s.")}, '$.history')`)};
     ${entry(`json_extract(${validJson("s.")}, '$.scope')`, `(SELECT row_key, value_json FROM state_rows WHERE ${historyRows()}) AS s CROSS JOIN ${one(`json_extract(${validJson("s.")}, '$.entry')`)}`)};`);

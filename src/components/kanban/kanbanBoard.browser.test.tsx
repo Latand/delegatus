@@ -5138,6 +5138,8 @@ const measureMemoryWindow = ({ touch, define, ruleView, scope: whole }: { touch:
   for (const { element, left, right, top, bottom } of flat) {
     const control = element.closest("button, a, label");
     if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
+    /* Less than two pixels of a line, left at the edge it scrolls under: no words to tap yet. */
+    if (bottom - top < 2) continue;
     for (const x of [left + 1, (left + right) / 2, right - 1]) {
       const hit = document.elementFromPoint(x, (top + bottom) / 2);
       /* A row that has scrolled under the phone's pinned search is out of sight there. */
@@ -5234,6 +5236,9 @@ describe("learned rules window", () => {
   /** Why it did, by rule. */
   const REASONS: Record<string, string> = { "b-6": "Two reports compared numbers from different builds, and neither said so; the rule now names the machine and the branch, which is what the readers of both reports had asked for.",
     "b-3": "The rule did not say when a fixed clock is needed.", "b-4": "A name can belong to a browser that another agent started.", "b-5": "The file name alone sent a reader back to the log." };
+  /** What the big run moved: a rule of one role to that role in every project, and one that came from another project. */
+  const MOVED: Record<string, { rule: string; from: string | null; to: string; note?: string }> = { "be-1": { rule: "Keep a fix round to the handed findings and what they reveal.", from: "role:garden:builder", to: "role:*:builder", note: "Nothing in it is about this project." },
+    "m-1": { rule: "Leave thirty gigabytes free before a render that runs overnight.", from: null, to: "machine" } };
   const counts = { calls: 1, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 };
   const change = (id: string, did: PanelChange["did"], rule: string, extra: Partial<PanelChange> = {}): PanelChange => ({ did, at: ago(BIG), by: "curator", scope: "role:garden:builder", id, state: "active", rule, why: "A review found the gap after the work was called finished.", ...extra });
   type Kind = "full" | "decided" | "kept" | "empty" | "paused" | "off" | "many";
@@ -5247,12 +5252,12 @@ describe("learned rules window", () => {
     const gone = [made("x-code", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", note: "The server refuses any other address now.", removed: { at: ago(BIG), by: "curator" }, where: "src/server/listen.ts", createdAt: ago(80) }), made("x-mine", "Sort plant tables by the date they were sown.", { state: "archived", reason: "deleted", removed: { at: ago(1), by: "operator" }, createdAt: ago(30) }),
       made("x-merged", "Test the page of a list that has nothing on it.", { state: "merged", removed: { at: ago(BIG), by: "curator" }, mergedInto: "b-7", createdAt: ago(50) }), ...["Water the seedling tables first.", "Ask for the harvest sheet by its week.", "Keep one lamp plan per greenhouse."].map((text, index) => made(`x-old${index}`, text, { state: "archived", reason: (["stale", "no-reader", "problem"] as const)[index]!, removed: { at: ago(index ? OLDER : BIG), by: "curator" }, createdAt: ago(100) }))];
     const left = (id: string, did: PanelChange["did"], at = BIG) => { const held = gone.find(rule => rule.id === id)!; return change(id, did, held.rule, { at: ago(at), state: held.state, ...(held.reason ? { reason: held.reason } : {}), ...(held.note ? { note: held.note } : {}), ...(held.mergedInto ? { into: { id: held.mergedInto, rule: ONE[7]! } } : {}) }); };
-    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" }, note: REASONS[id]! })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
+    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" }, note: REASONS[id]! })), ...Object.entries(MOVED).map(([id, { rule, from, to, note }]) => change(id, "moved", rule, { scope: to, from, to, ...(note ? { note } : {}) })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
     const latest = kind === "decided" ? FRESH : QUIET;
     const curation: SampleView["curation"] = { lastAt: ago(latest), nextAt: ago(latest - 0.25), newLessons: 0, passes: [
       ...(kind === "decided" ? [{ id: "fresh", state: "succeeded" as const, claimedAt: ago(FRESH), endedAt: ago(FRESH), failure: null, counts: { ...counts, changed: 1, rewritten: 1 } }] : []),
       ...(kind === "kept" ? [{ id: "order", state: "succeeded" as const, claimedAt: ago(0.4), endedAt: ago(0.4), failure: null, counts }, { id: "kept", state: "succeeded" as const, claimedAt: ago(0.65), endedAt: ago(0.65), failure: null, counts }] : []),
-      { id: "quiet", state: "succeeded", claimedAt: ago(QUIET), endedAt: ago(QUIET), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(BIG), endedAt: ago(BIG), failure: null, counts: { ...counts, changed: 7, rewritten: 4, merged: 1, archived: 2 } },
+      { id: "quiet", state: "succeeded", claimedAt: ago(QUIET), endedAt: ago(QUIET), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(BIG), endedAt: ago(BIG), failure: null, counts: { ...counts, changed: 9, rewritten: 4, merged: 1, moved: 2, archived: 2 } },
       { id: "broken", state: "failed", claimedAt: ago(2.2), endedAt: ago(2.2), failure: "timed-out", counts }, { id: "older", state: "succeeded", claimedAt: ago(OLDER), endedAt: ago(OLDER), failure: null, counts: { ...counts, changed: 2, archived: 2 } }] };
     if (kind === "empty") return { project: "garden", enabled: true, scopes: [level("project:garden", []), level("machine", [])], curation: { lastAt: null, nextAt: null, newLessons: 0, passes: [] } };
     if (kind === "many") return { project: "garden", enabled: true, curation: { ...curation, passes: curation.passes.filter(pass => !pass.counts.changed) }, scopes: [
@@ -5261,9 +5266,9 @@ describe("learned rules window", () => {
     return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(FRESH), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" }, note: marked.check!.why })] } : kind === "kept" ? { ...runs, kept: [change("b-7", "kept", ONE[7]!, { at: ago(0.65), note: "Both reports were about a list that is not paged." })] } : runs,
       ...(kind === "kept" ? { reordered: ["order"] } : {}), scopes: [
       level(builder, [made("b-long", LONG, { createdAt: ago(75) }), made("b-path", PATH, { createdAt: ago(70) }), ...ONE.slice(2).map((rule, index) => { const id = `b-${index + 2}`, before = REWORDED[id]; return made(id, rule, { createdAt: ago(10 + index * 6), ...(before ? { changedAt: ago(BIG), revisedBy: { by: "curator" as const, at: ago(BIG) }, versions: [{ id: `${id}-1`, rule: before, why: "A review found the gap after the work was called finished.", hints: [], createdAt: ago(10 + index * 6) }] } : {}) }); }), worded, made("b-new", ONE[0]!, { roleId: "reviewer", stageId: "review", createdAt: ago(0.08), changedAt: ago(0.08), curatedAt: undefined, awaitingCuration: true })], gone, { chars: 6_000 }),
-      level("role:*:builder", [made("be-1", "Keep a fix round to the handed findings and what they reveal.", { createdAt: ago(33) })]), level("role:garden:reviewer", [made("r-1", "Judge the narrow Ukrainian frame first: its labels run longer.", { roleId: "reviewer", createdAt: ago(20) }), made("r-2", "Check that a test turns red with the bug put back.", { roleId: "reviewer", createdAt: ago(26) })]),
+      level("role:*:builder", [made("be-1", MOVED["be-1"]!.rule, { createdAt: ago(33), changedAt: ago(BIG), movedFrom: "role:garden:builder" })]), level("role:garden:reviewer", [made("r-1", "Judge the narrow Ukrainian frame first: its labels run longer.", { roleId: "reviewer", createdAt: ago(20) }), made("r-2", "Check that a test turns red with the bug put back.", { roleId: "reviewer", createdAt: ago(26) })]),
       level("swarm:builder", [made("sw-1", "Name the file a change reaches before changing it.", { stageId: "release" })]),
-      level("project:garden", [marked, made("p-1", "Write plant names in Latin in keys and in the interface language on labels.", { roleId: null, stageId: "decision", createdAt: ago(15) })]), level("machine", [made("m-1", "Leave thirty gigabytes free before a render that runs overnight.", { roleId: null, createdAt: ago(45) })]),
+      level("project:garden", [marked, made("p-1", "Write plant names in Latin in keys and in the interface language on labels.", { roleId: null, stageId: "decision", createdAt: ago(15) })]), level("machine", [made("m-1", MOVED["m-1"]!.rule, { roleId: null, createdAt: ago(45), changedAt: ago(BIG) })]),
     ] };
   };
   type Told = "written" | "none" | "stale" | "failed" | "running" | "unbroken";
@@ -5285,6 +5290,8 @@ describe("learned rules window", () => {
   const presses = (...selectors: string[]): State["act"] => async (_page, { press }) => { for (const selector of selectors) await press(selector); };
   /** Brings an element to the top of the pane it lies in. */
   const toTop = (page: Page, selector: string) => page.locator(selector).first().evaluate(node => { const pane = node.closest("[data-rules-scroller]")!; pane.scrollTop += node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 8; });
+  /** The phones where a long project name stands beside the count. */
+  const NARROW = [320, 348, 375, 382, 390];
   const STATES: State[] = [
     { id: "first", define: ["[data-rules-total]", '[data-rules-state="marked"]', "[data-rules-week-removed]", row("p-mark")], quick: true },
     { id: "reading", reads: panel => panel === "overview" ? undefined : "hold", define: ["[data-rules-total]", '[data-rules-state="new"]', '[data-rules-reader="everyone"] h3', "[data-rules-wait]"] },
@@ -5306,6 +5313,7 @@ describe("learned rules window", () => {
     { id: "search-none", act: async page => { await page.locator("[data-rules-search]").fill("tomato ledger"); await page.waitForFunction(() => /tomato/.test(document.querySelector("[data-rules-found]")?.textContent ?? "")); }, define: ["[data-rules-found]"] },
     { id: "feed", act: presses(link("feed")), define: ["[data-rules-back]", "[data-rules-kind]", `${HERE} [data-rule-change="added"]`], quick: true },
     { id: "feed-run", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await toTop(page, '[data-curation-pass="big"]'); }, define: ['[data-curation-undo="big"]', '[data-run-group="reworded"]', '[data-run-rest="reworded"]'], quick: true },
+    { id: "feed-run-moved", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await toTop(page, '[data-run-group="moved"]'); }, define: ['[data-run-rule="be-1"] [data-rule-moved]', '[data-run-rule="m-1"] [data-rule-moved]'], quick: true },
     { id: "feed-run-rest", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-run-rest="reworded"]'); await page.locator('[data-run-rule="b-5"]').waitFor(); await toTop(page, '[data-run-group="reworded"]'); }, define: ['[data-run-rule="b-6"] small', '[data-run-rule="b-3"] small'], quick: true },
     { id: "feed-kept", kind: "kept", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="order"] > button'); await press('[data-curation-pass="kept"] > button'); await toTop(page, '[data-curation-pass="order"]'); }, define: ['[data-curation-undo="order"]', '[data-curation-undo="kept"]', '[data-run-group="kept"]'], quick: true },
     { id: "feed-run-undone", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-curation-undo="big"]'); await page.locator("[data-curation-skipped]").waitFor(); await toTop(page, '[data-curation-pass="big"]'); }, define: ["[data-curation-skipped]"] },
@@ -5322,8 +5330,8 @@ describe("learned rules window", () => {
     { id: "topic", act: presses(link("about"), link("topic-0")), define: [`${HERE} h3`, `${HERE} ${row("b-new")}`] },
     { id: "many", kind: "many", define: ["[data-rules-size]", '[data-rules-level="project:garden"]'], quick: true },
     { id: "many-menu", kind: "many", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]", '[data-rules-reader-choice=""]'], quick: true },
-    { id: "long-name", named: "north-greenhouse-seedling-automation", at: [320, 375, 390], define: ["[data-rules-total] > .rw-total"] },
-    { id: "long-name-paused", kind: "paused", named: "north-greenhouse-seedling-automation", at: [320, 375, 390], define: ["[data-rules-total] > .rw-total", "[data-rules-window-off]"] },
+    { id: "long-name", named: "north-greenhouse-seedling-automation", at: NARROW, define: ["[data-rules-total] > .rw-total"] },
+    { id: "long-name-paused", kind: "paused", named: "north-greenhouse-seedling-automation", at: NARROW, define: ["[data-rules-total] > .rw-total", "[data-rules-window-off]"] },
     { id: "empty", kind: "empty", define: ["[data-rules-empty]", link("feed")] },
     { id: "failed", reads: () => "fail", define: ["[data-rules-read-failed]", "[data-rules-retry]"] },
     { id: "level-failed", reads: (panel, target) => target === "project:garden" || panel === "rules" && !target ? "fail" : undefined, define: ['[data-rules-level="project:garden"] [data-rules-read-failed]'] },
@@ -5379,7 +5387,7 @@ describe("learned rules window", () => {
       expect(new Set(left).size).toBe(left.length);
       expect(items.flatMap(entry => entry.kind === "change" && entry.change.by === "curator" ? [entry.change.id] : [])).toEqual([]);
       const stored = new Map(view.scopes.flatMap(scope => [...scope.active, ...scope.left]).map(rule => [rule.id, rule as SampleRule]));
-      for (const change of told) expect([change.id, change.at]).toEqual([change.id, change.did === "added" ? stored.get(change.id)!.createdAt : change.did === "reworded" ? [...stored.get(change.id)!.versions ?? [], stored.get(change.id)!].find(held => held.rule === change.rule)!.revisedBy!.at : stored.get(change.id)!.removed!.at]);
+      for (const change of told) expect([change.id, change.at]).toEqual([change.id, change.did === "added" ? stored.get(change.id)!.createdAt : change.did === "moved" ? stored.get(change.id)!.changedAt : change.did === "reworded" ? [...stored.get(change.id)!.versions ?? [], stored.get(change.id)!].find(held => held.rule === change.rule)!.revisedBy!.at : stored.get(change.id)!.removed!.at]);
     }
   });
 
@@ -5411,8 +5419,8 @@ describe("learned rules window", () => {
         const planted = await read();
         for (const key of ["hidden", "cut", "overlaps", "targets", "contrast"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
       }, "planted");
-      const jobs = ([[1440, 900], [375, 812], [1000, 700], [640, 800], [320, 640], [390, 844]] as const).flatMap(([width, height]) => (width === 1440 || width === 375 || width === 390 || width === 320 ? [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const : [["uk", "dark"]] as const)
-        .flatMap(([lang, theme]) => STATES.filter(state => (state.at ? state.at.includes(width) : width === 1440 || width === 375 || width !== 390 && state.quick && (width !== 320 || lang === "uk" && theme === "dark")) && (!wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`))).map(state => ({ state, width, height, lang, theme }))));
+      const jobs = ([[1440, 900], [375, 812], [1000, 700], [640, 800], [320, 640], [348, 760], [382, 830], [390, 844]] as const).flatMap(([width, height]) => (width === 1440 || NARROW.includes(width) ? [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const : [["uk", "dark"]] as const)
+        .flatMap(([lang, theme]) => STATES.filter(state => (state.at ? state.at.includes(width) : width === 1440 || width === 375 || ![348, 382, 390].includes(width) && state.quick && (width !== 320 || lang === "uk" && theme === "dark")) && (!wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`))).map(state => ({ state, width, height, lang, theme }))));
       const next = async (): Promise<void> => {
         const job = jobs.shift(); if (!job) return;
         const { state, width, height, lang, theme } = job, frame = `${state.id}-${width}-${lang}-${theme}`;
@@ -5432,6 +5440,13 @@ describe("learned rules window", () => {
             /* The line that joins a day's entries never runs through an opened run. */
             const crossed = await page.locator(".rw-run[data-open]").evaluateAll(runs => runs.filter(run => { const line = getComputedStyle(run, "::before"), body = run.querySelector(".rw-run-more")!; return line.content !== "none" && line.display !== "none" && run.getBoundingClientRect().left + parseFloat(line.left) > body.getBoundingClientRect().left + parseFloat(getComputedStyle(body).paddingLeft) - 1; }).length);
             if (crossed) say("line", `${crossed} opened runs`);
+            /* How many rules there are, and that they are paused, is said whole on one line whatever the project is called. */
+            if (state.at) {
+              const { view } = pageOf(`${state.id}.${width}.${lang}.${theme}`), count = view.scopes.reduce((sum, scope) => sum + scope.active.length, 0);
+              const said = await page.locator("[data-rules-total] > .rw-total").evaluate(node => { const range = document.createRange(); range.selectNodeContents(node); const text = range.getBoundingClientRect(), own = node.closest("[data-rules-window]")!, name = node.previousElementSibling!.getBoundingClientRect();
+                return { text: node.textContent, lines: range.getClientRects().length, name: Math.round(name.width), left: text.left - name.right, right: node.closest(".rw-heading")!.getBoundingClientRect().right - text.right, close: own.querySelector(".rw-close")!.getBoundingClientRect().left - text.right }; });
+              if (said.text !== ` · ${translate(lang, view.enabled ? "rulesWindow.inUse" : "rulesWindow.idle", { count })}` || said.lines !== 1 || said.name < 24 || Math.min(said.left, said.right, said.close) < -0.5) say("total", JSON.stringify(said));
+            }
             if (window.nested.length) say("nested", window.nested.join(" "));
             if (width >= 1000 && Math.abs(window.height - Math.min(820, 0.9 * height)) > 1) say("window", `is ${window.height} px high`);
             (edges.get(width) ?? edges.set(width, new Set()).get(width)!).add(`${window.top}/${window.height}/${window.header}`);

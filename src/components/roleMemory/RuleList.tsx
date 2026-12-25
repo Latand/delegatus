@@ -7,6 +7,7 @@ import { FOCUS } from "@/components/settings/settingsRows";
 import type { PanelLocatedRule, PanelScope } from "@/lib/memory/rolePanel";
 import type { LevelNumbers, RuleListQuery } from "@/lib/memory/rulePanelLists";
 import { RULE_MAX_CHARS } from "@/lib/memory/roleTypes";
+import { ruleSays, searchWords } from "@/lib/memory/ruleSearch";
 import { isNew, isReworded, readKey, rowsOf, rulesKey, RULES_PER_LOOKUP, type RuleWant } from "./projectRules";
 import { ProfileEntry } from "./ProfilePages";
 import { OpenedRule } from "./RuleDetails";
@@ -50,7 +51,6 @@ function withRemoved(items: PanelLocatedRule[], removed: PanelLocatedRule | null
   return removed && belongs(removed) ? [...items.filter(entry => entry.rule.id !== removed.rule.id), removed] : items;
 }
 const inState = ({ rule }: PanelLocatedRule, only: State | null, since: string) => !only || (only === "new" ? isNew(rule, since) : only === "reworded" ? isReworded(rule, since) : !!rule.mark);
-const mentions = ({ rule }: PanelLocatedRule, query: string) => { const text = `${rule.rule}\n${rule.why}`.toLocaleLowerCase(); return query.toLocaleLowerCase().split(/\s+/u).every(word => text.includes(word)); };
 
 /** What was typed, once the typing rests. */
 function useSettled(value: string): string {
@@ -245,7 +245,7 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
 
   const body = () => {
     if (flat) {
-      const items = withRemoved(dated.items, removed, entry => (!chosen || levelOf(entry.scope).reader === whose) && inState(entry, only, since) && (!query || mentions(entry, query))).sort(dated.order);
+      const items = withRemoved(dated.items, removed, entry => (!chosen || levelOf(entry.scope).reader === whose) && inState(entry, only, since) && ruleSays(entry.rule, searchWords(query))).sort(dated.order);
       const gone = left.items.filter(entry => entry.rule.id !== removed?.rule.id).sort(left.order), quiet = !!query && dated.done && left.done && !items.length && !gone.length;
       const found = (rows: typeof dated) => `${rows.matches}${rows.counted ? "" : "+"}`;
       return <>

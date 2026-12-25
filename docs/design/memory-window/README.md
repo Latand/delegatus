@@ -52,7 +52,8 @@ it while another stands over it. The reads behind it are in
 - A rule opens where it stands: why, where it came from, when it was applied and
   how often it misled, the curator's line, Remove, Stop syncing when a memory
   profile exists, and its earlier wordings.
-- A search looks through the rules in use and the removed ones.
+- A search looks through the rules in use and the removed ones, by text, reason
+  or id. A rule removed from its results leaves its undo there.
 - On a phone the header and the search stay while the list scrolls. A long
   project name gives way to the count in the header. The roles to choose from
   take the height that is left, and fade at the end while more of them follow.
@@ -101,6 +102,10 @@ into view, its other pages when it is opened, everything else when its page is.
   press.
 - **Rule texts, reasons and the curator's lines stay in English**, as stored. The
   words around them follow the interface.
+- **A moved rule names both levels**, the one it left and the one it is at now. A
+  level of another project is only "another project".
+- **A text that an import brought stands after the rule's own wordings.** It was
+  in force on another install, so it changes no date, author or decision here.
 - **A run of another project** is shown where it touched rules shared with this
   one, without an undo.
 

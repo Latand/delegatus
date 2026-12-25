@@ -1,11 +1,10 @@
 import { NextRequest } from "next/server";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { curationNextAt } from "@/lib/memory/curation/store";
-import { CHANGE_KINDS } from "@/lib/memory/ruleFactsSchema";
 import { readRoleMemoryPanel, ROLE_MEMORY_RULE_ID, ROLE_PANEL_RULE_IDS, RolePanelInputError } from "@/lib/memory/rolePanel";
 import { RULE_SEARCH_CHARS, type RuleListQuery } from "@/lib/memory/rulePanelLists";
 import { deleteRule, restoreRule, revertRule, RoleMemoryRefusal } from "@/lib/memory/roleStore";
-import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
+import { CHANGE_KINDS, type RoleMemoryRule } from "@/lib/memory/roleTypes";
 import { runPrivacyWork } from "@/lib/links/taskPageWorker";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 export const runtime = "nodejs";
@@ -22,8 +21,21 @@ const changed = ({ id, state, changedAt }: RoleMemoryRule) => Response.json({ ru
 const failureReason = (error: unknown) => error instanceof Error
   ? "code" in error && typeof error.code === "string" ? error.code : error.message : "unknown";
 const PASS_ID = /^curate_[0-9a-f]{24}$/;
-/** A search with everything it can carry: a cursor, a level and its words. */
-const SEARCH_BYTES = 8 * 1024;
+/** More than anything this route is sent: the longest is a search with a cursor, a level and its words. */
+const BODY_BYTES = 8 * 1024;
+/** The body as text, or null once it goes past the limit. What is over it is never held or waited for. */
+async function boundedBody(request: NextRequest): Promise<string | null> {
+  const reader = request.body?.getReader(), chunks: Uint8Array[] = [];
+  if (!reader) return "";
+  let bytes = Number(request.headers.get("content-length") ?? 0) > BODY_BYTES ? Infinity : 0;
+  while (bytes <= BODY_BYTES) {
+    const { value, done } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString("utf8");
+    bytes += value.byteLength; chunks.push(value);
+  }
+  void reader.cancel().catch(() => {});
+  return null;
+}
 const SEARCH_FIELDS = ["panel", "project", "target", "list", "order", "only", "q", "cursor"];
 /* The options of a `rules` read, or null when one is unknown or two do not go together. */
 function ruleListQuery(params: URLSearchParams, scope: string): RuleListQuery | null {
@@ -83,12 +95,13 @@ async function read(params: URLSearchParams, signal: AbortSignal) {
 }
 export async function POST(request: NextRequest) {
   const rejection = rejectCrossOrigin(request); if (rejection) return rejection;
-  const text = await request.text().catch(() => "");
+  const text = await boundedBody(request).catch(() => "");
+  if (text === null) return Response.json({}, { status: 400, ...NO_STORE });
   let body: Record<string, unknown> | null = null;
   try { body = JSON.parse(text) as Record<string, unknown> | null; } catch { /* It is refused below, after who may write is known. */ }
   /* A search reads what a GET reads, for the same callers. */
   if (body && typeof body === "object" && "panel" in body) {
-    if (Buffer.byteLength(text) > SEARCH_BYTES || body.panel !== "rules" || !Object.entries(body).every(([field, value]) => SEARCH_FIELDS.includes(field) && typeof value === "string")) {
+    if (body.panel !== "rules" || !Object.entries(body).every(([field, value]) => SEARCH_FIELDS.includes(field) && typeof value === "string")) {
       return Response.json({}, { status: 400, ...NO_STORE });
     }
     return read(new URLSearchParams(body as Record<string, string>), request.signal);

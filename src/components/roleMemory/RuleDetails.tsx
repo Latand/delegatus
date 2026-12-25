@@ -4,7 +4,7 @@ import { ChevronDown } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { BUTTON, FOCUS } from "@/components/settings/settingsRows";
-import type { PanelLocatedRule, PanelVersion } from "@/lib/memory/rolePanel";
+import type { PanelLocatedRule, PanelRule, PanelVersion } from "@/lib/memory/rolePanel";
 import { readKey, rowsOf } from "./projectRules";
 import { Back, Diff, Face, Page, ReadFailed, RowsEnd, Scroller, Status, useScreen, useWants } from "./ruleParts";
 import { authorOf, levelOf, revisedBy, type Who } from "./ruleWords";
@@ -27,7 +27,7 @@ function RuleFacts({ entry, placed = false, why = false }: { entry: PanelLocated
   if (shipped) fact("rulesWindow.fact.from", t("roleMemory.swarmPublic"));
   else {
     fact("rulesWindow.fact.from", words.origin(rule));
-    if (rule.movedFrom) fact("rulesWindow.fact.moved", t("rulesWindow.was", { level: words.levelName(levelOf(rule.movedFrom)) }));
+    if (rule.movedFrom !== undefined) fact("rulesWindow.fact.moved", t("rulesWindow.was", { level: rule.movedFrom ? words.levelName(levelOf(rule.movedFrom)) : t("rulesWindow.elsewhere") }));
     fact("rulesWindow.fact.applied", words.applied(rule.applied));
     /* While they are in doubt, the doubt says it. */
     if (rule.misled && !rule.mark?.reasons.includes("misled")) fact("rulesWindow.fact.misled", words.applied(rule.misled));
@@ -62,23 +62,24 @@ function RuleLife({ entry }: { entry: PanelLocatedRule }) {
   const rows = rowsOf<PanelVersion>(rules.lists, key), failed = rules.failed.has(key), whole = !stored || rows.read && !rows.more;
   const earlier = stored ? rows.items : [];
   type Wording = { id: string; text: string; why: string; who: Who; at: string; version?: PanelVersion; decided?: PanelVersion["decisionAuthor"]; returned?: boolean; revised: boolean };
-  const wording = (id: string, held: Pick<PanelVersion, "rule" | "why" | "createdAt" | "revisedBy" | "decisionAuthor">, version?: PanelVersion): Wording => ({ id, text: held.rule, why: held.why, ...(version ? { version } : {}),
-    who: held.revisedBy ? revisedBy(held.revisedBy) : held.decisionAuthor ? "you" : authorOf(rule), at: held.revisedBy?.at ?? held.createdAt, revised: !!held.revisedBy, ...(held.decisionAuthor ? { decided: held.decisionAuthor } : {}), ...(held.revisedBy?.revertedTo ? { returned: true } : {}) });
-  /* A rule that was moved or put in another order has the words it had: the day and the author are those of its present wording. */
-  const { worded, revisedBy: last } = rule, present: Wording = { id: rule.id, text: rule.rule, why: rule.why, at: worded?.at ?? rule.createdAt, revised: !!worded,
-    who: worded ? worded.by ? revisedBy({ ...worded, by: worded.by }) : last ? revisedBy(last) : "server" : rule.decisionAuthor ? "you" : authorOf(rule),
-    ...(rule.decisionAuthor ? { decided: rule.decisionAuthor } : {}), ...(last?.revertedTo && last.at === worded?.at ? { returned: true } : {}) };
-  const told = [present, ...earlier.map(version => wording(version.id, version, version))];
+  /* A rule that was moved or put in another order has the words it had: the day and the author are those of the wording. */
+  const wording = (held: Pick<PanelRule, "id" | "rule" | "why" | "createdAt" | "worded" | "revisedBy" | "decisionAuthor">, version?: PanelVersion): Wording => { const { worded, revisedBy: last, decisionAuthor } = held; return {
+    id: held.id, text: held.rule, why: held.why, ...(version ? { version } : {}), at: worded?.at ?? held.createdAt, revised: !!worded,
+    who: worded ? worded.by ? revisedBy({ ...worded, by: worded.by }) : "server" : decisionAuthor ? "you" : authorOf(rule),
+    ...(decisionAuthor ? { decided: decisionAuthor } : {}), ...(last?.revertedTo && last.at === worded?.at ? { returned: true } : {}) }; };
+  /* A text that an import brought was never in force here: it follows the rule's own wordings and is compared with none. */
+  const own = [wording(rule), ...earlier.filter(version => !version.imported).map(version => wording(version, version))];
+  const told: Wording[] = [...own, ...earlier.flatMap(version => version.imported ? [{ id: version.id, text: version.rule, why: version.why, version, at: version.imported.at, who: "server" as const, revised: false }] : [])];
   return <section className="rw-life" data-rule-versions={rule.id}>
     <h4>{t("rulesWindow.life")}</h4>
     <ol>{told.map((entryWording, index) => {
       /* A rule that has its first wording again does not list it, and the oldest one left is then a rewording. */
-      const { id, text, why, who, at, version, decided, returned, revised } = entryWording, before = told[index + 1]?.text, first = whole && !revised && index === told.length - 1, open = chosen === id;
+      const { id, text, why, who, at, version, decided, returned, revised } = entryWording, before = index < own.length ? own[index + 1]?.text : undefined, first = whole && !revised && index === own.length - 1, open = chosen === id;
       const you = who === "you" ? "you." : "";
       return <li key={id} data-chosen={open ? "" : undefined}>
         <Face who={who} size={24} />
         <button type="button" data-rule-wording={id} disabled={!version} aria-expanded={version ? open : undefined} onClick={() => setChosen(open ? null : id)} className={`rw-tell ${FOCUS}`}>
-          <span className="rw-who"><span><b>{words.whoName(who)}</b> {t(first ? `rulesWindow.life.${you}added` : returned ? `rulesWindow.life.${you}returned` : `rulesWindow.life.${you}reworded`)}{decided ? `, ${t(`rulesWindow.origin.${decided}`)}` : ""}</span><time dateTime={at}>{words.date(at)}{version ? <ChevronDown aria-hidden /> : null}</time></span>
+          <span className="rw-who"><span><b>{words.whoName(who)}</b> {version?.imported ? t("rulesWindow.life.imported") : t(first ? `rulesWindow.life.${you}added` : returned ? `rulesWindow.life.${you}returned` : `rulesWindow.life.${you}reworded`)}{decided ? `, ${t(`rulesWindow.origin.${decided}`)}` : ""}</span><time dateTime={at}>{words.date(at)}{version ? <ChevronDown aria-hidden /> : null}</time></span>
           <span lang="en" className="rw-said">{before === undefined || open ? text : <Diff before={before} next={text} />}</span>
           {open ? <span lang="en" className="rw-why">{why}</span> : null}
         </button>

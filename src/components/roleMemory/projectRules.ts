@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { PanelLocatedRule, PanelPage, PanelPass, PanelRule, PanelScope, PanelVersion, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import type { PanelChange, PanelChangeEntry } from "@/lib/memory/ruleChanges";
 import type { LevelNumbers, PanelNumbers, RuleListQuery } from "@/lib/memory/rulePanelLists";
+import { ruleSays, searchWords } from "@/lib/memory/ruleSearch";
 
 /* The learned rules of one project as the window and its menu row read them:
    bounded pages (docs/design/role-memory-panel-reads.md), one request at a
@@ -108,14 +109,13 @@ export function predictedRules(held: Held, press: RulePress): Held {
         : { ...entry, run: { ...entry.run, groups: Object.fromEntries(Object.entries(entry.run.groups).map(([did, group]) => [did, { ...group, items: group.items.map(restate) }])) } });
       put(key, asked === "" || asked === "removed" ? [change, ...items] : items);
     } else if (kind === "rules") {
-      const query = new URLSearchParams(asked), only = query.get("only"), words = (query.get("q") ?? "").toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+      const query = new URLSearchParams(asked), only = query.get("only"), words = searchWords(query.get("q") ?? "");
       const items = list.items as PanelLocatedRule[], without = items.filter(entry => entry.rule.id !== id);
       const joins = (query.get("list") === "removed") === gone;
       if (!joins) { if (without.length < items.length) put(key, without, list.matches === undefined ? {} : { matches: list.matches - 1 }); continue; }
       /* A line of the feed knows the rule's words alone; the list reads the rest of it. */
       if (!after.createdAt) continue;
-      const text = `${after.rule}\n${after.why}`.toLocaleLowerCase();
-      if (query.get("target") && query.get("target") !== level || !words.every(word => text.includes(word))
+      if (query.get("target") && query.get("target") !== level || !ruleSays(after, words)
         || only === "new" && !isNew(after, since) || only === "reworded" && !isReworded(after, since) || only === "marked" && !after.mark) continue;
       const oldest = query.get("order") === "oldest";
       const index = gone ? 0 : without.findIndex(({ rule }) => oldest ? rule.createdAt > after.createdAt : rule.createdAt < after.createdAt);

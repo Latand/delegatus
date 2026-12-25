@@ -10,8 +10,8 @@ import { claimPass, curationCollection, patchPass, type CuratorPass } from "@/li
 import type { PanelChange, PanelChangeEntry, PanelRun } from "@/lib/memory/ruleChanges";
 import { CHANGE_ROWS, changesPage, runPage } from "@/lib/memory/ruleChanges";
 import { projectFamilies } from "@/lib/memory/ruleMarks";
-import { levelNumbersReader, panelNumbers, RULE_LIST_ROWS, ruleListPage, type PanelContext, type PanelRuleList } from "@/lib/memory/rulePanelLists";
-import type { PanelCursor, PanelLocatedRule, PanelPage, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
+import { levelNumbersReader, panelNumbers, ruleFactsReader, RULE_LIST_ROWS, ruleListPage, type PanelContext, type PanelRuleList } from "@/lib/memory/rulePanelLists";
+import type { PanelCursor, PanelLocatedRule, PanelPage, PanelVersion, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import { deleteRule, leaveLessons, recordLessonRequest, restoreRule, revertRule, roleMemoryCollection } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "@/lib/memory/roleTypes";
 import { ruleFactsDatabase, ruleUsageCounts } from "@/lib/memory/roleViewSource";
@@ -271,27 +271,28 @@ test("nothing of another project shows: neither its rules, levels nor runs, wher
 
 test("rows written before the narrow tables existed give the same answers as rows written since", async () => {
   put(rule(1, { hints: ["email_address"], check: { at: ago(3), through: ago(3), pass: passId(1), decision: "keep", why: "It is right." } }),
-    rule(2, { createdAt: ago(20), changedAt: ago(1), versions: [id(3)] }), rule(3, { versionOf: id(2), state: "archived", reason: "rewritten", changedAt: ago(4) }),
+    rule(2, { createdAt: ago(20), changedAt: ago(1), versions: [id(6), id(3)], importedVersions: 1 }), rule(6, { versionOf: id(2), state: "archived", reason: "rewritten", changedAt: ago(1) }), rule(3, { versionOf: id(2), state: "archived", reason: "rewritten", changedAt: ago(4) }),
     rule(4, { state: "archived", reason: "deleted", changedAt: ago(1), departures: [{ at: ago(2), reason: "deleted", curated: false }] }),
     level(SCOPE, [id(1), id(2)], [entry(1, ago(20), { added: [id(1)] }), entry(2, ago(4), { rewritten: [{ id: id(2), version: id(3) }] }), entry(3, ago(2), { by: "operator", archived: [id(4)] })]),
-    report(1, { applied: [id(1)], misled: [id(2)] }));
+    rule(5, { scope: OTHER }), level(OTHER, [id(5)], [entry(1, ago(3), { by: "curator", pass: passId(1), created: [id(5)], merged: [{ from: id(4), into: id(5) }], notes: [{ id: id(5), note: "One reason." }] })]),
+    report(1, { applied: [id(1)], misled: [id(2)] }), report(2, { misled: [id(1), id(2)], usageAt: ago(5) }), report(3, { misled: [id(1), id(2)], usageAt: ago(1) }));
   roleMemoryCollection()!.boundedPatch(2, tx => { const held = tx.get(`s:${SCOPE}`) as RoleMemoryScopeRow; tx.put({ ...held, history: [...held.history, entry(4, ago(1), { added: [id(2)] })] }); });
-  const tables = ["role_memory_rule_facts", "role_memory_rule_usage", "role_memory_rule_changes", "role_memory_rule_levels", "role_memory_rule_counts", "role_memory_rule_entries", "role_memory_rule_runs"];
+  const tables = ["role_memory_rule_facts", "role_memory_rule_usage", "role_memory_rule_changes", "role_memory_rule_levels", "role_memory_rule_counts", "role_memory_rule_entries", "role_memory_rule_runs", "role_memory_rule_uses", "role_memory_rule_run_rules", "role_memory_rule_run_counts"];
   const file = path.join(root, "state.sqlite");
   closeStateWriterConnections();
   using peer = new Database(file);
   const dump = () => tables.map(table => peer.query(`SELECT * FROM ${table} ORDER BY 1, 2`).all().map(row => JSON.stringify(row)).sort().map(row => JSON.parse(row) as unknown));
   const written = dump();
-  expect(written.map(rows => rows.length)).toEqual([3, 2, 4, 1, 4, 4, 0]);
+  expect(written.map(rows => rows.length)).toEqual([4, 6, 6, 2, 5, 5, 1, 2, 2, 2]);
   for (const { name, type } of peer.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE name GLOB 'role_memory_rule_*' AND type <> 'table' AND sql IS NOT NULL").all()) peer.exec(`DROP ${type} ${name}`);
   for (const table of tables) peer.exec(`DROP TABLE ${table}`);
   initializeStateCollections(file, []);
   expect(dump()).toEqual(written);
-  peer.query("DELETE FROM state_rows WHERE collection='role_memory' AND row_key IN (?, 'q:lane-1:build:1')").run(`r:${id(1)}`);
+  peer.query("DELETE FROM state_rows WHERE collection='role_memory' AND (row_key=? OR row_key GLOB 'q:*')").run(`r:${id(1)}`);
   const kept = dump();
-  expect([kept[0]!.length, kept[1]!.length]).toEqual([2, 0]);
+  expect([kept[0]!.length, kept[1]!.length, kept[7]!.length]).toEqual([3, 0, 0]);
   const family = `role:${PROJECT}:`;
-  expect(kept[4]).toEqual(["", SCOPE].flatMap(scope => [0, 1].map(gone => ({ family, scope, gone, count: 1 }))));
+  expect(kept[4]).toEqual([["", 0, 2], ["", 1, 1], [OTHER, 0, 1], [SCOPE, 0, 1], [SCOPE, 1, 1]].map(([scope, gone, count]) => ({ family, scope, gone, count })));
 });
 
 const runOf = (item: PanelChangeEntry | undefined) => { if (item?.kind !== "run") throw new Error("expected a run"); return item.run; };
@@ -313,6 +314,16 @@ test("the words of a search never stand in a URL, and a refused search says noth
   expect([url.status, await url.text()]).toEqual([400, "{}"]);
   for (const [list, found] of [["active", id(1)], ["removed", id(2)]] as const) expect(ids(await read<PanelRuleList>("rules", { list, q: phrase }))).toEqual([found]);
   const search = { project: PROJECT, panel: "rules", q: phrase };
+  // A body that never ends is let go at the limit, whoever sends it; what it held is said nowhere.
+  let sent = 0, cancelled = false;
+  const endless = new ReadableStream<Uint8Array>({ pull(stream) { sent += 1024; stream.enqueue(new TextEncoder().encode(phrase.padEnd(1024))); }, cancel() { cancelled = true; } });
+  const flood = await POST(new NextRequest("http://localhost/api/role-memory", { method: "POST", headers: { host: "localhost" }, body: endless, duplex: "half" } as ConstructorParameters<typeof NextRequest>[1]));
+  expect([flood.status, await flood.text(), cancelled]).toEqual([400, "{}", true]);
+  expect(sent).toBeLessThanOrEqual(12 * 1024);
+  const declared = await post({ ...search, project: "x".repeat(9000) }, { "content-length": "9100" });
+  expect([declared.status, await declared.text()]).toEqual([400, "{}"]);
+  // Who may ask and who may write is still judged first and last.
+  expect((await post("x".repeat(9000), foreign)).status).toBe(403);
   for (const response of [await post({ ...search, list: "all" }), await post({ ...search, panel: "changes" }), await post({ ...search, extra: "field" }), await post({ ...search, q: [phrase] }),
     await post({ ...search, cursor: "A".repeat(9000) }), await post(`{"panel":"rules","q":"${phrase}`), await post(search, foreign)]) {
     expect(response.status).toBeGreaterThanOrEqual(400);
@@ -454,7 +465,9 @@ function watched() {
     return { pair: () => decoded, next: (value: unknown) => JSON.stringify(value) } as PanelCursor;
   };
   const plans = () => [...statements].flatMap(sql => db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${sql}`).all(...Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => null)).map(row => row.detail));
-  return { context, cursor, plans, count: (work: () => void) => { const before = rows; work(); return rows - before; } };
+  /** The statements that go over a range to count or gather it. */
+  const summed = () => [...statements].filter(sql => db.query<{ opcode: string }, (string | null)[]>(`EXPLAIN ${sql}`).all(...Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => null)).some(step => step.opcode === "AggStep"));
+  return { db: spy, context, cursor, plans, summed, count: (work: () => void) => { const before = rows; work(); return rows - before; } };
 }
 
 test("the numbers of a project cost the same however many other projects and roles the store holds", () => {
@@ -478,7 +491,7 @@ test("the numbers of a project cost the same however many other projects and rol
   // Every one of them walks an index range; none passes over a table.
   const read = plans();
   expect(read.length).toBeGreaterThan(20);
-  expect(read.filter(step => /^SCAN (?!\(|value|wanted|range|json|left|level|\d+ CONSTANT)/u.test(step))).toEqual([]);
+  expect(read.filter(step => /^SCAN (?!\(|value|wanted|range|json|left|level|teller|shown|\d+ CONSTANT)/u.test(step))).toEqual([]);
 });
 
 test("a list counts every row it takes, those it reads ahead among them, and still gives each match once", () => {
@@ -502,4 +515,121 @@ test("a list counts every row it takes, those it reads ahead among them, and sti
     expect(found).toHaveLength(wanted.length);
     expect(new Set(found)).toEqual(new Set(wanted.map(row => row.id)));
   }
+});
+
+test("a shared rule's reports are kept as numbers that match a count of them after every kind of write", async () => {
+  put(rule(1, { check: { at: ago(4), through: ago(5), reports: ["q:lane-2:build:1"], pass: passId(1), decision: "keep", why: "It is right." } }), level(SCOPE, [id(1)]),
+    ...Array.from({ length: 300 }, (_, index) => report(index + 1, { [index % 3 ? "applied" : "misled"]: [id(1)], usageAt: index < 4 ? ago(5) : ago(8 - index / 50) })));
+  const db = ruleFactsDatabase(), { db: spy, summed } = watched();
+  const agree = () => {
+    const all = db.query<{ misled: number; at: string; row_key: string }, [string]>("SELECT misled, at, row_key FROM role_memory_rule_usage WHERE rule_id=?").all(id(1));
+    const { check } = roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule;
+    const of = (misled: number) => all.filter(row => row.misled === misled), last = (misled: number) => of(misled).map(row => row.at).sort().at(-1)!;
+    const open = of(1).filter(row => row.at > (check?.through ?? "") || row.at === check?.through && !check.reports?.includes(row.row_key)).length;
+    const facts = ruleFactsReader(spy)(roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule);
+    expect(facts).toMatchObject({ applied: { count: of(0).length, at: last(0) }, misled: { count: of(1).length, at: last(1) } });
+    expect(facts.mark?.misled ?? 0).toBe(open);
+    return [of(0).length, of(1).length, open];
+  };
+  const first = agree();
+  put(report(301, { misled: [id(1)], usageAt: ago(0) }), report(1, { applied: [id(1)], usageAt: ago(5) }), report(2, { misled: [id(1)], usageAt: ago(5) }));
+  expect(agree()).toEqual([first[0]!, first[1]! + 1, expect.any(Number)]);
+  // The decision covers all but the newest one, and an undo of it opens the older ones again.
+  const row = roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule;
+  put({ ...row, check: { ...row.check!, through: ago(1), reports: [] } });
+  expect(agree()[2]).toBe(1);
+  put({ ...row, check: undefined } as RoleMemoryRule);
+  expect(agree()[2]).toBe(first[1]! + 1);
+  { using peer = new Database(path.join(root, "state.sqlite")); peer.exec("DELETE FROM state_rows WHERE collection='role_memory' AND row_key='q:lane-301:build:1'"); }
+  expect(agree()[1]).toBe(first[1]!);
+  // Neither the reader nor the writer goes over the reports again.
+  expect(summed()).toEqual([]);
+  const triggers = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='role_memory_rule_usage'").all();
+  expect(triggers).toHaveLength(2);
+});
+
+test("a run costs the same to show whatever its length, and counts each rule once through repeats and moves", async () => {
+  const shown = (count: number, from: number, n: number) => {
+    const rows = Array.from({ length: count }, (_, index) => rule(from + index, { curatedAt: ago(2), changedAt: ago(2) }));
+    put(...rows); return entry(n, ago(2, n), { by: "curator", pass: passId(n), created: rows.map(row => row.id) });
+  };
+  const short = shown(40, 1, 1), long = shown(3000, 1001, 2);
+  put(level(SCOPE, [], [short, long, entry(3, ago(1), { by: "curator", pass: passId(2), created: long.created!.slice(0, 500) })]));
+  curationCollection(true)!.boundedPatch(2, tx => { for (const n of [1, 2]) tx.put(pass(n)); });
+  const { context, cursor, count, summed } = watched(), pages: ReturnType<typeof runPage>[] = [];
+  const costs = [1, 2].map(n => count(() => { pages.push(runPage(context(), passId(n), undefined, cursor(null))); }));
+  expect(pages.map(page => page.count)).toEqual([40, 3000]);
+  // The numbers of the long run come in one row, as those of the short one do; the rules shown cost the same.
+  expect(Math.abs(costs[0]! - costs[1]!)).toBeLessThanOrEqual(pages[0]!.items.length);
+  const feed = count(() => { const { items } = changesPage(context(), undefined, cursor(null)); expect(items.map(item => runOf(item).groups.added!.count)).toEqual([3000, 40]); });
+  expect(feed).toBeLessThan(100);
+  expect(summed().filter(sql => /role_memory_rule_(?:changes|run)/u.test(sql))).toEqual([]);
+  // A rule that now belongs elsewhere is counted there, and one that returns is counted here again.
+  const move = (scope: string) => put({ ...(roleMemoryCollection()!.get(`r:${id(1001)}`) as RoleMemoryRule), scope });
+  const total = async () => (await read<{ count: number }>("run", { target: passId(2) })).count;
+  move(FOREIGN_SCOPE); expect(await total()).toBe(2999);
+  expect((await all<PanelChange>("run", { target: passId(2) }, PROJECT, 120)).items).toHaveLength(2999);
+  move("machine"); expect(await total()).toBe(3000);
+  put({ ...rule(9000), state: "active" });
+  expect(await total()).toBe(3000);
+});
+
+test("the place of one wording is found by a seek, however many the rule has had", async () => {
+  const versions = Array.from({ length: 900 }, (_, index) => rule(2000 + index, { versionOf: id(1), state: "archived", reason: "rewritten", rule: `Read record one, wording ${index}.`, changedAt: ago(20, index) }));
+  put(rule(1, { rule: "Read record one, the present wording.", versions: versions.map(row => row.id) }), ...versions, level(SCOPE, [id(1)], versions.map((row, index) => entry(index + 1, row.changedAt, { rewritten: [{ id: id(1), version: row.id }] }))));
+  const { context, cursor, plans } = watched();
+  const { items } = changesPage(context(), "reworded", cursor(null));
+  expect(items.map(item => changeOf(item).before!.rule)).toEqual(Array.from({ length: 30 }, (_, index) => `Read record one, wording ${899 - index}.`));
+  expect(items.map(item => changeOf(item).rule).slice(0, 2)).toEqual(["Read record one, the present wording.", "Read record one, wording 899."]);
+  expect(plans().filter(step => step.includes("role_memory_panel_wording"))).toEqual(["SEARCH role_memory_panel_members USING COVERING INDEX role_memory_panel_wording (owner_key=? AND member_id=?)"]);
+});
+
+test("a rule reworded and moved in one call keeps a reason for each, also once the rows are built anew", async () => {
+  put(rule(1), rule(2, { state: "archived", reason: "stale", note: "An old reason to leave.", changedAt: ago(6) }), level(SCOPE, [id(1)]), level(OTHER, []));
+  const run = claimPass({ project: PROJECT, repoDir: root, now: START - 5 * DAY })!;
+  applyCuration(run, { scopes: [{ scope: SCOPE, revision: held(SCOPE).revision, order: [id(2)] }, { scope: OTHER, revision: held(OTHER).revision, order: [id(1)] }], restore: [id(2)],
+    rewrite: [{ id: id(1), rule: "Read the first record and its date before changing it.", note: "The date was missing." }], move: [{ id: id(1), to: OTHER, note: "The architect changes it." }] }, ago(5, 1));
+  patchPass(run.id, { state: "succeeded", endedAt: ago(5, 2) });
+  const reasons = async () => Object.fromEntries((await read<PanelPage<PanelChange>>("run", { target: run.id })).items.map(item => [item.did, item.note]));
+  const wanted = { reworded: "The date was missing.", moved: "The architect changes it.", restored: undefined };
+  expect(await reasons()).toEqual(wanted);
+  expect((roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule).note).toBe("The date was missing.");
+  revertRule((roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule).versions![0]!, ago(1));
+  expect(await reasons()).toEqual(wanted);
+  const file = path.join(root, "state.sqlite");
+  closeStateWriterConnections();
+  { using peer = new Database(file); peer.exec("DROP TRIGGER role_memory_rule_entries_told"); }
+  initializeStateCollections(file, []);
+  expect(await reasons()).toEqual(wanted);
+});
+
+test("an earlier wording keeps its own day and author when the rule was moved or undone after it", async () => {
+  put(rule(1), rule(2), level(SCOPE, [id(1), id(2)]), level(OTHER, []));
+  const pass = (days: number, scopes: [string, string[]][], edits: Partial<Parameters<typeof applyCuration>[1]>) => {
+    const run = claimPass({ project: PROJECT, repoDir: root, now: START - days * DAY })!;
+    applyCuration(run, { scopes: scopes.map(([scope, order]) => ({ scope, revision: held(scope).revision, order })), ...edits }, ago(days, 1));
+    patchPass(run.id, { state: "succeeded", endedAt: ago(days, 2) }); return run.id;
+  };
+  const lesson = (n: number, days: number, target: string, text: string) => {
+    const from = { project: PROJECT, pipelineId: `lane-${n}`, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" };
+    recordLessonRequest({ ...from, at: ago(days) });
+    leaveLessons({ request: from, source: from, none: null, now: ago(days, 1), lessons: [], rewrite: { id: target, rule: text, why: "A change was once made unseen." } });
+  };
+  const versions = async (n: number) => (await read<PanelPage<PanelVersion>>("versions", { target: id(n) })).items.map(({ rule, createdAt, worded, revisedBy }) => ({ rule, createdAt, worded, signed: revisedBy?.by }));
+  // Moved first, worded anew by the curator, moved back and worded by an agent.
+  pass(9, [[SCOPE, [id(2)]], [OTHER, [id(1)]]], { move: [{ id: id(1), to: OTHER, note: "It is theirs." }] });
+  pass(8, [[SCOPE, [id(2)]], [OTHER, [id(1)]]], { rewrite: [{ id: id(1), rule: "Read the first record with its date.", note: "Clearer." }] });
+  pass(7, [[SCOPE, [id(1), id(2)]], [OTHER, []]], { move: [{ id: id(1), to: SCOPE, note: "It was ours." }] });
+  lesson(1, 6, id(1), "Read the first record with its date and author.");
+  expect(await versions(1)).toEqual([
+    { rule: "Read the first record with its date.", createdAt: ago(30, 1), worded: { at: ago(8, 1), by: "curator" }, signed: undefined },
+    { rule: "Read record 1 before changing it.", createdAt: ago(30, 1), worded: undefined, signed: undefined }]);
+  // A new order that was undone signs the rule for its owner, and words nothing.
+  await revertCuratorPass(pass(5, [[SCOPE, [id(2), id(1)]]], {}), ago(4));
+  lesson(2, 3, id(2), "Read the second record with its date.");
+  expect(await versions(2)).toEqual([{ rule: "Read record 2 before changing it.", createdAt: ago(30, 2), worded: undefined, signed: undefined }]);
+  // The present words are the agent's, moved or not.
+  pass(2, [[SCOPE, [id(1)]], [OTHER, [id(2)]]], { move: [{ id: id(2), to: OTHER, note: "It is theirs." }] });
+  const present = (await read<PanelPage<PanelLocatedRule>>("rule", { target: id(2) })).items[0]!.rule;
+  expect(present.worded).toEqual({ at: ago(3, 1), by: "agent", roleId: "builder" });
 });

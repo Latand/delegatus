@@ -2,6 +2,7 @@ import type { PanelLocatedRule, PanelRule, PanelScope, RoleMemoryPanelView } fro
 import type { PanelChange, PanelChangeEntry, PanelRun } from "@/lib/memory/ruleChanges";
 import type { LevelNumbers, PanelNumbers, PanelRuleFacts } from "@/lib/memory/rulePanelLists";
 import type { CuratorPassView, RoleMemoryProjectView, RuleView } from "@/lib/memory/roleTypes";
+import { ruleSays, searchWords } from "@/lib/memory/ruleSearch";
 import { isNew, isReworded, type RulesReading } from "./projectRules";
 
 /* A project's rules written as one full view, answered the way
@@ -18,13 +19,14 @@ export type SampleView = RoleMemoryProjectView & { running?: boolean; now?: stri
 const latestAt = (view: SampleView) => view.now ?? new Date().toISOString();
 export const weekOf = (view: SampleView) => new Date(Date.parse(latestAt(view)) - WEEK).toISOString();
 
+const wordedOf = ({ revisedBy }: Pick<RuleView, "revisedBy">) => revisedBy ? { worded: { at: revisedBy.at, by: revisedBy.by, ...(revisedBy.roleId ? { roleId: revisedBy.roleId } : {}) } } : {};
 export function panelRuleOf(rule: RuleView, view?: RoleMemoryProjectView): PanelRule {
   const { versions, mergedFrom, importSource, operatorAccepted: _accepted, ...kept } = rule;
   const other = rule.state === "active" ? undefined : rule.against ?? rule.mergedInto;
   const active = other ? view?.scopes.flatMap(scope => scope.active).find(candidate => candidate.id === other) : undefined;
   return { awaitingCuration: !rule.curatedAt || rule.revisedBy?.by === "agent" && rule.revisedBy.at > rule.curatedAt, ...kept,
     ...(rule.state === "active" && rule.hints.length && !("mark" in rule) ? { mark: { reasons: ["private" as const], at: rule.createdAt } } : {}),
-    ...(rule.revisedBy && !("worded" in rule) ? { worded: { at: rule.revisedBy.at, by: rule.revisedBy.by, ...(rule.revisedBy.roleId ? { roleId: rule.revisedBy.roleId } : {}) } } : {}),
+    ...("worded" in rule ? {} : wordedOf(rule)),
     versionCount: versions?.length ?? 0, mergedCount: mergedFrom?.length ?? 0,
     ...(importSource ? { importSource: { candidate: importSource.candidate, engine: importSource.engine, sha256: importSource.sha256, importId: importSource.importId, occurrenceCount: importSource.occurrences.length } } : {}),
     ...(active ? { counterpart: { id: active.id, rule: active.rule } } : {}) };
@@ -109,18 +111,18 @@ export function rolePanelAnswer(view: SampleView, request: Request | string | UR
   }
   if (kind === "left" && scope) return send(paged(scope.left.map(rule => panelRuleOf(rule, view))));
   if (kind === "rules") {
-    const since = weekOf(view), order = query.get("order") ?? "newest", words = (query.get("q") ?? "").toLocaleLowerCase().split(/\s+/u).filter(Boolean);
+    const since = weekOf(view), order = query.get("order") ?? "newest", words = searchWords(query.get("q") ?? "");
     const at = ({ rule }: PanelLocatedRule) => order === "left" ? leftAt(rule) : rule.createdAt;
     const found = located(view, query.get("list") === "removed" ? "left" : "active").filter(({ scope, rule }) => (!target || scope === target)
       && (only === "new" ? isNew(rule, since) : only === "reworded" ? isReworded(rule, since) : only === "marked" ? !!rule.mark : true)
-      && words.every(word => `${rule.rule}\n${rule.why}\n${rule.id}`.toLocaleLowerCase().includes(word)))
+      && ruleSays(rule, words))
       .sort((a, b) => (at(a).localeCompare(at(b)) || a.rule.id.localeCompare(b.rule.id)) * (order === "oldest" ? 1 : -1));
     const answer = paged(found);
     return send(answer && { ...answer, ...(words.length ? { matches: found.length - Number(cursor?.slice(1) ?? 0), complete: true } : {}) });
   }
   if (kind === "changes") return send(paged(changesOf(view, only)));
   if (kind === "run") { const changes = (view.runs?.[target] ?? []).filter(change => !only || change.did === only), answer = paged(changes); return send(answer && { ...answer, count: changes.length }); }
-  if (kind === "versions") return send(paged(view.scopes.flatMap(held => [...held.active, ...held.left]).find(rule => rule.id === target)?.versions?.slice().reverse() ?? []));
+  if (kind === "versions") return send(paged(view.scopes.flatMap(held => [...held.active, ...held.left]).find(rule => rule.id === target)?.versions?.map(version => ({ ...wordedOf(version), ...version })).reverse() ?? []));
   if (kind === "rule") {
     const items: PanelLocatedRule[] = target.split(",").flatMap(id => view.scopes.flatMap(held => [...held.active, ...held.left].filter(rule => rule.id === id).map(rule => ({ scope: held.scope, rule: panelRuleOf(rule, view) }))));
     return send({ items, next: null });

@@ -96,6 +96,9 @@ export const rolePanelSchema = [
   ...Object.values(projectionSchema),
   `CREATE INDEX IF NOT EXISTS role_memory_panel_left
     ON state_rows(${leftScope}, ${ruleChangedAt} DESC, row_key DESC) WHERE ${leftRules}`,
+  /* Where an earlier text of a rule stands among the others. The feed asks it for each rewording. */
+  `CREATE INDEX IF NOT EXISTS role_memory_panel_wording
+    ON role_memory_panel_members(owner_key, member_id) WHERE owner_key >= 'r:' AND owner_key < 'r;'`,
   `CREATE INDEX IF NOT EXISTS role_memory_panel_pass
     ON state_rows(${passProject}, ${passClaimedAt} DESC, row_key DESC) WHERE ${passRows}`,
   `CREATE INDEX IF NOT EXISTS role_memory_panel_unfinished

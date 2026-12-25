@@ -324,6 +324,35 @@ test("a rule that is no longer of this week leaves the narrowed list without a w
 
 /* ---- one rule ---- */
 
+for (const [name, query] of [["by its id alone", "b_new"], ["in letters of another width", "Ｒｅａｓｏｎ of b_new"]] as const) test(`a rule found ${name} leaves its undo where it stood`, () => withRules(sample(`found-${query.length}`), async screen => {
+  /* Its words say nothing of its id. */
+  Object.assign(screen.server.view.scopes[0]!.active.find(held => held.id === "b_new")!, { rule: "Name the check before the review.", why: query === "b_new" ? "A gap was found late." : "Reason of b_new." });
+  await show(screen, `found-${query.length}`);
+  await screen.type("[data-rules-search]", query);
+  expect(screen.ids()).toEqual(["b_new"]);
+  await screen.press(line("b_new") + PRESS);
+  screen.server.hold = () => true;
+  await screen.press('[data-learned-rule-delete="b_new"]');
+  expect([screen.$(line("b_new")), !!screen.$('[data-rules-undo="b_new"]')]).toEqual([null, true]);
+  screen.server.hold = () => false;
+  for (const read of screen.open()) await read.answer();
+  await screen.settle();
+  expect(screen.$('[data-rules-undo="b_new"]')).not.toBeNull();
+  await screen.press("[data-rules-undo-button]");
+  expect(screen.posts).toEqual([{ action: "delete", ruleId: "b_new" }, { action: "restore", ruleId: "b_new" }]);
+  expect(screen.ids()).toEqual(["b_new"]);
+}));
+
+test("a text that an import brought follows the rule's own wordings and is compared with none", () => withRules({ ...sample("brought"), scopes: [level("project:brought", [rule("p_two", { createdAt: ago(40), revisedBy: { by: "curator", at: ago(5) }, versions: [
+  { id: "vi", rule: "Quite another text from elsewhere.", why: "Another reason.", hints: [], createdAt: ago(90), imported: { at: ago(1) } }, { id: "v1", rule: "Rule p_two said less.", why: "", hints: [], createdAt: ago(40) }] })])] }, async screen => {
+  await show(screen, "brought", "p_two"); await screen.settle();
+  const life = (id: string) => screen.text(`${shown} [data-rule-wording="${id}"]`), words = ruleWords((key, params) => translate("en", key, params), "en");
+  expect(screen.all(`${shown} [data-rule-wording]`).map(row => row.dataset.ruleWording)).toEqual(["p_two", "v1", "vi"]);
+  expect(life("v1")).toContain(en("rulesWindow.life.added"));
+  expect(life("vi")).toContain(en("rulesWindow.life.imported")); expect(life("vi")).toContain(words.date(ago(1)));
+  expect(screen.all(`${shown} [data-rule-wording="v1"] :is(ins, del), ${shown} [data-rule-wording="vi"] :is(ins, del)`)).toHaveLength(0);
+}));
+
 test("a rule that was only moved keeps the day of its words, in its row, its chip and its life", () => withRules({ ...sample("moved"), scopes: [level("project:moved", [
   rule("p_moved", { createdAt: ago(40), changedAt: ago(1), revisedBy: { by: "curator", at: ago(1) }, worded: undefined }),
   rule("p_both", { createdAt: ago(40), changedAt: ago(1), revisedBy: { by: "curator", at: ago(1) }, worded: { at: ago(20), by: "agent", roleId: "reviewer" }, versions: [{ id: "v0", rule: "Rule p_both said less.", why: "", hints: [], createdAt: ago(40) }] }),
@@ -602,6 +631,23 @@ for (const locale of ["en", "uk"] as const) for (const phone of [false, true]) t
     /* The rule's own reason is never given for the curator's. */
     expect(said()).toEqual([...[0, 1, 2, 3].map(index => [true, `Reason ${index} of the curator.`]), [true, ""]]);
   }, phone);
+});
+
+for (const locale of ["en", "uk"] as const) test(`a moved rule names the level it left and the one it is at, among the first two and among the rest (${locale})`, () => {
+  setLocale(locale);
+  const project = `places-${locale}`, here = HERE(project), all = "role:*:builder", say = (key: MessageKey, params?: Record<string, string>) => translate(locale, key, params);
+  const places: [string | null, string | null][] = [[here, all], [null, "machine"], [`project:${project}`, here], [all, null]];
+  return withRules({ ...sample(project), runs: { pass_big: places.map(([from, to], index) => change(`b0${index}`, "moved", { from, to, ...(index ? {} : { note: "Every project needs it." }) })) }, curation: { lastAt: ago(1), nextAt: null, newLessons: 0, passes: [pass("pass_big")] } }, async screen => {
+    await show(screen, project); await screen.press('[data-rules-link="feed"]');
+    await screen.press('[data-curation-pass="pass_big"] > button');
+    const words = ruleWords((key, params) => translate(locale, key, params), locale), name = (scope: string | null) => scope ? words.levelName(levelOf(scope)) : say("rulesWindow.elsewhere");
+    const wanted = places.map(([from, to], index) => `${say("rulesWindow.wasAndIs", { from: name(from), to: name(to) })}${index ? "" : ". Every project needs it."}`);
+    const said = () => screen.all('[data-run-group="moved"] [data-run-rule] small').map(row => row.textContent);
+    expect(said()).toEqual(wanted.slice(0, 2));
+    await screen.press('[data-run-rest="moved"]'); await screen.settle(40);
+    expect(said()).toEqual(wanted);
+    expect(name(here)).not.toBe(name(all));
+  });
 });
 
 /* Midnight, and the days when the clocks go forward and back where this runs. */

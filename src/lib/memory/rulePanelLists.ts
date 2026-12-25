@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { effectiveCurationSetting, readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
-import { IN_USE, REMOVED } from "./ruleFactsSchema";
+import { IN_USE, latestReport, REMOVED } from "./ruleFactsSchema";
 import { keyOrder, levelFamily, markColumns, mergedRows, ruleMark, storedLevels } from "./ruleMarks";
 import type { PanelCursor, PanelLocatedRule, PanelPage, PanelPass } from "./rolePanel";
-import type { RoleMemoryRule, RuleMark } from "./roleTypes";
+import type { RoleMemoryRule, RuleMark, RuleRevision } from "./roleTypes";
+import { ruleSays, searchWords } from "./ruleSearch";
 
 /* The learned rules window's reads over a whole project: its numbers, its
    rules by date, and search. They count, filter and order on the narrow rule
@@ -63,19 +64,33 @@ export type PanelRuleFacts = {
   worded?: { at: string; by?: "agent" | "operator" | "curator"; roleId?: string | null };
 };
 
+/** Who gave a rule the words it had from `at` on. A later move or a new rank
+ * signs the rule too, so only a signature of that very time says it; the
+ * history that names the wording displaced then says it where none is left. */
+export function wordingAuthor(db: Database) {
+  const told = db.query<{ by: RuleRevision["by"] }, [string]>("SELECT by FROM role_memory_rule_changes WHERE version=? LIMIT 1");
+  return (rule: Pick<RoleMemoryRule, "revisedBy" | "wordingRevision">, at: string, displaced: string): NonNullable<PanelRuleFacts["worded"]> => {
+    const signed = [rule.wordingRevision, rule.revisedBy].find(revision => revision?.at === at), by = signed?.by ?? told.get(displaced)?.by;
+    return { at, ...(by ? { by } : {}), ...(signed?.source ? { roleId: signed.source.roleId } : {}) };
+  };
+}
+
 /** The facts one drawn rule carries beside its row. */
 export function ruleFactsReader(db: Database) {
-  const usage = db.query<{ misled: number; count: number; at: string }, [string]>(
-    "SELECT misled, count(*) AS count, max(at) AS at FROM role_memory_rule_usage WHERE rule_id=? GROUP BY misled");
-  const facts = db.query<Parameters<typeof ruleMark>[0] & { gone: number; left_at: string; created_at: string; worded_at: string }, [string]>(
-    `SELECT f.gone, f.left_at, f.created_at, f.worded_at, ${markColumns} FROM role_memory_rule_facts f WHERE f.rule_id=?`);
+  /* The writer counts the reports: a shared rule can have one from every stage there ever was. */
+  const usage = db.query<{ applied: number; misled: number; applied_at: string; misled_at: string }, [string]>(
+    `SELECT applied, misled, ${latestReport("uses.rule_id", 0)} AS applied_at, ${latestReport("uses.rule_id", 1)} AS misled_at FROM role_memory_rule_uses uses WHERE uses.rule_id=?`);
+  const author = wordingAuthor(db);
+  const facts = db.query<Parameters<typeof ruleMark>[0] & { gone: number; left_at: string; created_at: string; worded_at: string; wording: string }, [string]>(
+    `SELECT f.gone, f.left_at, f.created_at, f.worded_at, f.wording, ${markColumns} FROM role_memory_rule_facts f WHERE f.rule_id=?`);
   return (rule: Pick<RoleMemoryRule, "id" | "reason" | "curatedAt" | "revisedBy" | "wordingRevision">): PanelRuleFacts => {
     const held = facts.get(rule.id), mark = held ? ruleMark(held) : null, result: PanelRuleFacts = {};
-    for (const { misled, count, at } of usage.all(rule.id)) result[misled ? "misled" : "applied"] = { count, at };
+    const uses = usage.get(rule.id);
+    if (uses?.applied) result.applied = { count: uses.applied, at: uses.applied_at };
+    if (uses?.misled) result.misled = { count: uses.misled, at: uses.misled_at };
     if (mark) result.mark = mark;
     if (held && held.worded_at > held.created_at) {
-      const author = [rule.revisedBy, rule.wordingRevision].find(revision => revision?.at === held.worded_at);
-      result.worded = { at: held.worded_at, ...(author ? { by: author.by, ...(author.source ? { roleId: author.source.roleId } : {}) } : {}) };
+      result.worded = author(rule, held.worded_at, held.wording);
     }
     if (held?.gone === REMOVED) {
       const by = rule.reason === "deleted" || rule.reason === "undone" ? "operator" : rule.curatedAt === held.left_at ? "curator" : "server";
@@ -150,11 +165,9 @@ export function panelNextRun({ db, family, now }: PanelContext, active: number):
   return { nextAt: new Date(last ? Math.max(now, Date.parse(last) + setting.intervalMs) : now).toISOString(), running };
 }
 
-const folded = (text: string) => text.normalize("NFKC").toLocaleLowerCase();
-
 export function ruleListPage(context: PanelContext, query: RuleListQuery, cursor: PanelCursor): PanelRuleList {
   const { db } = context, since = weekStart(context.now);
-  const words = folded(query.search ?? "").split(/\s+/u).filter(Boolean);
+  const words = searchWords(query.search ?? "");
   /* One level is read along its own range and the whole project along its families. Marked rules have a range of their own. */
   const range: Range = query.scope ? "scope" : "family", keys = query.scope ? storedLevels(query.scope, context.family) : context.families;
   const marked = query.only === "marked", column = query.order === "left" ? "left_at" : "created_at", descending = query.order !== "oldest";
@@ -179,9 +192,7 @@ export function ruleListPage(context: PanelContext, query: RuleListQuery, cursor
     FROM state_rows WHERE collection='role_memory' AND row_key=? AND json_valid(value_json)`);
   const matches = (row: Row) => {
     if (query.only === "reworded" && !(row.created_at < since && row.worded_at >= since)) return false;
-    if (!words.length) return true;
-    const held = texts.get(`r:${row.rule_id}`), text = folded(`${held?.rule ?? ""}\n${held?.why ?? ""}\n${row.rule_id}`);
-    return words.every(word => text.includes(word));
+    return !words.length || ruleSays({ ...texts.get(`r:${row.rule_id}`), id: row.rule_id }, words);
   };
   const items: PanelLocatedRule[] = [];
   let bytes = 0, found = 0, full = false, through: Row | undefined;

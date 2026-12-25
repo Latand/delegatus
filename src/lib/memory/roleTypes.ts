@@ -166,6 +166,9 @@ export interface RoleMemoryRule {
   /** Digest of the displaced wording, used for exact citation receipt lookups. */
   snapshotHash?: string;
   versions?: string[];
+  /** How many of the first `versions` are texts that another install held under
+      this id. They displaced nothing here. */
+  importedVersions?: number;
   revisedBy?: RuleRevision;
   /** Provenance of the current wording; metadata-only moves never change it. */
   wordingRevision?: RuleRevision;
@@ -192,6 +195,17 @@ export interface RoleMemoryRule {
   privateSince?: string;
 }
 
+/** Names the wording a rule has now by the text it displaced last, which no
+ * later edit shares, even one of the same instant. Empty for the first one. */
+export const wordingId = (rule: Pick<RoleMemoryRule, "versions" | "importedVersions">) =>
+  (rule.versions?.length ?? 0) > (rule.importedVersions ?? 0) ? rule.versions!.at(-1)! : "";
+/** Whether a wording that may hold private data, or an earlier one that did, still waits for the curator. */
+export const waitsForCheck = (rule: RoleMemoryRule) => !!rule.privateSince || rule.hints.length > 0 && rule.check?.wording !== wordingId(rule);
+
+/** What can happen to a rule, in the order a run tells it. */
+export const CHANGE_KINDS = ["joined", "reworded", "moved", "split", "added", "restored", "removed", "kept"] as const;
+export type StoredChangeKind = (typeof CHANGE_KINDS)[number];
+
 export type CheckDecision = "keep" | "reword" | "remove";
 export interface RuleCheck {
   at: string;
@@ -202,12 +216,17 @@ export interface RuleCheck {
       the same millisecond was not in front of the curator. */
   reports?: string[];
   pass: string;
+  /** The wording the decision answered for, as `wordingId` names it. A rule
+      worded anew since then has not been looked at. */
+  wording?: string;
   decision: CheckDecision;
   /** One line. */
   why: string;
 }
 /** What a curator pass was shown of one rule's mark. */
 export interface CheckSeen {
+  /** The wording that was read (`wordingId`). */
+  wording: string;
   /** Since when the wording waited. */
   private?: string;
   /** Open reports, the time of the last one, and the requests that gave the reports of that time. */
@@ -240,11 +259,14 @@ export interface ScopeHistoryEntry {
   pass?: string;
   counts?: CuratorPassView["counts"];
   before?: string[];
-  prior?: { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }[];
+  /** `same` marks a rule the call left exactly as it was: it was read and
+      nothing else, so it stands in the way of no undo. */
+  prior?: { id: string; version: string | null; same?: true; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }[];
   created?: string[];
   /** A curator call: the reason it gave for each rule of this scope, the marked
-      rules it left as they are, and whether only their order changed. */
-  notes?: { id: string; note: string }[];
+      rules it left as they are, and whether only their order changed. A call
+      that did two things to one rule names in `did` which one a reason is for. */
+  notes?: { id: string; note: string; did?: StoredChangeKind }[];
   kept?: string[];
   reordered?: true;
   revertedAt?: string;
@@ -355,7 +377,9 @@ export interface RuleView {
   movedFrom?: string;
   splitFrom?: string;
   check?: Pick<RuleCheck, "at" | "decision" | "why">;
-  versions?: { id: string; rule: string; why: string; hints: RulePrivacyHint[]; createdAt: string; decisionAuthor?: DecisionAuthor; revisedBy?: RuleRevisionView }[];
+  versions?: { id: string; rule: string; why: string; hints: RulePrivacyHint[]; createdAt: string; decisionAuthor?: DecisionAuthor; revisedBy?: RuleRevisionView;
+    /** When an import brought this text, which was in force on another install and never on this one. */
+    imported?: { at: string } }[];
 }
 
 export interface ScopeView {

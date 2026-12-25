@@ -216,7 +216,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   const reviewEnd = rules.active.length + required.length + Math.min(window, optional.length - start);
   const checks = checksFor(rules.active.map(rule => rule.id));
   const local = [
-    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, ...(checks.has(rule.id) ? { worthACheck: checks.get(rule.id)!.mark } : {}), newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
+    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, ...(checks.has(rule.id) ? { worthACheck: checks.get(rule.id)!.mark } : {}), newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.filter(version => !version.imported).at(-1) })),
     ...[...required, ...optional.slice(start), ...optional.slice(0, start)]
       .map(({ versions, ...rule }) => ({ kind: "left", ...rule, ...(candidates.has(rule.id) ? { sweepCandidate: true } : {}), newSincePass: rule.changedAt > departuresSince, versionCount: versions?.length ?? 0 })),
   ].sort((a, b) => Number(checks.has(b.id)) - Number(checks.has(a.id)) || Number(isPendingCorrection(b)) - Number(isPendingCorrection(a)));

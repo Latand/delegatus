@@ -9,6 +9,7 @@ import type { CheckSeen, RuleMark } from "./roleTypes";
    that the rule misled it. The curator settles a mark; what came after its
    decision is a new one. Rules that left carry none. */
 
+type MarkedRow = MarkFacts & { rule_id: string; scope: string; wording: string };
 type MarkFacts = { private_at: string | null; misled: number; misled_at: string | null; marked: number };
 
 /** The columns `ruleMark` reads, over a `role_memory_rule_facts` row named `f`. */
@@ -22,13 +23,13 @@ export function ruleMark({ marked, private_at, misled, misled_at }: MarkFacts): 
 
 /** A mark with exactly what a reader of it was shown. */
 export type OpenMark = { id: string; scope: string; mark: RuleMark; seen: CheckSeen };
-function openMarks(db: Database, rows: (MarkFacts & { rule_id: string; scope: string })[]): OpenMark[] {
+function openMarks(db: Database, rows: MarkedRow[]): OpenMark[] {
   const latest = db.query<{ row_key: string }, [string, string]>(`SELECT report.row_key FROM role_memory_rule_facts f CROSS JOIN role_memory_rule_usage report
     WHERE f.rule_id=? AND report.rule_id=f.rule_id AND report.misled=1 AND report.at=? AND ${openReport("f", "report")} ORDER BY report.row_key`);
   return rows.flatMap(row => {
     const mark = ruleMark(row);
     if (!mark) return [];
-    const seen: CheckSeen = { ...(row.private_at ? { private: row.private_at } : {}),
+    const seen: CheckSeen = { wording: row.wording, ...(row.private_at ? { private: row.private_at } : {}),
       ...(row.misled ? { misled: row.misled, through: row.misled_at!, reports: latest.all(row.rule_id, row.misled_at!).map(report => report.row_key) } : {}) };
     return [{ id: row.rule_id, scope: row.scope, mark, seen }];
   });
@@ -36,14 +37,14 @@ function openMarks(db: Database, rows: (MarkFacts & { rule_id: string; scope: st
 
 /** The marks these rules carry now. */
 export function ruleMarks(db: Database, ids: readonly string[]): Map<string, OpenMark> {
-  const rows = ids.length ? db.query<MarkFacts & { rule_id: string; scope: string }, [string]>(`SELECT f.rule_id, f.scope, ${markColumns}
+  const rows = ids.length ? db.query<MarkedRow, [string]>(`SELECT f.rule_id, f.scope, f.wording, ${markColumns}
     FROM json_each(?) wanted CROSS JOIN role_memory_rule_facts f WHERE f.rule_id=wanted.value AND f.marked=1`).all(JSON.stringify(ids)) : [];
   return new Map(openMarks(db, rows).map(row => [row.id, row]));
 }
 
 /** Every marked rule in use at these stored levels, each read along its own index range. */
 export function markedRules(db: Database, scopes: readonly string[]): OpenMark[] {
-  return openMarks(db, db.query<MarkFacts & { rule_id: string; scope: string }, [string]>(`SELECT f.rule_id, f.scope, ${markColumns}
+  return openMarks(db, db.query<MarkedRow, [string]>(`SELECT f.rule_id, f.scope, f.wording, ${markColumns}
     FROM json_each(?) level CROSS JOIN role_memory_rule_facts f INDEXED BY role_memory_rule_facts_scope_marked WHERE f.scope=level.value AND f.marked=1`).all(JSON.stringify(scopes)));
 }
 

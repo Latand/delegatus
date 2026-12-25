@@ -7,7 +7,7 @@ import { BUTTON, FOCUS } from "@/components/settings/settingsRows";
 import type { MessageKey } from "@/lib/i18n";
 import type { PanelPass } from "@/lib/memory/rolePanel";
 import type { PanelChange, PanelChangeEntry, PanelRun } from "@/lib/memory/ruleChanges";
-import type { StoredChangeKind } from "@/lib/memory/ruleFactsSchema";
+import type { StoredChangeKind } from "@/lib/memory/roleTypes";
 import { readKey, rowsOf } from "./projectRules";
 import { Back, Choice, Diff, Face, LinkLine, Page, RowsEnd, Scroller, Status, useScreen, useWants, type FeedKind } from "./ruleParts";
 import { changedBy, dayKey, levelOf } from "./ruleWords";
@@ -60,7 +60,8 @@ function Because({ change }: { change: PanelChange }) {
     return <span className="rw-why">{change.into ? <>{t("rulesWindow.nowIn")} <i lang="en">{change.into.rule}</i></> : change.note ? <>{said}. <i lang="en">{change.note}</i></> : said}</span>;
   }
   const note = change.note ? <i lang="en">{change.note}</i> : null;
-  if (change.did === "moved") return <span className="rw-why">{change.from ? t("rulesWindow.was", { level: words.levelName(levelOf(change.from)) }) : t("rulesWindow.wasElsewhere")}{note ? <>. {note}</> : null}</span>;
+  const place = (level: string | null | undefined) => level ? words.levelName(levelOf(level)) : t("rulesWindow.elsewhere");
+  if (change.did === "moved") return <span className="rw-why" data-rule-moved="">{t("rulesWindow.wasAndIs", { from: place(change.from), to: place(change.to) })}{note ? <>. {note}</> : null}</span>;
   if (change.did === "split") return <span className="rw-why">{t("rulesWindow.parts", { count: change.parts?.length ?? 0 })}{note ? <>. {note}</> : null}</span>;
   /* The rule's own reason is not why the curator worded it otherwise. */
   return change.note || change.by !== "curator" ? <span className="rw-why" lang="en">{change.note ?? change.why}</span> : null;

@@ -19,7 +19,7 @@ import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, l
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
 import { settleChecks } from "./checks";
 import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
-import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
+import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, wordingId, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ScopeHistoryEntry, type ProblemInput, type StoredChangeKind } from "../roleTypes";
 import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
 
 export interface CurationApply {
@@ -169,6 +169,9 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     const get = (id: string) => before.get(id) ?? refuse("CURATE_INVALID", "operation source must be active before this call in a named scope; split placeholders belong only in order, then read the new ids before editing parts");
     const work = new Map([...before].map(([id, rule]) => [id, structuredClone(rule)]));
     const touched = new Set<string>();
+    /* A call can do two things to a rule, and each has its own reason. */
+    const said = new Map<string, Map<StoredChangeKind, string>>();
+    const say = (id: string, did: StoredChangeKind, why: string) => { said.set(id, (said.get(id) ?? new Map<StoredChangeKind, string>()).set(did, why.trim())); };
     const dispositions = new Set<string>();
     const placeholders: Record<string, string> = {};
     const requireCuratorEdit = (rule: RoleMemoryRule) => {
@@ -227,16 +230,17 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     for (const item of input.rewrite ?? []) {
       const rule = get(item.id); requireCuratorEdit(rule); note(item.note);
       if (touched.has(item.id)) refuse("CURATE_PARTITION", "a rule has two text edits");
-      work.set(item.id, { ...work.get(item.id)!, ...text(item.rule, item.why ?? rule.why), note: item.note }); touched.add(item.id);
+      work.set(item.id, { ...work.get(item.id)!, ...text(item.rule, item.why ?? rule.why), note: item.note }); touched.add(item.id); say(item.id, "reworded", item.note);
     }
     const moved = new Set<string>();
     for (const item of input.move ?? []) {
       const rule = get(item.id); requireCuratorEdit(rule); target(item.to); note(item.note);
       if (moved.has(item.id) || dispositions.has(item.id)) refuse("CURATE_PARTITION", "a rule has two moves");
-      work.set(item.id, { ...work.get(item.id)!, scope: item.to, movedFrom: rule.scope, note: note(item.note) }); moved.add(item.id); touched.add(item.id);
+      /* The rule itself keeps the reason for its words; the history has both. */
+      work.set(item.id, { ...work.get(item.id)!, scope: item.to, movedFrom: rule.scope, ...(said.has(item.id) ? {} : { note: note(item.note) }) }); moved.add(item.id); touched.add(item.id); say(item.id, "moved", item.note!);
     }
     for (const item of input.split ?? []) {
-      const rule = dispose(item.id, true); requireCuratorEdit(rule); note(item.note);
+      const rule = dispose(item.id, true); requireCuratorEdit(rule); note(item.note); say(item.id, "split", item.note);
       if (moved.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id) || item.parts.length < 2) refuse("CURATE_PARTITION", "split needs at least two parts and one source disposition");
       item.parts.forEach((part, index) => {
         target(part.to);
@@ -250,7 +254,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
             row.revisedBy = row.wordingRevision = { by: "curator", at: now };
           }
           // A new part has left nothing yet: the source's departures stay the source's.
-          delete row.keptByOperatorAt; delete row.versionOf; delete row.departures; delete row.check; delete row.privateSince;
+          delete row.keptByOperatorAt; delete row.versionOf; delete row.importedVersions; delete row.departures; delete row.check; delete row.privateSince;
           created.set(id, row); work.set(id, row); placeholders[`split:${item.id}:${index}`] = id;
         }
       });
@@ -273,8 +277,9 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         const from = dispose(id, true);
         if (!reaches(into.scope, from.scope)) refuse("CURATE_NARROWS", "merge must preserve the reach of every source");
         if (scopeKind(from.scope) === "role" && scopeKind(into.scope) !== "role") note(item.note);
-        work.set(id, { ...from, state: "merged", reason: "duplicate", mergedInto: item.into, mergedAt: now, note: item.note });
+        work.set(id, { ...from, state: "merged", reason: "duplicate", mergedInto: item.into, mergedAt: now, note: item.note }); say(id, "joined", item.note);
       }
+      say(item.into, "joined", item.note);
       work.set(item.into, { ...into, ...mergedDecisionProvenance(into, item.from.map(get)), ...joined, note: item.note, ...(item.from.some(id => work.get(id)?.operatorCorrection) ? { operatorCorrection: true as const, correctionAt: now } : {}), mergedFrom: [...(into.mergedFrom ?? []), ...item.from] }); touched.add(item.into);
     }
     const reasons: (CuratorReason | "budget")[] = ["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"];
@@ -282,7 +287,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     for (const item of decisions) {
       const rule = dispose(item.id, true); requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || !reasons.includes(item.reason)) refuse("CURATE_PARTITION", "archive needs one valid disposition");
-      note(item.note);
+      note(item.note); say(item.id, "removed", item.note);
       if (item.where?.startsWith("swarm:")) {
         const role = scopeRole(rule.scope);
         if (item.reason !== "in-instructions" || !swarmRulesEnabled() || !role
@@ -318,7 +323,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       if (get(item.id).state !== "active") refuse("CURATE_PARTITION", "a problem transfer requires an active rule");
       const rule = dispose(item.id, true); requireCuratorEdit(rule);
       if (moved.has(item.id) || mergedTargets.has(item.id) || (input.rewrite ?? []).some(edit => edit.id === item.id)) refuse("CURATE_PARTITION", "problem needs one source disposition");
-      work.set(item.id, { ...archivedRule(rule, now, "problem", true), problem: problemInput(item), problemEpisode: `${pass.id}:${now}`, problemDeliveredAt: undefined, note: note(item.note), where: undefined, against: undefined });
+      work.set(item.id, { ...archivedRule(rule, now, "problem", true), problem: problemInput(item), problemEpisode: `${pass.id}:${now}`, problemDeliveredAt: undefined, note: note(item.note), where: undefined, against: undefined }); say(item.id, "removed", item.note);
     }
     const lookup = (id: string) => work.get(id) ?? tx.get(`r:${id}`);
     for (const pair of legacyDecisionPairs) {
@@ -340,8 +345,10 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     for (const item of input.scopes) {
       const ids = item.order.map(id => placeholders[id] ?? id);
       for (const id of ids) {
-        const rule = work.get(id);
-        if (rule && noRoleReader(scopeRole(item.scope))) refuse("CURATE_NO_READER", "a role without a learned-rule reader cannot retain active rules");
+        const rule = work.get(id), was = before.get(id);
+        /* A rule its owner holds in a role that reads none can neither leave it nor be refused there: it stands where it stood. */
+        const stands = was?.state === "active" && was.scope === item.scope && !!(was.keptByOperatorAt || operatorAccepted(was));
+        if (rule && !stands && noRoleReader(scopeRole(item.scope))) refuse("CURATE_NO_READER", "a role without a learned-rule reader cannot retain active rules");
         if (ordered.has(id) || !rule || rule.state !== "active" || rule.scope !== item.scope) refuse("CURATE_PARTITION", "order must contain each surviving rule once in its final scope");
         ordered.add(id);
       }
@@ -374,9 +381,15 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         if (rule.against === id || against?.kind !== "rule" || against.versionOf || against.state !== "active" || !allowedScopes.has(canonicalScope(against.scope))) refuse("CURATE_INVALID", "against must name a rule active after this call");
       }
     }
-    const kept = settleChecks({ pass: fresh, keep: input.keep, now, before, work, note, refuse });
+    const { kept, answered } = settleChecks({ pass: fresh, keep: input.keep, now, before, work, targets: mergedTargets, note, refuse,
+      said: (id, ...kinds) => { const own = said.get(id); return kinds.map(did => own?.get(did)).find(why => why !== undefined); } });
+    const reordered = (scope: string) => {
+      const held = scopes.get(scope)!.active, next = orders.get(scope)!, stays = new Set(next), was = held.filter(id => stays.has(id)), known = new Set(was);
+      return JSON.stringify(was) !== JSON.stringify(next.filter(id => known.has(id)));
+    };
+    const ranked = new Set([...scopes.keys()].filter(reordered));
     // Rank is a change too; keep its prior metadata without manufacturing a text version.
-    const prior = new Map<string, { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }>();
+    const prior = new Map<string, NonNullable<ScopeHistoryEntry["prior"]>[number]>();
     for (const [id, row] of before) {
       if (reviewIds.has(id) && !touched.has(id)) continue;
       const { rule, why, hints, ...fields } = row;
@@ -384,12 +397,14 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const next = work.get(id)!;
       const edited = next.rule !== rule || next.why !== why;
       const saved = edited ? versionedRule(tx, row, next, { by: "curator", at: now }) : null;
-      tx.put({ ...next, versions: saved?.updated.versions ?? row.versions,
+      const versions = saved?.updated.versions ?? row.versions, privateSince = answered.has(id) ? undefined : saved?.updated.privateSince ?? next.privateSince;
+      tx.put({ ...next, versions, privateSince,
+        ...(answered.has(id) ? { check: { ...next.check!, wording: wordingId({ versions, importedVersions: row.importedVersions }) } } : {}),
         wordingRevision: saved?.updated.wordingRevision ?? next.wordingRevision,
-        ...(saved?.updated.privateSince ? { privateSince: saved.updated.privateSince } : {}),
         revisedBy: saved?.updated.revisedBy ?? (touched.has(id) && row.revisedBy?.by !== "agent" ? { by: "curator", at: now } : row.revisedBy),
         changedAt: now, curatedAt: now });
-      prior.set(id, { id, version: saved?.version ?? null, fields });
+      const same = !ranked.has(row.scope) && JSON.stringify(next) === JSON.stringify(row);
+      prior.set(id, { id, version: saved?.version ?? null, ...(same ? { same: true as const } : {}), fields });
     }
     for (const [id, original] of created) {
       const next = work.get(id)!;
@@ -399,18 +414,18 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       tx.put({ ...next, ...(saved ? { versions: saved.updated.versions, revisedBy: revision, wordingRevision: revision } : {}),
         curatedAt: now, changedAt: now });
     }
-    /* The reason for each rule as it stands in this call: a later pass writes its own over it on the rule. */
+    /* The reasons of this call: a later pass writes its own over the one on the rule. */
     const told = (scope: string) => {
       const own = [...work.values()].filter(rule => canonicalScope((before.get(rule.id) ?? rule).scope) === scope), left = own.filter(rule => kept.has(rule.id)).map(rule => rule.id);
-      const notes = own.flatMap(({ id, note, check }) => {
-        const said = kept.has(id) ? check!.why : touched.has(id) || created.has(id) ? note : undefined;
-        return said ? [{ id, note: said }] : [];
+      const notes = own.flatMap(({ id, note }) => {
+        const reasons = new Map(said.get(id));
+        /* What others were joined into tells that on their own lines. */
+        if (mergedTargets.has(id)) reasons.delete("joined");
+        if (kept.has(id)) reasons.set("kept", kept.get(id)!);
+        if (reasons.size) return [...reasons].map(([did, why]) => ({ id, note: why, ...(reasons.size > 1 ? { did } : {}) }));
+        return created.has(id) && note ? [{ id, note }] : [];
       });
       return { ...(notes.length ? { notes } : {}), ...(left.length ? { kept: left } : {}) };
-    };
-    const reordered = (scope: string, held: readonly string[]) => {
-      const next = orders.get(scope)!, stays = new Set(next), was = held.filter(id => stays.has(id)), known = new Set(was);
-      return JSON.stringify(was) !== JSON.stringify(next.filter(id => known.has(id)));
     };
     const counts = { calls: 1, changed: touched.size + created.size, rewritten: input.rewrite?.length ?? 0, merged: input.merge?.reduce((n, m) => n + m.from.length, 0) ?? 0, moved: input.move?.length ?? 0, split: input.split?.length ?? 0, archived: archives.length + problems.length, restored: restoredIds.length };
     for (const [scope, row] of scopes) {
@@ -423,7 +438,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         moved: (input.move ?? []).filter(m => get(m.id).scope === scope).map(m => ({ id: m.id, from: scope, to: m.to })),
         split: (input.split ?? []).filter(s => get(s.id).scope === scope).map(s => ({ id: s.id, parts: [s.id, ...s.parts.slice(1).map((_, index) => placeholders[`split:${s.id}:${index + 1}`])] })),
         merged: (input.merge ?? []).flatMap(m => m.from.map(from => ({ from, into: m.into }))), archived: [...archives.map(a => a.id), ...problems.map(p => p.id)], restored: restoredIds,
-        ...told(scope), ...(reordered(scope, row.active) ? { reordered: true as const } : {}) }, { window: false }));
+        ...told(scope), ...(ranked.has(scope) ? { reordered: true as const } : {}) }, { window: false }));
     }
     result = { placeholders, counts };
     const record = fresh.importBatch ? readImportRecord(fresh.importBatch.importId) : null;
@@ -536,9 +551,12 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
       if (scope?.kind !== "scope") return false;
       // An undo has its own write time. Its durable receipt identifies the
       // curator revision restored on this rule, including across restarts.
-      if (row.changedAt !== at && !(row.curatedAt === at && scope.history.some(change =>
+      // A later call that only read the rule dated it and did nothing else.
+      const reread = (change: ScopeHistoryEntry) => change.prior?.some(prior => prior.id === rule && prior.same);
+      const stamps = new Set([at, ...scope.history.flatMap(change => change.by === "curator" && change.at > at && reread(change) ? [change.at] : [])]);
+      if (!stamps.has(row.changedAt) && !(stamps.has(row.curatedAt ?? "") && scope.history.some(change =>
         change.revertedAt === row.changedAt && !change.undoSkipped?.includes(rule)
-        && change.prior?.some(prior => prior.id === rule && prior.fields.curatedAt === at)))) return false;
+        && change.prior?.some(prior => prior.id === rule && prior.fields.curatedAt === row.curatedAt)))) return false;
       const passHistory = scope.history.find(change => change.pass === id && change.at === at);
       if (!passHistory) return false;
       const revision = passHistory.revision;
@@ -546,7 +564,7 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
       // including writes after a move and another curator's complete active partition.
       const revisionScope = passHistory.revisionScope ?? scope.scope;
       return !scope.history.some(change => {
-        if (change.revertedAt && !change.undoSkipped?.includes(rule)) return false;
+        if (change.revertedAt && !change.undoSkipped?.includes(rule) || change.pass !== id && reread(change)) return false;
         const sameRevisionLineage = (change.revisionScope ?? scope.scope) === revisionScope
           || change.revisionScope === scope.revisionScope;
         const later = sameRevisionLineage ? change.revision > revision : change.at > at;
@@ -564,13 +582,15 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
         if (row?.kind !== "rule" || version?.kind !== "rule") refuse("CURATE_INVALID", "pass version is unavailable");
         const saved = recoverCuratorWording(tx, { ...prior.fields, rule: version.rule, why: version.why, hints: version.hints });
         const updated = prior.version ? versionedRule(tx, row, saved, { by: "operator", at: now, revertedTo: version.id }).updated : row;
+        // The words of before the run stand under a new id. A decision that covered them still does.
+        if (saved.check && saved.check.wording === wordingId(prior.fields)) saved.check = { ...saved.check, wording: wordingId(updated) };
         /* The departure log is append-only: an undo restores the fields and never
            erases a departure; undoing a restore records the rule leaving again. */
         const leaves = prior.fields.state === "archived" && row.state !== "archived";
         const departures = leaves ? [...row.departures ?? [], { at: now, reason: prior.fields.reason ?? "undone", curated: !!row.curatedAt }] : row.departures;
         tx.put({ ...saved, ...(departures ? { departures } : {}),
           ...(prior.fields.operatorCorrection ? { correctionAt: prior.fields.correctionAt ?? prior.fields.changedAt } : {}),
-          versions: updated.versions, revisedBy: { by: "operator", at: now, ...(prior.version ? { revertedTo: version.id } : {}) },
+          versions: updated.versions, importedVersions: updated.importedVersions, revisedBy: { by: "operator", at: now, ...(prior.version ? { revertedTo: version.id } : {}) },
           wordingRevision: saved.wordingRevision ?? (saved.revisedBy?.by === "agent" ? saved.revisedBy : undefined), changedAt: now });
       }
       for (const rule of history.created ?? []) if (eligible.has(rule)) {

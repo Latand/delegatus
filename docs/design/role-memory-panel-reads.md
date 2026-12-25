@@ -39,7 +39,7 @@ A page holds at most 32 rules. One read takes no more than 1,536 narrow rows fro
 
 `panel=changes` returns `{ items, next }`, at most 30 entries. `only` narrows it to `added`, `reworded` or `removed`; the last keeps restored rules and curator runs. An entry is one of three kinds:
 
-- `{ kind: "change", at, change }`. A change has `did` (`added`, `reworded`, `removed`, `restored`, and inside a run also `joined`, `moved`, `split`, `kept`), `by`, `scope`, `id`, the words the rule had once the change was over (`rule`, `why`) and `state`, the rule's state now. A later rewording changes neither the words nor the reason of an earlier line. Where they apply it has `roleId` and `stageId`, `before` (the earlier words), `returned` (an earlier wording came back), `reason`, `note`, `into` (`{ id, rule }`), `from` and `to`, and `parts`.
+- `{ kind: "change", at, change }`. A change has `did` (`added`, `reworded`, `removed`, `restored`, and inside a run also `joined`, `moved`, `split`, `kept`), `by`, `scope`, `id`, the words the rule had once the change was over (`rule`, `why`) and `state`, the rule's state now. A later rewording changes neither the words nor the reason of an earlier line. Where they apply it has `roleId` and `stageId`, `before` (the earlier words), `returned` (an earlier wording came back), `reason`, `note`, `into` (`{ id, rule }`), `from` and `to`, and `parts`. A call that reworded a rule and moved it has a `note` for each of the two.
 - `{ kind: "run", at, run }`. A curator run stands once, at its latest call. It has the fields of a receipt from `passes`, `own`, and `groups`: for each `did`, a `count` and the first two changes. `kept` are marked rules whose mark the run settled without a change, and `reordered` says that it changed the order of a level; both can be undone, so a run that did only that is an entry too. `revertedAt` says that the run was undone. A run that ended well and changed nothing is only in `passes`. When another project's curator changed a shared level, `own` is false, and its counters and failure are left out.
 - `{ kind: "broken", at, pass }`. A run of this project that broke off before it changed anything, with its receipt. The feed reads these along with the changes, so a history of a thousand failed runs costs a page like any other.
 
@@ -47,24 +47,31 @@ A lesson that repeated a rule in use is not a change. One read takes no more tha
 
 ## The narrow rows
 
-`src/lib/memory/ruleFactsSchema.ts` keeps nine tables beside the canonical rows, written by triggers in the writer's own transaction and backfilled once at the fenced upgrade. No read of the window parses a scope's history.
+`src/lib/memory/ruleFactsSchema.ts` keeps eleven tables beside the canonical rows, written by triggers in the writer's own transaction and backfilled once at the fenced upgrade. No read of the window parses a scope's history.
 
 A **family** is what one project key owns at one kind of level: all its roles together, or one level of its own. A project reads two families for each of its keys and the two that every project shares. The numbers, the lists over the whole project and the feed follow those few index ranges, so their cost does not grow with the other projects in the store or with the roles of this one.
 
 | Table | One row for | Used by |
 | --- | --- | --- |
-| `role_memory_rule_facts` | A rule: level, family, whether it is in use, created, last worded, left, the last check, and the mark it carries now | Numbers, order, marks |
+| `role_memory_rule_facts` | A rule: level, family, whether it is in use, created, last worded and by what that wording is named, left, the last check, and the mark it carries now | Numbers, order, marks |
 | `role_memory_rule_counts` | A level and state, and the same for its family: how many rules | `leftCount`, the totals |
-| `role_memory_rule_usage` | A rule named in a stage's report | `applied`, `misled`, marks |
+| `role_memory_rule_usage` | A rule named in a stage's report | When a rule was last applied or misled, the reports of a mark |
+| `role_memory_rule_uses` | A reported rule: how often it was applied and misled, and how many reports the last check did not cover | `applied`, `misled`, marks |
 | `role_memory_rule_signals` | A level: how many reports its rules had | `used` |
 | `role_memory_rule_levels` | A level: when a curator last read it | `awaitingCuration` |
-| `role_memory_rule_entries` | A history entry that changed a rule | Fills the next two |
+| `role_memory_rule_entries` | A history entry that changed a rule | Fills the next four |
 | `role_memory_rule_changes` | A rule in such an entry: what happened to it, with the curator's reason | The feed, a run's rules |
 | `role_memory_rule_runs` | A curator run in a family: its latest call | The feed |
+| `role_memory_rule_run_rules` | A rule in a run, once for each kind of change: its family now, and the families whose levels told of it | A run's rules, in order |
+| `role_memory_rule_run_counts` | A run, a kind of change and those same families: how many rules | A run's counts |
+
+A report adds one to a number and a run's counts move with each change, so neither the window nor a writer goes over all reports of a shared rule or all changes of a run. The open reports are counted anew only when the check that covers the older ones is another one.
 
 The cursor for active membership or versions becomes invalid when the underlying membership revision changes. On HTTP 400 for a previously issued cursor, refresh the page sequence. Archive and curator pages use keyset ordering. Refresh from the first page to see newly written entries above a cursor.
 
-`POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading.
+`POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading. The route reads at most 8 KiB of a body, whether the length is declared or not, and answers a longer one with an empty HTTP 400.
+
+`versions` gives the earlier texts of a rule. `worded` says when a text came and who wrote it; the rule's first wording has none. The date is the end of the text before it, so a move or an undone order between two wordings changes neither date nor author. `imported` marks a text that an import brought from another install: it was never in force here and stands after the rule's own ones.
 
 SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503 with `reason`, the error's code or text.
 
