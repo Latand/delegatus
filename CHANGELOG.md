@@ -8,6 +8,10 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+- **Claude Code 2.1.358 is supported.** It takes your messages in the middle of
+  a turn, like 2.1.354.
+
 ## [2.8.0] — 2026-12-21
 
 ### Added

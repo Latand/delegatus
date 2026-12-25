@@ -552,6 +552,30 @@ membership and restart cases on the admitted 2.1.334 binary. The macOS
 provider identity job uses 2.1.337.
 [Claude Code 2.1.335–2.1.337 changelog](https://github.com/anthropics/claude-code/blob/v2.1.337/CHANGELOG.md#21337) · [Claude Code 2.1.337 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.337)
 
+## Claude Code 2.1.358 compatibility review
+
+The Linux x64 2.1.358 npm archive matched its published SHA-512 integrity, and
+the binary in a scratch directory reported `2.1.358 (Claude Code)`. The
+published changelog says almost nothing about 2.1.355 to 2.1.358, so this
+review compares the binaries of 2.1.354 and 2.1.358.
+
+| Compared | Result |
+| --- | --- |
+| `sdk-tools.d.ts` and `--help` | Byte-identical. |
+| Stream-json start with the broker's own flags, with and without `--restricted` | Accepted. The init record has the same fields and values apart from the version, paths, ids and times. The initialize reply and the result record have the same keys. |
+| Flags of a one-shot answer (`--safe-mode`, `--json-schema`, `--autocompact` and the rest) | Accepted, with the same init record. |
+| Resolved models, for 4 aliases and 8 pinned ids | The same in the init record and in the API request: `opus` is `claude-opus-5-6`, `sonnet` is `claude-sonnet-5-6`, `haiku` is `claude-haiku-5-5`, `fable` is `claude-fable-5-2`, and each pinned id is itself. |
+| Effort `low` to `max` on Opus 5.6, offered tools and beta headers | The same in the API request. |
+
+The comparison used a loopback Messages API and synthetic authentication. An
+alias that the provider remaps for a signed-in account would not show in it.
+
+`scripts/verify-claude-native-delivery.ts` proves every condition of native
+queued delivery on 2.1.358, so the release is admitted
+([evidence](../verification/claude-native-delivery-evidence.md#claude-code-21358-checked-2026-12-25)).
+Linux CI runs both its contained and its native stream-json cases on 2.1.358,
+and the macOS provider identity job uses it too, in place of 2.1.337.
+
 ## Fallback generation in the Docker install
 
 In the Docker install `codex` is an nsenter shim, so `generate-json-schema`
