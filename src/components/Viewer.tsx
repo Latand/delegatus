@@ -1,7 +1,7 @@
 "use client";
 
 import { Folders, X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -270,7 +270,11 @@ function readStored(key: string): string | null {
    the client mounts the app once the reader's language is here, and its state
    then starts from the hash and storage instead of from a guess. */
 export function Viewer() {
-  return useLanguage().ready ? <ViewerApp /> : <BootShell />;
+  const { ready } = useLanguage();
+  const mobile = useIsMobile();
+  // Give React a chance to yield between the shell, dashboard and columns.
+  const mounted = useDeferredValue(ready, false);
+  return ready && (!mobile || mounted) ? <ViewerApp /> : <BootShell />;
 }
 
 function ViewerApp() {
