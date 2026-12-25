@@ -186,16 +186,18 @@ test("an unchanged writer still fills absent conversation projections", () => {
   }
 });
 
-for (const [table, condition] of [
+for (const [table, condition, writeEntry] of [
   ["termination_generations", "ordinal=1"],
+  ["termination_generations", "ordinal=1", true],
   ["termination_paths", "path='p1'"],
   ["termination_paths", "path='p2'"],
   ["generation_identities", "entry_key='codex:s1'"],
   ["conversation_paths", "path='p1'"],
   ["conversation_paths", "path='p2'"],
   ["generation_identities", "rowid=(SELECT min(rowid) FROM registry_generation_identities WHERE entry_key='codex:s0')"],
-]) {
-  test(`a title edit restores one missing row in ${table} (${condition}) after upgrade`, () => {
+] as const) {
+  const scenario = writeEntry ? "after an intervening entry write" : "after upgrade";
+  test(`a title edit restores one missing row in ${table} (${condition}) ${scenario}`, () => {
     const actual = fixture();
     const reference = fixture();
     for (const { db, connect, open } of [reference, actual]) {
@@ -206,6 +208,12 @@ for (const [table, condition] of [
         write.run("conversations", "c", JSON.stringify(history), 1);
         expect(db.query(`DELETE FROM registry_${table} WHERE conversation_id='c' AND ${condition}`).run().changes).toBe(1);
         if (db === actual.db) open();
+        if (writeEntry) {
+          write.run("entries", "codex:s1", JSON.stringify({
+            key: { engine: "codex", sessionId: "s1" }, artifactPath: "p1", status: "idle",
+          }), 2);
+          expect(db.query("SELECT entry_key FROM registry_termination_owners").all()).toEqual([{ entry_key: "codex:s1" }]);
+        }
         write.run("conversations", "c", JSON.stringify({ ...history, title: "edited" }), 1);
 
         const first = store.terminationPage("c", 0, 1);
@@ -215,6 +223,7 @@ for (const [table, condition] of [
         const last = store.terminationPage("c", first.nextOffset, 2);
         expect(last.nextOffset).toBe(3);
         expect(last.complete).toBe(true);
+        if (writeEntry) expect(Object.keys(last.snapshot.entries)).toEqual(["codex:s1"]);
         expect([first, last].flatMap(page => page.snapshot.conversations.c!.generations))
           .toEqual(history.generations.map(({ id, path }) => ({ id, path })));
         expect(store.terminationIdentity({ path: "p1" })?.id).toBe("c");

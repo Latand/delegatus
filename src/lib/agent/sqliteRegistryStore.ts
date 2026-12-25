@@ -321,8 +321,9 @@ function terminationUpdate(source: string): string {
 }
 
 // Every edit invalidates in-flight pages. Fill gaps in dependency order
-// before matching owners so generation entries stay excluded and intact
-// owners keep their paging cursors.
+// before matching owners. An entry written during a generation gap can
+// have become an extra owner. Remove that link once the generation is
+// back, preserving the paging cursors of the remaining owners.
 const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_version_update AFTER UPDATE ON registry_rows
   WHEN NEW.collection='conversations' AND NOT (${changedTermination}) BEGIN
     UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id=NEW.row_key;
@@ -331,6 +332,9 @@ const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_versi
         json_extract(NEW.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
       FROM json_each(NEW.value_json,'$.generations') g WHERE NOT EXISTS (
         SELECT 1 FROM registry_termination_generations WHERE conversation_id=NEW.row_key AND ordinal=CAST(g.key AS INTEGER));
+    DELETE FROM registry_termination_owners WHERE conversation_id=NEW.row_key AND EXISTS (
+      SELECT 1 FROM registry_termination_generations g
+      WHERE g.conversation_id=NEW.row_key AND g.entry_key=registry_termination_owners.entry_key);
     INSERT INTO registry_termination_paths
       SELECT NEW.row_key,p.value FROM json_each(NEW.value_json,'$.continuityPaths') p WHERE NOT EXISTS (
         SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key AND path=p.value)
