@@ -9,6 +9,7 @@ import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import { memoryIndex } from "./service";
 import { setSharedMemoryEnabled } from "./settings";
+import { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } from "./source";
 import { offerForHook as prepareForHook } from "./controller";
 import { memoryHookSource } from "./hook";
 import { projectInfoFromCwd } from "@/lib/scanner/describe";
@@ -32,10 +33,11 @@ const previous = { ...process.env };
 const originalFetch = globalThis.fetch;
 const roots: string[] = [];
 const sourceHookCases = [
-  ...SOURCE_STATES.map(state => ({ state, change: null })),
-  { state: "unchosen" as const, change: "candidates" }, { state: "unchosen" as const, change: "decision" },
+  ...SOURCE_STATES.map(state => ({ state, change: null, scoped: false })),
+  { state: "unchosen" as const, change: "candidates", scoped: false }, { state: "unchosen" as const, change: "decision", scoped: false },
+  { state: "active" as const, change: null, scoped: true }, { state: "unchosen" as const, change: null, scoped: true },
 ];
-for (const engine of ["claude", "codex"] as const) for (const { state, change } of sourceHookCases) test(`${engine} later human stage turn respects memory source ${state} (${change ?? "before candidates or spend"})`, async () => {
+for (const engine of ["claude", "codex"] as const) for (const { state, change, scoped } of sourceHookCases) test(`${engine} later human stage turn respects ${scoped ? "project" : "installation"} memory source ${state} (${change ?? "before candidates or spend"})`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-source-hook-")); roots.push(root);
   process.env.LLV_STATE_DIR = path.join(root, "state"); delete process.env.PORT; process.env.OPENROUTER_API_KEY = "fixture";
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" }); setAgentRegistryForTests(registry);
@@ -58,7 +60,15 @@ for (const engine of ["claude", "codex"] as const) for (const { state, change } 
     return { path: file, engine: "claude" as const, sourceKind: "claude_memory" as const, project };
   });
   await memoryIndex().refresh(sources);
-  chooseSource(state); setMemorySpendCapForTests(1);
+  if (scoped) {
+    const target = state === "active" ? project : "other-project";
+    const at = "2026-10-19T00:00:00.000Z";
+    expect(await selectProjectMemorySource(target, null, () => true, at)).toBeNull();
+    const id = readMemorySourceFile(target)!.importId!;
+    expect(await advanceMemorySource(id, "draining", at, undefined, target)).toBe(true);
+    expect(await advanceMemorySource(id, "active", at, undefined, target)).toBe(true);
+  } else chooseSource(state);
+  setMemorySpendCapForTests(1);
   const index = memoryIndex();
   const query = index.injectionCandidates.bind(index);
   const candidates = spyOn(index, "injectionCandidates").mockImplementation(async (...args) => {

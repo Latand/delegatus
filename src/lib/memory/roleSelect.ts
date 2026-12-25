@@ -13,7 +13,7 @@ export const ROLE_SELECTION_THRESHOLD = 0.02;
 export type SelectionScopes = readonly { scope: string; rules: readonly RoleMemoryRule[] }[];
 type Scopes = SelectionScopes;
 export interface ShadowSelection { selector: "whole" | "bm25" | "jev"; selectorVersion: string; reason: string; scores: [string, number][]; shadowIds: string[]; evidence?: SelectionEvidence }
-type Options = { apiKey?: string | null; fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number; now?: () => Date; provider?: RoleSelectionProvider; cooperative?: CooperativeSliceOptions };
+type Options = { project?: string; apiKey?: string | null; fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number; now?: () => Date; provider?: RoleSelectionProvider; cooperative?: CooperativeSliceOptions };
 type Checkpoint = ReturnType<typeof cooperativeSlice>;
 const stop = new Set("the and for with from this that before after when then into every only its any are not all one each has was have than your you of to in on at by is it as an a or be do".split(" "));
 const terms = (text: string) => (text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(term => !stop.has(term));
@@ -160,7 +160,7 @@ export async function selectRoleMemory(scopes: Scopes, brief: string, options: O
           if (!reservation) return result("jev-cap");
           phase("authority");
           const authorize = async () => {
-            if (await bounded(() => provider.readKey(signal)) !== key || !roleMemoryEnabled()) throw new RoleSelectionProviderError("authority-changed");
+            if (await bounded(() => provider.readKey(signal)) !== key || !roleMemoryEnabled(options.project)) throw new RoleSelectionProviderError("authority-changed");
             checkDeadline();
           };
           try { await authorize(); }

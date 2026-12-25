@@ -113,7 +113,7 @@ async function rejectPreflight(error: unknown, request: ImportRequest, roots: Im
   if (!(await sourceStoresAreSeparate(stateDir(), roots))) throw error;
   // A sync refused before its lock still spends its attempt, so the next refresh waits (§4.9).
   if (request.sync && syncAt) await recordSyncAttempt(request.importId, syncAt, { result: "failed", added: 0, reason: error instanceof MemoryImportError ? error.reason : "failed" });
-  try { await restoreMemorySourceAfterImport(request.importId, request.previous); }
+  try { await restoreMemorySourceAfterImport(request.importId, request.previous, request.project); }
   catch (restoreError) {
     const reason = error instanceof MemoryImportError ? error.reason : "backup_refused";
     throw new MemoryImportRecoveryError(reason, false, true, [error, restoreError]);
@@ -141,8 +141,8 @@ export async function defaultImportRoots(): Promise<ImportRoots> {
   };
   return { claudeHomes: [process.env.LLV_CLAUDE_HOME || path.join(home, ".claude"), ...await homes("claude")], codexHomes: [process.env.LLV_CODEX_HOME || path.join(home, ".codex"), ...await homes("codex")] };
 }
-function assertCurrent(id: string, rescan = false, sync = false) {
-  const source = readMemorySourceFile();
+function assertCurrent(id: string, rescan = false, sync = false, project?: string) {
+  const source = readMemorySourceFile(project);
   // A sync extends the ready import only while the engines' memory is selected and the sync is on (§4.9).
   if (sync) {
     if (source?.source !== "engines" || source.importId !== id || memorySyncIntervalHours() <= 0) throw new MemoryImportError("source_changed");
@@ -151,7 +151,7 @@ function assertCurrent(id: string, rescan = false, sync = false) {
   if (source?.source !== "delegatus" || (!rescan && source.phase !== "importing" || rescan && !["importing", "draining"].includes(source.phase!)) || source.importId !== id) throw new MemoryImportError("source_changed");
 }
 
-async function inventory(roots: ImportRoots, projectForSlug: (slug: string) => string | Promise<string>) {
+async function inventory(roots: ImportRoots, projectForSlug: (slug: string) => string | Promise<string>, project?: string) {
   const files: (Omit<ImportManifestFile, "copy" | "sha256"> & { source: string; store: string; physical: string })[] = [];
   const stores = new Set<string>();
   const seenStores = new Set<string>(), seenFiles = new Map<string, number>();
@@ -198,7 +198,10 @@ async function inventory(roots: ImportRoots, projectForSlug: (slug: string) => s
   for (const home of [...roots.claudeHomes].sort()) {
     let slugs: string[];
     try { slugs = (await fs.readdir(path.join(home, "projects"))).sort(); } catch (error) { if (missing(error)) continue; throw error; }
-    for (const slug of slugs) await store("claude", home, path.join(home, "projects", slug, "memory"), canonicalProject(await projectForSlug(slug)));
+    for (const slug of slugs) {
+      const owner = canonicalProject(await projectForSlug(slug));
+      if (!project || owner === project) await store("claude", home, path.join(home, "projects", slug, "memory"), owner);
+    }
   }
   for (const home of [...roots.codexHomes].sort()) await store("codex", home, path.join(home, "memories"), null);
   return { files, stores: [...stores] };
@@ -208,11 +211,12 @@ async function inventory(roots: ImportRoots, projectForSlug: (slug: string) => s
 export async function runMemoryImportWork(request: ImportRequest, ports: ImportWorkPorts = {}): Promise<ImportRecord> {
   validateImportId(request.importId);
   const directory = stateDir();
+  const project = request.project ? canonicalProject(request.project) : undefined;
   const sync = request.sync === true;
   const syncAt = new Date(request.at ?? Date.now()).toISOString();
   // A sync is a delta scan of the same verified backup (§4.6 step 2, §4.9).
   const rescan = request.rescan === true || sync;
-  const assertOwned = () => assertCurrent(request.importId, rescan, sync);
+  const assertOwned = () => assertCurrent(request.importId, rescan, sync, project);
   const backups = path.join(directory, "backups"), parent = path.join(backups, "engine-memory");
   let files: Awaited<ReturnType<typeof inventory>>["files"], stores: string[];
   let roots: ImportRoots | undefined;
@@ -229,7 +233,7 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
     await outsideCheckout(directory);
     await outsideCheckout(path.join(directory, "state.sqlite"));
     assertPrivateImportDatabaseFiles(path.join(directory, "state.sqlite"));
-    ({ files, stores } = await inventory(roots, ports.projectForSlug ?? (await import("@/lib/scanner/describe")).projectForClaudeMemorySlug));
+    ({ files, stores } = await inventory(roots, ports.projectForSlug ?? (await import("@/lib/scanner/describe")).projectForClaudeMemorySlug, project));
   }
   catch (error) {
     if (roots && await sourceStoresAreSeparate(directory, roots)) return rejectPreflight(error, request, roots, syncAt);
@@ -262,7 +266,7 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
     if (prior?.state === "ready" && !rescan) return prior;
     if (sync && prior?.state !== "ready") throw new MemoryImportError("source_changed");
     let hashed = 0, capped = false;
-    const record: ImportRecord = prior?.state === "ready" ? { ...prior } : { kind: "import", id: request.importId, state: "copying", at: new Date(request.at ?? Date.now()).toISOString(), previous: prior ? prior.previous : request.previous, backup: path.join(parent, request.importId), files: 0, candidates: 0, parts: 0 };
+    const record: ImportRecord = prior?.state === "ready" ? { ...prior } : { kind: "import", id: request.importId, ...(project ? { project } : {}), state: "copying", at: prior?.at ?? new Date(request.at ?? Date.now()).toISOString(), previous: prior ? prior.previous : request.previous, backup: path.join(parent, request.importId), files: 0, candidates: 0, parts: 0 };
     // The marker written before the inventory, kept on the record this run rewrites (§4.9).
     if (sync) record.sync = { lastAt: syncAt, result: "running", added: 0 };
     await writeImportRows([record], assertOwned);
@@ -272,8 +276,9 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new MemoryImportError("interrupted"); throw error; }
       if (record.backup !== path.join(parent, request.importId)) throw new MemoryImportError("backup_refused");
       if (rescan) await privateDirectory(record.backup);
-      const manifest: ImportManifest = rescan ? JSON.parse(await fs.readFile(path.join(record.backup, "manifest.json"), "utf8")) : { schemaVersion: 1, importId: record.id, createdAt: record.at, files: [] };
+      const manifest: ImportManifest = rescan ? JSON.parse(await fs.readFile(path.join(record.backup, "manifest.json"), "utf8")) : { schemaVersion: 1, importId: record.id, ...(project ? { project } : {}), createdAt: record.at, files: [] };
       if (manifest.schemaVersion !== 1 || manifest.importId !== record.id || !Array.isArray(manifest.files)) throw new MemoryImportError("integrity");
+      if ((manifest.project ? canonicalProject(manifest.project) : undefined) !== project) throw new MemoryImportError("integrity");
       const newFiles: { file: typeof files[number]; entry: ImportManifestFile; copied: boolean }[] = [];
       for (const file of files) {
         assertOwned();
@@ -346,7 +351,7 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
         builder.add(entry, body, session ? await resolveWriter!(session) : undefined);
         return body;
       };
-      const builder = new ImportCandidates(record.id);
+      const builder = new ImportCandidates(record.id, project);
       for (const item of newFiles) {
         if (item.entry.kind === "claude_topic" || item.entry.kind === "codex_summary") await addBackupFile(builder, item);
       }
@@ -388,8 +393,8 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
           const establishedOccurrence = existing[0].occurrences[0];
           for (const item of recoveryFiles) {
             if (item.entry.file !== establishedOccurrence.file || item.entry.sha256 !== establishedOccurrence.sha256
-              || item.entry.project !== establishedOccurrence.project) continue;
-            const recoveredBuilder = new ImportCandidates(record.id);
+              || (item.entry.engine === "claude" && item.entry.project !== establishedOccurrence.project)) continue;
+            const recoveredBuilder = new ImportCandidates(record.id, project);
             await addBackupFile(recoveredBuilder, item);
             const recovered = recoveredBuilder.rows().filter(row => row.group === groupId);
             if (recovered.some(row => row.occurrences.some(occurrence => occurrence.id === establishedOccurrence.id))) {
@@ -429,14 +434,14 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
       // release remote as the Viewer's own-project authorization boundary.
       const projects = viewerRepositoryProjects(process.env.LLV_VIEWER_CANONICAL_REMOTE?.trim() || manifestMetadata.repository.url, process.cwd()).map(canonicalProject);
       const selectedProjects = [...new Set(candidates.flatMap(candidate => candidate.occurrences.map(occurrence => occurrence.project).filter((project): project is string => Boolean(project))))].sort();
-      record.hostProject ??= ports.hostProject ?? projects.find(project => orchestratorSeatFor(project).active)
+      record.hostProject ??= project ?? ports.hostProject ?? projects.find(project => orchestratorSeatFor(project).active)
         ?? selectedProjects.find(project => orchestratorSeatFor(project).active) ?? projects[0];
       if (!record.hostProject) throw new MemoryImportError("backup_refused");
       record.roots ??= roots;
       const { importHistoryKeys, inheritImportDispositions } = await import("./importHistory");
       for (const candidate of candidates) {
         const project = candidate.occurrences[0].project;
-        candidate.curationProject = project && orchestratorSeatFor(project).active ? project : record.hostProject;
+        candidate.curationProject = record.project ? record.hostProject : project && orchestratorSeatFor(project).active ? project : record.hostProject;
       }
       // A sync offers only new content: equal content and applicability inherit (§4.9).
       const history = !rescan ? {} : sync ? { byContent: true, sameImport: true } : null;
@@ -469,7 +474,7 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
         const bytes = await fs.readFile(path.join(record.backup, entry.copy));
         const body = bytes.toString("utf8");
         if (!Buffer.from(body).equals(bytes) || await digest(path.join(record.backup, entry.copy)) !== entry.sha256) throw new MemoryImportError("integrity");
-        const occurrenceIds = new Set(importOccurrenceIds(entry as ImportManifestFile, body));
+        const occurrenceIds = new Set(importOccurrenceIds(entry as ImportManifestFile, body, project));
         const expected = candidates.filter(candidate => candidate.occurrences.some(occurrence => occurrenceIds.has(occurrence.id)));
         const groups = new Map<string, ImportCandidate[]>();
         for (const candidate of expected) {
@@ -491,14 +496,14 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
       for (const { entry } of newFiles) entry.candidatesComplete = true;
       commitImportManifest(record.backup, manifest);
       ports.phase?.("retention");
-      await pruneMemoryBackups(parent);
+      await pruneMemoryBackups(parent, project);
       if (sync) {
         // Files of this run with an occurrence that inherited no disposition.
         const fileOf = new Map<string, string>();
         for (const { entry } of newFiles) {
           if (entry.kind !== "claude_topic" && entry.kind !== "codex_summary") continue;
           const body = await fs.readFile(path.join(record.backup, entry.copy), "utf8");
-          for (const id of importOccurrenceIds(entry as ImportManifestFile, body)) fileOf.set(id, entry.copy);
+          for (const id of importOccurrenceIds(entry as ImportManifestFile, body, project)) fileOf.set(id, entry.copy);
         }
         const offered = new Set<string>();
         for (const candidate of candidates) {
@@ -524,7 +529,7 @@ export async function runMemoryImportWork(request: ImportRequest, ports: ImportW
       try { await writeImportRows([record]); } catch (caught) { statusFailure = caught; }
       try {
         if (!(await sourceStoresAreSeparate(directory, roots!))) throw new MemoryImportError("backup_refused");
-        await restoreMemorySourceAfterImport(record.id, record.previous);
+        await restoreMemorySourceAfterImport(record.id, record.previous, project);
       } catch (caught) { restoreFailure = caught; }
       if (statusFailure || restoreFailure) {
         const cause = error instanceof MemoryImportError ? error.reason : "failed";

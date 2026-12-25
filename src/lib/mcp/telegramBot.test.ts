@@ -162,6 +162,62 @@ test("telegram_bot_send_media forwards album paths and captions with the caller 
   expect(dispatched[0]!.body).not.toHaveProperty("conversationId");
 });
 
+test("telegram_bot_send with format rich_markdown forwards markdown and media as one send_rich_markdown call", async () => {
+  const media = [{ id: "one", path: "/sandbox/handoff/one.jpg" }];
+  await bindings().telegram_bot_send({ clientRequestId: "rich-1", chat: "team-reports", format: "rich_markdown", markdown: "![](tg://photo?id=one)", text: "ignored", media, topicId: 5, replyToMessageId: 2, silent: true, conversationId: "forged" });
+  expect(dispatched).toHaveLength(1);
+  expect(dispatched[0]).toMatchObject({ pathname: "/api/telegram/bot/agent", headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY } });
+  expect(dispatched[0]!.body).toEqual({ op: "send_rich_markdown", clientRequestId: "rich-1", chat: "team-reports", markdown: "![](tg://photo?id=one)", media, topicId: 5, replyToMessageId: 2, silent: true });
+  await bindings().telegram_bot_send({ clientRequestId: "plain-1", chat: "team-reports", text: "hello" });
+  expect(dispatched[1]!.body).toMatchObject({ op: "send", text: "hello" });
+});
+
+test("markdown or media without format rich_markdown is refused before dispatch, naming the format", async () => {
+  const service = createMcpToolService(bindings(), new MemoryMcpReceiptStore());
+  const media = [{ id: "one", path: "/sandbox/handoff/one.jpg" }];
+  for (const [clientRequestId, payload] of [
+    ["text-media", { text: "hello", media }],
+    ["text-both", { text: "hello", markdown: "![](tg://photo?id=one)", media }],
+    ["markdown-alone", { markdown: "# Post" }],
+    ["html-markdown", { text: "hello", format: "html", markdown: "# Post" }],
+  ] as const) {
+    const answer = await service.callTool("telegram_bot_send", { clientRequestId, chat: "team-reports", ...payload });
+    expect(answer).toMatchObject({ ok: false, code: "bad_request", retryable: false, error: expect.stringContaining('format "rich_markdown"') });
+  }
+  expect(dispatched).toEqual([]);
+  await service.callTool("telegram_bot_send", { clientRequestId: "plain", chat: "team-reports", text: "hello" });
+  await service.callTool("telegram_bot_send", { clientRequestId: "html", chat: "team-reports", text: "<b>hello</b>", format: "html" });
+  expect(dispatched.map(call => call.body)).toEqual([
+    { op: "send", clientRequestId: "plain", chat: "team-reports", text: "hello" },
+    { op: "send", clientRequestId: "html", chat: "team-reports", text: "<b>hello</b>", format: "html" },
+  ]);
+});
+
+test("rich markdown refusals keep their code, retryability and secret location through MCP", async () => {
+  dispatchAnswer = async () => { throw new McpDispatchVerdictError("secret", { status: 403, code: "document_secret", secretClass: "api_token", line: 3, location: "markdown" }); };
+  const service = createMcpToolService(bindings(), new MemoryMcpReceiptStore());
+  const answer = await service.callTool("telegram_bot_send", { clientRequestId: "rich-secret", chat: "team-reports", format: "rich_markdown", markdown: "# Post" });
+  expect(answer).toMatchObject({ ok: false, code: "document_secret", retryable: false, details: { secretClass: "api_token", line: 3, location: "markdown" } });
+});
+
+test("the telegram_bot_send schema accepts rich markdown with up to 13 photos and refuses a bad id or a fourteenth", async () => {
+  const server = createViewerMcpServer({ async callTool() { return { ok: true } as never; } }, ["telegram_bot_send"]);
+  const client = new Client({ name: "rich-schema-test", version: "1" });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const media = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `p${index}`, path: `/sandbox/handoff/${index}.jpg` }));
+  const call = (args: Record<string, unknown>) => client.callTool({ name: "telegram_bot_send", arguments: { chat: "team-reports", clientRequestId: "rich-schema", format: "rich_markdown", markdown: "# Post", ...args } });
+  try {
+    expect((await call({ media: media(13) })).isError).not.toBe(true);
+    expect((await call({ media: media(14) })).isError).toBe(true);
+    expect((await call({ media: [{ id: "a-b", path: "/sandbox/handoff/x.jpg" }] })).isError).toBe(true);
+    expect((await call({ format: "other" })).isError).toBe(true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test("media send preserves send_uncertain through MCP, and a repeat asks the Viewer again (#3786)", async () => {
   let requests = 0;
   const viewer = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => { requests += 1; return telegramBotFailure(new TelegramBotError("send_uncertain", "Telegram did not confirm the album")); } });
@@ -181,6 +237,7 @@ test("media send preserves send_uncertain through MCP, and a repeat asks the Vie
 test.each([
   ["telegram_bot_send_media", { images: [{ path: "/sandbox/one.jpg", caption: "One" }] }],
   ["telegram_bot_send_document", { document: { path: "/sandbox/handoff/weekly.md" } }],
+  ["telegram_bot_send", { format: "rich_markdown", markdown: "# Post" }],
 ] as const)("reopened MCP %s receipt rechecks the downstream send claim without repeating HTTP", async (tool, payload) => {
   const receiptDir = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-media-reopen-"));
   const filename = path.join(receiptDir, "receipts.sqlite");

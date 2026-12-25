@@ -18,8 +18,8 @@ export const dynamic = "force-dynamic";
  *
  * GET `?op=chats[&includeInactive=1]`, `?op=messages&chat=…` and
  * `?op=reactions&chat=…` read. POST `{op:"set_reaction", …}` sets one reaction. POST
- * `{op:"send", …}`, `{op:"send_media", …}` or `{op:"send_document", …}`
- * posts. The sender is resolved here from the forwarded
+ * `{op:"send", …}`, `{op:"send_media", …}`, `{op:"send_document", …}` or
+ * `{op:"send_rich_markdown", …}` posts. The sender is resolved here from the forwarded
  * conversation capability, never from an argument, so the attribution a post
  * carries is the caller's own. A stored bridge report recovers its original
  * receipt after checking the current seat and destination. No answer carries
@@ -65,7 +65,7 @@ export async function POST(req: NextRequest) {
   if (rejected) return rejected;
   let body: Record<string, unknown>;
   try { body = await req.json() as Record<string, unknown>; } catch { return NextResponse.json({ error: "Invalid JSON", code: "invalid_json" }, { status: 400 }); }
-  if (!body || (body.op !== "send" && body.op !== "send_media" && body.op !== "send_document" && body.op !== "set_reaction")) {
+  if (!body || (body.op !== "send" && body.op !== "send_media" && body.op !== "send_document" && body.op !== "send_rich_markdown" && body.op !== "set_reaction")) {
     return NextResponse.json({ error: "Unknown Telegram bot action", code: "invalid_action" }, { status: 400 });
   }
   try {
@@ -95,13 +95,16 @@ export async function POST(req: NextRequest) {
     ));
     const send = body.op === "send_media" ? service.sendMedia.bind(service)
       : body.op === "send_document" ? service.sendDocument.bind(service)
-        : service.send.bind(service);
+        : body.op === "send_rich_markdown" ? service.sendRichMarkdown.bind(service)
+          : service.send.bind(service);
     return NextResponse.json(await send({
       conversationId: callerConversationId(req),
       clientRequestId: body.clientRequestId,
       chat: known?.alias ?? known?.chat ?? body.chat,
       text: body.text,
       images: body.images,
+      markdown: body.markdown,
+      media: body.media,
       document: body.document,
       format: body.format,
       replyToMessageId: body.replyToMessageId,

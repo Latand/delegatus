@@ -15,7 +15,9 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
+import { readImportRecord } from "../importStore";
 import { roleMemoryEnabled } from "../settings";
+import { projectMemoryTrialOpen } from "../source";
 import { legacyDecisionPairs } from "../roleConsolidate";
 import { activeLegatusProject, evidenceScopes, LEGATUS_SCOPE, selectDecisionEvidence, type DecisionEvidenceRef } from "./decisionEvidence";
 
@@ -41,6 +43,7 @@ export interface CuratorPass extends CuratorPassView {
   partialReason?: "timed-out" | "sweep-batch";
   sweepHasMore?: boolean;
   importBatch?: ImportBatch;
+  projectOnly?: true;
   decisionEvidence?: DecisionEvidenceRef[];
   decisionEvidenceHasMore?: boolean;
   decisionReadIds?: string[];
@@ -173,11 +176,18 @@ const countMemos = countOwner.__llvCurationCounts ??= new MeasuredCache<string, 
 function* readPassSteps(id: string, fence?: CurationReadFence): Generator<null, CuratorPass | null> {
   const row = observedPass(id, fence);
   if (!row) return null;
-  const memoKey = JSON.stringify([statePath("state.sqlite"), row.project, id]);
+  const projectOnly = projectOnlyCuration(row);
+  const memoKey = JSON.stringify([statePath("state.sqlite"), row.project, id, projectOnly]);
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);
   const sourceVersion = `${curationReadVersion()}:${aliases}`;
   let scopeKeys: string[] | undefined, family: string[] | undefined;
-  const familyKeys = () => family ??= curationReadScopeKeys(row.project, fence);
+  const readFamily = () => curationReadScopeKeys(row.project, projectOnly);
+  const familyKeys = () => {
+    if (family) return family;
+    family = readFamily();
+    fence?.value(scopesFenceKey(row.project, projectOnly), readFamily, family);
+    return family;
+  };
   const selectedKeys = () => scopeKeys ??= [...new Set([...familyKeys(), ...row.scopes.map(scope => `s:${canonicalScope(scope)}`)])];
   let rowStamp: string | undefined;
   const stamp = function* () {
@@ -190,7 +200,7 @@ function* readPassSteps(id: string, fence?: CurationReadFence): Generator<null, 
   if (cached && (cached.sourceVersion === sourceVersion || cached.stamp === (version = yield* stamp()))) {
     fence?.rows(cached.scopeKeys, cached.rowStamp);
     // The family can gain a scope not named by an older pass.
-    fence?.value("scopes:" + row.project, () => curationReadScopeKeys(row.project), cached.familyKeys);
+    fence?.value(scopesFenceKey(row.project, projectOnly), readFamily, cached.familyKeys);
     cached.sourceVersion = sourceVersion;
     countMemos.delete(memoKey); countMemos.set(memoKey, cached);
     return { ...row, counts: { ...cached.counts }, ...sweepCounts(row, fence) };
@@ -325,20 +335,21 @@ export function curationScopes(project: string): RoleMemoryScopeRow[] {
 }
 /** Preserve curationScopes' physical membership and ordering, while excluding
  * undo snapshots from status and count reconstruction. */
-function curationReadScopeKeys(project: string, fence?: CurationReadFence): string[] {
-  if (!roleMemoryCollection()) {
-    fence?.value("scopes:" + project, () => curationReadScopeKeys(project), []);
-    return [];
-  }
-  const p = canonicalProject(project);
-  const projects = [...new Set([p, ...Object.keys(projectAliasSnapshot().aliases).filter(key => canonicalProject(key) === p)])];
-  const selected = [...projects.map(project => `s:project:${project}`), "s:machine"];
-  for (const prefix of [...projects.map(project => `s:role:${project}:`), "s:role:*:"]) {
+/** One fence entry per membership rule: a project-only read and a full read of
+ *  the same project select different keys and must not be compared. */
+function scopesFenceKey(project: string, projectOnly: boolean) {
+  return `scopes:${canonicalProject(project)}:${projectOnly ? "project" : "all"}`;
+}
+function curationReadScopeKeys(project: string, projectOnly: boolean): string[] {
+  if (!roleMemoryCollection()) return [];
+  const projects = projectAliasKeys(project);
+  const selected = projects.map(key => `s:project:${key}`);
+  const prefixes = projects.map(key => `s:role:${key}:`);
+  if (!projectOnly) { selected.push("s:machine"); prefixes.push("s:role:*:"); }
+  for (const prefix of prefixes) {
     selected.push(...roleScopeRowKeys(prefix));
   }
-  const keys = [...new Set(selected)];
-  fence?.value("scopes:" + project, () => curationReadScopeKeys(project), keys);
-  return keys;
+  return [...new Set(selected)];
 }
 /** Keep project-view curation aligned with the scope membership and order used
  * by curationScopes, while reusing already projected rows and their histories. */
@@ -363,11 +374,16 @@ function selectCurationScopeRows(project: string, rows: readonly RoleMemoryScope
     return order ? [{ row, order }] : [];
   }).sort((a, b) => a.order[0] - b.order[0] || (a.order[1] < b.order[1] ? -1 : a.order[1] > b.order[1] ? 1 : 0)).map(item => item.row);
 }
-export function passScopes(project: string): string[] {
+export function passScopes(project: string, projectOnly = false): string[] {
   const p = canonicalProject(project);
-  const existing = curationReadScopeKeys(p).map(key => canonicalScope(key.slice(2)));
+  const existing = curationReadScopeKeys(p, projectOnly).map(key => canonicalScope(key.slice(2)));
   return [...new Set([...ROLE_IDS.map(role => roleScope(p, role)), ...existing, ...ROLE_IDS.map(crossProjectRoleScope), projectScope(p), MACHINE_SCOPE])];
 }
+export function projectOnlyCuration(pass: Pick<CuratorPass, "project" | "projectOnly" | "importBatch">): boolean {
+  return pass.projectOnly === true || projectMemoryTrialOpen(pass.project)
+    || Boolean(pass.importBatch && readImportRecord(pass.importBatch.importId)?.project);
+}
+
 function databaseIdentity() {
   try { const stat = fs.statSync(statePath("state.sqlite"), { bigint: true }); return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"; throw error; }
@@ -388,12 +404,22 @@ const nextReads: Map<string, NextAtRead> = shared.__llvCurationNextReads ??= new
 const summaries = shared.__llvCurationSummaries ??= new MeasuredCache("summaries", "memory/curation/store");
 function* curationStatusSteps(project: string, now = Date.now(), setting = effectiveCurationSetting(readSeatTickSettings(canonicalProject(project))), scopeRows?: readonly RoleMemoryScopeRow[], cacheSummary = true, fence?: CurationReadFence) {
   const collection = roleMemoryCollection();
-  const key = `${statePath("state.sqlite")}:${canonicalProject(project)}`;
+  const canonical = canonicalProject(project);
+  const projectOnly = projectMemoryTrialOpen(canonical);
+  const key = JSON.stringify([statePath("state.sqlite"), canonical, projectOnly]);
   const sourceVersion = curationReadVersion();
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);
   const version = `${sourceVersion}:${aliases}`;
   let scopeKeys: string[] | undefined;
-  const selectedKeys = () => scopeKeys ??= curationReadScopeKeys(project, fence);
+  const readKeys = () => curationReadScopeKeys(canonical, projectOnly);
+  // Fence the membership when it is first read: a scope created during a later
+  // pause must fail validation even before the inputs are read.
+  const selectedKeys = () => {
+    if (scopeKeys) return scopeKeys;
+    scopeKeys = readKeys();
+    fence?.value(scopesFenceKey(canonical, projectOnly), readKeys, scopeKeys);
+    return scopeKeys;
+  };
   let rowStamp: string | undefined;
   const stampFor = function* (ruleKeys: string[]) {
     rowStamp = yield* curationRowRevisionSteps([...selectedKeys(), ...ruleKeys]);
@@ -405,7 +431,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   let summary = cached && (cached.sourceVersion === version || cached.stamp === (checkedStamp = yield* stampFor(cached.ruleKeys))) ? cached.summary : null;
   if (cached && summary) {
     fence?.rows([...cached.scopeKeys, ...cached.ruleKeys], cached.rowStamp);
-    fence?.value("scopes:" + project, () => curationReadScopeKeys(project), cached.scopeKeys);
+    fence?.value(scopesFenceKey(canonical, projectOnly), readKeys, cached.scopeKeys);
     fence?.serialized("project:" + canonicalProject(project), () => projectRows(project), cached.projectStamp);
   }
   if (cached) {
@@ -421,7 +447,9 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
     const changedScopes = new Set<string>();
     const activeByCanonicalScope = new Map<string, Map<string, ReturnType<typeof curationRuleInputs>[number]>>();
     const inputs = scopeRows ? [] : yield* curationScopeInputs(selectedKeys(), held ?? {}, undefined, fence?.row);
-    if (scopeRows) for (const row of scopeRows) inputs.push(yield* curationScopeInputSteps(row, held ?? {}));
+    if (scopeRows) for (const row of scopeRows) {
+      if (!projectOnly || scopeProject(canonicalScope(row.scope)) === canonical) inputs.push(yield* curationScopeInputSteps(row, held ?? {}));
+    }
     const allIds = [...new Set(inputs.flatMap(row => row.active))];
     const ruleInputs = new Map<string, ReturnType<typeof curationRuleInputs>[number]>();
     for (let start = 0; start < allIds.length; start += 32) {
@@ -471,11 +499,9 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   const sweepStamp = `${databaseIdentity()}:${collection?.revision()}:${curationRevision()}`;
   const pendingSweep = () => sweepMode !== "complete" && (budgetArchiveCandidates(1, sweepMode === "decisions").length > 0
     || outstandingDecisionPairs(machine).length > 0);
-  if (shared.__llvCurationSweep?.stamp !== sweepStamp) shared.__llvCurationSweep = {
-    stamp: sweepStamp, pending: pendingSweep(),
-  };
-  const sweepPending = shared.__llvCurationSweep.pending;
-  if (sweepMode !== "complete") {
+  if (!projectOnly && shared.__llvCurationSweep?.stamp !== sweepStamp) shared.__llvCurationSweep = { stamp: sweepStamp, pending: pendingSweep() };
+  const sweepPending = !projectOnly && shared.__llvCurationSweep?.pending === true;
+  if (!projectOnly && sweepMode !== "complete") {
     fence?.value("sweep-pending", pendingSweep, sweepPending);
   }
   const sweepAnchor = machine?.kind === "machine" ? [machine.budgetSweepAttemptedAt, machine.budgetSweepEndedAt].filter((at): at is string => !!at).sort().at(-1) : undefined;
@@ -488,7 +514,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
     const ownsArchive = () => budgetArchiveCandidates(1, sweepMode === "decisions", ownScopes).length > 0
       || outstandingDecisionPairs(machine).some(({ source, replacement }) =>
         [source, replacement].some(row => scopeProject(canonicalScope(row.scope)) === canonicalProject(project)));
-    const owners = shared.__llvCurationSweep.owners ??= new Map();
+    const owners = shared.__llvCurationSweep!.owners ??= new Map();
     ownsPending = owners.get(key) ?? ownsArchive();
     owners.set(key, ownsPending);
     if (owners.size > 32) owners.delete(owners.keys().next().value!);
@@ -499,7 +525,7 @@ function* curationStatusSteps(project: string, now = Date.now(), setting = effec
   fence?.value("import:" + project, () => selectImportBatch(project), batch);
   const hasMemoryWork = summary.active || !!batch || sweepPending;
   const decisionsAt = machine?.kind === "machine" ? machine.decisionsScannedAt : undefined;
-  const active = hasMemoryWork || roleMemoryEnabled() && !!activeLegatusProject();
+  const active = hasMemoryWork || !projectOnly && roleMemoryEnabled(project) && !!activeLegatusProject();
   const lastPassId = projectRows(project, fence).flatMap(row => row.passes).at(-1);
   const lastPass = lastPassId ? observedPass(lastPassId, fence) : null;
   const importing = !!batch && (!lastPass || lastPass.state === "succeeded");
@@ -746,14 +772,15 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
   // failed first pass. Freeze the initial interval floor on the first claim.
   const firstWindow = new Date(input.now - setting.intervalMs).toISOString();
   const after = decisionsThrough ?? firstWindow;
-  const decisionSelection = input.importOnly || !roleMemoryEnabled() ? undefined
+  const projectOnly = projectOnlyCuration({ project, importBatch: importBatch ?? undefined });
+  const decisionSelection = input.importOnly || projectOnly || !roleMemoryEnabled(project) ? undefined
     : withViewerOperation("memory.curation-admission", () => selectDecisionEvidence(after, claimedAt,
       machine?.kind === "machine" ? machine.decisionReviewedIds ?? [] : []));
   const decisionEvidence = decisionSelection?.refs;
   const memory = roleMemoryCollection();
   const sweepRevision = memory?.revision();
   const sweepMode = archiveSweepMode(machine);
-  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && sweepMode !== "complete" ? {} : undefined;
+  const sweepCandidates: Record<string, string[]> | undefined = !input.importOnly && !projectOnly && sweepMode !== "complete" ? {} : undefined;
   // Keep the one-time recovery within a single apply's row budget. The
   // next claim selects again, excluding reviews of unchanged archives.
   const limit = 64;
@@ -770,14 +797,15 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
     recoveryScopes.push(canonicalScope(source.scope), canonicalScope(replacement.scope));
     return copy;
   }) : [];
-  const scopes = [...new Set([...passScopes(project), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
-    ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])];
+  const scopes = [...new Set([...passScopes(project, projectOnly), ...Object.keys(sweepCandidates ?? {}), ...recoveryScopes, ...(importBatch ? importBatchScopes(importBatch) : []),
+    ...(decisionEvidence?.length ? [LEGATUS_SCOPE, ...evidenceScopes(decisionEvidence)] : [])])].filter(scope => !projectOnly || scopeProject(scope) === project);
   const claimRevisions: Record<string, number> = Object.fromEntries(scopes.map(scope => [scope, 0]));
-  for (const row of scopeMembershipRows(curationReadScopeKeys(project).map(key => key.slice(2)))) {
+  for (const row of scopeMembershipRows(curationReadScopeKeys(project, projectOnly).map(key => key.slice(2)))) {
     const scope = row.revisionScope ?? canonicalScope(row.scope);
     claimRevisions[scope] = Math.max(claimRevisions[scope] ?? 0, row.revision);
   }
   return curationCollection(true)!.boundedPatch(12, tx => {
+    if (projectOnlyCuration({ project, importBatch: importBatch ?? undefined }) !== projectOnly) return null;
     const machine = tx.get("machine");
     if (machine?.kind === "machine" && machine.current) { const pass = tx.get(`r:${machine.current}`); if (pass?.kind === "pass" && passIsLive(pass)) return null; }
     if (sweepCandidates && (archiveSweepMode(machine) !== sweepMode
@@ -796,6 +824,7 @@ export function claimPass(input: { project: string; repoDir: string | null; now:
         ? { resumedFrom: completed.id, checkpoint: completed.checkpoint } : {}),
       ...(completed?.failure === "no-account" ? { noAccountEpisode: completed.noAccountEpisode ?? completed.id } : {}),
       ...(importBatch ? { importBatch } : {}),
+      ...(projectOnly ? { projectOnly: true } : {}),
       ...(decisionEvidence ? { decisionEvidence } : {}),
       ...(decisionSelection ? { decisionEvidenceHasMore: decisionSelection.hasMore } : {}),
       ...(candidates.length > limit ? { sweepHasMore: true } : {}),
@@ -830,7 +859,7 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
   return curationCollection(true)!.boundedPatch(12, tx => {
     const held = tx.get(`r:${id}`); if (held?.kind !== "pass") return null;
     if (!passIsLive(held) && patch.state) return held;
-    const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
+    const next = { ...held, ...patch, id, kind: "pass" as const, project: held.project, scopes: held.scopes, projectOnly: held.projectOnly, admittedHost: held.admittedHost ?? patch.admittedHost, launchBody: held.launchBody ?? patch.launchBody };
     if (next.state === "succeeded" && held.sweepHasMore) {
       next.state = "partial";
       next.partialReason = "sweep-batch";
@@ -886,10 +915,11 @@ export function patchPass(id: string, patch: Partial<CuratorPass>): CuratorPass 
     }
     if (!passIsLive(next)) {
       const machine = tx.get("machine");
-      const reviewed = new Set(held.decisionReadIds);
-      const memory = next.state === "succeeded" && held.decisionEvidence && reviewed.size < held.decisionEvidence.length
+      const decisions = projectOnlyCuration(held) ? undefined : held.decisionEvidence;
+      const reviewed = new Set(decisions ? held.decisionReadIds : undefined);
+      const memory = next.state === "succeeded" && decisions && reviewed.size < decisions.length
         ? roleMemoryCollection() : null;
-      const completed = next.state === "succeeded" && held.decisionEvidence?.every(ref => {
+      const completed = next.state === "succeeded" && decisions?.every(ref => {
         if (reviewed.has(ref.id)) return true;
         const rule = memory?.get(`r:${ref.id}`);
         return rule?.kind === "rule" && !rule.versionOf && rule.source.origin === "decision";

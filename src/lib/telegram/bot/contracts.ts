@@ -358,6 +358,14 @@ export type TelegramBotSendAnswer = {
 
 export type TelegramBotMediaInput = { path: string; caption: string };
 
+/** One photo of a `rich_markdown` post: `id` is what the Markdown references
+    as `tg://photo?id=<id>`; the file is read from under the document roots. */
+export type TelegramBotRichMediaInput = { id: string; path: string };
+/** Telegram's rich message limits as this service admits them: Markdown length
+    in code points (the clone relay's own bound) and photos per message. */
+export const RICH_MARKDOWN_MAX_CHARS = 32_000;
+export const RICH_MEDIA_MAX = 13;
+
 /** What `telegram_bot_send_document` may post: the lowercase extensions it
     accepts, its size bound (Telegram allows 50 MB, this keeps a margin) and
     Telegram's caption limit. */

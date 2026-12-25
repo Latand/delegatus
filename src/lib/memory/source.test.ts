@@ -112,3 +112,14 @@ test("failed-import recovery waits asynchronously behind a later operator choice
   await writer; await recovering;
   expect(memorySource().choice).toBe("engines");
 });
+
+test("a lock linked to anything other than a queued ticket is refused", async () => {
+  const { selectMemorySource } = await import("./source");
+  chooseSource("engines");
+  const foreign = path.join(root, "foreign.json");
+  fs.writeFileSync(foreign, "{}");
+  fs.mkdirSync(statePath("memory-source.json.write-locks"), { recursive: true });
+  fs.linkSync(foreign, statePath("memory-source.json.write-lock"));
+  await expect(selectMemorySource("delegatus", CHANGED_AT)).rejects.toThrow("memory source lock unavailable");
+  expect(memorySource().choice).toBe("engines");
+});

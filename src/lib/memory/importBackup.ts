@@ -1,12 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { writeJsonDurably } from "@/lib/state/durableJson";
+import { projectAliasResolver } from "@/lib/projects/aliases";
 import type { ImportManifest } from "./importTypes";
 
 /** Validate every deletion path before deleting any file. Unknown directories
  * and extra files are never garbage: retention removes only manifest entries. */
-export async function pruneMemoryBackups(parent: string): Promise<void> {
+export async function pruneMemoryBackups(parent: string, project?: string): Promise<void> {
   const manifests: { directory: string; manifest: ImportManifest }[] = [];
+  const canonical = project ? projectAliasResolver() : null;
   for (const entry of await fs.readdir(parent, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const directory = path.join(parent, entry.name), file = path.join(directory, "manifest.json");
@@ -15,6 +17,7 @@ export async function pruneMemoryBackups(parent: string): Promise<void> {
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024) throw Error("invalid memory backup manifest");
       const manifest = JSON.parse(await fs.readFile(file, "utf8")) as ImportManifest;
       if (manifest.schemaVersion !== 1 || manifest.importId !== entry.name || !Number.isFinite(Date.parse(manifest.createdAt)) || !Array.isArray(manifest.files)) throw Error("invalid memory backup manifest");
+      if (project ? !manifest.project || canonical?.(manifest.project) !== project : manifest.project !== undefined) continue;
       manifests.push({ directory, manifest });
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }

@@ -136,7 +136,7 @@ function historyPage<T>(keys: HistoryKey[], read: (key: string) => T, cursor: Cu
 }
 
 function scopeFor(project: string, family: string[], raw: string): string | null {
-  if (raw === MACHINE_SCOPE || (scopeKind(raw) === "swarm" && swarmRulesEnabled())) return raw;
+  if (raw === MACHINE_SCOPE || (scopeKind(raw) === "swarm" && swarmRulesEnabled(project))) return raw;
   if (/^role:.+:[^:]+$/u.test(raw)) {
     if (isCrossProjectRoleScope(raw)) return raw;
     if (family.includes(scopeProject(raw)!)) return `role:${project}:${scopeRole(raw)}`;
@@ -444,12 +444,12 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
       revision: Math.max(0, ...held.map(row => row.revision)),
       activeCount: held.reduce((sum, row) => sum + row.active_count, 0), leftCount: leftCount?.(stored) ?? 0 };
   });
-  if (!after && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (!after && swarmRulesEnabled(project)) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, bound: SWARM_ROLE_BOUND,
       activeCount: swarmRulesForRole(role).length, leftCount: 0 });
   }
   const saved = db && !after ? passes(db, family, panelCursor([basis, "passes", ""])) : { items: [], next: null };
-  const enabled = roleMemoryEnabled();
+  const enabled = roleMemoryEnabled(project);
   return { project, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}),
     scopes, scopeNext: next ? cursor.next(next) : null,
     curation: { lastAt: db && !after ? lastPassAt(db, family) : null, passes: saved.items, next: saved.next } };
@@ -482,7 +482,7 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
     if (kind === "active") return db ? activePage(db, family, target, basis, input, now) : { items: [], next: null, count: 0, revision: 0, chars: 0 };
     if (kind === "rule") {
       const lineage = db && lineageReader(db);
-      const swarm = swarmRulesEnabled() ? SWARM_ROLE_IDS.flatMap(role => swarmRules(role, now).map(rule => ({ scope: swarmScope(role), rule }))) : [];
+      const swarm = swarmRulesEnabled(family[0]) ? SWARM_ROLE_IDS.flatMap(role => swarmRules(role, now).map(rule => ({ scope: swarmScope(role), rule }))) : [];
       return { items: target.split(",").flatMap((id): PanelLocatedRule[] => {
         const found = db && storedRule(db, `r:${id}`);
         const scope = found && !found.row.versionOf ? scopeFor(family[0]!, family, found.row.scope) : null;

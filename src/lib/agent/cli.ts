@@ -251,6 +251,7 @@ export function withSpawnCapability(spec: ResumeSpec, capability: string, source
 
 export interface FreshSpecOptions {
   cleanMemory?: boolean;
+  project?: string | null;
   omitSkillsInstructions?: boolean;
   /** Durable human-readable identity for a viewer-controlled fresh launch. */
   title?: string | null;
@@ -319,6 +320,7 @@ function codexEnvPrefix(home: string, mcpServers: readonly string[]): string {
 
 export interface ResumeSpecOptions {
   cleanMemory?: boolean;
+  project?: string | null;
   omitSkillsInstructions?: boolean;
   model?: string | null;
   effort?: string | null;
@@ -485,16 +487,17 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
         : applyClaudeSpawnPolicy(options.claudeConfigDir, {
           providerAccount: Boolean(claudeProviderForHome(options.claudeConfigDir)),
           allowSubagents: options.allowSubagents,
-          cleanMemory: options.cleanMemory,
+          cleanMemory: options.cleanMemory, project: options.project,
           cwd,
           mcpServers,
           baseSettingsPath: managed ? claudeSettingsPath() : null,
           profileId: sid,
         })
       : null;
+    const memoryOff = !installedPolicy && engineMemoryOff({ ...options, cwd });
     const publicationSettings = installedPolicy ? undefined : {
-      ...(engineMemoryOff(options) ? { autoMemoryEnabled: false } : {}),
-      env: { ...agentPublicationIdentityEnv(process.env), ...(engineMemoryOff(options) ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
+      ...(memoryOff ? { autoMemoryEnabled: false } : {}),
+      env: { ...agentPublicationIdentityEnv(process.env), ...(memoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     };
     if (installedPolicy) pushClaudePolicyArgs(args, installedPolicy);
     else args.push("--settings", JSON.stringify(publicationSettings), "--strict-mcp-config");
@@ -506,7 +509,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       engine: "claude",
       publicationSettings,
       claudeTerminalPolicy: options.claudeConfigDir ? { home: options.claudeConfigDir, options: {
-        providerAccount: Boolean(claudeProviderForHome(options.claudeConfigDir)), allowSubagents: options.allowSubagents, cleanMemory: options.cleanMemory,
+        providerAccount: Boolean(claudeProviderForHome(options.claudeConfigDir)), allowSubagents: options.allowSubagents, cleanMemory: options.cleanMemory, project: options.project,
         cwd, mcpServers, baseSettingsPath: managed ? claudeSettingsPath() : null, profileId: sid,
         mcpStatePath: managed ? path.join(options.claudeConfigDir, ".claude.json") : path.join(path.dirname(options.claudeConfigDir), ".claude.json"),
       } } : undefined,
@@ -526,7 +529,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
            builder — a fresh spec carries none. */
         plugins: [],
         title: options.title?.trim() || null,
-        project: null,
+        project: options.project ?? null,
         parentConversationId: null,
         role: "worker",
         goal: null,
@@ -562,7 +565,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
         mcpServers,
         plugins: [],
         title: options.title?.trim() || null,
-        project: null,
+        project: options.project ?? null,
         parentConversationId: null,
         role: "worker",
         goal: null,
@@ -593,7 +596,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
         mcpServers,
         plugins: [],
         title: options.title?.trim() || null,
-        project: null,
+        project: options.project ?? null,
         parentConversationId: null,
         role: "worker",
         goal: null,
@@ -603,7 +606,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   }
   const args = [resolveCodexBinary()];
   if (options.omitSkillsInstructions) args.push("-c", "skills.include_instructions=false");
-  if (engineMemoryOff(options)) args.push("-c", "features.memories=false");
+  if (engineMemoryOff({ ...options, cwd })) args.push("-c", "features.memories=false");
   const home = options.codexHome ?? accountForSpawn().home;
   args.push(...agentCodexPublicationArgs({}, process.env));
   if (isManagedCodexHome(home)) args.push("-c", "cli_auth_credentials_store=file");
@@ -638,7 +641,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       mcpServers,
       plugins: [],
       title: options.title?.trim() || null,
-      project: null,
+      project: options.project ?? null,
       parentConversationId: null,
       role: "worker",
       goal: null,
@@ -727,7 +730,7 @@ export function resumeSpecForSession(
     const policy = applyClaudeSpawnPolicy(home, {
       providerAccount: Boolean(claudeProviderForHome(home)),
       allowSubagents: options.allowSubagents,
-      cleanMemory: options.cleanMemory,
+      cleanMemory: options.cleanMemory, project: options.project,
       baseSettingsPath: managed ? claudeSettingsPath() : null,
       profileId: `resume-${sessionId}`,
       cwd,
@@ -757,17 +760,17 @@ export function resumeSpecForSession(
       windowName: "claude-resume",
       engine: "claude",
       claudeTerminalPolicy: { home, options: {
-        providerAccount: Boolean(claudeProviderForHome(home)), allowSubagents: options.allowSubagents, cleanMemory: options.cleanMemory,
+        providerAccount: Boolean(claudeProviderForHome(home)), allowSubagents: options.allowSubagents, cleanMemory: options.cleanMemory, project: options.project,
         cwd, mcpServers, baseSettingsPath: managed ? claudeSettingsPath() : null, profileId: `resume-${sessionId}`,
         mcpStatePath: managed ? path.join(home, ".claude.json") : path.join(path.dirname(home), ".claude.json"),
       } },
-      launchProfile: { ...emptyLaunchProfileForResume(cwd, launchModel, options.effort ?? null), ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}), readOnly: options.readOnly ?? null, sandbox: explicitLaunchProfileSandbox(options), permissionMode, allowSubagents: options.allowSubagents ?? false, mcpServers, plugins: grantedPlugins(options.plugins) },
+      launchProfile: { ...emptyLaunchProfileForResume(cwd, launchModel, options.effort ?? null), project: options.project ?? null, ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}), readOnly: options.readOnly ?? null, sandbox: explicitLaunchProfileSandbox(options), permissionMode, allowSubagents: options.allowSubagents ?? false, mcpServers, plugins: grantedPlugins(options.plugins) },
     };
   }
   const codexBinary = resolveCodexBinary(options.hostTerminal);
   let command = shellQuote(codexBinary);
   if (options.omitSkillsInstructions) command += " -c skills.include_instructions=false";
-  if (engineMemoryOff(options)) command += " -c features.memories=false";
+  if (engineMemoryOff({ ...options, cwd })) command += " -c features.memories=false";
   const publicationArgs = agentCodexPublicationArgs({}, process.env);
   command += ` ${publicationArgs.map(shellQuote).join(" ")}`;
   if (isManagedCodexHome(home)) command += " -c cli_auth_credentials_store=file";
@@ -794,7 +797,7 @@ export function resumeSpecForSession(
     cwd,
     windowName: "codex-resume",
     engine: "codex",
-    launchProfile: { ...emptyLaunchProfileForResume(cwd, options.model ?? null, options.effort ?? null),
+    launchProfile: { ...emptyLaunchProfileForResume(cwd, options.model ?? null, options.effort ?? null), project: options.project ?? null,
       ...(options.omitSkillsInstructions ? { omitSkillsInstructions: true } : {}),
       ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}), fast: options.serviceTier ? !["default", "standard"].includes(options.serviceTier) : options.fast ?? null, serviceTier: options.serviceTier ?? null, readOnly: options.readOnly ?? null, sandbox: explicitLaunchProfileSandbox(options), permissionMode: options.permissionMode ?? null, allowSubagents: options.allowSubagents ?? false, mcpServers, plugins: grantedPlugins(options.plugins) },
   };

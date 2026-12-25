@@ -135,13 +135,13 @@ export function codexSubagentConfig(features: readonly CodexFeature[], allowSuba
 /** Resolve the memory feature once for a launch and share it with both the
  * delivery ledger and app-server config. Codex's denied-subagent policy turns
  * off memories even when the account config enables them. */
-export async function codexNativeMemoryEnabled(codexHome: string | undefined, allowSubagents: boolean | undefined, cleanMemory: boolean): Promise<boolean> {
-  if (engineMemoryOff({ cleanMemory }) || allowSubagents !== true) return false;
+export async function codexNativeMemoryEnabled(codexHome: string | undefined, allowSubagents: boolean | undefined, cleanMemory: boolean, project?: string | null): Promise<boolean> {
+  if (engineMemoryOff({ cleanMemory, project }) || allowSubagents !== true) return false;
   if (!codexHome) return true;
   let config: { features?: { memories?: boolean }; memories?: { use_memories?: boolean } } = {};
   try { config = Bun.TOML.parse(await fs.promises.readFile(path.join(codexHome, "config.toml"), "utf8")) as typeof config; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  return !engineMemoryOff({ cleanMemory }) && config.features?.memories !== false && config.memories?.use_memories !== false;
+  return !engineMemoryOff({ cleanMemory, project }) && config.features?.memories !== false && config.memories?.use_memories !== false;
 }
 
 /** The Video Understanding app (`video_understanding.get_metadata` and

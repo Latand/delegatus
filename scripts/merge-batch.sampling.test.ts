@@ -1,13 +1,143 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
-import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attributeBatchTests, halveMembers, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
-import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
+import { parseReport, type TestRun } from "./local-gate-tests";
+import { compareBatchTests, attributeBatchTests, halveMembers, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
+import { realTests, batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
+
+test("the real sampler reports a reordered namesake as an introduced failure", async () => {
+  const f = landingFixture("green", realTests);
+  const file = "namesakes.test.ts";
+  f.seed("order.js", "exports.reversed = false;\n");
+  f.seed(file, "import { test, expect } from 'bun:test';\nfunction first() {\n"
+    + "\n".repeat(8) + "  test('shared invariant', () => expect(require('./order.js').reversed).toBe(true));\n}\n"
+    + "function second() {\n"
+    + "\n".repeat(14) + "  test('shared invariant', () => expect(require('./order.js').reversed).toBe(false));\n}\n"
+    + "if (require('./order.js').reversed) { second(); first(); } else { first(); second(); }\n");
+  const head = f.addPr(12, "order.js", "exports.reversed = true;\n");
+  const built = await f.batch.build(`12@${head}`);
+  const base = await f.batch["testSubject"](built, [file]);
+  const corpus = { [file]: readFileSync(join(built.work, file)).toString("base64") };
+  const candidate = await f.batch["testSample"](built.work, [file], corpus);
+
+  const locations = (sites: typeof base.failures) => sites.map(site => [site.sourceLine, site.occurrence]);
+  expect(locations(base.failures)).toEqual([[11, 0]]);
+  expect(locations(base.passed)).toEqual([[28, 1]]);
+  expect(locations(candidate.failures)).toEqual([[28, 0]]);
+  expect(locations(candidate.passed)).toEqual([[11, 1]]);
+  expect(compareBatchTests(base, candidate)).toEqual({
+    preExisting: [], introduced: candidate.failures, uncompared: [],
+  });
+}, 60_000);
+
+for (const unrelated of [false, true]) {
+  test(`reordered identical callbacks identify the culprit with a cross-file namesake: ${unrelated}`, async () => {
+    const f = landingFixture("green", realTests);
+    const call = "  test('shared invariant', () => expect(value).toBe(true));\n}\n";
+    f.seed("order.js", "exports.reversed = false;\n");
+    f.seed("order.test.ts", "import { test, expect } from 'bun:test';\nconst { reversed } = require('./order.js'); let current;\n"
+      + "function first() { const value = current;\n" + "\n".repeat(7) + call
+      + "function second() { const value = current;\n" + "\n".repeat(14) + call
+      + "current = false; (reversed ? second : first)(); current = true; (reversed ? first : second)();\n");
+    if (unrelated) f.seed("other.test.ts", "import { test, expect } from 'bun:test';\ntest('shared invariant', () => expect(false).toBe(true));\n");
+    f.addPr(12, "order.js", "exports.reversed = true;\n");
+    f.addPr(13, "other.js", "exports.ok = true;\n");
+    f.evidence();
+    await f.batch.select();
+    await f.batch.build("--selected");
+    const gated = await f.batch.gate();
+    const base = gated.testInventories![0]!.baseline;
+    const registrations = [...base.failures, ...base.passed].filter(site => site.file === "order.test.ts");
+    expect(registrations.map(site => site.sourceLine)).toEqual([11, 28]);
+    expect(registrations[0]!.registrationFingerprint).toBeTruthy();
+    expect(registrations[1]!.registrationFingerprint).toBe(registrations[0]!.registrationFingerprint);
+    expect(gated.handoffs?.map(route => route.number)).toEqual([12]);
+    const failures = gated.attributionLog.filter(entry => entry.test.file === "order.test.ts");
+    expect(failures.map(entry => [entry.test.sourceLine, entry.prs])).toEqual([[28, [12]]]);
+    expect(failures[0]!.removals).toContainEqual({ removed: [12], outcome: "pass" });
+  }, 60_000);
+}
+
+/** Two registrations of one name, at lines 3 and 4 of a real file, read back
+ * through the real JUnit parser in the order each sample ran them. */
+function namesakeSamples() {
+  const root = mkdtempSync(join(tmpdir(), "merge-batch-namesakes-"));
+  writeFileSync(join(root, "repeat.test.ts"), "import { test, expect } from 'bun:test';\nconst ok = () => expect(1).toBe(1);\ntest('repeat', () => ok());\ntest('repeat', () => ok());\n");
+  const sample = (...rows: [line: number, outcome: "pass" | "fail" | "skip"][]): TestRun => {
+    const body = { pass: "", fail: '<failure type="AssertionError" message="red" />', skip: "<skipped />" };
+    const count = (outcome: string) => rows.filter(row => row[1] === outcome).length;
+    const xml = `<testsuites tests="${rows.length}" failures="${count("fail")}" skipped="${count("skip")}"><testsuite name="repeat.test.ts">`
+      + rows.map(([line, outcome]) => `<testcase name="repeat" classname="" file="repeat.test.ts" line="${line}">${body[outcome]}</testcase>`).join("")
+      + "</testsuite></testsuites>";
+    return { ...parseReport(xml, "", "repeat.test.ts", root), completed: ["repeat.test.ts"], elapsedMs: 0 };
+  };
+  return { sample, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+for (const halve of [false, true]) {
+  test(`a namesake that starts failing during confirmation keeps its own evidence with halving ${halve}`, async () => {
+    const { sample, cleanup } = namesakeSamples();
+    try {
+      const base = sample([3, "pass"], [4, "pass"]), late = sample([4, "fail"], [3, "pass"]);
+      const decision = await attributeBatchTests(base, sample([3, "fail"], [4, "skip"]), [12, 13], async () => late,
+        async removed => removed.includes(13) ? base : late, undefined, { halve });
+      expect(decision.intermittent.map(row => row.sourceLine)).toEqual([3]);
+      expect(decision.attributed.map(entry => [entry.test.sourceLine, entry.prs])).toEqual([[4, [13]]]);
+      expect(decision.attributed[0]!.confirmation).toEqual(["fail", "fail", "fail"]);
+      expect(decision.uncompared).toEqual([]);
+    } finally { cleanup(); }
+  });
+
+  test(`namesakes red at the same occurrence are attributed to their own members with halving ${halve}`, async () => {
+    const { sample, cleanup } = namesakeSamples();
+    try {
+      const base = sample([3, "pass"], [4, "pass"]);
+      // The first sample skips line 4 and every later one runs it first.
+      const red = sample([4, "fail"], [3, "fail"]);
+      const decision = await attributeBatchTests(base, sample([3, "fail"], [4, "skip"]), [12, 13], async () => red,
+        async removed => sample([4, removed.includes(13) ? "pass" : "fail"], [3, removed.includes(12) ? "pass" : "fail"]), undefined, { halve });
+      expect(decision.attributed.map(entry => [entry.test.sourceLine, entry.prs])).toEqual([[3, [12]], [4, [13]]]);
+      expect(decision.intermittent).toEqual([]);
+    } finally { cleanup(); }
+  });
+}
+
+test("a namesake registered alone in one sample is not cleared by the other registered alone in the next", async () => {
+  const { sample, cleanup } = namesakeSamples();
+  try {
+    const base = sample([3, "pass"], [4, "pass"]);
+    // Alone, each is the only holder of the name and takes occurrence 0.
+    await expect(attributeBatchTests(base, sample([3, "fail"]), [12], async () => sample([4, "pass"]), async () => base))
+      .rejects.toThrow("batch not gated");
+  } finally { cleanup(); }
+});
+
+test("a recovery cannot clear a registration that some sample reported twice", async () => {
+  const { sample, cleanup } = namesakeSamples();
+  try {
+    const base = sample([3, "pass"], [4, "pass"]);
+    let runs = 0;
+    await expect(attributeBatchTests(base, sample([3, "fail"], [3, "pass"]), [12],
+      async () => { runs++; return base; }, async () => base)).rejects.toThrow("batch not gated");
+    expect(runs).toBeGreaterThan(0);
+  } finally { cleanup(); }
+});
+
+test("one held namesake that main already fails does not settle the other", async () => {
+  const { sample, cleanup } = namesakeSamples();
+  try {
+    const first = sample([3, "fail"], [4, "skip"]), later = sample([4, "fail"], [3, "fail"]);
+    await expect(attributeBatchTests(sample([3, "pass"], [4, "pass"]), first, [12, 13], async () => later, async () => later, undefined, {
+      memberTests: async sites => ({ preExisting: sites.filter(row => row.sourceLine === 3), added: [] }),
+    })).rejects.toThrow("Cannot establish attribution");
+  } finally { cleanup(); }
+});
 
 test("landing uses hosted checks and leaves optional local test execution out", async () => {
   const f = landingFixture("green", undefined, fixture => {

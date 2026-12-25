@@ -16,14 +16,13 @@ export interface MemorySettingView {
 }
 
 export type MemoryImportReason = "integrity" | "backup_refused" | "source_changed" | "interrupted" | "failed";
-/** `GET /api/memory/source` (memory-source-switch.md §3.1, §4.9): the
-    installation's choice and counts only, never a path or a note's text. */
+/** Effective choice and counts for the requested project. */
 export interface MemorySourceView {
+  project?: string;
+  trial?: { id: string; startedAt: string; previousChoice: "engines" | null; drainedAt?: string; undo?: { at: string; by: "operator" } };
   choice: "delegatus" | "engines" | null;
   phase: "importing" | "draining" | "active" | null;
-  /** The installation has a place for the import to run: at least one active
-      orchestrator seat. False only when the seat store was read and holds none;
-      an unreadable store reads as true so nothing is held back on a guess. */
+  /** The project has an active orchestrator to host the import. */
   orchestrator?: boolean;
   import?: {
     counts: { files: number; parts: number; pendingFiles: number; pendingParts: number; pendingLoadedParts: number; adopted: number; dropped: number } | null;

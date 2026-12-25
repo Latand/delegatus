@@ -512,6 +512,8 @@ export type PipelineStageAttempt = {
   sessionId: string | null;
   agentPath: string | null;
   paneId: string | null;
+  /** Account admission refused and the registry proved this attempt reserved no launch. */
+  preLaunchAdmissionRefused?: true;
   /** Account that owns this launch. Optional for records written before #1371. */
   accountId?: string | null;
   /** Usage-limit history for this attempt. Claude checks each account's fresh

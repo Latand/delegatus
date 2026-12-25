@@ -777,7 +777,7 @@ async function dispatchViewerControl(
   const baseUrl = viewerControlOrigin(process.env, pinConfiguredEndpoint);
   const token = viewerControlToken(process.env, baseUrl);
   const now = Date.now();
-  const fileBudget = pathname === "/api/telegram/bot/agent" && (body.op === "send_document" || body.op === "send_media")
+  const fileBudget = pathname === "/api/telegram/bot/agent" && (body.op === "send_document" || body.op === "send_media" || body.op === "send_rich_markdown")
     ? cloneFileCallBudgetMs() : null;
   const budgetMs = context.deadlineAt === undefined
     ? fileBudget ?? CONTROL_UNSCOPED_RECOVERY_BUDGET_MS
@@ -3379,9 +3379,9 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     /* The operator's own root conversation, in Delegatus mode only: proven by
        the registry, never by an argument (memory-source-switch.md §3.3). */
     const operator = () => {
-      if (!caller.conversationId || caller.role || !operatorMemoryEnabled()) return null;
+      if (!caller.conversationId || caller.role) return null;
       const found = (dependencies.operatorConversation ?? productionOperatorConversation)(caller.conversationId);
-      return found ? { project: found.project, conversationId: caller.conversationId } : null;
+      return found && operatorMemoryEnabled(found.project) ? { project: found.project, conversationId: caller.conversationId } : null;
     };
     if (caller.kind === "manager" && !seat) throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this caller has no active project designation");
     if (caller.kind === "gateway" && !seat) {
@@ -6708,7 +6708,39 @@ async function telegramBotSetReaction(args: McpToolArgs, control: ViewerControlD
   }, callerCapabilityHeaders()).catch(telegramReactionRefusal));
 }
 
+/** `format: "rich_markdown"`: one sendRichMessage with Markdown and photos.
+    The route checks the photos (roots, type, size) and screens the Markdown,
+    paths and ids before Telegram is called. */
+async function telegramBotSendRichMarkdown(args: McpToolArgs, control: ViewerControlDependencies): Promise<McpToolPayload> {
+  const result = await dispatchControl(control)("/api/telegram/bot/agent", {
+    op: "send_rich_markdown",
+    clientRequestId: requestId(args),
+    chat: required(args, "chat"),
+    markdown: args.markdown,
+    ...(args.media !== undefined ? { media: args.media } : {}),
+    ...(typeof args.replyToMessageId === "number" ? { replyToMessageId: args.replyToMessageId } : {}),
+    ...(typeof args.topicId === "number" ? { topicId: args.topicId } : {}),
+    ...(args.silent === true ? { silent: true } : {}),
+  }, callerCapabilityHeaders()).catch((error: unknown) => {
+    if (error instanceof McpDispatchVerdictError && typeof error.details.code === "string") {
+      const { code, retryAfterSeconds, secretClass, line, location } = error.details;
+      throw new McpToolRefusal(error.message, { code, retryable: RETRYABLE_TELEGRAM_BOT_CODES.has(code as TelegramBotErrorCode),
+        ...(typeof retryAfterSeconds === "number" ? { retryAfterSeconds } : {}),
+        ...(typeof secretClass === "string" ? { secretClass } : {}),
+        ...(typeof line === "number" ? { line } : {}),
+        ...(typeof location === "string" ? { location } : {}),
+        ...(Array.isArray(error.details.refusals) ? { refusals: readTelegramBotRefusals(error.details.refusals) } : {}) });
+    }
+    throw error;
+  });
+  return redactPayload(result);
+}
+
 async function telegramBotSend(args: McpToolArgs, control: ViewerControlDependencies): Promise<McpToolPayload> {
+  if (args.format === "rich_markdown") return telegramBotSendRichMarkdown(args, control);
+  /* Posting `text` alone would publish an incomplete post as a success. */
+  const richOnly = ["markdown", "media"].filter(field => args[field] !== undefined);
+  if (richOnly.length) throw new McpToolRefusal(`${richOnly.join(" and ")} can only be sent with format "rich_markdown"; nothing was sent`, { code: "bad_request", retryable: false });
   const result = await dispatchControl(control)("/api/telegram/bot/agent", {
     op: "send",
     clientRequestId: requestId(args),

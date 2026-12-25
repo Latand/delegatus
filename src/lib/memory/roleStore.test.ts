@@ -13,6 +13,8 @@ const { appendRule, codePoints, sameRule, scopeChars } = await import("./roleCon
 const { deleteRule, learnedRulesBlock, leaveLessons: writeLesson, projectView, recordLessonRequest, restoreRule, stageLessons, roleMemoryCollection } = await import("./roleStore");
 const { roleMemoryEnabled } = await import("./settings");
 const { canonicalProject, persistProjectAliases } = await import("@/lib/projects/aliases");
+const { chooseSource } = await import("./fixtures/source");
+const { advanceMemorySource, readMemorySourceFile, selectProjectMemorySource } = await import("./source");
 const { renderLearnedRules } = await import("./roleRender");
 const { ROLE_MEMORY_BOUND } = await import("./roleTypes");
 const ROLE_MEMORY_HISTORY_LIMIT = 10_000;
@@ -210,6 +212,40 @@ test("a generated id that is already taken is drawn again: no lesson is ever ove
   } finally {
     spy.mockRestore();
   }
+});
+
+test("a pilot stage can leave a project lesson while shared rules and another project's pending aliases stay intact", async () => {
+  const project = PROJECT();
+  const other = `dir-${project}-b`, moved = `repo-${project}-b`;
+  const at = "2026-10-07T12:00:00.000Z";
+  const seed = (owner: string, attempt: number, scope: "project" | "machine", rule: string) => {
+    const writer = { ...source(attempt), project: owner };
+    recordLessonRequest({ ...writer, at });
+    return writeLesson({ request: writer, source: writer, none: null, lessons: [{ scope, rule, why: "An earlier attempt used the wrong settings." }], now: at }).left[0]!.id;
+  };
+  const foreignRule = seed(other, 2, "project", "Check the selected project after reopening the settings window.");
+  const sharedRule = seed(other, 3, "machine", "Keep a bounded deadline around registry reads during recovery.");
+  chooseSource("engines");
+  try {
+    expect(await selectProjectMemorySource(project, null, () => true, at)).toBeNull();
+    const id = readMemorySourceFile(project)!.importId!;
+    expect(await advanceMemorySource(id, "draining", "2026-10-07T12:01:00.000Z", undefined, project)).toBe(true);
+    expect(await advanceMemorySource(id, "active", "2026-10-07T12:02:00.000Z", undefined, project)).toBe(true);
+    expect(persistProjectAliases([{ source: other, target: moved, displayName: "Project succession" }])).toBe(true);
+    const rules = roleMemoryCollection()!;
+    const keys = ["s:machine", `r:${sharedRule}`, `s:project:${other}`, `s:project:${moved}`, `r:${foreignRule}`];
+    const before = keys.map(key => rules.get(key));
+    const answer = { request: request(), source: source(), none: null, now: "2026-10-07T12:03:00.000Z" };
+    const lesson = { rule: "Read the recorded project before applying settings to a resumed conversation.", why: "The working directory can belong to a different project." };
+    expect(() => writeLesson({ ...answer, lessons: [{ ...lesson, scope: "machine" }] })).toThrow(/this project's rules/);
+    for (const id of [sharedRule, foreignRule]) {
+      expect(() => writeLesson({ ...answer, lessons: [], rewrite: { ...lesson, id } })).toThrow(/this project's rules/);
+    }
+    expect(keys.map(key => rules.get(key))).toEqual(before);
+    const own = writeLesson({ ...answer, lessons: [{ ...lesson, scope: "project" }] }).left[0]!;
+    expect(rules.get(`r:${own.id}`)).toMatchObject({ scope: `project:${project}`, rule: lesson.rule });
+    expect(keys.map(key => rules.get(key))).toEqual(before);
+  } finally { chooseSource("unchosen"); }
 });
 
 test("project succession keeps unseen lessons under both keys until curation", () => {

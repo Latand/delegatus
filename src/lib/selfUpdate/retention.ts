@@ -23,6 +23,7 @@ import { protectedPathHold, SKIPPED_PROTECTED, skippedProtectedReason } from "@/
 
 const DAY = 86_400_000;
 const TRASH_JOURNAL = /^(cache|package|release-output|release)-trash-.*\.json$/;
+const DARWIN_PROCESS_HOLD = "process-inventory-unavailable:darwin";
 export type RetentionInputs = {
   rollbackPointers?: (string | null)[];
   rollbackPackage?: string | null;
@@ -42,6 +43,8 @@ export type RetentionReport = {
 export type RetentionCurrent = { record: LauncherRecord; inputs: RetentionInputs; fenced?: boolean; pipelineClaims?: Array<{ repoDir: string | null; worktreeDir: string | null }> };
 export type RetentionPorts = {
   inspection?: RetentionInspection;
+  /** Selects the inventory policy for fixtures with synthetic process evidence. */
+  platform?: NodeJS.Platform;
   git?: typeof runGit; scan?: () => ProcessScan & Partial<Pick<RetentionScan, "uncertain">>; mountPoints?: (directory: string) => string[];
   now?: () => number; env?: Readonly<Record<string, string | undefined>>; reportFile?: string;
   /** Called with `claim`, the release about to be removed, for the final read. */
@@ -202,7 +205,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
   };
   const plan = new DeletionPlan("release-retention", { mode: cleaner?.dryRun ? "dry-run" : "on", now, ...(cleaner ? { via: "disk-cleaner" } : {}) });
   report.plan = { pass: plan.pass, run: plan.run };
-  const protect = (candidate: Candidate, current: Awaited<ReturnType<typeof read>>, processes: ProcessScan, recovering = false): string | null => {
+  const protect = (candidate: Candidate, current: Awaited<ReturnType<typeof read>>, processes: ProcessScan | null, recovering = false): string | null => {
     if (cleaner && !cleaner.allowed()) return "cleaner ownership changed";
     // The protected-path list, read again at every owner fence.
     const protectedHold = protectedPathHold(candidate.dir);
@@ -233,6 +236,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     if ((state.rollbackPointers ?? []).some(raw => names(pointerDir(raw))) || names(state.rollbackPackage ?? null)) return "rollback";
     if ((state.inFlight ?? []).some(names)) return "in-flight";
     if ([owner.web.revision, owner.runtimeHost.revision, owner.launcher.revision].some(sha => sha && candidate.sha.startsWith(sha))) return "serving";
+    if (!processes) return DARWIN_PROCESS_HOLD;
     const uncertainty = uncertainReason(candidate.dir, processes);
     if (uncertainty) return uncertainty;
     if (heldByProcess(candidate.dir, processes)) return "process";
@@ -296,7 +300,9 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     // In particular, it needs no Linux procfs inventory on other platforms.
     if (!previousTrash.some(file => TRASH_JOURNAL.test(file))
       && fs.lstatSync(root, { throwIfNoEntry: false }) === undefined) return;
-    const processes = await scan();
+    // The portable process backend cannot prove a complete holder inventory.
+    // Darwin keeps releases and quarantined data until that proof is available.
+    const processes = (ports.platform ?? process.platform) === "darwin" ? null : await scan();
     checkPressure();
     const initial = await read();
     checkPressure();
@@ -350,7 +356,7 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
     // with, and recovery restores it when it is one of them.
     const quarantined: Candidate[] = [];
     const recentQuarantine = new Set<string>();
-    for (const file of previousTrash) {
+    for (const file of processes ? previousTrash : []) {
       checkPressure();
       const releaseJournal = file.startsWith("release-trash-");
       if (!TRASH_JOURNAL.test(file) || !releaseJournal && !file.startsWith("package-trash-") || releaseJournal !== !!record.checkout) continue;
@@ -394,6 +400,10 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
         const current = await read();
         checkPressure();
         let reason = protect(candidate, current, processes) ?? (now() - candidate.age < DAY ? "recent" : newest.has(candidate.dir) ? "newest" : null);
+        if (!processes) {
+          report.kept.push({ dir: candidate.dir, reason: reason ?? DARWIN_PROCESS_HOLD, bytes: 0 });
+          continue;
+        }
         if (mounts(candidate.dir).length) reason = "mount-boundary";
         if (identity(candidate.dir) !== candidate.identity || fs.realpathSync(candidate.dir) !== candidate.dir) reason = "changed";
         if (worked >= maxCandidates || now() >= deadline) {
@@ -626,13 +636,30 @@ export async function retainReleases(record: LauncherRecord, inputs: RetentionIn
       ? [...recoveryFiles.filter(afterRecoveryCursor), ...recoveryFiles.filter(file => !afterRecoveryCursor(file))]
       : recoveryFiles;
     for (const file of recoveryWindow) {
-      if (recovered >= maxCandidates || now() >= deadline) break;
+      if (recovered >= maxCandidates || now() >= deadline) {
+        if (!processes) {
+          // The hold covers the rest of the window without opening its journals.
+          const pending = recoveryWindow.length - recovered;
+          report.kept.push({ dir: root, reason: `${DARWIN_PROCESS_HOLD}:recovery-backlog (${pending} unvisited journal${pending === 1 ? "" : "s"})`, bytes: 0 });
+        }
+        break;
+      }
       checkPressure();
       const journal = path.join(path.dirname(reportFile), file);
       recovered++;
       report.recoveryCursor = file;
       try {
         const row = JSON.parse(fs.readFileSync(journal, "utf8"));
+        // A missing Git registration rules out replay, but the quarantine
+        // still needs a reason. Keep even Cleaner gates closed on Darwin.
+        if (!processes) {
+          const directory = row?.directory;
+          if (typeof directory === "string" && path.isAbsolute(directory)
+            && directory === path.resolve(directory) && directory !== root && under(directory, root)) {
+            report.kept.push({ dir: directory, reason: DARWIN_PROCESS_HOLD, bytes: 0 });
+          }
+          continue;
+        }
         // A replayed removal enters the plan, or the protected record, first.
         if (typeof row?.directory === "string" && path.isAbsolute(row.directory)) plan.admit([row.directory]);
         const gated = isGatedTrashRow(row);
