@@ -86,9 +86,6 @@ compatibility raises the major version.
   [#5512]).
 - **One slow write no longer blocks agent messages until a restart.** Only the
   calls in progress are refused, and the next one goes through ([#5437]).
-- **A person's message shows who sent it and when,** also after a reload and
-  for a message with only pictures
-  ([#5565](https://github.com/Latand/delegatus/pull/5565)).
 - **Claude Code 2.1.354 takes messages during a turn.** On a version that is
   not verified for this, a message waits for the turn to end ([#5459]).
 - **Messages reach an orchestrator after a service restart** even when it was
