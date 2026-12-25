@@ -3816,6 +3816,41 @@ test("live merger scopes come from the registry's live hosts and the role parame
   expect(pushes[1]?.branch).toBe("refs/heads/topic-0");
 });
 
+test.each(["empty", "absent", "scoped"] as const)("reviewed pairs protect a live stage before selection with %s parameters", async mode => {
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const id = "conversation_stage";
+  const key = { engine: "claude", sessionId: "batch" };
+  const entry = { key, status: "live", structuredHostOperationId: "batch" };
+  const params = mode === "absent" ? {} : { agentMemoryRoleParams: { prs: mode === "empty" ? "" : `15@${HEAD_A}` } };
+  const file = {
+    conversations: { [id]: { id, engine: key.engine, generations: [{ id: key.sessionId, launchProfile: { project: "repo-fixture", ...params } }] } },
+    entries: { "claude:batch": entry }, receipts: {}, lineageEdges: {}, conversationAliases: {},
+    memberships: { [id]: [{ kind: "pipeline", role: "merger", containerId: "batch", stageId: "merge" }] },
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  const batch = finished();
+  batch.state = "running";
+  batch.spec = `${mode === "absent" ? "Issue #99. " : ""}Run select '11@${HEAD_A},12@${HEAD_A}'`;
+  batch.stages = [{ ...batch.stages[0]!, id: "merge", prompt: "Include 13@abcdef0." }];
+  const { h, pushes, plans } = behindQueue(3, { strict: false, refreshConcurrency: 2 });
+  h.prs.get(12)!.mergeStateStatus = "CLEAN";
+  Object.assign(h.prs.get(13)!, { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" });
+  const scopes = () => liveMergerScopes(file, { directory: sandbox, pipeline: () => batch });
+  Object.assign(h.ports, { mergerScopes: scopes });
+  await h.run(5 * MERGE_POLL_MS);
+  for (const index of [0, 1, 2]) expect(h.merge(`queued-${index}`)?.reason).toBe(
+    `Merge queue held: batch pipeline batch holds PR #${index + 11}`);
+  if (mode === "absent") expect(scopes()[0]?.members).toContain(99);
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  expect(h.creates).toEqual([]);
+  expect(h.merges()).toEqual([]);
+  entry.status = "dead";
+  await h.run(12 * MERGE_POLL_MS);
+  expect(pushes.map(push => push.branch)).toContain("refs/heads/topic-0");
+  expect(h.merges().map(args => args[2])).toContain("12");
+  expect(h.creates).toHaveLength(1);
+});
+
 test("discovered batch members follow the registered live launch and release on a terminal turn", async () => {
   const { Database } = await import("bun:sqlite");
   const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");

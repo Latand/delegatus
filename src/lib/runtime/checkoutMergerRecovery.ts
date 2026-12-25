@@ -120,10 +120,12 @@ export function liveMergerScopes(file: RegistryFile, source?: MergerSource): Liv
             scope.project = lane.project;
             const definition = attempt?.definition ?? lane.stages.find(row => row.id === stage.stageId);
             if (!scope.prs && definition?.role?.params?.prs) scope.prs = String(definition.role.params.prs);
-            // Older batch stages list #N in the specification before select.
-            // These references can only defer work, never authorize a merge.
-            if (!scope.prs) scope.members = Array.from(`${lane.spec ?? ""} ${definition?.prompt ?? ""}`
-              .matchAll(/#([1-9]\d*)\b/g), match => Number(match[1]));
+            // The batch driver reads the forge before saving its selection.
+            // Hold explicit select pairs alongside older #N references.
+            const text = `${lane.spec ?? ""} ${definition?.prompt ?? ""}`;
+            const members = Array.from(text.matchAll(/#([1-9]\d*)\b|\b([1-9]\d*)@[a-f0-9]{7,40}\b/g),
+              match => Number(match[1] ?? match[2])).filter(Number.isSafeInteger);
+            if (members.length) scope.members = members;
           }
         }
         if (source && !scope.prs) {

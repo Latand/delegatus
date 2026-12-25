@@ -35,7 +35,7 @@ import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } fr
 
 import { forgeCacheView, readForgeCache } from "./cache";
 import { checkFailedReason, draftDetail, MERGE_READINESS_CHANGED, MERGE_REASONS, pendingCheckNames } from "./mergeReasons";
-import { lanePullRequest, pipelineRepository } from "./resolve";
+import { lanePullRequest, pipelineRepository, pipelineWorkLinks } from "./resolve";
 import { type PullRequestState } from "./workLinks";
 import { readBatchLanding, readCarriedBranchLanding } from "./batchLanding";
 import { engineForgeWriteEnv, isForgeAppRepository } from "@/lib/git/agentForgeCredentials";
@@ -633,6 +633,15 @@ function newMerge(pipeline: Pipeline, pr: { repository: string; number: number |
     blockedAt: null,
     updatedAt: iso(now),
   };
+}
+
+function linkedPullRequests(pipeline: Pipeline) {
+  return pipelineWorkLinks(pipeline).links.filter(link => link.kind === "pr");
+}
+
+function hasPullRequest(pipeline: Pipeline, ports: Pick<AutoMergePorts, "pullRequestOf">): boolean {
+  return Boolean(pipeline.merge?.prNumber || pipeline.delivery?.target.pr
+    || ports.pullRequestOf(pipeline) || linkedPullRequests(pipeline).length);
 }
 
 function gitOnlyDeliveryReady(pipeline: Pipeline): boolean {
@@ -1482,6 +1491,7 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
     return Boolean(live && live.state === "completed" && live.merge?.gitOnly && live.merge.state === currentRead.merge!.state
       && live.merge.effectUncertain === currentRead.merge!.effectUncertain && live.merge.updatedAt === currentRead.merge!.updatedAt
       && live.merge.reviewedHead === head && live.lastPassedCommit === head && mergeEligible(live)
+      && (initial.effectUncertain || !hasPullRequest(live, ports))
       && gitOnlyDeliveryReady(live) && deliveryProof(live) === deliveryProof(currentRead)
       && !repositoryMergeOwner(ports, live.id, live.merge.repository));
   };
@@ -1586,7 +1596,7 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
       return;
     }
     const reserved = await commitReviewed(ports, currentRead, live => {
-      if (!live.gitOnly || (live.prNumber === null && read.delivery?.target.pr !== undefined)
+      if (!live.gitOnly || live.prNumber !== null || read.delivery?.target.pr !== undefined
         || !gitOnlyDeliveryReady(read)) {
         block(live, "Git-only landing lost its publication authority", ports.now());
         return;
@@ -1596,7 +1606,7 @@ async function stepGitOnlyLane(read: Pipeline, ports: AutoMergePorts, mayMerge: 
       live.reason = null;
       live.nextReadAt = iso(ports.now() + MERGE_POLL_MS);
     });
-    if (!reserved) return;
+    if (reserved?.state !== "merging") return;
     currentRead = ports.loadPipelines().find(lane => lane.id === read.id)!;
     if (!currentRead?.merge || currentRead.merge.updatedAt !== reserved.updatedAt) return;
     if (!authority() || !ports.setting(read.project).enabled) {
@@ -1651,6 +1661,17 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
   const now = ports.now();
   const merge = structuredClone(read.merge!);
   if (merge.gitOnly) {
+    // Older releases persisted Git fallback after a failed PR read. Only an
+    // already dispatched push may use Git to reconcile a linked delivery.
+    if (!merge.effectUncertain && hasPullRequest(read, ports)) {
+      await commit(ports, read, live => {
+        delete live.gitOnly;
+        live.state = "queued";
+        live.reason = null;
+        live.nextReadAt = null;
+      });
+      return;
+    }
     await stepGitOnlyLane(read, ports, mayMerge);
     return;
   }
@@ -1859,30 +1880,15 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
     }
     if (decision.kind === "refresh") decision = { kind: "block", reason: refreshRefusal };
   } catch (error) {
-    const gitReady = gitOnlyDeliveryReady(read);
-    if (isTransientMergeReadFailure(error) && read.delivery?.target.pr !== undefined && gitReady
-      && !read.proactiveTaskIds?.length) {
-      if (view) {
-        if (merge.effectUncertain) {
-          await failRead(ports, read, error, now);
-          return;
-        }
-        const observed = decideMerge(merge, view, required, now);
-        await commit(ports, read, live => {
-          bookkeeping(live);
-          block(live, observed.kind === "block" ? observed.reason
-            : "Git fallback refused: a successful PR read was followed by an unavailable forge endpoint", now);
-        });
-        return;
-      }
-      const enabled = await commit(ports, read, (currentMerge, current) => {
-        if (!gitOnlyDeliveryReady(current) || currentMerge.state !== merge.state || currentMerge.updatedAt !== merge.updatedAt
-          || deliveryProof(current) !== deliveryProof(read)) return;
-        currentMerge.gitOnly = true;
-        currentMerge.reason = "forge unavailable; reconciling landing from exact Git evidence";
-        currentMerge.nextReadAt = iso(ports.now());
+    if (view && !merge.effectUncertain && isTransientMergeReadFailure(error)
+      && read.delivery?.target.pr !== undefined && gitOnlyDeliveryReady(read) && !read.proactiveTaskIds?.length) {
+      const observed = decideMerge(merge, view, required, now);
+      await commit(ports, read, live => {
+        bookkeeping(live);
+        block(live, observed.kind === "block" ? observed.reason
+          : "A successful PR read was followed by an unavailable forge endpoint", now);
       });
-      if (enabled) return;
+      return;
     }
     await failRead(ports, read, error, now, false, updateLanded ? merge : undefined);
     return;
@@ -2287,7 +2293,7 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   if (!pr && laneNeedsNoPr(pipeline, ports)) return { reason: "no pull request is required" };
   if (pr && hasExplicitReviewHeadMismatch(pipeline)) return { reason: "review evidence does not bind the published commit" };
   if (pipeline.delivery?.disposition === "comparison") return { reason: "comparison lane does not own publication" };
-  const gitOnly = !pr && gitOnlyDeliveryReady(pipeline);
+  const gitOnly = !pr && !pipeline.delivery?.target.pr && gitOnlyDeliveryReady(pipeline) && !linkedPullRequests(pipeline).length;
   const repository = pr?.repository ?? (gitOnly ? pipeline.delivery!.target.repository : pipelineRepository(pipeline));
   if (!repository) return { reason: "lane has no resolved repository" };
   const merge = newMerge(pipeline, { repository, number: gitOnly ? null : pr?.number ?? null }, setting, now);
@@ -2722,7 +2728,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         && reservation.base === pipeline.refreshOf!.base && pipeline.creationRequest?.key === reservation.key
         && pipeline.creationRequest.digest === reservation.digest) await startRefresh(parent, ports);
     }
-    let merged = false, readFailed = false;
+    let merged = false, yielded = false;
     for (const [position, { pipeline: head }] of [...slotReads, ...selected].entries()) {
       // A slot read takes no ordinary turn: the first selected lane may still act.
       const index = Math.max(0, position - slotReads.length);
@@ -2742,11 +2748,13 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         firstReads++;
       }
       try {
-        await stepLane(head, ports, !merged && (refreshOutstanding || readinessExpired || index === 0 || readFailed), capacity, index > 0 || merged ? queueReason : null);
+        await stepLane(head, ports, !merged && (refreshOutstanding || readinessExpired || index === 0 || yielded), capacity, index > 0 || merged ? queueReason : null);
         const current = ports.loadPipelines().find(pipeline => pipeline.id === head.id);
         if (current) byId.set(current.id, current);
         const progress = current?.merge;
-        readFailed = Boolean(progress?.readFailures);
+        // A returning draft can take the first poll every sweep. Once it
+        // stops, let the next selected peer use the unused merge slot.
+        yielded = Boolean(progress?.readFailures || progress?.state === "blocked");
         merged ||= progress?.state === "merged" || progress?.state === "merging";
       } catch (error) {
         ports.log?.(`[auto merge] ${head.id}: step failed`, error);
@@ -2921,11 +2929,19 @@ function hasPublishedPrototype(pipeline: Pipeline): boolean {
  */
 export function laneFinishedForTasks(pipeline: Pipeline, ports: Pick<AutoMergePorts, "setting" | "pullRequestOf" | "cachedState" | "hasPublishedPrototype">): boolean {
   if (pipeline.state !== "completed") return false;
-  if (pipeline.merge?.state === "merged") return true;
-  const pr = ports.pullRequestOf(pipeline)
-    ?? (pipeline.merge?.prNumber ? { repository: pipeline.merge.repository, number: pipeline.merge.prNumber } : null);
-  if (!pr) return !ports.setting(pipeline.project).enabled || laneNeedsNoPr(pipeline, ports);
-  return ports.cachedState(pr.repository, pr.number) === "merged";
+  const merge = pipeline.merge;
+  const landed = (pr: { repository: string; number: number }) =>
+    (merge?.state === "merged" && merge.repository === pr.repository && merge.prNumber === pr.number)
+    || ports.cachedState(pr.repository, pr.number) === "merged";
+  // A null single-PR lookup can mean several candidates. The merge record
+  // covers only its own PR, even if the linked set has since changed.
+  const links = linkedPullRequests(pipeline);
+  if (!links.every(landed)) return false;
+  const pr = ports.pullRequestOf(pipeline);
+  if (pr && !landed(pr)) return false;
+  if (merge?.prNumber) return landed({ repository: merge.repository, number: merge.prNumber });
+  return Boolean(pr || links.length || merge?.state === "merged"
+    || !ports.setting(pipeline.project).enabled || laneNeedsNoPr(pipeline, ports));
 }
 
 /** The marked tasks a pipeline has not finished yet. */

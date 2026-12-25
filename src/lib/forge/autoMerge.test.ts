@@ -3091,6 +3091,49 @@ describe("merge queue stall recovery", () => {
     expect(h.merges()).toEqual([]);
   });
 
+  test.each([1, 2])("a returning draft yields the merge after refreshes end with %s slots", async slots => {
+    const snapshot = process.env.MERGE_AFTER_REFRESH;
+    const draft = lane("draft");
+    draft.delivery = completedDelivery(draft);
+    draft.baseBranch = "main";
+    draft.publishedCommit = HEAD_A;
+    const paused = lane("paused");
+    paused.state = "paused";
+    paused.refreshOf = { pipelineId: "original", base: MAIN_1 };
+    const h = harness({
+      lanes: snapshot ? JSON.parse(fs.readFileSync(snapshot, "utf8")) : [draft, lane("ready", { closedAt: T0 }), paused],
+      prs: [openPr(11, { isDraft: true, mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }), openPr(12), openPr(13)],
+      required: ["ci"],
+    });
+    Object.assign(h.ports, { refreshConcurrency: slots });
+    const run = h.ports.run;
+    h.ports.run = async args => {
+      if (args[1] === "view" && args[2] === "11") h.prs.get(11)!.isDraft = true;
+      return run(args);
+    };
+    h.afterMutation(async () => { h.advance(1); });
+    if (snapshot) {
+      h.advance(MERGE_POLL_MS);
+      await h.run(6 * MERGE_POLL_MS);
+      expect(h.merges().map(args => args[2])).toEqual(["12"]);
+      expect(h.merge("ready")?.state).toBe("merged");
+      expect(h.merge("draft")?.state).toBe("blocked");
+      return;
+    }
+    await h.sweep();
+    expect(h.merges()).toEqual([]);
+    h.pipeline("paused").state = "closed";
+    const file = path.join(sandbox, `after-refresh-${slots}.json`);
+    fs.writeFileSync(file, JSON.stringify(h.ports.loadPipelines()));
+    const child = Bun.spawn([process.execPath, "test", "--timeout=60000", import.meta.path, "-t",
+      `a returning draft yields the merge after refreshes end with ${slots} slots`], {
+      env: { ...process.env, MERGE_AFTER_REFRESH: file }, stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, out + err).toBe(0);
+    expect(err).toContain("1 pass");
+  });
+
   test("a retried hold merges old successful duplicate contexts and lets its peer advance", async () => {
     const h = harness({ required: ["privacy-tracker-audit"], lanes: [lane("old"), lane("peer", { closedAt: T0 })],
       prs: [openPr(11, { checks: [green("privacy-tracker-audit"), green("privacy-tracker-audit")]

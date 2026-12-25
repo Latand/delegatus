@@ -16,7 +16,7 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-task-finish-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
 
-const { finishBoardTask, laneFinishedForTasks, sweepTaskFinishes } = await import("./autoMerge");
+const { finishBoardTask, laneFinishedForTasks, lanePullRequest, sweepTaskFinishes } = await import("./autoMerge");
 const { createTask } = await import("@/lib/tasks/commands");
 const { loadTasks, mutateTasks } = await import("@/lib/tasks/store");
 const { projectPipelineEvents } = await import("@/lib/lifecycle/projector");
@@ -108,6 +108,29 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(events).toEqual([expect.objectContaining({ key: `pipeline:marked:finished-task:${TASK}`, pipelineId: "marked", summary: `task ${TASK} moved to Done by pipeline:marked` })]);
     await h.sweep();
     expect(h.moves).toHaveLength(1);
+  });
+
+  test.each([false, true])("all manual PR links require landing with automatic merging %s", async setting => {
+    const marked = lane("marked", "completed", { finishesTaskIds: [TASK], baseRef: "a".repeat(40),
+      workLinks: [11, 12].map(number => ({ repository: "acme/widgets", number, kind: "pr", addedAt: iso(T0), addedBy: "operator" })) });
+    expect(lanePullRequest(marked)).toBeNull();
+    const h = harness({ lanes: [marked], setting, cached: "open" });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.merge = { ...merged(), prNumber: 11 }; });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    expect(h.moves).toEqual([]);
+    h.ports.cachedState = () => "merged";
+    await h.sweep();
+    expect(h.status()).toBe("done");
+    expect(h.moves).toHaveLength(1);
+  });
+
+  test("setting off lets a PR-free lane with changes finish", async () => {
+    const h = harness({ lanes: [lane("free", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40) })] });
+    await h.sweep();
+    expect(h.status()).toBe("done");
   });
 
   test("setting on, no PR: a completed lane with commits keeps the task open", async () => {
