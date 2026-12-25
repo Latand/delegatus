@@ -88,7 +88,9 @@ test("one peer membership edit visits one row and removes only the last member",
   delete cacheOwner[cacheKey];
   saveTasks([]);
   const filename = path.join(root, "state.sqlite");
-  const { readStateProjectKeys } = await import("@/lib/state/sqliteStateStore");
+  const { initializeStateCollections, readStateProjectKeys } = await import("@/lib/state/sqliteStateStore");
+  initializeStateCollections(filename, [{ collection: "tasks", schemaVersion: 1, migrationId: "peer-tasks",
+    key: () => "unused", loadRecords: () => [] }]);
   const db = new Database(filename);
   try {
     const add = db.query("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES ('tasks',?,?,?,1,0)");
