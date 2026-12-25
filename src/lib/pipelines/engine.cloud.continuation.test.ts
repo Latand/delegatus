@@ -228,18 +228,44 @@ test("a creator replaced while the head is verified no longer publishes it", asy
   } finally { await f.cleanup(); }
 }, 90_000);
 
-test("a head that does not descend from the accepted head is not published", async () => {
-  const f = await partialCloudBuilder("continuation-unrelated");
+test.each(["accepted", "published"] as const)("an unrelated head must be rebuilt on the %s history before Cloud retry", async history => {
+  const f = await partialCloudBuilder(`continuation-unrelated-${history}`);
   try {
     const { h, git } = f;
+    const first = await f.head();
+    if (history === "published") expect((await f.publish(first)).error).toBeUndefined();
+    const parent = history === "published" ? first : f.base;
+    const parked = lane();
     // An orphan commit stands for a rewritten history that dropped the accepted head.
     const orphan = await git(f.worktree(), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "Rewritten history");
     await git(f.worktree(), "reset", "--hard", orphan);
     const refused = await patchPipeline(lane().id, { action: "publish", acceptedSha: orphan }, h.ports);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("not an ancestor");
-    expect(await f.remoteHead()).toBe(f.base);
-    expect(lane().runs[0]!.attempts.every(item => item.headContinuation === undefined)).toBe(true);
+    expect(refused.error).toContain(f.base);
+    expect(refused.error).toContain("published lane history");
+    expect(refused.error).not.toContain("use retry-stage to continue from the current head");
+    fs.writeFileSync(path.join(f.worktree(), "keep.txt"), "preserve this work\n");
+    await git(f.worktree(), "add", "keep.txt");
+    await git(f.worktree(), "commit", "-m", "Work on the unrelated branch");
+    const work = await f.head();
+    expect((await f.publish(work)).status).toBe(409);
+    expect(await f.remoteHead()).toBe(parent);
+    expect(lane()).toEqual(parked);
+    await git(f.worktree(), "branch", "saved-work", work);
+    await git(f.worktree(), "reset", "--hard", parent);
+    await git(f.worktree(), "cherry-pick", "saved-work");
+    const rebuilt = await f.head();
+    expect(await git(f.worktree(), "rev-parse", "HEAD^")).toBe(parent);
+    expect(await git(f.worktree(), "show", "HEAD:keep.txt")).toBe("preserve this work");
+    expect((await f.publish(rebuilt)).error).toBeUndefined();
+    expect(await f.remoteHead()).toBe(rebuilt);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await step(h);
+    await submitted(h);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, rebuilt]);
+    expect(lane().lastPassedCommit).toBe(f.base);
+    expect(lane().runs[0]!.attempts[0]!.verdict?.status).toBe("fail");
   } finally { await f.cleanup(); }
 }, 60_000);
 

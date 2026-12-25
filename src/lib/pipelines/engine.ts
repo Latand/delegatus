@@ -20728,6 +20728,12 @@ async function applyPipelinePatch(
       // A reviewed custody head may amend or rebase commits that were never
       // published. Every other moved head still extends the passed commit.
       replacesPassed = custodyAcceptance && ancestor.code === 1;
+      if (ancestor.code === 1 && failedContinuation) return {
+        status: 409,
+        error: `The previously passed commit is not an ancestor of acceptedSha. `
+          + `Save the current HEAD on a separate Git branch. Reapply the work on the lane branch, keeping ${pipeline.lastPassedCommit} and all published lane history. `
+          + "Call pipeline_action publish with acceptedSha set to the rebuilt clean HEAD. After publication succeeds, run retry-stage.",
+      };
       if (ancestor.code !== 0 && !replacesPassed) return { error: ancestor.code === 1
         ? `the previously passed commit is not an ancestor of acceptedSha; ${refusedHeadNextStep(pipeline, accepted)}`
         : "could not verify the previously passed commit is an ancestor of acceptedSha; nothing was accepted, repeat publish once git can read the lane worktree", status: 409 };
