@@ -21,7 +21,10 @@ export interface LegatusChange {
   id: string;
   at: string;
   phase: LegatusChangePhase;
+  /** The one project it touched; null for the installation, and for several. */
   project: string | null;
+  /** Every project it touched. */
+  projects: string[];
   tool: string;
   action: string | null;
   subject: LegatusSubject;
@@ -39,7 +42,7 @@ export interface LegatusChange {
 export type LegatusUndoAuthor = { kind: "operator" } | { kind: "legatus"; conversationId: string };
 
 interface Row {
-  id: string; at: string; phase: LegatusChangePhase; project: string | null; tool: string; action: string | null; subject_json: string; reason: string;
+  id: string; at: string; phase: LegatusChangePhase; project: string | null; spans_json: string | null; tool: string; action: string | null; subject_json: string; reason: string;
   designation_json: string; request_digest: string; token_digest: string | null; before_json: string | null; after_json: string | null;
   outcome: string | null; settled_at: string | null; undone_json: string | null; undoes: string | null;
 }
@@ -49,7 +52,7 @@ const LABEL = "legatus-changes";
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 const json = <T>(value: string | null): T | null => value === null ? null : JSON.parse(value) as T;
 const change = (row: Row): LegatusChange => ({
-  id: row.id, at: row.at, phase: row.phase, project: row.project, tool: row.tool, action: row.action, subject: JSON.parse(row.subject_json) as LegatusSubject,
+  id: row.id, at: row.at, phase: row.phase, project: row.project, projects: json<string[]>(row.spans_json) ?? (row.project ? [row.project] : []), tool: row.tool, action: row.action, subject: JSON.parse(row.subject_json) as LegatusSubject,
   reason: row.reason, designation: JSON.parse(row.designation_json) as LegatusDesignation, requestDigest: row.request_digest,
   before: json(row.before_json), after: json(row.after_json), outcome: row.outcome, settledAt: row.settled_at, undone: json(row.undone_json), undoes: row.undoes,
 });
@@ -77,7 +80,7 @@ export const legatusChangeId = (conversationId: string, tool: string, requestId:
   `chg_${digest(JSON.stringify([conversationId, tool, requestId])).slice(0, 40)}`;
 
 export interface LegatusChangeInput {
-  id: string; tool: string; action?: string | null; project?: string | null; subject: LegatusSubject; requestDigest: string; undoes?: string; now?: number;
+  id: string; tool: string; action?: string | null; projects: readonly string[]; subject: LegatusSubject; requestDigest: string; undoes?: string; now?: number;
 }
 export type LegatusChangeStart = { state: "running"; id: string; token: string; before: LegatusState | null } | { state: "settled"; change: LegatusChange };
 
@@ -92,8 +95,10 @@ export async function beginLegatusChange(grant: LegatusExecution, input: Legatus
   const token = randomBytes(24).toString("base64url");
   const at = new Date(input.now ?? Date.now()).toISOString();
   const designation = JSON.stringify(grant.designation);
+  const projects = [...new Set(input.projects.map(canonicalProject))].sort();
   return write(db => {
-    grant.assert(input.project ?? undefined);
+    grant.assert();
+    for (const project of projects) grant.assert(project);
     const held = rowOf(db, input.id);
     if (held) {
       if (held.request_digest !== input.requestDigest) throw new LegatusRefusal("This clientRequestId already belongs to a different request. Nothing was done; use a new id for a new action.", "legatus_request_conflict");
@@ -105,8 +110,8 @@ export async function beginLegatusChange(grant: LegatusExecution, input: Legatus
         .run(at, digest(token), kept, input.id);
       return { state: "running" as const, id: input.id, token, before: json<LegatusState>(kept) };
     }
-    db.query(`INSERT INTO legatus_changes(id, at, phase, project, tool, action, subject_json, reason, designation_json, request_digest, token_digest, before_json, undoes)
-      VALUES (?, ?, 'admitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.id, at, input.project ? canonicalProject(input.project) : null, input.tool, input.action ?? null,
+    db.query(`INSERT INTO legatus_changes(id, at, phase, project, spans_json, tool, action, subject_json, reason, designation_json, request_digest, token_digest, before_json, undoes)
+      VALUES (?, ?, 'admitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.id, at, projects.length === 1 ? projects[0]! : null, projects.length > 1 ? JSON.stringify(projects) : null, input.tool, input.action ?? null,
       JSON.stringify(input.subject), redactBounded(grant.reason, 1_000), designation, input.requestDigest, digest(token), before && JSON.stringify(before), input.undoes ?? null);
     return { state: "running" as const, id: input.id, token, before };
   });
@@ -128,7 +133,9 @@ export async function finishLegatusChange(id: string, token: string | null, end:
   const to = "after" in note ? note.after ?? null : end.phase === "refused" ? from : readLegatusSubject(subject);
   // A refused call keeps no values: nothing changed. An unconfirmed one keeps the whole value before it, for the repeat that settles it.
   const { before, after } = end.phase === "refused" ? { before: null, after: null } : end.phase === "unknown" ? { before: from, after: null } : changedState(from, to);
-  const project = note.project !== undefined ? note.project && canonicalProject(note.project) : held.project;
+  // What the writer names is where the effect landed; it never narrows a change of several projects.
+  const spans = json<string[]>(held.spans_json);
+  const project = spans ? null : note.project !== undefined ? note.project && canonicalProject(note.project) : held.project;
   const at = new Date(end.now ?? Date.now()).toISOString();
   return write(db => {
     const settled = db.query(`UPDATE legatus_changes SET phase = ?1, project = ?2, subject_json = ?3, before_json = ?4, after_json = ?5, outcome = ?6, settled_at = ?7
@@ -138,9 +145,10 @@ export async function finishLegatusChange(id: string, token: string | null, end:
     const row = rowOf(db, id);
     // A write that left everything as it was is no news to the seat.
     const unchanged = end.phase === "accepted" && before !== null && after !== null && !Object.keys(after).length;
-    if (settled && end.phase !== "refused" && !unchanged && project && !isLegatusProject(project) && db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get()) {
-      db.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'legatus-change', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
-        .run(`legatus-change:${id}`, project, project, id, redactBounded(`${held.tool}${held.action ? ` ${held.action}` : ""}${end.phase === "unknown" ? " (result unconfirmed)" : ""}. Reason: ${held.reason}`, 400));
+    const told = (spans ?? (project ? [project] : [])).filter(key => !isLegatusProject(key));
+    if (settled && end.phase !== "refused" && !unchanged && told.length && db.query("SELECT 1 FROM sqlite_master WHERE name = 'seat_agenda'").get()) {
+      const notice = db.query(`INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'legatus-change', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`);
+      for (const key of told) notice.run(`legatus-change:${id}${spans ? `:${key}` : ""}`, key, key, id, redactBounded(`${held.tool}${held.action ? ` ${held.action}` : ""}${end.phase === "unknown" ? " (result unconfirmed)" : ""}. Reason: ${held.reason}`, 400));
     }
     return row && change(row);
   });
@@ -173,7 +181,7 @@ export function listLegatusChanges(options: { limit?: number; after?: string; pr
   const cursor = options.after ? rowOf(db, options.after) : null;
   if (options.after && !cursor) return { changes: [], next: null };
   const rows = db.query<Row, [string | null, string | null, string | null, number, string | null]>(`SELECT * FROM legatus_changes
-    WHERE (?1 IS NULL OR project = ?1) AND (?2 IS NULL OR (at, id) < (?2, ?3))
+    WHERE (?1 IS NULL OR project = ?1 OR EXISTS (SELECT 1 FROM json_each(COALESCE(spans_json, '[]')) WHERE value = ?1)) AND (?2 IS NULL OR (at, id) < (?2, ?3))
       AND (?5 IS NULL OR json_extract(designation_json, '$.workspace') = ?5) ORDER BY at DESC, id DESC LIMIT ?4`)
     .all(options.project ? canonicalProject(options.project) : null, cursor?.at ?? null, cursor?.id ?? null, limit + 1, options.workspace ?? null);
   return { changes: rows.slice(0, limit).map(change), next: rows.length > limit ? rows[limit - 1]!.id : null };
@@ -193,6 +201,7 @@ export const legatusUndoState = (row: LegatusChange): LegatusUndoState => row.un
 export class LegatusUndoRefusal extends Error {
   constructor(readonly code: "not_found" | "already_undone" | "not_undoable" | "changed_since" | "running" | "failed", message: string) { super(message); }
 }
+const CHANGED_SINCE = "The value changed after this, so the earlier one was not put back";
 /** An undo whose process died is free to run again after this long. */
 const UNDO_LEASE_MS = 120_000;
 
@@ -220,10 +229,11 @@ export async function undoLegatusChange(id: string, by: LegatusUndoAuthor, run: 
   try {
     // An undo that died after its write finds the earlier value already back.
     const steps = changeReverted(row) ? [] : changeStillStands(row) ? legatusUndoSteps(row, `undo-${id}`) : null;
-    if (!steps) throw new LegatusUndoRefusal("changed_since", "The value changed after this, so the earlier one was not put back");
+    if (!steps) throw new LegatusUndoRefusal("changed_since", CHANGED_SINCE);
     for (const step of steps) { options.assert?.(); await run(step); }
   } catch (error) {
     await release();
+    if ((error as { body?: { code?: unknown } } | null)?.body?.code === "changed_since") throw new LegatusUndoRefusal("changed_since", CHANGED_SINCE);
     throw error instanceof LegatusUndoRefusal || error instanceof LegatusRefusal ? error
       : new LegatusUndoRefusal("failed", error instanceof Error ? error.message : String(error));
   }
@@ -236,7 +246,7 @@ export async function undoLegatusChange(id: string, by: LegatusUndoAuthor, run: 
 
 /** One change as a screen or an agent reads it. */
 export interface LegatusChangeView {
-  id: string; at: string; author: "legatus"; phase: LegatusChangePhase; project: string | null; tool: string; action: string | null; subject: LegatusSubject;
+  id: string; at: string; author: "legatus"; phase: LegatusChangePhase; project: string | null; projects: string[]; tool: string; action: string | null; subject: LegatusSubject;
   reason: string; before: LegatusState | null; after: LegatusState | null; outcome: string | null;
   undo: LegatusUndoState; undoneAt: string | null; undoneBy: LegatusUndoAuthor["kind"] | null;
 }
@@ -247,7 +257,7 @@ function clipped(value: unknown): unknown {
   return value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipped(item)])) : value;
 }
 export function legatusChangeView(row: LegatusChange): LegatusChangeView {
-  return { id: row.id, at: row.at, author: "legatus", phase: row.phase, project: row.project, tool: row.tool, action: row.action, subject: row.subject, reason: row.reason,
+  return { id: row.id, at: row.at, author: "legatus", phase: row.phase, project: row.project, projects: row.projects, tool: row.tool, action: row.action, subject: row.subject, reason: row.reason,
     before: clipped(row.before) as LegatusState | null, after: clipped(row.after) as LegatusState | null, outcome: row.outcome,
     undo: legatusUndoState(row), undoneAt: row.undone?.at ?? null, undoneBy: row.undone?.at ? row.undone.by.kind : null };
 }

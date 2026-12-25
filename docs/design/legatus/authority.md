@@ -42,6 +42,19 @@ launch or control.
 Signing in, adding and permanently deleting an account, Legatus's own switch,
 secret values and other machines stay with the operator or their own controls.
 
+## Whom a call reaches
+
+A project may be named by its key or by the name on the board. The name is
+resolved once, by the resolver the tools themselves use, before the reach check,
+the record and the write, so all three mean one project. A name nobody has, or
+two projects have, is refused and nothing is written.
+
+An agent may be addressed by its id, its transcript or the operator's selected
+card, and an archive by a list. The call is resolved by the tool's own rules
+before the row is written, and the row names the agent and each project. A call
+over several projects is one row with one notice to each project's seat. A
+Legatus bound to a member is refused when an address names no project.
+
 ## The record
 
 `legatus_changes` in `state.sqlite` holds one row per write: the conversation,
@@ -54,8 +67,14 @@ A request from the MCP server to the Viewer names its row and that attempt's
 token. The Viewer rebuilds the grant from the row, so the header is no authority
 by itself, and an older attempt's token stops working when a newer one takes the
 row over. `manage_accounts` and `manage_settings` settle the row beside the
-write, so a lost answer cannot write twice. A limit reset sends the row's id as
-the provider's idempotency key.
+write, so a lost answer cannot write twice.
+
+A limit reset sends the row's id as the provider's idempotency key, and the
+route writes the attempt under that key before it asks the provider. Once
+written, no repeat asks again, also after a restart. A repeat of an attempt
+whose answer was lost reads the account's credits: fewer than before, less those
+that lapsed or that another request may have spent, settles it as redeemed.
+Anything else leaves it unknown.
 
 A call that never came back leaves an open row. The seat tick settles rows older
 than 15 minutes: a helper's launch from its launch receipt, anything else as
@@ -67,13 +86,31 @@ whoever holds the seat at the next wake.
 ## Undo
 
 Undo sends the ordinary writer's request with the value from before, so it meets
-the same checks as the control on the screen. It refuses when the value changed
-again since. The operator undoes a change with one tap on Legatus's screen, in
-«Answered for you»; Legatus uses `legatus_changes`.
+the same checks as the control on the screen. Four things have no such request:
+a cleared flag, a request handed to the operator, a card's link to a pipeline
+and an archived conversation. Their earlier record is put back whole, with its
+own time and author (`src/app/api/legatus/changes/restore.ts`), and only while an
+admitted undo of that change runs. Any undo refuses when the value changed again
+since. The operator undoes a change with one tap on Legatus's screen, in
+«Answered for you»; Legatus uses `legatus_changes`, and what its undo writes
+carries its name.
 
 Undoing a created card deletes it, and undoing a created pipeline closes it. A
-message, an agent's control, a launch, a retried or decided stage, a closed
-pipeline and a spent reset cannot be undone, and their rows offer nothing.
+language or time zone set for the first time goes back to unset.
+
+These keep a row without an undo:
+
+| Write | Why nothing puts it back |
+|---|---|
+| A message, an agent's control, a launch or an account move | It already acted on a running agent |
+| A started, retried, decided or accepted stage; a closed pipeline | The lane has moved on from it |
+| A removed stage | No action returns it to its place with its history |
+| A draft moved to another repository | The move drops the base commit the draft was pinned to |
+| A spent limit reset | The provider keeps the credit |
+| An acknowledged prototype decision | It settles that delivery for good |
+| A card's notes, summary, progress, links, steps and hold | They are a log or have their own controls; the card's text, details, status, look, priority, due date and place return |
+| A seat's tick beyond on, off and the interval | Legatus cannot set the rest for another seat |
+| A selected account where none was selected | No control clears the selection |
 
 ## Its own folder
 

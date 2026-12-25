@@ -4,7 +4,7 @@
 export const legatusChangeSchema = [
   `CREATE TABLE IF NOT EXISTS legatus_changes (
     id TEXT PRIMARY KEY, at TEXT NOT NULL, phase TEXT NOT NULL,
-    project TEXT, tool TEXT NOT NULL, action TEXT, subject_json TEXT NOT NULL,
+    project TEXT, spans_json TEXT, tool TEXT NOT NULL, action TEXT, subject_json TEXT NOT NULL,
     reason TEXT NOT NULL, designation_json TEXT NOT NULL, request_digest TEXT NOT NULL, token_digest TEXT,
     before_json TEXT, after_json TEXT, outcome TEXT, settled_at TEXT, undone_json TEXT, undoes TEXT
   )`,

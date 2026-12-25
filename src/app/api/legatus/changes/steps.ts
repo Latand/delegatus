@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import type { LegatusStep } from "@/lib/orchestrator/legatusSubjects";
+import { LEGATUS_RESTORE, type LegatusStep } from "@/lib/orchestrator/legatusSubjects";
 
 type Handler = (request: NextRequest, context: { params: Promise<Record<string, string>> }) => Response | Promise<Response>;
 type RouteModule = Partial<Record<LegatusStep["method"], unknown>>;
@@ -7,6 +7,7 @@ type RouteModule = Partial<Record<LegatusStep["method"], unknown>>;
 /* The writers a Legatus change and its undo reach. Each is the route its own
    control calls, so the same validation and locks apply. */
 const ROUTES: Record<string, () => Promise<RouteModule>> = {
+  [LEGATUS_RESTORE]: () => import("./restore"),
   "/api/tasks/[id]": () => import("@/app/api/tasks/[id]/route"),
   "/api/pipelines/[id]": () => import("@/app/api/pipelines/[id]/route"),
   "/api/monitor/seat-tick/settings": () => import("@/app/api/monitor/seat-tick/settings/route"),
@@ -40,7 +41,7 @@ export class LegatusStepError extends Error {
 export async function runLegatusStep(request: NextRequest, step: LegatusStep): Promise<Record<string, unknown>> {
   const handler = (Object.hasOwn(ROUTES, step.route) ? await ROUTES[step.route]!() : {})[step.method] as Handler | undefined;
   if (typeof handler !== "function") throw new LegatusStepError("no such setting", 400, {});
-  const url = new URL(step.route.replace(/\[(\w+)\]/g, (_, key: string) => encodeURIComponent(step.params?.[key] ?? "")), request.nextUrl.origin);
+  const url = new URL(step.route === LEGATUS_RESTORE ? request.nextUrl.pathname : step.route.replace(/\[(\w+)\]/g, (_, key: string) => encodeURIComponent(step.params?.[key] ?? "")), request.nextUrl.origin);
   const headers = new Headers(request.headers);
   headers.delete("content-length");
   headers.set("content-type", "application/json");

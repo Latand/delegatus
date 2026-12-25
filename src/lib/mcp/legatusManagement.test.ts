@@ -147,7 +147,7 @@ describe("pipelines in any project", () => {
 describe("the record", () => {
   const abandoned = async (subject: Parameters<typeof beginLegatusChange>[1]["subject"], now: number) => {
     const grant = legatusGrant(() => ({ conversationId: LEGATUS }), reason)!, id = legatusChangeId(LEGATUS, "conversation_action", key());
-    await beginLegatusChange(grant, { id, tool: "conversation_action", action: "resume", project, subject, requestDigest: "digest", now });
+    await beginLegatusChange(grant, { id, tool: "conversation_action", action: "resume", projects: [project], subject, requestDigest: "digest", now });
     return id;
   };
 
@@ -162,7 +162,7 @@ describe("the record", () => {
 
   test("an older attempt's token stops working once a newer one takes its change over", async () => {
     const grant = legatusGrant(() => ({ conversationId: LEGATUS }), reason)!, id = legatusChangeId(LEGATUS, "conversation_action", key());
-    const input = { id, tool: "conversation_action", action: "resume", project, subject: { kind: "agent" as const, id: WORKER }, requestDigest: "digest" };
+    const input = { id, tool: "conversation_action", action: "resume", projects: [project], subject: { kind: "agent" as const, id: WORKER }, requestDigest: "digest" };
     const first = await beginLegatusChange(grant, input), second = await beginLegatusChange(grant, input);
     if (first.state !== "running" || second.state !== "running") throw new Error("both attempts were expected to run");
     await finishLegatusChange(id, first.token, { phase: "accepted" });
@@ -175,7 +175,7 @@ describe("the record", () => {
     const live = legatusGrant(() => ({ conversationId: LEGATUS }), reason)!, workspace = JSON.stringify([{ workspaceId: "team-a", memberId: "member-a" }, null]);
     const id = legatusChangeId(LEGATUS, "conversation_action", key());
     await beginLegatusChange({ ...live, designation: { ...live.designation, workspace }, assert: () => {} },
-      { id, tool: "conversation_action", action: "resume", project, subject: { kind: "agent", id: WORKER }, requestDigest: "digest" });
+      { id, tool: "conversation_action", action: "resume", projects: [project], subject: { kind: "agent", id: WORKER }, requestDigest: "digest" });
     expect(listLegatusChanges({ workspace }).changes.map(change => change.id)).toEqual([id]);
     await finishLegatusChange(id, null, { phase: "refused" });
   });

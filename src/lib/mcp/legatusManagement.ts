@@ -2,10 +2,11 @@ import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { agentRegistry } from "@/lib/agent/registry";
 import { legatusGrant, type LegatusCaller } from "@/lib/orchestrator/legatusAuthority";
 import { beginLegatusChange, finishLegatusChange, legatusChangeId, legatusChangeView, legatusRequestDigest, legatusUndoState, type LegatusChangeEnd } from "@/lib/orchestrator/legatusChanges";
-import { currentLegatusExecution, LegatusRefusal, withLegatusExecution, type LegatusChangeNote } from "@/lib/orchestrator/legatusExecution";
+import { currentLegatusExecution, LEGATUS_REACH, LegatusRefusal, WHOLE_INSTALLATION, withLegatusExecution, type LegatusChangeNote } from "@/lib/orchestrator/legatusExecution";
 import { changedState, readLegatusSubject, settingAreaIsProject, type LegatusSettingArea, type LegatusState, type LegatusSubject } from "@/lib/orchestrator/legatusSubjects";
 import { ensureLegatusWorkDirectory } from "@/lib/orchestrator/legatusWork";
 import { canonicalProject } from "@/lib/projects/aliases";
+import { UNRESOLVED_PROJECT } from "@/lib/projects/identity";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { taskSelectionSource } from "@/lib/tasks/store";
 import { loadPipelines } from "@/lib/pipelines/store";
@@ -31,6 +32,10 @@ function conversationProject(id: string | null): string | null {
 const cwdProject = (cwd: string | null) => { try { return cwd ? projectForCwd(cwd) : null; } catch { return null; } };
 
 interface ManagedWrite { action: string | null; subject: LegatusSubject; project: () => string | null }
+/** What one call touches, once the form it was addressed by is resolved. */
+export interface LegatusTarget { subject: LegatusSubject; projects: string[] }
+/** Resolves an address the arguments alone cannot name, as the tool itself does; null when the arguments name it. */
+export type LegatusTargetOf = (tool: string, args: McpToolArgs) => Promise<LegatusTarget | null>;
 type Describe = (args: McpToolArgs) => ManagedWrite | null;
 const CALL: LegatusSubject = { kind: "call" };
 const none = () => null;
@@ -40,24 +45,30 @@ const MANAGED: Record<LegatusManagedTool, Describe> = {
   create_task: args => ({ action: "create", subject: CALL, project: () => named(args.project) }),
   update_task: args => args.refine !== undefined || !named(args.taskId) ? null
     : { action: "update", subject: { kind: "task", id: named(args.taskId)! }, project: () => taskProject(named(args.taskId)) },
-  create_pipeline: args => ({ action: "create", subject: CALL, project: () => named(args.project) ?? cwdProject(named(args.repoDir)) }),
+  create_pipeline: args => ({ action: "create", subject: CALL, project: () => cwdProject(named(args.repoDir)) }),
   pipeline_action: args => args.action === "preview-legacy-review" || !named(args.pipelineId) ? null
     : { action: named(args.action), subject: { kind: "pipeline", id: named(args.pipelineId)! }, project: () => laneProject(named(args.pipelineId)) },
+  // The link itself is named under the task lock, by the writer.
   link_task_to_pipeline: args => ({ action: "link", subject: CALL, project: () => laneProject(named(args.pipelineId)) }),
   // Named by the launch it reserves, so an interrupted call is settled from that launch's receipt.
   spawn_agent: args => args.recoveryOnly === true ? null : { action: "spawn", subject: { kind: "launch", id: mcpSpawnAttemptId(String(args.clientRequestId)) }, project: () => cwdProject(named(args.cwd)) },
-  conversation_action: args => ({ action: named(args.action), subject: named(args.conversationId) ? { kind: "agent", id: named(args.conversationId)! } : CALL,
-    project: () => conversationProject(named(args.conversationId)) }),
-  conversation_migration: args => ({ action: named(args.action), subject: named(args.conversationId) ? { kind: "agent", id: named(args.conversationId)! } : CALL,
-    project: () => conversationProject(named(args.conversationId)) }),
+  // A conversation and a mark have several address forms; `LegatusTargetOf` resolves them.
+  conversation_action: args => ({ action: named(args.action), subject: CALL, project: none }),
+  conversation_migration: args => ({ action: named(args.action), subject: CALL, project: none }),
   // Without a target it reads what waits; an unconfirmed delivery is its recipient's to acknowledge.
   dismiss_attention: args => {
     const target = record(args.target);
-    return args.target === undefined || target.kind === "unconfirmed-delivery" ? null : { action: args.undo === true ? "undo-dismissal" : "dismiss", subject: CALL,
-      project: () => laneProject(named(target.pipelineId)) ?? taskProject(named(target.taskId)) ?? conversationProject(named(target.conversationId)) };
+    return args.target === undefined || target.kind === "unconfirmed-delivery" ? null
+      : { action: args.acknowledge !== undefined ? "acknowledge" : `${args.undo === true ? "undo-" : ""}${args.escalate !== undefined ? "escalate" : "dismiss"}`, subject: CALL, project: none };
   },
-  seat_tick_settings: args => named(args.project) && Object.keys(args).some(key => !["project", "clientRequestId", "verbose", "full", "compact", "includeHints"].includes(key))
-    ? { action: "set", subject: { kind: "seat-tick", project: canonicalProject(named(args.project)!) }, project: () => named(args.project) } : null,
+  seat_tick_settings: args => {
+    const project = named(args.project);
+    // The stage runtime is the project's own setting; null reads it.
+    if (args.pipelineStageRuntime !== undefined) return project && args.pipelineStageRuntime !== null
+      ? { action: "set", subject: { kind: "setting", area: "project", project: canonicalProject(project) }, project: () => project } : null;
+    return project && Object.keys(args).some(key => !["project", "clientRequestId", "verbose", "full", "compact", "includeHints"].includes(key))
+      ? { action: "set", subject: { kind: "seat-tick", project: canonicalProject(project) }, project: () => project } : null;
+  },
   role_presets: args => {
     if (args.workerLimit !== undefined) {
       const project = named(record(args.workerLimit).project);
@@ -94,6 +105,16 @@ const MANAGED: Record<LegatusManagedTool, Describe> = {
   },
   legatus_changes: args => args.action === "undo" ? { action: "undo", subject: CALL, project: none } : null,
 };
+/** The tools that take a project by its key or by its name; a launch's project is its folder's. */
+const BY_NAME: ReadonlySet<string> = new Set<LegatusManagedTool>(["create_task", "seat_tick_settings", "role_presets", "codex_cloud_environment", "account_project_binding",
+  "dismiss_attention", "manage_settings", "legatus_changes"]);
+/** One name, resolved once before anything reads it, so the reach check, the record and the write mean one project. */
+function withProjectKeys(tool: string, args: McpToolArgs, resolve: (project: string) => string): McpToolArgs {
+  if (!BY_NAME.has(tool)) return args;
+  const limit = record(args.workerLimit);
+  return { ...args, ...(named(args.project) ? { project: resolve(named(args.project)!) } : {}),
+    ...(named(limit.project) ? { workerLimit: { ...limit, project: resolve(named(limit.project)!) } } : {}) };
+}
 /** Settings of the whole installation and its accounts, closed to a Legatus that acts for one member. */
 const INSTALLATION_WIDE: ReadonlySet<string> = new Set(["updates", "account-selection", "account", "account-policy", "account-binding", "reset-credit"]);
 const installationWide = (subject: LegatusSubject) => INSTALLATION_WIDE.has(subject.kind)
@@ -101,8 +122,8 @@ const installationWide = (subject: LegatusSubject) => INSTALLATION_WIDE.has(subj
 
 export const legatusManagedWrite = (tool: string, args: McpToolArgs): ManagedWrite | null => MANAGED[tool as LegatusManagedTool]?.(args) ?? null;
 
-const refusal = (tool: string, args: McpToolArgs, code: string, error: string): McpToolResult => ({ ok: false, toolName: tool,
-  clientRequestId: typeof args.clientRequestId === "string" ? args.clientRequestId : null, replayed: false, code, error, retryable: false, details: { code, retryable: false } });
+const refusal = (tool: string, args: McpToolArgs, code: string, error: string, details: McpToolPayload = {}): McpToolResult => ({ ok: false, toolName: tool,
+  clientRequestId: typeof args.clientRequestId === "string" ? args.clientRequestId : null, replayed: false, code, error, retryable: false, details: { ...details, code, retryable: false } });
 
 /**
  * Runs one call under the caller's live grant when it holds one. A call that
@@ -112,10 +133,10 @@ const refusal = (tool: string, args: McpToolArgs, code: string, error: string): 
  */
 export async function callOnLegatusAuthority(
   tool: string, input: McpToolArgs, context: McpToolCallContext | undefined, caller: () => LegatusCaller,
-  call: (args: McpToolArgs, context: McpToolCallContext | undefined) => Promise<McpToolResult>, lookup?: Parameters<typeof legatusGrant>[2],
+  call: (args: McpToolArgs, context: McpToolCallContext | undefined) => Promise<McpToolResult>, resolveProject: (named: string) => string, lookup?: Parameters<typeof legatusGrant>[2],
 ): Promise<McpToolResult> {
-  const { managementReason, ...args } = input;
-  const managed = legatusManagedWrite(tool, args);
+  const { managementReason, ...given } = input;
+  let args: McpToolArgs = given, managed = legatusManagedWrite(tool, args);
   const only = LEGATUS_ONLY_TOOLS.has(tool);
   if (!managed && !only && managementReason === undefined) return call(input, context);
   const reason = named(managementReason);
@@ -125,6 +146,14 @@ export async function callOnLegatusAuthority(
       return only || reason ? refusal(tool, args, "legatus_authority_ended", "Only the current Legatus seat acts on its standing authority, and only while Legatus is switched on. Nothing was done.")
         : await call(args, context);
     }
+    try { args = withProjectKeys(tool, args, resolveProject); }
+    catch (error) {
+      if (!(error instanceof McpToolRefusal)) throw error;
+      // To a member's Legatus a project it may not know of and none at all read the same.
+      if (grant.designation.workspace !== WHOLE_INSTALLATION) throw new LegatusRefusal(LEGATUS_REACH, "legatus_reach");
+      return refusal(tool, args, String(error.details.code ?? "unknown_project"), `${error.message}. Nothing was done.`, error.details);
+    }
+    managed = legatusManagedWrite(tool, args);
     if (!managed) return await withLegatusExecution(grant, () => call(args, context));
     if (!reason) return refusal(tool, args, "management_reason_required", "Say why in managementReason: one sentence, kept with the change for the operator and the project's seat. Nothing was done.");
     if (installationWide(managed.subject)) grant.installation();
@@ -165,17 +194,25 @@ function failedEnd(error: unknown, subject: LegatusSubject, before: LegatusState
   return Object.keys(moved.after ?? moved.before ?? {}).length ? { phase: "unknown", outcome, note } : { phase: "refused", outcome };
 }
 
+/** The tools that address a conversation or a mark. */
+const ADDRESSED: ReadonlySet<string> = new Set<LegatusManagedTool>(["conversation_action", "conversation_migration", "dismiss_attention"]);
+
 /** Records one admitted call around its effect. A call without a grant passes through. */
-export async function recordLegatusCall(tool: string, args: McpToolArgs, run: () => Promise<McpToolPayload> | McpToolPayload): Promise<McpToolPayload> {
+export async function recordLegatusCall(tool: string, args: McpToolArgs, run: () => Promise<McpToolPayload> | McpToolPayload, targetOf: LegatusTargetOf): Promise<McpToolPayload> {
   const grant = currentLegatusExecution();
   const managed = grant && !grant.change ? legatusManagedWrite(tool, args) : null;
   if (!grant || !managed) return run();
+  // Before the record opens: an interrupted call must still name whom it reached.
+  const project = managed.project();
+  const addressed = await targetOf(tool, args);
+  const target = addressed ? { ...addressed, projects: addressed.projects.filter(key => key !== UNRESOLVED_PROJECT) } : { subject: managed.subject, projects: project ? [project] : [] };
   const conversationId = grant.designation.conversationId;
   const { clientRequestId, recoveryOnly: _recovery, ...request } = args;
   let start: Awaited<ReturnType<typeof beginLegatusChange>>;
   try {
-    start = await beginLegatusChange(grant, { id: legatusChangeId(conversationId, tool, String(clientRequestId)), tool, action: managed.action, project: managed.project(),
-      subject: managed.subject, requestDigest: legatusRequestDigest(tool, request), ...(tool === "legatus_changes" ? { undoes: String(args.changeId) } : {}) });
+    // What names no project cannot be weighed against a member's reach.
+    if (!target.projects.length && ADDRESSED.has(tool)) grant.installation();
+    start = await beginLegatusChange(grant, { id: legatusChangeId(conversationId, tool, String(clientRequestId)), tool, action: managed.action, ...target, requestDigest: legatusRequestDigest(tool, request), ...(tool === "legatus_changes" ? { undoes: String(args.changeId) } : {}) });
   } catch (error) {
     if (error instanceof LegatusRefusal) throw new McpToolRefusal(error.message, { code: error.code, retryable: false });
     throw error;
@@ -196,7 +233,7 @@ export async function recordLegatusCall(tool: string, args: McpToolArgs, run: ()
     const settled = await settle({ phase: failedPayload(payload) ? "refused" : "accepted", outcome: outcomeText(payload), note: { ...settledSubject(tool, args, payload), ...note } });
     return { ...payload, legatusChange: { id, ...(settled ? { undo: legatusUndoState(settled) } : {}) } };
   } catch (error) {
-    await settle(failedEnd(error, managed.subject, before, note));
+    await settle(failedEnd(error, target.subject, before, note));
     if (error instanceof LegatusRefusal) throw new McpToolRefusal(error.message, { code: error.code, retryable: false });
     throw error;
   }

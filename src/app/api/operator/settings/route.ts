@@ -47,7 +47,8 @@ function response(settings: OperatorSettings): OperatorSettingsResponse {
 /** The client's write: the toggle sends `{ locale, source: "chosen" }`, a
     client with nothing stored sends what it shows as `detected`, and every
     client reports its time zone. A detected language never replaces a chosen
-    one; the store enforces that. */
+    one; the store enforces that. An undo sends null for a setting that was
+    unset, and `restore` for a language that had only been detected. */
 export async function PUT(request: NextRequest): Promise<NextResponse> {
   const rejection = rejectCrossOrigin(request);
   if (rejection) { rejection.headers.set("Cache-Control", "no-store"); return rejection; }
@@ -61,13 +62,15 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const locale = record?.locale;
   const source = record?.source;
   const timeZone = record?.timeZone;
+  const restore = record?.restore;
   const commitAttribution = record?.commitAttribution;
   const legatusEnabled = record?.legatusEnabled;
   const diskCleaner = record?.diskCleaner;
   const shapeOk = !!record
-    && (locale === undefined || isOperatorLocale(locale))
+    && (locale === undefined || locale === null || isOperatorLocale(locale))
     && (source === undefined || source === "chosen" || source === "detected")
-    && (timeZone === undefined || isTimeZone(timeZone))
+    && (restore === undefined || typeof restore === "boolean")
+    && (timeZone === undefined || timeZone === null || isTimeZone(timeZone))
     && (commitAttribution === undefined || typeof commitAttribution === "boolean")
     && (legatusEnabled === undefined || typeof legatusEnabled === "boolean")
     && (diskCleaner === undefined || typeof diskCleaner === "boolean")
@@ -79,9 +82,10 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const ownerRequired = () => NextResponse.json({ error: "operator_only", message: "only the operator may change Legatus decisions" }, { status: 403, headers });
   if (typeof legatusEnabled === "boolean" && !keysOwnerRequest(request)) return ownerRequired();
   const update: OperatorSettingsUpdate = {
-    ...(isOperatorLocale(locale) ? { locale } : {}),
+    ...(isOperatorLocale(locale) || locale === null ? { locale } : {}),
+    ...(restore === true ? { restore } : {}),
     ...(source === "chosen" || source === "detected" ? { source } : {}),
-    ...(typeof timeZone === "string" ? { timeZone } : {}),
+    ...(typeof timeZone === "string" || timeZone === null ? { timeZone } : {}),
     ...(typeof commitAttribution === "boolean" ? { commitAttribution } : {}),
     ...(typeof diskCleaner === "boolean" ? { diskCleaner } : {}),
   };

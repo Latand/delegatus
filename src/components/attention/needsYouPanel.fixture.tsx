@@ -627,14 +627,15 @@ const changeId = (n: number) => `chg_${n.toString(16).padStart(40, "0")}`;
 let changeUndone = false;
 function legatusChangeRows() {
   const row = (n: number, ago: number, project: string | null, subject: Record<string, unknown>, reason: string, before: unknown, after: unknown, over: Record<string, unknown> = {}) => ({
-    id: changeId(n), at: iso(ago), author: "legatus", phase: "accepted", project, tool: "fixture", action: null, subject, reason, before, after, outcome: null, undo: "ready", undoneAt: null, undoneBy: null, ...over });
+    id: changeId(n), at: iso(ago), author: "legatus", phase: "accepted", project, projects: project ? [project] : [], tool: "fixture", action: null, subject, reason, before, after, outcome: null, undo: "ready", undoneAt: null, undoneBy: null, ...over });
   return [
     row(5, 6 * MIN, KEYS.shop, { kind: "task", id: "task-1" }, say("Оплата стоїть третій день, а реліз у п’ятницю.", "Checkout has waited three days and the release is on Friday."),
       { text: say("Перевірити оплату", "Check checkout"), priority: null }, { text: say("Перевірити оплату на новому шлюзі", "Check checkout on the new gateway"), priority: "high" },
       changeUndone ? { undo: "undone", undoneAt: iso(0), undoneBy: "operator" } : {}),
     row(4, 40 * MIN, null, { kind: "account", engine: "codex", accountId: "account-a" }, say("Тижневий ліміт вичерпано, повернеться в понеділок.", "Its weekly limit is spent until Monday."), { inUse: true }, { inUse: false }),
     row(3, 3 * 60 * MIN, KEYS.bot, { kind: "worker-limit", project: KEYS.bot }, say("Черга перевірок виросла до дванадцяти.", "The review queue grew to twelve."), { value: 3 }, { value: 5 }),
-    row(2, 5 * 60 * MIN, KEYS.delegatus, { kind: "setting", area: "project", project: KEYS.delegatus }, say("Злиття чекало лише на ревʼю.", "Merging only waited for the review."), { mergeOnReview: false }, { mergeOnReview: true }, { undo: "undone", undoneAt: iso(4 * 60 * MIN), undoneBy: "legatus" }),
+    // One call over two projects.
+    row(2, 5 * 60 * MIN, null, { kind: "archive", conversations: [] }, say("Ці агенти закінчили роботу минулого тижня.", "These agents finished last week."), { archived: [] }, { archived: ["one.jsonl", "two.jsonl"] }, { projects: [KEYS.delegatus, KEYS.shop], undo: "undone", undoneAt: iso(4 * 60 * MIN), undoneBy: "legatus" }),
     row(1, 26 * 60 * MIN, null, { kind: "reset-credit", accountId: "account-b" }, say("Робота стояла без вільного акаунта.", "Work stood still with no free account."), null, null, { phase: "refused", undo: "none" }),
   ];
 }

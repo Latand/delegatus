@@ -4,7 +4,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { existingTeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
-import { LegatusRefusal, WHOLE_INSTALLATION, type LegatusDesignation, type LegatusExecution } from "./legatusExecution";
+import { LEGATUS_REACH, LegatusRefusal, WHOLE_INSTALLATION, type LegatusDesignation, type LegatusExecution } from "./legatusExecution";
 import { currentLegatusSeat } from "./legatusSeat";
 
 /** The server-resolved caller. Its evidence pins one authenticated session. */
@@ -53,7 +53,7 @@ export function legatusGrant(caller: () => LegatusCaller, reason: string, lookup
     if (key === live.project) return;
     const bindings = (JSON.parse(live.workspace) as Parameters<typeof workspacePrincipalAccess>[0][]).filter(value => !!value);
     if (isLegatusProject(key) || !bindings.every(bound => workspacePrincipalAccess(bound)(key))) {
-      throw new LegatusRefusal("That project is outside Legatus's reach on this installation. Nothing was done.", "legatus_reach");
+      throw new LegatusRefusal(LEGATUS_REACH, "legatus_reach");
     }
   };
   assert();

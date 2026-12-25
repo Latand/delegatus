@@ -21,7 +21,7 @@ const { DecisionOriginProvider } = await import("./decisionOrigin");
 type Change = import("@/lib/orchestrator/legatusChanges").LegatusChangeView;
 
 const id = (n: number) => `chg_${n.toString(16).padStart(40, "0")}`;
-const change = (n: number, over: Partial<Change> = {}): Change => ({
+const change = (n: number, over: Partial<Change> = {}): Change => ({ projects: over.project === null ? [] : ["repo-alpha"],
   id: id(n), at: `2026-12-${String(n).padStart(2, "0")}T09:30:00.000Z`, author: "legatus", phase: "accepted", project: "repo-alpha", tool: "update_task", action: null,
   subject: { kind: "task", id: `task-${n}` }, reason: `Reason ${n}`, before: { text: `Old ${n}` }, after: { text: `New ${n}\nmore` }, outcome: null, undo: "ready", undoneAt: null, undoneBy: null, ...over,
 });
@@ -110,4 +110,22 @@ test("older changes follow the first page, and an installation with none shows n
   await act(async () => { root!.unmount(); });
   pages = { "": { changes: [], next: null } };
   expect((await render()).querySelector("[data-legatus-changes]")).toBeNull();
+});
+
+test("a mark, a link and an archive read as what they mean, and one change names every project it touched", async () => {
+  const mark = { subject: "conversation_a", at: "2026-12-02T09:30:00.000Z" };
+  pages = { "": { changes: [
+    change(4, { subject: { kind: "attention", keys: ["conversation_a"] }, before: { conversation_a: null }, after: { conversation_a: mark } }),
+    change(3, { subject: { kind: "task-link", taskId: "task-1", path: "agent.jsonl", conversationId: "conversation_b" }, before: { link: null }, after: { link: { path: "agent.jsonl", conversationId: "conversation_b" } } }),
+    change(2, { project: null, projects: ["repo-alpha", "repo-beta"], subject: { kind: "archive", conversations: [] }, before: { archived: [] }, after: { archived: ["one.jsonl", "two.jsonl"] } }),
+  ], next: null } };
+  const host = await render();
+  // One row shows its values at a time.
+  const values = async (n: number) => { await click(rowOf(host, n).querySelector("[data-legatus-values]")); return rowOf(host, n).textContent!; };
+  const flag = await values(4), link = await values(3), archive = await values(2);
+  expect(flag).toContain("off → on");
+  expect(flag).not.toContain("conversation_a");
+  expect(link).toContain("conversation_b");
+  expect(link).not.toContain("{");
+  for (const words of ["Alpha, repo-beta", "0 → 2"]) expect(archive).toContain(words);
 });

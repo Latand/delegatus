@@ -234,9 +234,12 @@ function write(settings: OperatorSettings): boolean {
 }
 
 export interface OperatorSettingsUpdate {
-  locale?: OperatorLocale;
+  /** Null puts the setting back to nothing set. */
+  locale?: OperatorLocale | null;
   source?: OperatorLocaleSource;
-  timeZone?: string;
+  /** An undo: an earlier detected language returns over the chosen one. */
+  restore?: boolean;
+  timeZone?: string | null;
   commitAttribution?: boolean;
   legatus?: Pick<LegatusSetting, "enabled" | "changedBy">;
   diskCleaner?: boolean;
@@ -274,10 +277,18 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   if (parsed.diskCleaner !== undefined && !current.diskCleaner && update.diskCleaner === undefined) return null;
   const next: OperatorSettings = { ...current };
   let changed = false;
+  if (update.locale === null && current.locale) {
+    next.locale = null;
+    changed = true;
+  }
+  if (update.timeZone === null && current.timeZone) {
+    next.timeZone = null;
+    changed = true;
+  }
   if (update.locale) {
     const source = update.source ?? "chosen";
     const held = current.locale;
-    const blocked = source === "detected" && held?.source === "chosen";
+    const blocked = !update.restore && source === "detected" && held?.source === "chosen";
     if (!blocked && (held?.value !== update.locale || held.source !== source)) {
       next.locale = { value: update.locale, source, changedAt: held?.value === update.locale ? held.changedAt : now };
       changed = true;

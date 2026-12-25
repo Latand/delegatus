@@ -29,8 +29,8 @@ const { ensureOperatorSpawnCapability } = await import("@/lib/agent/operatorCapa
 const { executeSpawnRequest } = await import("@/lib/agent/spawnCommand");
 const { withLegatusHandoff } = await import("@/lib/orchestrator/legatusHandoff");
 const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
-const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
-const { updateOperatorSettings } = await import("@/lib/operator/settings");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
+const { readOperatorSettings, updateOperatorSettings } = await import("@/lib/operator/settings");
 const { createManualProject } = await import("@/lib/projects/curation");
 const { projectForCwd } = await import("@/lib/scanner/describe");
 const { productionDomainDependencies, productionViewerControlDependencies, viewerMcpBindings, viewerMcpRecoverableTools } = await import("./bindings");
@@ -50,8 +50,8 @@ function conversation(name: string): string {
 export const LEGATUS = conversation("legatus-one");
 export const SUCCESSOR = conversation("legatus-two");
 export const WORKER = conversation("worker");
-function projectAt(name: string): string {
-  const directory = path.join(sandbox, name);
+export function projectAt(name: string, folder = name): string {
+  const directory = path.join(sandbox, folder);
   fs.mkdirSync(directory, { recursive: true });
   if (!inherited && !createManualProject(name, directory).ok) throw new Error("the fixture project was not registered");
   return projectForCwd(directory)!;
@@ -64,16 +64,36 @@ export const seatedProject = projectAt("beta");
 export const seatedProjectDir = path.join(sandbox, "beta");
 export const ORCHESTRATORS = [conversation("beta-one"), conversation("beta-two")] as const;
 
+/** An agent whose work belongs to `of`, with a transcript the board can read. */
+export function agentIn(name: string, of: string, cwd: string): { id: string; path: string } {
+  const transcript = transcriptOf(name);
+  fs.writeFileSync(transcript, `${JSON.stringify({ type: "user", sessionId: name, cwd, timestamp: "2026-12-01T09:00:00.000Z", message: { role: "user", content: "Look at the parser." } })}\n`);
+  return { id: agentRegistry().ensureForkedConversation("claude", transcript, null, { project: of, cwd }).id, path: transcript };
+}
+
+/** The stores answer reads from memory while their file keeps its time stamp, and the stamp moves in ticks. A write in
+    the tick of an earlier read can stay unseen, so every fixture write waits for the next one. */
+function nextStamp(): void {
+  const clock = path.join(sandbox, "clock");
+  const stamp = () => { fs.writeFileSync(clock, "."); return fs.statSync(clock, { bigint: true }).mtimeNs; };
+  const now = stamp();
+  while (stamp() === now) Bun.sleepSync(1);
+}
 let seats = 0;
 /** Seats a Legatus, or a project's own orchestrator; a second call is a rotation. */
 export function seat(conversationId: string, of = legatusProject): void {
   const clientRequestId = `legatus-seat-${seats += 1}`;
+  nextStamp();
   beginOrchestratorSeatIntent({ project: of, conversationId, clientRequestId, mandate: "Look after the work", mode: "existing" });
+  nextStamp();
   if (completeOrchestratorSeatIntent({ project: of, conversationId, clientRequestId, path: null }).kind !== "activated") throw new Error("the fixture seat was not designated");
+  if (orchestratorSeatFor(of).active?.conversationId !== conversationId) throw new Error("the fixture seat is not visible yet");
 }
 let switches = 0;
 export function legatusSwitch(enabled: boolean): void {
+  nextStamp();
   updateOperatorSettings({ legatus: { enabled, changedBy: { kind: "operator" } } }, new Date(Date.UTC(2026, 11, 1) + (switches += 1) * 1_000).toISOString());
+  if (readOperatorSettings().legatus?.enabled !== enabled) throw new Error("the fixture switch is not visible yet");
 }
 
 /** One line per agent that started, across every process of a test. */
@@ -99,6 +119,7 @@ const routes: [RegExp, () => Promise<Route>][] = [
   [/^\/api\/legatus\/changes\/run$/, async () => (await import("@/app/api/legatus/changes/run/route")).POST as Route],
   [/^\/api\/legatus\/changes\/(?<id>[^/]+)\/undo$/, async () => (await import("@/app/api/legatus/changes/[id]/undo/route")).POST as Route],
   [/^\/api\/conversation-host$/, async () => (await import("@/app/api/conversation-host/route")).POST as unknown as Route],
+  [/^\/api\/projects\/cloud-environments$/, async () => (await import("@/app/api/projects/cloud-environments/route")).POST as unknown as Route],
   [/^\/api\/spawn$/, async () => spawnRoute],
 ];
 export const requests: { path: string; status: number }[] = [];
@@ -119,6 +140,14 @@ const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, asyn
   return Response.json({ error: "not served by this fixture" }, { status: 404 });
 } });
 process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${viewer.port}`;
+
+/** The undo button on the operator's own page. */
+export async function operatorUndo(changeId: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { OPERATOR_COOKIE, soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const origin = process.env.LLV_VIEWER_CONTROL_URL!;
+  const answer = await fetch(`${origin}/api/legatus/changes/${changeId}/undo`, { method: "POST", headers: { origin, "content-type": "application/json", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` }, body: "{}" });
+  return { status: answer.status, body: await answer.json() as Record<string, unknown> };
+}
 
 export interface Rig { call(tool: string, args: McpToolArgs): Promise<McpToolResult & Record<string, unknown>>; receipts: McpReceiptStore }
 /** The MCP service as `caller` reaches it. Give two rigs one receipt file to stand for a restart. */

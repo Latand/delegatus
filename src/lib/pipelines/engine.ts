@@ -1,3 +1,4 @@
+import { plainEqual } from "@/lib/plainEqual";
 import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
@@ -177,7 +178,7 @@ import {
   MIN_STARTED_PIPELINE_STAGES,
 } from "./limits";
 import * as legacyReview from "./legacyReviewDefinition";
-import { laneMovedSince } from "./laneMovement";
+import { laneDismissalMark, laneMovedSince, type LaneDismissalMark } from "./laneMovement";
 import { pipelineRepoPreflightError, pipelineRepoPreflightStatus } from "./preflight";
 import { creationIssueLinks, titleNamedPreviousPullRequest } from "@/lib/forge/issueDelivery";
 import { loadPipelinesForTasks } from "./store";
@@ -22039,6 +22040,25 @@ export async function setPipelineDismissal(
     if (refused) return refused;
     persist();
     return { pipeline };
+  });
+}
+
+/** Puts back the exact dismissal from before one write, only while the lane
+    still carries the one that write left. Answers whether it did. */
+export async function restorePipelineDismissal(id: string, from: unknown, to: LaneDismissalMark | null, assertCurrent: (pipeline: Pipeline) => void): Promise<boolean> {
+  return withPipelineRecordMutation<boolean>(id, (pipeline, persist) => {
+    if (!pipeline) return false;
+    assertCurrent(pipeline);
+    const held = laneDismissalMark(pipeline);
+    if (plainEqual(held, to)) return true;
+    if (!plainEqual(held, from)) return false;
+    pipeline.dismissedAt = to?.dismissedAt ?? null;
+    if (to?.dismissedBy) pipeline.dismissedBy = to.dismissedBy;
+    else delete pipeline.dismissedBy;
+    if (to?.dismissedNote) pipeline.dismissedNote = to.dismissedNote;
+    else delete pipeline.dismissedNote;
+    persist();
+    return true;
   });
 }
 

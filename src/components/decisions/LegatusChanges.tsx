@@ -21,7 +21,8 @@ import { useDecisionOrigin } from "./decisionOrigin";
 const PAGE = 5;
 type Page = { changes: LegatusChangeView[]; next: string | null };
 const KIND: Record<LegatusChangeView["subject"]["kind"], MessageKey> = {
-  call: "legatusChanges.kind.call", task: "legatusChanges.kind.task", pipeline: "legatusChanges.kind.pipeline", agent: "legatusChanges.kind.agent", launch: "legatusChanges.kind.launch",
+  call: "legatusChanges.kind.call", task: "legatusChanges.kind.task", pipeline: "legatusChanges.kind.pipeline", agent: "legatusChanges.kind.agent",
+  attention: "legatusChanges.kind.attention", "task-link": "legatusChanges.kind.taskLink", archive: "legatusChanges.kind.archive", launch: "legatusChanges.kind.launch",
   setting: "legatusChanges.kind.setting", "seat-tick": "legatusChanges.kind.seatTick", roles: "legatusChanges.kind.roles", "worker-limit": "legatusChanges.kind.workerLimit",
   updates: "legatusChanges.kind.updates", "cloud-environment": "legatusChanges.kind.cloudEnvironment", "account-binding": "legatusChanges.kind.accountBinding",
   "account-selection": "legatusChanges.kind.accountSelection", account: "legatusChanges.kind.account", "account-policy": "legatusChanges.kind.accountPolicy", "reset-credit": "legatusChanges.kind.resetCredit",
@@ -49,7 +50,23 @@ const FIELD: Partial<Record<string, MessageKey>> = {
   mergeOnReview: "legatusChanges.field.mergeOnReview",
   name: "legatusChanges.field.name",
   archived: "legatusChanges.field.archived",
+  order: "legatusChanges.field.order",
+  task: "legatusChanges.field.text",
+  spec: "legatusChanges.field.spec",
+  repoDir: "legatusChanges.field.repoDir",
+  link: "legatusChanges.field.link",
+  locale: "legatusChanges.field.locale",
+  localeSource: "legatusChanges.field.localeSource",
+  timeZone: "legatusChanges.field.timeZone",
 };
+/** What a value says to a person: a mark is there or not, a link names its agent, a path is only counted. */
+function meant(change: LegatusChangeView, field: string, value: unknown): unknown {
+  const row = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  if (change.subject.kind === "attention") return !!row && !row.restoredAt;
+  if (change.subject.kind === "task-link" && field === "link") return row ? row.conversationId ?? row.path : null;
+  if (change.subject.kind === "archive") return Array.isArray(value) ? value.length : value;
+  return Array.isArray(value) && value.every(item => typeof item === "string") ? value.join(", ") : value;
+}
 const QUIET = "inline-flex h-6 shrink-0 items-center gap-1 rounded-control px-1 text-label font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-45 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:px-2";
 
 function shown(t: TFunction, value: unknown): string {
@@ -127,7 +144,8 @@ export function LegatusChanges({ touch = false, initial, clock = Date.now }: { t
         {page.changes.map(change => {
           const fields = [...new Set([...Object.keys(change.before ?? {}), ...Object.keys(change.after ?? {})])];
           const name = subjectName(change), details = open === change.id, detailsId = `legatus-change-${change.id}`;
-          const where = change.project ? origin?.projectName(change.project) ?? change.project : t("legatusChanges.installation");
+          const where = change.projects.map(project => origin?.projectName(project) ?? project).join(", ") || t("legatusChanges.installation");
+          const label = (field: string) => change.subject.kind === "attention" ? t(field.startsWith("escalation:") ? "legatusChanges.field.escalated" : "legatusChanges.field.dismissed") : FIELD[field] ? t(FIELD[field]) : field;
           const state = change.undoneAt ? t("legatusChanges.undone", { time: answeredWhen(change.undoneAt, locale, clock()) })
             : change.phase === "refused" ? t("legatusChanges.refused") : change.phase === "unknown" ? t("legatusChanges.unknown") : change.phase === "admitted" ? t("legatusChanges.running") : null;
           return (
@@ -153,8 +171,8 @@ export function LegatusChanges({ touch = false, initial, clock = Date.now }: { t
                 <dl id={detailsId} className="m-0 flex flex-col gap-1 text-ui">
                   {fields.map(field => (
                     <div key={field} className="[overflow-wrap:anywhere]">
-                      <dt className="inline text-muted">{FIELD[field] ? t(FIELD[field]) : field}: </dt>
-                      <dd className="m-0 inline text-primary"><s className="text-muted">{shown(t, change.before?.[field])}</s> → {shown(t, change.after?.[field])}</dd>
+                      <dt className="inline text-muted">{label(field)}: </dt>
+                      <dd className="m-0 inline text-primary"><s className="text-muted">{shown(t, meant(change, field, change.before?.[field]))}</s> → {shown(t, meant(change, field, change.after?.[field]))}</dd>
                     </div>
                   ))}
                 </dl>

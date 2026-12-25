@@ -90,18 +90,18 @@ export async function legatusChangesTool(args: McpToolArgs, control: ViewerContr
   const execution = currentLegatusExecution()!;
   // A Legatus that acts for one member reads and undoes only what was done under that binding.
   const { workspace } = execution.designation, bound = workspace !== WHOLE_INSTALLATION;
-  const reached = (project: string | null) => {
-    if (!bound || !project) return true;
-    try { execution.assert(project); return true; } catch { execution.assert(); return false; }
+  const reached = (projects: readonly string[]) => {
+    if (!bound) return true;
+    try { for (const project of projects) execution.assert(project); return true; } catch { execution.assert(); return false; }
   };
   if (args.action !== "undo") {
     const page = listLegatusChanges({ limit: typeof args.limit === "number" ? args.limit : 10, after: typeof args.cursor === "string" ? args.cursor : undefined,
       project: typeof args.project === "string" ? args.project : undefined, ...(bound ? { workspace } : {}) });
-    return { changes: page.changes.filter(change => reached(change.project)).map(legatusChangeView), nextCursor: page.next };
+    return { changes: page.changes.filter(change => reached(change.projects)).map(legatusChangeView), nextCursor: page.next };
   }
   const changeId = id(args, "changeId"), change = readLegatusChange(changeId);
   if (!change || bound && change.designation.workspace !== workspace) throw new McpToolRefusal("No such change. Nothing was done.", { code: "not_found", retryable: false });
-  if (change.project) execution.assert(change.project);
+  for (const project of change.projects) execution.assert(project);
   const undone = () => execution.change?.note({ subject: change.subject, project: change.project, before: change.after, after: change.before });
   // A repeat after a lost answer finds its own undo done.
   if (change.undone?.at && change.undone.by.kind === "legatus" && change.undone.by.conversationId === execution.designation.conversationId) {

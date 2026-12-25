@@ -24,9 +24,9 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { callOnLegatusAuthority, recordLegatusCall } from "./legatusManagement";
+import { callOnLegatusAuthority, recordLegatusCall, type LegatusTargetOf } from "./legatusManagement";
 import { McpToolRefusal, retainResponseAuthority, type McpToolArgs, type McpToolBindings, type McpToolCallContext, type McpToolResult, type McpToolService } from "./server";
-import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
+import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, resolveOrchestratorToolProject, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { SHOW_VISUAL } from "@/lib/visual/tool";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
@@ -95,9 +95,9 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity: () => string, legatusTargetOf: LegatusTargetOf): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
-    return recordLegatusCall(name, args[0], () => { assertWorkspaceMcpCall(); return binding(...args); });
+    return recordLegatusCall(name, args[0], () => { assertWorkspaceMcpCall(); return binding(...args); }, legatusTargetOf);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }
 
@@ -141,7 +141,8 @@ export function withWorkspaceMcpFence(
       }
       return runWithNativeCallProof(nativeCallerProof, tool, args, () => this.callTool(tool, args, context));
     }
-    return callOnLegatusAuthority(tool, input, context, legatusCaller, (args, scope) => fencedCall(tool, args, scope), lookupOf());
+    return callOnLegatusAuthority(tool, input, context, legatusCaller, (args, scope) => fencedCall(tool, args, scope),
+      named => runWithMcpCallerResolution(() => resolveOrchestratorToolProject(named, dependencies, false)), lookupOf());
   } };
   async function fencedCall(tool: string, input: McpToolArgs, context: McpToolCallContext | undefined): Promise<McpToolResult> {
     const refuse = (check: string, retryable = false) => ({ ok: false as const, toolName: tool, clientRequestId: typeof input.clientRequestId === "string" ? input.clientRequestId : null,

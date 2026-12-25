@@ -5,6 +5,8 @@ import { inactiveAccountIds } from "@/lib/accounts/inactiveAccounts";
 import { accountProjectBindings } from "@/lib/accounts/projectBindings";
 import { loadSpawnNestingPolicy } from "@/lib/agent/nestingPolicy";
 import { agentRegistry } from "@/lib/agent/registry";
+import { readAttentionMarks } from "@/lib/attention/marks";
+import { boardFor } from "@/lib/board/store";
 import { statePath } from "@/lib/configDir";
 import { sharedMemoryEnabled } from "@/lib/memory/settings";
 import { readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
@@ -22,6 +24,7 @@ import { projectRoleRows } from "@/lib/roles/projectRows";
 import { loadRoleDefinitions, sameConfig } from "@/lib/roles/store";
 import type { RoleConfig, RoleVariantId } from "@/lib/roles/types";
 import { readAuto } from "@/lib/selfUpdate/auto";
+import { taskLinkRow } from "@/lib/tasks/commands";
 import { taskRevision } from "@/lib/tasks/revision";
 import { taskSelectionSource } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -53,7 +56,14 @@ export type LegatusSubject =
   | { kind: "call" }
   | { kind: "task"; id: string }
   | { kind: "pipeline"; id: string }
+  /** An agent's conversation, by id; by its transcript when no record names it. */
   | { kind: "agent"; id: string }
+  /** The marks one "needs you" dismissal writes (`@/lib/attention/marks`). */
+  | { kind: "attention"; keys: string[] }
+  /** The row that hands a card to a pipeline's agent. */
+  | { kind: "task-link"; taskId: string; path: string | null; conversationId: string | null }
+  /** Conversations on their projects' boards, by every path that shows them. */
+  | { kind: "archive"; conversations: { project: string; conversationId: string | null; paths: string[] }[] }
   | { kind: "launch"; id: string }
   | { kind: "setting"; area: LegatusSettingArea; project?: string }
   | { kind: "seat-tick"; project: string }
@@ -68,6 +78,8 @@ export type LegatusSubject =
   | { kind: "reset-credit"; accountId: string };
 
 export type LegatusState = Record<string, unknown>;
+/** The step that puts an earlier record back; only a running undo reaches it (`src/app/api/legatus/changes/restore.ts`). */
+export const LEGATUS_RESTORE = "legatus-change-record";
 /** One request to a Delegatus writer, as its own control sends it. */
 export interface LegatusStep { route: string; method: "PUT" | "PATCH" | "POST" | "DELETE"; params?: Record<string, string>; body?: Record<string, unknown> }
 
@@ -82,9 +94,10 @@ export function taskState(task: BoardTask): LegatusState {
     !["id", "revision", "updatedAt", "createdAt", "statusBy", "doneAdmissions", "prototypeReviews", "dueHistory", "assignments"].includes(key)));
 }
 
-/** A lane's own state, its cards, and each stage's edges and runtime under `stage:<id>`. */
+/** A lane's own state, its text, its cards, its stage order, and each stage's edges and runtime under `stage:<id>`. */
 function pipelineState(lane: Pipeline): LegatusState {
-  return { state: lane.state, dismissed: !!lane.dismissedAt, tasks: [...lane.taskIds ?? []].sort(),
+  return { state: lane.state, dismissed: !!lane.dismissedAt, task: lane.task, spec: lane.spec ?? null, repoDir: lane.repoDir,
+    tasks: [...lane.taskIds ?? []].sort(), order: lane.stages.map(stage => stage.id),
     ...Object.fromEntries(lane.stages.map(stage => [`stage:${stage.id}`, {
       next: stage.next ?? null, onFail: stage.onFail ?? null, role: stage.role ?? null, account: stage.account ?? null, prompt: stage.prompt ?? null,
       access: stage.effectiveRole.access, engine: stage.effectiveRole.engine, model: stage.effectiveRole.model ?? null, effort: stage.effectiveRole.effort ?? null,
@@ -94,9 +107,12 @@ function pipelineState(lane: Pipeline): LegatusState {
 /** A lane edit undone by the lane's own actions, each only where it has an exact opposite. */
 function pipelineUndo(change: LegatusUndoable, id: string): LegatusStep[] {
   const send = (body: Record<string, unknown>): LegatusStep => ({ route: "/api/pipelines/[id]", method: "PATCH", params: { id }, body });
-  return restorableFields(change).flatMap(key => {
+  const fields = restorableFields(change);
+  // The draft's text is one edit; an absent spec is an empty one to its writer.
+  if (change.action === "update-draft") return [send({ action: "update-draft", ...Object.fromEntries(fields.map(key => [key, change.before![key] ?? ""])) })];
+  return fields.flatMap(key => {
     const before = change.before![key], after = change.after?.[key];
-    if (key === "dismissed") return [send({ action: before ? "dismiss" : "undismiss" })];
+    if (key === "order") return [send({ action: "reorder-stage", stageIds: before })];
     if (key === "state") return [send({ action: change.action === "pause" ? "resume" : "pause" })];
     if (key === "tasks") {
       const [was, is] = [before, after] as [string[], string[]];
@@ -127,7 +143,7 @@ function settingState(area: LegatusSettingArea, project = ""): LegatusState {
   switch (area) {
     case "installation": {
       const settings = readOperatorSettings();
-      return { locale: settings.locale?.value ?? null, timeZone: settings.timeZone?.value ?? null,
+      return { locale: settings.locale?.value ?? null, localeSource: settings.locale?.source ?? null, timeZone: settings.timeZone?.value ?? null,
         commitAttribution: settings.commitAttribution?.value ?? true, diskCleaner: settings.diskCleaner?.value ?? true };
     }
     case "project": {
@@ -167,6 +183,15 @@ export function readLegatusSubject(subject: LegatusSubject): LegatusState | null
       return lane ? pipelineState(lane) : null;
     }
     case "setting": return settingState(subject.area, subject.project);
+    case "attention": return readAttentionMarks(subject.keys);
+    case "task-link": {
+      const task = taskSelectionSource()?.read(subject.taskId);
+      return task ? { link: taskLinkRow(task, subject), status: task.status } : null;
+    }
+    case "archive": return { archived: subject.conversations.flatMap(({ project, paths }) => {
+      const hidden = new Set(boardFor(project).prefs.hidden);
+      return paths.filter(path => hidden.has(path));
+    }).sort() };
     case "seat-tick": return seatTickState(subject.project);
     case "roles": return roleState(subject.project);
     case "updates": return { enabled: readAuto(statePath("self-update", "auto.json")).enabled };
@@ -197,14 +222,16 @@ export function changedState(before: LegatusState | null, after: LegatusState | 
   return { before: pick(before), after: pick(after) };
 }
 
-export interface LegatusUndoable { tool: string; action: string | null; subject: LegatusSubject; before: LegatusState | null; after: LegatusState | null; reason?: string }
+export interface LegatusUndoable { id?: string; tool: string; action: string | null; subject: LegatusSubject; before: LegatusState | null; after: LegatusState | null; reason?: string }
 
 /** Whether the change still stands, field by field, so an undo never overwrites a later choice. */
 export function changeStillStands(change: LegatusUndoable, now = readLegatusSubject(change.subject)): boolean {
   // A created lane runs on; only one that already ended has nothing left to close.
   if (change.before === null && change.subject.kind === "pipeline") return now !== null && !["completed", "closed"].includes(String(now.state));
   if (change.before === null) return now !== null && Object.entries(change.after ?? {}).every(([key, value]) => JSON.stringify(now[key] ?? null) === JSON.stringify(value ?? null));
-  return restorableFields(change).every(key => JSON.stringify(now?.[key] ?? null) === JSON.stringify(change.after?.[key] ?? null));
+  const same = (value: unknown, key: string) => JSON.stringify(now?.[key] ?? null) === JSON.stringify(value ?? null);
+  // The marks sit in several stores, so an undo that died between them left some already back.
+  return restorableFields(change).every(key => same(change.after?.[key], key) || change.subject.kind === "attention" && same(change.before![key], key));
 }
 
 /** Whether the value from before the change is already back. */
@@ -219,12 +246,17 @@ export function restorableFields(change: LegatusUndoable): string[] {
   switch (change.subject.kind) {
     case "task": return keys.filter(key => (TASK_FIELDS as readonly string[]).includes(key));
     case "seat-tick": return keys.filter(key => ["enabled", "wakeIntervalMinutes"].includes(key));
-    case "pipeline": return keys.filter(key => key === "dismissed" ? ["dismiss", "undismiss"].includes(change.action ?? "")
+    case "pipeline": return keys.filter(key => key === "dismissed" ? false
       : key === "state" ? ["pause", "resume"].includes(change.action ?? "")
       : key === "tasks" ? ["link-task", "unlink-task"].includes(change.action ?? "")
+      : key === "order" ? change.action === "reorder-stage"
+      // Another repository also drops the pinned base, which no edit of the draft puts back.
+      : key === "task" || key === "spec" ? change.action === "update-draft"
+      : key === "repoDir" ? false
       // A stage taken out of the plan has no opposite action that keeps its place.
       : ["set-edge", "override-stage", "add-stage"].includes(change.action ?? "") && change.after?.[key] != null);
-    case "setting": return keys.filter(key => change.before![key] !== null || key === "name" || key === "agentMemoryMaxBytes");
+    case "setting": return keys.filter(key => change.before![key] !== null || ["name", "agentMemoryMaxBytes", "locale", "localeSource", "timeZone"].includes(key));
+    case "attention": case "task-link": case "archive":
     case "roles": case "worker-limit": case "updates": case "cloud-environment": case "account-binding": case "account-selection": case "account": case "account-policy":
       return keys;
     default: return [];
@@ -250,6 +282,8 @@ export function legatusUndoSteps(change: LegatusUndoable, undoId: string): Legat
   if (!fields.length) return null;
   const values = Object.fromEntries(fields.map(key => [key, before[key] ?? null]));
   switch (subject.kind) {
+    // The earlier record itself goes back; no request of a control can say when and by whom.
+    case "attention": case "task-link": case "archive": return change.id ? [{ route: LEGATUS_RESTORE, method: "POST", params: { id: change.id } }] : null;
     case "task": {
       const task = taskSelectionSource()?.read(subject.id);
       if (!task) return null;
@@ -261,6 +295,13 @@ export function legatusUndoSteps(change: LegatusUndoable, undoId: string): Legat
     case "pipeline": return pipelineUndo(change, subject.id);
     case "setting": {
       const { route, method } = LEGATUS_SETTING_AREAS[subject.area];
+      if (subject.area === "installation" && ("locale" in values || "localeSource" in values)) {
+        const { localeSource: _source, ...rest } = values;
+        // The language returns with how it was set: chosen, only detected, or not at all.
+        const locale = "locale" in values ? values.locale : readOperatorSettings().locale?.value ?? null;
+        const source = "localeSource" in values ? values.localeSource : readOperatorSettings().locale?.source;
+        return [{ route, method, body: { ...rest, locale, ...(locale !== null && source ? { source } : {}), restore: true } }];
+      }
       const body = { ...values, ...(subject.project ? { project: subject.project } : {}),
         // A voice belongs to its backend, and the writer takes the pair.
         ...(subject.area === "speech" ? { backend: values.backend ?? readLegatusSubject(subject)?.backend } : {}) };

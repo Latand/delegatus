@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 
 /*
  * The standing management grant of the current Legatus seat
@@ -15,6 +16,8 @@ export const LEGATUS_CHANGE_HEADER = "x-delegatus-legatus-change";
 export class LegatusRefusal extends Error {
   constructor(message: string, readonly code: "legatus_authority_ended" | "legatus_reach" | "legatus_request_conflict" = "legatus_authority_ended") { super(message); }
 }
+
+export const LEGATUS_REACH = "That project is outside Legatus's reach on this installation. Nothing was done.";
 
 /** What a grant was admitted for. Any difference later ends it. */
 export interface LegatusDesignation {
@@ -59,3 +62,8 @@ export function withLegatusExecution<T>(grant: LegatusExecution, action: () => T
 export function outsideLegatusExecution<T>(action: () => T): T { return execution.exit(action); }
 /** The last check before an effect outside the stores: a provider call, a running agent. */
 export const assertLegatusEffect = (): void => currentLegatusExecution()?.assert();
+/** Legatus as the author of what its grant writes, or null when the caller acts for itself. */
+export function legatusActor(): Extract<PauseResumeActor, { kind: "agent" }> | null {
+  const conversationId = currentLegatusExecution()?.designation.conversationId;
+  return conversationId ? { kind: "agent", role: "legatus", conversationId } : null;
+}

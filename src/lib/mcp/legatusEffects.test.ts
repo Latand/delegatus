@@ -1,9 +1,8 @@
-import { EventEmitter } from "node:events";
-import fs from "node:fs";
 import path from "node:path";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { ownFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
 import * as fixture from "./legatusAuthority.fixture";
+import type { Loss } from "./legatusProvider.fixture";
 
 /*
  * What a Legatus call sets off outside the stores happens once, or not at all:
@@ -21,10 +20,11 @@ const { reconcileLegatusChanges } = await import("@/lib/orchestrator/legatusReco
 const { pendingSeatAgenda } = await import("@/lib/monitor/seatAgenda");
 const { applyConversationAction } = await import("@/lib/conversation/actions");
 const { setConversationHostDependenciesForTests } = await import("@/app/api/conversation-host/dependencies");
-const { createManagedCodexAccount, listCodexAccounts, setCodexAccountSpendCredits } = await import("@/lib/accounts/codex");
-const { CodexAppServerClient } = await import("@/lib/accounts/codexAppServer");
-const { ManagedCodexRuntime, setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
+const { listCodexAccounts, setCodexAccountSpendCredits } = await import("@/lib/accounts/codex");
+const { setManagedCodexRuntimeForTests } = await import("@/lib/accounts/codexRuntime");
 const { readResetCreditJournal } = await import("@/lib/accounts/resetCreditJournal");
+const { resetJournalCollectionsForTests } = await import("@/lib/state/journalCollection");
+const { consumed, provider, providerAccount } = await import("./legatusProvider.fixture");
 
 const reason = "The operator asked for it to be done today.";
 const changesOf = (tool: string) => listLegatusChanges({ limit: 50 }).changes.filter(change => change.tool === tool);
@@ -40,8 +40,17 @@ afterAll(async () => {
   await fixture.closeFixture();
 });
 
+const CRASH = 23;
+/** Runs one attempt in a process of its own over the same state, and expects it to die on the way. */
+async function crash(script: string, ...args: string[]): Promise<void> {
+  const child = ownFixtureChild(Bun.spawn([process.execPath, "--eval", script, ...args], {
+    cwd: path.resolve(import.meta.dir, "../../.."), env: { ...process.env, LEGATUS_FIXTURE_SANDBOX: sandbox }, stdout: "pipe", stderr: "pipe",
+  }));
+  const [exit, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  if (exit !== CRASH) throw new Error(`the first attempt ended with ${exit}: ${output}\n${errors.slice(-2_000)}`);
+}
+
 describe("a helper launch interrupted between its records", () => {
-  const CRASH = 23;
   const script = `
     const { LEGATUS, launching, rig, wire } = await import(${JSON.stringify(path.join(import.meta.dir, "legatusAuthority.fixture.ts"))});
     const [cut, args] = process.argv.slice(1), crash = () => process.exit(${CRASH});
@@ -51,13 +60,7 @@ describe("a helper launch interrupted between its records", () => {
     console.log(JSON.stringify(await rig(LEGATUS, "launch-receipts.sqlite").call("spawn_agent", JSON.parse(args))));
     process.exit(0);
   `;
-  async function crashed(cut: string, args: Record<string, unknown>): Promise<void> {
-    const child = ownFixtureChild(Bun.spawn([process.execPath, "--eval", script, cut, JSON.stringify(args)], {
-      cwd: path.resolve(import.meta.dir, "../../.."), env: { ...process.env, LEGATUS_FIXTURE_SANDBOX: sandbox }, stdout: "pipe", stderr: "pipe",
-    }));
-    const [exit, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    if (exit !== CRASH) throw new Error(`the first attempt ended with ${exit}: ${output}\n${errors.slice(-2_000)}`);
-  }
+  const crashed = (cut: string, args: Record<string, unknown>) => crash(script, cut, JSON.stringify(args));
   const helper = (clientRequestId: string) => ({ clientRequestId, cwd: seatedProjectDir, engine: "claude", model: defaultModelFor("claude"), role: "builder", title: "Tidy the imports", managementReason: reason, prompt: "Tidy the imports in the parser module." });
   const later = () => Date.now() + 16 * 60_000;
 
@@ -149,48 +152,19 @@ describe("a grant that ends between admission and an agent's control", () => {
 });
 
 describe("one provider effect per request", () => {
-  const RESET_AT = Math.floor(Date.now() / 1000) + 5 * 86_400;
-  /** A provider that holds one reset and counts what it is asked for. */
-  class Provider extends EventEmitter {
-    readonly consumed: string[] = [];
-    readonly stdin = { write: (line: string) => { this.answer(JSON.parse(line)); return true; }, end: () => undefined };
-    readonly stdout = { on: (_event: string, listener: (chunk: string) => void) => this.on("stdout", listener) };
-    readonly stderr = { on: () => this };
-    kill(): boolean { return true; }
-    private answer({ id, method, params }: { id?: number; method?: string; params?: { idempotencyKey?: string } }): void {
-      if (id === undefined) return;
-      const spent = this.consumed.length > 0;
-      if (method === "account/rateLimitResetCredit/consume") this.consumed.push(params!.idempotencyKey!);
-      const result = method === "account/read" ? { account: { type: "chatgpt", planType: "pro" }, requiresOpenaiAuth: false }
-        : method === "account/rateLimits/read" ? { rateLimits: { primary: { usedPercent: spent ? 0 : 100, windowDurationMins: 10_080, resetsAt: RESET_AT }, secondary: null, planType: "pro" },
-          rateLimitResetCredits: { availableCount: spent ? 0 : 1, credits: spent ? [] : [{ id: "credit-a", resetType: "codexRateLimits", status: "available", grantedAt: RESET_AT - 10 * 86_400, expiresAt: RESET_AT, title: "Reset", description: null }] } }
-          : method === "account/rateLimitResetCredit/consume" ? { outcome: "reset" } : {};
-      this.emit("stdout", `${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
-    }
-  }
-  function provider(): Provider {
-    const child = new Provider();
-    setManagedCodexRuntimeForTests(new ManagedCodexRuntime({ startClient: async home =>
-      CodexAppServerClient.start({ launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1", home, spawn: () => child as never }) }));
-    return child;
-  }
-  function account(label: string): string {
-    const created = createManagedCodexAccount(label);
-    fs.writeFileSync(path.join(created.home, "auth.json"), "{}", { mode: 0o600 });
-    return created.id;
-  }
   const spends = (id: string) => listCodexAccounts().find(row => row.id === id)!.spendCredits === true;
   const act = (clientRequestId: string, args: Record<string, unknown>) => ({ clientRequestId, engine: "codex", managementReason: reason, ...args });
   const loseAnswer = () => { wire.after = () => { delete wire.after; return new Response("", { status: 502 }); }; };
 
   test.each([["answered", () => {}], ["lost", loseAnswer]] as const)("a limit reset whose answer is %s redeems one credit over its repeats", async (name, arrange) => {
-    const asked = provider(), accountId = account(`Reset ${name}`), other = account(`Other ${name}`), legatus = rig(), args = act(key(), { action: "reset-limit", accountId });
+    const accountId = providerAccount(`Reset ${name}`), other = providerAccount(`Other ${name}`), legatus = rig(), args = act(key(), { action: "reset-limit", accountId });
+    provider(name, { held: 1 });
     arrange();
     const first = await legatus.call("manage_accounts", args);
     expect(first.ok).toBe(name === "answered");
     expect(await legatus.call("manage_accounts", args)).toMatchObject({ ok: true });
     const [change] = changesOf("manage_accounts");
-    expect(asked.consumed).toEqual([change!.id]);
+    expect(consumed(name)).toEqual([change!.id]);
     expect(change).toMatchObject({ phase: "accepted", action: "reset-limit", reason, subject: { kind: "reset-credit", accountId }, designation: { conversationId: LEGATUS } });
     expect(readResetCreditJournal().filter(entry => entry.accountId === accountId)).toMatchObject([{ idempotencyKey: change!.id, outcome: "reset", actor: { kind: "agent", conversationId: LEGATUS } }]);
     // A redeemed credit cannot be given back, and the record says so.
@@ -200,21 +174,79 @@ describe("one provider effect per request", () => {
     legatusSwitch(false);
     expect(await legatus.call("manage_accounts", args)).toMatchObject({ ok: false, code: "legatus_authority_ended" });
     expect(await legatus.call("manage_accounts", act(key(), { action: "reset-limit", accountId: other }))).toMatchObject({ ok: false, code: "legatus_authority_ended" });
-    expect(asked.consumed).toHaveLength(1);
+    expect(consumed(name)).toHaveLength(1);
+  });
+
+  const outcomes = async (name: string, held: number, loss: Loss, spends = true) => {
+    const accountId = providerAccount(name), args = act(key(), { action: "reset-limit", accountId });
+    provider(name, { held, loss, spends });
+    const first = await rig(LEGATUS, "reset-receipts.sqlite").call("manage_accounts", args), after = changesOf("manage_accounts")[0]!;
+    // The Viewer restarted: nothing it held in memory is left, and the provider answers again.
+    resetJournalCollectionsForTests();
+    provider(name, { held, spends });
+    const repeat = await rig(LEGATUS, "reset-receipts.sqlite").call("manage_accounts", args), again = await rig(LEGATUS, "reset-receipts.sqlite").call("manage_accounts", args);
+    return { first, after, repeat, again, change: changesOf("manage_accounts")[0]!, entries: readResetCreditJournal().filter(entry => entry.accountId === accountId) };
+  };
+
+  describe.each([1, 2])("a reset whose provider answer is lost, with %i held", held => {
+    test.each(["malformed", "never comes"] as const)("%s: the repeat after a restart reads the account's credits and asks for nothing", async loss => {
+      const name = `${loss} ${held}`, seen = await outcomes(name, held, loss);
+      expect(seen.first.ok).toBe(false);
+      expect(seen.after).toMatchObject({ phase: "unknown", action: "reset-limit" });
+      expect(seen.repeat).toMatchObject({ ok: true });
+      expect(seen.again).toMatchObject({ ok: true });
+      expect(consumed(name)).toEqual([seen.change.id]);
+      expect(seen.change).toMatchObject({ phase: "accepted" });
+      expect(seen.entries[0]).toMatchObject({ outcome: "reset", idempotencyKey: seen.change.id, before: { availableCount: held }, after: { availableCount: held - 1 } });
+    });
+
+    test("credits that prove nothing leave it unknown, never refused and never asked for again", async () => {
+      const name = `unspent ${held}`, seen = await outcomes(name, held, "malformed", false);
+      for (const answer of [seen.first, seen.repeat, seen.again]) expect(answer.ok).toBe(false);
+      expect(consumed(name)).toEqual([seen.change.id]);
+      expect(seen.change).toMatchObject({ phase: "unknown" });
+    });
+
+    test("a reading that fails after the answer changes nothing about it", async () => {
+      const name = `unread ${held}`, seen = await outcomes(name, held, "the reading after it");
+      for (const answer of [seen.first, seen.repeat, seen.again]) expect(answer).toMatchObject({ ok: true });
+      expect(consumed(name)).toEqual([seen.change.id]);
+      expect(seen.change).toMatchObject({ phase: "accepted" });
+      expect(seen.entries).toMatchObject([{ outcome: "reset", after: null }]);
+    });
+
+    test("a process that dies as the provider spends it: the next one asks for nothing", async () => {
+      const name = `died ${held}`, accountId = providerAccount(name), args = act(key(), { action: "reset-limit", accountId });
+      await crash(`
+        const { LEGATUS, rig } = await import(${JSON.stringify(path.join(import.meta.dir, "legatusAuthority.fixture.ts"))});
+        const { provider } = await import(${JSON.stringify(path.join(import.meta.dir, "legatusProvider.fixture.ts"))});
+        const [name, held, args] = process.argv.slice(1);
+        provider(name, { held: Number(held), loss: "the process", exit: ${CRASH} });
+        console.log(JSON.stringify(await rig(LEGATUS, "reset-receipts.sqlite").call("manage_accounts", JSON.parse(args))));
+        process.exit(0);
+      `, name, String(held), JSON.stringify(args));
+      expect(changesOf("manage_accounts")[0]).toMatchObject({ phase: "admitted", subject: { kind: "reset-credit", accountId } });
+      provider(name, { held });
+      expect(await rig(LEGATUS, "reset-receipts.sqlite").call("manage_accounts", args)).toMatchObject({ ok: true });
+      const change = changesOf("manage_accounts")[0]!;
+      expect(change).toMatchObject({ phase: "accepted" });
+      expect(consumed(name)).toEqual([change.id]);
+    }, 60_000);
   });
 
   test("a grant that ends on the way to the provider redeems nothing", async () => {
-    const asked = provider(), accountId = account("Never asked"), legatus = rig(), args = act(key(), { action: "reset-limit", accountId });
+    const accountId = providerAccount("Never asked"), legatus = rig(), args = act(key(), { action: "reset-limit", accountId });
+    provider("never asked", { held: 1 });
     wire.before = () => legatusSwitch(false);
     expect(await legatus.call("manage_accounts", args)).toMatchObject({ ok: false, code: "legatus_authority_ended" });
     delete wire.before;
     expect(await legatus.call("manage_accounts", args)).toMatchObject({ ok: false, code: "legatus_authority_ended" });
-    expect(asked.consumed).toEqual([]);
+    expect(consumed("never asked")).toEqual([]);
     expect(changesOf("manage_accounts")[0]).toMatchObject({ phase: "refused", subject: { kind: "reset-credit", accountId } });
   });
 
   test("a paid-spending choice whose answer is lost is made once: its repeat never undoes what the operator set since", async () => {
-    const accountId = account("Spending"), other = account("Other spending"), legatus = rig(), args = act(key(), { action: "spend-credits", accountId, enabled: true });
+    const accountId = providerAccount("Spending"), other = providerAccount("Other spending"), legatus = rig(), args = act(key(), { action: "spend-credits", accountId, enabled: true });
     loseAnswer();
     expect(await legatus.call("manage_accounts", args)).toMatchObject({ ok: false });
     expect(spends(accountId)).toBe(true);

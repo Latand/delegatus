@@ -10,8 +10,12 @@ import {
   appendResetCreditJournal,
   checkpointResetCreditJournalRollbackMirrorForDemotion,
   importLegacyResetCreditJournal,
+  openResetCreditAttempt,
+  readResetCreditAttempt,
   readResetCreditJournal,
   RESET_CREDIT_RETENTION,
+  resetCreditAttemptSpent,
+  withdrawResetCreditAttempt,
   type ResetCreditJournalEntry,
 } from "./resetCreditJournal";
 
@@ -102,4 +106,44 @@ test("the rollback mirror is the ledger file, and entries an older release appen
   expect(readResetCreditJournal().map((row) => [row.idempotencyKey, row.outcome])).toEqual([
     ["attempt-3", "consume_failed"], ["attempt-2", "reset"], ["attempt-1", "reset"],
   ]);
+});
+
+const attempt = (key: string, over: { availableCount?: number | null; expiries?: number[]; at?: string } = {}) => ({
+  at: over.at ?? "2026-11-02T10:00:00.000Z", accountId: "account-1", idempotencyKey: key,
+  before: { availableCount: over.availableCount === undefined ? 2 : over.availableCount, window: null }, expiries: over.expiries ?? null,
+});
+
+test("a key is opened once until its request is taken back or answered without a reset, across a restart", async () => {
+  await openResetCreditAttempt(attempt("key-a"));
+  resetJournalCollectionsForTests();
+  expect(readResetCreditAttempt("account-1", "key-a")).toMatchObject({ outcome: null, before: { availableCount: 2 } });
+  await expect(openResetCreditAttempt(attempt("key-a"))).rejects.toThrow("already asked for");
+  await withdrawResetCreditAttempt("account-1", "key-a");
+  expect(readResetCreditAttempt("account-1", "key-a")).toBeNull();
+  await openResetCreditAttempt(attempt("key-a"));
+
+  // A failure settles nothing; an answer does, in the entry's own write.
+  await appendResetCreditJournal({ ...entry(1, "consume_failed"), idempotencyKey: "key-a" });
+  expect(readResetCreditAttempt("account-1", "key-a")).toMatchObject({ outcome: null });
+  await appendResetCreditJournal({ ...entry(1, "nothingToReset"), idempotencyKey: "key-a" });
+  expect(readResetCreditAttempt("account-1", "key-a")).toMatchObject({ outcome: "nothingToReset" });
+  await openResetCreditAttempt(attempt("key-a"));
+  await appendResetCreditJournal({ ...entry(1), idempotencyKey: "key-a" });
+  await expect(openResetCreditAttempt(attempt("key-a"))).rejects.toThrow("already asked for");
+  // The entries are read as before: no attempt shows among them.
+  expect(readResetCreditJournal()).toHaveLength(3);
+});
+
+test("credits prove a reset only once lapsed ones and other requests are taken out", async () => {
+  const at = Date.parse("2026-11-03T00:00:00.000Z"), holds = (availableCount: number) => ({ availableCount, credits: null });
+  const plain = { ...attempt("key-a"), outcome: null };
+  expect(resetCreditAttemptSpent(plain, holds(1), at)).toBe(true);
+  expect(resetCreditAttemptSpent(plain, holds(2), at)).toBe(false);
+  expect(resetCreditAttemptSpent(plain, null, at)).toBe(false);
+  expect(resetCreditAttemptSpent({ ...attempt("key-a", { availableCount: null }), outcome: null }, holds(0), at)).toBe(false);
+  expect(resetCreditAttemptSpent({ ...attempt("key-a", { expiries: [at / 1_000 - 60, at / 1_000 + 60] }), outcome: null }, holds(1), at)).toBe(false);
+
+  await openResetCreditAttempt(attempt("key-b", { at: "2026-11-02T11:00:00.000Z" }));
+  expect(resetCreditAttemptSpent(plain, holds(1), at)).toBe(false);
+  expect(resetCreditAttemptSpent(plain, holds(0), at)).toBe(true);
 });

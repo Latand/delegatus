@@ -16,6 +16,7 @@ import { mutateTasks } from "@/lib/tasks/store";
 import { readMutationTask } from "@/lib/tasks/mutationView";
 import type { BoardTask } from "@/lib/tasks/types";
 import { OPERATOR_PAUSE_RESUME_ACTOR } from "@/lib/pauseResumeActor";
+import { legatusActor } from "@/lib/orchestrator/legatusExecution";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 import { taskForResponse } from "@/lib/prototypeReview/read";
@@ -65,12 +66,14 @@ async function workspacePATCH(
   const scope = requestWorkspaceScope(req);
   const visibleLanes = () => filterWorkspaceRows(scope, loadPipelines());
   const before: { status: string | null } = { status: null };
+  // An undo by Legatus comes through the operator's own control, under its own name.
+  const legatus = legatusActor();
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(req, readMutationTask(tasks, id)?.project);
     before.status = readMutationTask(tasks, id)?.status ?? null;
     /* The dashboard is the operator; a group hide is refused for the task
        holding the project's orchestrator seat. */
-    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true });
+    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: legatus ?? OPERATOR_PAUSE_RESUME_ACTOR, ...(legatus?.conversationId ? { conversationId: legatus.conversationId } : {}), seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true });
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
   /* The refusal's code and field travel with it, as they do over MCP, so a
