@@ -1,3 +1,6 @@
+import type { AnswerDispatch } from "./engineHost";
+import { codexRequestDigest } from "./codexRequestReceipt";
+import { acpAnswerBinding } from "./answerBinding";
 import type { Database } from "bun:sqlite";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import crypto from "node:crypto";
@@ -60,7 +63,7 @@ import type {
   RuntimeEvent,
   SessionMaterializationEvidence,
 } from "./engineHost";
-import { normalizeQueueEntry, StructuredHostAdoptionCleanupError } from "./engineHost";
+import { normalizeQueueEntry, StructuredAnswerError, StructuredHostAdoptionCleanupError } from "./engineHost";
 import {
   FileRuntimeEventStore,
   nextRuntimeEventSequence,
@@ -1019,7 +1022,7 @@ export class AntigravityAcpHost implements EngineHost {
   }
 
   private readonly pending = new Map<number, PendingRequest>();
-  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject }>();
+  private readonly attentions = new Map<string, { rpcId: number | string; request: JsonObject; requestBinding: string }>();
   private readonly cancelledTurns = new Set<string>();
   private readonly failedInterrupts = new Map<string, number>();
   private readonly sentEntries = new Map<string, string>();
@@ -1920,7 +1923,7 @@ export class AntigravityAcpHost implements EngineHost {
     this.notify("session/cancel", { sessionId: this.identity.sessionId });
     for (const [attentionId, open] of this.attentions) {
       this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "cancelled" } } });
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "turn-ended" });
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: open.requestBinding, resolution: "turn-ended" });
     }
     this.attentions.clear();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1942,7 +1945,7 @@ export class AntigravityAcpHost implements EngineHost {
     this.failedInterrupts.delete(running.turnId);
   }
 
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     const open = this.attentions.get(attentionRef);
     if (!open) throw new Error("Antigravity attention is not open");
     const optionId = typeof value === "string"
@@ -1958,13 +1961,14 @@ export class AntigravityAcpHost implements EngineHost {
         : decision === "decline" || decision === "deny" || decision === "reject"
           ? stringField(options.find((option) => stringField(option, "kind") === "reject_once"), "optionId")
           : null);
-    if (!chosen) throw new Error("Antigravity permission answer names no option");
+    if (!chosen) throw new StructuredAnswerError("Antigravity permission answer names no option", "refused");
     if (options.length > 0 && !options.some((option) => stringField(option, "optionId") === chosen)) {
-      throw new Error("Antigravity permission answer names an option the request did not offer");
+      throw new StructuredAnswerError("Antigravity permission answer names an option the request did not offer", "refused");
     }
+    dispatch?.beforeWrite();
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
-    this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
+    this.emit({ kind: "attention-resolved", id: attentionRef, requestBinding: open.requestBinding, answerDigest: codexRequestDigest(value), resolution: "answered" });
   }
 
   async health(): Promise<HostState> { return this.currentState(); }
@@ -2054,8 +2058,8 @@ export class AntigravityAcpHost implements EngineHost {
       return;
     }
     this.emit({ kind: "turn-ended", turnId: running.turnId, status });
-    for (const attentionId of this.attentions.keys()) {
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "turn-ended" });
+    for (const [attentionId, open] of this.attentions) {
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: open.requestBinding, resolution: "turn-ended" });
     }
     this.attentions.clear();
     this.emit({ kind: "session-status", status: "idle" });
@@ -2094,6 +2098,30 @@ export class AntigravityAcpHost implements EngineHost {
       this.running?.turnId ?? null, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity, endpoint: `stdio:${pid}` } : null };
+  }
+
+  republishAttention(id: string): void {
+    const open = this.attentions.get(id);
+    if (!open || !this.running) return;
+    const { request: params, requestBinding } = open;
+    const toolCall = record(params.toolCall);
+    this.emit({
+      kind: "attention",
+      id,
+      method: "session/request_permission",
+      requestBinding,
+      attention: {
+        ...(stringField(toolCall, "title") ? { title: stringField(toolCall, "title") } : {}),
+        ...(stringField(toolCall, "kind") ? { tool: stringField(toolCall, "kind") } : {}),
+        toolCall: params.toolCall ?? null,
+        options: params.options ?? [],
+        turnId: this.running?.turnId,
+      },
+    });
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    return this.attentions.get(id)?.requestBinding;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -2137,7 +2165,7 @@ export class AntigravityAcpHost implements EngineHost {
       this.options.onEventCursorRecovery,
     );
     let restoredTurn: string | null = null;
-    const restoredAttention = new Set<string>();
+    const restoredAttention = new Map<string, string | undefined>();
     const restoredAcceptance = new Map<string, { record: DeliveryAcceptanceRecord; seq: number }>();
     let maxDeliverySeq = 0;
     for (const event of stored) {
@@ -2146,7 +2174,7 @@ export class AntigravityAcpHost implements EngineHost {
       }
       if (event.kind === "turn-started") restoredTurn = event.turnId;
       if (event.kind === "turn-ended" && event.turnId === restoredTurn) restoredTurn = null;
-      if (event.kind === "attention") restoredAttention.add(event.id);
+      if (event.kind === "attention") restoredAttention.set(event.id, event.requestBinding);
       if (event.kind === "attention-resolved") restoredAttention.delete(event.id);
       if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) {
         restoredTurn = null;
@@ -2182,8 +2210,8 @@ export class AntigravityAcpHost implements EngineHost {
       }
     }
     if (restoredTurn) this.emit({ kind: "turn-ended", turnId: restoredTurn, status: "error" });
-    for (const attentionId of restoredAttention) {
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
+    for (const [attentionId, requestBinding] of restoredAttention) {
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding, resolution: "host-restarted" });
     }
   }
 
@@ -2433,21 +2461,11 @@ export class AntigravityAcpHost implements EngineHost {
         this.write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
         return;
       }
-      const attentionId = `antigravity-permission:${String(id)}`;
-      this.attentions.set(attentionId, { rpcId: id, request: params });
+      const attentionId = `antigravity-permission:${encodeURIComponent(this.identity.sessionId)}:${typeof id}:${String(id)}`;
       const toolCall = record(params.toolCall);
-      this.emit({
-        kind: "attention",
-        id: attentionId,
-        method: "session/request_permission",
-        attention: {
-          ...(stringField(toolCall, "title") ? { title: stringField(toolCall, "title") } : {}),
-          ...(stringField(toolCall, "kind") ? { tool: stringField(toolCall, "kind") } : {}),
-          toolCall: params.toolCall ?? null,
-          options: params.options ?? [],
-          turnId: this.running.turnId,
-        },
-      });
+      const requestBinding = acpAnswerBinding("antigravity", this.identity.sessionId, id, this.running.turnId, stringField(toolCall, "toolCallId"), this.cursor + 1);
+      this.attentions.set(attentionId, { rpcId: id, request: params, requestBinding });
+      this.republishAttention(attentionId);
       return;
     }
     if (id !== undefined) {

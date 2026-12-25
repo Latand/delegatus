@@ -2559,11 +2559,11 @@ function mountAttentionAnswer(root: HTMLElement): void {
   const kind = params.get("kind") === "question" ? "question" : "permission";
   const conversationId = "conversation_attention";
   const permission: RuntimeAttention = {
-    id: "attention_permission", conversationId, kind: "permission", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
+    id: "attention_permission", conversationId, requestBinding: "a".repeat(64), kind: "permission", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
     request: { title: uk ? "Запустити команду в корені репозиторію" : "Run a command in the repository root", tool: "Bash", command: "bun test src/components/runtime/ConversationAttention.dom.test.tsx", protocol: { engine: "claude", method: "can_use_tool" } },
   };
   const question: RuntimeAttention = {
-    id: "attention_question", conversationId, kind: "question", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
+    id: "attention_question", conversationId, requestBinding: "b".repeat(64), kind: "question", state: "open", unowned: false, createdAt: "2026-10-16T10:00:00.000Z",
     request: {
       question: {
         header: uk ? "Гілка" : "Branch",

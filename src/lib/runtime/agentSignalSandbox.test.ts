@@ -8,6 +8,7 @@ import path from "node:path";
 import net from "node:net";
 import { resolveCopilotBinary } from "@/lib/agent/cli";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { codexHostColumns, claudeHostColumns, copilotHostColumns } from "./registry";
 import { headlessFixtureTransport, setHeadlessSpawnForTests, normalizeAgentSignalDomain, normalizeSignalBoundaryOff, signalBoundaryOff, signalDomain, spawnHeadlessSignalSandbox, spawnManagedEngine,
@@ -139,20 +140,24 @@ async function exited(child: ChildProcess): Promise<number | null> {
   return code;
 }
 
-test.skipIf(process.platform !== "linux").each(
-  (["managed", "adoption", "bridge"] as const).flatMap(kind =>
+test.skipIf(process.platform !== "linux").each([
+  ...(["managed", "adoption", "bridge"] as const).flatMap(kind =>
     (["version", "probe", "request"] as const).flatMap(boundary =>
       (["current", "revoked"] as const).map(authority => [kind, boundary, authority] as const))),
-)("%s fallback rechecks authority after %s waits (%s)", async (kind, boundary, authority) => {
+  // Signal domains refuse root, so no fallback starts there to recheck.
+  ...(process.getuid?.() === 0 ? [] : [["managed", "request", "low-memory"] as const]),
+])("%s fallback rechecks authority after %s waits (%s)", async (kind, boundary, authority) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-fallback-authority-"));
   const bin = path.join(root, "bin"), marker = path.join(root, "engine.json");
   fs.mkdirSync(bin);
   let current = true, reached = 0;
+  let ramAvailable = 4 * GIB;
   let launcher: ProcessIdentity | undefined;
   const server = net.createServer(socket => socket.once("data", data => {
     launcher = captureProcessIdentity(Number(data.toString()));
     reached++;
     if (authority === "revoked") current = false;
+    if (authority === "low-memory") ramAvailable = 1536 * 1024 ** 2;
     socket.end("continue");
   }));
   server.listen(0, "127.0.0.1");
@@ -196,6 +201,7 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
     ...(kind === "bridge" ? { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: recordingEnter(root).enter } : {}) });
   const command = kind === "bridge" ? bridgeShim(root, python, binary) : binary;
   const restoreFeatures = setCodexFeatureReaderForTest(() => []);
+  const memory = spyOn(procBackend, "systemMemory").mockImplementation(() => ({ ramTotal: 16 * GIB, ramAvailable, swapTotal: 0, swapUsed: 0 }));
   const assertCurrent = () => {
     if (!current) throw new Error("launch authority revoked");
   };
@@ -219,6 +225,9 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
       expect(fs.existsSync(marker)).toBe(false);
       expect(error).toBeInstanceOf(Error);
       expect((error as Error).message).toBe("launch authority revoked");
+    } else if (authority === "low-memory") {
+      expect(fs.existsSync(marker)).toBe(false);
+      expect((error as Error).message).toContain("1536 MiB RAM available; at least 2048 MiB required");
     } else {
       expect(error).toBeUndefined();
       expect(JSON.parse(fs.readFileSync(marker, "utf8"))).toEqual({ ack: null });
@@ -230,6 +239,7 @@ ${kind !== "adoption" ? "sys.exit(0)" : `for line in sys.stdin:
     await host?.release();
     if (child && child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited(child); }
     restoreFeatures();
+    memory.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -286,20 +296,25 @@ test.skipIf(process.platform !== "linux").each([
   // child; launch composition, scoring, native waiter and headless runner run.
   const python = Bun.which("python3")!;
   fs.writeFileSync(path.join(root, "python3"), `#!${python}\n` + String.raw`
-import importlib.util, json, os, pathlib, sys
+import importlib.util, json, os, pathlib, sys, time
 args = sys.argv[1:]
 receipt = args[args.index('--receipt') + 1]
 spec = importlib.util.spec_from_file_location('launcher', args[0])
 launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
+guarded = os.environ.get("LLV_SIGNAL_EXEC_ACK") == "1"
+launcher.atomic(pathlib.Path(receipt), {'policyVersion': 1, 'boundary': 'off', 'reason': 'fixture monitor', 'execAck': guarded})
+if guarded:
+    if launcher.wait_file(pathlib.Path(receipt).parent / "exec.json", end=time.monotonic() + 5) is not True:
+        sys.exit(69)
 child = os.fork()
 if child == 0:
     launcher.execute(args[args.index('--') + 1:])
-pathlib.Path(receipt).write_text(json.dumps({'policyVersion': 1, 'boundary': 'off', 'reason': 'fixture monitor'}))
 _, status = os.waitpid(child, 0)
 sys.exit(os.waitstatus_to_exitcode(status))
 `, { mode: 0o700 });
   const bridge = boundary.startsWith("bridge-");
+  const uid = bridge && adapter === "managed" && process.getuid?.() === 0 ? spyOn(process, "getuid").mockReturnValue(1000) : null;
   const env = fallbackEnv(root, bridge
     ? { PATH: process.env.PATH!, LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: recordingEnter(root).enter }
     : { PATH: boundary === "monitor" ? root : "/nonexistent-signal-path" });
@@ -344,6 +359,7 @@ setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)}))process.exit(23)},
   } finally {
     fs.writeFileSync(release, "exit");
     if (child) await exited(child);
+    uid?.mockRestore();
     cell?.close(); headlessRuns.delete(key);
     setHeadlessSpawnForTests(previousTransport); setAgentMemoryPortsForTests(null);
     if (previousCpu === undefined) delete process.env.DELEGATUS_AGENT_CPU; else process.env.DELEGATUS_AGENT_CPU = previousCpu;
@@ -670,26 +686,63 @@ test.skipIf(process.platform !== "linux")("the host shim warns on a refused scor
 
 const runEntries = () => { try { return fs.readdirSync(signalRuns); } catch { return []; } };
 
-test.skipIf(process.platform !== "linux")("a guarded host bridge without python refuses before executing its engine", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-guarded-"));
-  const marker = path.join(root, "engine");
-  const before = runEntries();
-  try {
-    const shim = bridgeShim(root, path.join(root, "absent-python3"));
-    const env = fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: recordingEnter(root).enter });
-    let error: unknown;
+test.skipIf(process.platform !== "linux").each(["healthy", "low-memory", "revoked"] as const)(
+  "a guarded host bridge without python3 waits for the Viewer's last check (%s)", async verdict => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-bridge-guarded-"));
+    // Exercise the non-root bridge decision even on a root-only test runner.
+    const uid = process.getuid?.() === 0 ? spyOn(process, "getuid").mockReturnValue(1000) : null;
+    const marker = path.join(root, "engine"), entered = path.join(root, "entered");
+    const before = runEntries();
+    const reached = () => fs.existsSync(entered);
+    const memory = spyOn(procBackend, "systemMemory").mockImplementation(() => ({ ramTotal: 16 * GIB,
+      ramAvailable: verdict === "low-memory" && reached() ? 1536 * 1024 ** 2 : 4 * GIB, swapTotal: 0, swapUsed: 0 }));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const child = await spawnManagedEngine(shim, ["-c", `printf ran > '${marker}'`], { env, detached: true },
-        null, undefined, env, undefined, () => {});
-      child.stdout.resume(); child.stderr.resume();
-      await exited(child);
-    } catch (caught) { error = caught; }
-    expect(fs.existsSync(marker)).toBe(false);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain("guarded fallback requires python3");
-    expect(runEntries()).toEqual(before);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+      const enter = path.join(root, "enter");
+      fs.writeFileSync(enter, `#!/bin/sh\nprintf %s "$$" > '${entered}.new'; mv '${entered}.new' '${entered}'\nexec "$@"\n`, { mode: 0o700 });
+      const env = fallbackEnv(root, { LLV_DOCKER_NSENTER_SHIMS: "1", FIXTURE_ENTER: enter });
+      let error: unknown, code: number | null | undefined;
+      try {
+        const child = await spawnManagedEngine(bridgeShim(root, path.join(root, "absent-python3")),
+          ["-c", `env | grep '^LLV_SIGNAL_' > '${marker}.env'; printf ran > '${marker}'`], { env, detached: true },
+          null, undefined, env, undefined, verdict === "revoked" ? () => { if (reached()) throw new Error("launch authority revoked"); } : undefined);
+        child.stdout.resume(); child.stderr.resume();
+        code = await exited(child);
+      } catch (caught) { error = caught; }
+      expect(fs.existsSync(marker)).toBe(verdict === "healthy");
+      if (verdict === "healthy") {
+        expect(error).toBeUndefined();
+        expect(code).toBe(0);
+        expect(fs.readFileSync(`${marker}.env`, "utf8")).toBe("");
+      } else {
+        expect((error as Error).message).toContain(verdict === "revoked" ? "launch authority revoked" : "1536 MiB RAM available; at least 2048 MiB required");
+      }
+      // The launcher's own group is gone, its short sleep included.
+      const group = Number(fs.readFileSync(entered, "utf8"));
+      expect(() => process.kill(-group, 0)).toThrow("ESRCH");
+      expect(runEntries()).toEqual(before);
+    } finally { uid?.mockRestore(); memory.mockRestore(); warn.mockRestore(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+test.skipIf(process.platform !== "linux").each(["absent", "false", "true"] as const)(
+  "the shell fallback consumes only a positive acknowledgement (%s)", acknowledgement => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "signal-shell-ack-"));
+    const directory = path.join(root, "receipt"), marker = path.join(root, "engine");
+    fs.mkdirSync(directory);
+    if (acknowledgement !== "absent") fs.writeFileSync(path.join(directory, "exec.json"), acknowledgement);
+    try {
+      const result = spawnSync(bridgeShim(root, path.join(root, "absent-python3")), ["-c", `printf ran > '${marker}'`], {
+        env: fallbackEnv(root, { FIXTURE_ENTER: recordingEnter(root).enter, LLV_SIGNAL_LAUNCHER: "unused-launcher",
+          LLV_SIGNAL_RECEIPT: path.join(directory, "ready.json"), LLV_SIGNAL_EXEC_ACK: "1", LLV_SIGNAL_READINESS_MS: "200", LLV_SIGNAL_ACK_MS: "100" }),
+        encoding: "utf8", timeout: 5_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(acknowledgement === "true" ? 0 : 69);
+      expect(fs.existsSync(marker)).toBe(acknowledgement === "true");
+      expect(fs.existsSync(directory)).toBe(false);
+      if (acknowledgement !== "true") expect(result.stderr).toContain("acknowledgement was refused or never came");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
 
 const userNamespaceMounts = process.platform === "linux" && spawnSync("unshare", ["-r", "-m", "true"], { stdio: "ignore", timeout: 5_000 }).status === 0;
 const tempOutsideHome = path.relative(os.homedir(), os.tmpdir()).startsWith("..");

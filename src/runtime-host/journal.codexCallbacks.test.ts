@@ -24,7 +24,8 @@ function request(journal: RuntimeJournal, codexReceipt = initial, seq = 1): void
 }
 
 function answer(journal: RuntimeJournal, key: string, resolution: unknown = response) {
-  return journal.executeOperation({ kind: "answer", operationId: key, idempotencyKey: key, conversationId: "conversation", attentionId: "callback", resolution });
+  return journal.executeOperation({ kind: "answer", operationId: key, idempotencyKey: key, conversationId: "conversation", attentionId: "callback",
+    requestBinding: journal.snapshot().attentions.find(row => row.id === "callback")?.requestBinding ?? null, resolution });
 }
 
 test("pending callback and answer-dispatch receipt survive a journal restart mid-answer", () => {

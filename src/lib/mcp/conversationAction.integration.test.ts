@@ -216,11 +216,12 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(a), server.connect(b)]);
   let answerRequestId = "toolu_stale";
+  let requestBinding = "0".repeat(64);
   const call = async (action: string, clientRequestId = `control-${action}`) => (await client.callTool({ name: "conversation_action", arguments: {
     clientRequestId, conversationId: target.receipt.conversationId, action,
     // Caller claims must not replace the capability's server-attributed identity.
     callerConversationId: target.receipt.conversationId, actor: { kind: "operator" },
-    ...(action === "answer" ? { requestId: answerRequestId, answers: [1] } : {}),
+    ...(action === "answer" ? { requestId: answerRequestId, requestBinding, answers: [1] } : {}),
   } })).structuredContent as { ok: boolean; error?: string; operationId: string; receipt?: { status: string } };
   let writer: Database | undefined;
   let writerHeld = false;
@@ -286,7 +287,7 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
         .toMatchObject([{ toolUseId: "toolu_question", questions: [{ prompt: "Which scope?", options: ["Small (Recommended)", "All"] }] }]);
       const activity = (await client.callTool({ name: "agent_activity", arguments: {
         clientRequestId: "waiting-question", conversationId: target.receipt.conversationId,
-      } })).structuredContent as { conversations: Array<{ reason: string; lifecycle: string; question: { toolUseId: string; since: string } }> };
+      } })).structuredContent as { conversations: Array<{ reason: string; lifecycle: string; question: { toolUseId: string; since: string; requestBinding: string } }> };
       expect(activity.conversations).toMatchObject([{ lifecycle: "waiting", reason: "question",
         question: { toolUseId: "toolu_question", questions: [{ prompt: "Which scope?", options: ["Small (Recommended)", "All"] }] } }]);
       expect(Number.isFinite(Date.parse(activity.conversations[0]!.question.since))).toBe(true);
@@ -294,6 +295,9 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
       expect((await host.health()).pendingQuestions).toHaveLength(1);
       expect((await host.health()).activeTurnRef).toBe("running-turn");
       answerRequestId = activity.conversations[0]!.question.toolUseId;
+      expect(await call("answer", "stale-observation")).toMatchObject({ ok: false });
+      requestBinding = activity.conversations[0]!.question.requestBinding;
+      expect(host.agentAttentionBinding("host-question")).toBe(requestBinding);
       const answered = await call("answer");
       expect(answered).toMatchObject({ ok: true });
       await eventually(() => journal.operationResult(answered.operationId)?.receipt.status === "answered");
@@ -389,7 +393,16 @@ test.each(["kill", "interrupt", "answer", "kill-after-migration", "kill-after-wr
       if (successorKey) expect(registry.hostEntry(successorKey)?.status).toBe("dead");
     }
     expect(registry.readOnlySnapshot().entries[`claude:${key.sessionId}`]?.status).toBe("dead");
-    expect(requests.map(request => request.body.action)).toEqual(firstAction === "interrupt" ? ["resume", "interrupt", "compact", "kill"] : firstAction === "answer" ? ["answer", "answer", "kill"] : ["kill"]);
+    if (firstAction === "answer") {
+      expect(requests.map(request => request.body)).toMatchObject([
+        { action: "answer", requestId: "toolu_stale", requestBinding: "0".repeat(64) },
+        { action: "answer", requestId: answerRequestId, requestBinding: "0".repeat(64) },
+        { action: "answer", requestId: answerRequestId, requestBinding },
+        { action: "kill" },
+      ]);
+    } else {
+      expect(requests.map(request => request.body.action)).toEqual(firstAction === "interrupt" ? ["resume", "interrupt", "compact", "kill"] : ["kill"]);
+    }
     expect(requests.every(request => request.caller === caller.conversationId)).toBe(true);
     expect(requests.every(request => request.body.actor === undefined && request.body.callerConversationId === undefined)).toBe(true);
     expect(runtimeHostClient()).toBeNull();

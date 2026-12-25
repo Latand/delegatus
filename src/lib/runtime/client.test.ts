@@ -408,6 +408,10 @@ test("guarded recovery wire admits its fences on the current runtime and cancels
     journal.append({ scope: { type: "session", id: conversationId }, kind: "pipeline.provider-continuation-cancelled", payload: { conversationId } });
     expect(journal.transitionOperation(admitted.operationId, "delivering").receipt.status).toBe("failed");
     expect(requests).toEqual(["guarded-command", "guarded-command"]);
+    const answer = await client.command({ kind: "answer", conversationId, idempotencyKey: "absent-answer",
+      requestBinding: "a".repeat(64), attentionId: "absent", resolution: { decision: "decline" } });
+    expect(requests.at(-1)).toBe("bound-answer-command");
+    expect(answer.receipt.status).toBe("rejected");
     const invalid = await host.handle({ id: "unguarded", method: "guarded-command", params: { command: {
       kind: "send", operationId: "unguarded", idempotencyKey: "unguarded", conversationId, text: "ordinary", policy: "queue" } } });
     expect(invalid.ok).toBe(false);

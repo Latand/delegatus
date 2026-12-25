@@ -31,6 +31,7 @@ test("each producer's phrase names its class", () => {
     /* projectBindings.ts */
     ["no allowed codex account has capacity for project project-a (allowed codex accounts: one, two); resetsAt=unknown", "capacity"],
     ["no allowed claude account is available for project project-a (project project-a allows no claude account)", "capacity"],
+    ["no allowed codex account has room under the operator's reserve for project project-a (allowed codex accounts: one): codex account one is at 88% of its weekly window, into the 15% the operator keeps for its reset; resetsAt=unknown", "capacity"],
     /* accounts/manager.ts, quotaController.ts */
     ["claude account requires authentication", "auth"],
     ["live authentication check failed", "auth"],

@@ -894,3 +894,47 @@ test("an open phone row offers Hide everywhere except on the default account", a
   await click(host.querySelector(`[data-account-hide="${claudeLab.id}"]`));
   expect(hidden).toEqual([claudeLab.id]);
 });
+
+test("the phone screen opened from a project sets each account's role and weekly ceiling in its open row, and reads the view again after a save", async () => {
+  const posts: unknown[] = [];
+  let reads = 0;
+  let stored: number | undefined;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/api/account-project-bindings")) {
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { ceiling?: number | null };
+        posts.push(body);
+        stored = body.ceiling ?? undefined;
+        return Response.json({ ok: true });
+      }
+      reads += 1;
+      return Response.json({
+        project: "project-p",
+        engines: { claude: { engine: "claude", restricted: false, allowed: [{ accountId: "a", label: "Account A" }, { accountId: "b", label: "Account B" }],
+          carrying: [], outsidePool: [], nextChosenAccountId: "a", ceilings: { a: stored ?? 95, b: 95 },
+          overCeiling: [{ accountId: "b", window: "weekly", usedPercent: 97, ceiling: 95, resetsAt: NOW + DAY }], ceilingsIgnored: false } },
+        bindings: stored === undefined ? [] : [{ engine: "claude", accountId: "a", project: "project-p", fallback: false, ceiling: stored }],
+      });
+    }
+    if (url.startsWith("/api/transfer/accounts")) return Response.json({ ok: true, result: [] });
+    return new Response("{}", { status: 500 });
+  }) as typeof fetch;
+  const a = account({ id: "a", label: "Account A", limits: { freshness: "fresh", session: null, weekly: windowWeek(30, NOW + DAY * 2) } });
+  const b = account({ id: "b", label: "Account B", limits: { freshness: "fresh", session: null, weekly: windowWeek(3, NOW + DAY) } });
+  const view = await mount([engineState("claude", [a, b], "a")], createReceiptStore(), undefined, "project-p");
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  // Closed rows carry no lines; the over-ceiling account says so on its row.
+  expect(view.host.querySelector("[data-project-account-lines]")).toBeNull();
+  expect(view.host.querySelector('[data-mobile2-account="b"] [data-account-note="ceiling"]')?.textContent)
+    .toBe(translate(getLocale(), "projectAccounts.ceilingReached", { ceiling: 95, used: 97, time: formatResetClock(NOW + DAY, NOW) }));
+  await open(view.host, "a");
+  const ceiling = view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="a"]')!;
+  expect(ceiling.value).toBe("default");
+  /* The test DOM's select hides React's props key, so the change arrives as the DOM's own event. */
+  await act(async () => { ceiling.value = "80"; ceiling.dispatchEvent(new dom.Event("change", { bubbles: true }) as unknown as Event); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(posts).toEqual([{ action: "set", project: "project-p", engine: "claude", accountId: "a", ceiling: 80 }]);
+  expect(reads).toBe(2);
+  expect(view.host.querySelector<HTMLSelectElement>('[data-project-account-ceiling="a"]')!.value).toBe("80");
+});

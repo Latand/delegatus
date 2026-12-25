@@ -107,7 +107,7 @@ test("filters combine, use durable values and omit transcript paths, cwd and tex
     expect(fleetDetailRows(agents, { [key]: "missing" })).toHaveLength(0);
     expect(fleetDetailRows(agents, { [key]: agents[0][key], conversationId: "conversation_one" })).toHaveLength(1);
   }
-  agents[1].throttled = true; agents[1].permissionWaiting = true; agents[1].permission = { tool: "shell", reason: null, since: "now" };
+  agents[1].throttled = true; agents[1].permissionWaiting = true; agents[1].permission = { requestId: "request-one", tool: "shell", reason: null, since: "now" };
   expect(fleetDetailRows(agents, { state: "throttled" })).toHaveLength(1);
   expect(fleetDetailRows(agents, { state: "permission" })).toHaveLength(1);
   expect(fleetDetailRows(agents, { state: "waiting" })).toHaveLength(1);

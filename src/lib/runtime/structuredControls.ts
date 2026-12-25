@@ -1,3 +1,4 @@
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNNAMED, ANSWER_REQUEST_UNPROVEN } from "./answerBinding";
 import { checkpointControlFacts } from "@/lib/agentState/control";
 import { hotRegistryRows } from "@/lib/agent/sqliteRegistryStore";
 import { fencePendingSends } from "./sendSettlement";
@@ -106,6 +107,7 @@ export interface StructuredControlRequest {
   /** `permission`: the request to answer; the oldest pending one when absent.
       `answer`: the transcript tool use of the question or plan answered. */
   requestId?: string;
+  requestBinding?: string | null;
   /** `answer` only: the resolution of the conversation's one pending native
       question or plan, built from the exact request the caller read
       (`nativeAnswerResolution`). */
@@ -205,10 +207,11 @@ async function answerPermissionRequest(
   }
   const attention = checkpointControlFacts(host);
   const pending = attention.attentionVerified ? host.pendingPermissions ?? [] : [];
-  const requestId = request.requestId
-    ? (pending.some((candidate) => candidate.id === request.requestId) ? request.requestId : null)
-    : pending[0]?.id ?? null;
-  if (!requestId) {
+  const selected = request.requestId ? pending.find(candidate => candidate.id === request.requestId) : pending[0];
+  if (selected && request.requestBinding && request.requestBinding !== selected.requestBinding) {
+    return { status: 409, body: { error: selected.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
+  }
+  if (!selected) {
     return {
       status: 409,
       body: {
@@ -224,14 +227,19 @@ async function answerPermissionRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    if (!await namesItsRequest(client, request, conversationId)) return { status: 409, body: { error: ANSWER_REQUEST_UNNAMED } };
     const result = await client.command({
       kind: "answer",
       operationId,
       idempotencyKey: operationId,
       conversationId,
-      attentionId: requestId,
+      attentionId: selected.id,
+      ...(request.requestBinding ? { requestBinding: request.requestBinding } : {}),
       resolution: decision === "allow" ? { behavior: "allow" } : { behavior: "deny", message: OPERATOR_DENY_MESSAGE },
     });
+    if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {
+      return { status: 409, body: { error: result.receipt.reason ?? "Answer delivery could not be confirmed." } };
+    }
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {
       status: result.receipt.status === "delivered" || result.receipt.status === "answered" ? 200 : 202,
@@ -240,6 +248,18 @@ async function answerPermissionRequest(
   } catch (error) {
     return { status: 503, body: { error: error instanceof Error ? error.message : String(error) } };
   }
+}
+
+/** Whether an answer says which request it was made on. One that names none
+    passes only as a replay of an operation the journal already admitted. */
+async function namesItsRequest(client: RuntimeHostClient, request: StructuredControlRequest, conversationId: string): Promise<boolean> {
+  if (request.requestBinding) return true;
+  if (!request.operationId) return false;
+  const previous = await client.operationStatus?.(request.operationId);
+  // Replay the old command unchanged. The journal compares its original hash
+  // atomically and refuses a new unbound answer even if the receipt disappears.
+  return previous?.receipt.kind === "answer" && previous.receipt.conversationId === conversationId
+    && previous.receipt.idempotencyKey === request.operationId;
 }
 
 /**
@@ -263,6 +283,9 @@ async function answerNativeRequest(
   const open = new Set(attention.attentionVerified ? attention.attentionIds : []);
   const bound = (host.pendingToolUses ?? [])
     .find((candidate) => candidate.toolUseId === request.requestId && open.has(candidate.id));
+  if (bound && (!bound.requestBinding || (request.requestBinding && request.requestBinding !== bound.requestBinding))) {
+    return { status: 409, body: { error: request.requestBinding && bound.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNPROVEN } };
+  }
   if (!bound) {
     return {
       status: 409,
@@ -275,14 +298,19 @@ async function answerNativeRequest(
   }
   const operationId = request.operationId ?? (dependencies.operationId ?? newOperationId)();
   try {
+    if (!await namesItsRequest(client, request, conversationId)) return { status: 409, body: { error: ANSWER_REQUEST_UNNAMED } };
     const result = await client.command({
       kind: "answer",
       operationId,
       idempotencyKey: operationId,
       conversationId,
       attentionId: bound.id,
+      ...(request.requestBinding ? { requestBinding: request.requestBinding } : {}),
       resolution: request.resolution,
     });
+    if (["rejected", "failed", "uncertain"].includes(result.receipt.status)) {
+      return { status: 409, body: { error: result.receipt.reason ?? "Answer delivery could not be confirmed." } };
+    }
     (dependencies.kick ?? kickStructuredDeliveryQueue)();
     return {
       status: result.receipt.status === "delivered" || result.receipt.status === "answered" ? 200 : 202,

@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { projectAliasResolver } from "./aliases";
@@ -46,6 +47,7 @@ export function projectKeyIndexSnapshot(): ReadonlySet<string> {
     }
     for (const project of held.projects) keys.add(canonical(project));
   }
+  for (const project of keys) if (isLegatusProject(project)) keys.delete(project);
   return keys;
 }
 

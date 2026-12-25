@@ -1,9 +1,9 @@
 import { proactiveResultReview } from "@/lib/tasks/proactiveLane";
 import { assertProactivePipelineExecution, proactivePipelineExecutionError, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import { DELEGATUS_COAUTHOR } from "@/lib/git/repositoryCommitIdentity";
-import { readOperatorSettings } from "@/lib/operator/settings";
+import { commitEmailProtection, readOperatorSettings } from "@/lib/operator/settings";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
-import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
+import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress, ownerNoreplyAddress, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
 import { indexMergeSuccessors, mergeWithdrawalReason, mergeWithdrawalNeeded, withdrawPipelineMerge } from "@/lib/pipelines/mergeSuccessor";
 import { openRevertPr, PostMergeReadDeferred, readPostMergeChecks, sweepPostMerge } from "./postMerge";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -59,7 +59,7 @@ import { githubRepositoryOfRemote } from "./workLinks";
  *
  * A PR behind its base (reported BEHIND or proven after bounded UNKNOWN)
  * is updated by the runner itself: the
- * merge of the base tip into the PR head, under the owner's noreply identity, pushed
+ * merge of the base tip into the PR head, under the controller's commit identity, pushed
  * as a fast-forward (docs/design/merge-queue-refresh-capacity.md §5).
  * A conflict, a BEHIND PR the runner cannot update, or a red check on an
  * outdated base starts visible refresh work
@@ -1237,14 +1237,15 @@ async function machineRefreshParent(merge: PipelineMerge, head: string, ports: A
     "{parents: [.parents[].sha], identity: .commit.committer}"]);
   const commit = JSON.parse(raw) as { parents?: unknown; identity?: { name?: unknown; email?: unknown } };
   const identity = controllerCommitIdentityEnv();
-  const owner = await resolveForgeCommitAccount();
-  const ownerEmail = owner ? ownerNoreplyAddress(owner) : null;
   const parents = Array.isArray(commit.parents) ? commit.parents : [];
-  return parents.length === 2 && parents[0] === merge.chain.at(-1)
-    && typeof parents[1] === "string" && /^[0-9a-f]{40}$/i.test(parents[1])
-    && ((commit.identity?.name === identity.GIT_COMMITTER_NAME && commit.identity?.email === identity.GIT_COMMITTER_EMAIL)
-      || (ownerEmail !== null && commit.identity?.email === ownerEmail))
-    ? parents[1] : null;
+  if (parents.length !== 2 || parents[0] !== merge.chain.at(-1)
+    || typeof parents[1] !== "string" || !/^[0-9a-f]{40}$/i.test(parents[1])) return null;
+  if (commit.identity?.name === identity.GIT_COMMITTER_NAME && commit.identity?.email === identity.GIT_COMMITTER_EMAIL) return parents[1];
+  // The setting can change while a refreshed head waits, so a head made under
+  // the owner's noreply address is recognised whatever the setting says now.
+  if (typeof commit.identity?.email !== "string" || !isOwnerNoreplyAddress(commit.identity.email)) return null;
+  const owner = await resolveForgeCommitAccount();
+  return owner && commit.identity.email === ownerNoreplyAddress(owner) ? parents[1] : null;
 }
 
 /** A checkout base may be the PR branch itself on a successor lane. Only
@@ -1930,8 +1931,15 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       return;
     }
   }
-  const commitAccount = await resolveForgeCommitAccount({ forceRefresh: true });
-  if (!commitAccount || method === "rebase") {
+  const protection = commitEmailProtection();
+  if (protection.refusal) {
+    const reason = protection.refusal;
+    await commit(ports, read, live => { bookkeeping(live); block(live, reason, now); });
+    return;
+  }
+  const protectCommitEmail = protection.enabled;
+  const commitAccount = protectCommitEmail ? await resolveForgeCommitAccount({ forceRefresh: true }) : null;
+  if (protectCommitEmail && (!commitAccount || method === "rebase")) {
     const reason = !commitAccount ? COMMIT_ACCOUNT_REFUSAL
       : "GitHub rebase merges replace the committer identity; automatic merge is refused for this repository";
     await commit(ports, read, live => { bookkeeping(live); block(live, reason, now); });
@@ -2004,7 +2012,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       }
     };
     beforeDispatch();
-    const author = isForgeAppRepository(merge.repository) ? null : ownerNoreplyAddress(commitAccount);
+    const author = commitAccount && !isForgeAppRepository(merge.repository) ? ownerNoreplyAddress(commitAccount) : null;
     const preparation = ports.write.prepare?.(merge.repository);
     const prepared = preparation && await preparation;
     if (prepared) beforeDispatch();

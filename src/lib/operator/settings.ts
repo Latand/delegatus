@@ -60,6 +60,8 @@ export interface OperatorSettings {
   locale: OperatorLocaleSetting | null;
   timeZone: OperatorTimeZoneSetting | null;
   commitAttribution: CommitAttributionSetting | null;
+  /** Withhold the operator's own email from commits. Absent means off. */
+  protectCommitEmail: CommitAttributionSetting | null;
   legatus: LegatusSetting | null;
   diskCleaner: DiskCleanerSetting | null;
 }
@@ -69,6 +71,7 @@ interface OperatorSettingsFile {
   locale?: OperatorLocaleSetting;
   timeZone?: OperatorTimeZoneSetting;
   commitAttribution?: CommitAttributionSetting;
+  protectCommitEmail?: CommitAttributionSetting;
   legatus?: LegatusSetting;
   diskCleaner?: DiskCleanerSetting;
 }
@@ -139,7 +142,7 @@ function parseSettings(raw: string | null): Partial<OperatorSettingsFile> {
 function settingsOf(parsed: Partial<OperatorSettingsFile>): OperatorSettings {
   return { locale: localeOf(parsed.locale), timeZone: timeZoneOf(parsed.timeZone),
     commitAttribution: switchOf(parsed.commitAttribution), legatus: legatusOf(parsed.legatus),
-    diskCleaner: switchOf(parsed.diskCleaner) };
+    diskCleaner: switchOf(parsed.diskCleaner), protectCommitEmail: switchOf(parsed.protectCommitEmail) };
 }
 
 function decodeSettings(raw: string | null): OperatorSettings {
@@ -184,6 +187,22 @@ export function withLegatusDecisionSettingAsync<T>(commit: () => Promise<T>, sig
   }, { label: "capacity-governor", signal });
 }
 
+export const COMMIT_EMAIL_SETTING_REFUSAL = "The setting that keeps a private email out of commits could not be read, so nothing was committed or published. Repair operator-settings.json in the Delegatus state directory, or remove it and set the option again in the setup guide, then retry.";
+
+/** Decides commits and publication, so it never guesses: an absent setting is
+ * the default (off), and one that cannot be read answers with a refusal. The
+ * display cache reads both as absent. */
+export function commitEmailProtection(): { enabled: boolean; refusal?: undefined } | { enabled?: undefined; refusal: typeof COMMIT_EMAIL_SETTING_REFUSAL } {
+  try {
+    const { protectCommitEmail } = readCurrentSettingsFile();
+    if (protectCommitEmail === undefined) return { enabled: false };
+    const setting = switchOf(protectCommitEmail);
+    return setting ? { enabled: setting.value } : { refusal: COMMIT_EMAIL_SETTING_REFUSAL };
+  } catch {
+    return { refusal: COMMIT_EMAIL_SETTING_REFUSAL };
+  }
+}
+
 /** The operator's interface language, or null until a client has reported it. */
 export function operatorLocale(): OperatorLocale | null {
   try {
@@ -222,6 +241,7 @@ function write(settings: OperatorSettings): boolean {
     ...(settings.commitAttribution ? { commitAttribution: settings.commitAttribution } : {}),
     ...(settings.legatus ? { legatus: settings.legatus } : {}),
     ...(settings.diskCleaner ? { diskCleaner: settings.diskCleaner } : {}),
+    ...(settings.protectCommitEmail ? { protectCommitEmail: settings.protectCommitEmail } : {}),
   };
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -240,6 +260,7 @@ export interface OperatorSettingsUpdate {
   commitAttribution?: boolean;
   legatus?: Pick<LegatusSetting, "enabled" | "changedBy">;
   diskCleaner?: boolean;
+  protectCommitEmail?: boolean;
 }
 
 /**
@@ -272,6 +293,7 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   catch { return null; }
   const current = settingsOf(parsed);
   if (parsed.diskCleaner !== undefined && !current.diskCleaner && update.diskCleaner === undefined) return null;
+  if (parsed.protectCommitEmail !== undefined && !current.protectCommitEmail && update.protectCommitEmail === undefined) return null;
   const next: OperatorSettings = { ...current };
   let changed = false;
   if (update.locale) {
@@ -292,11 +314,18 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
     changed = true;
   }
   if (update.legatus && current.legatus?.enabled !== update.legatus.enabled) {
-    next.legatus = { ...update.legatus, changedAt: now };
+    // Each switch transition invalidates earlier authority, even at the same clock tick.
+    const prior = Date.parse(current.legatus?.changedAt ?? "");
+    const changedAt = prior >= Date.parse(now) ? new Date(prior + 1).toISOString() : now;
+    next.legatus = { ...update.legatus, changedAt };
     changed = true;
   }
   if (typeof update.diskCleaner === "boolean" && current.diskCleaner?.value !== update.diskCleaner) {
     next.diskCleaner = { value: update.diskCleaner, changedAt: now };
+    changed = true;
+  }
+  if (typeof update.protectCommitEmail === "boolean" && current.protectCommitEmail?.value !== update.protectCommitEmail) {
+    next.protectCommitEmail = { value: update.protectCommitEmail, changedAt: now };
     changed = true;
   }
   if (!changed) return current;

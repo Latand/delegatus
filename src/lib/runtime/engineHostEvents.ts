@@ -2,6 +2,7 @@ import { createMediaTextStream } from "@/lib/externalRelay/mediaTextStream";
 import { redactMediaProjection, redactMediaText } from "@/lib/externalRelay/mediaPrivacy";
 import { isNonblockingCodexQuestion } from "./codexAttention";
 import { projectCodexAttentionActions } from "./codexAttentionActions";
+import { codexAnswerBinding } from "./answerBinding";
 import { codexRequestDigest } from "./codexRequestReceipt";
 import { codexServerRequestKind } from "./codexServerRequests";
 import { RUNTIME_EVENT_PAYLOAD_LIMIT_BYTES, runtimeHostKindForEngine, type RuntimeAttentionKind, type RuntimeAttentionRequest, type RuntimeEngine, type RuntimeEventInput } from "./contracts";
@@ -551,13 +552,17 @@ export function projectEngineHostEvent(
      which would hold the session's attention set and block idle work. */
   if ((event.kind === "attention" || event.kind === "attention-resolved") && event.codexReceipt?.gateWait) return null;
   if (event.kind === "attention") {
+    if (event.answerDispatch) return null;
     const projected = attentionProjection(engine, event);
+    const requestBinding = engine === "codex" ? codexAnswerBinding(event.codexReceipt)
+      : event.requestBinding;
     const payload = {
+      ...(requestBinding ? { requestBinding } : {}),
       id: event.id,
       conversationId,
       kind: projected.kind,
       state: event.codexReceipt?.dispatch && !event.codexReceipt.recovery ? "resolving" : "open",
-      unowned: record(event.attention).unowned === true || !!event.codexReceipt?.recovery || !!event.codexReceipt?.protocolError,
+      unowned: event.ambiguous === true || record(event.attention).unowned === true || !!event.codexReceipt?.recovery || !!event.codexReceipt?.protocolError,
       createdAt: event.codexReceipt?.receivedAt ?? new Date().toISOString(),
       ...(event.codexReceipt ? { codexReceipt: event.codexReceipt } : {}),
       request: projected.request,
@@ -588,6 +593,8 @@ export function projectEngineHostEvent(
         conversationId,
         state: event.resolution === "turn-ended" ? "cancelled" : "resolved",
         resolution: event.resolution,
+        ...(event.answerDigest ? { answerDigest: event.answerDigest } : {}),
+        ...(event.requestBinding || event.codexReceipt ? { requestBinding: event.requestBinding ?? codexAnswerBinding(event.codexReceipt) } : {}),
         ...(event.codexReceipt ? { codexReceipt: event.codexReceipt } : {}),
       },
     };

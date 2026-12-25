@@ -90,7 +90,7 @@ test("a worker's native question or plan wakes the seat with its options and the
   expect(agenda.map((entry) => entry.key)).toEqual(["reason:toolu_q", "reason:toolu_p"]);
   expect(agenda[0]!.label).toContain("«Retry on the bigger runner?» 1) Retry (recommended) 2) Close the lane");
   expect(agenda[0]!.label).toContain('conversation_action answer, requestId "toolu_q"');
-  expect(agenda[1]!.label).toContain('requestId "toolu_p" and approve true or false');
+  expect(agenda[1]!.label).toContain('requestId "toolu_p", its requestBinding from agent_activity and approve true or false');
 
   stampAttentionRoutes([question, plan], [], now, inputs({ seat: null }));
   expect(question.attentionRoute).toBeUndefined();

@@ -285,7 +285,7 @@ export type PipelineGraphEditAction = "add-stage" | "remove-stage" | "reorder-st
 export const PIPELINE_CONTROLLER_ROLE = "pipeline-controller";
 
 /** Why the controller made a graph edit by itself. */
-export const PIPELINE_GRAPH_EDIT_CAUSES = ["codex-cybersecurity-refusal"] as const;
+export const PIPELINE_GRAPH_EDIT_CAUSES = ["codex-cybersecurity-refusal", "account-reserve"] as const;
 export type PipelineGraphEditCause = typeof PIPELINE_GRAPH_EDIT_CAUSES[number];
 
 /** One accepted graph edit, as the pipeline's own journal keeps it. */
@@ -477,6 +477,13 @@ export type PipelineStageAttempt = {
       account its predecessor was cut or lost on. Claude work never moves to
       another account by itself (operator decision, 2026-12-19). */
   claudeAccountKept?: string;
+  /** The operator's account reserve refused this attempt's launch before
+      anything was reserved (`accountReserve.ts`). The parked attempt is
+      admitted again once selection finds room; `resetsAt` (unix seconds) is
+      the earliest time the reserve lifts, when known. `move` asks the
+      controller's next launch pass to move unpinned Codex work to Claude,
+      with the refusal's detail. */
+  accountReserveHold?: { engine: "claude" | "codex"; resetsAt: number | null; accountIds: string[]; move?: { engine: "claude"; detail: string } };
   /** Answer that created this continuation; forces lease-free activation. */
   decisionAnswerId?: string;
   /** Lineage-adopted evidence. Historical attempts never drive the execution cursor. */
@@ -657,6 +664,8 @@ export type PipelineStageAttempt = {
   };
   outOfMemory?: Pick<import("@/lib/runtime/agentMemory").AgentMemoryKill, "at" | "limitBytes" | "limit">;
   memoryWait?: PipelineBoundedWait;
+  /** Host launch admission, including a shortage observed before a receipt exists. */
+  launchMemoryWait?: PipelineBoundedWait & { availableMiB: number | null; requiredMiB: number };
   /** Bounded wait for the remote pipeline branch after an approved review
       whose final remote read the network failed (#1692). Same shape and
       arithmetic as `controllerWait`, kept apart because that wait ends the

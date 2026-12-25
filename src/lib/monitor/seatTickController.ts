@@ -2,7 +2,7 @@ import { LEGATUS_ACCESS_CHANGED, refuseTickLegatusAgenda, resumeAfterLegatusTick
 import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { legatusDecisionsEnabled } from "@/lib/operator/settings";
-import { bindSeatAgendaNotification, seatAgendaAuthorized } from "./seatAgenda";
+import { bindSeatAgendaNotification, seatAgendaAuthorized, seatTaskRemindersAuthorized } from "./seatAgenda";
 import { SEAT_AGENDA_VERSION_PREFIX } from "./seatAgendaSchema";
 import { automaticReplacementHold } from "@/lib/orchestrator/seatTurnFence";
 import { wakeResponseRecoveryKey } from "./seatWakeResponse";
@@ -1176,7 +1176,7 @@ async function reconcileOutstandingWake(context: {
       never re-dispatches — the one that follows a send in the same check. */
   deliver?: (message: Parameters<typeof deliverConversationMessage>[0], wake: SeatTickOutstandingWake) => Promise<DeliveryOutcome>;
   /** Rebuild only after a returned refusal and proven absence. */
-  refreshWake?: (state: SeatTickProjectState, wake: SeatTickOutstandingWake) => Promise<Pick<SeatTickOutstandingWake, "text" | "commit"> | null>;
+  refreshWake?: (state: SeatTickProjectState, wake: SeatTickOutstandingWake) => Promise<(Pick<SeatTickOutstandingWake, "text" | "commit"> & { feed?: SeatTickCheckInput["feed"] }) | null>;
   /** Recheck authentication and MCP immediately before a same-key dispatch. */
   mayDispatch?: (wake: SeatTickOutstandingWake) => boolean | Promise<boolean>;
   admissionReason?: () => string | null;
@@ -1283,31 +1283,39 @@ async function reconcileOutstandingWake(context: {
   } else if (observed === "dropped") {
     settlement = { verdict: "dropped", outcome: "dropped", row: "clear",
       detail: "the layer holding the wake settled it without delivering it, so no stamp moves and the next check may raise it again" };
-  } else if (replaced) {
+  } else if (replaced || !seatTaskRemindersAuthorized(context.project, wake.conversationId, wake.commit.itemsShown ?? [], wake.commit.legatusTaskAuthority)) {
+    const target = replaced ? "the wake raised for the replaced seat" : "the wake with expired service-task authority";
     if (observed === "retained") {
       let withdrawal: Awaited<ReturnType<SeatTickSources["withdrawWake"]>>;
-      try { withdrawal = await context.sources.withdrawWake(wake, REVOKED_WAKE_REASON); }
+      try { withdrawal = await context.sources.withdrawWake(wake, replaced ? REVOKED_WAKE_REASON : "Legatus task authority changed"); }
       catch (error) { withdrawal = "unknown"; reason = redactMonitorText(error instanceof Error ? error.message : "unknown error"); }
       settlement = withdrawal === "withdrawn"
         ? { verdict: "revoked", outcome: "withdrawn", row: "clear",
-          detail: "a wake the delivery layer had accepted but not landed was taken out of its queue before it could reach the replaced seat" }
+          detail: replaced ? "a wake the delivery layer had accepted but not landed was taken out of its queue before it could reach the replaced seat"
+            : "a queued wake was withdrawn before delivery because its service-task authority changed" }
         : withdrawal === "too-late"
           ? { verdict: "revoked", outcome: "too-late", row: "keep",
-            detail: "the wake raised for the replaced seat could not be taken back: the layer holding it had already let it go, so the replaced seat may have received it; the attempt is kept under its original key until the holder settles it" }
+            detail: replaced ? "the wake raised for the replaced seat could not be taken back: the layer holding it had already let it go, so the replaced seat may have received it; the attempt is kept under its original key until the holder settles it"
+              : "the holder could not withdraw the wake before dispatch; the original key remains outstanding until delivery is settled" }
           : { verdict: "revoked", outcome: "unknown", row: "keep",
-            detail: `the wake raised for the replaced seat could not be revoked: the layer holding it did not answer${reason ? ` (${reason})` : ""}; it is asked again at the next check` };
+            detail: `${target} could not be revoked: the layer holding it did not answer${reason ? ` (${reason})` : ""}; it is asked again at the next check` };
     } else if (observed === "uncertain") {
       settlement = { verdict: "uncertain", outcome: "uncertain", row: "keep",
-        detail: "the layer holding the wake raised for the replaced seat ended it without proving arrival; the original key and all obligations remain outstanding, and no wake replaces it" };
+        detail: `the layer holding ${target} ended it without proving arrival; the original key and all obligations remain outstanding, and no wake replaces it` };
     } else if (observed === "absent" && !wake.operationId && wake.text && wake.dispatch?.state === "refused" && state.accounting) {
       const accounting = tickAccounting(state.accounting.filename, context.project);
       if (!(await seatTickMutation("settleAbsent", () => accounting.settleAbsent(wake)))) return accounting.readState();
       state = accounting.readState();
       settlement = { verdict: "revoked", outcome: "unsent", row: "clear",
-        detail: "the wake raised for the replaced seat was refused by the delivery layer before it reserved anything, and the record holds nothing under its key and the returned dispatch token was fenced atomically: the attempt is released unsent with nothing it named acknowledged, and the successor's next check raises its own wake" };
+        detail: replaced ? "the wake raised for the replaced seat was refused by the delivery layer before it reserved anything, and the record holds nothing under its key and the returned dispatch token was fenced atomically: the attempt is released unsent with nothing it named acknowledged, and the successor's next check raises its own wake"
+          : "the holder confirmed the wake with expired service-task authority was never admitted; its task rows remain eligible" };
+    } else if (!replaced && observed === "absent" && !wake.operationId && !wake.dispatch && state.accounting) {
+      const accounting = tickAccounting(state.accounting.filename, context.project);
+      if (!(await seatTickMutation("cancelUndispatched", () => accounting.cancelUndispatched(wake)))) return accounting.readState();
+      return accounting.readState();
     } else {
       settlement = { verdict: "revoked", outcome: "unknown", row: "keep",
-        detail: `the wake raised for the replaced seat could not be revoked: no holder could account for it${reason ? ` (${reason})` : ""}; it is asked again at the next check` };
+        detail: `${target} could not be revoked: no holder could account for it${reason ? ` (${reason})` : ""}; it is asked again at the next check` };
     }
   } else if (observed === "uncertain" && !wake.commit.urgentLegatus && wake.dispatch?.state !== "active"
     && (wake.dispatch?.state === "returned" || overdue)
@@ -1348,7 +1356,9 @@ async function reconcileOutstandingWake(context: {
         return accounting.readState();
       }
       // The state revision and dispatch identity fence concurrent refreshes and admissions.
-      await seatTickMutation("writeState", () => accounting.writeState({ ...fresh, outstandingWake: { ...current, ...payload } }));
+      const { text, commit, feed } = payload;
+      if (feed) commit.shadowObservation = await feed.freeze(fresh);
+      await seatTickMutation("writeState", () => accounting.writeState({ ...fresh, outstandingWake: { ...current, text, commit } }));
       state = accounting.readState();
       wake = state.outstandingWake!;
     } else if (!wake.dispatch) {
@@ -1805,7 +1815,8 @@ function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickW
   return commit.urgentLegatus
     ? { origin: { kind: "agent" as const, role: "legatus", project: commit.urgentLegatus.project,
       conversationId: commit.urgentLegatus.conversationId }, policy: "queue" as const }
-    : { origin: delegatusMessageOrigin("seat-tick", project), policy: "context-or-queue" as const };
+    : { origin: { ...delegatusMessageOrigin("seat-tick", project),
+      ...(commit.legatusTaskAuthority ? { legatusTaskAuthority: commit.legatusTaskAuthority } : {}) }, policy: "context-or-queue" as const };
 }
 
 function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString(), orders?: SeatTickOrders) {
@@ -1908,6 +1919,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     priorReportKeys: input.state.reportsOwed?.map(entry => entry.key),
     frozenText: text,
   });
+  if (input.legatusTaskAuthority && commit?.itemsShown?.some(version => version.startsWith("reminder:"))) {
+    commit.legatusTaskAuthority = input.legatusTaskAuthority;
+  }
   return { text, commit: commit!, renderedVerdict };
 }
 
@@ -2544,7 +2558,7 @@ async function check(
     const sender = wake.commit.urgentLegatus;
     if (sender?.senderEpoch !== undefined && currentLegatusSeat(sender.conversationId)?.seatEpoch !== sender.senderEpoch)
       throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
-    if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? []))
+    if (!seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? [], wake.commit.legatusTaskAuthority))
       throw new DeliveryAdmissionRefusedError(sender ? LEGATUS_ACCESS_CHANGED : "legatus-project-scope-changed");
   };
   const reconcileResponse = async (phase: "opening" | "landed") => {
@@ -2827,7 +2841,7 @@ async function check(
       recoveryAuthorityGuard: () => { responseGuard(wake); retryAdmission?.authorityGuard(); } }),
     refreshWake: async (state, wake) => {
       if (wake.commit.urgentLegatus) {
-        return seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? [])
+        return seatAgendaAuthorized(canonical, wake.conversationId, wake.commit.itemsShown ?? [], wake.commit.legatusTaskAuthority)
           ? { text: wake.text, commit: wake.commit } : null;
       }
       const deployment = await gatherSeatTickDeployInput(canonical, state, policy, sources);
@@ -2842,7 +2856,7 @@ async function check(
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
       const { text, commit } = alarmPayload(input, verdict, issues, undefined, seatTickOrders(sources, input.project, input.seat.conversationId, input.state.ordersShown));
-      return { text, commit };
+      return { text, commit, feed: commit.urgentLegatus ? undefined : input.feed };
     },
     mayDispatch: async wake => {
       if (quotaHeld) { admissionDetail = "seat quota recovery retains the original request"; return false; }
@@ -3030,6 +3044,7 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
+      ...(input.feed ? { feed: input.feed.counts } : {}),
       detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
     await askRetired();
     appendRecord(record); return record;
@@ -3216,6 +3231,7 @@ async function check(
       const urgent = commit.urgentLegatus;
       const sender = urgent && currentLegatusSeat(urgent.conversationId);
       if (urgent && sender) urgent.senderEpoch = sender.seatEpoch;
+      if (!commit.urgentLegatus && input.feed) commit.shadowObservation = await input.feed.freeze(state);
       const responseStart = await sources.wakeResponseStart?.(input.seat.conversationId);
       const wake = {
         clientMessageId, conversationId: input.seat.conversationId, seatEpoch: input.seat.seatEpoch,
@@ -3352,6 +3368,8 @@ async function check(
   catch (error) { maintenanceDetails.push(`release launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
   try { const detail = !activeDrain() && await dependencies.maintenance?.launchIfDue(input); if (detail) maintenanceDetails.push(detail); }
   catch (error) { maintenanceDetails.push(`maintenance launch: ${redactMonitorText(error instanceof Error ? error.message : "failed")}`); }
+  const wouldWake = input.feed && verdict.kind === "quiet" && input.settings.enabled && input.seat?.turn === "idle"
+    && !state.outstandingWake ? await input.feed.forecast(Date.parse(state.lastWakeAt ?? "") || 0, input.settings.wakeIntervalMs) : undefined;
   const record: SeatTickRunRecord = {
     schemaVersion: 1,
     at,
@@ -3362,6 +3380,7 @@ async function check(
     items: verdict.kind === "wake" ? verdict.items.length : 0,
     deferred: verdict.kind === "wake" ? verdict.deferred : 0,
     eventsThrough: state.eventsThrough ?? 0,
+    ...(input.feed ? { feed: { ...input.feed.counts, ...(wouldWake ? { wouldWake } : {}) } } : {}),
     delivery,
     detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources(), seatTickIntervalNote()].filter((part): part is string => !!part).join("; ") || null,
   };

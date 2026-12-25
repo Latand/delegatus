@@ -2158,6 +2158,7 @@
 .card-state:has(> .task-progress) .card-state-words:not(.motion) { -webkit-line-clamp: 3; line-clamp: 3; }
 /* The check names appear only here, so let them wrap in a narrow column. */
 .card-state .card-state-words[data-check-lane] { display: block; overflow-wrap: anywhere; }
+.card-state .card-state-words[data-card-memory-wait]:not(.motion) { display: block; -webkit-line-clamp: unset; line-clamp: none; overflow: visible; }
 .card-state-age { color: var(--color-muted); white-space: nowrap; }
 .card-state[data-card-state="you"] .card-state-words { color: var(--color-primary); font-weight: 600; }
 .card-state-toggle { display: flex; flex: 1; min-width: 0; text-align: left; color: inherit; border-radius: 4px; padding: 0 2px; margin: 0 -2px; }

@@ -27,6 +27,7 @@ export const WORKSPACE_ROUTES = {
   "/api/accounts/inactive": "owner",
   "/api/accounts/install": "owner",
   "/api/accounts/install/[operationId]": "owner",
+  "/api/accounts/reserve": "owner",
   "/api/activity": "collection",
   "/api/activity/tokens": "collection",
   "/api/activity/year": "owner",

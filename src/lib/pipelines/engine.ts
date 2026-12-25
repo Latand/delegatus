@@ -55,7 +55,7 @@ import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationSt
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
 import type { RuntimeSwitchDelivery } from "./runtimeSwitch";
-import type { PipelineAccountHold, PipelineRuntimeSwitch } from "./types";
+import type { PipelineAccountHold, PipelineGraphEditCause, PipelineRuntimeSwitch } from "./types";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { isAccountMutationContention } from "@/lib/accounts/contentionMessage";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
@@ -101,6 +101,7 @@ import { requestAccountMigrationTick } from "@/lib/accounts/migration/controller
 import { effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { LAUNCH_MEMORY_FLOOR_MIB, readLaunchMemoryShortage, spawnMemoryRefusalMiB } from "@/lib/agent/spawnMemory";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { transcriptAllowed } from "@/lib/agent/spawnParent";
@@ -194,7 +195,8 @@ import { acceptedSkipInputHead, renderStagePrompt } from "./prompts";
 import { resolveStageTestGuidance } from "./testGuidance";
 import { namedStageRuntime, takeTableRuntime, tableForBoundWork, tableForHeldEngine } from "./tableRuntime";
 import { PIPELINE_ROLE_IDS, pipelineRoleLookup, resolvePipelineRole, stageRuntimeIsExplicit, validatePipelineRoleParams, type PipelineRoleLookup } from "./roles";
-import { isReadOnlyLockedRole } from "@/lib/roles/locks";
+import { isReadOnlyLockedRole, lockedEngine } from "@/lib/roles/locks";
+import { stageAccountPinnedByOperator } from "./operatorAccountPin";
 import { stageMemoryForLaunch } from "@/lib/memory/roleStage";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
 import { ROLE_MEMORY_PREPARATION_MESSAGE, isRoleMemoryDeferralReason, ROLE_MEMORY_CHANGED_MESSAGE, roleMemoryRevisionToken, storedLessonRevision } from "@/lib/memory/roleStore";
@@ -380,6 +382,9 @@ export interface PipelinePorts {
     /** Delegatus, not the stage, picked `requestedAccountId` (a recovery or
         runtime-switch target); absent means the account was named. */
     accountChosenAutomatically?: boolean;
+    /** The operator pinned `requestedAccountId`, so their account reserve
+        does not refuse it (`stageAccountPinnedByOperator`). */
+    reserveExempt?: boolean;
     /** Accounts proven unavailable by earlier attempts of this same activation. */
     unavailableAccountIds?: string[];
     title: string;
@@ -499,6 +504,7 @@ export interface PipelinePorts {
       the retry's project, role and stage profile, so the required headroom is
       the scoped cap that retry will launch with. */
   memoryHeadroom?(priorLimitBytes: number, launch?: AgentMemoryScopeInput): { availableBytes: number; requiredBytes: number } | null;
+  launchMemoryShortage?(): number | null | Promise<number | null>;
   /** Null means hosted, a timestamp means dead/absent since then, and undefined
       means the registry cannot provide authoritative host evidence. */
   conversationHostUnavailableSince?(conversationId: string): Promise<string | null | undefined>;
@@ -934,6 +940,7 @@ async function spawnPipelineAgent(
   const request = {
     project: input.project, requestedId: input.requestedAccountId, model: input.role.model,
     requireCapacity: input.requireAccountCapacity,
+    ...(input.reserveExempt && input.requestedAccountId && !input.accountChosenAutomatically ? { reserveExempt: true } : {}),
     ...((input.unavailableAccountIds?.length || (serviceTier && offers?.lacking.length))
       ? { unavailableIds: [...input.unavailableAccountIds ?? [], ...(serviceTier ? offers?.lacking ?? [] : [])] } : {}),
   };
@@ -2378,7 +2385,10 @@ export function defaultPipelinePorts(
         error: receipt.error,
         staged: receipt.key !== null,
         neverBegan: receipt.state === "failed" && !receipt.rejection
-          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
+          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error)
+            || spawnMemoryRefusalMiB(receipt.error) !== null && failedUnstagedLaunchSetup(receipt)
+              && (receipt.hostSetup?.memoryExecWithheld === true || receipt.hostSetup?.phase !== "executing"
+                && receipt.hostSetup?.execPermitGranted !== true && !receipt.hostSetup?.processes.length))
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
@@ -2926,6 +2936,7 @@ export function defaultPipelinePorts(
       && Boolean(snapshot().conversations[conversationId as ViewerConversationId]),
     conversationRuntime: (conversationId) => conversationRuntime(snapshot(), conversationId),
     memoryHeadroom: (priorLimitBytes, launch) => agentMemoryHeadroom(Object.values(snapshot().entries).filter((entry) => entry.structuredHost && entry.status !== "dead" && entry.status !== "unhosted").length + 1, priorLimitBytes, launch ? agentMemoryScopes(launch) : undefined),
+    launchMemoryShortage: readLaunchMemoryShortage,
     conversationOutOfMemory: async (conversationId) => {
       const current = snapshot();
       const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -4611,17 +4622,21 @@ function codexRefusalsOfStage(pipeline: Pipeline, stage: PipelineStage, attempt:
       .filter(entry => entry.action === "wait" && codexCybersecurityRefusal(entry.condition)).length, 0);
 }
 
-/** Rewrite the stage onto the role's Claude equivalent at Opus. Every later
-    attempt of the stage binds it. A Codex account pin is dropped so the
-    project's normal Claude selection applies. Returns a refusal reason. */
-function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): string | null {
+/** Rewrite the stage onto the role's Claude equivalent: at Opus after Codex
+    refusals, at the role's own Claude model when the operator's reserve holds
+    every allowed Codex account. Every later attempt of the stage binds it. A
+    Codex account pin is dropped so the project's normal Claude selection
+    applies. Returns a refusal reason. */
+function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts,
+  cause: PipelineGraphEditCause = "codex-cybersecurity-refusal"): string | null {
   const from = attempt.effectiveRole;
   const row = stage.role ? { roleId: stage.role.roleId } : undefined;
   // A role that leaves model or effort to its default maps by the role row alone.
   const equivalent = equivalentConfig({ engine: from.engine, model: from.model ?? "", effort: from.effort ?? "high" }, "claude", row);
-  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", "opus", equivalent.effort) : null)
-    ?? clampEffortToScale("claude", "opus", from.effort ?? "high") ?? "high";
-  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model: "opus", effort,
+  const model = cause === "account-reserve" && equivalent.engine === "claude" && equivalent.model ? equivalent.model : "opus";
+  const effort = (equivalent.engine === "claude" ? clampEffortToScale("claude", model, equivalent.effort) : null)
+    ?? clampEffortToScale("claude", model, from.effort ?? "high") ?? "high";
+  const resolved = resolvePipelineRole({ role: stage.role, engine: "claude", model, effort,
     access: isReadOnlyLockedRole(stage.role?.roleId) ? undefined : stage.access }, stage.kind, ports.roleLookup, pipeline.project);
   if (!resolved.role) return resolved.error ?? "the role has no Claude configuration";
   if (resolved.role.engine !== "claude" || !isEffectiveRole(resolved.role)) return "the role has no Claude configuration";
@@ -4640,8 +4655,9 @@ function moveRefusedStageToClaudeOpus(pipeline: Pipeline, stage: PipelineStage, 
   if (pinned) delete stage.account;
   recordGraphEdit(pipeline, ports, PIPELINE_CONTROLLER_ACTOR, {
     action: "override-stage", stageId: stage.id, ...reach, ...(pinned ? { accountOverride: null } : {}),
-    cause: "codex-cybersecurity-refusal",
-    summary: `moved stage ${stage.id} to Claude ${resolved.role.model} ${resolved.role.effort} after Codex refused it twice as a cybersecurity risk${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
+    cause,
+    summary: `moved stage ${stage.id} to Claude ${resolved.role.model} ${resolved.role.effort} ${cause === "account-reserve"
+      ? "because the operator's reserve holds every allowed Codex account" : "after Codex refused it twice as a cybersecurity risk"}${pinned ? "; the Codex account pin was cleared" : ""}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}`,
   });
   return null;
 }
@@ -8397,6 +8413,51 @@ function deployCutHoldsAttempt(cut: StageInterruption | null, ports: PipelinePor
 }
 
 const MEMORY_WAIT_BUDGET = { budgetMs: 30 * 60_000, retryBaseMs: 60_000, retryMaxMs: 5 * 60_000 };
+const LAUNCH_MEMORY_WAIT = { budgetMs: 30 * 60_000, retryBaseMs: 5_000, retryMaxMs: 30_000 };
+const LAUNCH_MEMORY_DETAIL = "waiting for launch memory: ";
+
+function launchMemoryWaitDetail(availableMiB: number): string {
+  return `${availableMiB} MiB RAM available, ${LAUNCH_MEMORY_FLOOR_MIB} MiB required`;
+}
+
+async function parkLaunchMemoryWait(pipeline: Pipeline, attempt: PipelineStageAttempt, availableMiB: number): Promise<void> {
+  if (attempt.launchMemoryWait) attempt.launchMemoryWait.availableMiB = availableMiB;
+  await park(pipeline, `Launch memory did not recover within 30 minutes (${launchMemoryWaitDetail(availableMiB)}). Retry stage after memory is freed.`, attempt);
+}
+
+function launchMemoryRetry(attempt: PipelineStageAttempt, now: string) {
+  return nextBoundedWait(attempt.launchMemoryWait, now, now, LAUNCH_MEMORY_WAIT);
+}
+
+function bookLaunchMemoryRetry(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  next: NonNullable<ReturnType<typeof launchMemoryRetry>>, availableMiB: number, ports: PipelinePorts): void {
+  attempt.launchMemoryWait = { ...next.wait, availableMiB, requiredMiB: LAUNCH_MEMORY_FLOOR_MIB };
+  pipeline.stateDetail = LAUNCH_MEMORY_DETAIL + launchMemoryWaitDetail(availableMiB);
+  ports.scheduleTick?.(next.delayMs);
+}
+
+async function holdForLaunchMemory(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): Promise<boolean> {
+  if (!ports.launchMemoryShortage && !attempt.launchMemoryWait) return false;
+  let now = ports.now();
+  if (unixMs(attempt.launchMemoryWait?.retryAfter ?? "") > unixMs(now)) return true;
+  const memory = ports.launchMemoryShortage?.() ?? null;
+  const availableMiB = memory instanceof Promise ? await memory : memory;
+  if (memory instanceof Promise) now = ports.now();
+  if (availableMiB === null) {
+    delete attempt.launchMemoryWait;
+    if (pipeline.stateDetail?.startsWith(LAUNCH_MEMORY_DETAIL)) pipeline.stateDetail = null;
+    return false;
+  }
+  const next = launchMemoryRetry(attempt, now);
+  if (next) bookLaunchMemoryRetry(pipeline, attempt, next, availableMiB, ports);
+  else await parkLaunchMemoryWait(pipeline, attempt, availableMiB);
+  return true;
+}
+
+function refusedLaunchMemory(receipt: PipelineSpawnReceipt | null): number | null {
+  return receipt?.state === "failed" && receipt.neverBegan === true ? spawnMemoryRefusalMiB(receipt.error) : null;
+}
+
 async function retryOutOfMemoryStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, kill: AgentMemoryKill, ports: PipelinePorts): Promise<void> {
   const attempts = runFor(pipeline, stage.id)!.attempts;
   const previous = attempts[attempts.indexOf(attempt) - 1];
@@ -10500,6 +10561,12 @@ async function spawnCorrelatedRunStage(
           : isLaunchAdmissionContention(error) || isAccountMutationContention(message) || message.includes(REGISTRY_WRITER_BUSY) ? "writer"
             : isStructuredDeliveryControllerFailure(message) ? "controller" : "host",
           expired ? attempt.spawnAdmissionBudget!.lastFailure ?? message : message);
+        const memoryReceipt = attempt.launchId && spawnMemoryRefusalMiB(message) !== null ? ports.spawnReceipt(attempt.launchId) : null;
+        if (memoryReceipt?.error === message && refusedLaunchMemory(memoryReceipt) !== null) {
+          controllerFailure = message;
+          failedReceipt = memoryReceipt;
+          break;
+        }
         if (!isTransientStructuredSpawnFailure(message)) throw error;
         /* An unavailable controller is a publication this process is between,
            not a rejected launch, so it gets the wall-clock wait budget; every
@@ -10544,12 +10611,14 @@ async function spawnCorrelatedRunStage(
       // charged between calls. CPU and update holds suspend that clock.
       const failedAt = ports.now();
       if (failedReceipt) {
-        if (await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist, true)) return;
+        const memoryMiB = refusedLaunchMemory(failedReceipt);
+        if (memoryMiB === null && await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist, true)) return;
         /* Claimed under the identity retry-stage uses, so a later manual
            retry of the same launch is idempotent; a claim that finds the
            receipt settled after all parks, and the completed-receipt
            reconcile adopts the launch on the next tick. */
         const deferred = await deferRetiredLaunchRetry(pipeline, stage, attempt, failedReceipt, admissionStartedAt, failedAt, ports);
+        if (memoryMiB !== null) assertSetupCurrent();
         if (deferred === "exhausted" && (controllerFailure === SEND_LOST_REASON || isLaunchWriterRefusal(controllerFailure))) {
           throw new Error(controllerWaitParkDetail(attempt, failedAt, controllerFailure));
         }
@@ -10568,6 +10637,7 @@ async function spawnCorrelatedRunStage(
       if (bookControllerWaitRound(attempt, admissionStartedAt, failedAt, ports, spawnWaitBudget(controllerFailure)) === "exhausted") {
         throw new SpawnAdmissionBudgetExhausted(spawnAdmissionFailure(attempt) ?? controllerFailure);
       }
+      delete attempt.launchMemoryWait;
       attempt.state = "pending";
       setCursorState(pipeline, stage.id, "pending");
       syncControllerWaitStateDetail(pipeline, attempt, controllerFailure);
@@ -10623,6 +10693,7 @@ async function spawnCorrelatedRunStage(
     delete attempt.backgroundWait;
     delete attempt.controllerWait;
     delete attempt.spawnAdmissionBudget;
+    delete attempt.launchMemoryWait;
     if (spawned.memoryCap) attempt.memoryCap = spawned.memoryCap;
     attempt.launchId = spawned.launchId;
     attempt.conversationId = spawned.conversationId;
@@ -10647,6 +10718,8 @@ async function spawnCorrelatedRunStage(
       || pipeline.stateDetail?.startsWith("stage spawn deferred: ")) pipeline.stateDetail = null;
   } catch (error) {
     if (error instanceof ActivationSuperseded) throw error;
+    // Anything thrown here is another hold or a park, never a memory refusal.
+    delete attempt.launchMemoryWait;
     if (roleMemoryDeferralReason(error)) {
       if (attempt.launchId) {
         attempt.roleMemoryDispatchWait ??= { launchId: attempt.launchId,
@@ -10779,17 +10852,113 @@ async function spawnCorrelatedRunStage(
           await retireStageGitGuard(attempt.launchId);
         }
       }
+      let parkDetail = detail;
       if (!attempt.launchId && !attempt.conversationId && !attempt.agentPath && !attempt.paneId
         && (error instanceof ProjectAccountRefusedError || error instanceof AccountAuthenticationRequiredError)) {
         if (error instanceof AccountAuthenticationRequiredError) attempt.accountId = error.accountId;
         attempt.completedAt = ports.now();
+        if (error instanceof ProjectAccountRefusedError) {
+          const reserve = await settleAccountReserveRefusal(pipeline, stage, attempt, error, detail, ports, persist);
+          if (reserve === "deferred") return;
+          if (reserve) parkDetail = reserve;
+        }
       }
-      await park(pipeline, detail, attempt);
+      await park(pipeline, parkDetail, attempt);
     }
   } finally {
     /* The key only means "this spawn is in flight in this process". */
     spawnsThisProcess.delete(attemptKey(pipeline, stage, attempt));
   }
+}
+
+/** Longest single timer for a reserve wake; the controller's periodic pass covers the rest. */
+const ACCOUNT_RESERVE_WAKE_MAX_MS = 6 * 3_600_000;
+
+/** The controller wants this unpinned Codex stage on Claude: the reserve holds every allowed Codex account. */
+function movableByAccountReserve(stage: PipelineStage, attempt: PipelineStageAttempt): boolean {
+  const engine = attempt.effectiveRole.engine;
+  return engine === "codex" && !attemptStage(stage, attempt).account?.trim() && !providerTargetAccountOn(attempt, engine)
+    && lockedEngine(attempt.effectiveRole.roleId) !== "codex";
+}
+
+/**
+ * A launch the operator's account reserve refused before anything was
+ * reserved. It runs inside the launch, which may hold only a copy of the lane
+ * (the activation drain writes back the attempt, the lane state and the
+ * cursor), so it changes nothing else:
+ *
+ * - unpinned Codex work whose role may run on Claude goes back to pending
+ *   with a request to move; the controller's next launch pass makes the move
+ *   on the live record (`moveAccountReserveStage`), and answers "deferred";
+ * - anything else (a pinned stage, Claude work, a role locked to its engine)
+ *   parks with the reserve's reason. The attempt keeps a structured hold, so
+ *   the controller admits it again once selection finds room, and a wake is
+ *   booked for the time the reserve lifts.
+ *
+ * Returns null when the refusal was not the reserve's.
+ */
+async function settleAccountReserveRefusal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  error: ProjectAccountRefusedError, detail: string, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<"deferred" | string | null> {
+  const resolution = error.resolution;
+  const engine = attempt.effectiveRole.engine;
+  if (resolution.kind !== "exhausted" || !resolution.reserve || (engine !== "claude" && engine !== "codex")) return null;
+  attempt.accountReserveHold = { engine, resetsAt: resolution.resetsAt, accountIds: [...resolution.reserve.accountIds] };
+  if (movableByAccountReserve(stage, attempt)) {
+    attempt.accountReserveHold.move = { engine: "claude", detail: redactBounded(detail, 600) };
+    attempt.state = "pending";
+    attempt.error = null;
+    attempt.completedAt = null;
+    setCursorState(pipeline, stage.id, "pending");
+    pipeline.stateDetail = `moving stage ${stage.id} to Claude: the operator's reserve holds every allowed Codex account`;
+    await persist();
+    ports.scheduleTick?.(0);
+    return "deferred";
+  }
+  if (resolution.resetsAt !== null) {
+    const wait = resolution.resetsAt * 1_000 - unixMs(ports.now());
+    ports.scheduleTick?.(Math.min(ACCOUNT_RESERVE_WAKE_MAX_MS, Math.max(0, wait) + 1_000));
+  }
+  return detail;
+}
+
+/**
+ * The move a reserve refusal asked for, made on the live record before the
+ * stage launches again: the stage takes the role's Claude equivalent (a graph
+ * edit with the cause `account-reserve`), the refused attempt fails with the
+ * reserve's reason and a new attempt launches on Claude. A move the role cannot
+ * make parks the refused attempt with the reason and the failure; it keeps its
+ * hold, so it is admitted again on Codex once the reserve lifts.
+ */
+async function moveAccountReserveStage(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  const hold = attempt.accountReserveHold;
+  if (!hold?.move || attempt.launchId || attempt.conversationId || attempt.agentPath || attempt.paneId) return false;
+  const detail = hold.move.detail;
+  delete hold.move;
+  const now = ports.now();
+  const refused = movableByAccountReserve(stage, attempt)
+    ? moveRefusedStageToClaudeOpus(pipeline, stage, attempt, ports, "account-reserve") : "the stage is pinned or no longer on Codex";
+  attempt.completedAt = now;
+  if (refused) {
+    await park(pipeline, `${detail}; moving it to Claude failed: ${redactBounded(refused, 300)}`, attempt);
+    if (hold.resetsAt !== null) {
+      const wait = hold.resetsAt * 1_000 - unixMs(now);
+      ports.scheduleTick?.(Math.min(ACCOUNT_RESERVE_WAKE_MAX_MS, Math.max(0, wait) + 1_000));
+    }
+    await persist();
+    return true;
+  }
+  attempt.state = "failed";
+  attempt.error = detail;
+  setCursorState(pipeline, stage.id, "pending");
+  const retry = await newAttempt(pipeline, stage, now, "account-limit");
+  if (retry) {
+    pipeline.state = "running";
+    pipeline.stateDetail = `moved stage ${stage.id} to Claude ${stage.effectiveRole.model}: the operator's reserve holds every allowed Codex account`;
+  }
+  await persist();
+  ports.scheduleTick?.(0);
+  return true;
 }
 
 async function holdStageLaunchForUpdate(pipeline: Pipeline, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
@@ -10811,6 +10980,7 @@ function stageStartRetryHeld(pipeline: Pipeline, now: number): boolean {
   const attempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
   return !!attempt && attempt.state === "pending" && (Boolean(openRuntimeSwitch(attempt))
     || unixMs(attempt.memoryWait?.retryAfter ?? "") > now
+    || unixMs(attempt.launchMemoryWait?.retryAfter ?? "") > now
     || unixMs(attempt.controllerWait?.retryAfter ?? "") > now
     || unixMs(attempt.providerWait?.resumeAt ?? "") > now);
 }
@@ -11140,6 +11310,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
         return { role, runtimeProfile: pipelineStageRuntimeProfile(bound), cwd: pipeline.worktreeDir!, project: pipeline.project,
           ...(memory.learnedRules ? { learnedRules: memory.learnedRules } : {}), ...(memory.cleanMemory ? { cleanMemory: true } : {}),
           requestedAccountId: record.to.accountId, ...(record.to.accountPinned ? {} : { accountChosenAutomatically: true }),
+          ...(record.to.accountPinned && record.actor.kind === "operator" && !pipeline.workspace ? { reserveExempt: true } : {}),
           title: pipelineStageTitle(pipeline.task, stage.id), prompt: composed,
           parentPath: record.from.agentPath, clientAttemptId: `switch_${record.seq}_${clientAttemptId(pipeline, stage, attempt)}`.slice(0,128),
           creatorConversationId: pipeline.srcConversationId, workspace: pipeline.workspace, supersedes: record.from.conversationId,
@@ -11462,7 +11633,8 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
     resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine,
       { project: pipeline.project, model: replacement.effectiveRole.model,
         ...(preserveAccountPin
-          ? { requestedId: requestedAccountId, requireCapacity: true }
+          ? { requestedId: requestedAccountId, requireCapacity: true,
+            ...(stageAccountPinnedByOperator(pipeline, stage, requestedAccountId) ? { reserveExempt: true } : {}) }
           : { ...(configuredRetry ? { requestedId: null } : { preferredId: attempt.accountId }) }),
         unavailableIds: [...new Set([...blocked && engine === attempt.effectiveRole.engine && attempt.accountId ? [attempt.accountId] : [], ...holds.map(hold => hold.accountId)])] });
   } catch (error) {
@@ -11944,8 +12116,13 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       if (transportError) { if (!provider) throw new HostedCloudError(transportError, "unavailable"); throw new Error(transportError); }
       const client = provider!;
       const modelMatches = (reported: string | null) => !!reported && (client.sameModel?.(reported, bound.model!) ?? reported === bound.model);
+      const operatorPin = stageAccountPinnedByOperator(pipeline, stage, bound.account);
       const resolve = (requestedId: string | null, unavailableIds: string[] = []) => {
-        const request = { project: pipeline.project, requestedId, unavailableIds, model: attempt.effectiveRole.model, requireCapacity: requestedId === null };
+        // A submitted task is continuity, and the operator's own pin passes
+        // their reserve; the reserve fences only a new submission.
+        const reserveExempt = requestedId !== null && (!!cloud.taskId || recovering || (operatorPin && requestedId === bound.account));
+        const request = { project: pipeline.project, requestedId, unavailableIds, model: attempt.effectiveRole.model, requireCapacity: requestedId === null,
+          ...(reserveExempt ? { reserveExempt: true } : {}) };
         return ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       };
       const assertLane = () => {
@@ -12512,7 +12689,8 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
           candidate.conversationId && !(run.stageId === stage.id && candidate.n === attempt.n)));
         if (ports.stageHostTreeStillRunning?.(prior.map(candidate => candidate.conversationId!))) throw new Error(`${label} prior stage writer is still running`);
         assertProactivePipelineExecution(current, "effect");
-        const request = { project: pipeline.project, requestedId: cloud.accountId ?? attempt.accountId, model: attempt.effectiveRole.model, requireCapacity: false };
+        // Continuity for work that already ran there: the reserve fences new launches only.
+        const request = { project: pipeline.project, requestedId: cloud.accountId ?? attempt.accountId, model: attempt.effectiveRole.model, requireCapacity: false, reserveExempt: true };
         const account = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
         if (account.kind !== "available") throw new Error(`${label} account ${account.kind}`);
       };
@@ -12618,6 +12796,8 @@ async function tickRunStage(
     }
   }
   if (await settleOnRecordedReport(pipeline, stage, attempt, ports, persist)) return;
+  // Every way a launch can settle as running ends its memory wait.
+  if (attempt.state === "running") delete attempt.launchMemoryWait;
   if (attempt.launchId && attempt.state === "spawning") {
     const receipt = ports.spawnReceipt(attempt.launchId);
     const recovery = receipt?.state === "path-pending" ? stagedLaunchRecovery(receipt) : null;
@@ -12642,6 +12822,7 @@ async function tickRunStage(
   }
 
   if (attempt.state === "pending") {
+    if (await moveAccountReserveStage(pipeline, stage, attempt, ports, persist)) return;
     if (!attempt.spawnAdmissionBudget && (attempt.spawnCalls ?? 0) > 0 && attempt.controllerWait?.budgetMs !== undefined) {
       // Capture legacy allowance and diagnostics before a hold replaces the
       // display reason, and let the shared gates suspend its waiting clock.
@@ -12666,6 +12847,11 @@ async function tickRunStage(
       return;
     }
     if (await holdStageLaunchForUpdate(pipeline, ports, persist)) return;
+    const launchMemoryWait = attempt.launchMemoryWait;
+    if (await holdForLaunchMemory(pipeline, attempt, ports)) {
+      ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+      return;
+    }
     if (await waitForMemory(pipeline, stage, attempt, ports)) {
       ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
       return;
@@ -12711,7 +12897,9 @@ async function tickRunStage(
       let resolution: ReturnType<typeof accountManager.resolveProjectSpawn>;
       try {
         const model = attempt.definition ? attempt.effectiveRole.model : stage.effectiveRole.model;
-        const request = { project: pipeline.project, model, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}) };
+        const reserveExempt = requestedId === attemptStage(stage, attempt).account && stageAccountPinnedByOperator(pipeline, stage, requestedId);
+        const request = { project: pipeline.project, model, requestedId, unavailableIds, ...(claudeSource ? { requireCapacity: true } : {}),
+          ...(reserveExempt ? { reserveExempt: true } : {}) };
         resolution = ports.resolveProjectSpawn?.(engine, request) ?? accountManager.resolveProjectSpawn(engine, request);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
@@ -12838,6 +13026,10 @@ async function tickRunStage(
     bindAttemptDefinition(stage, attempt, ports);
     attempt.executionRuntime ??= "local";
     const bound = attemptStage(stage, attempt);
+    /* A healthy sample here is not the last word: the launch measures again
+       right before exec. Its refusal continues this wait, so the deadline
+       stays the first one. A hold above ended the wait for good. */
+    if (launchMemoryWait) attempt.launchMemoryWait = launchMemoryWait;
     attempt.state = "spawning";
     attempt.startedAt = activationNow;
     if (attempt.accounting) attempt.accounting.startedAt ??= activationNow;
@@ -12872,6 +13064,7 @@ async function tickRunStage(
         requestedAccountId: bound.account ?? providerTargetAccountOn(attempt, attempt.effectiveRole.engine) ?? claudeRetryAccount ?? null,
         requireAccountCapacity: Boolean(providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || priorAttempt?.suspension),
         ...(!bound.account && (providerTargetAccountOn(attempt, attempt.effectiveRole.engine) || claudeRetryAccount) ? { accountChosenAutomatically: true } : {}),
+        ...(stageAccountPinnedByOperator(pipeline, stage, bound.account) ? { reserveExempt: true } : {}),
         unavailableAccountIds: claudeStaysOnAccount(attempt.effectiveRole.engine) && !claudeLaunchTarget ? [] : [...new Set(usageLimitsOn(attempt, attempt.effectiveRole.engine)
           .filter((limited) => !providerAccountRecovered(pipeline, attempt, limited.accountId, limited.limitedAt ?? null, limited.resetsAt, ports))
           .map((limited) => limited.accountId).concat(((attempt.providerRecoveryBudget?.engine ?? attempt.effectiveRole.engine) === attempt.effectiveRole.engine
@@ -14463,11 +14656,13 @@ function availableProviderRetryAccount(pipeline: Pipeline, stage: PipelineStage,
         && wait.resetsAt * 1_000 + 60_000 <= unixMs(ports.now())) return null;
       const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
         project: pipeline.project, model: attempt.effectiveRole.model, requestedId: own, requireCapacity: true,
+        ...(stageAccountPinnedByOperator(pipeline, stage, own) ? { reserveExempt: true } : {}),
       });
       return resolution.kind === "available" && resolution.account.accountId === own && (!allowed || allowed.includes(own)) ? own : null;
     }
     const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
       project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+      ...(stageAccountPinnedByOperator(pipeline, stage, pinned) ? { reserveExempt: true } : {}),
     });
     return resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
       && (!allowed || allowed.includes(resolution.account.accountId))
@@ -14495,8 +14690,11 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
     const authRefusal = attempt.error === `${engine} account requires authentication`;
     const capacityRefusal = attempt.error.startsWith(`no allowed ${engine} account has capacity for project ${pipeline.project} (`);
     const priorPool = capacityRefusal ? attempt.error.split(`(allowed ${engine} accounts: `)[1]?.split(")")[0]?.split(", ") ?? [] : [];
+    // The operator's reserve records a structured hold; it lifts by itself.
+    const reserveRefusal = attempt.accountReserveHold?.engine === engine;
     const accountRefusal = authRefusal
       || capacityRefusal
+      || reserveRefusal
       || attempt.error.startsWith(`no allowed ${engine} account is available for project ${pipeline.project} (`)
       || attempt.error === engineNotConnectedMessage({ stageId: stage.id, role, engine, reason: "signed-out" });
     const controlledAt = Math.max(unixMs(pipeline.pausedAt ?? ""), unixMs(pipeline.resumedAt ?? ""));
@@ -14515,6 +14713,7 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
           attempt.effectiveRole.model, "usage_limit") !== true).concat(failedAccounts);
         const resolution = (ports.resolveProjectSpawn ?? accountManager.resolveProjectSpawn.bind(accountManager))(engine, {
           project: pipeline.project, model: attempt.effectiveRole.model, requestedId: pinned, unavailableIds,
+          ...(stageAccountPinnedByOperator(pipeline, stage, pinned) ? { reserveExempt: true } : {}),
         });
         const allowed = ports.allowedAccountIds?.(pipeline.project, engine);
         if (resolution.kind === "available" && !unavailableIds.includes(resolution.account.accountId)
@@ -14523,6 +14722,19 @@ async function reconcileParkedProviderRetry(pipeline: Pipeline, ports: PipelineP
           && (!authRefusal || attempt.accountId || ports.accountRecovered?.(engine, resolution.account.accountId,
             cutAt, attempt.effectiveRole.model, "auth_required") === true)) target = resolution.account.accountId;
       } catch { /* Unavailable admission evidence keeps the recorded refusal. */ }
+      if (target && reserveRefusal) {
+        // Nothing ran out of quota: the launch selects again from the pool.
+        delete attempt.accountReserveHold;
+        attempt.state = "pending";
+        attempt.error = null;
+        attempt.completedAt = null;
+        delete attempt.controllerWait;
+        resetStageForRetry(pipeline, stage);
+        await clearEngineTaskNote(pipeline);
+        await persist();
+        ports.scheduleTick?.(0);
+        return true;
+      }
       if (target) {
         const at = ports.now();
         // Carry the admitted target and the old refusal through live spawn
@@ -14728,7 +14940,7 @@ async function reconcileParkedStructuredSpawn(pipeline: Pipeline, ports: Pipelin
   if (!stage || stage.kind !== "run") return false;
   const attempt = currentAttempt(pipeline, stage.id);
   if (!attempt?.launchId || attempt.paneId || attempt.verdict || attempt.completedAt) return false;
-  if (!isStructuredSpawnPark(pipeline, attempt)) return false;
+  if (!isStructuredSpawnPark(pipeline, attempt) && spawnMemoryRefusalMiB(attempt.error) === null) return false;
   const receipt = ports.spawnReceipt(attempt.launchId);
   if (unresolvedSpawnPark(attempt) && receipt && ["starting", "path-pending"].includes(receipt.state)) {
     await waitForUnresolvedLaunch(pipeline, stage, attempt, ports);
@@ -14925,6 +15137,9 @@ async function deferRetiredLaunchRetry(
   ports: PipelinePorts,
 ): Promise<"waiting" | "exhausted" | "settled" | "delivered"> {
   const failure = receipt.error ?? `stage spawn cannot recover from receipt state ${receipt.state}`;
+  const memoryMiB = refusedLaunchMemory(receipt);
+  if (memoryMiB === null) delete attempt.launchMemoryWait;
+  const memoryRetry = memoryMiB === null ? null : launchMemoryRetry(attempt, now);
   const fencedFirstMessage = failure === SEND_LOST_REASON;
   const prepublicationInterruption = isPrepublicationSpawnFailure(failure);
   const unverifiedDelivery = isUnverifiedDeliverySpawnFailure(failure);
@@ -14961,6 +15176,13 @@ async function deferRetiredLaunchRetry(
         || launch.retryClaimId === claimId && launch.generationMatches === true)
       && !pipelineSurvivorRefusal(current);
   };
+  if (memoryMiB !== null) {
+    if (!eligible()) return "settled";
+    if (!memoryRetry) {
+      await parkLaunchMemoryWait(pipeline, attempt, memoryMiB);
+      return "waiting";
+    }
+  }
   const fencedRetrySafe = async () => eligible()
     && await ports.fencedFirstMessageRetrySafe?.(receipt.launchId, receipt.conversationId, eligible) === true && eligible();
   if (fencedFirstMessage) {
@@ -15068,7 +15290,7 @@ async function deferRetiredLaunchRetry(
     attempt.controllerWait = { startedAt: attempt.controllerWait?.startedAt ?? now, rounds: retries + 1,
       retryAfter: new Date(unixMs(now) + delay).toISOString() };
     ports.scheduleTick?.(delay);
-  } else if (bookControllerWaitRound(attempt, since, now, ports, neverBegan
+  } else if (!memoryRetry && bookControllerWaitRound(attempt, since, now, ports, neverBegan
     ? { budgetMs: SPAWN_HOST_WAIT_BUDGET_MS, retryMaxMs: SPAWN_HOST_RETRY_MAX_MS }
     : spawnWaitBudget(failure)) === "exhausted") return "exhausted";
   if (attempt.retiredLaunches?.length
@@ -15112,6 +15334,12 @@ async function deferRetiredLaunchRetry(
     await clearEngineTaskNote(pipeline);
   }
   setCursorState(pipeline, stage.id, "pending");
+  if (memoryRetry && memoryMiB !== null) {
+    attempt.startedAt = null;
+    bookLaunchMemoryRetry(pipeline, attempt, memoryRetry, memoryMiB, ports);
+    ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+    return "waiting";
+  }
   syncControllerWaitStateDetail(pipeline, attempt, failure);
   if (fencedFirstMessage) pipeline.stateDetail = `stage first message fenced before execution; automatic retry ${attempt.fencedMessageRetries} of ${FENCED_MESSAGE_RETRY_DELAYS_MS.length} at ${attempt.controllerWait!.retryAfter}`;
   if (neverBegan) pipeline.stateDetail = `stage spawn deferred: ${redactBounded(failure, 300)}; retry at ${attempt.controllerWait?.retryAfter ?? now}`;
@@ -15347,6 +15575,7 @@ function stageActivationIsWaiting(pipeline: Pipeline, nowMs: number): boolean {
   const attempt = currentAttempt(pipeline, stageId);
   return unixMs(attempt?.controllerWait?.retryAfter ?? "") > nowMs
     || unixMs(attempt?.providerWait?.resumeAt ?? "") > nowMs
+    || unixMs(attempt?.launchMemoryWait?.retryAfter ?? "") > nowMs
     || unixMs(attempt?.memoryWait?.retryAfter ?? "") > nowMs;
 }
 
@@ -21619,7 +21848,10 @@ async function applyPipelinePatch(
            admission must not prevent undo after the paid approval ends. */
         if (ports.resolveProjectSpawn && !(turboTierOnly && req.applyNowCut === "none")) {
           const requestedId = turboTierOnly ? preferredId : target.account;
-          const resolution = ports.resolveProjectSpawn(engine, { project: pipeline.project, model, requestedId, preferredId, unavailableIds });
+          // The operator's own pin passes their reserve; an agent's or a member's is refused past it.
+          const reserveExempt = !turboTierOnly && !!target.account && actor?.kind === "operator" && !pipeline.workspace && !workspaceMemberId;
+          const resolution = ports.resolveProjectSpawn(engine, { project: pipeline.project, model, requestedId, preferredId, unavailableIds,
+            ...(reserveExempt ? { reserveExempt: true } : {}) });
           if (resolution.kind !== "available" || !allowed(resolution.account.accountId)) {
             if (resolution.kind === "unavailable" && offers) {
               const evaluated = tierAccounts.filter(account => allowed(account.id)

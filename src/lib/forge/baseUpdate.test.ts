@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { COMMIT_ACCOUNT_REFUSAL } from "@/lib/git/forgeCommitAccount";
 import { DELEGATUS_COAUTHOR } from "@/lib/git/repositoryCommitIdentity";
+import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { updateOperatorSettings } from "@/lib/operator/settings";
 import { fixtureForgeAccount, fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 
@@ -14,6 +15,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-base-update-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = path.join(root, "state");
 seedForgeCommitAccount();
+updateOperatorSettings({ protectCommitEmail: true }, "2026-10-31T11:00:00Z");
 const { BaseUpdateError, planBaseUpdate, pushBaseUpdate } = await import("./baseUpdate");
 
 afterAll(() => {
@@ -115,6 +117,24 @@ test("base updates honor opt-out and refuse an unresolved account", async () => 
   } finally {
     seedForgeCommitAccount();
     updateOperatorSettings({ commitAttribution: true }, AT);
+  }
+});
+
+test("base updates can publish a controller commit without an account when protection is disabled", async () => {
+  const { remote, repoDir, head, base } = fixture("protection-disabled", "topic.txt", "main.txt");
+  const accountFile = path.join(root, "state", "forge-commit-account.json");
+  fs.unlinkSync(accountFile);
+  updateOperatorSettings({ protectCommitEmail: false }, AT);
+  try {
+    const plan = await planBaseUpdate({ repoDir, remote: "origin", head, base, at: AT });
+    if (plan.kind !== "commit") throw new Error(`expected a commit, got ${plan.kind}`);
+    const { GIT_AUTHOR_EMAIL, GIT_COMMITTER_EMAIL } = controllerCommitIdentityEnv();
+    expect(git(repoDir, "log", "-1", "--format=%ae%n%ce", plan.commit)).toBe(`${GIT_AUTHOR_EMAIL}\n${GIT_COMMITTER_EMAIL}`);
+    await pushBaseUpdate({ repoDir, remote: "origin", branch: "topic", commit: plan.commit });
+    expect(git(remote, "rev-parse", "refs/heads/topic")).toBe(plan.commit);
+  } finally {
+    seedForgeCommitAccount();
+    updateOperatorSettings({ protectCommitEmail: true }, AT);
   }
 });
 

@@ -228,13 +228,13 @@ describe("Antigravity Slice 2 conversation control", () => {
     // Permission surfaced as attention -> answer with decision "accept".
     const attnHealth = await host.health();
     expect(attnHealth.status).toBe("attention");
-    expect(attnHealth.pendingAttention).toEqual(["antigravity-permission:7001"]);
+    expect(attnHealth.pendingAttention).toEqual([`antigravity-permission:${encodeURIComponent(host.identity.sessionId)}:number:7001`]);
     // Mutating returned health() object MUST NOT mutate internal host state.
     attnHealth.pendingAttention.push("tampered");
-    expect((await host.health()).pendingAttention).toEqual(["antigravity-permission:7001"]);
+    expect((await host.health()).pendingAttention).toEqual([`antigravity-permission:${encodeURIComponent(host.identity.sessionId)}:number:7001`]);
 
-    await expect(host.answer("antigravity-permission:7001", { optionId: "nonexistent" })).rejects.toThrow(/did not offer/);
-    await host.answer("antigravity-permission:7001", { decision: "accept" });
+    await expect(host.answer(`antigravity-permission:${encodeURIComponent(host.identity.sessionId)}:number:7001`, { optionId: "nonexistent" })).rejects.toThrow(/did not offer/);
+    await host.answer(`antigravity-permission:${encodeURIComponent(host.identity.sessionId)}:number:7001`, { decision: "accept" });
     expect(permissionResponses).toContainEqual({
       jsonrpc: "2.0",
       id: 7001,

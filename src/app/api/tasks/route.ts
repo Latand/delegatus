@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
@@ -86,7 +87,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
     const before = doneBefore === null ? null : Date.parse(doneBefore);
     const scope = requestWorkspaceScope(req);
-    let tasks = filterWorkspaceRows(scope, rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    let tasks = filterWorkspaceRows(scope, rows).filter((task) => !isLegatusProject(task.project) && (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status))
       && (before === null || (task.status === "done" && Date.parse(task.doneAt ?? task.updatedAt) < before)));
     let nextCursor: string | null | undefined;
@@ -143,6 +144,8 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<{ ok: true;
          their own uploads: any other answers as if it were not stored. */
       attachmentExists: (att) => fs.existsSync(attachmentPath(att)) && (!reach || attachmentWithinReach(att, reach, state.tasks)),
       defaultDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
+      actor: actor.kind === "member" || actor.kind === "operator" ? "operator" : actor.kind === "agent" ? "agent" : undefined,
+      ...(actor.kind === "agent" ? { conversationId: actor.conversationId } : {}),
       explicit: true, seatHolding: taskSeatHoldingSnapshot(), statusActor: OPERATOR_PAUSE_RESUME_ACTOR,
     });
     if (outcome.ok) assertWorkspaceProject(req, outcome.task.project);

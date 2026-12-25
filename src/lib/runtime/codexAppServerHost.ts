@@ -1,3 +1,5 @@
+import type { AnswerDispatch } from "./engineHost";
+import { codexAnswerBinding } from "./answerBinding";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { meaningfulModelProgress, TurnSilence, TURN_SILENCE_REASON, type CodexSilenceReceipt, type TurnSilenceOptions } from "./turnSilence";
 import { clearEngineHostText, createEngineHostLedgerProjection } from "./engineHostEvents";
@@ -16,7 +18,7 @@ import { normalizeNativeQueueObservation } from "./nativeQueueContent";
 import { agentCodexPublicationPolicy } from "@/lib/git/agentPublicationIdentity";
 import { CodexRealtimeTranscript } from "./codexRealtimeTranscript";
 import type { NativeQueueInput } from "./nativeCodexQueue";
-import { StructuredAnswerError, StructuredSendRefusedError } from "./engineHost";
+import { StructuredAnswerError, StructuredDispatchDeferredError, StructuredSendRefusedError } from "./engineHost";
 import type { DeliveryTimingMark, DeliveryTimingObserver, FirstDispatchEvidence } from "./engineHost";
 import { basename } from "node:path";
 import os from "node:os";
@@ -141,6 +143,7 @@ type PendingRpc = {
 type Subscriber = RuntimeEventSubscriber;
 type TurnBoundary = Extract<RuntimeEvent, { kind: "turn-started" | "turn-ended" }>;
 type PendingAnswer = {
+  writeStarted: boolean;
   promise: Promise<void>;
   resolve(): void;
   reject(error: Error): void;
@@ -3538,7 +3541,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
   }
 
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     if (this.dead || this.releasing || this.released || !this.writerFenceAllowsActuation()) {
       throw new Error("Codex app-server host is unavailable");
     }
@@ -3579,13 +3582,28 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       }
       settle.reject(new StructuredAnswerError("attention answer timed out; outcome is uncertain and the answer will not be redelivered", "uncertain"));
     }, this.requestTimeoutMs);
-    attention.answer = { ...settle, promise, timer };
+    const pendingAnswer = { ...settle, promise, timer, writeStarted: false };
+    attention.answer = pendingAnswer;
     try {
       if (!attention.receipt) throw new Error("Codex callback has no durable identity");
       attention.receipt = { ...attention.receipt, dispatch: { digest, at: new Date().toISOString(),
         ...(result !== value ? { selectionDigest: codexRequestDigest(value) } : {}) } };
       this.persistAttention(attentionRef, attention);
-      if (this.ledgerFailed || this.dead || !this.writerFenceAllowsActuation()) throw new Error("Codex answer dispatch could not be recorded under the current owner");
+      try {
+        if (this.ledgerFailed) throw new Error("Codex answer dispatch could not be recorded");
+        if (this.dead || !this.writerFenceAllowsActuation()) throw new StructuredDispatchDeferredError("Codex writer changed before dispatch");
+        dispatch?.beforeWrite();
+        if (attention.receipt.protocolError) throw new Error(attention.receipt.protocolError);
+        if (this.attentions.get(attentionRef) !== attention) throw new Error("Codex withdrew the request before dispatch");
+      } catch (error) {
+        if (this.attentions.get(attentionRef) === attention) {
+          attention.receipt = { ...attention.receipt };
+          delete attention.receipt.dispatch;
+          this.persistAttention(attentionRef, attention);
+        }
+        throw error;
+      }
+      pendingAnswer.writeStarted = true;
       this.write({ jsonrpc: "2.0", id: attention.rpcId, result });
     } catch (error) {
       clearTimeout(timer);
@@ -3603,7 +3621,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private persistAttention(id: string, attention: PendingAttention): void {
     const receipt = attention.receipt;
     this.emit({ kind: "attention", id, method: attention.method, attention: attention.params, ...(receipt ? { codexReceipt: receipt } : {}) });
-    if (!this.ledgerFailed && receipt) this.rememberCallbackReceipt(id, receipt);
+    if (!this.ledgerFailed && receipt && attention.receipt === receipt && this.attentions.get(id) === attention) this.rememberCallbackReceipt(id, receipt);
   }
 
   readViewerMcpObservation(): ViewerMcpObservation | undefined {
@@ -3732,6 +3750,25 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: this.child instanceof CodexSocketTransport ? this.child.endpoint : `stdio:${pid}` } : null };
+  }
+
+  private readonly replayStartedAt = Date.now();
+
+  awaitingAttentionReplay(id: string, binding: string): boolean {
+    const request = this.attentions.get(id);
+    return request?.origin === "restored" && request.receipt?.identity.generation === this.callbackGeneration
+      && codexAnswerBinding(request.receipt) === binding
+      && Date.now() - this.replayStartedAt < this.requestTimeoutMs;
+  }
+
+  republishAttention(id: string): void {
+    const request = this.attentions.get(id);
+    if (request?.origin === "current") this.persistAttention(id, request);
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    const request = this.attentions.get(id);
+    return request?.origin === "current" && !request.receipt?.protocolError ? codexAnswerBinding(request.receipt) : undefined;
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -4977,7 +5014,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (existing) {
       if (existing[1].requestDigest !== requestDigest) { this.protocolAnomalies++; this.notifyStateListeners(); return; }
       // Attached duplicates and terminal receipts never send another reply.
-      if (existing[1].serverResolution || this.gateCheckRequests.has(id)) return;
+      if (existing[1].protocolError || existing[1].serverResolution || this.gateCheckRequests.has(id)) return;
       const attention = this.attentions.get(existing[0]);
       if (!attention || existing[1].dispatch && (attention.origin !== "restored" || !existing[1].gateWait?.result)) return;
       attention.origin = "current";
@@ -5024,14 +5061,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       } catch (error) {
         result = refuse(`Check result unknown (runId=${runId}): ${safeError(error)}`);
       }
-      if (!connected() || this.attentions.get(attentionId) !== attention || attention.receipt?.serverResolution) return;
+      if (!connected() || this.attentions.get(attentionId) !== attention || attention.receipt?.serverResolution || attention.receipt?.protocolError) return;
       this.openingAuthority?.();
       if (!current()) result = refuse(`gate wait owner changed; result unknown (runId=${runId})`);
       encodeCodexServerResponse(this.protocol, attention.method, result, params);
       attention.receipt = { ...attention.receipt!, gateWait: { ...attention.receipt?.gateWait, result },
         dispatch: { digest: codexRequestDigest(result), at: new Date().toISOString() } };
       this.persistAttention(attentionId, attention);
-      if (!connected()) return;
+      if (!connected() || attention.receipt.protocolError) return;
       this.write({ jsonrpc: "2.0", id, result });
       this.settleGateCheck(attentionId, attention);
     };
@@ -5081,6 +5118,25 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     if (!method) return this.fail(new Error("Codex app-server message has no method"));
     const params = record(message.params) ?? {};
     if (typeof id === "number" || typeof id === "string") {
+      const identity = codexRequestIdentity(this.callbackGeneration, method, id, params);
+      const route = [...this.callbackReceipts].find(([, receipt]) =>
+        receipt.identity.generation === this.callbackGeneration && receipt.identity.requestId === id);
+      const requestDigest = codexRequestDigest(params);
+      if (route && (!sameCodexRequest(route[1].identity, identity) || route[1].requestDigest !== requestDigest)) {
+        const current = this.attentions.get(route[0]);
+        if (current?.receipt) {
+          current.receipt = { ...current.receipt, protocolError: "Codex reused this request ID. Its answer destination is ambiguous." };
+          if (current.answer) {
+            clearTimeout(current.answer.timer);
+            current.answer.reject(new StructuredAnswerError("Codex reused this request ID before confirming the answer.", "uncertain"));
+            current.answer = undefined;
+          }
+          this.persistAttention(route[0], current);
+        }
+        this.protocolAnomalies++;
+        this.notifyStateListeners();
+        return;
+      }
       if (method === "item/tool/call" && params.tool === gateCheckTool.name) {
         try { decodeCodexServerRequest(this.protocol, id, method, params); }
         catch (error) {
@@ -5092,11 +5148,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         this.acceptGateCheck(id, params, receivedAt);
         return;
       }
-      const identity = codexRequestIdentity(this.callbackGeneration, method, id, params);
-      const existing = [...this.callbackReceipts].find(([, receipt]) => sameCodexRequest(receipt.identity, identity));
-      const requestDigest = codexRequestDigest(params);
+      const existing = route;
       if (existing) {
-        if (existing[1].requestDigest !== requestDigest) { this.protocolAnomalies++; this.notifyStateListeners(); return; }
         const restored = this.attentions.get(existing[0]);
         if (restored?.origin === "restored" && !existing[1].serverResolution) {
           restored.origin = "current";
@@ -5110,11 +5163,6 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
           this.persistAttention(existing[0], restored);
         }
         // The original callback and its dispatch receipt remain authoritative.
-        return;
-      }
-      if ([...this.callbackReceipts.values()].some(receipt => receipt.identity.generation === this.callbackGeneration && receipt.identity.requestId === id)) {
-        this.protocolAnomalies++;
-        this.notifyStateListeners();
         return;
       }
       let protocolError: string | undefined;
@@ -5132,7 +5180,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         while (this.attentions.has(attentionId) || this.callbackReceipts.has(attentionId)) attentionId = `${generation}:${++collision}`;
       }
       const attention: PendingAttention = { rpcId: id, method, origin: "current", params, isBlocking: !isNonblockingCodexQuestion(method, params), receipt: {
-        identity, requestDigest, receivedAt: receivedAt ?? new Date().toISOString(), ...(protocolError ? { protocolError } : {}),
+        identity, requestDigest, requestSeq: this.cursor + 1, receivedAt: receivedAt ?? new Date().toISOString(), ...(protocolError ? { protocolError } : {}),
       } };
       this.setAttention(attentionId, attention);
       this.persistAttention(attentionId, attention);
@@ -5256,7 +5304,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.gateCheckRequests.get(requestId)?.abort.abort();
       const answer = resolved[1].answer;
       const previous = resolved[1].receipt;
-      const resolution = previous?.dispatch ? "answered" : "server-resolved";
+      const resolution = previous?.dispatch && !previous.protocolError && answer?.writeStarted !== false ? "answered" : "server-resolved";
       const receipt: CodexRequestReceipt | undefined = previous ? { ...previous, serverResolution: { at: receivedAt ?? new Date().toISOString(), outcome: resolution } } : undefined;
       this.deleteAttention(resolved[0]);
       this.emit({ kind: "attention-resolved", id: resolved[0], resolution, ...(receipt ? { codexReceipt: receipt } : {}) });
@@ -5265,7 +5313,11 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         return;
       }
       if (receipt) this.rememberCallbackReceipt(resolved[0], receipt);
-      if (answer) { clearTimeout(answer.timer); answer.resolve(); }
+      if (answer) {
+        clearTimeout(answer.timer);
+        if (resolution === "answered") answer.resolve();
+        else answer.reject(new StructuredAnswerError("Codex withdrew the request before confirming the answer", "unavailable"));
+      }
       return;
     }
     /* Everything below this line projects into the owned thread's conversation,

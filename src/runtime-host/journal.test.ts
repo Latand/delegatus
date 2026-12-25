@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -22,6 +23,7 @@ import {
   RuntimeJournalFault,
   RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS,
   RUNTIME_SNAPSHOT_TERMINAL_DEPLOYMENT_LIMIT,
+  stableJson,
 } from "./journal";
 import { serveRuntimeHost } from "./socket";
 import { probeRuntimeHostSuccessor, RUNTIME_HOST_STARTUP_PHASES, RuntimeHostStartupStore } from "./runtimeHostStartup";
@@ -2049,6 +2051,7 @@ test("answer and interrupt operations update projected attention and turn axes",
     kind: "attention",
     payload: {
       id: "attention-one",
+      requestBinding: "a".repeat(64),
       conversationId: "conv-one",
       kind: "question",
       state: "open",
@@ -2064,6 +2067,7 @@ test("answer and interrupt operations update projected attention and turn axes",
     operationId: "op-answer-one",
     idempotencyKey: "answer-one",
     attentionId: "attention-one",
+    requestBinding: "a".repeat(64),
     resolution: { option: "yes" },
   });
   journal.executeOperation({
@@ -2073,6 +2077,10 @@ test("answer and interrupt operations update projected attention and turn axes",
     idempotencyKey: "interrupt-one",
     turnId: "turn-one",
   });
+  for (const [conversationId, requestBinding] of [["conv-other", "a".repeat(64)], ["conv-one", "b".repeat(64)]]) {
+    journal.append({ scope: runtimeScope("session", conversationId), kind: "attention-resolved",
+      payload: { id: "attention-one", conversationId, requestBinding, resolution: "answered" } });
+  }
   const snapshot = journal.snapshot();
   expect(snapshot.attentions[0]?.state).toBe("resolving");
   expect(snapshot.sessions[0]?.attentionIds).toEqual(["attention-one"]);
@@ -2094,14 +2102,65 @@ test("answer and interrupt operations update projected attention and turn axes",
     operationId: "op-answer-two",
     idempotencyKey: "answer-two",
     attentionId: "attention-one",
+    requestBinding: "a".repeat(64),
     resolution: { option: "yes" },
   });
   expect(terminalAnswer.receipt.status).toBe("answered");
+  expect(journal.executeOperation({
+    kind: "answer", conversationId: "conv-one", attentionId: "attention-one",
+    operationId: "opposite", idempotencyKey: "opposite", requestBinding: "a".repeat(64), resolution: { option: "no" },
+  }).receipt.status).toBe("rejected");
   expect(journal.effectBatch().some((effect) => effect.id === "effect:op-answer-two")).toBe(false);
   const completedDatabase = new Database(filename);
   const completedPayload = completedDatabase.query<{ payload_json: string }, [string]>("SELECT payload_json FROM outbox WHERE id = ?").get("effect:op-answer-one");
-  completedDatabase.close();
   expect(completedPayload?.payload_json).toBe("{}");
+  // The previous release recorded this answer without naming its request.
+  const recorded = completedDatabase.query<{ request_json: string }, []>("SELECT request_json FROM operations WHERE operation_id = 'op-answer-one'").get()!;
+  const { requestBinding: _named, ...unnamed } = JSON.parse(recorded.request_json) as Record<string, unknown>;
+  const unnamedJson = stableJson(unnamed);
+  completedDatabase.query("UPDATE operations SET request_json = ?, request_hash = ? WHERE operation_id = 'op-answer-one'")
+    .run(unnamedJson, createHash("sha256").update(unnamedJson).digest("hex"));
+  completedDatabase.close();
+  journal.compact(0);
+  journal.append({ scope: runtimeScope("session", "conv-one"), kind: "attention",
+    payload: { id: "attention-one", conversationId: "conv-one", requestBinding: "b".repeat(64), state: "open" } });
+  expect(journal.executeOperation({ kind: "answer", conversationId: "conv-one", attentionId: "attention-one",
+    operationId: "op-answer-one", idempotencyKey: "answer-one", resolution: { option: "yes" } }))
+    .toMatchObject({ replayed: true, receipt: { status: "answered", requestBinding: "a".repeat(64) } });
+  expect(journal.effectBatch(100, ["runtime.answer-bound"])).toEqual([]);
+  journal.close();
+});
+
+test("a new answer is admitted only for the request it names", () => {
+  const journal = new RuntimeJournal(path.join(sandbox("answer-names-request"), "events.sqlite"), { maxEvents: 100, now: () => 100 });
+  const scope = runtimeScope("session", "conv-one");
+  journal.append({ scope, kind: "session-status", payload: {
+    hostKind: "claude-broker", host: "hosted", turn: "running", activeTurnId: "turn-one", capabilities: { steer: true, structuredAttention: true },
+  } });
+  const raise = (requestBinding: string) => journal.append({ scope, kind: "attention", payload: {
+    id: "permission", conversationId: "conv-one", requestBinding, kind: "permission", state: "open", unowned: false,
+    createdAt: "2026-07-10T00:00:00.000Z", request: {}, turnId: "turn-one",
+  } });
+  const answer = (id: string, requestBinding?: string | null) => journal.executeOperation({
+    kind: "answer", conversationId: "conv-one", operationId: id, idempotencyKey: id, attentionId: "permission",
+    ...(requestBinding === undefined ? {} : { requestBinding }), resolution: { behavior: "allow" },
+  });
+  const [first, second] = ["a".repeat(64), "b".repeat(64)];
+  raise(first);
+  journal.append({ scope, kind: "attention-resolved", payload: { id: "permission", conversationId: "conv-one", requestBinding: first, resolution: "server-resolved" } });
+  raise(second);
+
+  // A page from the previous release shows the first request and sends no binding.
+  for (const [id, binding] of [["missing", undefined], ["null", null], ["stale", first]] as const) {
+    expect(answer(id, binding).receipt).toMatchObject({ status: "rejected", reason: expect.stringContaining("Refresh") });
+    expect(answer(id, binding).replayed).toBe(true);
+  }
+  expect(journal.effectBatch()).toEqual([]);
+  expect(journal.snapshot().attentions[0]).toMatchObject({ state: "open", requestBinding: second });
+
+  expect(answer("matching", second).receipt.status).toBe("pending");
+  expect(answer("matching", second).replayed).toBe(true);
+  expect(journal.effectBatch().map(effect => effect.id)).toEqual(["effect:matching"]);
   journal.close();
 });
 

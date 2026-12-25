@@ -5,8 +5,8 @@ import { realExec, type ExecPort } from "@/lib/workflows/provision";
 /*
  * The merge queue's mechanical base update (docs/design/merge-queue-refresh-capacity.md §5).
  * A PR that is only behind its base gets the merge of the published base into
- * its published head, made by the merge runner under the owner's GitHub
- * noreply identity and pushed to the PR branch as a fast-forward. Git writes
+ * its published head, made by the merge runner under the controller's commit
+ * identity and pushed to the PR branch as a fast-forward. Git writes
  * objects only: the checkout, its index and its branch refs stay untouched.
  * A textual conflict is answered as such and goes to a refresh lane.
  */
@@ -73,7 +73,7 @@ export async function planBaseUpdate(request: BaseUpdateRequest, exec: ExecPort 
 
 /** A plain push: git refuses anything but a fast-forward. Repository hooks
  * are skipped because the commit publishes no new text (the merge of two
- * published commits, a generated message and a GitHub noreply identity); the
+ * published commits, a generated message and a controller-supplied identity); the
  * required checks on the pushed head gate the merge. A declared App
  * repository receives it as the Delegatus GitHub App. */
 export async function pushBaseUpdate(request: BaseUpdatePush, exec: ExecPort = realExec): Promise<void> {

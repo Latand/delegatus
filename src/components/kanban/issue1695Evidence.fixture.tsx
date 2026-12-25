@@ -1,6 +1,7 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { LimitsFooter } from "@/components/LimitsFooter";
-import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
+import { AccountsPanel, MobileAccountsPanel, type ProjectAccountContext } from "@/components/AccountsPanel";
+import { parseProjectAccountsView } from "@/components/projectAccountsView";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
 import { RoundDeck } from "@/components/flows/RoundDeck";
@@ -17,7 +18,7 @@ import { AttentionCard } from "@/components/runtime/AttentionCard";
 import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runtime/codexAttentionActions";
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { appConnectForm } from "@/lib/forge/appConnectForm";
@@ -481,6 +482,14 @@ const REPORT_TELEGRAM: { chat: string; name: string; changedAt: string; changedB
   ? { chat: "team-reports", name: "Atlas", changedAt: new Date().toISOString(), changedBy: "operator" }
   : TELEGRAM_BOT === "refused" ? { chat: "design-lounge", name: "Atlas", changedAt: new Date().toISOString(), changedBy: "operator" }
   : null;
+/* The Project step's commit email checkbox (docs/design/pipeline-package-installs.md
+   #repository-authorship), over the same guide: `commitEmail=off` an owner who
+   never chose, `on` an opt-in whose GitHub account is signed in, `unresolved`
+   an opt-in with no GitHub sign-in, `refused` a write the server does not keep.
+   The account name is invented. */
+const COMMIT_EMAIL = new URLSearchParams(location.search).get("commitEmail");
+let commitEmailSetting: { value: boolean; changedAt: string } | null = COMMIT_EMAIL === "on" || COMMIT_EMAIL === "unresolved"
+  ? { value: true, changedAt: new Date().toISOString() } : null;
 /* Where the settings route says reports go now (§5.6). */
 const REPORT_DESTINATION = TELEGRAM_BOT === "chosen"
   ? { chat: "team-reports", name: "Atlas", source: "chosen" }
@@ -2005,6 +2014,12 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
     { stageId: "review", attempts: [attempt(1, "running", null, { definition: { runtime: "claude-cloud" }, cloud: { phase: "failed", fallback: { at: iso(5 * MIN), reason: "Claude Cloud session can write to GitHub; read-only access was not proven, so no assignment was sent. Connect GitHub read-only for this account (docs/design/claude-code-cloud.md, setup step 2)" } } })] },
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
+const LAUNCH_MEMORY = SCENARIO === "launch-memory";
+const launchMemoryTitle = L("Verify archive recovery", "Перевірити відновлення архіву");
+const launchMemoryPipelines = LAUNCH_MEMORY ? [pipeline("lane-launch-memory", launchMemoryTitle, "t-launch-memory", "running",
+  [stage("build", "builder", null)], [{ stageId: "build", attempts: [attempt(1, "pending", null, {
+    startedAt: null, launchMemoryWait: { startedAt: iso(45), retryAfter: iso(-15), rounds: 3, availableMiB: 1536, requiredMiB: 2048 },
+  })] }], { stageId: "build", state: "pending", input: null, activatedBy: null })] : [];
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
    controller moved the stage to Claude Opus; its third attempt runs there and the card says why. */
 const CODEX_REFUSAL_MOVE = SCENARIO === "codex-refusal-move";
@@ -2059,6 +2074,7 @@ const shapeTasks = (): BoardTask[] => stageShapeLanes.map((entry, index) => task
 const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
+  ...launchMemoryPipelines,
   ...codexRefusalPipelines,
   ...laneQuestionPipelines,
   ...cloudChecksPipelines,
@@ -2457,6 +2473,7 @@ const tasks: BoardTask[] = [
   ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
+  ...(LAUNCH_MEMORY ? [task("t-launch-memory", "assigned", launchMemoryTitle, "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
 ];
@@ -5341,6 +5358,20 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.presence.push({ mode: body.mode, visiblePaths: body.visiblePaths, focusedPath: body.focusedPath ?? null });
     return json({ ok: true, ...(SELF_UPDATE_RELOAD ? { serving: ++presenceAnswers === 1 ? "aaaaaaa" : "bbbbbbb" } : {}) });
   }
+  if (TELEGRAM_STEP && COMMIT_EMAIL && url.pathname === "/api/operator/settings") {
+    if (method === "PUT") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { protectCommitEmail?: unknown };
+      if (typeof body.protectCommitEmail === "boolean") {
+        if (COMMIT_EMAIL === "refused") return json({ error: "INTERNAL_ERROR", message: "could not persist the setting" }, 500);
+        commitEmailSetting = { value: body.protectCommitEmail, changedAt: new Date().toISOString() };
+      }
+    }
+    return json({
+      ok: true, locale: { value: new URLSearchParams(location.search).get("lang") ?? "en", source: "chosen", changedAt: iso(0) }, timeZone: null, commitAttribution: null,
+      protectCommitEmail: commitEmailSetting,
+      commitAccount: COMMIT_EMAIL === "unresolved" ? { state: "unresolved", reason: "GitHub commit identity is unavailable." } : { state: "resolved", login: "atlas-dev" },
+    });
+  }
   if (TELEGRAM_STEP && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {
     return json({ marker: { schemaVersion: 1, completedAt: iso(2 * MIN), dismissedAt: null, reason: null, steps: { engines: "done", project: "done" }, lastHealth: null, walk: "done" }, seatTickCheckMinutes: 5 });
@@ -6401,20 +6432,37 @@ function SpendCreditsScene() {
 
 /* The account row on the surface the case names (`surface=dialog|phone|footer`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
+/* `project=atlas`: the project's view, read from the route the way the header switch reads it, and re-read after each saved setting. */
+function useFrameProject(engine: "claude" | "codex", enabled: boolean): ProjectAccountContext | undefined {
+  const [state, setState] = useState<{ epoch: number; context: ProjectAccountContext | undefined }>({ epoch: 0, context: undefined });
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let live = true;
+    void fetch("/api/account-project-bindings?project=atlas").then((response) => response.json()).then((body: unknown) => {
+      const block = parseProjectAccountsView(body)?.engines.find((item) => item.engine === engine);
+      if (live && block) setState((current) => ({ ...current, context: { project: "atlas", ...block, onChanged: () => setState((now) => ({ ...now, epoch: now.epoch + 1 })) } }));
+    });
+    return () => { live = false; };
+  }, [engine, enabled, state.epoch]);
+  return enabled ? state.context : undefined;
+}
+
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
   const claude = useEngineAccounts("claude");
   const codex = useEngineAccounts("codex");
+  const inProject = params.get("project") === "atlas";
+  const frameProject = useFrameProject(params.get("engine") === "claude" ? "claude" : "codex", inProject && params.get("surface") !== "phone");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
   if (params.get("surface") === "footer") {
     return <main className="flex min-h-screen items-end bg-canvas text-primary"><aside className="w-72 bg-card"><LimitsFooter density="line" /></aside></main>;
   }
   if (params.get("surface") === "phone") {
-    return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
+    return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next || inProject ? "atlas" : null} /></main>;
   }
   const state = params.get("engine") === "claude" ? claude : codex;
-  const projectContext = next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
+  const projectContext = inProject ? frameProject : next ? { project: "atlas", nextChosenAccountId: next, restricted: false, allowed: [], carrying: [], outsidePool: [] } : undefined;
   return <main data-account-row-scene="dialog" className="relative flex min-h-screen items-start justify-center bg-canvas p-2 pt-4 text-primary">
     <div className="relative w-full max-w-[400px]"><AccountsPanel state={state} onClose={() => {}} placement="header" projectContext={projectContext} /></div>
   </main>;

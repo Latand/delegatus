@@ -1,3 +1,6 @@
+import type { AnswerDispatch } from "./engineHost";
+import { codexRequestDigest } from "./codexRequestReceipt";
+import { claudeAnswerBinding } from "./answerBinding";
 import { StructuredAnswerError } from "./engineHost";
 import { hostControlFacts } from "@/lib/agentState/control";
 import { TurnSilence, TURN_SILENCE_REASON, type TurnSilenceOptions } from "./turnSilence";
@@ -116,6 +119,8 @@ type PendingDelivery = {
   queued?: { since: number; behind: string | null; expired?: boolean };
 };
 type PendingAnswer = {
+  digest: string;
+  request: JsonObject;
   resolve(): void;
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
@@ -1016,6 +1021,8 @@ const STALLED_TURN_HELD = "claude-stalled-turn-held";
  */
 type PriorLedger = {
   tailSeq: number;
+  /** Callbacks the provider has yet to retire, with the write each one still owes. */
+  answerRoutes: Map<string, AnswerRoute>;
   /** Records before discovery; the only evidence for a store that cannot pin. */
   count: number;
   /** Turns started and never ended, oldest start first. */
@@ -1032,6 +1039,16 @@ type PriorLedger = {
   projected: Set<string>;
 };
 
+/** Where the answer to one provider callback goes, and whether a write for it is outstanding. */
+type AnswerRoute = {
+  seq: number;
+  binding?: string;
+  toolUseId: string | null;
+  restored: boolean;
+  dispatched: boolean;
+  ambiguous?: boolean;
+};
+
 /** A stored proof is projected only by the turn end of the turn that owns it. */
 const projectedProofKey = (turnId: string, resultUuid: string) => JSON.stringify([turnId, resultUuid]);
 
@@ -1039,6 +1056,7 @@ const projectedProofKey = (turnId: string, resultUuid: string) => JSON.stringify
 function summarizePriorLedger(events: readonly RuntimeEvent[], proofUuids: ReadonlySet<string>): PriorLedger {
   const open = new Map<string, number>();
   const attentions = new Set<string>();
+  const answerRoutes = new Map<string, AnswerRoute>();
   const heldTurns = new Map<string, number>();
   const projected = new Set<string>();
   let lastResultUuid: string | null = null;
@@ -1072,12 +1090,26 @@ function summarizePriorLedger(events: readonly RuntimeEvent[], proofUuids: Reado
       }
       if (event.claudeResultUuid && proofUuids.has(event.claudeResultUuid)) projected.add(projectedProofKey(event.turnId, event.claudeResultUuid));
     }
-    if (event.kind === "attention") attentions.add(event.id);
-    if (event.kind === "attention-resolved") attentions.delete(event.id);
+    if (event.kind === "attention") {
+      const route = answerRoutes.get(event.id);
+      if (event.answerDispatch) {
+        // A dispatch marker records a write for an open request and opens none itself.
+        if (route && (!event.requestBinding || event.requestBinding === route.binding)) route.dispatched = !event.answerDispatch.deferred;
+      } else {
+        attentions.add(event.id);
+        answerRoutes.set(event.id, { seq: event.requestSeq ?? event.seq, binding: event.requestBinding,
+          toolUseId: stringField(event.attention, "tool_use_id"), ambiguous: event.ambiguous,
+          restored: true, dispatched: route?.binding === event.requestBinding && route?.dispatched === true });
+      }
+    }
+    if (event.kind === "attention-resolved") {
+      attentions.delete(event.id);
+      if (event.resolution !== "host-restarted") answerRoutes.delete(event.id);
+    }
     // A host status is not a terminal outcome for its last started turn.
     if (event.kind === "session-status" && (event.status === "dead" || event.status === "unhosted")) attentions.clear();
   }
-  return { tailSeq: events.at(-1)?.seq ?? 0, count: events.length, openTurns: [...open.keys()], lastResultUuid, lastResultTurnId, attentions, heldTurns, projected };
+  return { tailSeq: events.at(-1)?.seq ?? 0, count: events.length, openTurns: [...open.keys()], lastResultUuid, lastResultTurnId, attentions, answerRoutes, heldTurns, projected };
 }
 
 /** What the current child did while discovery was pending, as it touches the prior ledger. */
@@ -1269,6 +1301,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** The provider retry the CLI announced for the running turn (#2215). */
   private providerRetry: ProviderRetryEvidence | null = null;
   private readonly pendingControls = new Map<string, PendingControl>();
+  // Keep only callbacks that the provider has yet to retire. The event ledger
+  // reconstructs their original occurrence and any outstanding write on adoption.
+  private readonly answerRoutes = new Map<string, AnswerRoute>();
+  private readonly replayStartedAt = Date.now();
   private readonly pendingAnswers = new Map<string, PendingAnswer>();
   /** Compactions this host issued, keyed by durable operation and kept after
       they settle: a retry replays the outcome instead of typing `/compact` a
@@ -2547,27 +2583,57 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     }
   }
 
-  async answer(attentionRef: string, value: unknown): Promise<void> {
+  async answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void> {
     if (this.unavailable()) throw new Error("Claude stream host is unavailable");
-    if (!this.attentions.has(attentionRef)) throw new Error("attention request is missing or already answered");
-    const attention = this.attentions.get(attentionRef)!;
+    const route = this.answerRoutes.get(attentionRef);
+    if (route?.ambiguous) throw new StructuredAnswerError("Claude reused the identity of this request. Its answer destination is ambiguous.", "unavailable");
+    if (route?.dispatched) {
+      throw new StructuredAnswerError("Claude answer dispatch was recorded and confirmation is unavailable.", "uncertain");
+    }
+    if (dispatch && (this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused)) {
+      throw new StructuredDispatchDeferredError("Claude is processing a native request boundary");
+    }
+    const attention = this.attentions.get(attentionRef);
+    if (!attention) throw new Error("attention request is missing or already answered");
     if (!this.agentStateLiveAttentions.has(attention)) throw new StructuredAnswerError("attention belongs to a previous host generation", "unavailable");
     const response = record(value);
     const answer = response?.behavior === "allow"
       ? { ...response, updatedInput: { ...(record(attention.input) ?? {}), ...(record(response.updatedInput) ?? {}) } }
       : value ?? {};
     if (this.pendingAnswers.has(attentionRef)) throw new Error("attention answer is already awaiting confirmation");
+    if (dispatch) {
+      dispatch.beforeWrite();
+      const marker = { operationId: dispatch.operationId, eventSeq: dispatch.eventSeq };
+      if (!route?.binding) throw new StructuredAnswerError("Claude request identity is unavailable.", "unavailable");
+      const markerEvent = { kind: "attention" as const, id: attentionRef, method: "answer-dispatch",
+        attention: {}, requestBinding: route.binding, answerDispatch: marker };
+      route.dispatched = true;
+      this.emit(markerEvent);
+      if (this.ledgerFailed) throw new StructuredAnswerError("Claude answer dispatch could not be recorded.", "unavailable");
+      try {
+        if (this.unavailable() || this.nativeBoundaryPending || this.nativeControlPending || this.stdoutPaused) {
+          throw new StructuredDispatchDeferredError("Claude writer or request boundary changed before dispatch");
+        }
+        dispatch.beforeWrite();
+      } catch (error) {
+        this.emit({ ...markerEvent, answerDispatch: { ...marker, deferred: true } });
+        if (!this.ledgerFailed) route.dispatched = false;
+        throw error;
+      }
+    }
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingAnswers.delete(attentionRef);
-        const error = new Error("Claude attention answer timed out; outcome is uncertain");
+        const error = new StructuredAnswerError("Claude attention answer timed out; outcome is uncertain", "uncertain");
         reject(error);
         this.fail(error);
       }, this.requestTimeoutMs);
-      this.pendingAnswers.set(attentionRef, { resolve, reject, timer });
+      this.pendingAnswers.set(attentionRef, { request: attention, digest: codexRequestDigest(value ?? null), resolve, reject, timer });
       this.write({
         type: "control_response",
-        response: { subtype: "success", request_id: attentionRef, response: answer },
+        response: { subtype: "success", request_id: attentionRef,
+          response: response && typeof attention.tool_use_id === "string"
+            ? { ...record(answer), toolUseID: attention.tool_use_id, toolName: attention.tool_name } : answer },
       });
     });
   }
@@ -2673,7 +2739,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private agentStateTurnStartedAt: number | null = null;
   private agentStateNativePromptId: string | null = null;
   private agentStateDeliveredNativePromptId: string | null | undefined;
-  private readonly agentStateLiveAttentions = new WeakSet<object>();
+  private readonly agentStateLiveAttentions = new WeakMap<object, string | undefined>();
 
   agentControlState() {
     const facts = hostControlFacts(this.identity.sessionId,
@@ -2682,6 +2748,24 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity,
       endpoint: `stdio:${pid}` } : null };
+  }
+
+  awaitingAttentionReplay(id: string, binding: string): boolean {
+    const route = this.answerRoutes.get(id);
+    return !!route?.restored && route.binding === binding && Date.now() - this.replayStartedAt < this.requestTimeoutMs;
+  }
+
+  republishAttention(id: string): void {
+    const route = this.answerRoutes.get(id);
+    const attention = this.attentions.get(id);
+    if (!attention || !route?.binding || route.restored || route.dispatched) return;
+    this.emit({ kind: "attention", id, method: stringField(attention, "subtype") ?? "control_request",
+      attention, requestBinding: route.binding, requestSeq: route.seq });
+  }
+
+  agentAttentionBinding(id: string): string | undefined {
+    const request = this.attentions.get(id);
+    return request && this.agentStateLiveAttentions.get(request);
   }
 
   agentAttentionRequest(id: string): object | undefined {
@@ -2747,7 +2831,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private pendingToolUses(): Pick<HostState, "pendingToolUses"> {
-    const pendingToolUses = [...this.attentions].flatMap(([id, attention]) => pendingToolUseFrom(id, attention) ?? []);
+    const pendingToolUses = [...this.attentions].flatMap(([id, attention]) => pendingToolUseFrom(id, attention, this.agentAttentionBinding(id)) ?? []);
     return pendingToolUses.length ? { pendingToolUses } : {};
   }
 
@@ -2755,7 +2839,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     for (const id of this.attentionSince.keys()) if (!this.attentions.has(id)) this.attentionSince.delete(id);
     const requests: PendingPermissionRequest[] = [];
     for (const [id, attention] of this.attentions) {
-      const request = pendingPermissionFrom(id, attention, this.attentionSince.get(id) ?? new Date().toISOString());
+      const request = pendingPermissionFrom(id, attention, this.attentionSince.get(id) ?? new Date().toISOString(), this.agentAttentionBinding(id));
       if (request) requests.push(request);
     }
     return requests;
@@ -2764,7 +2848,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private pendingQuestions(): PendingQuestionRequest[] {
     const requests: PendingQuestionRequest[] = [];
     for (const [id, attention] of this.attentions) {
-      const request = pendingQuestionFrom(id, attention, this.attentionSince.get(id) ?? new Date().toISOString());
+      const request = pendingQuestionFrom(id, attention, this.attentionSince.get(id) ?? new Date().toISOString(), this.agentAttentionBinding(id));
       if (request) requests.push(request);
     }
     return requests;
@@ -2808,6 +2892,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         entry: delivery.nativeTerminal || delivery.nativeTurnBoundary || delivery.nativeNoWrite || delivery.delivered && delivery.confirmation !== "unverified" ? settledDeliveryEntry(entry) : entry });
     }
     this.refreshNativeUncertainty();
+    // Known before the child is read: it replays its open callbacks during discovery.
+    for (const [id, route] of prior.answerRoutes) this.answerRoutes.set(id, route);
     // Results the current child reports during discovery replace it.
     this.lastResultUuid = prior.lastResultUuid;
     this.lastResultTurnId = prior.lastResultTurnId;
@@ -2956,7 +3042,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (endedEarlier && liveTurn !== null && !this.ledgerFailed) this.emit({ kind: "turn-started", turnId: liveTurn });
     for (const attentionId of prior.attentions) {
       if (this.attentions.has(attentionId) || startup.resolvedAttentions.has(attentionId)) continue;
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "host-restarted" });
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: this.answerRoutes.get(attentionId)?.binding, resolution: "host-restarted" });
     }
   }
 
@@ -3351,16 +3437,28 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       const requestId = stringField(message, "request_id");
       if (!requestId) return this.fail(new Error("Claude control request had no request id"));
       const request = record(message.request) ?? {};
-      this.agentStateLiveAttentions.add(request);
+      const prior = this.answerRoutes.get(requestId);
+      const replay = prior?.restored && prior.binding
+        && prior.binding === claudeAnswerBinding(this.identity.sessionId, requestId, request, prior.seq);
+      const requestSeq = prior && replay ? prior.seq : this.cursor + 1;
+      const ambiguous = !!prior && !!request.tool_use_id && prior.toolUseId === request.tool_use_id
+        && (!replay || prior.ambiguous === true);
+      const requestBinding = ambiguous ? undefined : claudeAnswerBinding(this.identity.sessionId, requestId, request, requestSeq);
+      this.answerRoutes.set(requestId, { binding: requestBinding, seq: requestSeq, toolUseId: stringField(request, "tool_use_id"), ambiguous, restored: false,
+        dispatched: !!replay && prior?.dispatched === true });
+      this.agentStateLiveAttentions.set(request, requestBinding);
       this.attentions.set(requestId, request);
       this.attentionSince.set(requestId, new Date().toISOString());
-      this.emit({ kind: "attention", id: requestId, method: stringField(request, "subtype") ?? "control_request", attention: request });
+      this.emit({ kind: "attention", id: requestId, method: stringField(request, "subtype") ?? "control_request", attention: request, requestSeq, ...(ambiguous ? { ambiguous } : {}),
+        ...(requestBinding ? { requestBinding } : {}) });
       return;
     }
     if (type === "control_cancel_request") {
       const requestId = stringField(message, "request_id");
       if (!requestId) return this.fail(new Error("Claude control cancellation had no request id"));
-      if (!this.attentions.has(requestId)) return;
+      const requestBinding = this.answerRoutes.get(requestId)?.binding;
+      this.answerRoutes.delete(requestId);
+      if (!this.attentions.has(requestId) && !requestBinding) return;
       const pending = this.pendingAnswers.get(requestId);
       if (pending) {
         clearTimeout(pending.timer);
@@ -3368,7 +3466,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         pending.reject(new Error("Claude attention was cancelled before answer confirmation"));
       }
       this.attentions.delete(requestId);
-      this.emit({ kind: "attention-resolved", id: requestId, resolution: "server-resolved" });
+      this.emit({ kind: "attention-resolved", id: requestId, requestBinding, resolution: "server-resolved" });
       return;
     }
     if (type === "control_response") {
@@ -3379,13 +3477,16 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (answer) {
         clearTimeout(answer.timer);
         this.pendingAnswers.delete(requestId);
-        this.attentions.delete(requestId);
-          if (response.subtype === "error") {
-          answer.reject(new Error("Claude attention answer failed"));
-          this.emit({ kind: "attention-resolved", id: requestId, resolution: "server-resolved" });
+        const failed = response.subtype === "error";
+        const original = this.agentStateLiveAttentions.get(answer.request);
+        if (this.attentions.get(requestId) === answer.request || (original && this.agentAttentionBinding(requestId) === original)) {
+          if (failed) answer.reject(new Error("Claude attention answer failed"));
+          else answer.resolve();
+          this.answerRoutes.delete(requestId);
+          this.attentions.delete(requestId);
+          this.emit({ kind: "attention-resolved", id: requestId, requestBinding: original, ...(failed ? {} : { answerDigest: answer.digest }), resolution: failed ? "server-resolved" : "answered" });
         } else {
-          answer.resolve();
-          this.emit({ kind: "attention-resolved", id: requestId, resolution: "answered" });
+          answer.reject(new StructuredAnswerError("Claude replaced the request before confirming this answer.", "uncertain"));
         }
         return;
       }
@@ -3985,7 +4086,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         this.pendingAnswers.delete(attentionId);
         pending.reject(new Error("Claude attention expired with its turn before answer confirmation"));
       }
-      this.emit({ kind: "attention-resolved", id: attentionId, resolution: "turn-ended" });
+      this.emit({ kind: "attention-resolved", id: attentionId, requestBinding: this.agentAttentionBinding(attentionId), resolution: "turn-ended" });
+      this.answerRoutes.delete(attentionId);
     }
     this.attentions.clear();
     this.activeTurnId = promote ? this.turnQueue[0] ?? null : null;
@@ -4292,7 +4394,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.pendingControls.clear();
     for (const pending of this.pendingAnswers.values()) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(safeError(error)));
+      pending.reject(new StructuredAnswerError(safeError(error), "uncertain"));
     }
     this.pendingAnswers.clear();
     /* A `/compact` that was already typed into the conversation cannot be

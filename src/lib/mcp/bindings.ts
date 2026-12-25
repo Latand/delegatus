@@ -2,7 +2,7 @@ import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
-import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { captureLegatusTaskAuthority, currentLegatusSeat, legatusOwnsTasks, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
@@ -315,7 +315,7 @@ import { refineTask } from "@/lib/tasks/membership";
 import { isoNow } from "@/lib/tasks/helpers";
 import { attachmentPath, attachmentWithinReach } from "@/lib/tasks/attachments";
 import { refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
-import { loadTasks, loadTasksForList, taskSelectionSource, mutateTaskAppendAsync, mutateTasks, mutateTasksAsync, mutateTasksFile, withTaskPreparation } from "@/lib/tasks/store";
+import { loadTasks, loadTasksForList, taskSelectionSource, mutateTaskAppendAsync, mutateTasks, mutateTasksFile, withTaskPreparation } from "@/lib/tasks/store";
 import { readMutationTask } from "@/lib/tasks/mutationView";
 import { OperationLease, awaitLeasedOperation, currentOperationLease } from "@/lib/operationLease";
 import { refreshCurationKnownValuesAsync } from "@/lib/memory/privacy";
@@ -1380,14 +1380,16 @@ function viewerReceiptIdentity(dependencies: ViewerMcpDomainDependencies): strin
 }
 
 /** MCP mutations always remain agent-attributed, including an unidentified caller. */
-function pauseResumeActorOf(dependencies: ViewerMcpDomainDependencies, includeSeatDesignation = false): PauseResumeActor {
+function pauseResumeActorOf(dependencies: ViewerMcpDomainDependencies, includeSeatDesignation = false, includeSeatEpoch = false): PauseResumeActor {
   const attribution = attributionOf(dependencies);
+  const seatEpoch = includeSeatEpoch ? taskFeedWriter(attribution).seatEpoch : undefined;
   return {
     kind: "agent",
     role: attribution.role ?? (attribution.kind === "manager" ? "orchestrator" : attribution.kind === "gateway" ? "gateway" : null),
     conversationId: attribution.conversationId,
     ...(attribution.via ? { via: { deputy: attribution.via.deputy } } : {}),
     ...(includeSeatDesignation && attribution.kind === "manager" ? { designatedSeat: true as const } : {}),
+    ...(seatEpoch !== undefined ? { seatEpoch } : {}),
   };
 }
 
@@ -2645,6 +2647,12 @@ async function withTaskCallLease<R>(context: McpToolCallContext = {}, operation:
   finally { deadline.signal.removeEventListener("abort", expire); deadline.release(); lease.expire(); }
 }
 
+function taskFeedWriter(caller: CallerAttribution | null) {
+  const seat = caller?.conversationId && !caller.via && (caller.kind === "manager" || caller.kind === "gateway")
+    ? orchestratorSeatIdentityForConversation(caller.conversationId) : null;
+  return { conversationId: caller?.conversationId ?? undefined, feedConversationId: caller?.via?.deputy, seatEpoch: seat?.seatEpoch };
+}
+
 /** The board stores human edits as operator actions and names the member
     in the team activity feed, as the task routes do. */
 function actionMember() {
@@ -2658,7 +2666,29 @@ function recordActionTask(action: "task.created" | "task.changed", task: BoardTa
     subject: { kind: "task", id: task.id, title: task.text.split("\n")[0] ?? null } });
 }
 
-async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
+function taskSeat(dependencies: ViewerMcpDomainDependencies) {
+  const caller = boardAttribution(dependencies);
+  return caller.via ? null : currentLegatusSeat(caller.conversationId);
+}
+
+function assertTaskProject(project: string, dependencies: ViewerMcpDomainDependencies) {
+  const seat = taskSeat(dependencies);
+  if (isLegatusProject(project) ? !legatusDecisionsEnabled() || !legatusOwnsTasks(seat, project)
+    : seat && !legatusSeatProjectAccess(seat)(project)) {
+    throw new McpToolRefusal("task is outside this caller's project access", { code: "TASK_PROJECT_REFUSED", status: 403 });
+  }
+  return seat?.project;
+}
+
+function withTaskWriteAuthority<R>(label: string, dependencies: ViewerMcpDomainDependencies | undefined, context: McpToolCallContext | undefined, write: () => R): Promise<R> {
+  const seat = dependencies && taskSeat(dependencies);
+  return withTaskPreparation(() => waitForStateLock(label, () => {
+    context?.assertCaller?.();
+    return seat ? withLegatusDecisionSetting(write) : write();
+  }, { subject: "tasks" }));
+}
+
+async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   /* A new task runs on the machine that creates it (M.4); "here" is the only
      machine a create names. */
   if (args.machine !== undefined && args.machine !== "here") {
@@ -2668,23 +2698,28 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
   const caller = dependencies ? attributionOf(dependencies) : null;
   assertMaintenanceWrite(maintainer, args, undefined, true);
   refuseCrossProjectFromSeat("create_task", () => text(args.project) || null, args, dependencies);
+  const seat = dependencies && taskSeat(dependencies);
   const input: CreateTaskInput = {
     ...withoutKeys(args, ["crossProjectRequest"]),
+    project: args.project ?? seat?.project,
     placement: args.placement ?? "unplaced",
     clientRequestId: requestId(args),
   };
   let prior: BoardTask | undefined;
   let matchedFields: string[] | undefined;
   const reach = workspaceExecutionImages();
-  const result = await withTaskPreparation(() => waitForStateLock("mcp.tasks.create", () => mutateTasksFile((state) => {
+  const result = await withTaskWriteAuthority("mcp.tasks.create", dependencies, context, () => mutateTasksFile((state) => {
+    context?.assertCaller?.();
     assertWorkspaceMcpCall(typeof input.project === "string" ? input.project : undefined);
     /* A task owns its images' bytes for every later send, so a restricted call
        attaches only stored images within its reach. */
     const attachmentExists = reach === null ? undefined
       : (att: Parameters<typeof attachmentPath>[0]) => fs.existsSync(attachmentPath(att)) && attachmentWithinReach(att, reach, state.tasks);
+    const legatusProject = dependencies && typeof input.project === "string" ? assertTaskProject(input.project, dependencies) : undefined;
+    const createReceiptScope = seat && input.project === seat.project ? taskSeatReceiptScope(seat) : undefined;
     const member = actionMember();
-    let outcome = createTask(state.tasks, input, state.recentCreates, { attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
-      explicit: true, actor: member ? "operator" : "agent", noteAuthor: member ? { kind: "operator" } : caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, conversationId: caller?.conversationId ?? undefined, seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: member ? { kind: "operator" as const } : pauseResumeActorOf(dependencies) } : {}) });
+    let outcome = createTask(state.tasks, input, state.recentCreates, { legatusProject, createReceiptScope, attachmentExists, requireDue: true, dueTimeZone: operatorTimeZone() ?? undefined,
+      explicit: true, actor: member ? "operator" : "agent", noteAuthor: member ? { kind: "operator" } : caller?.kind === "manager" ? { kind: "orchestrator", conversationId: caller.conversationId } : { kind: "agent", conversationId: caller?.conversationId ?? null }, ...taskFeedWriter(caller), seatHolding: taskSeatHoldingSnapshot(), ...(dependencies ? { statusActor: member ? { kind: "operator" as const } : pauseResumeActorOf(dependencies) } : {}) });
     // Ordinary creates only consume note on a finding. Keep the connector's
     // initial note in the same transaction and receipt as the new card.
     if (member && outcome.ok && !outcome.replay && input.note != null) {
@@ -2697,7 +2732,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
     if (outcome.ok && !outcome.replay && !outcome.matched && !outcome.task.hold && dependencies
       && ownerRelayCaller(dependencies, outcome.task.project)) {
       const assigned = patchTask(outcome.tasks, outcome.task.id, { status: "assigned" }, outcome.task.createdAt,
-        { actor: "agent", ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
+        { legatusProject, actor: "agent", ...taskFeedWriter(caller), ...(dependencies ? { statusActor: pauseResumeActorOf(dependencies) } : {}) });
       if (!assigned.ok) return { state: undefined, result: assigned };
       outcome = { ...outcome, tasks: assigned.tasks, task: assigned.task };
     }
@@ -2706,14 +2741,17 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
       assertMaintenanceWrite(maintainer, { note: input.note ?? null }, prior);
       matchedFields = changedFieldNames(fieldValues(prior), outcome.task);
     }
-    if (outcome.ok) assertWorkspaceMcpCall(outcome.task.project);
+    if (outcome.ok) {
+      if (dependencies) assertTaskProject(outcome.task.project, dependencies);
+      assertWorkspaceMcpCall(outcome.task.project);
+    }
     return {
       state: outcome.ok && !outcome.replay ? { tasks: outcome.tasks, recentCreates: outcome.recentCreates } : undefined,
       result: outcome,
     };
-  }), { subject: "tasks" }));
+  }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.code ?? (result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD"), field: result.field, status: result.status });
-  const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task);
+  const fields = result.replay ? [] : matchedFields ?? Object.keys(result.task).filter(key => key !== "fieldEdits");
   if (!result.replay) recordActionTask("task.created", result.task);
   if (!result.replay) logMaintenanceWrite(maintainer, result.matched ? "update_task" : "create_task", prior, result.task, fields);
   if (!result.replay) keepReportPicturesSoon([result.task.text, result.task.details]);
@@ -2727,7 +2765,7 @@ async function createBoardTask(args: McpToolArgs, dependencies?: ViewerMcpDomain
  * to, or a task already named by an operator edit or an earlier refinement is
  * answered truthfully instead of overwriting anything.
  */
-async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): Promise<McpToolPayload> {
+async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const refine = args.refine as { text?: unknown } | undefined;
   const text = typeof refine?.text === "string" ? refine.text : "";
   const caller = attributionOf(dependencies);
@@ -2736,17 +2774,19 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   }
   const taskId = typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null;
   const changes: Record<string, string[]> = {};
-  const result = await mutateTasksAsync((tasks) => {
+  const result = await withTaskWriteAuthority("tasks.mutation", dependencies, context, () => mutateTasks((tasks) => {
     assertWorkspaceMcpCall();
+    context?.assertCaller?.();
     const before = new Map(tasks.map(task => [task.id, fieldValues(task)]));
     const outcome = refineTask(tasks, { callerConversationId: caller.conversationId!, taskId, text });
     if (outcome.ok) for (const entry of outcome.refined) {
       const task = outcome.tasks.find(task => task.id === entry.taskId)!;
+      assertTaskProject(task.project, dependencies);
       assertWorkspaceMcpCall(task.project);
       changes[entry.taskId] = changedFieldNames(before.get(entry.taskId) ?? new Map(), task);
     }
     return { tasks: outcome.ok && outcome.refined.some((entry) => entry.result === "applied") ? outcome.tasks : undefined, result: outcome };
-  });
+  }));
   if (!result.ok) throw new McpToolRefusal(result.error, { code: result.status === 404 ? "TASK_NOT_FOUND" : "TASK_INVALID_FIELD", field: "refine", status: result.status });
   const byId = new Map(result.tasks.map((task) => [task.id, task] as const));
   return { ...taskTextLanguageWarnings(text, dependencies), refined: result.refined, changedFields: [...new Set(Object.values(changes).flat())], changedFieldsByTask: changes, tasks: result.refined.map((entry) => {
@@ -2767,6 +2807,7 @@ function admitTaskDuePatch(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   const taskId = required(args, "taskId");
   const task = taskSelectionSource()?.read(taskId);
   if (!task) return; // The ordinary command owns the missing-task refusal.
+  assertTaskProject(task.project, dependencies);
   const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: actionMember() ? "operator" : "agent", dueStepLane: dueStepLaneOf(dependencies) });
   if (!result.ok) throw new McpUnadmittedRefusal(result.error, { code: result.code ?? "TASK_INVALID_FIELD", field: result.field, status: result.status });
 }
@@ -2776,7 +2817,8 @@ const taskAppendAnswer = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), error: z.string(), status: z.number(), code: z.string().optional(), field: z.string().optional() }),
 ]);
 
-async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, appendGeneration?: string): Promise<McpToolPayload> {
+async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const appendGeneration = context?.taskAppendGeneration;
   if (!appendGeneration) admitTaskDuePatch(args, dependencies);
   const maintainer = maintenanceCaller(dependencies);
   const caller = attributionOf(dependencies);
@@ -2784,7 +2826,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     if (Object.hasOwn(args, "summary")) throw new McpToolRefusal("Set summary in a separate update_task call with taskId; refine only names the task.", { code: "TASK_INVALID_FIELD", field: "summary", status: 400 });
     if (Object.hasOwn(args, "progress")) throw new McpToolRefusal("Set progress in a separate update_task call with taskId; refine only names the task.", { code: "TASK_INVALID_FIELD", field: "progress", status: 400 });
     if (maintainer) throw new McpToolRefusal("Maintenance uses explicit taskId and text for retitling.", { code: "maintainer_delete_refused", status: 403 });
-    return refineBoardTask(args, dependencies);
+    return refineBoardTask(args, dependencies, context);
   }
   const taskId = required(args, "taskId");
   const patch = withoutKeys(args, ["taskId", "clientRequestId", "full", "compact", "includeHints"]);
@@ -2808,7 +2850,9 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   }
   const mutate = (tasks: BoardTask[]) => {
     const exitNotes: string[] = [];
+    context?.assertCaller?.();
     prior = readMutationTask(tasks, taskId);
+    const legatusProject = prior && assertTaskProject(prior.project, dependencies);
     assertWorkspaceMcpCall(prior?.project);
     const pipelines = maintainer ? dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [] : [];
     const open = pipelines.find(p => p.taskIds?.includes(taskId) && maintenanceLaneIsOpen(p));
@@ -2833,7 +2877,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
       ? { kind: "orchestrator" as const, conversationId: caller.conversationId }
       : { kind: "agent" as const, conversationId: caller.conversationId };
-    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { requirePlacementGuards: true, actor: member ? "operator" : "agent", conversationId: caller.conversationId ?? undefined, noteAuthor, statusActor: member ? { kind: "operator" } : pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
+    const outcome = patchTask(tasks, taskId, patch as PatchTaskInput, undefined, { legatusProject, requirePlacementGuards: true, actor: member ? "operator" : "agent", ...taskFeedWriter(caller), noteAuthor, statusActor: member ? { kind: "operator" } : pauseResumeActorOf(dependencies), seatHolding: taskSeatHoldingSnapshot(), explicit: true,
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
@@ -2846,12 +2890,17 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const answer = (result: TaskCommandResult): z.infer<typeof taskAppendAnswer> => result.ok
     ? { ok: true, payload: { ...taskAcknowledgement(result.task, args, changedFields), ...(result.notes ? { notes: result.notes } : {}), ...taskTextLanguageWarnings(args.text, dependencies) } }
     : result;
+  const seat = taskSeat(dependencies);
   const result = appendGeneration
     ? await mutateTaskAppendAsync(appendGeneration, tasks => {
       const outcome = mutate(tasks);
       return { tasks: outcome.tasks, answer: () => answer(outcome.result) };
-    }, value => taskAppendAnswer.parse(value))
-    : answer(await mutateTasksAsync(mutate));
+    }, value => taskAppendAnswer.parse(value), write => {
+      // The same switch transaction and caller check as an ordinary write.
+      context?.assertCaller?.();
+      return seat ? withLegatusDecisionSetting(write) : write();
+    })
+    : answer(await withTaskWriteAuthority("tasks.mutation", dependencies, context, () => mutateTasks(mutate)));
   if (!result.ok) {
     const Refusal = appendGeneration ? McpTaskAppendRefusal
       : result.code?.startsWith("TASK_DUE_") ? McpUnadmittedRefusal : McpToolRefusal;
@@ -3171,7 +3220,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, { kind: "operator" }, assertWorkspaceMcpCall, member)
     : action === "skip-stage" || action === "retry-stage" || action === "takeover" || action === "publish" || action === "set-delivery-remote" || action === "pause" || action === "resume" || action === "attach-link" || action === "detach-link" || PIPELINE_RECEIPT_ACTIONS.has(action) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)
     ? await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined,
-      pauseResumeActorOf(dependencies, request.action === "skip-stage"), assertWorkspaceMcpCall)
+      pauseResumeActorOf(dependencies, request.action === "skip-stage", request.action === "pause"), assertWorkspaceMcpCall)
     : await dependencies.patchPipeline(pipelineId, request as PatchPipelineRequest, undefined, undefined, assertSource);
   if (!result.pipeline) {
     const message = result.error ?? "could not update pipeline";
@@ -3410,7 +3459,11 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   }
 }
 
-async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPipelineDependencies): Promise<McpToolPayload> {
+const refuseTaskLinkAuthority = (): never => {
+  throw new McpUnadmittedRefusal("task is outside this caller's project access", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+};
+
+async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPipelineDependencies, domain: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
   const taskId = required(args, "taskId");
   const pipelineId = required(args, "pipelineId");
   const pipeline = dependencies.getPipelines().pipelines.find((candidate) => candidate.id === pipelineId);
@@ -3421,25 +3474,44 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
   if (!transcriptPath && !conversationId) throw new Error("pipeline has no conversation to link");
   const at = dependencies.isoNow();
   let changedFields: string[] = [];
+  let assertServiceTask: (() => void) | undefined;
+  let written = false;
   /* The task lock is taken before the callback runs, so a busy refusal here
      proves the assignment was never written (#1766). */
-  const result = await refuseBusyBeforeAdmission((admitted) => dependencies.mutateTasks((tasks) => {
-    assertWorkspaceMcpCall(readMutationTask(tasks, taskId)?.project);
-    assertWorkspaceMcpCall(pipeline.project);
-    admitted();
-    const before = fieldValues(readMutationTask(tasks, taskId));
-    const outcome = applyAssignmentPatches(tasks, taskId, [{
-      path: transcriptPath,
-      conversationId,
-      panePid: null,
-      state: "handoff",
-      error: null,
-      at,
-    }], at);
-    if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
-    return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
-  }));
+  const result = await refuseBusyBeforeAdmission((admitted) => {
+    const write = () => dependencies.mutateTasks((tasks) => {
+      const task = readMutationTask(tasks, taskId);
+      if (task && isLegatusProject(task.project)) {
+        const seat = taskSeat(domain);
+        if (!seat || seat.project !== task.project) return refuseTaskLinkAuthority();
+        assertServiceTask = captureLegatusTaskAuthority(seat, () => runWithMcpCallerResolution(() => taskSeat(domain)), () => {
+          if (!written) return refuseTaskLinkAuthority();
+          throw new McpToolRefusal("Legatus task authority changed before disclosure", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+        });
+      }
+      assertWorkspaceMcpCall(task?.project);
+      assertWorkspaceMcpCall(pipeline.project);
+      context?.assertCaller?.();
+      admitted();
+      const before = fieldValues(task);
+      const outcome = applyAssignmentPatches(tasks, taskId, [{
+        path: transcriptPath,
+        conversationId,
+        panePid: null,
+        state: "handoff",
+        error: null,
+        at,
+      }], at, { legatusProject: assertServiceTask && task?.project });
+      if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
+      return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
+    });
+    return taskSeat(domain) ? withLegatusDecisionSetting(write) : write();
+  });
   if (!result.ok) throw new Error(result.error);
+  written = true;
+  // The tool service settles its receipt before the retained disclosure guard.
+  // Direct binding callers still need the same check before seeing the row.
+  if (!context?.responseAuthority) assertServiceTask?.();
   return { ...taskAcknowledgement(result.task, args, changedFields), pipelineId, conversationId, transcriptPath };
 }
 
@@ -5985,6 +6057,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
   const curationRead = changed && !verbose ? null : await readSeatCuration(project, settings, readSettings, context);
   if (curationRead) settings = curationRead.settings;
   const { monitorPrompt: storedPrompt, reason: storedReason, instructionLines: storedInstructions, ...settingsWithoutPrompt } = settings;
+  delete settingsWithoutPrompt.fieldEdits;
   if (!verbose) delete settingsWithoutPrompt.legatusScheduleHistory;
   delete settingsWithoutPrompt.maintenance;
   delete settingsWithoutPrompt.curation;
@@ -7260,9 +7333,9 @@ function boardAttribution(dependencies: ViewerMcpDomainDependencies): CallerAttr
 /** The authenticated designation remains the policy after name resolution. */
 function boardReadProject(requested: string, dependencies: ViewerMcpDomainDependencies): string {
   const caller = boardAttribution(dependencies);
-  const legatus = currentLegatusSeat(caller.conversationId);
+  const legatus = caller.via ? null : currentLegatusSeat(caller.conversationId);
   if (legatus) {
-    if (legatus.workspace && !workspacePrincipalAllows(legatus.workspace, requested)) {
+    if (requested && requested !== legatus.project && legatus.workspace && !workspacePrincipalAllows(legatus.workspace, requested)) {
       throw new McpToolRefusal("Legatus cannot read a project outside its member's reach", { code: "project_scope_refused", status: 403, retryable: false });
     }
     return requested || canonicalProject(legatus.project);
@@ -7395,14 +7468,16 @@ function captureBoardRead(args: McpToolArgs, dependencies: ViewerMcpDomainDepend
   }
   const aliasSnapshot = projectAliasSnapshot({ strict: true });
   const aliases = aliasSnapshot.aliases;
-  const selection = operatorProject === undefined && resolved === undefined && named ? boardSelectionOrKey(named, dependencies) : undefined;
+  const selection = operatorProject === undefined && resolved === undefined && named ? (isLegatusProject(named) ? { project: named, directory: undefined } : boardSelectionOrKey(named, dependencies)) : undefined;
   const requested = operatorProject !== undefined ? canonicalProject(operatorProject)
     : resolved !== undefined ? resolved : selection?.project ?? "";
   const project = boardReadProject(requested, dependencies);
-  const aliasesUnchanged = captureBoardAliasProof(named, project, aliases, aliasSnapshot.displayNames, dependencies, selection?.directory);
+  if (isLegatusProject(project)) assertTaskProject(project, dependencies);
+  const aliasesUnchanged = isLegatusProject(project) ? () => true : captureBoardAliasProof(named, project, aliases, aliasSnapshot.displayNames, dependencies, selection?.directory);
   return { project, scope: `board-read:${crypto.createHash("sha256").update(JSON.stringify([project, caller.fingerprint])).digest("hex")}`, assert() {
     assertWorkspaceMcpCall();
     caller.assert();
+    if (isLegatusProject(project)) assertTaskProject(project, dependencies);
     if (canonicalProject(project) !== project || !aliasesUnchanged()
       || boardReadProject(requested, dependencies) !== project) {
       throw new McpToolRefusal("board caller authority changed; nothing was read", { code: "project_scope_refused", status: 403, retryable: false });
@@ -7512,7 +7587,7 @@ function taskWithLinks(task: import("@/lib/tasks/types").BoardTask, dependencies
 
 /** Prototype contents have their own project-scoped read capability. */
 function taskWithoutPrototypeDetails(task: import("@/lib/tasks/types").BoardTask) {
-  const { prototypeReviews: _rounds, prototypeReviewReplica: _replica, prototypeReview: _summary,
+  const { fieldEdits: _fieldEdits, prototypeReviews: _rounds, prototypeReviewReplica: _replica, prototypeReview: _summary,
     prototypeReviewEvictions: _evictions, prototypeReviewHistoryTruncated: _historyTruncated, ...publicTask } = task;
   return publicTask;
 }
@@ -7580,7 +7655,7 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
       return lanes?.some(lane => canonicalProject(lane.project) === owner && pipelineMatchesPr(lane, number));
     }
     : !productionSource ? taskReferenceMatch(dependencies, scope.project, number) : undefined;
-  const fallback = !source && !productionSource ? taskReadModel(dependencies) : [];
+  const fallback = !source && !productionSource ? taskReadModel(dependencies).filter(task => !isLegatusProject(task.project) || task.project === scope.project) : [];
   const queryIds = reference && !source
     ? fallback.filter(task => (!scope.project || canonicalProject(task.project) === scope.project) && reference(task)).map(task => task.id).sort() : undefined;
   const matchingIds = queryIds ? new Set(queryIds) : undefined;
@@ -7639,14 +7714,18 @@ async function readRemoteAgentRows(project: string): Promise<{ rows: RemoteAgent
 }
 
 async function getTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
+  context.assertCaller?.();
   const taskId = required(args, "taskId");
   const source = dependencies.taskSelectionSource?.();
   const stored = source?.read(taskId);
   const task = source ? (stored ? taskWithLinks(stored, dependencies) : null)
     : taskById.get(taskReadModel(dependencies))!.get(taskId);
   if (!task) throw new Error("task not found");
+  assertTaskProject(task.project, dependencies);
   const workLinks = args.compact === true ? null : taskWorkLinks(task, carriedPipelines(task.pipelineIds, dependencies));
-  const remote = await readRemoteAgentRows(task.project);
+  const remote = isLegatusProject(task.project) ? { rows: [], unavailable: false } : await readRemoteAgentRows(task.project);
+  context.assertCaller?.();
+  assertTaskProject(task.project, dependencies);
   return redactPayload({ taskId, task: args.compact === true ? compactTask(projectReadText(task, context)) : withOwnership(projectReadText(task, context)), remoteAgents: remote.rows.filter((row) => row.task === task.id),
     ...(remote.unavailable ? { remoteAgentsUnavailable: true } : {}), ...(workLinks ? { workLinks } : {}),
     ...(args.compact === true ? { omittedRecordCount: 1, readMore: "get_task without compact reads the full task." } : {}) });
@@ -8243,9 +8322,10 @@ async function conversationAction(
     path: transcriptPath,
     action,
     ...(action === "speed" ? { serviceTier: args.serviceTier } : {}),
-    ...(action === "permission" ? { decision: text(args.decision), requestId: text(args.requestId) } : {}),
+    ...(action === "permission" ? { decision: text(args.decision), requestId: text(args.requestId), requestBinding: text(args.requestBinding) || null } : {}),
     ...(action === "answer" ? {
       requestId: text(args.requestId),
+      requestBinding: text(args.requestBinding) || null,
       answer: {
         ...(args.answers !== undefined ? { answers: args.answers } : {}),
         ...(args.text !== undefined ? { text: args.text } : {}),
@@ -10244,12 +10324,33 @@ async function curatorApplyAuthority(args: McpToolArgs, dependencies: ViewerMcpD
   } catch (error) { return translate(error); }
 }
 
+function taskSeatReceiptScope(seat: NonNullable<ReturnType<typeof taskSeat>>): string {
+  return JSON.stringify([seat.project, seat.conversationId, seat.seatEpoch]);
+}
+
 export function viewerMcpBindings(
   linkTaskDependencies: LinkTaskToPipelineDependencies = productionLinkTaskDependencies,
   controlDependencies: ViewerControlDependencies = productionViewerControlDependencies(),
   domainDependencies: ViewerMcpDomainDependencies = productionDomainDependencies,
 ): McpToolBindings {
   const reads = viewerReadTools(domainDependencies, controlDependencies);
+  const taskReceipts = {
+    receiptScope: async () => {
+      const seat = taskSeat(domainDependencies);
+      return seat ? taskSeatReceiptScope(seat) : null;
+    },
+    authorizeReceipt: (_args: McpToolArgs, context?: McpToolCallContext) => {
+      const seat = taskSeat(domainDependencies);
+      if (!seat) return;
+      const assert = captureLegatusTaskAuthority(seat, () => runWithMcpCallerResolution(() => taskSeat(domainDependencies)), () => {
+        throw new McpUnadmittedRefusal("Legatus task authority changed or is off", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+      });
+      return () => {
+        context?.assertCaller?.();
+        assert();
+      };
+    },
+  };
   const browserAccess = async (args: McpToolArgs, write: boolean) => {
     const requireSeat = (): AgentBrowserSeat => {
       // Use the authenticated caller itself: a deputy's folded attribution
@@ -10288,15 +10389,15 @@ export function viewerMcpBindings(
     spawn_agent: (args, context) => spawnAgent(args, viewerControlForCall(controlDependencies, context), context, domainDependencies),
     send_message: (args, context) => sendMessage(args, viewerControlForCall(controlDependencies, context), domainDependencies, context),
     message_receipt: (args, context) => messageReceipt(args, viewerControlForCall(controlDependencies, context)),
-    create_task: requireTaskCreateDue(orchestratorProjectBinding(domainDependencies, (args, context) => withTaskCallLease(context, () => createBoardTask(args, domainDependencies)), true, true, true)),
+    create_task: Object.assign(requireTaskCreateDue(orchestratorProjectBinding(domainDependencies, (args, context) => withTaskCallLease(context, () => createBoardTask(args, domainDependencies, context)), true, true, true)), taskReceipts),
     update_task: Object.assign((args: McpToolArgs, context?: McpToolCallContext) =>
-      withTaskCallLease(context, () => updateBoardTask(args, domainDependencies, context?.taskAppendGeneration)), {
+      withTaskCallLease(context, () => updateBoardTask(args, domainDependencies, context)), {
       prepareAdmission: (args: McpToolArgs) => admitTaskDuePatch(args, domainDependencies),
       taskAppendCaller: () => {
         const caller = attributionOf(domainDependencies);
         return JSON.stringify([caller.kind, caller.conversationId, caller.via?.deputy]);
       },
-    }),
+    }, taskReceipts),
     create_pipeline: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(async () => (await createPipeline(args, context, domainDependencies))),
       { prepareAdmission: (args: McpToolArgs) => assertExplicitPipelineSource(args, domainDependencies) },
@@ -10422,7 +10523,30 @@ export function viewerMcpBindings(
         throw error;
       }
     } }),
-    link_task_to_pipeline: (args) => unadmittedBeforeMutation(() => linkTaskToPipeline(args, linkTaskDependencies)),
+    link_task_to_pipeline: Object.assign(
+      (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(() => linkTaskToPipeline(args, linkTaskDependencies, domainDependencies, context)),
+      {
+        authorizeReceipt: (args: McpToolArgs, context?: McpToolCallContext) => {
+          const taskId = required(args, "taskId");
+          const taskProject = () => {
+            const source = domainDependencies.taskSelectionSource?.();
+            return (source ? source.read(taskId) : domainDependencies.loadTasks().find(task => task.id === taskId))?.project;
+          };
+          const project = taskProject();
+          if (project === undefined) throw new McpUnadmittedRefusal("task not found", { code: "TASK_NOT_FOUND", status: 404, retryable: false });
+          const serviceProject = project && isLegatusProject(project) ? project : null;
+          const seat = serviceProject ? taskSeat(domainDependencies) : null;
+          if (serviceProject && seat?.project !== serviceProject) return refuseTaskLinkAuthority();
+          const assertSeat = seat && captureLegatusTaskAuthority(seat, () => runWithMcpCallerResolution(() => taskSeat(domainDependencies)), refuseTaskLinkAuthority);
+          return () => {
+            context?.assertCaller?.();
+            const current = taskProject();
+            if (current === undefined || (serviceProject ? current !== serviceProject : isLegatusProject(current))) refuseTaskLinkAuthority();
+            assertSeat?.();
+          };
+        },
+      },
+    ),
     list_conversations: (args, context) => budgeted("list_conversations", args, 12_000, cursor => listConversations({ ...args, cursor }, viewerControlForCall(controlDependencies, context))),
     search_transcripts: reads.search_transcripts,
     backfill_worktree_projects: (args, context) => viewerControlForCall(controlDependencies, context).post("/api/board/maintenance/worktrees", {
@@ -10462,7 +10586,7 @@ export function viewerMcpBindings(
     board_snapshot: (args) => boardSnapshot(args, domainDependencies),
     list_pipelines: Object.assign(reads.list_pipelines, { captureBoardRead: (args: McpToolArgs, context: McpToolCallContext) => captureBoardRead(args, domainDependencies, context) }),
     list_tasks: Object.assign(reads.list_tasks, { captureBoardRead: (args: McpToolArgs, context: McpToolCallContext) => captureBoardRead(args, domainDependencies, context) }),
-    get_task: reads.get_task,
+    get_task: Object.assign(reads.get_task, taskReceipts),
     operator_snapshot: (args) => operatorSnapshot(args, domainDependencies),
     deployment_status: (args, context) => deploymentStatus(args, viewerControlForCall(controlDependencies, context), domainDependencies),
     resources: (args) => resources(args, domainDependencies),

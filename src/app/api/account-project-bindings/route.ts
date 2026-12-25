@@ -4,7 +4,7 @@ import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountProjectOverrides } from "@/lib/accounts/accountOverrides";
 import { activeClaudeAccountId, listClaudeAccounts } from "@/lib/accounts/claude";
 import { activeCodexAccountId, listCodexAccounts } from "@/lib/accounts/codex";
-import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { projectCeilingView, selectProjectAccount } from "@/lib/accounts/projectSelection";
 import {
   accountProjectRows,
   carrierConversations,
@@ -16,8 +16,10 @@ import {
   AccountProjectBindingsUnreadableError,
   accountProjectBindings,
   bindAccountToProject,
+  setAccountProjectBinding,
   unbindAccountFromProject,
   type BindingEngine,
+  type ProjectAccountRole,
 } from "@/lib/accounts/projectBindings";
 import { agentRegistry } from "@/lib/agent/registry";
 import { headCwd } from "@/lib/agent/transcript";
@@ -64,6 +66,15 @@ function projectView(project: string, bindings = accountProjectBindings()) {
         preferredId: facts.engineRouting[engine].activeAccountId ?? (engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId()),
         now,
       });
+      const ceilingView = projectCeilingView({
+        project,
+        engine,
+        accounts: catalog,
+        observations: Object.values(facts.quotaObservations[engine]),
+        bindings,
+        now,
+        ceilingsIgnored: selected.kind === "available" && selected.ceilingsIgnored === true,
+      });
       return [engine, {
         ...projectEngineAccounts(
           project,
@@ -74,6 +85,12 @@ function projectView(project: string, bindings = accountProjectBindings()) {
           overrides,
         ),
         nextChosenAccountId: selected.kind === "available" ? selected.accountId : null,
+        /* Weekly ceilings: the effective value per allowed account, the ones
+           over it on their latest reading, and whether the next pick ignores
+           ceilings because every allowed account is over. */
+        ceilings: ceilingView.ceilings,
+        overCeiling: ceilingView.overCeiling,
+        ceilingsIgnored: ceilingView.ceilingsIgnored,
       }];
     })),
     bindings: bindings.filter((binding) => binding.project === project),
@@ -117,6 +134,10 @@ const FAILURE_STATUS: Record<string, number> = {
   INVALID_ENGINE: 400,
   INVALID_ACCOUNT: 400,
   INVALID_PROJECT: 400,
+  INVALID_ROLE: 400,
+  INVALID_CEILING: 400,
+  /* Refused on the merits: «Не брати» on the last allowed account. */
+  LAST_ACCOUNT: 409,
   /* The record on disk needs the operator, and until it gets them no project
      selects an account. A conflict rather than a server fault: the request was
      well formed and the state it addresses is the thing that is wrong. */
@@ -138,7 +159,9 @@ function unreadableResponse(error: AccountProjectBindingsUnreadableError): NextR
 }
 
 /**
- * `action: "add" | "remove"`. What comes back is the record re-read after the
+ * `action: "add" | "remove" | "set"`. `set` takes `role` (primary, fallback or
+ * off) and `ceiling` (an integer 1–100, or null for the default) for one
+ * account in one transaction. What comes back is the record re-read after the
  * write — never an echo of the request — so a caller can tell a binding that
  * landed from an action that answered `ok` and changed nothing.
  */
@@ -155,8 +178,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     ? payload as Record<string, unknown>
     : null;
   const action = record?.action;
-  if (action !== "add" && action !== "remove") {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "action must be add or remove" }, { status: 400, headers });
+  if (action !== "add" && action !== "remove" && action !== "set") {
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "action must be add, remove or set" }, { status: 400, headers });
   }
   const project = typeof record?.project === "string" ? record.project.trim() : "";
   if (!project || project.length > 256) {
@@ -168,7 +191,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
     const result = await withAccountMutationLockAsync(() => action === "add"
       ? bindAccountToProject(record?.engine, record?.accountId, canonical)
-      : unbindAccountFromProject(record?.engine, record?.accountId, canonical));
+      : action === "set"
+        ? setAccountProjectBinding(record?.engine, record?.accountId, canonical, {
+          ...(record && "role" in record ? { role: record.role as ProjectAccountRole } : {}),
+          ...(record && "ceiling" in record ? { ceiling: record.ceiling as number | null } : {}),
+        }, record?.engine === "claude" || record?.engine === "codex" ? accountsFor(record.engine).map((account) => account.accountId) : [])
+        : unbindAccountFromProject(record?.engine, record?.accountId, canonical));
     if (!result.ok) {
       return NextResponse.json(
         { error: result.code, message: result.message, bindings: result.bindings },

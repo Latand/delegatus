@@ -20,7 +20,7 @@ export interface FleetAgent {
   pipeline: { id: string; stage: string; attempt: number } | null;
   engine: string; model: string; effort: string; account: string;
   turn: string; silentForMs: number | null;
-  seat: boolean; throttled: boolean; permissionWaiting: boolean; permission?: { tool: string; reason: string | null; since: string };
+  seat: boolean; throttled: boolean; permissionWaiting: boolean; permission?: { requestId: string; requestBinding?: string; tool: string; reason: string | null; since: string };
   limitWait?: LimitWait; stalledForMs?: number; retryAt?: string;
   activity?: Activity; check?: unknown; verified?: boolean;
   rssMB?: number; procs?: number; memStale?: boolean; memLimitMB?: number; memKills?: number;
@@ -89,7 +89,7 @@ export function fleetAgents(rows: readonly AgentLivenessRecord[], runtimeFor: Re
       engine: row.engine, model: runtime.model, effort: runtime.effort, account: runtime.account,
       turn: row.lifecycle, silentForMs: row.silentForMs, seat: !!row.conversationId && seats.has(row.conversationId),
       throttled: row.reason === "provider_throttled", permissionWaiting: row.reason === "permission_request",
-      ...(row.permission ? { permission: { tool: row.permission.tool, reason: row.permission.reason, since: row.permission.since } } : {}),
+      ...(row.permission ? { permission: { requestId: row.permission.id, requestBinding: row.permission.requestBinding, tool: row.permission.tool, reason: row.permission.reason, since: row.permission.since } } : {}),
       ...(row.conversationId && waits.has(row.conversationId) ? { limitWait: waits.get(row.conversationId)! } : {}),
       ...(row.stalledForMs !== null ? { stalledForMs: row.stalledForMs } : {}),
       ...(row.retryAt ? { retryAt: row.retryAt } : {}),

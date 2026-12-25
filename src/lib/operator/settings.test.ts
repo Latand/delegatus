@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { operatorDiskCleanerEnabled, operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
+import { COMMIT_EMAIL_SETTING_REFUSAL, commitEmailProtection, operatorDiskCleanerEnabled, operatorLocale, operatorTimeZone, readOperatorSettings, resetOperatorSettingsForTests, updateOperatorSettings } from "./settings";
 
 /* docs/design/orchestrator-reports.md §4.2: one server-side operator setting
    the client writes, and every agent-facing surface reads. */
@@ -26,7 +26,8 @@ afterEach(() => {
 test("nothing is known until a client reports it", () => {
   expect(operatorLocale()).toBeNull();
   expect(operatorTimeZone()).toBeNull();
-  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
+  expect(readOperatorSettings()).toEqual({ locale: null, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null, protectCommitEmail: null });
+  expect(commitEmailProtection().enabled).toBe(false);
 });
 
 test("a chosen language and a time zone are stored and read back", () => {
@@ -64,7 +65,44 @@ test("an older settings file can carry unknown keys", () => {
     locale,
     legacyExtension: { enabled: true },
   }));
-  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null });
+  expect(readOperatorSettings()).toEqual({ locale, timeZone: null, commitAttribution: null, legatus: null, diskCleaner: null, protectCommitEmail: null });
+  expect(commitEmailProtection().enabled).toBe(false);
+});
+
+test("only an explicit boolean opt-in activates commit email protection", () => {
+  const changedAt = "2026-11-26T16:10:00Z";
+  expect(updateOperatorSettings({ protectCommitEmail: true }, changedAt)?.protectCommitEmail).toEqual({ value: true, changedAt });
+  resetOperatorSettingsForTests();
+  updateOperatorSettings({ commitAttribution: false, locale: "uk" });
+  expect(commitEmailProtection().enabled).toBe(true);
+  expect(readOperatorSettings().protectCommitEmail).toEqual({ value: true, changedAt });
+  updateOperatorSettings({ protectCommitEmail: false }, changedAt);
+  expect(commitEmailProtection().enabled).toBe(false);
+});
+
+test.each(["truncated file", "wrong schema", "invalid value", "invalid field", "null field", "a directory", "a dangling link"] as const)(
+  "commit email protection refuses to guess from %s, and a repaired file answers again", kind => {
+    const file = path.join(sandbox, "operator-settings.json"), changedAt = "2026-11-26T16:10:00Z";
+    updateOperatorSettings({ protectCommitEmail: true }, changedAt);
+    expect(commitEmailProtection()).toEqual({ enabled: true });
+    fs.rmSync(file);
+    const field = (protectCommitEmail: unknown) => JSON.stringify({ schemaVersion: 1, protectCommitEmail });
+    if (kind === "a directory") fs.mkdirSync(file);
+    else if (kind === "a dangling link") fs.symlinkSync(path.join(sandbox, "moved-settings.json"), file);
+    else fs.writeFileSync(file, { "truncated file": '{"schemaVersion":1,"protectCommitEmail":', "wrong schema": JSON.stringify({ schemaVersion: 9 }),
+      "invalid value": field({ value: "true", changedAt }), "invalid field": field(true), "null field": field(null) }[kind]);
+    expect(updateOperatorSettings({ locale: "uk" })).toBeNull();
+    expect(commitEmailProtection()).toEqual({ refusal: COMMIT_EMAIL_SETTING_REFUSAL });
+    fs.rmSync(file, { recursive: true });
+    expect(commitEmailProtection()).toEqual({ enabled: false });
+    updateOperatorSettings({ protectCommitEmail: true }, changedAt);
+    expect(commitEmailProtection()).toEqual({ enabled: true });
+  });
+
+test.skipIf(process.getuid?.() === 0)("an unreadable settings file refuses instead of turning the protection off", () => {
+  updateOperatorSettings({ protectCommitEmail: true }, "2026-11-26T16:10:00Z");
+  fs.chmodSync(path.join(sandbox, "operator-settings.json"), 0);
+  expect(commitEmailProtection()).toEqual({ refusal: COMMIT_EMAIL_SETTING_REFUSAL });
 });
 
 test("reads copy the outer settings while retaining the cached nested values", () => {

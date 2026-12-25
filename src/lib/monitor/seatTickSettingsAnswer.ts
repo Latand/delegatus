@@ -290,7 +290,7 @@ export function seatTickSettingsAnswer(
   const now = (ports.now ?? Date.now)();
   /* Read back from the record: what a later check will read, never the echo of
      what a caller sent. */
-  const settings = (ports.settings ?? readSeatTickSettings)(project);
+  const { fieldEdits: _fieldEdits, ...settings } = (ports.settings ?? readSeatTickSettings)(project);
   const effective = effectiveSeatTickSettings(settings, now, SEAT_TICK_WAKE_INTERVAL_MS);
   const policy = (ports.policy ?? seatTickPolicy)();
   const checkIntervalMinutes = policy ? Math.max(1, Math.round(policy.checkIntervalMs / 60_000)) : null;

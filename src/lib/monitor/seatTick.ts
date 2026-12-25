@@ -514,7 +514,7 @@ function pendingPermissionItems(input: SeatTickCheckInput): SeatTickItem[] {
     if (!request) return "waits on a tool permission request";
     const command = request.command ? ` \`${request.command.replace(/\s+/g, " ").slice(0, 160)}\`` : "";
     const reason = request.reason ? ` (${request.reason.replace(/\s+/g, " ").slice(0, 200)})` : "";
-    return `waits on a ${request.tool} permission request${command}${reason}; answer it with conversation_action permission`;
+    return `waits on a ${request.tool} permission request${command}${reason}; answer it with conversation_action permission, requestId and requestBinding from agent_activity`;
   };
   for (const pipeline of input.pipelines) {
     const activity = pipeline.stageActivity;
@@ -1234,11 +1234,21 @@ function decideLegatus(input: SeatTickCheckInput): SeatTickDecision {
   if (seatTurnProgressing(input.seat)) return { verdict: { kind: "skipped", reason: "seat-busy" }, state, cards: [] };
   if (!input.settings.enabled) return { verdict: { kind: "quiet", detail: "Legatus ticking is off" }, state, cards: [] };
   const events = input.seatAgenda ?? [];
-  if (events.length) return { verdict: agendaWake(events, input.policy.itemsPerWake), state, cards: [] };
+  const verdict = agendaWake(events, input.policy.itemsPerWake);
+  const taskPage = seatTickTaskPage({ ...input,
+    tasks: input.tasks.filter(task => !task.hold || task.hold.until && Date.parse(task.hold.until) <= input.now),
+  });
+  if (taskPage?.rows.length) {
+    verdict.taskPage = taskPage;
+    const overdue = taskPage.rows.some(row => row.item.reminderKind === "overdue");
+    const unstarted = taskPage.rows.some(row => row.item.reminderKind === "task");
+    verdict.reasons.push(overdue ? { kind: "overdue-task", detail: "Legatus has overdue tasks" }
+      : { kind: "interval", detail: unstarted ? "Legatus has unstarted tasks" : "A Legatus task hold expired" });
+  }
+  if (events.length || taskPage?.rows.length) return { verdict, state, cards: [] };
   if (!seatTickWakeDue(state.lastWakeAt ?? input.seat.designatedAt ?? null, input.now, input.settings.wakeIntervalMs)) {
     return { verdict: { kind: "quiet", detail: "Legatus tick is waiting for its next wake" }, state, cards: [] };
   }
-  const verdict = agendaWake([], input.policy.itemsPerWake);
   verdict.reasons.push({ kind: "interval", detail: "The Legatus interval elapsed" });
   return { verdict, state, cards: [] };
 }
@@ -2576,7 +2586,7 @@ export function seatTickWakeCommit(
     preparedAt: !wake.preparationTimeUnknown && wake.preparedAt && Date.parse(wake.preparedAt) <= Date.parse(received) ? wake.preparedAt : undefined,
     ...(wake.responseStart ? { scanFrom: wake.responseStart } : {}),
     boundMs: commit.responseBoundMs ?? seatWakeResponseBound(DEFAULT_SEAT_TICK_POLICY.checkIntervalMs, commit.wakeIntervalMs ?? SEAT_TICK_WAKE_INTERVAL_MS), action: "pending" as const } : undefined);
-  const note = { wakeResponse, catchUpProgress, wakeDecidedSince: null, ...(commit.ordersShown ? { ordersShown: commit.ordersShown } : {}), ...(commit.autonomyShown ? { autonomyShown: commit.autonomyShown } : {}), ...(commit.turboShown ? { turboShown: commit.turboShown } : {}), ...(commit.noteShown === undefined ? {} : { noteShown: commit.noteShown }), ...(commit.autonomySummaryFor ? { autonomySummaryFor: commit.autonomySummaryFor } : {}) };
+  const note = { ...(commit.shadowObservation ? { shadowLanded: commit.shadowObservation } : {}), wakeResponse, catchUpProgress, wakeDecidedSince: null, ...(commit.ordersShown ? { ordersShown: commit.ordersShown } : {}), ...(commit.autonomyShown ? { autonomyShown: commit.autonomyShown } : {}), ...(commit.turboShown ? { turboShown: commit.turboShown } : {}), ...(commit.noteShown === undefined ? {} : { noteShown: commit.noteShown }), ...(commit.autonomySummaryFor ? { autonomySummaryFor: commit.autonomySummaryFor } : {}) };
   if (commit.proposal) {
     return {
       ...state,

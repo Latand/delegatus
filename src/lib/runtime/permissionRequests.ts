@@ -35,6 +35,7 @@ const TOOL_CHARS = 120;
 
 /** One pending permission request, bounded. */
 export interface PendingPermissionRequest {
+  requestBinding?: string;
   /** The control request id; the answer names it. */
   id: string;
   tool: string;
@@ -49,6 +50,7 @@ export interface PendingPermissionRequest {
 }
 
 export interface PendingQuestionRequest {
+  requestBinding?: string;
   id: string;
   /** The transcript tool use accepted by conversation_action answer. */
   toolUseId?: string;
@@ -104,12 +106,13 @@ export function permissionCommandExcerpt(input: unknown): string | null {
 
 /** The bounded record of one `can_use_tool` permission request, or null when
     the attention is not one (a question tool, another control). */
-export function pendingPermissionFrom(id: string, attention: unknown, since: string): PendingPermissionRequest | null {
+export function pendingPermissionFrom(id: string, attention: unknown, since: string, requestBinding?: string): PendingPermissionRequest | null {
   if (!isPermissionRequest(attention)) return null;
   const source = record(attention)!;
   const reason = text(source.decision_reason);
   return {
     id,
+    ...(requestBinding ? { requestBinding } : {}),
     tool: bounded(toolRequestName(attention)!, TOOL_CHARS),
     command: permissionCommandExcerpt(source.input),
     reason: reason ? bounded(reason, REASON_CHARS) : null,
@@ -119,9 +122,12 @@ export function pendingPermissionFrom(id: string, attention: unknown, since: str
 }
 
 /** The bounded operator-facing content of an AskUserQuestion request. */
-export function pendingQuestionFrom(id: string, attention: unknown, since: string): PendingQuestionRequest | null {
+export function pendingQuestionFrom(id: string, attention: unknown, since: string, requestBinding?: string): PendingQuestionRequest | null {
   const source = record(attention);
   const tool = toolRequestName(attention);
+  if (tool === "ExitPlanMode" && requestBinding && typeof source?.tool_use_id === "string") {
+    return { id, tool, toolUseId: source.tool_use_id, requestBinding, questions: [], since };
+  }
   if (!source || tool !== "AskUserQuestion") return null;
   const input = record(source.input);
   const raw = Array.isArray(input?.questions) ? input.questions : Array.isArray(source.questions) ? source.questions : [];
@@ -142,17 +148,22 @@ export function pendingQuestionFrom(id: string, attention: unknown, since: strin
       ...(typeof question?.multiSelect === "boolean" ? { multiSelect: question.multiSelect } : {}) }];
   });
   const toolUseId = text(source.tool_use_id);
-  return questions.length ? { id, ...(toolUseId ? { toolUseId } : {}), tool, questions, since } : null;
+  return questions.length ? { id, ...(requestBinding ? { requestBinding } : {}), ...(toolUseId ? { toolUseId } : {}), tool, questions, since } : null;
 }
 
 export function normalizePendingQuestions(value: unknown): PendingQuestionRequest[] {
   if (!Array.isArray(value)) return [];
-  return value.flatMap((candidate) => {
+  return value.flatMap<PendingQuestionRequest>((candidate) => {
     const source = record(candidate);
     const id = text(source?.id);
     const tool = text(source?.tool);
     const since = text(source?.since);
     const toolUseId = text(source?.toolUseId);
+    const requestBinding = typeof source?.requestBinding === "string" && /^[a-f0-9]{64}$/.test(source.requestBinding)
+      ? source.requestBinding : undefined;
+    if (id && tool === "ExitPlanMode" && toolUseId && requestBinding && since) {
+      return [{ id, tool, toolUseId, requestBinding, questions: [], since }];
+    }
     if (!id || tool !== "AskUserQuestion" || !since || !Array.isArray(source?.questions)) return [];
     const questions = source.questions.slice(0, 7).flatMap(value => {
       const question = record(value);
@@ -162,7 +173,7 @@ export function normalizePendingQuestions(value: unknown): PendingQuestionReques
         ? question.options.slice(0, 6).flatMap(option => text(option) ? [bounded(text(option)!, 256)] : []) : [],
         ...(typeof question?.multiSelect === "boolean" ? { multiSelect: question.multiSelect } : {}) }];
     });
-    return questions.length ? [{ id, ...(toolUseId ? { toolUseId } : {}), tool, questions, since }] : [];
+    return questions.length ? [{ id, ...(requestBinding ? { requestBinding } : {}), ...(toolUseId ? { toolUseId } : {}), tool, questions, since }] : [];
   });
 }
 
@@ -193,6 +204,7 @@ export function normalizePendingPermissions(value: unknown): PendingPermissionRe
     if (!source || !text(source.id) || !text(source.tool) || !text(source.since)) continue;
     requests.push({
       id: source.id as string,
+      ...(typeof source.requestBinding === "string" && /^[a-f0-9]{64}$/.test(source.requestBinding) ? { requestBinding: source.requestBinding } : {}),
       tool: source.tool as string,
       command: text(source.command),
       reason: text(source.reason),
@@ -208,17 +220,18 @@ export function normalizePendingPermissions(value: unknown): PendingPermissionRe
     path binds to it, so an answer the caller built from one transcript
     question never reaches a request the host raised after it. */
 export interface PendingToolUse {
+  requestBinding?: string;
   id: string;
   toolUseId: string;
 }
 
 /** The binding of a `can_use_tool` question or plan, or null for a
     permission, another control, or a request that names no tool use. */
-export function pendingToolUseFrom(id: string, attention: unknown): PendingToolUse | null {
+export function pendingToolUseFrom(id: string, attention: unknown, requestBinding?: string): PendingToolUse | null {
   const tool = toolRequestName(attention);
   if (tool === null || !QUESTION_TOOLS.has(tool)) return null;
   const toolUseId = text(record(attention)?.tool_use_id);
-  return toolUseId ? { id, toolUseId } : null;
+  return toolUseId ? { id, toolUseId, ...(requestBinding ? { requestBinding } : {}) } : null;
 }
 
 /** A persisted list, validated: anything that is not a well-formed binding is dropped. */
@@ -228,6 +241,7 @@ export function normalizePendingToolUses(value: unknown): PendingToolUse[] {
     const source = record(candidate);
     const id = text(source?.id);
     const toolUseId = text(source?.toolUseId);
-    return id && toolUseId ? [{ id, toolUseId }] : [];
+    const binding = source?.requestBinding;
+    return id && toolUseId ? [{ id, toolUseId, ...(typeof binding === "string" && /^[a-f0-9]{64}$/.test(binding) ? { requestBinding: binding } : {}) }] : [];
   });
 }

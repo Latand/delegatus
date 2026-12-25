@@ -16,9 +16,17 @@ import {
   type StructuredMessageContent,
 } from "./structuredContent";
 
-/** A callback result that must survive control-executor retries. */
+/** The admitted operation and its synchronous final writer check. */
+export interface AnswerDispatch {
+  operationId: string;
+  eventSeq: number;
+  beforeWrite(): void;
+}
+
+/** A callback result that must survive control-executor retries. `refused`:
+    the host still owns the open request and wrote nothing, so it can be answered again. */
 export class StructuredAnswerError extends Error {
-  constructor(message: string, readonly outcome: "uncertain" | "unavailable") { super(message); }
+  constructor(message: string, readonly outcome: "uncertain" | "unavailable" | "refused") { super(message); }
 }
 
 export interface InboxBatchPart {
@@ -151,8 +159,8 @@ export type RuntimeEvent =
   | { kind: "voice-chunk"; turnId: string; delivery: RuntimeVoiceDelivery; seq: number }
   /** History can infer interruption after a lost process; it carries no operator pause intent. */
   | { kind: "turn-ended"; accountingAt?: string; turnId: string; status: "completed" | "interrupted" | "error"; interruptionSource?: "history"; claudeResultUuid?: string; seq: number }
-  | { kind: "attention"; id: string; method: string; attention: unknown; codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt; seq: number }
-  | { kind: "attention-resolved"; id: string; resolution: "answered" | "host-restarted" | "server-resolved" | "turn-ended"; codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt; seq: number }
+  | { kind: "attention"; id: string; method: string; attention: unknown; requestBinding?: string; requestSeq?: number; ambiguous?: boolean; answerDispatch?: Pick<AnswerDispatch, "operationId" | "eventSeq"> & { deferred?: true }; codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt; seq: number }
+  | { kind: "attention-resolved"; id: string; requestBinding?: string; answerDigest?: string; resolution: "answered" | "host-restarted" | "server-resolved" | "turn-ended"; codexReceipt?: import("./codexRequestReceipt").CodexRequestReceipt; seq: number }
   | { kind: "limits"; snapshot: unknown; seq: number }
   | { kind: "realtime-delivery-progress"; deliveryId: string; digest: string; responseIndex: number; offset: number; seq: number }
   | { kind: "realtime-delivery-acknowledged"; deliveryId: string; digest: string; seq: number }
@@ -295,12 +303,16 @@ export interface EngineHost {
   /** Acknowledges the write before waiting for input to land in the running turn. */
   steer?(entry: QueueEntry, firstDispatch?: FirstDispatchEvidence, authorizeDispatch?: () => void): Promise<RuntimeSteerOutcome>;
   interrupt(turnRef: string): Promise<void>;
-  answer(attentionRef: string, value: unknown): Promise<void>;
+  answer(attentionRef: string, value: unknown, dispatch?: AnswerDispatch): Promise<void>;
   /** Applies an in-place model/effort change while the host is idle, without restarting the child. */
   reconfigure?(settings: { model?: string | null; effort?: string | null }): Promise<void>;
   reconcileAgentStateTerminal?(turnRef: string, nativeId: string | null, at: number, outcome?: "completed" | "interrupted" | "error"): boolean;
   agentStateMemory?(): { activeTurnRef: string | null; pendingAttention: string[]; eventCursor: number; nativeTurnId?: string | null; deliveredNativeTurnId?: string | null; promptOrdinal?: number | null; startedAt?: number | null; lastActivityAt?: number; attentionUnverified?: boolean; terminalPending?: boolean };
   agentControlState?(): import("@/lib/agentState/control").HostControlFacts;
+  /** A restored callback can still acquire its native writer within the replay deadline. */
+  awaitingAttentionReplay?(id: string, binding: string): boolean;
+  republishAttention?(id: string): void;
+  agentAttentionBinding?(id: string): string | undefined;
   /** In-memory request identity, including replacements that reuse a ref. */
   agentAttentionRequest?(id: string): object | undefined;
   health(): Promise<HostState>;

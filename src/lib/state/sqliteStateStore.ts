@@ -189,7 +189,18 @@ const stateFenceCheckpoint = new AsyncLocalStorage<StateFence & { filename: stri
 let readonlyConnectionCount = 0;
 type Database = BunDatabase;
 
+type BeforeUpsert<T> = (previous: T | null, next: T) => void;
+
+function encodedUpsert<T>(record: T, previous: string | null | undefined, hook?: BeforeUpsert<T>): string {
+  const json = JSON.stringify(record);
+  if (!hook || json === previous) return json;
+  const next = JSON.parse(json) as T;
+  hook(previous ? JSON.parse(previous) as T : null, next);
+  return JSON.stringify(next);
+}
+
 export interface StateCollectionSeed<T> {
+  beforeUpsert?(previous: T | null, next: T): void;
   collection: string;
   schemaVersion: number;
   /** Explicit compatible formats; accepting one never relabels existing data. */
@@ -202,6 +213,7 @@ export interface StateCollectionSeed<T> {
 }
 
 export interface SqliteStateCollectionOptions<T> {
+  beforeUpsert?(previous: T | null, next: T): void;
   collection: string;
   schemaVersion: number;
   /** Explicit compatible formats; accepting one never relabels existing data. */
@@ -677,6 +689,13 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   ON state_rows(collection, ${interruptionRecipientExpression}, row_key)
   WHERE collection GLOB 'interruption_obligations:*'`;
 
+const taskHoldSinceMs = "CAST(round((julianday(json_extract(value_json,'$.hold.since')) - 2440587.5) * 86400000) AS INTEGER)";
+const timedTaskHold = `collection='tasks' AND json_valid(value_json) AND task_hold_ms IS NOT NULL
+  AND json_extract(value_json,'$.status') <> 'done'
+  AND json_extract(value_json,'$.hold.kind') IN ('limit','postponed')
+  AND json_extract(value_json,'$.hold.by') IN ('operator','agent','migration')
+  AND ${taskHoldSinceMs} IS NOT NULL`;
+
 const stateSchema = [
   // The source and its recipient index share the same SQLite transaction.
   `CREATE TABLE IF NOT EXISTS state_collections (
@@ -817,6 +836,9 @@ const stateSchema = [
     WHERE collection='tasks' AND json_valid(value_json)
       AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
       AND json_extract(value_json,'$.status') <> 'done'`,
+  `CREATE INDEX IF NOT EXISTS state_rows_task_timed_hold ON state_rows(
+    json_extract(value_json,'$.project'), ${taskHoldSinceMs}, row_key)
+    WHERE ${timedTaskHold}`,
   ...["text", "status", "look", "place", "links", "machine", "handover"].map(field => `CREATE INDEX IF NOT EXISTS state_rows_task_stamp_${field}
       ON state_rows(json_extract(value_json,'$.project'), json_extract(value_json,'$.sync.s.${field}') DESC)
       WHERE collection='tasks' AND json_valid(value_json) AND json_type(value_json,'$.sync.s.${field}')='text'`),
@@ -1218,7 +1240,7 @@ function insertSeed<T>(db: Database, seed: StateCollectionSeed<T>): void {
     const key = seed.key(record);
     if (!key || seen.has(key)) throw new Error(`duplicate or empty ${seed.collection} migration key: ${key}`);
     seen.add(key);
-    insert.run(seed.collection, key, seed.recordJson?.(records, index) ?? JSON.stringify(record), index, revision, seed.controllerActive?.(record) === false ? 0 : 1);
+    insert.run(seed.collection, key, seed.beforeUpsert ? encodedUpsert(record, null, seed.beforeUpsert) : seed.recordJson?.(records, index) ?? JSON.stringify(record), index, revision, seed.controllerActive?.(record) === false ? 0 : 1);
   });
 }
 
@@ -1394,6 +1416,7 @@ export function importStateCollection(filename: string, input: {
   schemaVersion: number;
   migrationId: string;
   rows: readonly StateImportRow[];
+  beforeUpsert?: BeforeUpsert<unknown>;
   sourceName: string;
   sourceSha256: string | null;
   sourceBytes: number;
@@ -1408,7 +1431,9 @@ export function importStateCollection(filename: string, input: {
     if (!row.key || seen.has(row.key)) throw new Error(`duplicate or empty ${input.collection} import key: ${row.key}`);
     seen.add(row.key);
   }
-  const expectedDigest = stateRowDigest(encoded.map((row) => row.valueJson));
+  // The initial import must reproduce the source rows, including legacy rows
+  // with no edit history. Verify against the input independently of the hook.
+  const expectedDigest = stateRowDigest(encoded.map(row => row.valueJson));
   const db = openDatabase(filename);
   try {
     const outcome = withImmediateTransaction(db, `${input.collection} import is busy`, () => {
@@ -1417,6 +1442,9 @@ export function importStateCollection(filename: string, input: {
       if (held) return { imported: false, record: held };
       if (db.query("SELECT 1 FROM state_collections WHERE collection = ?").get(input.collection)) {
         throw new StateImportVerificationError(`${input.collection} collection exists without import evidence`);
+      }
+      if (input.beforeUpsert) {
+        for (const row of encoded) row.valueJson = encodedUpsert(row.value, null, input.beforeUpsert);
       }
       const revision = encoded.length > 0 ? 1 : 0;
       const importedAt = new Date().toISOString();
@@ -1473,6 +1501,7 @@ export function reimportStateCollection(filename: string, input: {
   schemaVersion: number;
   migrationId: string;
   rows: readonly StateImportRow[];
+  beforeUpsert?: BeforeUpsert<unknown>;
   sourceName: string;
   sourceSha256: string | null;
   sourceBytes: number;
@@ -1487,7 +1516,6 @@ export function reimportStateCollection(filename: string, input: {
     if (!row.key || seen.has(row.key)) throw new Error(`duplicate or empty ${input.collection} import key: ${row.key}`);
     seen.add(row.key);
   }
-  const expectedDigest = stateRowDigest(encoded.map((row) => row.valueJson));
   const db = openDatabase(filename);
   try {
     const outcome = withImmediateTransaction(db, `${input.collection} import is busy`, () => {
@@ -1497,6 +1525,11 @@ export function reimportStateCollection(filename: string, input: {
       if (held.mirrorSha256 !== null || held.mirrorRevision !== null) {
         throw new StateImportVerificationError(`${input.collection} carries a rollback mirror and may not be re-imported`);
       }
+      if (input.beforeUpsert) {
+        const heldRows = db.query<{ value_json: string }, [string, string]>("SELECT value_json FROM state_rows WHERE collection=? AND row_key=?");
+        for (const row of encoded) row.valueJson = encodedUpsert(row.value, heldRows.get(input.collection, row.key)?.value_json, input.beforeUpsert);
+      }
+      const expectedDigest = stateRowDigest(encoded.map(row => row.valueJson));
       const previous = db.query<{ revision: number }, [string]>(
         "SELECT revision FROM state_collections WHERE collection = ?",
       ).get(input.collection)?.revision ?? 0;
@@ -3020,6 +3053,46 @@ export class SqliteStateCollection<T> {
     `).all(project).map(row => row.row_key));
   }
 
+  /** Seek after the last delivered hold, then wrap to cover newly eligible rows.
+   * `shown` names `t:<id>:<until ms>` pairs, so a renewed hold that elapses again is selected. */
+  elapsedProjectHoldKeys(project: string, now: number, machine: string, shown: readonly string[], cursor: readonly [number, string] | null): string[] {
+    return this.withTaskTimes(() => {
+      const read = (after: boolean, limit: number) => this.readDb.query<{ row_key: string }, [string, number, string, string, number, string, number]>(`
+        SELECT row_key FROM state_rows INDEXED BY state_rows_task_timed_hold
+        WHERE ${timedTaskHold} AND json_extract(value_json,'$.project')=?1
+          AND task_hold_ms <= ?2 AND (task_due_ms IS NULL OR task_due_ms > ?2)
+          AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?3)
+          AND row_key || ':' || task_hold_ms NOT IN (SELECT value FROM json_each(?4))
+          AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
+            WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
+          AND (${taskHoldSinceMs}, row_key) ${after ? ">" : "<="} (?5, ?6)
+        ORDER BY ${taskHoldSinceMs}, row_key LIMIT ?7
+      `).all(project, now, machine, JSON.stringify(shown), cursor?.[0] ?? Number.MIN_SAFE_INTEGER, cursor?.[1] ?? "", limit);
+      const rows = read(true, 51);
+      if (cursor && rows.length < 51) rows.push(...read(false, 51 - rows.length));
+      return rows.map(row => row.row_key);
+    });
+  }
+
+  /** Read one page of unstarted service work ready for its ordinary reminder. */
+  unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[], machine: string): string[] {
+    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string, string]>(`
+      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
+      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?1
+        AND json_extract(value_json,'$.status') IN ('inbox','assigned')
+        AND json_type(value_json,'$.chosen')='true'
+        AND json_extract(value_json,'$.hold') IS NULL
+        AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?5)
+        AND (task_due_ms IS NULL OR task_due_ms > ?2)
+        AND julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))) <= julianday(?3)
+        AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
+          WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
+        AND row_key NOT IN (SELECT value FROM json_each(?4))
+      ORDER BY julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))), row_key
+      LIMIT 51
+    `).all(project, now, waitingBefore, JSON.stringify(shown), machine).map(row => row.row_key));
+  }
+
   private prepareTaskTimeRead(): void {
     if (taskTimesReady(this.readDb)) return;
     const ready = withStateWriter(this.filename, db => {
@@ -3556,10 +3629,12 @@ export class SqliteStateCollection<T> {
               const order = db.query<{ value: number }, [string]>(
                 "SELECT COALESCE(MAX(row_order)+1,0) AS value FROM state_rows WHERE collection=?",
               ).get(this.options.collection)!.value;
+              const held = this.options.beforeUpsert ? db.query<{ value_json: string }, [string, string]>(
+                "SELECT value_json FROM state_rows WHERE collection=? AND row_key=?").get(this.options.collection, key) : null;
               db.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
                 VALUES (?,?,?,?,?,?) ON CONFLICT(collection,row_key) DO UPDATE SET
                 value_json=excluded.value_json,row_revision=excluded.row_revision,controller_active=excluded.controller_active`)
-                .run(this.options.collection, key, JSON.stringify(record), order, revision, this.options.controllerActive?.(record) === false ? 0 : 1);
+                .run(this.options.collection, key, encodedUpsert(record, held?.value_json, this.options.beforeUpsert), order, revision, this.options.controllerActive?.(record) === false ? 0 : 1);
               changed.set(key, "upsert");
             },
             delete: (key) => {
@@ -3830,7 +3905,7 @@ export class SqliteStateCollection<T> {
             "SELECT COALESCE(MAX(row_order),-1) AS last FROM state_rows WHERE collection=?").get(target.options.collection)!.last + 1;
           const targetPrepared = selected.map(({ record }) => {
             const key = target.options.key(record);
-            const valueJson = JSON.stringify(record);
+            const valueJson = encodedUpsert(record, targetRows.get(key)?.value_json, target.options.beforeUpsert);
             const controllerActive = target.options.controllerActive?.(record) === false ? 0 : 1;
             target.assertRowWritable(db, key);
             const held = targetRows.get(key);
@@ -4516,10 +4591,11 @@ export class SqliteStateCollection<T> {
         `);
         const prepared = records.map((record) => {
           const key = this.options.key(record);
-          const valueJson = JSON.stringify(record);
+          const row = current.get(this.options.collection, key);
+          const valueJson = encodedUpsert(record, row?.value_json, this.options.beforeUpsert);
           const controllerActive = this.options.controllerActive?.(record) === false ? 0 : 1;
           this.assertRowWritable(db, key);
-          return { key, valueJson, controllerActive, row: current.get(this.options.collection, key) };
+          return { key, valueJson, controllerActive, row };
         });
         const actual = prepared.filter((entry) => (
           entry.row?.value_json !== entry.valueJson
@@ -4613,7 +4689,7 @@ export class SqliteStateCollection<T> {
           : new Set([...current].filter(([, row]) => this.protectedRow(row, db)).map(([key]) => key));
         const encoded = records.map((record, index) => ({
           key: this.options.key(record),
-          valueJson: JSON.stringify(record),
+          valueJson: encodedUpsert(record, current.get(this.options.key(record))?.value_json, this.options.beforeUpsert),
           order: index,
           controllerActive: this.options.controllerActive?.(record) === false ? 0 : 1,
         }));
@@ -4685,9 +4761,9 @@ export class SqliteStateCollection<T> {
     );
     const upserts = records.flatMap((record) => {
       const key = this.options.key(record);
-      const valueJson = JSON.stringify(record);
       this.assertRowWritable(db, key);
       const held = current.get(this.options.collection, key);
+      const valueJson = encodedUpsert(record, held?.value_json, this.options.beforeUpsert);
       return held?.value_json === valueJson ? [] : [{ key, valueJson, held, controllerActive: this.options.controllerActive?.(record) === false ? 0 : 1 }];
     });
     for (const key of deleteKeys) this.assertRowWritable(db, key);

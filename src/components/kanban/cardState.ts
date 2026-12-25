@@ -2,7 +2,7 @@ import { attentionReason } from "@/components/attention";
 import { roleNameById } from "@/components/builderCopy";
 import { clearedByText, laneStageLabel, needLabel } from "@/components/attention/decision";
 import { laneNeed, needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
-import { laneMergeWord, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
+import { laneMergeWord, launchMemoryWaitText, pendingCheckNames, mergeReasonText, pipelineMovedAtMs } from "@/components/pipelines/pipelineBlockModel";
 import { laneAnswerDelivery, laneQuestion } from "@/components/pipelines/laneQuestion";
 import { stageDisplayName } from "@/components/pipelines/pipelineModel";
 import { laneRouteNow, type AttentionRouteMark } from "@/lib/attention/routeTypes";
@@ -10,7 +10,7 @@ import { draftDetail, timedOutChecks } from "@/lib/forge/mergeReasons";
 import type { TFunction } from "@/lib/i18n";
 import type { PrototypeReviewTarget } from "@/hooks/usePrototypeReview";
 import { laneStopKind, type LaneStop } from "@/lib/pipelines/laneStop";
-import { currentProviderWait } from "@/lib/pipelines/stageChip";
+import { currentLaunchMemoryWait, currentProviderWait } from "@/lib/pipelines/stageChip";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import type { FileEntry } from "@/lib/types";
@@ -79,11 +79,14 @@ export function laneState(pipeline: Pipeline): LaneState {
      2026-12-04), and a stage's question above is answered in a form. */
   if (found) return { ...base, owner: "waiting", cleared: found.cleared, sinceMs: stoppedAt };
   switch (pipeline.state) {
-    case "running":
+    case "running": {
+      const memory = currentLaunchMemoryWait(pipeline);
+      if (memory) return { ...base, owner: "waiting", retryAtMs: parseMs(memory.retryAfter), sinceMs: parseMs(memory.startedAt) };
       if (currentProviderWait(pipeline)) return { ...base, owner: "waiting", retryAtMs: currentProviderWait(pipeline)!.retryCancelled ? null : automaticRetryAt(pipeline), sinceMs: moved };
       /* An accepted answer whose stage has not launched yet: nothing works on it. */
       if (laneAnswerDelivery(pipeline)?.state === "waiting") return { ...base, owner: "waiting", answer: "delivery", sinceMs: parseMs(pipeline.decisionAnswers?.at(-1)?.at) ?? moved };
       return { ...base, owner: "working", sinceMs: moved };
+    }
     case "provisioning":
       return { ...base, owner: pipeline.stateDetail?.startsWith("waiting for disk space:") ? "waiting" : "working", sinceMs: moved };
     case "completed": {
@@ -260,7 +263,8 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   }
   if (state.owner === "you") return lane.stop ? t("cardState.you.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.you.plain");
   if (state.owner === "seat") return lane.stop ? t("cardState.seat.lane", { why: laneStopWhy(t, lane.pipeline, lane.stop) }) : t("cardState.seat.plain");
-  if (state.owner === "waiting" && lane.retryAtMs !== null) return t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });
+  if (state.owner === "waiting" && lane.retryAtMs !== null) return launchMemoryWaitText(t, lane.pipeline)
+    ?? t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });
   if (state.owner === "waiting" && lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
   if (state.owner === "waiting" && lane.stop) return t("cardState.waiting.stop", { why: laneStopWhy(t, lane.pipeline, lane.stop) });
   const pr = lane.pipeline.merge?.prNumber ?? null;

@@ -18,7 +18,7 @@ async function readConsent(): Promise<boolean> {
   return body.enabled;
 }
 
-type AttributionStatus = Pick<OperatorSettingsResponse, "commitAttribution" | "commitAccount">;
+type AttributionStatus = Pick<OperatorSettingsResponse, "commitAttribution" | "protectCommitEmail" | "commitAccount">;
 
 async function attributionStatus(signal: AbortSignal, enabled?: boolean, refreshAccount = false): Promise<AttributionStatus> {
   const response = await fetch(`/api/operator/settings${refreshAccount ? "?refreshCommitAccount=1" : ""}`, {
@@ -33,6 +33,7 @@ async function attributionStatus(signal: AbortSignal, enabled?: boolean, refresh
   if (!response.ok) throw new Error();
   const value = await response.json() as AttributionStatus;
   if ((value.commitAttribution !== null && typeof value.commitAttribution?.value !== "boolean")
+    || (value.protectCommitEmail != null && typeof value.protectCommitEmail.value !== "boolean")
     || (value.commitAccount?.state !== "unresolved"
       && !(value.commitAccount?.state === "resolved" && typeof value.commitAccount.login === "string"))) throw new Error();
   return value;
@@ -92,7 +93,8 @@ function CommitAttributionRow() {
     void load(signal, enabled);
   };
   const enabled = status?.commitAttribution?.value !== false;
-  const account = status?.commitAccount;
+  /* The GitHub account matters only while commit email protection is on: off, agents commit with the git config's address. */
+  const account = status?.protectCommitEmail?.value === true ? status.commitAccount : undefined;
   return (
     <SwitchRow
       attrs={{ "data-commit-attribution": "" }}

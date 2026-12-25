@@ -5,67 +5,9 @@ import { useEffect, useRef, useState } from "react";
 import { useAccountIdentityVersion, useAccountLimitsVersion } from "@/hooks/useEngineAccounts";
 
 import { EngineAccountSwitch, type EngineAccountSwitchAppearance } from "./EngineAccountSwitch";
+import { parseProjectAccountsView, type ProjectAccountsView } from "./projectAccountsView";
 
-/** One engine's block of the project view served by /api/account-project-bindings. */
-export interface ProjectAccountsEngineView {
-  engine: "claude" | "codex";
-  nextChosenAccountId?: string | null;
-  restricted: boolean;
-  allowed: { accountId: string; label: string }[];
-  carrying: { accountId: string; label: string }[];
-  /** Accounts somebody deliberately chose from outside the pool, newest first. */
-  outsidePool: { accountId: string; label: string; at: string; actor: "operator" | "agent" }[];
-}
-
-export interface ProjectAccountsView {
-  project: string;
-  engines: ProjectAccountsEngineView[];
-}
-
-/** Crash-safe read of the route's project view; anything malformed renders nothing. */
-export function parseProjectAccountsView(body: unknown): ProjectAccountsView | null {
-  if (!body || typeof body !== "object") return null;
-  const record = body as Record<string, unknown>;
-  if (typeof record.project !== "string" || !record.project) return null;
-  const engines = record.engines;
-  if (!engines || typeof engines !== "object") return null;
-  const parsed = (["claude", "codex"] as const).flatMap((engine) => {
-    const block = (engines as Record<string, unknown>)[engine];
-    if (!block || typeof block !== "object") return [];
-    const view = block as Record<string, unknown>;
-    const accounts = (value: unknown) => Array.isArray(value)
-      ? value.flatMap((item) => {
-          if (!item || typeof item !== "object") return [];
-          const entry = item as Record<string, unknown>;
-          return typeof entry.accountId === "string" && entry.accountId
-            ? [{ accountId: entry.accountId, label: typeof entry.label === "string" && entry.label ? entry.label : entry.accountId }]
-            : [];
-        })
-      : [];
-    const outsidePool = Array.isArray(view.outsidePool)
-      ? view.outsidePool.flatMap((item) => {
-          if (!item || typeof item !== "object") return [];
-          const entry = item as Record<string, unknown>;
-          if (typeof entry.accountId !== "string" || !entry.accountId) return [];
-          return [{
-            accountId: entry.accountId,
-            label: typeof entry.label === "string" && entry.label ? entry.label : entry.accountId,
-            at: typeof entry.at === "string" ? entry.at : "",
-            actor: entry.actor === "agent" ? "agent" as const : "operator" as const,
-          }];
-        })
-      : [];
-    return [{
-      engine,
-      ...(typeof view.nextChosenAccountId === "string" ? { nextChosenAccountId: view.nextChosenAccountId } : {}),
-      restricted: view.restricted === true,
-      allowed: accounts(view.allowed),
-      carrying: accounts(view.carrying),
-      outsidePool,
-    }];
-  });
-  return { project: record.project, engines: parsed };
-}
+export { parseProjectAccountsView, type ProjectAccountsEngineView, type ProjectAccountsView } from "./projectAccountsView";
 
 /**
  * The project side of #1279's relation: which accounts this project may use,
@@ -113,13 +55,15 @@ export function ProjectAccounts({ project, appearance }: { project: string; appe
     return () => { live = false; };
   }, [project, claudeAccounts, codexAccounts, claudeLimits, codexLimits, refreshEpoch, revision]);
 
-  return <ProjectAccountsStrip view={result?.view.project === project ? result.view : null} appearance={appearance} />;
+  return <ProjectAccountsStrip view={result?.view.project === project ? result.view : null} appearance={appearance} onChanged={() => setRefreshEpoch((current) => current + 1)} />;
 }
 
 /** The rendering half, separated so it can be exercised without a fetch. */
-export function ProjectAccountsStrip({ view, appearance }: { view: ProjectAccountsView | null; appearance?: EngineAccountSwitchAppearance }) {
+export function ProjectAccountsStrip({ view, appearance, onChanged }: { view: ProjectAccountsView | null; appearance?: EngineAccountSwitchAppearance; onChanged?: () => void }) {
+  /* An unrestricted project with several accounts also gets its switch: the
+     project's roles and ceilings are set in its panel. */
   const shown = (view?.engines ?? []).filter((engine) =>
-    engine.restricted || engine.carrying.length > 0 || engine.outsidePool.length > 0);
+    engine.restricted || engine.carrying.length > 0 || engine.outsidePool.length > 0 || engine.allowed.length > 1);
   if (!view || !shown.length) return null;
   return (
     /* In the header bar the switches are one group, 8 px apart; in its ⋯ menu, one row per engine. */
@@ -139,6 +83,12 @@ export function ProjectAccountsStrip({ view, appearance }: { view: ProjectAccoun
             allowed: engine.allowed,
             carrying: engine.carrying,
             outsidePool: engine.outsidePool,
+            fallbackIds: engine.fallbackIds,
+            storedCeilings: engine.storedCeilings,
+            ceilings: engine.ceilings,
+            overCeiling: engine.overCeiling,
+            ceilingsIgnored: engine.ceilingsIgnored,
+            onChanged,
           }}
         />
       ))}

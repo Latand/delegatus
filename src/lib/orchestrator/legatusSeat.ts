@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ensureSelf, readSelf } from "@/lib/links/self";
 import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { orchestratorSeatSlotFor } from "./seats";
@@ -6,6 +7,7 @@ import { existingTeamStore } from "@/lib/team/store";
 import { agentRegistry } from "@/lib/agent/registry";
 import { conversationWorkspacePrincipal, MEMBER_WORKSPACE_SET, workspacePrincipalAccess } from "@/lib/team/workspacePrincipal";
 import { projectAliasKeys } from "@/lib/projects/aliases";
+import { readOperatorSettings } from "@/lib/operator/settings";
 
 export function localLegatusProject(): string | null {
   const self = readSelf();
@@ -59,4 +61,40 @@ export function legatusReachableProjects(seat: NonNullable<ReturnType<typeof cur
     reachable = new Set(allowed);
   }
   return reachable ? [...new Set([...reachable].flatMap(projectAliasKeys))] : null;
+}
+
+/** A member-bound designation keeps its private task list while it has live workspace reach. */
+export function legatusOwnsTasks(seat: ReturnType<typeof currentLegatusSeat>, project: string): boolean {
+  return !!seat && seat.project === project && legatusReachableProjects(seat)?.length !== 0;
+}
+
+/** A queued reminder and an in-flight task call use the same live grant. */
+export function legatusTaskAuthority(seat: ReturnType<typeof currentLegatusSeat>, project: string): string | null {
+  const setting = readOperatorSettings().legatus;
+  const conversationId = seat?.conversationId;
+  if (!setting?.enabled || !seat || !conversationId || seat.state !== "active" || !legatusOwnsTasks(seat, project)) return null;
+  const registry = agentRegistry();
+  const record = conversationId.startsWith("conversation_")
+    ? registry.conversation(conversationId as `conversation_${string}`)
+    : registry.conversationForPath(conversationId);
+  const latest = record?.generations.at(-1);
+  if (record?.supersededBy || latest?.archivedAt) return null;
+  return createHash("sha256").update(JSON.stringify([
+    project, conversationId, seat.seatEpoch, seat.workspace, latest?.id, setting.changedAt,
+  ])).digest("base64url");
+}
+
+/** Pin the switch revision alongside the designation before a task call can yield. */
+export function captureLegatusTaskAuthority(
+  seat: NonNullable<ReturnType<typeof currentLegatusSeat>>,
+  currentSeat: () => ReturnType<typeof currentLegatusSeat>,
+  refuse: () => never,
+): () => void {
+  const grant = legatusTaskAuthority(seat, seat.project);
+  if (!grant) return refuse();
+  const assert = () => {
+    if (legatusTaskAuthority(currentSeat(), seat.project) !== grant) refuse();
+  };
+  assert();
+  return assert;
 }

@@ -229,10 +229,14 @@ export class RuntimeHost {
         result = request.method === "operation" && event.operationId
           ? { operationId: event.operationId, state: "accepted", seq: appended.seq, revision: appended.revision }
           : appended;
-      } else if (request.method === "command" || request.method === "guarded-command" || request.method === "staged-launch-command") {
+      } else if (request.method === "command" || request.method === "guarded-command" || request.method === "bound-answer-command" || request.method === "staged-launch-command") {
         const command = request.params?.command as RuntimeOperationCommand;
         const guarded = (command?.kind === "send" && command.onlyIfIdle)
-          || (command?.kind === "kill" && command.onlyIfIdle && command.providerRecovery);
+          || (command?.kind === "kill" && command.onlyIfIdle && command.providerRecovery)
+          || (command?.kind === "answer" && command.requestBinding !== undefined);
+        if (request.method === "bound-answer-command" && command?.kind !== "answer") {
+          throw new Error("bound answer command requires an answer");
+        }
         if (request.method === "guarded-command" && !guarded) {
           throw new Error("guarded runtime command requires a recovery fence");
         }

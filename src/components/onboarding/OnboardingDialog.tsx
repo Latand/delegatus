@@ -19,6 +19,7 @@ import type { RoleEngine } from "@/lib/roles/types";
 import { AgentMappingTable, engineAbsent, type EngineStatus } from "./AgentMappingTable";
 import { useAntigravityAccount } from "./AntigravityAccount";
 import { CheckStep } from "./CheckStep";
+import { CommitEmailOption } from "./CommitEmailOption";
 import { antigravityEngineStatus, EnginesStep, engineStatus } from "./EnginesStep";
 import { MemoryStep } from "./MemoryStep";
 import { OrchestratorStep } from "./OrchestratorStep";
@@ -474,7 +475,11 @@ export function OnboardingDialog({ mode, initialStep, marker, markerStatus = "pe
   ) : current === "relay" ? (
     <RelayStep claude={claude} codex={codex} onGoEngines={() => goTo("engines")} onPaired={() => { relayPaired.current = true; markDone("relay"); }} onHasRelay={onHasRelay} onSkip={() => skipLater("relay")} />
   ) : current === "project" ? (
-    <ProjectStep projects={projects} chosen={chosen} onChoose={choose} onCreate={onCreateProject} actionRef={projectAction} onDraftChange={setProjectDraft} />
+    <div className="flex flex-col gap-5">
+      <ProjectStep projects={projects} chosen={chosen} onChoose={choose} onCreate={onCreateProject} actionRef={projectAction} onDraftChange={setProjectDraft} />
+      {/* Off unless ticked: agents keep the git config's authorship (docs/design/pipeline-package-installs.md#repository-authorship). */}
+      <CommitEmailOption />
+    </div>
   ) : current === "telegram" ? (
     <TelegramReportsStep
       project={chosen}

@@ -215,6 +215,18 @@ function isStageSuspension(value: unknown): boolean {
     && (suspension.hold === undefined || isSuspensionHold(suspension.hold));
 }
 
+/** A park the operator's account reserve caused (`PipelineStageAttempt.accountReserveHold`). */
+function isAccountReserveHold(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const hold = value as Record<string, unknown>;
+  return (hold.engine === "claude" || hold.engine === "codex")
+    && (hold.resetsAt === null || typeof hold.resetsAt === "number" && Number.isFinite(hold.resetsAt) && hold.resetsAt >= 0)
+    && Array.isArray(hold.accountIds) && hold.accountIds.every(id => typeof id === "string" && id.length > 0)
+    && (hold.move === undefined || !!hold.move && typeof hold.move === "object" && (hold.move as Record<string, unknown>).engine === "claude"
+      && typeof (hold.move as Record<string, unknown>).detail === "string");
+}
+
 function isSuspensionHold(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const hold = value as Record<string, unknown>;
@@ -405,6 +417,7 @@ function isAttempt(value: unknown, index: number): boolean {
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&
     (attempt.runtimeAccountPin === undefined || isNullableString(attempt.runtimeAccountPin)) &&
     (attempt.claudeAccountKept === undefined || typeof attempt.claudeAccountKept === "string") &&
+    isAccountReserveHold(attempt.accountReserveHold) &&
     (attempt.memoryCap === undefined || normalizeAgentMemoryCap(attempt.memoryCap) !== null) &&
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&

@@ -1,6 +1,29 @@
 import { expect, spyOn, test, fs, path, spawn, Database, SANDBOX, SESSIONS, SEAT_TICK_NO_SELF_SCHEDULE, reconcileSeatTick, runSeatTickCheck, SEAT_TICK_WAKE_UNRESOLVED_REF, startSeatTick, stopSeatTick, writeDrain, drainFile, releaseDrain, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, readSeatTickState, writeSeatTickState, appendSeatTickRecord, readSeatTickRecords, SeatTickAccounting, outcomeIdentity, FileRuntimeEventStore, statePath, setAgentRegistryForTests, emptyLaunchProfile, sessionKeyFromTranscript, ORCHESTRATOR_SHIPPED_CLOCK_OPENING, ORCHESTRATOR_SEAT_TICK_CONTRACT, ORCHESTRATOR_SYSTEM_PROMPT, ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE, emptySeatTickState, PROJECT, CONVERSATION, SUCCESSOR, NOW, MINUTE, harness, OVERDUE, outstandingWake, OPEN_LANE, terminalEvent, FINISHED_LANE, standingGap, MONITOR_PROMPT, PROMPT_HEADING, seatTickNoteRevisionForTest, promptSettings, LEDGER_NOTE, busyBoard, CURRENT_SEAT, REPLACEMENT_PROMPT, reservationLayer, HELD, heldWake, nextCheck, childFixture, childRig, ago, recordedWake } from "./seatTickController.fixture";
 import type { SeatTickRunRecord, AgentLivenessRecord, ConversationMessage } from "./seatTickController.fixture";
 
+test("a pending shadow edit changes the journal counts and preserves the delivered wake", async () => {
+  const { ShadowStore } = await import("./seatFeedShadow");
+  const { feedBoard } = await import("./seatFeedBoard");
+  async function check(edited: boolean) {
+    const settings = defaultSeatTickSettings(PROJECT);
+    const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, settings, tasks: [{ id: "feed-task", status: "inbox" }] });
+    const sources = rig.deps.sources!;
+    const filename = rig.deps.readState!(PROJECT).accounting!.filename;
+    const store = new ShadowStore(filename);
+    try {
+      const tasks = sources.tasks!().map(row => ({ ...row, priority: edited ? "low" as const : row.priority }));
+      store.observe(feedBoard(tasks, sources.pipelines!(), { self: null, all: new Set(), links: [], labels: new Map() }),
+        settings, { conversationId: CONVERSATION, seatEpoch: 7 }, NOW);
+      const record = await runSeatTickCheck(PROJECT, rig.deps);
+      expect(rig.sent).toHaveLength(1);
+      expect(record?.feed?.pending).toBe(edited ? 1 : 0);
+      expect(record?.timing?.phases.some(span => span.phase === "seat-tick.feed")).toBe(true);
+      return { text: rig.sent[0]!.text, reasons: record?.reasons, verdict: record?.verdict };
+    } finally { store.close(); }
+  }
+  expect(await check(true)).toEqual(await check(false));
+});
+
 for (const issueRead of ["pending", "refused"] as const) test(`a ${issueRead} sweep issue read cannot hold a due proposal, refusal journal or refreshed replay`, async () => {
   const { sweepForgeLinks, FORGE_LIVE_INTERVAL_MS } = await import("@/lib/forge/sweep");
   const { forgeCacheFile, resetForgeCacheForTests } = await import("@/lib/forge/cache");

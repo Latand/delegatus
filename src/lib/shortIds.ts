@@ -40,6 +40,8 @@ export function shortenHashesInText(text: string): string {
 
 const authored = new Set(["text", "details", "body", "prompt", "spec", "summary", "findings", "snippet", "content", "comment", "answer", "title", "task", "clientRequestId", "idempotencyKey",
   "cursor", "nextCursor", "next_cursor", "page_of",
+  // Answer admission compares the complete binding returned by the permission or question read.
+  "requestBinding",
   // References can be external provenance without a supported prefix lookup.
   "ref"]);
 const status = new Set(["stateDetail", "error", "detail"]);

@@ -305,6 +305,8 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
     }
     return json({
       ok: true, locale: null, timeZone: null, commitAttribution,
+      /* The account line shows only while commit email protection is on, which these scenes opted into. */
+      protectCommitEmail: { value: true, changedAt: iso(0) },
       commitAccount: SETTINGS_SCENE === "privacy-commit-account-unresolved"
         ? { state: "unresolved" }
         : { state: "resolved", login: "fixture-lane" },

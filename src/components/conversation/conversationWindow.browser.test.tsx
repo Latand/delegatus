@@ -6445,6 +6445,7 @@ describe("attention answer shows at once and a refusal brings the card back", ()
           if (!insideCard(answered.answered, answered)) failures.push(`${key}: the answered line leaves its card`);
           if (answered.overflow > 0) failures.push(`${key}: the page overflows by ${answered.overflow}`);
           if (posts.length !== 1) failures.push(`${key}: ${posts.length} answers sent while the first is out`);
+          expect(posts[0]).toMatchObject({ requestBinding: (kind === "permission" ? "a" : "b").repeat(64) });
 
           release();
           await page.locator("[role=alert]").waitFor();
@@ -6455,6 +6456,9 @@ describe("attention answer shows at once and a refusal brings the card back", ()
           if (refused.buttons.length === 0 || refused.buttons.some(b => b.disabled)) failures.push(`${key}: the buttons are not back: ${JSON.stringify(refused.buttons)}`);
           if (refused.alert && (refused.alert.left < 0 || refused.alert.right > refused.width)) failures.push(`${key}: the refusal leaves the viewport`);
           if (refused.overflow > 0) failures.push(`${key}: the page overflows by ${refused.overflow} after the refusal`);
+          for (const { card } of [answered, refused]) {
+            if (card.left < 0 || card.right > width) failures.push(`${key}: the answer card leaves the viewport`);
+          }
           if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
           readings[key] = { answeredLine: answered.answered, buttonsWhileOut: answered.buttons.length, sent: posts.length, refusalLine: refused.alert, buttonsBack: refused.buttons };
         } finally { await context.close(); }

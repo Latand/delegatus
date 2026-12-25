@@ -58,6 +58,8 @@ Object.assign(globalThis, {
     }
     /* The Orchestrator step's Legatus switch: off until a write turns it on. */
     if (url.includes("/api/operator/settings")) {
+      if (operatorSettingsBody === "refused") return json({ error: "owner only" }, 403);
+      if (operatorSettingsBody !== null) return json(operatorSettingsBody);
       if (init?.method === "PUT") legatusSetting = { enabled: (JSON.parse(String(init.body)) as { legatusEnabled: boolean }).legatusEnabled, changedAt: "2026-12-01T12:00:00.000Z", changedBy: { kind: "operator" } };
       return json({ ok: true, legatus: legatusSetting });
     }
@@ -81,6 +83,9 @@ let onboardingRead: () => Promise<Response> = () => json({ marker: null });
 
 /* What `/api/operator/settings` holds for the Legatus switch. */
 let legatusSetting: { enabled: boolean; changedAt: string; changedBy: { kind: "operator" } } | null = null;
+
+/* A case's whole `/api/operator/settings` answer, or "refused" as for a team member; null leaves it to the Legatus switch above. */
+let operatorSettingsBody: object | "refused" | null = null;
 
 /* What `/api/external-relay` answers; the relay step's cases set it. */
 let relayBody: unknown = { relays: [], pending: [], status: [] };
@@ -616,6 +621,34 @@ test("#2166: the Project step offers repositories without preselecting the curre
   expect(host.querySelector("[data-create-project-form]")).not.toBeNull();
   flushSync(() => empty.unmount());
   host.remove();
+});
+
+test("the Project step carries the owner's commit email checkbox, unticked, with and without listed projects; a refused read leaves none", async () => {
+  operatorSettingsBody = { ok: true, locale: null, timeZone: null, commitAttribution: null, protectCommitEmail: null, commitAccount: { state: "unresolved", reason: "GitHub commit identity is unavailable." } };
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  try {
+    for (const projects of [[{ project: "repo-notes", name: "notes-app", cwd: "projects/notes-app", conversations: 12 }], []]) {
+      const root = createRoot(host);
+      flushSync(() => root.render(<OnboardingDialog mode="guide" initialStep="project" marker={null} projects={projects} onClose={() => {}} onCreateProject={async () => ({ ok: false, code: "ERROR" })} />));
+      for (let round = 0; round < 6; round += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      const box = host.querySelector("[data-onboarding-commit-email-toggle]");
+      expect(box?.getAttribute("role")).toBe("checkbox");
+      expect(box?.getAttribute("aria-checked")).toBe("false");
+      expect(box?.textContent).toContain("Don't publish my private email in commits");
+      expect(host.querySelector("[data-onboarding-commit-account]")).toBeNull();
+      flushSync(() => root.unmount());
+    }
+    operatorSettingsBody = "refused";
+    const member = createRoot(host);
+    flushSync(() => member.render(<OnboardingDialog mode="guide" initialStep="project" marker={null} projects={[]} onClose={() => {}} />));
+    for (let round = 0; round < 6; round += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(host.querySelector("[data-onboarding-commit-email]")).toBeNull();
+    flushSync(() => member.unmount());
+  } finally {
+    operatorSettingsBody = null;
+    host.remove();
+  }
 });
 
 /* Typing here calls the handler outside a browser event, so the form's effects (which tell the

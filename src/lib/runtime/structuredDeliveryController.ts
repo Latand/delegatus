@@ -28,6 +28,7 @@ import { assertProactiveTaskExecution, proactiveConversationContext, proactiveCo
 import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { runtimeSwitchRetirementReason } from "@/lib/pipelines/runtimeSwitchFence";
 import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
+import { currentLegatusSeat, legatusTaskAuthority } from "@/lib/orchestrator/legatusSeat";
 import { DEAD_STAGE_HOST_REASON, deadStageHostReason, StructuredStageHostGoneError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_PREFIX } from "./stageGitEnvironment";
 import { findPipelineRecord } from "@/lib/pipelines/store";
@@ -1409,6 +1410,11 @@ export async function bindStructuredDeliveryQueue(
           throw new StructuredSendRefusedError(recipient.kind === "revoked" ? recipient.reason : LEGATUS_ACCESS_CHANGED);
         }
         if (origin?.kind === "agent" && origin.role === "seat-tick") {
+          if (origin.legatusTaskAuthority !== undefined) {
+            const seat = currentLegatusSeat(conversationId);
+            if (!seat || legatusTaskAuthority(seat, seat.project) !== origin.legatusTaskAuthority)
+              throw new StructuredSendRefusedError("Legatus task authority changed");
+          }
           const observation = structuredDeliveryMcpObservation(conversationId, registry);
           if (observation?.unverified || observation?.denied.length) {
             throw new StructuredDispatchDeferredError("seat-mcp-unavailable");

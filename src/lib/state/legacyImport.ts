@@ -24,6 +24,7 @@ import {
  * changed legacy file merges back into its collection.
  */
 export interface LegacyCollectionSpec<P> {
+  beforeUpsert?: (previous: unknown, next: unknown) => void;
   collection: string;
   schemaVersion: number;
   migrationId: string;
@@ -341,6 +342,7 @@ export function importLegacyCollection<P>(
       schemaVersion: spec.schemaVersion,
       migrationId: spec.migrationId,
       rows,
+      beforeUpsert: spec.beforeUpsert,
       sourceName: path.basename(spec.legacyPath),
       sourceSha256: legacy.kind === "file" ? sha256(legacy.bytes) : null,
       sourceBytes: legacy.kind === "file" ? legacy.bytes.length : 0,
@@ -476,6 +478,7 @@ function replaceStaleImport<P>(
     schemaVersion: spec.schemaVersion,
     migrationId: spec.migrationId,
     rows,
+    beforeUpsert: spec.beforeUpsert,
     sourceName: path.basename(spec.legacyPath),
     sourceSha256: sha256(bytes),
     sourceBytes: bytes.length,

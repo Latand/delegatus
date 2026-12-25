@@ -129,6 +129,8 @@ test("REST creates, patches, lists and undoes a hold without changing another hi
   const created = (await createdResponse.json()).task as BoardTask & { revision: string };
   expect(created.status).toBe("inbox");
   expect(created.hold?.kind).toBe("worker");
+  expect(created).not.toHaveProperty("fieldEdits");
+  expect(loadTasks().find(task => task.id === created.id)?.fieldEdits?.status?.by).toBe("operator");
   const hidden: BoardTask = { ...created, id: "hidden-hold-fixture", text: "Hidden older work", hold: undefined, groupHidden: { at: created.createdAt, by: "operator", admitted: [] } };
   saveTasks([...loadTasks(), hidden]);
   const send = (row: BoardTask & { revision: string }, body: Record<string, unknown>) => PATCH(new NextRequest("http://localhost/api/tasks", { method: "PATCH", headers: { "content-type": "application/json", host: "localhost" }, body: JSON.stringify({ ...body, expectedProject: row.project, expectedRevision: row.revision }) }), { params: Promise.resolve({ id: row.id }) });
@@ -148,6 +150,15 @@ test("REST creates, patches, lists and undoes a hold without changing another hi
   const listed = await route.GET(new NextRequest("http://localhost/api/tasks"));
   const rows = (await listed.json()).tasks as BoardTask[];
   expect(rows.find(row => row.id === created.id)?.hold).toEqual(edited.hold);
+  expect(edited).not.toHaveProperty("fieldEdits");
+  const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy");
+  const agentRead = await route.GET(new NextRequest("http://localhost/api/tasks?project=motion-fixture", {
+    headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) },
+  }));
+  expect(agentRead.status).toBe(200);
+  const agentTask = (await agentRead.json()).tasks.find((task: BoardTask) => task.id === created.id);
+  expect(agentTask?.hold).toEqual(edited.hold);
+  expect(agentTask).not.toHaveProperty("fieldEdits");
   expect(rows.find(row => row.id === hidden.id)?.hold).toBeUndefined();
   expect(rows.find(row => row.id === hidden.id)?.groupHidden).toEqual(hidden.groupHidden);
 });

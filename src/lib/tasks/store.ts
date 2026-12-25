@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { isTaskNote } from "./note";
+import { beforeTaskUpsert } from "./fieldEdits";
 import { lazyTaskMutationView, type TaskMutationView } from "./mutationView";
 import { TaskAdmissionEvidence } from "./admissionEvidence";
 import { taskShowsOnBoard } from "./boardVisibility";
@@ -38,6 +39,7 @@ import {
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
 import { readStateImport, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -332,7 +334,8 @@ export function isTask(value: unknown): value is BoardTask {
 function isRecentCreate(value: unknown): value is RecentCreate {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Partial<RecentCreate>;
-  return typeof entry.clientRequestId === "string" && typeof entry.taskId === "string";
+  return typeof entry.clientRequestId === "string" && typeof entry.taskId === "string"
+    && (entry.scope === undefined || typeof entry.scope === "string" && !!entry.scope);
 }
 
 export function loadTasks(filePath = TASKS_FILE): BoardTask[] {
@@ -344,7 +347,8 @@ export function loadTasks(filePath = TASKS_FILE): BoardTask[] {
 /* ---- SQLite storage (#1870) -------------------------------------------------
    The whole task state is one `tasks` collection in the `state.sqlite` beside
    `filePath`. Each row is stored exactly as the legacy file held it:
-   `t:<id>` a task row, `r:<clientRequestId>` a create receipt, `m:<name>` a
+   `t:<id>` a task row, `r:<clientRequestId>` an ordinary create receipt,
+   `rs:<scope and request>` a scoped create receipt, `m:<name>` a
    one-time migration marker. `tasks.json` itself is imported once and then
    replaced by a tombstone directory (src/lib/state/legacyImport.ts). */
 
@@ -357,20 +361,28 @@ function isPlainRow(value: unknown): value is TaskStateRow {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function createReceiptKey(receipt: RecentCreate): string {
+  return receipt.scope ? `rs:${JSON.stringify([receipt.scope, receipt.clientRequestId])}` : `r:${receipt.clientRequestId}`;
+}
+
+function isCreateReceiptKey(key: string): boolean {
+  return key.startsWith("r:") || key.startsWith("rs:");
+}
+
 function taskRowKey(row: TaskStateRow): string {
   if (typeof row.status === "string" && typeof row.id === "string") return row.id ? `t:${row.id}` : "";
-  if (typeof row.clientRequestId === "string" && typeof row.taskId === "string") return row.clientRequestId ? `r:${row.clientRequestId}` : "";
+  if (isRecentCreate(row)) return row.clientRequestId ? createReceiptKey(row) : "";
   if (typeof row.name === "string" && typeof row.appliedAt === "string") return row.name ? `m:${row.name}` : "";
   return "";
 }
 
-/** One receipt per `clientRequestId`, the last one written. A create retried
+/** One receipt per scoped key, the last one written. A create retried
     after its task was deleted appended a second receipt before #1870, and the
     last is the task that create made. Order follows each survivor's position. */
 function uniqueReceipts(recentCreates: RecentCreate[]): RecentCreate[] {
   const last = new Map<string, number>();
-  recentCreates.forEach((entry, index) => last.set(entry.clientRequestId, index));
-  return last.size === recentCreates.length ? recentCreates : recentCreates.filter((entry, index) => last.get(entry.clientRequestId) === index);
+  recentCreates.forEach((entry, index) => last.set(createReceiptKey(entry), index));
+  return last.size === recentCreates.length ? recentCreates : recentCreates.filter((entry, index) => last.get(createReceiptKey(entry)) === index);
 }
 
 function stateRows(tasksRows: unknown[], recentCreates: RecentCreate[], migrations: TaskMigrations): TaskStateRow[] {
@@ -415,7 +427,7 @@ function bodyFromRows(rows: readonly TaskStateRow[]): TasksFile {
   for (const row of rows) {
     const key = taskRowKey(row);
     if (key.startsWith("t:")) tasks.push(row);
-    else if (key.startsWith("r:")) recentCreates.push(row);
+    else if (isCreateReceiptKey(key)) recentCreates.push(row);
     else if (key.startsWith("m:")) migrations[row.name as string] = row.appliedAt;
     else throw new Error("invalid persisted task row");
   }
@@ -433,6 +445,7 @@ function openTaskCollection(database: string): SqliteStateCollection<TaskStateRo
     schemaVersion: 1,
     busyMessage: TASK_BUSY,
     key: taskRowKey,
+    beforeUpsert: beforeTaskUpsert,
     decode: (value) => isPlainRow(value) ? value : null,
     clone: (row) => structuredClone(row),
     controllerActive: (row) => row.status !== "done",
@@ -557,6 +570,11 @@ export function taskLegacyCollection(filePath = TASKS_FILE): LegacyCollectionSpe
     collection: TASK_COLLECTION,
     schemaVersion: 1,
     migrationId: "tasks-json-v1",
+    beforeUpsert(previous, next) {
+      // Copy a legacy row with its original provenance. A reimport can also
+      // replace a held row, in which case its field changes need attribution.
+      if (previous !== null) beforeTaskUpsert(previous, next);
+    },
     legacyPath: filePath,
     parse: parseLegacyBody,
     toRows: (body): StateImportRow[] => stateRows(
@@ -567,7 +585,7 @@ export function taskLegacyCollection(filePath = TASKS_FILE): LegacyCollectionSpe
     repairs: (body) => {
       const receipts = (body.recentCreates ?? []) as RecentCreate[];
       const dropped = receipts.length - uniqueReceipts(receipts).length;
-      return dropped ? `dropped ${dropped} older duplicate create receipt${dropped === 1 ? "" : "s"}, keeping the newest per clientRequestId` : null;
+      return dropped ? `dropped ${dropped} older duplicate create receipt${dropped === 1 ? "" : "s"}, keeping the newest per receipt key` : null;
     },
     reconcile: (body, baseline, options) => mergeLegacyTasks(filePath, body, baseline, options),
     mirrorBody: () => {
@@ -650,8 +668,9 @@ export type OverdueBoardTask = BoardTask & { overdueSweep?: string };
 export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FILE, shown: readonly string[] = [], cursor: OverdueTaskCursor | null = null, known: readonly string[] = shown): OverdueBoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) throw new Error("overdue task selection requires the SQLite task store");
-  const canonical = canonicalProject(project);
-  const projects = [canonical, ...Object.keys(projectAliasSnapshot().aliases).filter(alias => canonicalProject(alias) === canonical)];
+  const service = isLegatusProject(project);
+  const canonical = service ? project : canonicalProject(project);
+  const projects = service ? [project] : [canonical, ...Object.keys(projectAliasSnapshot().aliases).filter(alias => canonicalProject(alias) === canonical)];
   const context = linkedContext();
   return collection.overdueTaskRows(projects, nowMs, 51, context.self?.id ?? null, shown, cursor, known)
     .flatMap(selection => {
@@ -661,6 +680,28 @@ export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FI
         && task.dueAt && Date.parse(task.dueAt) <= nowMs
         && !(task.hold?.until && Date.parse(task.hold.until) > nowMs) ? [{ ...task, ...(selection.advance ? { overdueSweep: Buffer.from(JSON.stringify([selection.priority, selection.eligible_at, selection.row_key])).toString("base64url") } : {}) }] : [];
     });
+}
+
+/** Service tasks are selected by their exact installation key, including after seat succession. */
+export function loadLegatusTasks(project: string, filePath = TASKS_FILE): BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) throw new Error("service tasks are waiting for the task store");
+  return loadTasksByIds(new Set(collection.taskProjectKeys([project]).map(key => key.slice(2))), filePath);
+}
+
+export function legatusWaitingTasks(project: string, now: number, waitingBefore: string, shownUnstarted: readonly string[],
+  shownHolds: readonly string[], holdCursor: readonly [number, string] | null, filePath = TASKS_FILE): BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) throw new Error("service tasks are waiting for the task store");
+  const context = linkedContext();
+  const machine = context.self?.id ?? "";
+  const holds = collection.elapsedProjectHoldKeys(project, now, machine, shownHolds, holdCursor);
+  const unstarted = collection.unstartedProjectTaskKeys(project, now, waitingBefore, shownUnstarted, machine);
+  return [...holds, ...unstarted].flatMap(key => {
+    const row = collection.get(key);
+    const task = row ? coerceTask(row) : null;
+    return task?.project === project && runsHere(task, context) ? [task] : [];
+  });
 }
 
 /** Prepare the bounded MCP selection reader without loading the collection. */
@@ -938,7 +979,7 @@ function writeTaskState<R>(
     });
     /* A create that refreshes a receipt appends it as the newest; its row
        moves to the end too, so the receipt cap evicts it last after a reload. */
-    const appendKeys = changed.map(taskRowKey).filter((key) => key.startsWith("r:") && byKey.has(key));
+    const appendKeys = changed.map(taskRowKey).filter((key) => isCreateReceiptKey(key) && byKey.has(key));
     return { records: changed, deleteKeys, appendKeys, ...(companion ? { companion } : {}) };
   }, { ...(sync ? { companion: sync.companion } : {}), afterPersist: options.afterPersist });
   return result!;
@@ -1540,9 +1581,9 @@ function writeTaskCommands<R>(filePath: string,
           after = taskRowKey(page.at(-1)!);
         }
       };
-      const receipts = (tasksOnly ? [] : section("r:")) as unknown as RecentCreate[];
+      const receipts = (tasksOnly ? [] : [...section("r:"), ...section("rs:")]) as unknown as RecentCreate[];
       // Receipt order is insertion order, not request-key order.
-      const orderedReceipts = new Map(receipts.map(receipt => [`r:${receipt.clientRequestId}`, receipt]));
+      const orderedReceipts = new Map(receipts.map(receipt => [createReceiptKey(receipt), receipt]));
       const recentCreates = collection.keysInOrder([...orderedReceipts.keys()], receipts.length).map(key => orderedReceipts.get(key)!);
       const migrations = Object.fromEntries((tasksOnly ? [] : section("m:")).map(row => [row.name, row.appliedAt])) as TaskMigrations;
       const current: TasksFileState = { tasks: makeView(new Map()), recentCreates, migrations };
@@ -1620,11 +1661,11 @@ function writeTaskCommands<R>(filePath: string,
       const records = stateRows(rows, outcome.state.recentCreates, nextMigrations);
       const previous = new Map([...committed, ...receipts as unknown as TaskStateRow[], ...Object.entries(migrations).map(([name, appliedAt]) => ({ name, appliedAt }))].map(row => [taskRowKey(row), row]));
       const changed = records.filter(row => { const prior = previous.get(taskRowKey(row)); return prior !== row && JSON.stringify(prior) !== JSON.stringify(row); });
-      const receiptKeys = new Set(outcome.state.recentCreates.map(receipt => `r:${receipt.clientRequestId}`));
-      for (const receipt of receipts) if (!receiptKeys.has(`r:${receipt.clientRequestId}`)) deleteKeys.push(`r:${receipt.clientRequestId}`);
+      const receiptKeys = new Set(outcome.state.recentCreates.map(createReceiptKey));
+      for (const key of orderedReceipts.keys()) if (!receiptKeys.has(key)) deleteKeys.push(key);
       for (const name of Object.keys(migrations)) if (!Object.hasOwn(nextMigrations, name)) deleteKeys.push(`m:${name}`);
       if (preparationRevision(filePath) !== prepared) throw new FileTransactionBusyError("task preparation dependencies changed; retry");
-      return { records: changed, deleteKeys, appendKeys: changed.map(taskRowKey).filter(key => key.startsWith("r:") && previous.has(key)), companion: sync?.pending() };
+      return { records: changed, deleteKeys, appendKeys: changed.map(taskRowKey).filter(key => isCreateReceiptKey(key) && previous.has(key)), companion: sync?.pending() };
     });
   }, {
     ...(sync ? { companion: sync.companion } : {}),
@@ -1824,8 +1865,9 @@ export function mutateTaskAppendAsync<R>(
   generation: string,
   mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; answer: () => R },
   parse: (answer: unknown) => R,
+  around: <T>(write: () => T) => T = write => write(),
 ): Promise<R> {
-  return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => writeTaskCommands(TASKS_FILE, current => {
+  return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => around(() => writeTaskCommands(TASKS_FILE, current => {
     const { tasks, answer } = mutate(current.tasks);
     return { state: tasks ? { ...current, tasks } : undefined, result: answer };
   }, true, {
@@ -1843,7 +1885,7 @@ export function mutateTaskAppendAsync<R>(
         .run(generation, JSON.stringify(answer));
       return () => answer;
     },
-  })(), { subject: "tasks" }));
+  })()), { subject: "tasks" }));
 }
 
 /** Targeted task + companion transaction. Both leases are acquired in canonical

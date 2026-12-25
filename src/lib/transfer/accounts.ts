@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { stateDir } from "@/lib/configDir";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
+import { validUsageCeiling } from "@/lib/accounts/usageCeilingValue";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized } from "@/lib/state/sqliteStateStore";
 
 import type { StoredRow } from "./stores";
@@ -71,7 +72,7 @@ export interface AccountRecordValue {
   provider?: unknown;
 }
 
-export interface BindingRecordValue { engine: "claude" | "codex"; accountId: string; project: string; fallback?: boolean }
+export interface BindingRecordValue { engine: "claude" | "codex"; accountId: string; project: string; fallback?: boolean; ceiling?: number }
 
 export interface AccountExportDeps {
   list?: typeof listSourceAccounts;
@@ -86,7 +87,8 @@ export function accountExporter(exportId: string, deps: AccountExportDeps = {}) 
     const engines = await (deps.list ?? listSourceAccounts)();
     const bindings = await (deps.bindings ?? (async () => {
       const { accountProjectBindings } = await import("@/lib/accounts/projectBindings");
-      return accountProjectBindings().map(binding => ({ engine: binding.engine, accountId: binding.accountId, project: binding.project, fallback: binding.fallback === true }));
+      return accountProjectBindings().map(binding => ({ engine: binding.engine, accountId: binding.accountId, project: binding.project, fallback: binding.fallback === true,
+        ...(binding.ceiling !== undefined ? { ceiling: binding.ceiling } : {}) }));
     }))();
     const reader = deps.identity ?? productionIdentityReader;
     const header: BundleAccount[] = [];
@@ -214,7 +216,8 @@ export function validAccountRecord(key: string, value: unknown): boolean {
   if (key.startsWith("binding:")) {
     return (record.engine === "claude" || record.engine === "codex") && typeof record.accountId === "string" && typeof record.project === "string"
       && key === `binding:${record.engine}:${record.accountId}:${record.project}`
-      && (record.fallback === undefined || typeof record.fallback === "boolean");
+      && (record.fallback === undefined || typeof record.fallback === "boolean")
+      && (record.ceiling === undefined || validUsageCeiling(record.ceiling));
   }
   return false;
 }
@@ -338,6 +341,7 @@ export async function accountCommitRows(importId: string, exportId: string, reco
     project: options.canonical(binding.project),
     createdAt: options.now,
     fallback: binding.fallback === true,
+    ...(binding.ceiling !== undefined ? { ceiling: binding.ceiling } : {}),
   }));
   return { rows, bindings };
 }

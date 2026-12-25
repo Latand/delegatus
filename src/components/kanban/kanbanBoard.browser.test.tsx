@@ -3677,6 +3677,67 @@ describe("Cloud check execution choices", () => {
 
 });
 
+describe("launch memory rendering", () => {
+  browserTest("shows both RAM values on the card and stage screen across locales and themes", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "launch-memory");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
+      sockets.close(); throw error;
+    });
+    const id = "lane-launch-memory";
+    const words = {
+      en: "Waiting for launch memory · 1536 MiB available, 2048 MiB required",
+      uk: "Очікування пам’яті для запуску · доступно 1536 МіБ, потрібно 2048 МіБ",
+    };
+    const whole = async (line: Locator, expected: string) => {
+      await line.waitFor({ timeout: 15_000 });
+      await line.scrollIntoViewIfNeeded();
+      expect((await line.innerText()).replace(/\s+/g, " ").trim()).toBe(expected);
+      const visible = await line.evaluate(element => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = element.getBoundingClientRect();
+        return Array.from(range.getClientRects()).every(rect => rect.left >= Math.max(box.left, 0) - 1
+          && rect.right <= Math.min(box.right, innerWidth) + 1 && rect.top >= Math.max(box.top, 0) - 1
+          && rect.bottom <= Math.min(box.bottom, innerHeight) + 1)
+          && element.scrollHeight <= element.clientHeight + 1 && element.scrollWidth <= element.clientWidth + 1;
+      });
+      expect(visible, expected).toBe(true);
+    };
+    try {
+      for (const phone of [false, true]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const tag = `${phone ? "phone" : "desktop"}-${lang}-${theme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=launch-memory`,
+          phone ? { width: 390, height: 844 } : { width: 1440, height: 900 }, theme, lang, "reduce", phone);
+        try {
+          const taskCard = page.locator(phone ? '[data-phone-card="task:t-launch-memory"]' : card("t-launch-memory"));
+          if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          await whole(taskCard.locator('[data-card-state="waiting"] [data-card-state-text]'), words[lang]);
+          await page.screenshot({ path: path.join(out, `${tag}-card.png`) });
+          if (phone) {
+            await taskCard.locator("[data-phone-card-title]").click();
+            const lane = page.locator(`[data-phone-task-lane="${id}"]`);
+            await whole(lane.locator('[data-stage-now="build"]'), words[lang]);
+            await page.screenshot({ path: path.join(out, `${tag}-task.png`) });
+            await lane.locator(`[data-open-stages="${id}"]`).click();
+          } else {
+            const graph = taskCard.locator(`[data-graph-toggle="${id}"]`);
+            if (!(await graph.isVisible())) await taskCard.locator("[data-card-state-toggle]").click();
+            await graph.click();
+          }
+          const sheet = page.locator(`[data-stages-sheet="${id}"]`);
+          await whole(sheet.locator('[data-waits-on="waiting"] .gs-waits-words'), words[lang]);
+          await page.screenshot({ path: path.join(out, `${tag}-stages.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); sockets.close(); }
+  }, 180_000);
+});
+
 describe("where a stage ran", () => {
   /* What each surface draws with no hover: the stage's place, its word and mark,
      and whether every word stays inside the box that holds it and the window. */
@@ -21994,6 +22055,185 @@ describe("orchestrator reports: the setup guide's optional Reports to Telegram s
     fs.writeFileSync(path.join(EVIDENCE, "telegram-step.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
   }, 600_000);
+});
+
+describe("commit email: the setup guide's Project step checkbox", () => {
+  /*
+   * docs/design/pipeline-package-installs.md#repository-authorship: the real
+   * Viewer over `?scenario=telegram-reports&commitEmail=…`, the guide opened
+   * on its Project step. An owner who never chose sees the box unticked; a
+   * press ticks it and the row names the GitHub account behind the noreply
+   * address; an opt-in with no GitHub sign-in says how to sign in; a write the
+   * server does not keep says so and leaves the box unticked. Phone 390 × 844
+   * (coarse pointer), 768 × 1024 and desktop 1280 × 800; en and uk; light and
+   * dark. Gated: the dialog and the row stay inside the window, nothing scrolls
+   * sideways, every line of the row is whole and clear of the footer, its text
+   * meets 4.5:1, the box is not covered and is 44 px tall on the phone.
+   *
+   *   CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "commit email"
+   *
+   * Readings go to `evidence/commit-email/project-step.json` (or
+   * `LLV_COMMIT_EMAIL_EVIDENCE`, for a run from a source export); frames to
+   * `LLV_COMMIT_EMAIL_OUT` or `.artifacts/commit-email/`, never committed.
+   */
+  const OUT = path.resolve(process.env.LLV_COMMIT_EMAIL_OUT ?? ".artifacts/commit-email");
+  const EVIDENCE = path.resolve(process.env.LLV_COMMIT_EMAIL_EVIDENCE ?? "evidence/commit-email");
+  const FRAMES = [
+    { label: "390", width: 390, height: 844, touch: true },
+    { label: "768", width: 768, height: 1024, touch: true },
+    { label: "1280", width: 1280, height: 800, touch: false },
+  ] as const;
+  /* `ticked` opens unticked and is pressed; `refused` is pressed and the write is refused. */
+  const STATES = [
+    { name: "unticked", scene: "off", press: false, checked: "false", account: null, error: false },
+    { name: "ticked", scene: "off", press: true, checked: "true", account: "resolved", error: false },
+    { name: "no-github", scene: "unresolved", press: false, checked: "true", account: "unresolved", error: false },
+    { name: "refused", scene: "refused", press: true, checked: "false", account: null, error: true },
+  ] as const;
+
+  browserTest("commit email checkbox: unticked, ticked with its account, ticked without GitHub, a refused write; phone, tablet and desktop; en and uk; light and dark", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    fs.mkdirSync(EVIDENCE, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? "/tmp", "llv-commit-email-")));
+    const browser: Browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const readings: Record<string, unknown> = {};
+    try {
+      for (const state of STATES) for (const frame of FRAMES) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const label = `${state.name}-${frame.label}-${lang}-${theme}`;
+        const opened = await openFixture(browser, `${server.base}?scenario=telegram-reports&bot=none&commitEmail=${state.scene}&lang=${lang}#p=atlas`, { width: frame.width, height: frame.height }, theme, lang, "reduce", frame.touch);
+        const { page } = opened;
+        try {
+          await page.waitForSelector("[data-kanban-board], [data-mobile-shell], main", { timeout: 30_000 });
+          await page.waitForTimeout(800);
+          await page.evaluate(() => window.dispatchEvent(new CustomEvent("llv:open-onboarding", { detail: { mode: "guide", step: "project" } })));
+          const toggle = page.locator("[data-onboarding-commit-email-toggle]");
+          await toggle.waitFor({ state: "visible", timeout: 10_000 });
+          if (state.press) {
+            await toggle.click();
+            await page.waitForFunction((error) => {
+              const box = document.querySelector<HTMLButtonElement>("[data-onboarding-commit-email-toggle]");
+              return Boolean(box && !box.disabled && (error ? document.querySelector("[data-onboarding-commit-email-error]") : document.querySelector("[data-onboarding-commit-account]")));
+            }, state.error, { timeout: 10_000 });
+          }
+          await page.locator("[data-onboarding-commit-email]").evaluate((node) => node.scrollIntoView({ block: "end" }));
+          await page.waitForTimeout(250);
+          const reading = await page.evaluate(() => {
+            const round = (value: number) => Math.round(value * 10) / 10;
+            const box = (node: Element | null) => {
+              if (!node) return null;
+              const rect = node.getBoundingClientRect();
+              return { left: round(rect.left), top: round(rect.top), right: round(rect.right), bottom: round(rect.bottom), height: round(rect.height) };
+            };
+            const row = document.querySelector<HTMLElement>("[data-onboarding-commit-email]")!;
+            const toggle = row.querySelector<HTMLElement>("[data-onboarding-commit-email-toggle]")!;
+            const scroller = row.closest<HTMLElement>("[data-onboarding-body]")!;
+            const footer = document.querySelector("[data-onboarding-dialog] footer");
+            const view = scroller.getBoundingClientRect();
+            const foot = footer?.getBoundingClientRect() ?? null;
+            /* A tinted row computes to oklab(… / 0.5), so every colour is read back as sRGB through a canvas pixel. */
+            const pixel = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+            const rgb = (value: string) => {
+              pixel.clearRect(0, 0, 1, 1);
+              pixel.fillStyle = value;
+              pixel.fillRect(0, 0, 1, 1);
+              const [r, g, b, a] = pixel.getImageData(0, 0, 1, 1).data;
+              return [r!, g!, b!, a! / 255];
+            };
+            const luminance = (color: number[]) => color.slice(0, 3).map((value) => {
+              const channel = value / 255;
+              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+            }).reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index]!, 0);
+            /* The colour under a text is its nearest opaque background with every translucent tint above it laid on. */
+            const backdrop = (element: Element) => {
+              const layers: number[][] = [];
+              for (let node: Element | null = element; node; node = node.parentElement) {
+                const color = rgb(getComputedStyle(node).backgroundColor);
+                const alpha = color[3]!;
+                if (alpha === 0) continue;
+                layers.push(color);
+                if (alpha === 1) break;
+              }
+              let base = [255, 255, 255];
+              for (const layer of layers.reverse()) base = base.map((channel, index) => layer[index]! * layer[3]! + channel * (1 - layer[3]!));
+              return base;
+            };
+            const texts = [...row.querySelectorAll<HTMLElement>("button span span, p")].filter((node) => node.children.length === 0 && node.textContent?.trim());
+            const lines = texts.map((node) => {
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+              const style = getComputedStyle(node);
+              const bg = backdrop(node);
+              const ink = rgb(style.color);
+              const fg = ink.slice(0, 3).map((channel, index) => channel * ink[3]! + bg[index]! * (1 - ink[3]!));
+              const [high, low] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
+              const tops = [...new Set(rects.map((rect) => Math.round(rect.top)))];
+              const lastLine = rects.filter((rect) => Math.round(rect.top) === tops.at(-1));
+              return {
+                text: node.textContent,
+                lines: tops.length,
+                lastLineWidth: round(lastLine.reduce((sum, rect) => sum + rect.width, 0)),
+                whole: rects.length > 0 && rects.every((rect) => rect.left >= view.left - 0.5 && rect.right <= view.right + 0.5 && rect.top >= view.top - 0.5 && rect.bottom <= view.bottom + 0.5
+                  && rect.left >= -0.5 && rect.right <= innerWidth + 0.5 && rect.bottom <= innerHeight + 0.5
+                  && (!foot || rect.bottom <= foot.top + 0.5 || rect.top >= foot.bottom - 0.5)),
+                /* Two decimals, floored, so a reading at the floor never rounds up past it. */
+                contrast: Math.floor(((high! + 0.05) / (low! + 0.05)) * 100) / 100,
+              };
+            });
+            const target = toggle.getBoundingClientRect();
+            const hit = document.elementFromPoint(target.left + target.width / 2, target.top + target.height / 2);
+            return {
+              viewport: { width: innerWidth, height: innerHeight },
+              dialog: box(document.querySelector("[data-onboarding-dialog]")),
+              row: box(row),
+              toggle: box(toggle),
+              covered: !(hit && toggle.contains(hit)),
+              sideways: scroller.scrollWidth - scroller.clientWidth,
+              current: document.querySelector("[data-onboarding-dialog]")?.getAttribute("data-onboarding-current") ?? null,
+              role: toggle.getAttribute("role"),
+              checked: toggle.getAttribute("aria-checked"),
+              account: row.querySelector<HTMLElement>("[data-onboarding-commit-account]")?.dataset.onboardingCommitAccount ?? null,
+              error: Boolean(row.querySelector("[data-onboarding-commit-email-error]")),
+              lines,
+            };
+          });
+          readings[label] = reading;
+          await page.screenshot({ path: path.join(OUT, `commit-email-${label}.png`) });
+          const { viewport, dialog } = reading;
+          const say = (key: Parameters<typeof translate>[1], params?: Record<string, string>) => translate(lang, key, params);
+          if (reading.current !== "project") failures.push(`${label}: the guide shows ${reading.current}`);
+          if (!dialog || dialog.left < -0.5 || dialog.top < -0.5 || dialog.right > viewport.width + 0.5 || dialog.bottom > viewport.height + 0.5) failures.push(`${label}: the dialog ${JSON.stringify(dialog)} leaves the window`);
+          if (reading.sideways > 0) failures.push(`${label}: the step scrolls ${reading.sideways} px sideways`);
+          if (reading.role !== "checkbox" || reading.checked !== state.checked) failures.push(`${label}: the box is ${reading.role} checked ${reading.checked}`);
+          if (reading.account !== state.account) failures.push(`${label}: the account line is ${reading.account}`);
+          if (reading.error !== state.error) failures.push(`${label}: the refusal line shows ${reading.error}`);
+          if (reading.covered) failures.push(`${label}: something covers the box`);
+          if (frame.touch && (reading.toggle?.height ?? 0) < 44) failures.push(`${label}: the box is ${reading.toggle?.height} px tall`);
+          const expected = [say("onboarding.project.commitEmail"), say("onboarding.project.commitEmailHint"),
+            ...(state.account === "resolved" ? [say("settings.privacy.commitAccountResolved", { login: "atlas-dev" })] : state.account === "unresolved" ? [say("settings.privacy.commitAccountUnresolved")] : []),
+            ...(state.error ? [say("onboarding.project.commitEmailError")] : [])];
+          if (JSON.stringify(reading.lines.map((line) => line.text)) !== JSON.stringify(expected)) failures.push(`${label}: the row reads ${JSON.stringify(reading.lines.map((line) => line.text))}`);
+          for (const line of reading.lines) {
+            if (!line.whole) failures.push(`${label}: «${line.text}» is cut by the window, the scroll edge or the footer`);
+            if (line.contrast < 4.5) failures.push(`${label}: «${line.text}» has contrast ${line.contrast}`);
+            if (line.lines > 1 && line.lastLineWidth < 24) failures.push(`${label}: «${line.text}» leaves a lone word of ${line.lastLineWidth} px`);
+          }
+          if (opened.pageErrors.length) failures.push(`${label}: page errors ${opened.pageErrors.join(" | ")}`);
+        } catch (error) {
+          failures.push(`${label}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        } finally {
+          await opened.context.close();
+        }
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+    }
+    fs.writeFileSync(path.join(EVIDENCE, "project-step.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
+    if (failures.length) throw new Error(failures.join("\n"));
+  }, 900_000);
 });
 
 describe("narrow shelf card titles read as words", () => {

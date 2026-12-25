@@ -104,6 +104,7 @@ test.each(["en", "uk"] as const)("%s: attribution defaults on, persists off, and
     }
     return Response.json({
       commitAttribution: setting.value === null ? null : { value: setting.value, changedAt: "2026-11-26T16:10:00Z" },
+      protectCommitEmail: { value: true, changedAt: "2026-11-26T16:00:00Z" },
       commitAccount: { state: "resolved", login: "fixture-lane" },
     });
   }) as unknown as typeof fetch;
@@ -125,9 +126,25 @@ test.each(["en", "uk"] as const)("%s: attribution defaults on, persists off, and
   expect(document.querySelector('[data-commit-attribution] [role="alert"]')?.textContent).toBe(translate(locale, "settings.privacy.commitAttributionError"));
 });
 
-test("Privacy shows how to enable commits when the GitHub account is unresolved", async () => {
+test("Privacy names no GitHub account while commit email protection is off", async () => {
+  for (const protectCommitEmail of [null, { value: false, changedAt: "2026-11-26T16:00:00Z" }]) {
+    globalThis.fetch = (async (url: unknown) => String(url).startsWith("/api/operator/settings")
+      ? Response.json({ commitAttribution: null, protectCommitEmail, commitAccount: { state: "unresolved" } })
+      : Response.json({ enabled: false })) as unknown as typeof fetch;
+    const host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+    await act(async () => { root!.render(<PrivacySection />); });
+    expect(document.querySelector('[data-commit-attribution] [role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(document.querySelector("[data-commit-account]")).toBeNull();
+    expect(document.querySelector("[data-commit-attribution]")?.textContent).not.toContain("gh auth login");
+    await act(async () => { root!.unmount(); });
+    root = undefined;
+    host.remove();
+  }
+});
+
+test("Privacy shows how to enable commits when protection is on and the GitHub account is unresolved", async () => {
   globalThis.fetch = (async (url: unknown) => String(url).startsWith("/api/operator/settings")
-    ? Response.json({ commitAttribution: null, commitAccount: { state: "unresolved" } })
+    ? Response.json({ commitAttribution: null, protectCommitEmail: { value: true, changedAt: "2026-11-26T16:00:00Z" }, commitAccount: { state: "unresolved" } })
     : Response.json({ enabled: false })) as unknown as typeof fetch;
   const host = document.createElement("div"); document.body.append(host); root = createRoot(host);
   await act(async () => { root!.render(<PrivacySection />); });

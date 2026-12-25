@@ -1,3 +1,4 @@
+import { ANSWER_REQUEST_CHANGED, ANSWER_REQUEST_UNNAMED, ANSWER_REQUEST_UNPROVEN, codexAnswerBinding } from "@/lib/runtime/answerBinding";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname, join } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
@@ -24,7 +25,7 @@ import { Worker } from "node:worker_threads";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { Database } from "bun:sqlite";
 
-import { codexAnswerMatchesDispatch, sameCodexRequest } from "@/lib/runtime/codexRequestReceipt";
+import { codexRequestDigest, sameCodexRequest } from "@/lib/runtime/codexRequestReceipt";
 import {
   RUNTIME_SCHEMA_VERSION, DeploymentAdmissionClosedError,
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
@@ -398,6 +399,14 @@ function retryRequestHash(command: RuntimeOperationCommand): string {
   delete value.idempotencyKey;
   delete value.operationId;
   return createHash("sha256").update(stableJson(value)).digest("hex");
+}
+
+function confirmedAnswer(attention: RuntimeAttention, digest: string): boolean {
+  if (attention.state !== "resolved") return false;
+  const receipt = attention.codexReceipt;
+  if (!receipt) return attention.answerDigest === digest;
+  return receipt.serverResolution?.outcome === "answered"
+    && (receipt.dispatch?.selectionDigest === digest || receipt.dispatch?.digest === digest);
 }
 
 function recordHash(previous: string, row: HashableEventRow | EventRow): string {
@@ -1064,7 +1073,7 @@ export class RuntimeJournal {
       const controlBinding = controlSession?.writerClaim
         ? { ...controlSession.sessionKey, writerClaim: controlSession.writerClaim } : null;
       const effectPayload = command.kind === "answer"
-        ? { ...command, operationId, controlBinding, resolution: this.encryptSecret(command.resolution) }
+        ? { ...command, operationId, controlBinding, requestBinding: receipt.requestBinding, resolution: this.encryptSecret(command.resolution) }
         : {
             ...command,
             operationId,
@@ -1081,7 +1090,7 @@ export class RuntimeJournal {
               : {}),
           };
       const effect = receipt.status === "pending" || receipt.status === "queued"
-        ? { id: `effect:${operationId}`, kind: nativeCommand ? "runtime.native-queue" : `runtime.${command.kind}`, payload: nativeCommand ? { ...nativeCommand } : effectPayload }
+        ? { id: `effect:${operationId}`, kind: nativeCommand ? "runtime.native-queue" : command.kind === "answer" ? "runtime.answer-bound" : `runtime.${command.kind}`, payload: nativeCommand ? { ...nativeCommand } : effectPayload }
         : undefined;
       const event = this.appendInTransaction(normalizeRuntimeEventInput({
         scope: { type: "operation", id: operationId },
@@ -1510,6 +1519,16 @@ export class RuntimeJournal {
         && this.entity<RuntimeSession>("session", command.conversationId)?.sessionKey.engine === "codex"
         && this.currentTurnInjectionPending(command.conversationId)) {
         throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
+      }
+      if (command.kind === "answer" && previous.requestBinding && previous.answerDigest
+        && (status === "uncertain" || status === "failed")) {
+        const attention = this.entity<RuntimeAttention>("attention", command.attentionId);
+        if (attention?.conversationId === command.conversationId
+          && (attention.requestBinding ?? codexAnswerBinding(attention.codexReceipt)) === previous.requestBinding
+          && confirmedAnswer(attention, previous.answerDigest)) {
+          status = "answered";
+          details = { ...details, reason: null };
+        }
       }
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
@@ -1998,7 +2017,9 @@ export class RuntimeJournal {
         runtime: { hostEpoch: Number(this.meta("host_epoch")), health: this.meta("health") },
         filesRevision: Number(this.meta("files_revision")),
         sessions: this.snapshotSessionValues(voiceBodiesFor).map((session) => this.presentSession(session)),
-        attentions: this.entityValues<RuntimeAttention>("attention"),
+        attentions: this.entityValues<RuntimeAttention>("attention").map(attention =>
+          attention.codexReceipt && !attention.requestBinding
+            ? { ...attention, requestBinding: codexAnswerBinding(attention.codexReceipt) } : attention),
         recentOperations: visibleReceipts(
           this.recentEntityValues<RuntimeOperationReceipt>("operation", 100),
         ).map((receipt) => this.presentReceipt(runtimePresentationReceipt(receipt))),
@@ -2726,7 +2747,7 @@ export class RuntimeJournal {
         // into a socket reply or a startup diagnostic.
         throw new RuntimeDataCorruptionError("runtime delivery queue record is corrupt; repair or restore the runtime journal");
       }
-      if (row.kind === "runtime.answer") payload.resolution = this.decryptSecret(payload.resolution);
+      if (row.kind === "runtime.answer" || row.kind === "runtime.answer-bound") payload.resolution = this.decryptSecret(payload.resolution);
       return { id: row.id, kind: row.kind, payload, eventSeq: row.event_seq };
     });
   }
@@ -2839,9 +2860,12 @@ export class RuntimeJournal {
              SELECT operation_id FROM operations WHERE projection_pending IS NOT NULL ORDER BY event_seq DESC LIMIT ?
            )`,
       ).get(anchor.seq, Math.max(0, unprojectedReceiptLimit))?.count ?? 0);
+      // An old client supplied no immutable binding. Keep its original key
+      // and receipt so a late replay cannot be admitted against a new request.
       this.db.query(
         `DELETE FROM operations
          WHERE event_seq <= ?
+           AND NOT (json_extract(request_json, '$.kind') = 'answer' AND json_type(request_json, '$.requestBinding') IS NOT 'text')
            AND operation_id NOT IN (SELECT substr(id, 8) FROM outbox WHERE (state = 'pending' OR state GLOB 'retiring:*') AND id LIKE 'effect:%')
            AND operation_id NOT IN (SELECT operation_id FROM native_queue_operation_holds)
            AND operation_id NOT IN (
@@ -3129,6 +3153,7 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", command.conversationId);
     const control = session && runtimeControlFacts(session);
     let status: RuntimeReceiptStatus;
+    let requestBinding: string | undefined;
     let reason: string | null = null;
     let turnId = "turnId" in command && typeof command.turnId === "string" ? command.turnId : control?.turnId ?? null;
     let queuePosition: number | null = null;
@@ -3289,17 +3314,26 @@ export class RuntimeJournal {
       }
     } else if (command.kind === "answer") {
       const attention = this.entity<RuntimeAttention>("attention", command.attentionId);
+      requestBinding = attention?.conversationId === command.conversationId
+        ? attention.requestBinding ?? codexAnswerBinding(attention.codexReceipt) : undefined;
       if (!attention || attention.conversationId !== command.conversationId) {
         status = "rejected";
-        reason = "attention-missing";
+        reason = ANSWER_REQUEST_CHANGED;
+      } else if (requestBinding && command.requestBinding !== requestBinding) {
+        // Taking the current request's identity here would hand a decision
+        // made on an earlier request to the one that replaced it.
+        status = "rejected";
+        reason = command.requestBinding ? ANSWER_REQUEST_CHANGED : ANSWER_REQUEST_UNNAMED;
       } else if (attention.state !== "open") {
-        const confirmed = attention.codexReceipt
-          ? attention.codexReceipt.serverResolution?.outcome === "answered"
-            && codexAnswerMatchesDispatch(attention.codexReceipt, command.resolution)
-          : attention.state === "resolved";
+        const confirmed = confirmedAnswer(attention, codexRequestDigest(command.resolution));
         status = confirmed ? "answered" : "rejected";
-        reason = confirmed ? null : attention.state === "resolving" ? "attention-resolving" : "attention-no-longer-answerable";
+        reason = confirmed ? null : attention.state === "resolving" ? "attention-resolving"
+          : attention.answerDigest ? "This request was already answered with a different decision."
+          : attention.codexReceipt ? "attention-no-longer-answerable" : ANSWER_REQUEST_CHANGED;
         turnId = attention.turnId ?? turnId;
+      } else if (!requestBinding) {
+        status = "rejected";
+        reason = ANSWER_REQUEST_UNPROVEN;
       } else if (attention.unowned || attention.codexReceipt?.recovery || attention.codexReceipt?.protocolError) {
         status = "rejected";
         reason = attention.codexReceipt?.recovery?.outcome ?? "attention-ownership-unavailable";
@@ -3322,6 +3356,8 @@ export class RuntimeJournal {
     const admittedAt = new Date(this.now()).toISOString();
     return {
       operationId,
+      ...(requestBinding ? { requestBinding } : {}),
+      ...(command.kind === "answer" ? { answerDigest: codexRequestDigest(command.resolution) } : {}),
       ...(retryOfOperationId ? { retryOfOperationId } : {}),
       ...(retryParent ? {
         presentationOperationId: retryParent.presentationOperationId ?? retryParent.operationId,
@@ -3472,7 +3508,7 @@ export class RuntimeJournal {
         kind: "attention",
         operationId,
         producer: { ...producer, eventKey: `operation:${operationId}:attention-resolving` },
-        payload: { ...attention, state: "resolving" },
+        payload: { ...attention, requestBinding: receipt.requestBinding, state: "resolving" },
       }));
       return;
     }
@@ -3688,16 +3724,37 @@ export class RuntimeJournal {
       }
       return;
     }
+    if (command.kind === "answer" && !receipt.requestBinding && receipt.reason === ANSWER_REQUEST_UNPROVEN) {
+      // Admission appends the resolving projection immediately after its outbox
+      // event in one transaction. This fence survives event compaction and
+      // leaves a later provider projection or another admission untouched.
+      const ownsProjection = this.db.query(
+        `SELECT 1 FROM entities JOIN outbox ON entities.checkpoint_seq = outbox.event_seq + 1
+         WHERE entities.kind = 'attention' AND entities.id = ? AND outbox.id = ?
+           AND json_extract(entities.state_json, '$.state') = 'resolving'
+           AND json_extract(entities.state_json, '$.conversationId') = ?`,
+      ).get(command.attentionId, `effect:${operationId}`, command.conversationId);
+      if (ownsProjection) this.appendInTransaction(normalizeRuntimeEventInput({
+        scope: { type: "session", id: command.conversationId }, kind: "attention-resolved", operationId,
+        producer: { ...producer, eventKey: `operation:${operationId}:unbound-attention` },
+        payload: { conversationId: command.conversationId, attentionId: command.attentionId, state: "resolution-unknown",
+          requestBinding: this.entity<RuntimeAttention>("attention", command.attentionId)?.requestBinding },
+      }));
+      return;
+    }
     if (command.kind === "answer" && receipt.status === "answered") {
       // Codex's server-resolution receipt is the sole terminal transition.
       // Its event pump can arrive before or after the operation completion.
-      if (this.entity<RuntimeAttention>("attention", command.attentionId)?.codexReceipt) return;
+      const current = this.entity<RuntimeAttention>("attention", command.attentionId);
+      if (!current || current.codexReceipt || current.conversationId !== command.conversationId
+        || !receipt.requestBinding || current.requestBinding !== receipt.requestBinding) return;
       this.appendInTransaction(normalizeRuntimeEventInput({
         scope: { type: "session", id: command.conversationId },
         kind: "attention-resolved",
         operationId,
         producer: { ...producer, eventKey: `operation:${operationId}:attention-resolved` },
-        payload: { attentionId: command.attentionId, conversationId: command.conversationId, state: "resolved" },
+        payload: { attentionId: command.attentionId, conversationId: command.conversationId, state: "resolved",
+          resolution: "answered", requestBinding: receipt.requestBinding, answerDigest: receipt.answerDigest },
       }));
       return;
     }
@@ -3883,11 +3940,14 @@ export class RuntimeJournal {
       const id = typeof payload.id === "string" ? payload.id : typeof payload.requestId === "string" ? payload.requestId : `attention-${event.seq}`;
       const retained = this.entity<RuntimeAttention>("attention", id);
       const incoming = payload.codexReceipt as RuntimeAttention["codexReceipt"];
+      if (retained?.state === "resolved" && retained.answerDigest && retained.requestBinding === payload.requestBinding
+        && retained.conversationId === payload.conversationId) return;
       if (retained?.codexReceipt?.serverResolution && incoming
         && sameCodexRequest(retained.codexReceipt.identity, incoming.identity)) return;
       const conversationId = typeof payload.conversationId === "string" ? payload.conversationId : scope.id;
       const kind = payload.kind === "approval" || payload.kind === "permission" || payload.kind === "waiting_heuristic" ? payload.kind : "question";
       const attention: RuntimeAttention = {
+        ...(typeof payload.requestBinding === "string" && /^[a-f0-9]{64}$/.test(payload.requestBinding) ? { requestBinding: payload.requestBinding } : {}),
         ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt as RuntimeAttention["codexReceipt"] } : {}),
         id,
         conversationId,
@@ -3914,9 +3974,12 @@ export class RuntimeJournal {
         : typeof payload.id === "string" ? payload.id
         : scope.id;
       const attention = this.entity<RuntimeAttention>("attention", id);
-      if (attention) {
+      const conversationId = typeof payload.conversationId === "string" ? payload.conversationId : scope.id;
+      const resolutionBinding = payload.requestBinding ?? codexAnswerBinding(payload.codexReceipt as RuntimeAttention["codexReceipt"]);
+      if (attention && attention.conversationId === conversationId
+        && resolutionBinding === (attention.requestBinding ?? codexAnswerBinding(attention.codexReceipt))) {
         const state = payload.state === "expired-confirmed" || payload.state === "cancelled" || payload.state === "resolution-unknown" ? payload.state : "resolved";
-        this.upsertEntity("attention", id, event.revision, { ...attention, state, unowned: false, ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt } : {}) }, event.seq);
+        this.upsertEntity("attention", id, event.revision, { ...attention, state, ...(payload.resolution === "answered" && typeof payload.answerDigest === "string" ? { answerDigest: payload.answerDigest } : {}), unowned: false, ...(payload.codexReceipt ? { codexReceipt: payload.codexReceipt } : {}) }, event.seq);
         const session = this.entity<RuntimeSession>("session", attention.conversationId);
         if (session) this.upsertEntity("session", attention.conversationId, event.revision, { ...session, revision: event.revision, attentionIds: session.attentionIds.filter((item) => item !== id) }, event.seq);
       }

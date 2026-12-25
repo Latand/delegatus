@@ -201,9 +201,17 @@ function validEvent(value: unknown): value is RuntimeEvent {
       return nonEmptyString(event.turnId)
         && (event.claudeResultUuid === undefined || (nonEmptyString(event.claudeResultUuid) && event.claudeResultUuid.length <= 128))
         && (event.status === "completed" || event.status === "interrupted" || event.status === "error");
-    case "attention":
-      return nonEmptyString(event.id) && nonEmptyString(event.method) && Object.hasOwn(event, "attention")
+    case "attention": {
+      const dispatch = event.answerDispatch as { operationId?: unknown; eventSeq?: number; deferred?: unknown } | undefined;
+      if (dispatch !== undefined && (!dispatch || !nonEmptyString(dispatch.operationId)
+        || (dispatch.deferred !== undefined && dispatch.deferred !== true)
+        || typeof dispatch.eventSeq !== "number" || !Number.isSafeInteger(dispatch.eventSeq) || dispatch.eventSeq < 1)) return false;
+      return (event.requestSeq === undefined || (typeof event.requestSeq === "number" && Number.isSafeInteger(event.requestSeq)
+          && event.requestSeq > 0 && event.requestSeq <= (event.seq as number)))
+        && (event.ambiguous === undefined || event.ambiguous === true)
+        && nonEmptyString(event.id) && nonEmptyString(event.method) && Object.hasOwn(event, "attention")
         && (event.codexReceipt === undefined || validCodexRequestReceipt(event.codexReceipt));
+    }
     case "attention-resolved":
       return (event.codexReceipt === undefined || validCodexRequestReceipt(event.codexReceipt)) && nonEmptyString(event.id)
         && (event.resolution === "answered" || event.resolution === "host-restarted" || event.resolution === "server-resolved" || event.resolution === "turn-ended");
