@@ -130,7 +130,7 @@ function Receipt() {
 
 interface Opened { tasks: string[]; conversations: string[]; pipelines: string[]; shown: string[][] }
 
-function mount(input: { files: FileEntry[]; tasks: BoardTask[]; project?: string; pipelines?: Pipeline[]; attention?: string[]; ports?: TaskMutationPorts; onHiddenCount?: (count: number) => void; nav?: MobileNav; onNewTask?: () => void; onTellOrchestrator?: () => void; rowActions?: ComponentProps<typeof MobileKanban>["rowActions"] }) {
+function mount(input: { onFirstScreen?: () => void; files: FileEntry[]; tasks: BoardTask[]; project?: string; pipelines?: Pipeline[]; attention?: string[]; ports?: TaskMutationPorts; onHiddenCount?: (count: number) => void; nav?: MobileNav; onNewTask?: () => void; onTellOrchestrator?: () => void; rowActions?: ComponentProps<typeof MobileKanban>["rowActions"] }) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const root = createRoot(host as unknown as Element);
@@ -140,6 +140,7 @@ function mount(input: { files: FileEntry[]; tasks: BoardTask[]; project?: string
   const render = (tasks: BoardTask[], project = input.project ?? "fixture") => flushSync(() => root.render(
     <MobileNavContext.Provider value={nav}>
       <MobileKanban
+        onFirstScreen={tasks === input.tasks ? input.onFirstScreen : undefined}
         layout={layout(input.files)}
         project={project}
         groups={[]}
@@ -300,6 +301,36 @@ async function wholeBoard(host: HTMLElement) {
   expect(host.querySelector("[data-phone-kanban-waiting]")).toBeNull();
 }
 const columnTasks = (...columns: [TaskStatus, number][]) => columns.flatMap(([status, count]) => Array.from({ length: count }, (_, index) => task(`${status}${index}`, status)));
+
+test("the first saved screen keeps its scroll and card through expansion and a full replacement", async () => {
+  resetPhoneColumnFillForTests();
+  const saved = columnTasks(["assigned", 24], ["inbox", 5]);
+  let painted!: () => void;
+  const frame = new Promise<void>(resolve => { painted = resolve; });
+  const { host, render, opened } = mount({ files: [], tasks: saved.slice(0, 12), onFirstScreen: painted });
+  const page = q(host, '[data-phone-kanban-column="assigned"]')!;
+  const card = q(page, "[data-phone-card]")!;
+  const key = card.getAttribute("data-phone-card")!;
+  expect(q(host, "[data-phone-tab-count]")).toBeNull();
+  expect(q(host, "[data-phone-kanban-empty]")).toBeNull();
+  page.scrollTop = 120;
+  page.dispatchEvent(new dom.Event("scroll") as unknown as Event);
+  click(card);
+  expect(readPlace("fixture").offsets.assigned).toBe(120);
+  await frame;
+  render(saved);
+  await wholeBoard(host);
+  expect(cardsIn(host, "assigned")).toHaveLength(24);
+  expect(cardsIn(host, "inbox")).toHaveLength(5);
+  const fresh = [...saved.slice(0, 22), task("assigned22", "blocked"), task("new", "inbox")];
+  render(fresh);
+  expect(q(page, `[data-phone-card="${key}"]`)).toBe(card);
+  expect(page.scrollTop).toBe(120);
+  expect(opened.tasks).toEqual([key.slice("task:".length)]);
+  for (const status of ["assigned", "inbox", "blocked", "done"] as const) {
+    expect(cardsIn(host, status).sort()).toEqual(fresh.filter(entry => entry.status === status).map(entry => `task:${entry.id}`).sort());
+  }
+});
 
 test("a column left before the board is whole keeps the cards it has drawn", async () => {
   resetPhoneColumnFillForTests();

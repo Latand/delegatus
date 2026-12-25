@@ -4298,7 +4298,7 @@ describe("cold board", () => {
   interface Fill { scrolls: Set<string>; flush: () => void; first: Element[]; log: Array<{ assigned: number; kept: boolean }>; release: () => void }
   type FillWindow = { fill: Fill };
   /** A phone on a board of three long columns, held at its first frame until `rest` draws the others, with what a reload finds in the session. */
-  async function coldBoard(run: (page: Page, cdp: CDPSession, rest: () => Promise<void>) => Promise<void>, offsets: Record<string, number> = {}, height = 664, lang = "en", theme: "light" | "dark" = "light"): Promise<void> {
+  async function coldBoard(run: (page: Page, cdp: CDPSession, rest: () => Promise<void>) => Promise<void>, offsets: Record<string, number> = {}, height = 664, lang = "en", theme: "light" | "dark" = "light", reopen = false): Promise<void> {
     const { base, stop } = await serveFixture();
     const browser = await launchChromium();
     try {
@@ -4358,7 +4358,11 @@ describe("cold board", () => {
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
       const cdp = await context.newCDPSession(page);
-      await page.goto(`${base}/?kanban=1&plain=${CARDS}#p=atlas`);
+      await page.goto(`${base}/?kanban=1&plain=${CARDS}${reopen ? "&first-links=saved" : ""}#p=atlas`);
+      if (reopen) {
+        await page.locator("[data-first-link]").first().waitFor();
+        await page.evaluate(() => (window as unknown as { releaseSaved: () => void }).releaseSaved());
+      }
       await page.waitForFunction(() => (window as unknown as FillWindow).fill.first.length > 0, undefined, { timeout: 30_000 });
       await run(page, cdp, async () => {
         await page.evaluate(() => (window as unknown as FillWindow).fill.release());
@@ -4371,6 +4375,23 @@ describe("cold board", () => {
       stop();
     }
   }
+
+  browserTest("cold board reopen keeps the task tapped on the first saved screen through the fresh list", async () => {
+    await coldBoard(async page => {
+      const first = page.locator("[data-saved-board] [data-phone-kanban-column=assigned] [data-phone-card]").first();
+      const id = (await first.getAttribute("data-phone-card"))!.slice("task:".length);
+      expect(id.startsWith("t-plain-assigned-")).toBe(true);
+      expect(await page.locator("[data-phone-tab-count]").count()).toBe(0);
+      if (process.env.LLV_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", "saved-390-uk-dark.png") });
+      await first.tap();
+      await page.evaluate(() => (window as unknown as FillWindow).fill.release());
+      const task = page.locator(`[data-mobile2-task="${id}"] [data-phone-task-body="${id}"]`);
+      await task.waitFor();
+      await page.evaluate(() => (window as unknown as { releaseDashboard: () => void }).releaseDashboard());
+      await page.locator("[data-saved-board]").waitFor({ state: "detached" });
+      expect(await task.isVisible()).toBe(true);
+    }, {}, 844, "uk", "dark", true);
+  }, 120_000);
 
   browserTest("cold board swipe: the cards of the column a finger leaves while the board fills stay drawn", async () => {
     for (const height of [664, 844]) for (const lang of ["en", "uk"]) for (const theme of ["light", "dark"] as const) {

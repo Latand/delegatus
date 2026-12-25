@@ -10,8 +10,7 @@ import { BootShell } from "./BootShell";
 import { FirstCardsContext } from "./skeletons";
 import { FailureToast, onDemand } from "./onDemand/onDemand";
 
-const loadDashboard = () => import("./Viewer").then(module => module.Viewer);
-const Dashboard = onDemand(loadDashboard,
+const Dashboard = onDemand(() => import("./Viewer").then(module => module.Viewer),
   ({ failure }) => <><BootShell /><FailureToast failure={failure} /></>);
 
 // Start the phone's saved read independently of dashboard evaluation. The
@@ -19,7 +18,7 @@ const Dashboard = onDemand(loadDashboard,
 if (typeof window !== "undefined" && window.matchMedia?.(MOBILE_LAYOUT_QUERY).matches) {
   void (window as Window & { __llvEarlyRecord?: Promise<unknown> }).__llvEarlyRecord?.then(record => {
     if (record) void import("@/hooks/useFiles").catch(() => {});
-  });
+  }).catch(() => {});
 }
 
 /** A plain phone board can show links from the prepared catalog before

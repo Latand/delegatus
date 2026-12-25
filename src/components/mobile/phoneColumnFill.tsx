@@ -16,7 +16,7 @@ import { readPlace, writePlace } from "./phoneKanbanPlace";
  * its own column alone. The order of the cards is final from the first frame
  * and every step only adds under what is drawn, so nothing on screen moves.
  * That holds for a column left behind too: what it has drawn stays drawn.
- * The tabs' counts come from the model and are whole from the start. A board
+ * The tabs show counts once the complete model is available. A board
  * whose cards all fit one screen is drawn whole at once.
  */
 
@@ -51,8 +51,8 @@ export interface PhoneColumnFill {
   join: (status: TaskStatus, fill: (() => void) | null) => void;
   /** Draws the next waiting column: the open one first, then left to right. */
   advance: () => void;
-  /** A column scrolled. Its offset is kept only once it is whole: before that
-      the browser cuts the offset down to the cards there are. */
+  /** Keep gestures on the opening cards. Ignore scrolls clamped by a closed
+      column until it has enough cards to restore its saved position. */
   scrolled: (status: TaskStatus, offset: number) => void;
 }
 
@@ -70,7 +70,7 @@ export function usePhoneColumnFill(project: string, active: TaskStatus, pages: R
     else startTransition(waiting.current.get(next)!);
   }, [project]);
   const scrolled = useCallback((status: TaskStatus, offset: number) => {
-    if (!waiting.current.has(status)) writePlace(project, { offsets: { [status]: offset } });
+    if (!waiting.current.has(status) || status === open.current) writePlace(project, { offsets: { [status]: offset } });
   }, [project]);
   /* The first step follows the first frame; each column's own effect asks for the one after it. */
   useEffect(() => {

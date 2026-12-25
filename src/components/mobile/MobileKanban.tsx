@@ -1269,7 +1269,7 @@ export function MobileKanban(props: MobileKanbanProps) {
      pages them in (docs/design/board-cold-load-summary.md). */
   const older = useOlderFinished(project ?? OVERVIEW, props.displayedProjects);
   const hiddenTotal = hiddenRows.length + (older?.count ?? 0);
-  const onHiddenCount = props.onHiddenCount;
+  const onHiddenCount = onFirstScreen ? undefined : props.onHiddenCount;
   useEffect(() => {
     onHiddenCount?.(hiddenTotal);
   }, [hiddenTotal, onHiddenCount]);
@@ -1532,7 +1532,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               role="tab"
               aria-selected={selected}
               aria-controls={`${ids}-panel-${status}`}
-              aria-label={tabName(t, column)}
+              aria-label={onFirstScreen ? t(STATUS_LABEL[status]) : tabName(t, column)}
               tabIndex={selected ? 0 : -1}
               data-phone-kanban-tab={status}
               className={`relative flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-t-[10px] px-1 pb-2 pt-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 ${selected ? "bg-card" : "active:bg-sunken"}`}
@@ -1541,7 +1541,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               <span data-phone-tab-label="" className={`whitespace-nowrap text-ui font-semibold leading-none ${selected ? "text-primary" : "text-secondary"}`}>
                 {t(STATUS_LABEL[status])}
               </span>
-              <TabMeta column={column} />
+              {onFirstScreen ? <span aria-hidden className="invisible text-label leading-none">0</span> : <TabMeta column={column} />}
               {selected ? <span aria-hidden className="absolute inset-x-[20%] bottom-0 h-0.5 rounded-full bg-accent" /> : null}
             </button>
           );
@@ -1581,6 +1581,7 @@ export function MobileKanban(props: MobileKanbanProps) {
             >
               <PhoneColumnCards key={project} status={status} fill={columnFill} onFilled={columnFilled}>{(fill) => {
                 const whole = fill === "whole";
+                if (onFirstScreen && columnEmpty(column)) return null;
                 return columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
                   <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />
                 ) : fill === "waiting" ? (

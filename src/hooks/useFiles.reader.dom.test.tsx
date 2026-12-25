@@ -167,6 +167,23 @@ test("until the application's own answer is there, the document's draws nothing"
   expect(page.text()).toBe("saved");
 });
 
+test("a late reader confirmation restores the board through a failed list and the retry replaces it", async () => {
+  const spaces = held(() => Response.json(spacesOf(A)));
+  const page = await open(server(A)[TEAM], { ...server(A), [SPACES]: spaces.answer });
+  expect(page.reads).toBe(1);
+  expect(page.shown).not.toContain("saved");
+  await spaces.release();
+  expect(page.text()).toBe("saved");
+  await page.list(() => refusal(503));
+  expect(page.restored).toBe(true);
+  expect(page.text()).toBe("saved");
+  await pass(1_000);
+  expect(page.lists()).toBeGreaterThan(0);
+  await page.list(page.fresh(A));
+  expect(page.text()).toBe("fresh member-a");
+  expect(page.shown.slice(page.shown.indexOf("saved"))).not.toContain("empty");
+});
+
 /* The document was answered for A. Then, before the scripts started: */
 const CHANGES: Array<[string, Server]> = [
   ["a sign-out", signedOut],

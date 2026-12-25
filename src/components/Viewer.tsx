@@ -495,11 +495,14 @@ function ViewerApp() {
     const selected = selectDashboard(files);
     return selected;
   }, [files, dashboardProject, selectDashboard]);
+  // Only the first saved render may take this shortcut. A late set of links
+  // must never shrink an already drawn board or replace a task someone opened.
   const first = useContext(FirstCardsContext);
-  const [whole, setWhole] = useState(false);
+  const [whole, setWhole] = useState(!isMobile);
   const opening = useMemo(() => !whole && isMobile && restored && cached && !loaded && phoneTopKey === "board" && first?.project === dashboardProject
     && dashboardProject !== OVERVIEW ? openingColumn(first, tasks, pipelines, dashboardFiles) : null,
   [whole, isMobile, restored, cached, loaded, phoneTopKey, first, dashboardProject, tasks, pipelines, dashboardFiles]);
+  if (!whole && restored && cached && !opening) setWhole(true);
   const finishOpening = useCallback(() => startTransition(() => setWhole(true)), []);
   /* Every certified answer refreshes the names this browser remembers, so
      the next cold start names the project before its first answer (#2071). */
@@ -2141,7 +2144,8 @@ function ViewerApp() {
         ) : (
           <ProjectDashboard
             onFirstScreen={opening ? finishOpening : undefined}
-            files={opening?.files ?? dashboardFiles}
+            openingFiles={opening?.files}
+            files={dashboardFiles}
             flows={flows}
             pipelines={opening?.pipelines ?? pipelines}
             pipelinesError={pipelinesError}

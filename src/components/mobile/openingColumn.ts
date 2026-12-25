@@ -6,12 +6,14 @@ import type { FirstPhoneCards } from "./firstPhoneCards";
 /** Use the early column only as an index into a confirmed reader's saved
     board. A removed task, a move or a non-task row needs the full model. */
 export function openingColumn(first: FirstPhoneCards, tasks: BoardTask[], pipelines: Pipeline[], files: FileEntry[]) {
-  const keys = new Set(first.cards.map(row => row.key));
-  if (!keys.size || keys.size !== first.cards.length || keys.size > 12) return null;
+  if (!Array.isArray(first.cards) || !first.cards.length || first.cards.length > 12) return null;
+  const keys = new Set(first.cards.map(row => row?.key));
+  if (keys.size !== first.cards.length) return null;
   const rows = tasks.filter(task => task.project === first.project && keys.has(`task:${task.id}`));
   if (rows.length !== keys.size || rows.some(task => task.status !== first.status || task.groupHidden)) return null;
 
   const ids = new Set(rows.map(task => task.id));
+  if (ids.size !== keys.size) return null;
   const conversations = new Set<string>();
   const paths = new Set<string>();
   const launches = new Set<string>();

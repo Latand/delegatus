@@ -9,6 +9,8 @@ import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
 
+import { firstPhoneCards } from "./firstPhoneCards";
+import { openingColumn } from "./openingColumn";
 import { attentionKey, buildPhoneKanban, columnEmpty, DONE_WINDOW, nearestWithWork, shownPipeline, type PhoneRow } from "./phoneKanbanModel";
 
 /* Pure projection tests: invented tasks, transcripts and pipelines, the real
@@ -81,6 +83,22 @@ function lane(id: string, state: Pipeline["state"], taskIds: readonly string[], 
     createdAt: "2026-09-14T10:00:00.000Z",
   } as unknown as Pipeline;
 }
+
+test("the opening column takes only matching saved tasks and their conversations and lanes", () => {
+  const files = [file(1), file(2), file(3)];
+  const saved = task("focus", "assigned", [files[0]!.path]);
+  const tasks = [saved, task("other", "blocked")];
+  const pipelines = [lane("linked", "running", [saved.id], { agentPath: files[1]!.path }), lane("other", "running", ["other"])];
+  const first = firstPhoneCards({ files: [], tasks: [saved], pipelines: [], flows: [] }, "fixture", "assigned", null, NOW);
+  expect(first.cards.map(card => card.key)).toEqual(["task:focus"]);
+  first.cards[0]!.title = "A later title";
+  expect(openingColumn(first, tasks, pipelines, files)).toEqual({ tasks: [saved], pipelines: [pipelines[0]], files: files.slice(0, 2) });
+  expect(openingColumn(first, [], pipelines, files)).toBeNull();
+  expect(openingColumn(first, [task("focus", "blocked")], pipelines, files)).toBeNull();
+  expect(openingColumn({ ...first, project: "elsewhere" }, tasks, pipelines, files)).toBeNull();
+  expect(openingColumn({ ...first, cards: [...first.cards, ...first.cards] }, tasks, pipelines, files)).toBeNull();
+  expect(openingColumn({ ...first, cards: [{ ...first.cards[0]!, key: "pipeline:linked" }] }, tasks, pipelines, files)).toBeNull();
+});
 
 function layout(files: readonly FileEntry[]): SchemeLayout {
   const nodes = files.map((entry, index) => ({ file: entry, x: index * 648, y: 100, w: 600, h: 680, isRoot: true, tasks: [], under: [], lineageOrderKey: String(index).padStart(5, "0") }));

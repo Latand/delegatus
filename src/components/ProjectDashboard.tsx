@@ -141,6 +141,7 @@ const NO_READING_PATHS: readonly string[] = [];
 const EMPTY_LAUNCHED: ReadonlyMap<string, FileEntry> = new Map();
 
 interface Props {
+  openingFiles?: FileEntry[];
   onFirstScreen?: () => void;
   files: FileEntry[];
   flows: Flow[];
@@ -368,7 +369,8 @@ function EmptyProjectLeaf({
 
 function ProjectDashboardView({
   onFirstScreen,
-  files,
+  openingFiles,
+  files: catalogFiles,
   flows: rawFlows,
   pipelines: rawPipelines,
   pipelinesError,
@@ -426,7 +428,7 @@ function ProjectDashboardView({
      nothing here. The hook's answers are cached per project and cwd, so
      coming back to the board paints the last one and revalidates behind it.
      Null on the desktop, which has no board list to keep the seat out of. */
-  const projectDraftCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
+  const projectDraftCwd = useMemo(() => draftWorkingDirectory(catalogFiles, project), [catalogFiles, project]);
   const boardIsMobileLeaf = isMobile && topScreen(mobileNavState).kind !== "chat";
   const cachedSeatRead = useOrchestratorSeat(boardIsMobileLeaf ? project : null, projectDraftCwd || undefined);
   // A failed revalidation retains a known incumbent, but cannot affirm vacancy.
@@ -444,13 +446,13 @@ function ProjectDashboardView({
   // runs while the seat or rotate sheet is open, and while the runtime snapshot
   // claims a host: after a Viewer restart that claim can outlive the engine, and
   // only this read lets the closed card show the confirmed exit.
-  const seatHostClaimed = useSeatHostClaimed({ files, conversationId: seatId, seatPath: seatRead.status?.seat?.path ?? null });
+  const seatHostClaimed = useSeatHostClaimed({ files: catalogFiles, conversationId: seatId, seatPath: seatRead.status?.seat?.path ?? null });
   const seatIncumbentRead = useOrchestratorIncumbent(isMobile ? project : null,
     boardIsMobileLeaf && Boolean(seatRead.status?.exists && seatId)
       && (mobileNavState.sheet === "seat" || mobileNavState.sheet === "rotate" || seatHostClaimed));
   const seatIncumbent = seatIncumbentRead.incumbent?.project === project
     && seatIncumbentRead.incumbent.conversationId === seatId ? seatIncumbentRead.incumbent : null;
-  const seatFile = resolveSeatFile({ files, conversationId: seatId,
+  const seatFile = resolveSeatFile({ files: catalogFiles, conversationId: seatId,
     seatPath: seatRead.status?.seat?.path ?? null, currentPath: seatIncumbent?.transcriptPath ?? null });
   const seatPath = seatFile?.path ?? seatRead.status?.seat?.path ?? null;
   /* A recorded seat whose transcript the board lacks is still a seat (the card
@@ -466,6 +468,9 @@ function ProjectDashboardView({
      which is a sibling of this dashboard and reads for itself, shares this
      one poll, because the poll belongs to the project and cwd rather than to
      a mount (`useOrchestratorSeat`). One request per interval per tab. */
+  // The seat above always reads the complete project, even while the phone
+  // is laying out only the conversations on its opening cards.
+  const files = openingFiles ?? catalogFiles;
   const desktopSeatRead = useOrchestratorSeat(isMobile ? null : project, projectCwd);
   const inlineCatalog = useMobileInlineCatalog(project, isMobile && (loaded || cached));
   /* The header never shows the canonical key (#2071): the live name, then the
@@ -1772,8 +1777,8 @@ function ProjectDashboardView({
      project actions; the deletion flow loads its complete target set from the
      uncapped conversation catalog before confirmation. */
   const projectFiles = useMemo(
-    () => files.filter((file) => projectKey(file) === project).sort((a, b) => b.mtime - a.mtime),
-    [files, project],
+    () => catalogFiles.filter((file) => projectKey(file) === project).sort((a, b) => b.mtime - a.mtime),
+    [catalogFiles, project],
   );
   const historyRows = useMemo(() => quietHistoryRows(files, project), [files, project]);
   /* The archive fallback rebuilds from the full catalog, so it must honor the
