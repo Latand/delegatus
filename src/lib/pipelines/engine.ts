@@ -2632,7 +2632,7 @@ export function defaultPipelinePorts(
                 : evidence.admissionSeq !== null || evidence.retentionFloorSeq !== 0 || evidence.sessionPresent)) return false;
             absentDispatch = true;
           }
-          if (message && !(options?.manualRetry && before.error !== ROLE_MEMORY_CHANGED_MESSAGE
+          if (message && !(options?.manualRetry
               && (message.receipt.status === "uncertain"
                 || message.receipt.status === "failed" && message.receipt.deliveryUnverified === true)
               || message.receipt.deliveryUnverified !== true && (message.receipt.status === "rejected"
