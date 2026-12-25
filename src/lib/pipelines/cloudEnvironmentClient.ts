@@ -22,6 +22,7 @@ export const ENVIRONMENT_REASONS = {
   approval_failed: "Cloud environment approval failed",
   setup_uncertain: "an environment creation may have succeeded; reconciliation is required",
   setup_deadline_exceeded: "Cloud environment setup exceeded its persisted deadline",
+  setup_unverified: "no successful run of the generated setup was observed, so the pinned toolchain is unproven",
   configuration_invalid: "Cloud returned an invalid environment configuration",
   preparation_superseded: "Cloud environment selection or account authority changed",
   repository_setup_unavailable: "the repository setup snapshot could not be read at the bound ref",
@@ -77,6 +78,9 @@ function providerFailure(value: unknown): EnvironmentFailureCode | null {
 export interface EnvironmentSetupReceipt {
   intent: string;
   scriptHash?: string;
+  approval?: { scriptHash: string; draftId: string; draftRevision: number; operationId?: string; succeeded: boolean };
+  approvedScriptHash?: string;
+  approvalRequired?: boolean;
   configId?: string;
   draftId?: string;
   environmentId?: string;
