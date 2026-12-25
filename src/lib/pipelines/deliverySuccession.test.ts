@@ -76,6 +76,14 @@ test.each([false, true])("a completed comparison takes over a closed owner's PR 
     }
     expect(findPipelineRecord(id)!.state).toBe("completed");
     expect(findPipelineRecord(id)!.publishedCommit).not.toBe(head);
+    for (let retry = 0; retry < 2; retry++) {
+      expect((await rawPatchPipeline(id, { action: "takeover", expectedOwner: owner.id,
+        expectedEpoch: 1, reason: "Deliver the passed comparison" }, f.h.ports)).error).toBeUndefined();
+      await settlePendingRemoteActions(f.h.ports);
+      expect(findPipelineRecord(owner.id)!.delivery!.active).toBe(true);
+      expect(findPipelineRecord(id)).toMatchObject({ state: "completed", delivery: { active: false } });
+      expect(findPipelineRecord(id)!.publishedCommit).not.toBe(head);
+    }
     expect((await rawPatchPipeline(owner.id, { action: "close" }, f.h.ports)).error).toBeUndefined();
     await withPipelineMutation(async (pipelines, persist) => {
       const archivedOwner = pipelines.find(pipeline => pipeline.id === owner.id)!;

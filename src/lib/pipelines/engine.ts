@@ -219,7 +219,7 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, tookOverRemoteDelivery, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, tookOverRemoteDelivery, parkedOnTakeover, provisioningOwnsDelivery, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
@@ -16780,14 +16780,9 @@ function parkFailedTakeover(pipeline: Pipeline, superseded: boolean): void {
   if (action?.action !== "takeover" || !action.error) return;
   // A newer pause, close or decision remains authoritative. Its refusal is
   // still visible in the remote receipt, delivery journal and lifecycle event.
-  if (pipeline.state !== "provisioning" && pipeline.state !== "running" && pipeline.state !== "completed"
+  // Keep completion intact so retries still require a closed owner.
+  if (pipeline.state !== "provisioning" && pipeline.state !== "running"
     && !(parkedOnTakeover(pipeline) && !superseded)) return;
-  const stage = completedComparisonPass(pipeline);
-  if (stage) {
-    pipeline.cursor = { stageId: stage, state: "committing", input: null, activatedBy: null };
-    pipeline.closedAt = null;
-  }
-  if (pipeline.state === "completed" && !stage) return;
   parkPipelineState(pipeline, `publishing the passed stage: delivery takeover failed: ${action.error}`);
 }
 
