@@ -223,7 +223,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
     }
     if (!identitySeen || current && target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
-    return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence }, checked, sourceRevision };
+    return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
   } catch { return unknown; }
 }
 
