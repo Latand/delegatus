@@ -216,7 +216,7 @@ export function agentHistoryGuardEnv(source: AgentEnvironment, name: string, ema
     *ssh*://*|[!/]*:*) case "$push_address" in
       http://*|https://*|git://*|file://*) ;;
       *) case "$push_host" in ''|-*) ;; *)
-        push_alias=$(ssh -G "$push_host" 2>/dev/null </dev/null | sed -n 's/^hostname //p') || push_alias=
+        push_alias=$(ssh -G "$push_host" 2>/dev/null </dev/null | sed -n 's/^hostname //p' | tr 'A-Z' 'a-z') || push_alias=
         push_host=\${push_alias:-$push_host} ;;
       esac ;;
     esac ;;

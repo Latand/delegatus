@@ -91,7 +91,15 @@ async function remoteAddresses(destination: string | undefined, cwd: string, exe
   });
   if (destination === undefined) return remotes.map(remote => remote.address);
   const named = remotes.filter(remote => remote.name === destination).map(remote => remote.address);
-  return named.length ? named : [destination];
+  if (named.length) return named;
+  // A delivery can store a URL directly. Have Git apply the current rewrite
+  // rules to it too, without writing a remote or putting the URL in argv.
+  const key = `delegatus-${crypto.randomUUID()}`;
+  const resolved = await exec("git", ["remote", "get-url", "--push", "--all", key], cwd,
+    { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `remote.${key}.url`, GIT_CONFIG_VALUE_0: destination },
+    { timeoutMs: 5_000 });
+  if (resolved.code !== 0 || !resolved.stdout.trim()) throw new Error("Repository push URL could not be read (values withheld)");
+  return [destination, ...resolved.stdout.trim().split(/\r?\n/)];
 }
 
 /** The one choice for work without a GitHub account. A personal mailbox may

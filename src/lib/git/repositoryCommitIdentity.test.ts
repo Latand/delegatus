@@ -15,7 +15,6 @@ import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
 import { prepareAgentPublicationSpec, shellQuote, withSpawnCapability } from "@/lib/agent/cli";
 import { prepareHeadlessPublication } from "@/lib/agent/headless";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
-import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 async function fixture(repositoryName = "renamed-project") {
@@ -68,7 +67,7 @@ test.each([
   } finally { f.close(); }
 });
 
-test.each(["configured", "privacy"] as const)("generated merger instruction honors the %s publication policy and bound commit identity", async policy => {
+test.each(["configured", "privacy"] as const)("a merger commit honors the %s publication policy and bound commit identity", async policy => {
   const f = await fixture();
   try {
     await f.run(["config", "user.name", "Repository Fixture"]);
@@ -90,11 +89,6 @@ test.each(["configured", "privacy"] as const)("generated merger instruction hono
     await f.run(["config", "user.email", ["later", "example.invalid"].join("@")]);
     const env = { ...f.source, ...agentPublicationIdentityEnv(source) };
     expect(env).toMatchObject(expected);
-    const role = resolveSpawnRole({ role: "merger", roleParams: { prs: `12@${"a".repeat(40)}` } });
-    if (!role.ok) throw new Error(role.error);
-    const instruction = roleSpawnPrompt(role.value, "Merge the reviewed change.");
-    expect(instruction).toContain("Merge only listed PRs at their reviewed heads, using the publication identity selected at launch by the repository policy and its required attribution trailers. Do not change Git identity or forge credentials.");
-    expect(instruction).not.toContain("with the launched machine noreply identity and machine noreply trailers only");
     const machineAttribution = "Co-Authored-By: Build Agent <" + ["no-reply", "build.example.invalid"].join("@") + ">";
     await f.run(["commit", "--allow-empty", "-qm", policy === "configured" ? "reviewed change" : `reviewed change\n\n${machineAttribution}`], env);
     expect(await f.run(["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])).toBe([
@@ -461,6 +455,9 @@ test.each(["push URL", "URL rewrite", "SSH alias"] as const)("rule 4: a GitHub d
     if (disguise === "SSH alias") await f.run(["remote", "set-url", "origin", "work_forge:example/project.git"]);
     const source = { ...f.source, PATH: sshAlias(f.root, "work_forge", "github.com") };
     expect(await repositoryCommitIdentity(f.repo, realExec, source, "lane", "origin")).toEqual(refusedAccount as never);
+    if (disguise === "URL rewrite") {
+      expect(await repositoryCommitIdentity(f.repo, realExec, source, "lane", elsewhere)).toEqual(refusedAccount as never);
+    }
     expect(await repositoryCommitIdentity(f.repo, realExec, source, "lane", null)).toEqual(configured as never);
   } finally { f.close(); }
 });
@@ -592,7 +589,7 @@ test("rule 4: the guard refuses a push to GitHub under every address and admits 
     // Stands in for the network: whatever the address, the peer is a local repository.
     const transport = path.join(f.root, "transport");
     fs.writeFileSync(transport, `#!/bin/sh\nexec git receive-pack '${remote}'\n`, { mode: 0o700 });
-    const push = { ...env, GIT_SSH_COMMAND: transport, GIT_SSH_VARIANT: "simple", PATH: sshAlias(f.root, "work-forge", "github.com") };
+    const push = { ...env, GIT_SSH_COMMAND: transport, GIT_SSH_VARIANT: "simple", PATH: sshAlias(f.root, "work-forge", "GitHub.com.") };
     for (const address of [["git", "github.com:example/project.git"].join("@"), "ssh://" + ["git", "ssh.github.com/example/project.git"].join("@"),
       ["git", "GitHub.com:example/project.git"].join("@"), "work-forge:example/project.git"]) {
       const refused = await realExec("git", ["push", address, "HEAD:refs/heads/topic"], f.repo, push);

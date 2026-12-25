@@ -18,7 +18,7 @@ import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
-import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
+import { repositoryCommitIdentity, repositoryHasPrivacyPolicy, type RepositoryCommitIdentity } from "@/lib/git/repositoryCommitIdentity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
@@ -1004,7 +1004,7 @@ function dependencyEnvironmentError(error: unknown): string {
     commit against the validated parent and tree before accepting it. A raced
     commit is rolled back by CAS, retaining the index and worktree for repair. */
 async function commitStageTree(pipeline: Pipeline, parent: string, tree: string, messages: string[], exec: ExecPort,
-  outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
+  identity: RepositoryCommitIdentity, outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
   const cwd = pipeline.worktreeDir;
   const changed = (): PipelineGitResult => ({ ok: false, deferred: true, error: "stage index custody changed during validation; retrying with fresh evidence" });
   const branch = await exec("git", ["symbolic-ref", "HEAD"], cwd);
@@ -1022,8 +1022,6 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
       return { ok: false, error: "the stage commit tree differs from its declared output paths; preserve the index and worktree" };
     }
   }
-  const identity = await repositoryCommitIdentity(cwd, exec, undefined, "lane", pipelineCommitDestination(pipeline));
-  if (identity.refusal) return { ok: false, error: identity.refusal };
   const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
   await beforeCommit?.();
@@ -1125,6 +1123,9 @@ export async function commitPipelineStage(
     return settleWithoutCommit();
   }
   if (control?.recoveryHead !== undefined) return unrecoveredRetry;
+  // Staging can overwrite an index version that exists nowhere in the worktree.
+  const identity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane", pipelineCommitDestination(pipeline));
+  if (identity.refusal) return { ok: false, error: identity.refusal };
   if (allowCommit) {
     // With exclusion pathspecs, `add -A .` can reject an ignored directory
     // even when it contains tracked files. Update the index's tracked paths
@@ -1196,7 +1197,7 @@ export async function commitPipelineStage(
     return { ok: false, error: `committing the passed stage: preparing repository hook toolchain: ${error instanceof Error ? error.message : "unknown failure"}` };
   }
   const commit = await commitStageTree(pipeline, sha, custodyTree, [`pipeline(${pipeline.id}): complete ${stageId}`,
-      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
+      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, identity, allowCommit ? undefined : changedOutputPaths,
       () => control?.beforeCommit(sha));
   if (!commit.ok) {
     if (commit.deferred) return commit;

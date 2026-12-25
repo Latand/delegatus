@@ -1969,12 +1969,18 @@ test.each([
     subject.delivery!.target.remote = remote ? github : "";
     subject.repoDir = subject.worktreeDir = box.repo;
     subject.baseRef = subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
+    if (refusal) {
+      fs.writeFileSync(path.join(box.repo, "source.ts"), "staged only\n");
+      await box.run("add", "source.ts");
+    }
     fs.writeFileSync(path.join(box.repo, "source.ts"), "export const value = 2;\n");
     const result = await commitPipelineStage(subject, "build", true, box.exec);
     if (refusal) {
       expect(result).toMatchObject({ ok: false, error: expect.stringContaining(refusal) });
       expect(JSON.stringify(result)).not.toContain(email);
       expect(await box.run("rev-parse", "HEAD")).toBe(subject.baseRef);
+      expect(await box.run("show", ":source.ts")).toBe("staged only");
+      expect(fs.readFileSync(path.join(box.repo, "source.ts"), "utf8")).toBe("export const value = 2;\n");
     } else {
       expect(result).toMatchObject({ ok: true });
       expect(await box.run("log", "-1", "--format=%an%n%ae%n%cn%n%ce")).toBe(["Configured Test", email, "Configured Test", email].join("\n"));
