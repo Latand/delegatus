@@ -294,6 +294,12 @@ function isSetupResult(value: unknown): boolean {
     && typeof setup.stderr === "string" && setup.stderr.length <= 16_000;
 }
 
+function isCloudTaskSync(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const sync = value as Record<string, unknown>;
+  return (sync.state === "started" || sync.state === "returned") && Array.isArray(sync.taskIds) && sync.taskIds.every(id => typeof id === "string");
+}
+
 function isAttempt(value: unknown, index: number): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const attempt = value as Record<string, unknown>;
@@ -302,6 +308,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && (attempt.n === 1 || (attempt.accounting as import("./accounting").AttemptAccounting).repeatReason !== null)) &&
     attempt.n === index + 1 && isSetupResult(attempt.setup) &&
     (attempt.cloud === undefined || isCloudStageAttempt(attempt.cloud)) &&
+    (attempt.cloudTaskSync === undefined || isCloudTaskSync(attempt.cloudTaskSync)) &&
     (attempt.executionRuntime === undefined || ["local", "cloud", "cloud-then-local"].includes(String(attempt.executionRuntime))) &&
     (attempt.decisionAnswerId === undefined || (typeof attempt.decisionAnswerId === "string" && attempt.decisionAnswerId.length > 0 && attempt.decisionAnswerId.length <= 200)) &&
     (attempt.historical === undefined || typeof attempt.historical === "boolean") &&

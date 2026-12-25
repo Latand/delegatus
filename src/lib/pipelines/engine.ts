@@ -23,6 +23,7 @@ import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudH
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
 import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
+import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
 import { continuationPublicationUnsettled, headContinuationsOf, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
@@ -11890,6 +11891,31 @@ function watchHeldCloudTask(pipeline: Pipeline, ports: PipelinePorts, phaseDone:
   }, async () => controllerPipelineVersionNow(id), "cloud-export");
 }
 
+/** Applies the task rule to the cloud attempt at the cursor and to those the
+ * lane has left: a close, a skip or a retry can move the cursor before a start
+ * that never ran is taken back. A busy task store never stops the pass: the
+ * attempt stays `owed`, and the tick asked for here keeps the lane in the walk. */
+async function syncCloudStageTasks(pipeline: Pipeline, ports: PipelinePorts, runs = controllerRuns(pipeline)): Promise<{ changed: boolean; owed: boolean }> {
+  const stageId = pipeline.cursor?.stageId;
+  const current = stageId ? currentAttempt(pipeline, stageId) : null;
+  const attempts = runs.flatMap(run => run.attempts.map(attempt => ({ stageId: run.stageId, attempt })));
+  // An attempt created during this pass is not in its window yet.
+  if (current && !attempts.some(item => item.attempt === current)) attempts.push({ stageId: stageId!, attempt: current });
+  const result = { changed: false, owed: false };
+  for (const item of attempts) {
+    try {
+      result.changed = await syncCloudTaskStart(pipeline, item.stageId, item.attempt, item.attempt === current, taskNoteAuthority.get(pipeline)) || result.changed;
+    } catch (error) {
+      if (error instanceof StateSnapshotChangedError) throw error;
+      console.warn("[pipelines] cloud stage tasks await the next pass", pipeline.id, error);
+      result.owed = true;
+      ports.scheduleTick?.(1_000);
+      break; // The next attempt would wait for the same store.
+    }
+  }
+  return result;
+}
+
 /** Cloud I/O owns a bounded controller job, never the lane mutation lease.
  * Only this attempt's unchanged durable cloud intent may consume its result. */
 function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts, phaseDone?: Promise<void>): boolean {
@@ -11920,6 +11946,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (!lane || !current || current.n !== n || current.historical || lane.cursor?.stageId !== stageId
           || receiptFence(lane) !== originalReceiptFence || JSON.stringify(comparable) !== JSON.stringify(expected)
           || !receiptOnly && !sameCloudIntent(lane, stageId, n, expected, authority)) return false;
+        // A new submission applies the task rule again, whatever an earlier one of
+        // this attempt recorded: a withdrawal may have been lost with its save.
+        if (current.cloud?.phase === "reserved" && next.phase === "submitting") delete current.cloudTaskSync;
         current.cloud = structuredClone(next);
         if (failedReceipt) { current.cloud.phase = "failed"; current.cloud.error = priorError ?? current.error ?? `${label} stage failed`; }
         if (accountId) current.accountId = accountId;
@@ -12101,6 +12130,12 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           format: CLAUDE_SUBMISSION_FORMAT, nonce: crypto.randomBytes(16).toString("hex"), startedAt: unixMs(ports.now()), sent: [],
         };
         if (!await checkpoint(cloud, account.accountId)) return;
+        /* The submission is durable and nothing was sent yet: its tasks start
+           now, as a launch's do. A refused write is left to the next pass. */
+        await withControllerPipelineScope([id], () => withAllPipelineControllerMutation(async (lanes, persist) => {
+          const lane = lanes.find(item => item.id === id);
+          if (lane && (await syncCloudStageTasks(lane, ports)).changed) await persist([lane]);
+        }, undefined, true)).catch(error => console.warn("[pipelines] cloud stage start not recorded on the lane", id, error));
         const head = await currentPipelineBranchHead(pipeline, execute);
         let remote = await currentPipelineRemoteBranchHead(pipeline, execute);
         // A Cloud builder may be the lane's first stage. Publish its accepted
@@ -17035,6 +17070,10 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         // The delivery request owns this boundary until its durable outcome.
         // A comparison must not finish locally while takeover is pending.
         if (pipeline.remoteAction?.state === "pending" && pipeline.remoteAction.action === "takeover") return;
+        if ((await syncCloudStageTasks(pipeline, lanePorts)).changed) {
+          changed = true;
+          await persistPipeline();
+        }
         const operation = pipeline.delivery?.operation;
         const passed = pipeline.cursor?.state === "committing" ? currentAttempt(pipeline, pipeline.cursor.stageId) : null;
         const deliveryRefusalCleared = pipeline.delivery
@@ -18931,7 +18970,10 @@ async function drainPipelineCloses(ports: PipelinePorts): Promise<void> {
         report.pending = report.pending.filter(item => item !== target);
         await checkpoint(candidate);
       }
-      if (report.pending.length || report.pendingContinuations?.length) {
+      // A settled close leaves the controller schedule, so it first gives back the
+      // tasks of every cloud submission that proved it never started.
+      const { owed } = await syncCloudStageTasks(claimed, ports, claimed.runs);
+      if (owed || report.pending.length || report.pendingContinuations?.length) {
         plan.phase = "pending";
         delete plan.owner;
         await checkpoint();

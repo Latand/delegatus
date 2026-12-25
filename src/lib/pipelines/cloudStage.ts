@@ -33,13 +33,18 @@ export function isCloudRuntime(value: unknown): value is CloudRuntime { return v
 /** The provider's name in every operator-visible message. */
 export function cloudLabel(runtime: CloudRuntime): string { return runtime === "claude-cloud" ? "Claude Cloud" : "Codex Cloud"; }
 export function cloudEngine(runtime: CloudRuntime): "claude" | "codex" { return runtime === "claude-cloud" ? "claude" : "codex"; }
+/** A submission with no receipt whose outcome is unknown: the provider may be running it. */
+export function cloudSubmissionUnknown(cloud: CloudStageAttempt): boolean {
+  return !cloud.taskId && (cloud.submissionUnresolved === true || cloud.phase === "submitting"
+    || cloud.phase === "failed" && cloud.submissionUnresolved !== false);
+}
+
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
     : attempt?.cloud ? "codex-cloud" : attempt ? "local" : stage.runtime ?? "local";
   const movedLocal = attempt?.executionRuntime === "cloud-then-local" || !!attempt?.cloud?.fallback;
-  const unresolved = !attempt?.cloud?.taskId && (attempt?.cloud?.submissionUnresolved === true || attempt?.cloud?.phase === "submitting"
-    || attempt?.cloud?.phase === "failed" && attempt.cloud.submissionUnresolved !== false);
+  const unresolved = !!attempt?.cloud && cloudSubmissionUnknown(attempt.cloud);
   const executionRuntime = movedLocal ? "local-after-cloud-failure" as const
     : attempt?.cloud?.taskId ? "cloud" as const
     : unresolved ? "unknown" as const
