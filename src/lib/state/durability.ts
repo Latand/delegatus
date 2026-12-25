@@ -888,7 +888,24 @@ interface BackupOptions {
   freeBytes?: (directory: string) => number | null;
 }
 
-type PreparedBackup = { state: "ready"; partial: string; target: string; revision: string };
+/** The timer, role history and startup migrations can race. Hold an exclusive
+    SQLite transaction on a separate empty file beside the backup directory,
+    never on the source. A crashed worker releases it even across PID namespaces.
+    Keep the lock file in place so every contender locks the same inode. */
+function lockBackups(directory: string): BunDatabase {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const filename = `${fs.realpathSync(directory)}.lock`;
+  const lock = observeSqlite(new (sqliteDatabase())(filename, { create: true }), "state-durability");
+  try {
+    lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    throw error;
+  }
+}
+
+type PreparedBackup = { state: "ready"; source: string; partial: string; target: string; revision: string };
 
 function prepareBackup(database: StateDatabase, options: BackupOptions): BackupOutcome | PreparedBackup {
   if (!database.backup) return { state: "disabled" };
@@ -900,10 +917,10 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
   if (options.lastRevision && options.lastRevision === revision) return { state: "unchanged", revision };
 
   fs.mkdirSync(options.backupDirectory, { recursive: true, mode: 0o700 });
-  let size = 0;
-  for (const suffix of ["", "-wal"]) {
-    try { size += fs.statSync(`${database.filename}${suffix}`).size; } catch { /* no WAL */ }
-  }
+  // SQLite puts the WAL beside the resolved database. Open that very path
+  // so the space check, WAL baseline and each step watch the same file.
+  const source = fs.realpathSync(database.filename);
+  const size = fs.statSync(source).size + walBytes(source);
   const free = (options.freeBytes ?? defaultFreeBytes)(options.backupDirectory);
   if (free !== null && free < 2 * size) {
     const incident: StorageIncident = {
@@ -924,27 +941,34 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
 
   const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
   const target = path.join(options.backupDirectory, name);
-  const partial = `${target}.partial`;
-  removeTrio(partial);
-  return { state: "ready", partial, target, revision };
+  const partial = `${target}.${crypto.randomUUID()}.partial`;
+  return { state: "ready", source, partial, target, revision };
 }
 
 /** The two startup migrations need a synchronous copy before their next write.
     Only the scheduled worker holds a snapshot across paced steps. */
 export function backupDatabase(database: StateDatabase, options: BackupOptions): BackupOutcome {
-  const plan = prepareBackup(database, options);
-  if (plan.state !== "ready") return plan;
+  let lock: BunDatabase | undefined;
   try {
-    const source = observeSqlite(new (sqliteDatabase())(database.filename, { readonly: true }), "state-durability");
+    const plan = prepareBackup(database, options);
+    if (plan.state !== "ready") return plan;
+    lock = lockBackups(options.backupDirectory);
+    const fd = fs.openSync(plan.partial, "wx", 0o600);
     try {
-      source.exec("PRAGMA busy_timeout = 5000");
-      source.query("VACUUM INTO ?").run(plan.partial);
-    } finally { source.close(); }
-    return publishBackup(plan);
+      fs.closeSync(fd);
+      const source = observeSqlite(new (sqliteDatabase())(plan.source, { readonly: true }), "state-durability");
+      try {
+        source.exec("PRAGMA busy_timeout = 5000");
+        source.query("VACUUM INTO ?").run(plan.partial);
+      } finally { source.close(); }
+      return publishBackup(plan);
+    } catch (error) {
+      removeTrio(plan.partial);
+      throw error;
+    }
   } catch (error) {
-    removeTrio(plan.partial);
     return { state: "failed", detail: errorText(error) };
-  }
+  } finally { lock?.close(); }
 }
 
 /** 16 MiB leaves room below 64 MiB for SQLite's cached pages to spill at
@@ -969,7 +993,6 @@ async function copySnapshot(filename: string, partial: string): Promise<void> {
     // could restart SQLite's online backup at page one between steps.
     source.exec("PRAGMA busy_timeout = 5000; BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1");
     const pageSize = Number(source.prepare("PRAGMA page_size").get()!.page_size);
-    fs.closeSync(fs.openSync(partial, "wx", 0o600));
     let started = performance.now();
     let copied = 0;
     function flushThrough(pages: number) {
@@ -1006,9 +1029,21 @@ function publishBackup({ partial, target, revision }: PreparedBackup): BackupOut
   fs.rmSync(`${partial}-shm`, { force: true });
   fs.chmodSync(partial, 0o600);
   fsyncPath(partial);
+  const bytes = fs.statSync(partial).size;
+  // All publishers and worker retention hold the same lock through this
+  // directory sync. Even a forced migration must preserve an existing name.
+  if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("backup already exists");
   fs.renameSync(partial, target);
-  fsyncPath(path.dirname(target));
-  return { state: "taken", file: target, revision, bytes: fs.statSync(target).size };
+  try {
+    fsyncPath(path.dirname(target));
+  } catch (error) {
+    // Retract before the incident, scheduling or retention can count this
+    // generation. A second sync error must not mask the original failure.
+    fs.unlinkSync(target);
+    try { fsyncPath(path.dirname(target)); } catch { /* already reporting the sync failure */ }
+    throw error;
+  }
+  return { state: "taken", file: target, revision, bytes };
 }
 
 /** Apply each database's retention, then the shared size budget: the oldest
@@ -1157,16 +1192,35 @@ export function removeDeadStateFiles(directory: string): string[] {
 
 /* ---- the running release -------------------------------------------------- */
 
+type BackupPassOptions = { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number };
+
 /** One backup pass over every database, then retention. `lastRevisions`
     carries what this process last copied, so an unchanged database is skipped. */
 export async function runBackupPass(
   stateDirectory: string,
   lastRevisions: Map<string, string>,
-  options: { now?: Date; freeBytes?: (directory: string) => number | null; budgetBytes?: number } = {},
+  options: BackupPassOptions = {},
 ): Promise<Map<string, BackupOutcome>> {
   assertStateStartupMutation(stateDirectory, "state backup pass");
   const databases = stateDatabases(stateDirectory);
   const backupDirectory = path.join(stateDirectory, BACKUP_DIRECTORY);
+  let lock: BunDatabase;
+  try {
+    lock = lockBackups(backupDirectory);
+  } catch (error) {
+    return new Map<string, BackupOutcome>(databases.map(database => [database.name, !database.backup ? { state: "disabled" }
+      : !exists(database.filename) ? { state: "absent" } : { state: "failed", detail: errorText(error) }]));
+  }
+  try {
+    return await takeBackups(stateDirectory, backupDirectory, databases, lastRevisions, options);
+  } finally { lock.close(); }
+}
+
+async function takeBackups(
+  stateDirectory: string, backupDirectory: string, databases: readonly StateDatabase[],
+  lastRevisions: Map<string, string>, options: BackupPassOptions,
+): Promise<Map<string, BackupOutcome>> {
+  sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime());
   const outcomes = new Map<string, BackupOutcome>();
   for (const database of databases) {
     let outcome: BackupOutcome;
@@ -1178,8 +1232,10 @@ export async function runBackupPass(
         lastRevision: lastRevisions.get(database.name) ?? null,
       });
       if (plan.state === "ready") {
+        const fd = fs.openSync(plan.partial, "wx", 0o600);
         try {
-          await copySnapshot(database.filename, plan.partial);
+          fs.closeSync(fd);
+          await copySnapshot(plan.source, plan.partial);
           outcome = publishBackup(plan);
         } catch (error) {
           removeTrio(plan.partial);
@@ -1213,7 +1269,6 @@ export async function runBackupPass(
       ...(options.now ? { now: options.now } : {}),
       ...(options.budgetBytes !== undefined ? { budgetBytes: options.budgetBytes } : {}),
     });
-    sweepStalePartials(backupDirectory, (options.now ?? new Date()).getTime());
   } catch (error) {
     console.error(`[state durability] backup retention failed: ${errorText(error)}`);
   }
@@ -1519,10 +1574,13 @@ function sweepStalePartials(backupDirectory: string, now: number): void {
     return;
   }
   for (const name of entries) {
-    if (!/\.sqlite\.partial(-wal|-shm|-journal)?$/.test(name)) continue;
+    // A nonce identifies attempts made under the lock. Older releases
+    // wrote bare partials without it, so retain their grace period.
+    const owned = /\.sqlite\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.partial(-wal|-shm|-journal)?$/.test(name);
+    if (!owned && !/\.sqlite\.partial(-wal|-shm|-journal)?$/.test(name)) continue;
     const file = path.join(backupDirectory, name);
     try {
-      if (now - fs.statSync(file).mtimeMs >= TEMP_SWEEP_MIN_AGE_MS) fs.rmSync(file, { force: true });
+      if (owned || now - fs.statSync(file).mtimeMs >= TEMP_SWEEP_MIN_AGE_MS) fs.rmSync(file, { force: true });
     } catch {
       /* Gone meanwhile. */
     }
