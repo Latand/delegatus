@@ -23,20 +23,39 @@ export function LaneOverview({ t, story, pages, summary, phone, onOpen, onStep }
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useDocumentHand(scrollRef, { min: 1, max: 1, onStep });
-  // Leave whole lines between the pinned filename and the end of the last diff.
-  // Measure the actual footer gap, including any safe area on a phone.
+  // Fit whole lines at both scroll limits, including the phone safe area.
   useLayoutEffect(() => {
     const area = scrollRef.current;
-    const content = area?.firstElementChild;
+    const content = area?.firstElementChild as HTMLElement | null;
     const rows = area?.querySelectorAll<HTMLElement>("[data-lane-review-rows]");
     const last = rows?.[rows.length - 1];
     const title = last?.previousElementSibling;
     const end = last?.lastElementChild;
-    if (!area || !content || !last || !title || !end || typeof ResizeObserver === "undefined") return;
+    if (!area || !content || !rows || !last || !title || !end || typeof ResizeObserver === "undefined") return;
     const align = () => {
-      const gap = content.getBoundingClientRect().bottom - end.getBoundingClientRect().bottom;
+      // Measure from the content origin so resizing while scrolled gives
+      // the same opening inset. A wrapped row can span several lines.
+      const bounds = content.getBoundingClientRect();
+      const bottom = bounds.top + area.clientHeight;
+      let inset = 0;
+      for (const block of rows) {
+        const rect = block.getBoundingClientRect();
+        if (rect.top >= bottom || rect.bottom <= bottom) continue;
+        for (const row of block.children) {
+          const box = row.getBoundingClientRect();
+          if (box.bottom <= bottom) continue;
+          const height = parseFloat(getComputedStyle(block).lineHeight);
+          if (box.top < bottom && height) {
+            inset = (bottom - box.top) % height;
+            if (inset > height / 2 && !phone) inset -= height;
+          }
+          break;
+        }
+      }
+      const gap = bounds.bottom - end.getBoundingClientRect().bottom;
       const room = area.clientHeight - title.clientHeight - gap;
       const line = parseFloat(getComputedStyle(last).lineHeight);
+      content.style.marginTop = inset ? `${inset}px` : "";
       area.style.paddingBottom = room > 0 && last.clientHeight > room && line ? `${room % line}px` : "";
     };
     const observer = new ResizeObserver(align);
@@ -44,12 +63,14 @@ export function LaneOverview({ t, story, pages, summary, phone, onOpen, onStep }
     observer.observe(content);
     return () => {
       observer.disconnect();
+      content.style.marginTop = "";
       area.style.paddingBottom = "";
     };
-  }, [summary]);
+  }, [summary, phone]);
   const { pictures } = story;
   const { total, uncommitted } = summary;
-  const nothing = t(uncommitted ? "laneReview.emptyYet" : "laneReview.empty", { count: uncommitted });
+  const pending = uncommitted ? t("laneReview.uncommitted", { count: uncommitted }) : null;
+  const nothing = pending ?? t("laneReview.empty");
   return (
     <div ref={scrollRef} data-preview-scroll="" data-lane-review-overview="" className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden">
       {!total && !pictures.length ? <Notice phone={phone} say={nothing} mark="empty" /> : (
@@ -65,7 +86,7 @@ export function LaneOverview({ t, story, pages, summary, phone, onOpen, onStep }
                 const diff = summary.diffs?.find(file => file.path === path);
                 return diff?.hunks.length ? <DiffRows t={t} diff={diff} phone={phone} /> : null;
               }} />
-              {uncommitted ? <p className="text-body text-secondary" data-lane-review-uncommitted="">{t("laneReview.uncommitted", { count: uncommitted })}</p> : null}
+              {pending ? <p className="text-body text-secondary" data-lane-review-uncommitted="">{pending}</p> : null}
             </section>
           ) : <p className="text-title text-primary" data-lane-review-empty="">{nothing}</p>}
         </div>

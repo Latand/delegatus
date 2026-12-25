@@ -12,9 +12,13 @@ worktrees share refs and the lane's own checkout may be gone:
 
 - **Head** is `refs/heads/<branch>`, or `lastPassedCommit` once the branch is
   gone. **Base** follows the task file interval. It uses the merge base with
-  the fetched base branch unless that commit predates the lane, equals its
-  head after landing, or is missing. In those cases the lane starts at
-  `baseRef` when it belongs to the head's history.
+  the fetched branch. If the merge base is missing or predates the lane,
+  the comparison starts at `baseRef` when it belongs to the head's history.
+  After landing, the merge base can be the head itself. For a refreshed
+  lane, follow the fetched branch's first parents back to the last commit
+  the lane incorporated. A fast-forward leaves the head on that chain, so
+  use the second parent of the lane's last refresh. Keep `baseRef` as the
+  lower bound and as the start for lanes without merges.
 - Both reads use the same pinned commits, literal paths, no renames and no
   external diff or text conversion. A rename counts as a deletion and an
   addition. A status filter separates a file from its replacement directory.
@@ -84,8 +88,8 @@ phone's. Both draw `LaneReviewBody.tsx` over `useLaneReview.ts`.
 - On a computer the list stands beside the file and keeps the open one in view.
   On a phone the header's second line holds the place and the folder, because
   several files can be called `index.ts`.
-- **Nothing to show.** One sentence says what is so and one what to do, in the
-  same place for an empty lane, a refusal and a file without lines.
+- **Empty and pending changes.** An empty lane shows a short status.
+  Uncommitted files get a count, either alone or below the committed diffs.
 
 The way in is «Review changes» in the lane's part of the card's ⋯ menu, and
 «Changed files» in the phone's lane menu.

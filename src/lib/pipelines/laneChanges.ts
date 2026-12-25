@@ -64,9 +64,35 @@ export async function isAncestor(lane: LanePipeline, head: string, of: string, e
   return "failed";
 }
 
-/** Use the latest base merged into the lane, bounded by the lane's own
-    start. After landing the merge base is the head itself. Keep the start
-    separately so task files can also validate requests for earlier heads. */
+/** Once the lane has landed, walk the fetched branch's first parents back
+    past commits outside the lane. The first shared commit is the upstream
+    tip the lane incorporated, even when it landed through a batch merge. */
+async function landedBase(lane: LanePipeline, start: string, head: string, remote: string, exec: ExecPort): Promise<string | null> {
+  const git = (...args: string[]) => exec("git", ["rev-list", "--first-parent", ...args], lane.repoDir, undefined, GIT_OPTIONS);
+  const merge = await git("--merges", "-1", "--parents", `${start}..${head}`);
+  if (merge.code !== 0) return null;
+  if (!merge.stdout.trim()) return start;
+  const parents = merge.stdout.trim().split(" ");
+  if (parents.length < 3 || !parents.every(sha => SHA_RE.test(sha))) return null;
+
+  let base = head;
+  if (remote !== head) {
+    const distance = await git("--count", `${head}..${remote}`);
+    const steps = distance.stdout.trim();
+    if (distance.code !== 0 || !/^\d+$/.test(steps)) return null;
+    const shared = await commitOf(lane, `${remote}~${steps}`, exec);
+    if (!shared) return null;
+    base = shared;
+  }
+  // A fast-forward keeps the lane on the first-parent chain. Its last
+  // refresh took upstream as the second parent.
+  if (base === head) base = parents[2];
+  if (base === start) return start;
+  const within = await isAncestor(lane, start, base, exec);
+  return within === "failed" ? null : within ? base : start;
+}
+
+/** Keep the creation commit separately for earlier task-file requests. */
 export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPort): Promise<(LaneRevisions & { taskBase: string | null }) | LaneChangeError> {
   let head = pipeline.branch ? await commitOf(pipeline, `refs/heads/${pipeline.branch}`, exec) : null;
   let headSource: LaneRevisions["headSource"] = "branch";
@@ -76,8 +102,9 @@ export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPor
   }
   if (!head) return { error: "the lane has no branch and no passed commit to compare", code: "head_unavailable" };
   const baseBranch = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
-  const merged = await exec("git", ["merge-base", head, `refs/remotes/origin/${baseBranch}`], pipeline.repoDir, undefined, GIT_OPTIONS);
-  const mergeBase = merged.code === 0 && SHA_RE.test(merged.stdout.trim()) ? merged.stdout.trim() : null;
+  const remote = await commitOf(pipeline, `refs/remotes/origin/${baseBranch}`, exec);
+  const merged = remote ? await exec("git", ["merge-base", head, remote], pipeline.repoDir, undefined, GIT_OPTIONS) : null;
+  const mergeBase = merged?.code === 0 && SHA_RE.test(merged.stdout.trim()) ? merged.stdout.trim() : null;
   const created = pipeline.baseRef === mergeBase ? mergeBase : pipeline.baseRef ? await commitOf(pipeline, pipeline.baseRef, exec) : null;
   const busy: LaneChangeError = { error: "git did not answer in time", code: "git_failed" };
   let taskBase: string | null = null;
@@ -88,7 +115,12 @@ export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPor
     else if (!mergeBase || mergeBase === head) return { error: "the lane's base is not part of its history", code: "base_unavailable" };
   }
   if (taskBase && taskBase !== mergeBase) {
-    const useStart = !mergeBase || mergeBase === head || await isAncestor(pipeline, mergeBase, taskBase, exec);
+    if (mergeBase === head && remote) {
+      const base = await landedBase(pipeline, taskBase, head, remote, exec);
+      if (!base) return busy;
+      return { base, head, baseSource: base === taskBase ? "base-ref" : "merge-base", headSource, taskBase };
+    }
+    const useStart = !mergeBase || await isAncestor(pipeline, mergeBase, taskBase, exec);
     if (useStart === "failed") return busy;
     if (useStart) return { base: taskBase, head, baseSource: "base-ref", headSource, taskBase };
   }

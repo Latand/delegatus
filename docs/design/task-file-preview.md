@@ -237,8 +237,9 @@ Checks, in order. Each refusal reads no blob.
    (`git merge-base --is-ancestor`), else 409 `head_unknown`. An earlier head
    stays readable after the branch moves on, so an open preview keeps paging.
 7. Base for that head: `git merge-base <head> refs/remotes/origin/<baseBranch>`,
-   else `baseRef`. If the merge base predates the start or equals the head
-   after landing, use the lane's own start in its history. An earlier head
+   bounded by the lane's start. After landing, recover the last incorporated
+   base as described in [Lane changes](lane-diff-comments.md#1-where-the-changes-come-from).
+   Fall back to the start when the fetched base is missing. An earlier head
    must descend from the tip's `baseRef` or the route returns 409 `head_unknown`.
    The pair's file list (list cache) must contain `file`, else 404 `not-listed`.
    An entry whose op is `delete` is 404 `not-found`.

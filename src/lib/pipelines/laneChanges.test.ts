@@ -4,6 +4,8 @@ import path from "node:path";
 
 import { createLaneRepo, LANE_BRANCH, type LaneRepo } from "@/lib/laneReview/gitFixture";
 import { numberRows } from "@/lib/laneReview/model";
+import { createTaskFilesCaches } from "@/lib/taskFiles/cache";
+import { laneFiles, resolveFile } from "@/lib/taskFiles/files";
 import { realExec } from "@/lib/workflows/provision";
 import { laneChangeSummary, laneFileDiff, laneFileVersion, resolveLaneRevisions, type LaneChangeSummary } from "./laneChanges";
 import type { Pipeline } from "./types";
@@ -54,21 +56,51 @@ describe("laneChangeSummary", () => {
     expect(summary.diffs).toBeNull();
   });
 
-  test("the base follows the merge base after main is merged into the lane", async () => {
-    const lane = repo();
-    lane.git("checkout", "-q", "main");
-    lane.write("README.md", "main moved\n".repeat(401));
-    const mainHead = lane.commit("main moves");
-    lane.git("update-ref", "refs/remotes/origin/main", mainHead);
-    lane.git("checkout", "-q", LANE_BRANCH);
-    lane.git("merge", "-q", "--no-edit", "main");
-    lane.git("restore", "--source=main", "assets/logo.bin");
-    lane.commit("text only");
-    const summary = await summaryOf(lane.pipeline());
-    expect(summary).toMatchObject({ base: mainHead, total: 3, added: 3, removed: 2 });
-    expect(summary.diffs).toHaveLength(3);
-    expect(summary.files.map((file) => file.path)).not.toContain("README.md");
-  });
+  for (const landing of ["--no-ff", "--ff-only"]) {
+    test(`refresh, landing (${landing}) and branch deletion preserve the inline review and task files`, async () => {
+      const lane = repo();
+      lane.git("checkout", "-q", LANE_BRANCH);
+      lane.git("restore", "--source=main", "assets/logo.bin");
+      lane.commit("text only");
+      lane.git("checkout", "-q", "main");
+      lane.write("README.md", "main moved\n".repeat(401));
+      const base = lane.commit("main moves");
+      lane.git("update-ref", "refs/remotes/origin/main", base);
+      lane.git("checkout", "-q", LANE_BRANCH);
+      lane.git("merge", "-q", "--no-edit", "main");
+      const head = lane.git("rev-parse", "HEAD");
+      const pipeline = lane.pipeline({ lastPassedCommit: head });
+      const before = await summaryOf(pipeline);
+      const paths = ["src/added.ts", "src/app.ts", "src/gone.ts"];
+      expect(before).toMatchObject({ base, head, total: 3, added: 3, removed: 2 });
+      expect(before.diffs?.map(file => file.path)).toEqual(paths);
+      const check = async (headSource: "branch" | "last-passed") => {
+        expect(await summaryOf(pipeline)).toEqual({ ...before, headSource });
+        const deps = { exec: realExec, caches: createTaskFilesCaches() };
+        const listed = await laneFiles(pipeline, deps);
+        if (listed.status !== "ok") throw new Error(listed.reason);
+        expect(listed).toMatchObject({ base, head, headSource, total: 3 });
+        expect(listed.files.map(file => file.path).sort()).toEqual(paths);
+        for (const file of before.files) expect(listed.files.find(row => row.path === file.path)).toMatchObject(file);
+        expect(await resolveFile(pipeline, head, "README.md", deps)).toMatchObject({ code: "not-listed" });
+      };
+      await check("branch");
+      lane.git("checkout", "-q", "main");
+      lane.git("merge", "-q", "--no-edit", landing, LANE_BRANCH);
+      lane.git("update-ref", "refs/remotes/origin/main", "HEAD");
+      await check("branch");
+      lane.git("branch", "-D", LANE_BRANCH);
+      lane.write("later.txt", "after landing\n");
+      lane.git("update-ref", "refs/remotes/origin/main", lane.commit("later"));
+      await check("last-passed");
+
+      for (const flag of ["--merges", "--count"]) {
+        const exec: typeof realExec = (...args) => args[1].includes(flag)
+          ? { code: 124, stderr: "", stdout: "" } : realExec(...args);
+        expect(await laneChangeSummary(pipeline, exec)).toMatchObject({ code: "git_failed" });
+      }
+    });
+  }
 
   test("a swept lane keeps its own inline interval when the fetched base lags or includes its work", async () => {
     const lane = repo();

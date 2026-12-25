@@ -117,7 +117,7 @@ const guide = (lang: Lang) => (lang === "uk" ? [
 
 const REPORT_HTML = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><body style="font:16px/1.5 sans-serif;max-width:720px;margin:32px auto;padding:0 16px"><h1>Timing report</h1><p>Every recorded query, before and after.</p><table border=1 cellpadding=8 style="border-collapse:collapse;width:100%"><tr><th>Query<th>Before<th>After${Array.from({ length: 48 }, (_, index) => `<tr><td>recorded query ${index + 1}<td>412 ms<td>${90 + index} ms`).join("")}</table>`;
 
-type Phase = { lang: Lang; branch: "small" | "words" | "full" | "large" | "binary"; pr: boolean };
+type Phase = { lang: Lang; branch: "small" | "mixed" | "pending" | "words" | "full" | "large" | "binary"; pr: boolean };
 type Scene = { base: string; stop: () => void; set: (next: Partial<Phase>) => void };
 
 export async function serveMadeFiles(out: string): Promise<Scene> {
@@ -155,9 +155,10 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
   lane.write("src/components/search/deeply/nested/folder/for/the/results/SearchResultsWithKeyboardNavigationAndRecentQueries.browser.test.tsx", "test case\n".repeat(124));
   const binary = lane.commit("recorded searches");
   lane.git("checkout", "-q", "--detach");
-  const tips = { small, words, full, large, binary };
+  const tips = { small, mixed: small, pending: base, words, full, large, binary };
   const phase: Phase = { lang: "en", branch: "small", pr: false };
   const pipeline = () => lane.pipeline({
+    baseRef: base, worktreeDir: lane.dir,
     id: MADE_LANE, taskIds: [MADE_TASK], project: "repo-fixture", state: "completed",
     runs: phase.branch === "words" ? [{
       stageId: "build", attempts: [{ n: 1, effectiveRole: { access: "read-write" }, report: {
@@ -231,7 +232,11 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
     set: (next) => {
       Object.assign(phase, next);
       caches = createTaskFilesCaches();
-      lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, tips[phase.branch]);
+      const tip = tips[phase.branch];
+      lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, tip);
+      lane.git("checkout", "-q", "--detach", tip);
+      if (phase.branch === "mixed" || phase.branch === "pending") lane.write("draft.ts", "draft\n");
+      else fs.rmSync(path.join(lane.dir, "draft.ts"), { force: true });
     },
   };
 }
@@ -260,7 +265,7 @@ export async function captureMadeFiles(browser: Browser, out: string, surface: "
         await page.screenshot({ path: path.join(out, `${surface}-${label}-${name}.png`) });
       };
       try {
-        await visit(page, shot, scene, phone);
+        await visit(page, shot, scene, phone, lang);
       } catch (error) {
         failures.push(`${surface} ${label}: ${String(error).split("\n").slice(0, 6).join(" ")}`);
         await page.screenshot({ path: path.join(out, `${surface}-${label}-error.png`) }).catch(() => undefined);
@@ -278,7 +283,7 @@ export async function captureMadeFiles(browser: Browser, out: string, surface: "
   return failures;
 }
 
-type Visit = (page: Page, shot: (name: string) => Promise<void>, scene: Scene, phone: boolean) => Promise<void>;
+type Visit = (page: Page, shot: (name: string) => Promise<void>, scene: Scene, phone: boolean, lang: Lang) => Promise<void>;
 
 const ready = async (page: Page) => {
   await page.locator('[data-artifact-state]:not([data-artifact-state="loading"])').waitFor({ timeout: 20_000 });
@@ -472,7 +477,7 @@ const openReview = async (page: Page, phone: boolean) => {
   await page.locator('.menu [data-cm-shown] [data-cm-item="review-changes"]').click();
 };
 
-const review: Visit = async (page, shot, scene, phone) => {
+const review: Visit = async (page, shot, scene, phone, lang) => {
   await openReview(page, phone);
   const inline = page.locator("[data-lane-review-overview]");
   const large = page.locator("[data-lane-review-large]");
@@ -506,6 +511,25 @@ const review: Visit = async (page, shot, scene, phone) => {
   });
   await frame("small");
 
+  for (const branch of ["mixed", "pending"] as const) {
+    scene.set({ branch });
+    await refresh();
+    const status = inline.locator(branch === "mixed" ? "[data-lane-review-uncommitted]" : "[data-lane-review-empty]");
+    await status.waitFor();
+    const expected = lang === "uk" ? "1 файл без коміту" : "1 uncommitted file";
+    if (await status.innerText() !== expected || await inline.locator("[data-lane-review-rows]").count() !== (branch === "mixed" ? 2 : 0)) {
+      throw new Error(`incorrect uncommitted status: ${await inline.innerText()}`);
+    }
+    await status.evaluate(el => {
+      const area = el.closest("[data-lane-review-overview]")!.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(el.querySelector("p") ?? el);
+      const rect = range.getBoundingClientRect();
+      if (rect.top < area.top || rect.bottom > area.bottom || rect.right > area.right) throw new Error("clipped uncommitted status");
+    });
+    await frame(branch);
+  }
+
   scene.set({ branch: "words" });
   const report = page.waitForResponse(response => response.url().endsWith(`/api/pipelines/${MADE_LANE}`));
   await refresh();
@@ -519,6 +543,41 @@ const review: Visit = async (page, shot, scene, phone) => {
   await inline.locator("[data-lane-review-break]").first().waitFor();
   if (await inline.locator("[data-lane-review-rows]").count() !== 10 ||
       await inline.locator("[data-lane-review-row='+'], [data-lane-review-row='-']").count() !== 285) throw new Error("incomplete ten-file review");
+  const checkEdges = async (end: boolean) => {
+    await page.evaluate(() => document.fonts.ready);
+    await inline.evaluate((area, end) => {
+      if (end) area.scrollTop = area.scrollHeight;
+      if (Math.abs(area.scrollTop - (end ? area.scrollHeight - area.clientHeight : 0)) > 1) throw new Error("wrong scroll position");
+      const { top, bottom } = area.getBoundingClientRect();
+      const range = document.createRange();
+      const blocks = [...area.querySelectorAll("[data-lane-review-rows]")];
+      let visible = 0;
+      for (const block of blocks) {
+        const edge = Math.max(top, block.previousElementSibling!.getBoundingClientRect().bottom);
+        for (const row of block.children) {
+          const box = row.getBoundingClientRect();
+          if (box.bottom <= edge || box.top >= bottom) continue;
+          for (const cell of row.children) {
+            range.selectNodeContents(cell);
+            for (const line of range.getClientRects()) {
+              if (line.bottom <= edge || line.top >= bottom) continue;
+              if (line.top < edge || line.bottom > bottom) throw new Error(`diff text ${line.top}–${line.bottom} outside ${edge}–${bottom}`);
+              visible++;
+            }
+          }
+        }
+      }
+      if (!visible) throw new Error("no visible diff text");
+      if (end) {
+        const last = blocks.at(-1)!;
+        const edge = last.previousElementSibling!.getBoundingClientRect().bottom;
+        const first = [...last.children].find(row => row.getBoundingClientRect().bottom > edge);
+        if (!first || first.getBoundingClientRect().top < edge - 1) throw new Error("partial first row under the filename");
+        if (last.lastElementChild!.getBoundingClientRect().bottom > bottom) throw new Error("last line clipped");
+      }
+    }, end);
+  };
+  await checkEdges(false);
   await frame("full-top");
   await inline.evaluate(area => {
     const top = area.getBoundingClientRect().top;
@@ -535,25 +594,7 @@ const review: Visit = async (page, shot, scene, phone) => {
     area.scrollTop += middle.querySelectorAll("[data-lane-review-row]")[6]!.getBoundingClientRect().top - top - middle.previousElementSibling!.clientHeight;
   });
   await frame("full-mid");
-  await inline.evaluate(area => {
-    area.scrollTop = area.scrollHeight;
-    const block = [...area.querySelectorAll("[data-lane-review-rows]")].at(-1)!;
-    const edge = block.previousElementSibling!.getBoundingClientRect().bottom;
-    const bottom = area.getBoundingClientRect().bottom;
-    const range = document.createRange();
-    const rows = [...block.querySelectorAll("[data-lane-review-row]")];
-    const lines = rows.flatMap(row => {
-      range.selectNodeContents(row.lastElementChild!);
-      return [...range.getClientRects()];
-    });
-    const first = lines.find(line => line.bottom > edge);
-    const firstRow = rows.find(row => row.getBoundingClientRect().bottom > edge);
-    if (!firstRow || firstRow.getBoundingClientRect().top < edge - 1) throw new Error("partial first row under the filename");
-    const last = lines.at(-1)!;
-    if (!first || first.top < edge || last.bottom > bottom || last.top < edge) {
-      throw new Error(`diff text ${first?.top}–${last.bottom} outside ${edge}–${bottom}`);
-    }
-  });
+  await checkEdges(true);
   await frame("full-end");
 
   scene.set({ branch: "large", pr: true });

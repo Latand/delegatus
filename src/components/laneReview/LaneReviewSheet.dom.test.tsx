@@ -350,12 +350,12 @@ describe("on a computer", () => {
     expect(text()).not.toContain("line five");
   });
 
-  test("a lane that changed nothing says so in one sentence, and a refusal says why and what to do", async () => {
+  test("an empty lane shows its status and a refused read offers a retry", async () => {
     lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, lane.git("rev-parse", "main"));
     mount();
     await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
     expect(state()).toBe("empty");
-    expect($("[data-lane-review-empty]")!.textContent).toBe("This work has not changed any files yet.");
+    expect($("[data-lane-review-empty]")!.textContent).toBe("No changes");
     expectNoCommitIds();
     expect($("[data-lane-review-files]")).toBeNull();
     unmount();
