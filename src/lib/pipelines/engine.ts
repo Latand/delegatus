@@ -498,7 +498,7 @@ export interface PipelinePorts {
   /** Stops a settled earlier stage agent whose recorded processes still run in
       the worktree a new attempt is waiting for, by those recorded identities
       only. `deferred` while its host is in a turn. */
-  stopSettledStageWriter?(target: PipelineStageHostRef, operationId: string): Promise<PipelineStageStopResult>;
+  stopSettledStageWriter?(target: PipelineStageHostRef, operationId: string, guard?: StageStopProbes["observationGuard"]): Promise<PipelineStageStopResult>;
   /** Monotonic milliseconds, kept apart from `now()` so a teardown budget can be
       bounded independently of the ISO timestamps written to the record. */
   monotonicNow(): number;
@@ -2015,7 +2015,11 @@ export async function stopSettledPipelineStageWriter(
     if (busy()) return { outcome: "deferred" };
     let turnBegan = false;
     const guard = (): { status: 409; error: string } | null => {
-      if (!busy()) return null;
+      if (probes.observationGuard && (!target.launchId || !probe.launchMatches(target.launchId)
+        || target.agentPath !== probe.transcriptPath)) {
+        return { status: 409, error: "the stage writer changed before its stop" };
+      }
+      if (!busy()) return probes.observationGuard?.() ?? null;
       turnBegan = true;
       return { status: 409, error: "the stage host began a turn before its stop" };
     };
@@ -3038,9 +3042,9 @@ export function defaultPipelinePorts(
       return changed && stopped.outcome === "failed" ? null : stopped;
     },
     stopStagePane: async () => ({ outcome: "not-running" }),
-    stopSettledStageWriter: (target, operationId) => withViewerOperation("pipelines.prior-writer-stop", () =>
+    stopSettledStageWriter: (target, operationId, observationGuard) => withViewerOperation("pipelines.prior-writer-stop", () =>
       performanceSpans.wait("pipeline.prior-writer-stop", () =>
-        stopSettledPipelineStageWriter(target, { operationId, termination: dependencies.termination }))),
+        stopSettledPipelineStageWriter(target, { operationId, observationGuard, termination: dependencies.termination }))),
     stageHostTreeStillRunning: (conversationIds) => {
       const current = registry.readOnlySnapshot();
       for (const id of conversationIds) {
@@ -6057,6 +6061,7 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
             attempt.accountId = receipt.accountId ?? attempt.accountId ?? null;
             if (receipt.state === "failed" || receipt.state === "conflicted") {
               await retireStageGitGuard(receipt.launchId);
+              attempt.gitRetiredLaunchId = receipt.launchId;
               attempt.state = "failed";
               attempt.completedAt = ports.now();
               attempt.error = `historical spawn ended in receipt state ${receipt.state}`;
@@ -6072,7 +6077,9 @@ async function reconcileHistoricalAttempts(pipeline: Pipeline, entries: FileEntr
         changed = JSON.stringify(attempt) !== before || changed;
         continue;
       }
-      await retireStageGitGuard(attempt.launchId);
+      const launchId = attempt.launchId;
+      await retireStageGitGuard(launchId);
+      if (launchId) attempt.gitRetiredLaunchId = launchId;
       const parsed = parsePipelineStageVerdict(durable.message!.text);
       attempt.completedAt = new Date(durable.message!.ts).toISOString();
       attempt.output = null;
@@ -17681,8 +17688,48 @@ export async function recoverPipelineProviderTurn(id: string, ports?: PipelinePo
   }
 }
 
-let terminalStageGitBindingsReconciled = false;
-let terminalStageGitBindingsReconciliation: Promise<void> | null = null;
+/** Records that a finished lane's stage bindings are retired, which is its last
+ * Git obligation. An open lane stays queued without the record, and writing one
+ * would move the revision a parked decision is answered against. The receipt is
+ * read outside the mutation lease. A crash before the checkpoint leaves the same
+ * idempotent retirement indexed for the next attempt window. */
+async function reconcileStageGitRetirements() {
+  let changed = false;
+  const finished = (pipeline: Pipeline) => pipeline.state === "closed" || pipeline.state === "completed";
+  lanes: for (const snapshot of await selectControllerPipelines("stage-git-retirement")) {
+    const lane = await findControllerPipeline(snapshot.id);
+    if (!lane || (!finished(lane) && controllerPipelineKeys())) continue;
+    const version = controllerPipelineVersionNow(lane.id);
+    const repaired = lane.cursor && currentAttempt(lane, lane.cursor.stageId);
+    const repairing = repaired && publicationRepairIsOpen(repaired.publicationRepair)
+      ? publicationRepairWorker(lane, repaired)?.attempt.launchId : null;
+    const retired = new Set<string>();
+    for (const run of controllerRuns(lane)) for (const attempt of run.attempts) {
+      if (!controllerAttemptSelected(lane.id, run.stageId, attempt.n) || !attempt.launchId || attempt.gitRetiredLaunchId === attempt.launchId
+        || (!finished(lane) && (attempt.launchId === repairing || !["passed", "failed", "skipped"].includes(attempt.state)))) continue;
+      await retireStageGitGuard(attempt.launchId);
+      if (controllerPipelineVersionNow(lane.id) !== version) continue lanes;
+      retired.add(attempt.launchId);
+    }
+    if (!retired.size || !finished(lane)) continue;
+    await withDeliveryMutationAsync(tx => {
+      const current = tx.get(snapshot.id);
+      if (!current || !finished(current)) return;
+      let updated = false;
+      for (const run of controllerRuns(current)) for (const attempt of run.attempts) {
+        if (!controllerAttemptSelected(current.id, run.stageId, attempt.n) || !attempt.launchId
+          || !retired.has(attempt.launchId) || attempt.gitRetiredLaunchId === attempt.launchId) continue;
+        attempt.gitRetiredLaunchId = attempt.launchId;
+        updated = true;
+      }
+      if (updated) {
+        tx.put(current);
+        changed = true;
+      }
+    }, 2);
+  }
+  return changed;
+}
 
 export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts = defaultPipelinePorts(), publicationPass = 0,
   provisioningDrive?: { deadline: number; selected: Set<string> }): Promise<{ pipelines: Pipeline[]; changed: boolean; retry?: boolean }> {
@@ -17912,32 +17959,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     }
     await drainStageActivations(ports, snapshotDeferrals);
     const recoveredLaunches = await recoverWaitingStageLaunches(ports);
-    // Reconcile retained terminal receipts once per controller process. This
-    // covers pre-upgrade owners without adding a full terminal-history walk to
-    // every steady-state tick. An interrupted scan is retried on the next tick.
-    if (!scoped && !terminalStageGitBindingsReconciled) {
-      const reconciliation = terminalStageGitBindingsReconciliation ??= (async () => {
-        for (const snapshot of await selectControllerPipelines("stage-git-retirement")) {
-          const current = await findControllerPipeline(snapshot.id);
-          if (!current) continue;
-          const terminalLane = current.state === "closed" || current.state === "completed";
-          const repaired = current.cursor && currentAttempt(current, current.cursor.stageId);
-          const repairing = repaired && publicationRepairIsOpen(repaired.publicationRepair)
-            ? publicationRepairWorker(current, repaired)?.attempt.launchId : null;
-          for (const run of controllerRuns(current)) for (const attempt of run.attempts) {
-            if (!attempt.launchId) continue;
-            const terminalAttempt = ["passed", "failed", "skipped"].includes(attempt.state);
-            if (terminalLane || terminalAttempt && attempt.launchId !== repairing) await retireStageGitGuard(attempt.launchId);
-          }
-        }
-      })();
-      try {
-        await reconciliation;
-        terminalStageGitBindingsReconciled = true;
-      } finally {
-        if (terminalStageGitBindingsReconciliation === reconciliation) terminalStageGitBindingsReconciliation = null;
-      }
-    }
+    const retirementsChanged = await reconcileStageGitRetirements();
     // Failed receipts can settle after boot. Keep checking only indexed parked
     // attempts until the original delivery is rejected, and stop probing after
     // its binding is retired.
@@ -17970,24 +17992,32 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     // Closed rows are excluded by the controller index. Repair only rows with
     // an unfinished launch; reserved paths still need the absence proof in
     // neverStartedLaunch. Settled attempts leave this set.
-    const closedLaunches = new Set((await selectControllerPipelines("closed-launch")).filter((pipeline) => pipeline.state === "closed"
-      && controllerRuns(pipeline).some((run) => run.attempts.some((attempt) => controllerAttemptSelected(pipeline.id, run.stageId, attempt.n) && attempt.launchId && attempt.state !== "failed" && !attempt.verdict
-        && ["starting", "path-pending"].includes(ports.spawnReceipt(attempt.launchId)?.state ?? "")))).map((pipeline) => pipeline.id));
     let closedLaunchesChanged = false;
-    for (const id of closedLaunches) {
+    for (const snapshot of await selectControllerPipelines("closed-launch")) {
       const settled = await withDeliveryMutationAsync(tx => {
-        const pipeline = tx.get(id);
+        const pipeline = tx.get(snapshot.id);
         if (!pipeline || pipeline.state !== "closed") return [];
-        const launches: (string | null)[] = [];
+        const launches: string[] = [];
+        let updated = false;
         for (const run of controllerRuns(pipeline)) for (const attempt of run.attempts) {
-          if (controllerAttemptSelected(pipeline.id, run.stageId, attempt.n)
-            && settleNeverStartedLaunchState(pipeline, attempt, ports)) launches.push(attempt.launchId);
+          const id = attempt.launchId;
+          if (!controllerAttemptSelected(pipeline.id, run.stageId, attempt.n) || !id || attempt.closedLaunchSettledId === id
+            || attempt.state === "failed" || attempt.verdict || attempt.report || attempt.paneId || !attempt.conversationId) continue;
+          const receipt = ports.spawnReceipt(id);
+          if (!receipt || receipt.launchId !== id || receipt.conversationId !== attempt.conversationId) continue;
+          if (["completed", "failed", "conflicted"].includes(receipt.state)) {
+            attempt.closedLaunchSettledId = id;
+            updated = true;
+          } else if (["starting", "path-pending"].includes(receipt.state)
+            && settleNeverStartedLaunchState(pipeline, attempt, ports)) launches.push(id);
         }
-        if (launches.length) tx.put(pipeline);
+        if (updated || launches.length) {
+          tx.put(pipeline);
+          closedLaunchesChanged = true;
+        }
         return launches;
       }, 2);
       for (const launchId of settled) await retireStageGitGuard(launchId);
-      if (settled.length) closedLaunchesChanged = true;
     }
     const ingressHeads = await collectReviewIngressHeads(ports);
     const controllerPorts: PipelinePorts = { ...ports, cloudJobContext: { ports, phaseDone }, deferStageGit: true, reviewIngressHead: (pipeline) => {
@@ -17998,7 +18028,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       return observed?.fence === reviewIngressFence(pipeline) ? observed.flowGit : null;
     } };
     const result = await withPipelineControllerMutation(async (pipelines, persist, assertCurrent) => {
-      let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || closedLaunchesChanged || provisioningChanged;
+      let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || retirementsChanged || closedLaunchesChanged || provisioningChanged;
       await forEachCooperatively(pipelines, pipeline => withViewerOperation("pipelines.controller-lane", async () => {
         if (snapshotDeferrals.has(pipeline.id) || scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));
@@ -22363,11 +22393,17 @@ async function applyPipelinePatch(
       /* Settlement is authoritative for launch admission, including retained
          recovery receipts. Keep native execution and writer checks independent
          of the launch ledger so a stale receipt cannot veto a settled stage. */
-      const completedRetry = settledAttempt && stage?.kind === "run" && attempt?.state === "failed" && !attempt.paneId && !attempt.cloud && !attempt.historical
+      const settledWriter = settledAttempt && stage?.kind === "run" && attempt?.state === "failed" && !attempt.paneId && !attempt.cloud && !attempt.historical
         && !!attempt.completedAt && attempt.verdict?.status === "fail" && (!attempt.report || attempt.report.verdict.status === "fail")
         && !!attempt.agentPath && !!attempt.conversationId && attempt.launchId === retryLaunchId
-        && ports.spawnReceipt(retryLaunchId!)?.state === "path-pending";
-      const completedRetryFence = completedRetry ? remoteActionFence(pipeline) : null;
+        && !!retryLaunchId;
+      const completedRetryFence = settledWriter ? remoteActionFence(pipeline) : null;
+      const pendingPath = settledWriter && ports.spawnReceipt(retryLaunchId!)?.state === "path-pending";
+      // Ordinary settled failures with no resident writer retain their
+      // existing retry path, even if the transcript has since been retired.
+      const residentWriter = settledWriter && !pendingPath && !providerError && !restoreRetry
+        && (await ports.conversationHostProcess?.(attempt.conversationId!))?.state === "alive";
+      const completedRetry = pendingPath || residentWriter;
       let completedEvidence: StageTurnEvidence | null = null;
       const completedTurnFinished = (evidence: StageTurnEvidence | null): boolean => {
         if (attempt!.report) return reportTurnFinished(attempt!, evidence);
@@ -22381,6 +22417,8 @@ async function applyPipelinePatch(
         assertAuthority?.();
         const ownerError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
         if (remoteActionFence(pipeline) !== completedRetryFence || ownerError
+          || residentWriter && (ports.pathForConversation(attempt!.conversationId!) !== attempt!.agentPath
+            || ports.conversationIdForPath(attempt!.agentPath!) !== attempt!.conversationId)
           || !ports.sourcePathAllowed(attempt!.agentPath!) || pipelineSurvivorRefusal(pipeline)
           || ports.conversationDeliveryOutstanding?.(attempt!.conversationId!) !== false) {
           return { error: ownerError || "the completed attempt's retry ownership or delivery evidence changed; retry was cancelled", status: 409 };
@@ -22551,7 +22589,10 @@ async function applyPipelinePatch(
         // both withdraw on newer work. An unknown stop grants no retry.
         const stopped = await ports.stopSettledStageWriter?.({ stageId: stage.id, attempt: attempt.n,
           launchId: attempt.launchId, conversationId: attempt.conversationId, agentPath: attempt.agentPath, paneId: null },
-        `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`);
+        `pipeline_retry_${pipeline.id}_${stage.id}_${attempt.n}`, residentWriter ? () => {
+          const refusal = completedRetryRefusal();
+          return refusal ? { status: 409, error: refusal.error! } : null;
+        } : undefined);
         const changed = completedRetryRefusal(false);
         if (changed) return changed;
         if (stopped?.outcome === "unresolved") {
@@ -22610,6 +22651,14 @@ async function applyPipelinePatch(
         if (restoreRetry) {
           const refusal = await restoreRetryHostRefusal(restoreRetry, ports);
           if (refusal) return refusal;
+        }
+        if (residentWriter) {
+          const host = await ports.conversationHostProcess?.(attempt!.conversationId!);
+          const changed = completedRetryRefusal();
+          if (changed) return changed;
+          if (host?.state !== "gone" || ports.stageHostTreeStillRunning?.([attempt!.conversationId!])) {
+            return { error: "the failed attempt still has a live or unverified stage host; retry was cancelled", status: 409 };
+          }
         }
         assertAuthority?.();
         if (attempt && (cut && unixMs(cut.recordedAt) >= unixMs(attemptEvidenceFloor(attempt)) && deployCutHoldsAttempt(cut, ports)
