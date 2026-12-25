@@ -1,6 +1,11 @@
 # Voice Delegatus on the phone: the floating head (build of variant 1)
 
-Status: build design. Nothing in `src/` is changed by this document.
+Status: built. Since December 2026 the head stands in the row over the message
+field while a conversation is open, and its actions open as a sheet
+([the conversation, rewritten](conversation-rewrite/README.md), "The field").
+There it covers nothing and keeps no band. The placement, the bubble and the
+popover below hold for the board and the other screens, and for a live call
+that a sheet or a viewer lies over.
 Base: `main` at `0f9a382e0`. Design input: the prototype on commit `de58480ba` (the prototype lane 8a952634), its `docs/design/mobile-voice-floating/README.md`,
 `FRAMES.md`, `geometry.json`, `PhoneVoiceHead.tsx` and `harness/`. Those files were never merged; read them with
 `git show de58480ba:<path>`.

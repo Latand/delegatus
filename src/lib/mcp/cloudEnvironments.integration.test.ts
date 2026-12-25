@@ -75,6 +75,23 @@ test("SDK read/set reaches the real binding, loopback route and storage; durable
   } finally { await p.close(); }
 });
 
+test("a set with a stale revision tells the MCP caller the current override revision, before any override exists and after", async () => {
+  const p = await protocol();
+  try {
+    const args = { action: "set", project: "repo-lifecycle", accountId: "account-conflict", environmentId: "asenvcfg_manual" };
+    // 57 is the automatic binding's revision, as in the field report; no override row exists yet.
+    const first = await p.call({ ...args, expectedRevision: 57, clientRequestId: "cloud-conflict-none" });
+    expect(first.isError).not.toBe(true);
+    expect(first.structuredContent).toMatchObject({ conflict: true, binding: null, overrideRevision: 0, reason: expect.stringContaining("overrideRevision") });
+    // The number the caller received is the one the next write needs.
+    const { overrideRevision } = first.structuredContent as { overrideRevision: number };
+    expect((await p.call({ ...args, expectedRevision: overrideRevision, clientRequestId: "cloud-conflict-retry" })).structuredContent)
+      .toMatchObject({ ok: true, overrideRevision: 1 });
+    expect((await p.call({ ...args, expectedRevision: 57, clientRequestId: "cloud-conflict-existing" })).structuredContent)
+      .toMatchObject({ conflict: true, binding: { revision: 1 }, overrideRevision: 1, reason: expect.stringContaining("overrideRevision") });
+  } finally { await p.close(); }
+});
+
 test("read-only maintenance callers read saved readiness and cannot mutate or forge actor input", async () => {
   const p = await protocol(true);
   try {

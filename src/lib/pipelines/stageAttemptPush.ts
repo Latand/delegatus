@@ -196,8 +196,10 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     // Only launches predating start receipts use reflog recovery. Once a launch
     // receipt exists, its commit receipts are authoritative; reflog actions and
     // timestamps are caller-controlled metadata and cannot fill a missing one.
+    // A Cloud attempt has no start receipt; it began at the head it was bound to,
+    // which is the published head of an earlier attempt when it continued one.
     const start = raw === null ? { launchId: attempt.launchId, worktree: pipeline.worktreeDir,
-      head: pipeline.lastPassedCommit, startedAt: attempt.startedAt } : JSON.parse(raw);
+      head: attempt.cloud?.continuedFrom?.sha ?? pipeline.lastPassedCommit, startedAt: attempt.startedAt } : JSON.parse(raw);
     if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir
       || typeof start.head !== "string" || !/^[0-9a-f]{40}$/.test(start.head)
       || !Number.isFinite(Date.parse(start.startedAt)) || !attempt.startedAt
@@ -345,6 +347,15 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const publishedPrefix = tip && (await exec("git", ["merge-base", "--is-ancestor", tip, start.head], pipeline.worktreeDir)).code === 0 ? tip : null;
     const historyPrefixes = new Set([pipeline.lastPassedCommit, pipeline.publishedCommit]
       .filter((sha): sha is string => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha)));
+    // A head an authorized requester published after an earlier attempt of this
+    // stage did not pass is the start this attempt continued from. It is
+    // vouched for by that request (never counted as reviewed), so it is history
+    // here, and only what the attempt adds on top needs creation proof.
+    for (const prior of run?.attempts ?? []) {
+      const continuation = prior.headContinuation;
+      if (prior.n < attempt.n && continuation && continuation.parentSha === pipeline.lastPassedCommit
+        && /^[0-9a-f]{40}$/.test(continuation.sha)) historyPrefixes.add(continuation.sha);
+    }
     let nativeCreated: Set<string> | undefined;
     const nativeCreation = async (sha: string): Promise<boolean> => {
       // Every existing start receipt, including a versionless one, requires

@@ -493,3 +493,108 @@ test.each(["kill", "interrupt", "resume", "compact"])("MCP %s preserves an unkno
     setConversationHostDependenciesForTests(null);
   }
 });
+
+test("stopping an agent and launching its replacement on another model works in a folder with an unfinished .git", async () => {
+  const { executeSpawnRequest } = await import("@/lib/agent/spawnCommand");
+  const { spawnStructuredConversation } = await import("@/lib/runtime/structuredSpawn");
+  const socketPath = testEndpoint(sandbox, "relaunch");
+  const flags = { LLV_SPAWN_TRANSPORT: "structured", LLV_STRUCTURED_HOSTS: "1", LLV_RUNTIME_EVENTS: "1", NEXT_PUBLIC_RUNTIME_UI: "1",
+    LLV_RUNTIME_HOST_SOCKET: socketPath, LLV_CODEX_BINARY: path.join(sandbox, "relaunch-codex") };
+  // A launch lists the account's MCP servers before it is admitted.
+  fs.writeFileSync(flags.LLV_CODEX_BINARY, "#!/bin/sh\nprintf '[]'\n", { mode: 0o700 });
+  Object.assign(process.env, flags);
+  const cwd = path.join(sandbox, "new-project");
+  const gitDir = path.join(cwd, ".git");
+  fs.mkdirSync(cwd);
+  const registry = new AgentRegistry(path.join(sandbox, "relaunch-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  setAgentRegistryForTests(registry);
+  const caller = registry.beginSpawn("claude", cwd, { cwd, title: "Orchestrating caller" });
+  process.env.LLV_SPAWN_CAPABILITY = registry.rotateSpawnCapabilityForReceipt(caller.launchId);
+  const journal = new RuntimeJournal(path.join(sandbox, "relaunch-runtime.sqlite"), { structuredHosts: true });
+  const socket = serveRuntimeHost(socketPath, new RuntimeHost(journal));
+  if (!socket.listening) await once(socket, "listening");
+  const runtimeClient = new UnixRuntimeHostClient(socketPath);
+  const deferred: Array<() => Promise<void>> = [];
+  const starts: Array<{ cwd: string; model?: string | null; effort?: string | null }> = [];
+  const account = (engine: "claude" | "codex") => ({ engine, accountId: `${engine}-account`, kind: "managed" as const,
+    home: path.join(sandbox, engine), transcriptRoot: path.join(sandbox, engine, "sessions"), env: { ...process.env, NODE_ENV: "test" as const } });
+  const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api/conversation-host") return POST(new NextRequest(request));
+    if (pathname !== "/api/spawn") return new Response(null, { status: 404 });
+    return executeSpawnRequest(new NextRequest(request), {
+      registry: () => registry, assertStructuredRuntime: () => {}, runtimeHostClient: () => runtimeClient, storeImages: () => [],
+      resolveHealthySpawnAccount: async engine => account(engine as "claude" | "codex"),
+      resolveSpawnAccount: engine => account(engine as "claude" | "codex"),
+      defer: work => { deferred.push(work); },
+      spawnStructuredConversation: input => spawnStructuredConversation(input, { startHost: async started => {
+        starts.push({ cwd: started.spec.cwd, model: started.receipt.launchProfile.model, effort: started.receipt.launchProfile.effort });
+        throw new Error("the fixture ends at the provider process");
+      } }),
+    });
+  } });
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+  setConversationHostDependenciesForTests({ applyConversationAction: request => applyConversationAction(request, {
+    registry: () => registry, structuredEnabled: () => true,
+    dispatchStructuredControl: request => dispatchStructuredControl(request, { registry, client: runtimeClient }),
+    resumeConversation: async () => { throw new Error("unexpected legacy resume"); },
+  }) });
+  const receipts = new SqliteMcpReceiptStore(path.join(sandbox, "relaunch-mcp.sqlite"));
+  const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true)), receipts);
+  const launch = (clientRequestId: string, runtime: Record<string, string>) => service.callTool("spawn_agent", {
+    clientRequestId, cwd, title: "Build the project page", prompt: "Build the project page.", notifyLauncher: false, ...runtime });
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let host: Awaited<ReturnType<typeof ClaudeStreamBrokerHost.start>> | undefined;
+  let key: { engine: "claude"; sessionId: string } | undefined;
+  try {
+    const first = await launch("relaunch-first", { engine: "claude", model: "opus", effort: "high" });
+    expect(first).toMatchObject({ ok: true });
+    const running = Object.values(registry.readOnlySnapshot().receipts).find(receipt => receipt.launchId !== caller.launchId)!;
+    // The first agent runs under a real broker; only its CLI is simulated.
+    host = await ClaudeStreamBrokerHost.start({ cwd, readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      readTranscript: () => [], eventStore: new FileRuntimeEventStore(path.join(sandbox, "relaunch-events")),
+      spawnProcess: () => child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd, stdio: ["pipe", "pipe", "pipe"] }),
+      signalProcess: (pid, signal) => {
+        if (!child || pid !== child.pid) throw new Error("refusing to signal an unowned process");
+        child.kill(signal);
+      } });
+    const exited = once(child!, "exit");
+    key = { engine: "claude", sessionId: host.identity.sessionId };
+    const transcript = path.join(sandbox, `${key.sessionId}.jsonl`);
+    fs.writeFileSync(transcript, "{}\n");
+    const health = await host.health();
+    registry.settleSpawn(running.launchId, { key, artifactPath: transcript, cwd, accountId: "claude-account", status: "live", host: null,
+      structuredHost: { kind: "claude-broker", endpoint: health.endpoint!, process: captureProcessIdentity(child!.pid!), eventCursor: health.eventCursor,
+        protocolVersion: health.protocolVersion, writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+      claimEpoch: 1, claimOwner: "structured-host:fixture", pendingAction: null });
+    await bindStructuredDeliveryQueue([{ key, host }], { registry, client: runtimeClient });
+    // What a refused git init of the running agent leaves behind.
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+
+    expect(await service.callTool("conversation_action", { clientRequestId: "relaunch-stop", conversationId: running.conversationId, action: "kill" }))
+      .toMatchObject({ ok: true });
+    await exited;
+    await eventually(() => registry.hostEntry(key!)?.status === "dead");
+
+    deferred.length = 0;
+    expect(await launch("relaunch-second", { engine: "codex", model: "gpt-6.1-terra", effort: "medium" })).toMatchObject({ ok: true });
+    expect(deferred).toHaveLength(1);
+    await deferred[0]!();
+    expect(starts).toEqual([{ cwd, model: "gpt-6.1-terra", effort: "medium" }]);
+    // Nothing touched the folder's own metadata on the way.
+    expect(fs.readdirSync(gitDir).sort()).toEqual(["config", "refs"]);
+  } finally {
+    receipts.close();
+    viewer.stop(true);
+    setConversationHostDependenciesForTests(null);
+    if (key) await releaseStructuredDeliveryHost(key);
+    await bindStructuredDeliveryQueue([], { registry, client: null });
+    await host?.release();
+    await new Promise<void>(resolve => socket.close(() => resolve()));
+    journal.close();
+    setAgentRegistryForTests(null);
+    registry.close();
+    for (const flag of Object.keys(flags)) delete process.env[flag];
+  }
+}, 30_000);

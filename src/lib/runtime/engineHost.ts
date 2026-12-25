@@ -142,7 +142,11 @@ export type RuntimeEvent =
     /** Canonical readback invalidated earlier retained items for this exact client. */
     evidenceRejectedFor?: string; seq: number }
   | { kind: "turn-started"; turnId: string; seq: number; accountingAt?: string }
-  | { kind: "delta"; turnId: string; text: string; seq: number; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
+  | { kind: "delta"; turnId: string; text: string; seq: number;
+    /** The engine's text part this fragment belongs to: a Claude message id
+        with its content-block index, a Codex agent-message item id. The live
+        reducer cuts rows on it, where the transcript cuts them. */
+    partKey?: string; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
   | { kind: "item"; accountingAt?: string; viewerMcp?: ViewerMcpObservation; turnId: string | null; item: unknown; phase: "started" | "completed"; voiceResponse?: RuntimeVoiceResponse | null;
     /** Native receipt, including buffered notifications excluded from accounting. */
     codexSilence?: import("./turnSilence").CodexSilenceReceipt;

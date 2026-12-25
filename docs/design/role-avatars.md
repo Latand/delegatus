@@ -1,5 +1,10 @@
 # Role avatars in conversations
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Status: built (§10). The operator chose variant 1, costumes (§6), accepted the
 round-2 drawings as drawn (§9), and added two decisions at build time: the model
 stays everywhere it shows today, and the agent with no role wears sunglasses and

@@ -17,6 +17,7 @@ import { blockingWaitRole } from "@/lib/blockingWaits";
 import { shortIdsInAnswer, shortenHashesInText } from "@/lib/shortIds";
 import { normalizeShortIdArgs } from "./shortIdArgs";
 import { withMcpPageCursors, bindMcpPageCursorResult, mcpPageCursorCaller, MCP_PAGE_CURSOR_TOOLS, mcpPageCursorDescription, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS } from "./pageCursors";
+import { SHOW_VISUAL, VISUAL_CALL_MAX, VISUAL_KINDS } from "@/lib/visual/tool";
 import { ownerHistoryFiltersSchema, relayAnswerDescription, relayAnswerSchema } from "@/lib/externalRelay/protocol";
 import { relayServiceToolsSchema } from "@/lib/externalRelay/ownerServiceTools";
 import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
@@ -206,6 +207,7 @@ export const MCP_TOOL_NAMES = [
   "link_check_address",
   "link_propose",
   "link_share_project",
+  "show_visual",
 ] as const;
 
 export type McpToolName = typeof MCP_TOOL_NAMES[number];
@@ -312,7 +314,7 @@ export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
 ]);
 
 /** Private request data is never receipted. Service actions use the relay call id for idempotency. */
-export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters"]);
+export const RECEIPT_FREE_READ_TOOLS = new Set<McpToolName>(["relay_owner_history", "relay_answer", "relay_service_tools", "relay_trusted_requesters", SHOW_VISUAL]);
 
 /** Explicit allowlist: read-like tools with durable effects still need keys. */
 export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
@@ -327,6 +329,7 @@ export const OPTIONAL_READ_KEY_TOOLS = new Set<McpToolName>([
   "list_pipelines", "list_tasks", "get_task",
   "deployment_status", "resources", "get_orchestrator", "account_limits", "agent_fleet",
   "link_check_address",
+  SHOW_VISUAL,
 ]);
 
 export const isMutatingMcpTool = (tool: McpToolName): boolean => MUTATING_MCP_TOOL_NAMES.has(tool);
@@ -4663,7 +4666,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`project` defaults to your own on a list, and is required to add or remove.",
   ].join(" "),
   claude_cloud_task: "Read saved Claude Cloud task readiness per allowed account without contacting the provider. prepare queues automatic discovery, repair and creation on every allowed account, or accountId, and returns immediately. Read again for the result and relay each localized step with its link. Only the operator, root or this project’s designated seat may prepare. Requires a GitHub repository; the project account pool is the off switch.",
-  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
+  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. expectedRevision is the override revision: overrideRevision on every read row (0 before any override exists), not the binding revision, which automatic preparation keeps advancing; a stale one answers conflict with the current overrideRevision. A set override reads discovering, then ready or unavailable with a code and reason by its deadlineAt. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
   role_presets: [
     "workerLimit reads the machine default and each project's own worker limit, with current running counts; detail:true adds overrides and the newest 20 changes. Set workerLimit {value: 1..64 or null, project?: project, reason: required text up to 300 characters} to change the machine default or one project's limit; running seats read it at their next wake. Do not combine workerLimit with overrides; expectedRevision applies only to overrides.",
     "Read — and change — which engine, model and effort each role runs on (builder, reviewer, verifier, architect, orchestrator, cleaner, prod-auditor, deployer, maintainer, and the builder and reviewer variants such as `trivial`, `frontend` or `apply-fixes`), the mapping the Settings agent mapping edits and `PUT /api/roles` writes.",
@@ -4686,6 +4689,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`enabled: true|false` writes, and answers the same view afterwards. Only the designated orchestrator seat of the Delegatus project and the operator's own session write; any other caller, a seat of another project and a seat's parallel self included, is refused with `auto_updates_write_refused` (with a `reason`) before anything changes. Turning them on where `availability` is not `available` is refused with `auto_updates_unavailable`.",
     "Every write is recorded with who made it and when, on the setting and in the Update dialog's history. Idempotent by clientRequestId.",
   ].join(" "),
+  show_visual: `Draw one figure in the chat, in its place among your answer; nothing is stored. kind and data are those of the fenced blocks in this server's instructions, plus kind table {"columns":["Lane"],"rows":[["a"]]}; for mermaid, data is the diagram's text. At most ${VISUAL_CALL_MAX} characters in all; a fenced block holds more. Answers that it is shown, or which field is wrong.`,
   account_limits: "Read each account's last observed usage: per account `engine`, `accountId`, `active`, `nextChosen` (the account the reset-aware selector would choose for unpinned work in the caller's project, when available), `fresh` (recent enough for launch selection to act on), `plan`, the `session` and `weekly` windows and every metered model tier as {usedPercent, resetsAt}, and `observedAt`. Narrow with `engine` and `accountId`; the next choice is computed before narrowing. A read of the durable observations the accounts panel shows; it never asks a provider.",
   issue_report: [
     "Prepare a Delegatus bug report through the dedicated issue-reporter. Any identified session can prepare a preview. Publication requires a saved decision on its exact text.",
@@ -5262,7 +5266,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     expectedOwner: z.string().optional(),
     expectedEpoch: z.number().int().positive().optional(),
     reason: z.string().optional(),
-    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
+    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A lane parked on a read-write stage attempt that did not pass (for example a Cloud builder that ended partial) also accepts its clean committed worktree HEAD here, from the lane's creator, its project's seat or the operator: it publishes that head so the next Cloud retry can start from it, never counts it as passed or reviewed, and keeps the accepted head and the attempt's verdict; run retry-stage after the publication settles (it is refused before that). It answers 409 while that attempt still holds its Cloud task or a submission with an unknown outcome, and the refusal names the way on. A known task: run retry-stage first, so the original task is collected; after an override-stage to another runtime that retry abandons the task instead, so return the stage to its original runtime before collecting. A Codex Cloud submission without a task id cannot be collected or retried: look for it in Codex Cloud, then leave the stage with skip-stage or close. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
     link: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
       .describe("attach-link and detach-link (#2059): a PR or issue as \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, or a list. A bare number means the pipeline's delivery repository. Attach what discovery cannot see: the pipeline's lane and delivery branches, its delivery.pr and the PR its stages reported are found without it. Allowed in every state; detach removes only links attached by hand. The answer carries workLinks, the resolved links."),
     part: z.boolean().optional().describe("attach-link only. True marks partial issue delivery. False authorizes closure when the lane lands. Omission preserves the stored intent."),
@@ -5727,7 +5731,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
   codex_cloud_environment: z.object({ action: z.enum(["read", "set"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/).optional(), environmentId: z.string().max(200).nullable().optional(),
-    expectedRevision: z.number().int().nonnegative().optional(), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
+    expectedRevision: z.number().int().nonnegative().optional().describe("For set: the override revision (overrideRevision on a read row, 0 before any override exists), not the binding revision."), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
     clientRequestId: clientRequestIdSchema.optional() }).strict(),
   account_project_binding: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -5822,6 +5826,14 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     enabled: z.boolean().optional()
       .describe("true turns automatic updates on, false turns them off. Omit to read the state."),
+  }).passthrough(),
+  /* Any value reaches the handler: its answer names the wrong field, where the
+     protocol's own refusal would print a schema trace. */
+  show_visual: z.object({
+    clientRequestId: clientRequestIdSchema.optional(),
+    kind: z.unknown().meta({ type: "string", enum: [...VISUAL_KINDS] }),
+    title: z.unknown().optional().meta({ type: "string" }),
+    data: z.unknown().meta({ type: ["object", "string"] }),
   }).passthrough(),
   account_limits: z.object({
     clientRequestId: clientRequestIdSchema.optional(),
@@ -5954,9 +5966,17 @@ function readOperatorLocale(): "en" | "uk" | null {
   }
 }
 
-export function viewerMcpInstructions(locale?: "en" | "uk" | null): string {
-  return `${VIEWER_MCP_BASE_INSTRUCTIONS}${operatorLanguageInstruction(locale === undefined ? readOperatorLocale() : locale)}`;
+/** `figures`: the session's answers are read in Delegatus, where a figure is
+    drawn. An answer that leaves for Telegram, or an outside client's own
+    window, has no drawing surface and is told nothing about one. */
+export function viewerMcpInstructions(locale?: "en" | "uk" | null, figures = true): string {
+  return `${VIEWER_MCP_BASE_INSTRUCTIONS}${figures ? ` ${FIGURE_INSTRUCTIONS}` : ""}${operatorLanguageInstruction(locale === undefined ? readOperatorLocale() : locale)}`;
 }
+
+const FIGURE_INSTRUCTIONS = "Figures: your chat answer can draw. Use one when it reads faster than words: numbers compared, a flow with branches, a schedule. One number, a short list or a yes stays in words. Write a fenced block, or call show_visual {kind, title, data} with the same data. ```chart {\"type\":\"bar|line|area\",\"unit\":\"$\",\"x\":[\"Mon\"],\"series\":[{\"name\":\"Runs\",\"data\":[4]}]}, or type scatter with xLabel, yLabel and [x,y] points. ```metrics {\"items\":[{\"label\",\"value\":3,\"unit\",\"delta\":-1,\"against\":\"last week\",\"better\":\"down\"}]}. ```timeline {\"events\":[{\"at\":\"14:05\",\"label\",\"note\",\"state\":\"done|running|failed|waiting\"}]}. ```compare {\"rows\":[\"Cost\"],\"options\":[{\"name\",\"values\":[\"low\"],\"recommended\":true}]}. ```mermaid flowchart, sequenceDiagram or stateDiagram-v2, up to 50 lines. A pipe table sorts by itself. Text bound for Telegram, files, commits or tasks gets words.";
+
+/** The tools of a session whose answers are read where nothing is drawn. */
+export const TEXT_ONLY_MCP_TOOL_NAMES: readonly McpToolName[] = MCP_TOOL_NAMES.filter(name => name !== SHOW_VISUAL);
 
 const VIEWER_MCP_BASE_INSTRUCTIONS = "This server is Delegatus, registered under the MCP key `viewer`, so its tools are named mcp__viewer__*. List tasks newest-first with status sets, openOnly, ids or query and follow nextCursor. Lists are compact by default; full:true retrieves complete records; get_pipeline is compact by default. Use get_task for complete records. Writes acknowledge changedFields and revision. Use seat_tick_settings verbose:true to read the complete monitor note. Use clientRequestId on mutations; pure reads may omit it for a fresh observation. Static readMore hints require includeHints:true or full:true. Reuse it only when replaying the same logical operation. Launch admission names new tasks before the agent starts, using the supplied title and a concise launcher brief or a short title derived from the prompt. Refinement is optional: for a legacy placeholder, update_task with refine: { text } supplies a short human title (3–10 words) on the first line and at most two concise sentences. Read-only roles skip refinement. A refine that answers TASK_NOT_FOUND means your conversation holds no task; carry on. Keep an existing meaningful title; the reply says already-named when one exists. Reuse the same text on retry. A task's text is for the human who reviews the board, and refine writes only that; agent-facing context (the prompt, the working notes, the ids, the rules, the state) belongs in the separate details field of create_task and update_task, condensed, which the card shows behind one collapsed Details row. Use agent_fleet first for compact counts by engine, model, effort and account; request detail or filters only when needed. Read the board through these tools rather than curl: list_pipelines with state `open` and compact: true for the open lanes, get_pipeline with stageId for one stage's conclusion, deployment_status and agent_activity with compact: true, and account_limits for each account's usage windows.";
 
@@ -6023,6 +6043,12 @@ export function mcpToolResponse(result: McpToolResult, textOnly: boolean) {
       clientRequestId: null, replayed: false, actionSent,
       error: `Images unavailable: ${unavailable}.${actionSent ? " Service actions may already have run; do not repeat them." : ""}`, retryable: false }) }], isError: true,
   };
+  /* A figure's call answers its writer in one line: the figure stands, or the field that is wrong. */
+  if (result.toolName === SHOW_VISUAL) return {
+    content: [{ type: "text" as const, text: result.ok ? String(result.shown) : `Not shown. ${result.error}` }],
+    ...(textOnly ? {} : { structuredContent: Object.fromEntries(Object.entries(result)) }),
+    ...(result.ok ? {} : { isError: true }),
+  };
   const content = [{ type: "text" as const, text: JSON.stringify(result) }, ...images];
   const note = relayImageNote(result);
   if (note) content.push({ type: "text", text: note });
@@ -6038,18 +6064,19 @@ export function mcpToolResponse(result: McpToolResult, textOnly: boolean) {
   };
 }
 
-export function createViewerMcpServer(service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): McpServer {
+/** `figures: false` serves a session with no drawing surface: neither the tool nor a word about it. */
+export function createViewerMcpServer(service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false, figures = true): McpServer {
   // The SDK uses JSON Schema validation for outgoing elicitation, while tool
   // inputs use Zod. Stateless tool calls need no AJV instance or meta-schemas.
   // Keep the SDK's validator and its lifetime local to this server when used.
   let elicitationValidator: AjvJsonSchemaValidator | undefined;
   const server = new McpServer({ name: MCP_SERVER_NAME, version: "1.0.0" }, {
     maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS,
-    instructions: viewerMcpInstructions(),
+    instructions: viewerMcpInstructions(undefined, figures),
     jsonSchemaValidator: { getValidator(schema) {
       return (elicitationValidator ??= new AjvJsonSchemaValidator()).getValidator(schema);
     } },
-    capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...MCP_TOOL_NAMES] } } },
+    capabilities: { experimental: { [MCP_TOOL_CATALOG_CAPABILITY]: { version: 1, tools: [...(figures ? MCP_TOOL_NAMES : TEXT_ONLY_MCP_TOOL_NAMES)] } } },
   });
   server.registerResource("memory-profile-format", "delegatus://memory-profile/format", {
     mimeType: "application/json", description: "File layout and bounds for a private Delegatus memory profile.",
@@ -6058,7 +6085,7 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
   // forwards content and retains structuredContent as metadata. Keep their
   // JSON text once; internal clients still consume the structured object.
   // No registered tool declares outputSchema, so text-only output is valid.
-  registerViewerMcpTools(server, service, tools, textOnly);
+  registerViewerMcpTools(server, service, figures ? tools : tools.filter(name => name !== SHOW_VISUAL), textOnly);
   return server;
 }
 
@@ -6066,7 +6093,8 @@ export function createViewerMcpServer(service: McpToolService, tools: readonly M
  * Register the Viewer MCP tools on a server: the one registry every surface
  * serves, the agents' stdio and `/api/mcp` servers and the external OAuth
  * endpoint (`src/lib/mcp/observer/http.ts`), so a tool added here appears on
- * each of them.
+ * each of them. `show_visual` is the exception: only a session whose answers
+ * are read in Delegatus has it.
  */
 export function registerViewerMcpTools(server: McpServer, service: McpToolService, tools: readonly McpToolName[] = MCP_TOOL_NAMES, textOnly = false): void {
   const response = (result: McpToolResult) => mcpToolResponse(result,

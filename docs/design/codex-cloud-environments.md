@@ -82,6 +82,83 @@ Explicit environment selections remain authoritative and require their owner
 to supply missing setup. Approval failures retain their existing typed reason
 and never establish readiness.
 
+An environment's script is read from the reply's `install_script`, or from a
+nested `version` or `latest_version` object whose `id` equals the reply's
+`version_id`. A version that was never approved and leaves the script null or
+out reads as empty, since no setup ever ran there. A script that stays
+unreadable on an approved version, or any non-text or oversized value, ends in
+`setup_script_unavailable`, whose reason names the part (active or draft) and
+the shape the provider sent (absent, null, not text, over 64 KiB), never its
+value. One unreadable catalog entry does not hide a later readable one; it
+only stops creating another environment beside it.
+
+### What readiness proves
+
+The provider reports a version as ready (`latest_ready_version_id` equals
+`version_id`) without saying that its setup ran: a configuration created with
+an install script can already read ready before any approval. For a
+configuration Delegatus created, readiness therefore needs the receipt to
+record an approval operation that reported `SUCCEEDED` for the exact generated
+script, followed by a read-back that shows that script on a ready version. A
+ready version that carries the script without such a record stays unpublished
+until its approval succeeds. A failed approval keeps `approval_failed`; an
+approval that never finishes within the window ends as `setup_unverified`, which
+says that the pinned toolchain is unproven.
+
+Three stored facts decide this, and none is inferred from another:
+
+| Field | What it proves |
+| --- | --- |
+| `setup.approval` | The request this release sent: script, draft, draft revision, then the operation that answered it, then `succeeded`. The only evidence of a run, and only for its own script and configuration. |
+| `setup.approvalRequired` | A ready version was seen without that evidence. It is recorded even while an operation runs, and changes nothing but the reason an expired window reports. |
+| `retries`, `deadlineAt` | One retry window. It belongs to the row, not to a draft, a script or an operation. |
+
+A window opens with the row, with a changed sign-in or choice, when the
+configuration is retired, after a cooldown, and when a published row stops being
+ready. A failed approval, a lost reply, a replaced draft, a changed script and a
+version that turns ready all continue the open window.
+
+One rule identifies an approval: the generated script, the draft that carries
+it and that draft's revision. `setup.approval` records all three before
+`approve/begin` leaves. A request without an answer is sent again with the same
+idempotency key, also across a restart. The key changes when one of the three
+changes or when the earlier request was answered. A script changed back to an
+earlier one gets its own key too, because its draft has a new revision. An
+operation begun for one script is never evidence for another. A draft that
+answers 404 is replaced within the same attempt when no operation is recorded;
+when its operation succeeded but can no longer be completed, that attempt counts
+as one failure and the next one uses a replacement.
+
+Receipts of releases before `setup.approval` stay readable and prove nothing.
+Such a release could begin an operation for one script and keep the hash of
+another, or send one key for two scripts, and a row it published by the ready
+flag looks the same as a proven one. For a configuration Delegatus created, the
+upgrade therefore withdraws readiness, drops the recorded operation and runs one
+new approval, under a new key and without spending a failure.
+
+A version that reads ready while its script reads null ends in
+`setup_script_unavailable`, whether or not Delegatus has seen an approval, and
+this is intended. The ready flag does not prove that the setup ran, but neither
+does the null prove that the version has no script: the reply can be
+withholding an operator's edit. Starting the approval would repair and promote
+over a script nobody has read, and its read-back could not show the generated
+script either. Preparation therefore writes nothing and retries under the
+ordinary budget and cooldown, and goes on to the approval once the script can
+be read.
+
+The row schema is strict, so a release from before `setup.approval`,
+`setup.approvalRequired` and `setup_unverified` refuses, after a rollback, to
+read any row that carries one of them.
+
+Not observable through the provider interface: the setup log, the filesystem a
+task receives, the user and `PATH` a task runs with, and whether a task starts
+from a container cached before the approved version. An explicit environment
+selection and a configuration Delegatus adopted rather than created carry only
+the provider's own ready flag, because Delegatus cannot run their approval. A
+task-start probe that runs the generated version tests is deferred. A receipt
+in which an older release repaired a changed script no longer says that
+Delegatus created the configuration, so it reads as adopted.
+
 ### Preparation callers
 
 `prepareCloudEnvironment` in `src/lib/projects/codexCloudEnvironments.ts` is the
@@ -162,8 +239,8 @@ window, so the pair stays due until its binding is revalidated or that budget
 is spent. Pending approval is
 scheduled two seconds later. A confirmed terminal FAILED approval clears its
 active operation receipt and advances a persisted approval-attempt counter. The
-next permitted attempt uses a fresh idempotency key with the same configuration
-and draft; a lost initiation reply reuses that attempt's key. Terminal failures
+next permitted attempt uses a fresh idempotency key with the same configuration,
+and with the same draft while that draft exists; a lost initiation reply reuses that attempt's key. Terminal failures
 consume the same three-failure budget and cooldown across restarts. A failed
 runtime observation with a running or uncertain operation keeps its receipt.
 A confirmed terminal failure retires its operation even if runtime status is
@@ -202,6 +279,16 @@ provider requests. `POST` sets or clears an account override using
 reads accept `after` and `limit`, and writes require `clientRequestId` for durable
 receipt replay. The response includes the override revision needed for a later
 write. Setting an ID schedules validation and initially reports discovering.
+
+`expectedRevision` is the override row's revision, shown as `overrideRevision`
+on every read row and 0 until an override exists. It is never the `revision` of
+an automatic binding, which each preparation advances. A refused write answers
+`conflict` with the current `overrideRevision` (also when no override row
+exists yet) and a `reason` naming this rule. The preparation that runs under an
+override copies its outcome onto the override row without moving the row's
+revision: `ready` with `validatedAt`, or `unavailable` with the automatic
+row's code, reason and retries. A row still discovering past its `deadlineAt`
+reads `unavailable` with `setup_deadline_exceeded`; it never stays discovering.
 
 Workspace checks and operator/designated-project-seat authority run on the
 server. Actor attribution comes from the request capability. The MCP binding

@@ -657,7 +657,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
          render the reply the moment tokens arrive, without waiting for the
          transcript flush + tail poll. Bounded so a runaway turn cannot grow
          the store without limit. */
-      const p = env.payload as { conversationId?: string; turnId?: string; text?: string };
+      const p = env.payload as { conversationId?: string; turnId?: string; text?: string; partKey?: string };
       const fragment = typeof p.text === "string" ? p.text : "";
       if (!fragment) break;
       updateSession(p.conversationId ?? env.scope.id, revision, (s) => {
@@ -669,6 +669,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
             turnId,
             fragment,
             env.occurredAt ?? env.recordedAt ?? null,
+            typeof p.partKey === "string" && p.partKey ? p.partKey : null,
           ),
         };
       });
@@ -698,7 +699,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
             turnId,
             p.item,
             phase,
-            // Ordering evidence for the tail fence; LiveTurnRows does not
+            // Ordering evidence for the tail fence; the live rows do not
             // display this transport timing as tool duration.
             env.occurredAt ?? env.recordedAt ?? null,
           ),
@@ -904,6 +905,11 @@ function baseSession(id: string, p: Partial<RuntimeSession>): RuntimeSession {
     drift: null,
   };
 }
+
+/** The turn's own end was seen and no other turn has begun since, whatever a
+ * late status still says. */
+export const turnSettled = (session: Pick<RuntimeSession, "activeTurnId" | "settledTurnId">): boolean =>
+  Boolean(session.settledTurnId && (!session.activeTurnId || session.activeTurnId === session.settledTurnId));
 
 /** Recovery preserves terminal evidence only within the same native session,
  * artifact and turn. A successor gets its own lifecycle evidence. */

@@ -26,6 +26,7 @@ import { selectedContextArg } from "./selectedContextTarget";
 import { McpToolRefusal, McpUnadmittedRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
+import { SHOW_VISUAL } from "@/lib/visual/tool";
 import { currentMcpHttpCaller, runWithMcpCallerResolution } from "./callerContext";
 
 export const assertWorkspaceMcpCall = assertWorkspaceExecution;
@@ -105,6 +106,8 @@ export function withWorkspaceMcpFence(
   prepareNativeCaller?: (signal?: AbortSignal) => Promise<void>,
 ): McpToolService {
   return { async callTool(tool, input, context) {
+    // Names no project and no record, reads and keeps nothing: there is no reach to check.
+    if (tool === SHOW_VISUAL) return service.callTool(tool, input, context);
     // The native proof must be in scope before resolving the caller, just as it
     // is in the core dispatcher. No caller-supplied identity hint is consulted.
     if (typeof input.nativeCallerProof === "string" && /^[A-Za-z0-9_-]{43}$/.test(input.nativeCallerProof)) {

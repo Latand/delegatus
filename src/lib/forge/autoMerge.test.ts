@@ -2063,6 +2063,71 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  test("the published head of a stage that did not pass keeps the PR a draft", async () => {
+    const record = lane("parked-failed");
+    record.baseBranch = "main";
+    record.state = "needs_decision";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.lastPassedCommit = HEAD_A;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes).toEqual([]);
+    // The lane accepts the head with a later pass: the same evidence readies it.
+    h.pipeline(record.id).lastPassedCommit = HEAD_X;
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test("a completed lane whose last output commit stayed local gets its PR readied", async () => {
+    // The record a privacy rewrite of the PR text leaves: the final read-only
+    // stage committed its report locally and has no completion time.
+    const record = lane("local-output");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.stages[1]!.outputs = ["review.md"];
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test.each([
+    ["nothing accepted it", null, true, false],
+    ["a passed review judged it", HEAD_X, false, false],
+    ["the remote refused a later one", null, true, true],
+  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft, superseded) => {
+    const record = lane("completed-failed-head");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    const published = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" as const };
+    record.runs[0]!.attempts[0]!.headContinuation = superseded ? { ...published, sha: "9".repeat(40), published } : published;
+    if (reviewed) record.runs[1]!.attempts[0]!.reviewHeadSha = reviewed;
+    // A later stage moved the accepted head, so the parent no longer matches.
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(draft);
+  });
+
+  test("a head that stops being accepted before the ready write keeps the PR a draft", async () => {
+    const [record] = draftLanes([11]);
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record!], prs: [openPr(11, { isDraft: true })] });
+    const write = h.ports.write;
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").lastPassedCommit = HEAD_B;
+      return write(args, repository, guard);
+    } });
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+  });
+
   /** Completed lanes with their own PR, one per number, on one repository and base. */
   const draftLanes = (numbers: number[]) => numbers.map(number => {
     const record = lane(`draft-${number}`);
@@ -2163,7 +2228,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await sweepAutoMerge(ports);
     expect(attempts).toBe(1);
     failing = false;
-    h.pipeline("draft-11").publishedCommit = HEAD_X;
+    h.pipeline("draft-11").lastPassedCommit = h.pipeline("draft-11").publishedCommit = HEAD_X;
     h.prs.get(11)!.head = HEAD_X;
     await sweepAutoMerge(ports);
     // The read, then the confirmation read after marking the PR ready.

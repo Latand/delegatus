@@ -1,6 +1,7 @@
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
+import { retireContinuationPublication } from "./headContinuation";
 import { hostTerminationCheckpointCurrent, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { declaredClassSchema } from "./accounting";
@@ -1390,6 +1391,8 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     pipeline.publicationRecovery = mergePublicationRecovery(old?.publicationRecovery, pipeline.publicationRecovery);
     if (old?.delivery && activeOld) {
       withdrawPipelineMerge(old, `Merge superseded by delivery owner ${pipeline.id}`, new Date().toISOString());
+      const retired = retireContinuationPublication(old, `delivery was taken over by ${pipeline.id} before the push started`);
+      if (retired) deliveryJournal(old, "recovery", retired, conversationId);
       old.delivery.active = false;
       old.delivery.publish = "disabled";
       old.delivery.releasedAt = new Date().toISOString();
