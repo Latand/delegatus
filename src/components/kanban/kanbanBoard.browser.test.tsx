@@ -726,7 +726,7 @@ describe("workspace member bootstrap", () => {
         for (const phone of [false, true]) {
           const width = phone ? 390 : 1440;
           const { context, page, pageErrors } = await openFixture(browser,
-            server.base + "?scenario=workspaces-board&member=1&streaming=1&railview=overview",
+            server.base + "?scenario=workspaces-board&member=1&streaming=1&railview=overview&ws=unassigned",
             { width, height: phone ? 844 : 900 }, phone ? "dark" : "light", phone ? "uk" : "en", "reduce", phone);
           try {
             await page.waitForFunction(() => (window as unknown as ProjectPerformanceWindow).projectConnection() === "live");

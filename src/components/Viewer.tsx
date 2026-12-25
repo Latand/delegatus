@@ -276,6 +276,7 @@ function readStored(key: string): string | null {
 
 
 export function Viewer() {
+  useState(holdOwnerReads);
   useTeamLoaded();
   return useMounted() ? <ViewerApp /> : <BootShell />;
 }
@@ -290,9 +291,6 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
-  /* Before any child draws or reads: the board does not wait to learn who
-     reads it, and what only the owner may read does. */
-  useState(holdOwnerReads);
   const teamView = useTeamView({ load: false });
   const member = useOwnerReadsWithheld();
   const reloadTo = useViewPresence(!member);
@@ -927,7 +925,7 @@ function ViewerApp() {
      of them receives anything and each draws what it always drew. */
   const workspacesView = useWorkspaces({ enabled: teamView?.mode === "team" });
   const teamWorkspaces = workspacesView?.mode === "team" && workspacesView.workspaces.length ? workspacesView : null;
-  const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace(workspaceMember(teamView) ? teamWorkspaces?.workspaces[0]?.id : undefined);
+  const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace(workspaceMember(teamView) ? teamWorkspaces : null);
   const currentWorkspace = (isMobile ? effectiveWorkspace : desktopWorkspace)(teamWorkspaces, storedWorkspace);
   const workspaceState = useMemo<WorkspaceRailState | undefined>(() => (teamWorkspaces ? {
     view: teamWorkspaces,

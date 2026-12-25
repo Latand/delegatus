@@ -7,7 +7,6 @@ import { FLOWS_CHANGED_EVENT } from "@/components/flows/flowModel";
 import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/pipelines/pipelineEvents";
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
-import { OVERVIEW } from "@/components/projectModel";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
@@ -2644,7 +2643,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
   useEffect(() => {
-    if (!project || project === OVERVIEW || member) return;
+    if (!project || member) return;
     const controller = new AbortController();
     const heartbeat = () => {
       if (documentHidden()) return;

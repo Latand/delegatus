@@ -74,7 +74,8 @@ function usableTeamView(value: unknown): value is TeamView {
   const view = value as Partial<TeamView> | null;
   if (!view || typeof view !== "object") return false;
   return view.mode === "solo"
-    || (view.mode === "team" && typeof view.me?.id === "string" && typeof view.me.role === "string" && Array.isArray(view.members));
+    || (view.mode === "team" && typeof view.me?.id === "string" && view.me.id !== ""
+      && (view.me.role === "owner" || view.me.role === "member") && Array.isArray(view.members));
 }
 
 /** Whether the two answers name one reader. */
@@ -91,10 +92,6 @@ export async function refreshTeamView(): Promise<void> {
     /* An answer that a later question already answered changes nothing. */
     if (response.status === 401) {
       if (asked > state.asked) emit({ ...state, signInRequired: true, asked });
-      return;
-    }
-    if (response.status === 404 && asked > state.asked) {
-      emit({ ...state, holding: false, asked });
       return;
     }
     if (!response.ok) return;
@@ -116,13 +113,11 @@ async function learnReader(): Promise<void> {
   }
 }
 
-/** Called as the board is first drawn. A browser last read by the owner, or on
-    a solo install, starts everything at once; any other board stands as soon
-    and keeps back only what a member may not read, until the server says who
-    this is. A role that changed since is corrected by the same answer. */
+/** A saved role can guide project restoration, but only the current page's
+    confirmed reader can start installation streams and polls. */
 export function holdOwnerReads(): void {
   if (typeof window === "undefined" || state.asked || state.holding || state.view || state.signInRequired) return;
-  if (rememberedRole() !== WHOLE) state = { ...state, holding: true };
+  state = { ...state, holding: true };
 }
 
 /** Whether the owner's own streams and polls stay closed on this page. */
@@ -181,6 +176,8 @@ async function openingTeamView(held: EarlyReader, confirmed: Promise<void>): Pro
     tests open further pages. */
 export function openReader(): void {
   const early = takeEarlyReader();
+  // A failed opening read can need its retry before the Viewer even mounts.
+  if (early) holdOwnerReads();
   loading = early ? openingTeamView(early, openWorkspaces()) : null;
 }
 openReader();
