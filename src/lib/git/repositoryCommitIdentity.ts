@@ -83,7 +83,12 @@ async function reachesGitHub(address: string, cwd: string, exec: ExecPort, env: 
 
 /** The addresses behind a destination, both directions, with Git's rewrites. */
 async function remoteAddresses(destination: string | undefined, cwd: string, exec: ExecPort, env: Partial<NodeJS.ProcessEnv>): Promise<string[]> {
-  const listed = await exec("git", ["remote", "-v"], cwd, env, { timeoutMs: 5_000 });
+  // A delivery can store a URL directly. Include it in the same listing so
+  // Git applies its rewrites without persisting a remote or exposing it in argv.
+  const probe = `delegatus-${crypto.randomUUID()}`;
+  const listed = await exec("git", ["remote", "-v"], cwd, destination === undefined ? env : {
+    ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `remote.${probe}.url`, GIT_CONFIG_VALUE_0: destination,
+  }, { timeoutMs: 5_000 });
   if (listed.code !== 0) throw new Error("Repository remotes could not be read (values withheld)");
   const remotes = listed.stdout.split(/\r?\n/).flatMap(line => {
     const row = /^([^\t]+)\t(.+) \((?:fetch|push)\)/.exec(line);
@@ -92,14 +97,9 @@ async function remoteAddresses(destination: string | undefined, cwd: string, exe
   if (destination === undefined) return remotes.map(remote => remote.address);
   const named = remotes.filter(remote => remote.name === destination).map(remote => remote.address);
   if (named.length) return named;
-  // A delivery can store a URL directly. Have Git apply the current rewrite
-  // rules to it too, without writing a remote or putting the URL in argv.
-  const key = `delegatus-${crypto.randomUUID()}`;
-  const resolved = await exec("git", ["remote", "get-url", "--push", "--all", key], cwd,
-    { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `remote.${key}.url`, GIT_CONFIG_VALUE_0: destination },
-    { timeoutMs: 5_000 });
-  if (resolved.code !== 0 || !resolved.stdout.trim()) throw new Error("Repository push URL could not be read (values withheld)");
-  return [destination, ...resolved.stdout.trim().split(/\r?\n/)];
+  const literal = remotes.filter(remote => remote.name === probe).map(remote => remote.address);
+  if (!literal.length) throw new Error("Repository push URL could not be read (values withheld)");
+  return [destination, ...literal];
 }
 
 /** The one choice for work without a GitHub account. A personal mailbox may
