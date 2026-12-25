@@ -16,6 +16,8 @@ import type { LocalProfileState } from "./useLocalProfile";
 
 type Order = "role" | "oldest" | "newest";
 type State = NonNullable<RuleListQuery["only"]>;
+/** The number of a level that says how many of its rules are in a state. */
+const COUNTED = { new: "added", reworded: "reworded", marked: "marked" } as const satisfies Record<State, keyof LevelNumbers>;
 type Leveled = { reader: Reader; scopes: Partial<Record<Reach, PanelScope>>; counts: Record<Reach, number> };
 
 /** Rules a level shows before it is asked for all of them. */
@@ -109,15 +111,25 @@ function useLines(query?: string) {
 }
 
 /** Rules in order of time, a month at a time. */
-function Months({ entries, whole, line }: { entries: PanelLocatedRule[]; whole: boolean; line: (entry: PanelLocatedRule, named: boolean) => ReactNode }) {
-  const { words, removed } = useScreen(), months = [...new Set(entries.map(entry => monthKey(entry.rule.createdAt)))];
+function Months({ entries, at, whole, line }: { entries: PanelLocatedRule[]; at: (entry: PanelLocatedRule) => string; whole: boolean; line: (entry: PanelLocatedRule, named: boolean) => ReactNode }) {
+  const { words, removed } = useScreen(), months = [...new Set(entries.map(entry => monthKey(at(entry))))];
   return months.map((month, index) => {
-    const own = entries.filter(entry => monthKey(entry.rule.createdAt) === month);
+    const own = entries.filter(entry => monthKey(at(entry)) === month);
     return <section key={month} className="rw-block">
-      <div className="rw-margin"><h3>{words.month(own[0]!.rule.createdAt)}</h3>{whole || index < months.length - 1 ? <p>{words.t("rulesWindow.count", { count: own.filter(entry => entry.rule.id !== removed?.rule.id).length })}</p> : null}</div>
+      <div className="rw-margin"><h3>{words.month(at(own[0]!))}</h3>{whole || index < months.length - 1 ? <p>{words.t("rulesWindow.count", { count: own.filter(entry => entry.rule.id !== removed?.rule.id).length })}</p> : null}</div>
       <div className="rw-rules">{own.map(entry => line(entry, true))}</div>
     </section>;
   });
+}
+
+/** A rule that left, in a list. A press opens its page, which can put it back. */
+function LeftLine({ entry: { rule, scope }, at, query }: { entry: PanelLocatedRule; at: string; query?: string }) {
+  const { words, go } = useScreen();
+  return <article data-left-rule={rule.id} className="rw-rule"><button type="button" onClick={() => go({ at: "rule", id: rule.id })} className={`rw-press ${FOCUS}`}>
+    <Face who={levelOf(scope).reader} size={18} />
+    <span className="rw-text"><span lang="en"><Found query={query}>{rule.rule}</Found></span></span>
+    <span className="rw-meta"><span className="rw-age">{words.t("rulesWindow.removed.on", { when: words.when(at) })}</span><span>{words.sentence(words.reason(rule))}</span></span>
+  </button></article>;
 }
 
 /** Rules under their role, a level at a time. */
@@ -148,7 +160,7 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   const screen = useScreen(), { words, rules, reading, since, phone, removed, go, forget } = screen, { t } = words, { numbers, scopes } = reading;
   const [typed, setTyped] = useState(""), query = useSettled(typed.trim());
   const [whose, setWhose] = useState<Reader | null>(null), [only, setOnly] = useState<State | null>(null), [order, setOrder] = useState<Order>("role");
-  const [whole, setWhole] = useState<string | null>(null), [seen, setSeen] = useState<ReadonlySet<string>>(new Set());
+  const [whole, setWhole] = useState<string | null>(null), [seen, setSeen] = useState<ReadonlySet<string>>(new Set()), [depths, setDepths] = useState<Readonly<Record<string, number>>>({});
   const { open, line } = useLines(query);
   const readers = leveled(scopes), chosen = readers.find(held => held.reader === whose);
   const total = scopes.reduce((sum, scope) => sum + scope.activeCount, 0);
@@ -157,32 +169,33 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   const flat = query ? order === "role" ? "oldest" : order : order === "role" ? null : order;
   const targets = chosen ? REACHES.flatMap(reach => reach !== "install" && chosen.scopes[reach] ? [chosen.scopes[reach].scope] : []) : [undefined];
 
-  /* By role: each level that is in view. The first page of most levels is all of it; only a longer one needs what stands out in it read apart. */
-  const standing = (which: State) => rulesKey({ list: "active", order: "newest", only: which });
-  const listOf = (scope: PanelScope) => scope.kind === "swarm" ? readKey("active", scope.scope) : rulesKey({ list: "active", order: "newest", scope: scope.scope });
+  /* By role: each level that is in view. The first page of most levels is all of it; only a longer one needs what stands out in it read apart.
+     Narrowed to a state, a level that has none of it is neither drawn nor read, and a longer one is read as far as it was scrolled. */
+  const standing = (scope: PanelScope, which: State) => rulesKey({ list: "active", order: "newest", only: which, scope: scope.scope });
+  const listOf = (scope: PanelScope) => only ? standing(scope, only) : scope.kind === "swarm" ? readKey("active", scope.scope) : rulesKey({ list: "active", order: "newest", scope: scope.scope });
+  const sizeOf = (scope: PanelScope) => only ? scope.week[COUNTED[only]] : scope.activeCount;
   const isWhole = (scope: PanelScope) => whole === scope.scope || !!chosen;
-  const shownLevels = (chosen ? [chosen] : readers).flatMap(held => REACHES.flatMap(reach => held.scopes[reach] ?? [])).filter(scope => scope.activeCount > 0)
+  const shownLevels = (chosen ? [chosen] : readers).flatMap(held => REACHES.flatMap(reach => held.scopes[reach] ?? [])).filter(scope => sizeOf(scope) > 0)
     /* The first level is in view when the list opens, so it is not waited for. */
     .filter((scope, index) => index === 0 || seen.has(scope.scope));
-  const all = (key: string) => rowsOf<PanelLocatedRule>(rules.lists, key), long = shownLevels.findIndex(scope => scope.kind !== "swarm" && all(listOf(scope)).more);
-  const apart = (["marked", "reworded"] as const).filter(which => numbers?.[which]).map(standing);
+  const all = (key: string) => rowsOf<PanelLocatedRule>(rules.lists, key);
+  const apart = (scope: PanelScope) => only || scope.kind === "swarm" || !all(listOf(scope)).more ? [] : (["marked", "reworded"] as const).filter(which => scope.week[COUNTED[which]]).map(which => standing(scope, which));
   /* A level is drawn once no row of it can move any more. */
-  const drawable = (scope: PanelScope) => { const own = all(listOf(scope)); return own.read && (!own.more || scope.kind === "swarm" || apart.every(key => rules.lists.has(key) || rules.failed.has(key))); };
-  const wantOf = (scope: PanelScope): RuleWant => ({ key: listOf(scope), pages: isWhole(scope) ? Infinity : 1 });
-  useWants(flat ? [] : only ? [{ key: standing(only), pages: Infinity }] : [
-    ...shownLevels.slice(0, long + 1).map(wantOf), ...(long < 0 ? [] : apart.map(key => ({ key, pages: 1 }))), ...shownLevels.slice(long + 1).map(wantOf),
-    ...shownLevels.filter(scope => couldBeFull(scope) && drawable(scope)).map((scope): RuleWant => ({ key: readKey("active", scope.scope), pages: 1 })),
+  const drawable = (scope: PanelScope) => { const own = all(listOf(scope)); return own.read && apart(scope).every(key => rules.lists.has(key) || rules.failed.has(key)); };
+  useWants(flat ? [] : [
+    ...shownLevels.flatMap((scope): RuleWant[] => [{ key: listOf(scope), pages: only ? depths[listOf(scope)] ?? 1 : isWhole(scope) ? Infinity : 1 }, ...apart(scope).map(key => ({ key, pages: 1 }))]),
+    ...shownLevels.filter(scope => !only && couldBeFull(scope) && drawable(scope)).map((scope): RuleWant => ({ key: readKey("active", scope.scope), pages: 1 })),
   ]);
   const dated = useDated(flat ? { list: "active", order: flat, ...(only ? { only } : {}), ...(query ? { search: query } : {}), scopes: targets } : null);
   const left = useDated(query ? { list: "removed", order: "left", search: query, scopes: targets } : null);
 
   const news = byNews(since);
   const rowsIn = (scope: PanelScope): PanelLocatedRule[] => {
-    /* A public rule comes with a release: it is never new here, reworded or doubtful. */
-    if (scope.kind === "swarm") return only ? [] : rowsOf<PanelLocatedRule["rule"]>(rules.lists, listOf(scope)).items.map(rule => ({ scope: scope.scope, rule }));
-    const found = new Map([...(only ? all(standing(only)) : all(listOf(scope))).items, ...(!only && all(listOf(scope)).more ? apart.flatMap(key => all(key).items) : [])]
-      .filter(entry => entry.scope === scope.scope).map(entry => [entry.rule.id, entry]));
-    return withRemoved([...found.values()], removed, entry => entry.scope === scope.scope && inState(entry, only, since)).sort(news.order);
+    if (scope.kind === "swarm") return rowsOf<PanelLocatedRule["rule"]>(rules.lists, listOf(scope)).items.map(rule => ({ scope: scope.scope, rule }));
+    const own = all(listOf(scope)), found = new Map([...own.items, ...apart(scope).flatMap(key => all(key).items)].map(entry => [entry.rule.id, entry]));
+    /* A narrowed level of many pages keeps the order it is read in, so no row moves as the next page comes. */
+    const read = only && (own.more || own.pages > 1), byAge = (a: PanelLocatedRule, b: PanelLocatedRule) => b.rule.createdAt.localeCompare(a.rule.createdAt) || b.rule.id.localeCompare(a.rule.id);
+    return withRemoved([...found.values()].filter(entry => inState(entry, only, since)), removed, entry => entry.scope === scope.scope && inState(entry, only, since)).sort(read ? byAge : news.order);
   };
   const size = (scope: PanelScope) => {
     const chars = rules.lists.get(readKey("active", scope.scope))?.chars ?? 0;
@@ -190,23 +203,24 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   };
   const level = (held: Leveled, reach: Reach): ReactNode => {
     const scope = held.scopes[reach], name = words.sentence(words.reachName(reach));
-    if (!scope || scope.activeCount === 0 && removed?.scope !== scope.scope) return only || reach === "install" ? null
+    if (!scope || sizeOf(scope) === 0 && removed?.scope !== scope.scope) return only || reach === "install" ? null
       : <div key={reach} className="rw-block"><div className="rw-margin"><p>{name}</p></div><p className="rw-none">{t("rulesWindow.level.none")}</p></div>;
-    const rows = rowsIn(scope), own = all(listOf(scope)), full = isWhole(scope), failed = rules.failed.has(only ? standing(only) : listOf(scope));
-    if (only && !rows.length) return null;
-    const count = only ? rows.filter(entry => entry.rule.id !== removed?.rule.id).length : scope.activeCount, foldable = !only && !chosen && scope.activeCount > FIRST[reach];
+    const rows = rowsIn(scope), own = all(listOf(scope)), full = isWhole(scope), failed = rules.failed.has(listOf(scope));
+    if (only && !rows.length && !sizeOf(scope)) return null;
+    const foldable = !only && !chosen && scope.activeCount > FIRST[reach];
     const shown = only || full ? rows : rows.filter((entry, index) => index < FIRST[reach] || entry.rule.id === open || entry.rule.id === removed?.rule.id);
-    const label = <>{name} <b data-rules-count="">{count}</b></>;
+    const label = <>{name} <b data-rules-count="">{sizeOf(scope)}</b></>;
     const plain = rows.filter(entry => !news.weight(entry.rule)), months = [...new Set([...plain].sort((a, b) => b.rule.createdAt.localeCompare(a.rule.createdAt)).map(entry => monthKey(entry.rule.createdAt)))];
     return <Seen key={scope.scope} scope={scope.scope} onSeen={at => setSeen(before => before.has(at) ? before : new Set([...before, at]))}>
       <div className="rw-margin">{foldable ? <button type="button" data-rules-whole={scope.scope} aria-expanded={whole === scope.scope} onClick={() => setWhole(whole === scope.scope ? null : scope.scope)} className={FOCUS}><span>{label}</span><ChevronDown aria-hidden /></button> : <p>{label}</p>}
         {size(scope)}{reach === "install" ? <p className="rw-shipped">{t("rulesWindow.public")}</p> : null}</div>
       <div className="rw-rules">
-        {full && rows.length > IN_PARTS ? <>{rows.filter(entry => news.weight(entry.rule)).map(entry => line(entry, false))}
+        {!only && full && rows.length > IN_PARTS ? <>{rows.filter(entry => news.weight(entry.rule)).map(entry => line(entry, false))}
           {months.map(month => { const part = plain.filter(entry => monthKey(entry.rule.createdAt) === month); return <section key={month} data-rules-month=""><h4>{words.sinceMonth(part[0]!.rule.createdAt, screen.acting)}</h4>{part.map(entry => line(entry, false))}</section>; })}</>
-          : only || drawable(scope) ? shown.map(entry => line(entry, false)) : null}
-        {failed ? <ReadFailed text={t("roleMemory.failed.level")} onRetry={() => rules.retry(only ? standing(only) : listOf(scope))} />
-          : !only && !drawable(scope) ? <p role="status" data-rules-wait="" className="rw-wait" aria-label={t("roleMemory.reading")}>{Array.from({ length: Math.min(scope.activeCount, FIRST[reach]) }, (_, index) => <span key={index} />)}</p>
+          : drawable(scope) ? shown.map(entry => line(entry, false)) : null}
+        {failed ? <ReadFailed text={t("roleMemory.failed.level")} onRetry={() => rules.retry(listOf(scope))} />
+          : !drawable(scope) ? <p role="status" data-rules-wait="" className="rw-wait" aria-label={t("roleMemory.reading")}>{Array.from({ length: Math.min(sizeOf(scope), FIRST[reach]) }, (_, index) => <span key={index} />)}</p>
+          : only && own.more ? <RowsEnd pages={own.pages} onSeen={() => setDepths(before => ({ ...before, [listOf(scope)]: own.pages + 1 }))} />
           : full && own.more ? <RowsEnd pages={own.pages} /> : null}
       </div>
     </Seen>;
@@ -224,9 +238,9 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   const orders: (readonly [Order, string])[] = [...(query ? [] : [["role", t("rulesWindow.order.role")] as const]), ["oldest", t("rulesWindow.order.oldest")], ["newest", t("rulesWindow.order.newest")]];
 
   /* For one role its own changes are counted. What was removed is told for the whole project, on a page that names no role, so it is offered only beside the whole list. */
-  const own = (which: keyof LevelNumbers, held: Leveled | null | undefined = chosen) => !numbers ? 0 : !held ? numbers[which] : REACHES.reduce((sum, reach) => sum + (numbers.levels[held.scopes[reach]?.scope ?? ""]?.[which] ?? 0), 0);
+  const own = (which: keyof LevelNumbers, held: Leveled | null | undefined = chosen) => !numbers ? 0 : !held ? numbers[which] : REACHES.reduce((sum, reach) => sum + (held.scopes[reach]?.week[which] ?? 0), 0);
   /* A state the next role has none of is let go, so choosing a role never opens an empty list. */
-  const choose = (value: Reader | null) => { forget(); setWhose(value); if (only && !own(only === "new" ? "added" : only, readers.find(held => held.reader === value) ?? null)) setOnly(null); };
+  const choose = (value: Reader | null) => { forget(); setWhose(value); if (only && !own(COUNTED[only], readers.find(held => held.reader === value) ?? null)) setOnly(null); };
   const week = numbers ? [chip("new", own("added"), "new"), chip("reworded", own("reworded"), "reworded"), numbers.removed && !chosen ? <button key="removed" type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button> : null].filter(Boolean) : [];
 
   const body = () => {
@@ -236,26 +250,20 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
       const found = (rows: typeof dated) => `${rows.matches}${rows.counted ? "" : "+"}`;
       return <>
         {query ? <p role="status" className="rw-found" data-rules-found="">{quiet ? t("rulesWindow.found.none", { query }) : dated.items.length || dated.done ? t("rulesWindow.found", { inUse: found(dated), removed: found(left) }) : t("roleMemory.reading")}</p> : null}
-        <Months entries={items} whole={dated.done} line={line} />
+        <Months entries={items} at={entry => entry.rule.createdAt} whole={dated.done} line={line} />
         {!query && dated.done && !items.length ? <p className="rw-empty">{t(total ? "rulesWindow.nothing" : "rulesWindow.empty")}</p> : null}
         {dated.end}
         {query && (gone.length || left.end && dated.done) ? <section className="rw-block" data-rules-removed="">
           <div className="rw-margin"><h3>{t("rulesWindow.removed.before")}</h3></div>
-          <div className="rw-rules">{gone.map(({ rule, scope }) => <article key={rule.id} data-left-rule={rule.id} className="rw-rule"><button type="button" onClick={() => go({ at: "rule", id: rule.id })} className={`rw-press ${FOCUS}`}>
-            <Face who={levelOf(scope).reader} size={18} />
-            <span className="rw-text"><span lang="en"><Found query={query}>{rule.rule}</Found></span></span>
-            <span className="rw-meta"><span className="rw-age">{t("rulesWindow.removed.on", { when: words.when(left.at({ scope, rule })) })}</span><span>{words.sentence(words.reason(rule))}</span></span>
-          </button></article>)}{dated.done ? left.end : null}</div>
+          <div className="rw-rules">{gone.map(entry => <LeftLine key={entry.rule.id} entry={entry} at={left.at(entry)} query={query} />)}{dated.done ? left.end : null}</div>
         </section> : null}
       </>;
     }
     if (!total && !removed) return <p className="rw-empty" data-rules-empty="">{t("rulesWindow.empty")}</p>;
     const levels = (chosen ? [chosen] : readers).filter(held => held.reader === EVERYONE || held === chosen || holds(held) || REACHES.some(reach => held.scopes[reach]?.scope === removed?.scope));
-    const narrowed = only ? all(standing(only)) : null;
     return <>
       <ByRole levels={levels} screen={screen}>{level}</ByRole>
-      {narrowed && (narrowed.more || !narrowed.read) ? <RowsEnd pages={narrowed.pages} failed={rules.failed.has(standing(only!)) ? t("roleMemory.failed.level") : null} onRetry={() => rules.retry(standing(only!))} />
-        : narrowed && !withRemoved(narrowed.items, removed, entry => inState(entry, only, since)).some(entry => !chosen || levelOf(entry.scope).reader === whose) ? <p className="rw-empty">{t("rulesWindow.nothing")}</p> : null}
+      {only && !own(COUNTED[only]) && !(removed && inState(removed, only, since)) ? <p className="rw-empty">{t("rulesWindow.nothing")}</p> : null}
       {chosen && whose !== EVERYONE && !only ? <div className="rw-block"><div className="rw-margin" /><div className="rw-also"><LinkLine id="also-everyone" onOpen={() => setWhose(EVERYONE)} value={readers[0]!.counts.here + readers[0]!.counts.everywhere}>{t("rulesWindow.also", { role: words.readerName(whose!) })}</LinkLine></div></div> : null}
     </>;
   };
@@ -275,6 +283,16 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
     </Scroller>
     {phone ? null : foot}
   </Page>;
+}
+
+/** Every rule that left, the latest first, also those that left before the feed began to keep what happened. */
+export function RemovedPage({ to, onBack }: { to: string; onBack: () => void }) {
+  const { words: { t }, reading } = useScreen(), left = useDated({ list: "removed", order: "left", scopes: [undefined] }), count = reading.numbers?.removedInAll ?? 0;
+  return <Page name="removed"><Scroller name="removed" className="rw-list rw-fill">
+    <div className="rw-topic"><Back to={to} onBack={onBack} /><h3>{count ? t("rulesWindow.feed.goneInAll", { count }) : t("rulesWindow.feed.noneGone")}</h3></div>
+    <Months entries={left.items.sort(left.order)} at={left.at} whole={left.done} line={entry => <LeftLine key={entry.rule.id} entry={entry} at={left.at(entry)} />} />
+    {left.end}
+  </Scroller></Page>;
 }
 
 /** The rules behind one topic of the description, under their roles. */

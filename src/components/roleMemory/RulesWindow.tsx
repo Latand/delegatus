@@ -16,7 +16,7 @@ import { useProjectRules } from "./projectRules";
 import { ProfilePages, StopSyncingQuestion, type ProfilePage } from "./ProfilePages";
 import { RulePage } from "./RuleDetails";
 import { RuleFeed } from "./RuleFeed";
-import { RuleList, TopicPage } from "./RuleList";
+import { RemovedPage, RuleList, TopicPage } from "./RuleList";
 import { PageShown, ReadFailed, RulesScreenContext, Status, type RulesPage, type RulesScreen, type RuleSync } from "./ruleParts";
 import { RulesAbout } from "./RulesAbout";
 import { ruleWords } from "./ruleWords";
@@ -71,11 +71,13 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
     restore: entry => { const held = removed; setRemoved(null); void act({ action: "restore", id: entry.rule.id, ...entry }).then(saved => { if (!saved && held) setRemoved(held); }); },
     revert: (version, entry) => void act({ action: "revert", id: version.id, version, ...entry }),
   };
-  const title = (page: RulesPage) => page.at === "topic" ? page.title : t(({ rules: "profilePage.rules", feed: "rulesWindow.feed", rule: "rulesWindow.rule", about: "rulesWindow.about" } as const)[page.at]);
+  const shownName = projectDisplayName(project, projectNames[project] ?? projectNames[reading?.project ?? project]);
+  const title = (page: RulesPage) => page.at === "topic" ? page.title : t(({ rules: "profilePage.rules", feed: "rulesWindow.feed", removed: "rulesWindow.gone.page", rule: "rulesWindow.rule", about: "rulesWindow.about" } as const)[page.at]);
   const draw = (page: RulesPage, index: number) => {
     const way = { to: index ? title(trail[index - 1]!) : "", onBack: back };
     if (page.at === "rules") return <RuleList profile={local} onProfile={() => { leave(); local.forget(); setProfileTrail(["panel"]); }} />;
     if (page.at === "feed") return <RuleFeed start={page.kind} {...way} />;
+    if (page.at === "removed") return <RemovedPage {...way} />;
     if (page.at === "about") return <RulesAbout project={project} revision={revision} {...way} />;
     return page.at === "topic" ? <TopicPage topic={page} {...way} /> : <RulePage id={page.id} {...way} />;
   };
@@ -85,7 +87,8 @@ export function RulesWindow({ project, focusRule, projectNames = {}, onClose }: 
         className="rw" onClickCapture={event => { pressed.current = (event.target as Element).closest("button"); /* not every browser focuses what was clicked */ }} onClick={event => event.stopPropagation()}>
         <header className="rw-head">
           <div className="rw-heading"><h2 id="rules-window-title">{t("roleMemory.row")}</h2>
-            <p data-rules-total="">{[projectDisplayName(project, projectNames[project] ?? projectNames[reading?.project ?? project]), ...(total ? [t(acting ? "rulesWindow.inUse" : "rulesWindow.idle", { count: total })] : [])].join(" · ")}</p></div>
+            {/* A long name gives way to the count, which says whether the rules act. */}
+            <p data-rules-total=""><span className="truncate" title={shownName}>{shownName}</span>{total ? <span className="rw-total">{` · ${t(acting ? "rulesWindow.inUse" : "rulesWindow.idle", { count: total })}`}</span> : null}</p></div>
           <button type="button" data-rules-window-close="" aria-label={t("roleMemory.window.close")} onClick={onClose} className={`rw-close ${FOCUS}`}><X aria-hidden /></button>
         </header>
         {reading ? <RulesScreenContext value={{ ...screen, reading }}>

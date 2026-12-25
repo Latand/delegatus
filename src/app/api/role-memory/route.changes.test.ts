@@ -5,17 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { applyCuration, revertCuratorPass } from "@/lib/memory/curation/apply";
+import { readCuration } from "@/lib/memory/curation/read";
 import { claimPass, curationCollection, patchPass, type CuratorPass } from "@/lib/memory/curation/store";
 import type { PanelChange, PanelChangeEntry, PanelRun } from "@/lib/memory/ruleChanges";
-import { CHANGE_ROWS } from "@/lib/memory/ruleChanges";
-import { RULE_LIST_ROWS, type PanelRuleList } from "@/lib/memory/rulePanelLists";
-import type { PanelLocatedRule, PanelPage, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
+import { CHANGE_ROWS, changesPage, runPage } from "@/lib/memory/ruleChanges";
+import { projectFamilies } from "@/lib/memory/ruleMarks";
+import { levelNumbersReader, panelNumbers, RULE_LIST_ROWS, ruleListPage, type PanelContext, type PanelRuleList } from "@/lib/memory/rulePanelLists";
+import type { PanelCursor, PanelLocatedRule, PanelPage, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import { deleteRule, leaveLessons, recordLessonRequest, restoreRule, revertRule, roleMemoryCollection } from "@/lib/memory/roleStore";
 import type { RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "@/lib/memory/roleTypes";
-import { ruleUsageCounts } from "@/lib/memory/roleViewSource";
+import { ruleFactsDatabase, ruleUsageCounts } from "@/lib/memory/roleViewSource";
 import { persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projects/aliases";
 import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
-import { GET } from "./route";
+import { GET, POST } from "./route";
 
 /* The learned rules window over a whole project: the list by date with search,
    the feed of changes, one curator run, and the numbers above them. */
@@ -55,12 +57,15 @@ function put(...rows: (RoleMemoryRule | RoleMemoryScopeRow | Record<string, unkn
 const report = (n: number, extra: Record<string, unknown>) => ({ kind: "request", project: PROJECT, roleId: "builder", pipelineId: `lane-${n}`, stageId: "build", attempt: 1,
   conversationId: "conversation_fixture", at: ago(3), ruleIds: [], none: "Nothing new.", ...extra });
 
+const post = (body: unknown, headers: Record<string, string> = {}) =>
+  POST(new NextRequest("http://localhost/api/role-memory", { method: "POST", headers: { host: "localhost", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) }));
+/** A search comes as a POST, as the window sends it; everything else is in the URL. */
 const get = (panel: string, params: Record<string, string> = {}, project = PROJECT) =>
-  GET(new NextRequest(`http://localhost/api/role-memory?${new URLSearchParams({ project, panel, ...params })}`, { headers: { host: "localhost" } }));
+  "q" in params ? post({ project, panel, ...params }) : GET(new NextRequest(`http://localhost/api/role-memory?${new URLSearchParams({ project, panel, ...params })}`, { headers: { host: "localhost" } }));
 async function read<T>(panel: string, params: Record<string, string> = {}, project = PROJECT) {
-  const response = await get(panel, params, project);
-  expect(response.status).toBe(200);
-  return await response.json() as T;
+  const response = await get(panel, params, project), body: unknown = await response.json();
+  expect([response.status, response.status === 200 ? null : body]).toEqual([200, null]);
+  return body as T;
 }
 async function all<T>(panel: string, params: Record<string, string> = {}, project = PROJECT, limit = 60) {
   const items: T[] = [], sizes: number[] = [];
@@ -73,7 +78,7 @@ async function all<T>(panel: string, params: Record<string, string> = {}, projec
   throw new Error("the pages did not end");
 }
 const ids = (page: { items: PanelLocatedRule[] }) => page.items.map(item => item.rule.id);
-const told = (items: PanelChangeEntry[]) => items.map(item => item.kind === "run" ? `run ${item.run.id}` : `${item.change.did} ${item.change.id} ${item.change.by}`);
+const told = (items: PanelChangeEntry[]) => items.map(item => item.kind === "run" ? `run ${item.run.id}` : item.kind === "broken" ? `broken ${item.pass.id}` : `${item.change.did} ${item.change.id} ${item.change.by}`);
 
 test("the rules of all levels come by creation date in bounded pages, whole or narrowed to a level and a week", async () => {
   const active = Array.from({ length: 70 }, (_, index) => rule(index + 1, { scope: index % 3 ? SCOPE : OTHER, createdAt: ago(40 - Math.floor(index / 2)) }));
@@ -136,7 +141,7 @@ test("a rule says how often it was applied and misled and when, and the first pa
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "project", project: PROJECT, current: null, lastClaimAt: ago(0, -60_000), lastAt: null, passes: [] }));
   const overview = await read<RoleMemoryPanelView>("overview");
   expect(overview.numbers).toMatchObject({ added: 1, reworded: 0, removed: 1, removedInAll: 2, marked: 2 });
-  expect(overview.numbers!.levels).toEqual({ [SCOPE]: { added: 1, reworded: 0, marked: 2 } });
+  expect(overview.scopes.find(scope => scope.scope === SCOPE)).toMatchObject({ leftCount: 3, week: { added: 1, reworded: 0, marked: 2 } });
   expect(Date.parse(overview.numbers!.since)).toBeGreaterThanOrEqual(START - 7 * DAY);
   expect(overview.curation).toMatchObject({ running: false, nextAt: new Date(START - 60_000 + 6 * 60 * 60_000).toISOString() });
   const [first, second] = (await read<PanelRuleList>("rules")).items.map(item => item.rule);
@@ -229,10 +234,13 @@ test("the feed pages through ties, an entry longer than a page and both names of
 
 test("one feed read looks at a bounded number of entries and hands back where it stopped", async () => {
   const quiet = CHANGE_ROWS + 100;
-  put(rule(1), rule(2), level(SCOPE, [id(1), id(2)], [entry(1, ago(9), { added: [id(1)] }), ...Array.from({ length: quiet }, (_, index) => entry(index + 2, ago(8, index), { archived: [id(2)] }))]));
-  const first = await read<PanelPage<PanelChangeEntry>>("changes", { only: "added" });
+  put(rule(1), rule(2, { scope: FOREIGN_SCOPE }), level(SCOPE, [id(1)], [entry(1, ago(9), { added: [id(1)] }), ...Array.from({ length: quiet }, (_, index) => entry(index + 2, ago(8, index), { archived: [id(2)] }))]));
+  const first = await read<PanelPage<PanelChangeEntry>>("changes");
   expect([first.items, typeof first.next]).toEqual([[], "string"]);
-  expect(told((await all<PanelChangeEntry>("changes", { only: "added" })).items)).toEqual([`added ${id(1)} agent`]);
+  expect(told((await all<PanelChangeEntry>("changes")).items)).toEqual([`added ${id(1)} agent`]);
+  // A filter reads its own rows alone, however much else happened.
+  const added = await read<PanelPage<PanelChangeEntry>>("changes", { only: "added" });
+  expect([told(added.items), added.next]).toEqual([[`added ${id(1)} agent`], null]);
 });
 
 test("nothing of another project shows: neither its rules, levels nor runs, wherever they are linked", async () => {
@@ -268,13 +276,13 @@ test("rows written before the narrow tables existed give the same answers as row
     level(SCOPE, [id(1), id(2)], [entry(1, ago(20), { added: [id(1)] }), entry(2, ago(4), { rewritten: [{ id: id(2), version: id(3) }] }), entry(3, ago(2), { by: "operator", archived: [id(4)] })]),
     report(1, { applied: [id(1)], misled: [id(2)] }));
   roleMemoryCollection()!.boundedPatch(2, tx => { const held = tx.get(`s:${SCOPE}`) as RoleMemoryScopeRow; tx.put({ ...held, history: [...held.history, entry(4, ago(1), { added: [id(2)] })] }); });
-  const tables = ["role_memory_rule_facts", "role_memory_rule_usage", "role_memory_rule_changes", "role_memory_rule_levels", "role_memory_rule_counts"];
+  const tables = ["role_memory_rule_facts", "role_memory_rule_usage", "role_memory_rule_changes", "role_memory_rule_levels", "role_memory_rule_counts", "role_memory_rule_entries", "role_memory_rule_runs"];
   const file = path.join(root, "state.sqlite");
   closeStateWriterConnections();
   using peer = new Database(file);
-  const dump = () => tables.map(table => peer.query(`SELECT * FROM ${table} ORDER BY 1, 2`).all());
+  const dump = () => tables.map(table => peer.query(`SELECT * FROM ${table} ORDER BY 1, 2`).all().map(row => JSON.stringify(row)).sort().map(row => JSON.parse(row) as unknown));
   const written = dump();
-  expect(written.map(rows => rows.length)).toEqual([3, 2, 4, 1, 2]);
+  expect(written.map(rows => rows.length)).toEqual([3, 2, 4, 1, 4, 4, 0]);
   for (const { name, type } of peer.query<{ name: string; type: string }, []>("SELECT name, type FROM sqlite_master WHERE name GLOB 'role_memory_rule_*' AND type <> 'table' AND sql IS NOT NULL").all()) peer.exec(`DROP ${type} ${name}`);
   for (const table of tables) peer.exec(`DROP TABLE ${table}`);
   initializeStateCollections(file, []);
@@ -282,5 +290,216 @@ test("rows written before the narrow tables existed give the same answers as row
   peer.query("DELETE FROM state_rows WHERE collection='role_memory' AND row_key IN (?, 'q:lane-1:build:1')").run(`r:${id(1)}`);
   const kept = dump();
   expect([kept[0]!.length, kept[1]!.length]).toEqual([2, 0]);
-  expect(kept[4]).toEqual([{ scope: SCOPE, gone: 0, count: 1 }, { scope: SCOPE, gone: 1, count: 1 }]);
+  const family = `role:${PROJECT}:`;
+  expect(kept[4]).toEqual(["", SCOPE].flatMap(scope => [0, 1].map(gone => ({ family, scope, gone, count: 1 }))));
+});
+
+const runOf = (item: PanelChangeEntry | undefined) => { if (item?.kind !== "run") throw new Error("expected a run"); return item.run; };
+const changeOf = (item: PanelChangeEntry | undefined) => { if (item?.kind !== "change") throw new Error("expected a change"); return item.change; };
+const held = (scope: string) => roleMemoryCollection()!.get(`s:${scope}`) as RoleMemoryScopeRow;
+/** One curator run at a time of its own, with the reads a real one makes. */
+async function curate(days: number, order: string[], edits: Partial<Parameters<typeof applyCuration>[1]>, readFirst = false) {
+  const run = claimPass({ project: PROJECT, repoDir: root, now: START - days * DAY })!;
+  if (readFirst) await readCuration(run, SCOPE, undefined, START - days * DAY + 1);
+  applyCuration(run, { scopes: [{ scope: SCOPE, revision: held(SCOPE).revision, order }], ...edits }, ago(days, 2));
+  patchPass(run.id, { state: "succeeded", endedAt: ago(days, 3) });
+  return run.id;
+}
+
+test("the words of a search never stand in a URL, and a refused search says nothing of them", async () => {
+  const phrase = "ordinary phrase", foreign = { origin: "https://elsewhere.example", "sec-fetch-site": "cross-site" };
+  put(rule(1, { rule: "Keep the ordinary phrase in one place." }), rule(2, { state: "archived", reason: "deleted", why: "The ordinary phrase had moved." }), level(SCOPE, [id(1)]));
+  const url = await GET(new NextRequest(`http://localhost/api/role-memory?${new URLSearchParams({ project: PROJECT, panel: "rules", q: phrase })}`, { headers: { host: "localhost" } }));
+  expect([url.status, await url.text()]).toEqual([400, "{}"]);
+  for (const [list, found] of [["active", id(1)], ["removed", id(2)]] as const) expect(ids(await read<PanelRuleList>("rules", { list, q: phrase }))).toEqual([found]);
+  const search = { project: PROJECT, panel: "rules", q: phrase };
+  for (const response of [await post({ ...search, list: "all" }), await post({ ...search, panel: "changes" }), await post({ ...search, extra: "field" }), await post({ ...search, q: [phrase] }),
+    await post({ ...search, cursor: "A".repeat(9000) }), await post(`{"panel":"rules","q":"${phrase}`), await post(search, foreign)]) {
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(await response.text()).not.toContain("ordinary");
+  }
+});
+
+test("a rule removed and put back keeps the words each line was about, whatever it says now", async () => {
+  const words = ["Read the first words of the record.", "Read the second words of the record.", "Read the third words of the record."];
+  put(rule(1, { rule: words[0] }), level(SCOPE, [id(1)], [entry(1, ago(30, 1), { added: [id(1)] })]));
+  deleteRule(id(1), ago(6)); restoreRule(id(1), ago(5));
+  put({ ...(roleMemoryCollection()!.get(`r:${id(1)}`) as RoleMemoryRule), keptByOperatorAt: undefined } as RoleMemoryRule);
+  await curate(4, [id(1)], { rewrite: [{ id: id(1), rule: words[1]!, note: "The first reason." }] });
+  await curate(3, [id(1)], { rewrite: [{ id: id(1), rule: words[2]!, note: "The second reason." }] });
+  const { items } = await all<PanelChangeEntry>("changes");
+  expect(items.map(item => item.kind)).toEqual(["run", "run", "change", "change", "change"]);
+  // Each run keeps its own reason, in the sample and among all its rules.
+  for (const [index, note, before, after] of [[0, "The second reason.", 1, 2], [1, "The first reason.", 0, 1]] as const) {
+    const expected = { id: id(1), note, rule: words[after], before: { rule: words[before] }, state: "active" };
+    expect(runOf(items[index]).groups.reworded!.items[0]).toMatchObject(expected);
+    expect((await read<PanelPage<PanelChange>>("run", { target: runOf(items[index]).id, only: "reworded" })).items[0]).toMatchObject(expected);
+  }
+  expect(items.slice(2).map(item => { const { did, rule, state } = changeOf(item); return [did, rule, state]; })).toEqual([["restored", words[0], "active"], ["removed", words[0], "active"], ["added", words[0], "active"]]);
+  deleteRule(id(1), ago(1));
+  const later = (await all<PanelChangeEntry>("changes")).items;
+  expect([changeOf(later[0]).rule, changeOf(later[4]).rule, changeOf(later[4]).state]).toEqual([words[2], words[0], "archived"]);
+});
+
+test("a run that only kept marked rules or changed their order is one entry an undo takes back; one that changed nothing is quiet", async () => {
+  put(rule(1), rule(2), level(SCOPE, [id(1), id(2)]), report(1, { misled: [id(1)], usageAt: ago(6) }));
+  const marked = async () => ids(await read<PanelRuleList>("rules", { only: "marked" }));
+  // The curator names the best rule first; the level keeps it last.
+  const quiet = await curate(5, [id(2), id(1)], {});
+  const keeping = await curate(4, [id(2), id(1)], { keep: [{ id: id(1), note: "The report misread the rule." }] }, true);
+  const turning = await curate(3, [id(1), id(2)], {});
+  expect(await marked()).toEqual([]);
+  const { items } = await all<PanelChangeEntry>("changes");
+  expect(told(items)).toEqual([`run ${turning}`, `run ${keeping}`]);
+  expect(runOf(items[0])).toMatchObject({ reordered: true, groups: {} });
+  expect(runOf(items[1]).groups).toMatchObject({ kept: { count: 1, items: [{ did: "kept", id: id(1), note: "The report misread the rule." }] } });
+  const passes = (await read<RoleMemoryPanelView>("overview")).curation.passes;
+  expect(passes.map(pass => [pass.id, pass.told ?? false])).toEqual([[turning, true], [keeping, true], [quiet, false]]);
+  await revertCuratorPass(turning, ago(2));
+  expect(held(SCOPE).active).toEqual([id(1), id(2)]);
+  await revertCuratorPass(keeping, ago(1));
+  expect(await marked()).toEqual([id(1)]);
+  expect((await all<PanelChangeEntry>("changes")).items.map(item => item.kind === "run" && typeof item.run.revertedAt)).toEqual(["string", "string"]);
+});
+
+test("a run of any length gives every rule once, with true totals", async () => {
+  const count = 1100, run = passId(5), rows = Array.from({ length: count }, (_, index) => rule(index + 1, { curatedAt: ago(2) }));
+  const versions = rows.slice(0, 40).map((row, index) => rule(5000 + index, { versionOf: row.id, state: "archived", reason: "rewritten", changedAt: ago(2) }));
+  for (const [index, version] of versions.entries()) rows[index]!.versions = [version.id];
+  put(...rows, ...versions, level(SCOPE, rows.map(row => row.id), [
+    // One entry for each rule, in one instant, then forty of them once more in a later call.
+    ...rows.map((row, index) => entry(index + 1, ago(2), { by: "curator", pass: run, created: [row.id] })),
+    ...versions.map((version, index) => entry(count + index + 1, ago(2, 5), { by: "curator", pass: run, rewritten: [{ id: version.versionOf!, version: version.id }] })),
+    entry(2000, ago(2, 6), { by: "curator", pass: run, created: [rows[0]!.id] })]));
+  curationCollection(true)!.boundedPatch(1, tx => { tx.put(pass(5)); });
+  const drawn = runOf((await read<PanelPage<PanelChangeEntry>>("changes")).items[0]);
+  expect(Object.fromEntries(Object.entries(drawn.groups).map(([did, group]) => [did, group.count]))).toEqual({ added: count, reworded: 40 });
+  const first = await read<PanelPage<PanelChange> & { count: number }>("run", { target: run });
+  expect(first.count).toBe(count + 40);
+  const whole = (await all<PanelChange>("run", { target: run })).items;
+  expect([whole.length, new Set(whole.map(item => `${item.did} ${item.id}`)).size]).toEqual([count + 40, count + 40]);
+  const reworded = await all<PanelChange>("run", { target: run, only: "reworded" });
+  expect(new Set(reworded.items.map(item => item.id))).toEqual(new Set(versions.map(row => row.versionOf!)));
+  expect((await get("run", { target: run, only: "all" })).status).toBe(400);
+});
+
+test("runs that broke off are read a page at a time and the oldest of them is still reached", async () => {
+  put(rule(1), level(SCOPE, [id(1)], [entry(1, ago(29), { added: [id(1)] })]));
+  const count = 700;
+  for (let start = 0; start < count; start += 100) curationCollection(true)!.boundedPatch(200, tx => {
+    for (let n = start; n < start + 100; n++) tx.put(pass(n + 1, { state: n % 2 ? "failed" : "partial", claimedAt: ago(20, n), endedAt: ago(20, n), failure: "The run stopped." }));
+  });
+  const first = await read<PanelPage<PanelChangeEntry>>("changes");
+  expect([first.items.length, first.items[0]!.kind, typeof first.next]).toEqual([30, "broken", "string"]);
+  const { items } = await all<PanelChangeEntry>("changes");
+  expect(told(items)).toEqual([...Array.from({ length: count }, (_, index) => `broken ${passId(count - index)}`), `added ${id(1)} agent`]);
+});
+
+test("rules that left before changes were kept are browsed without a question and come back", async () => {
+  const old = Array.from({ length: 70 }, (_, index) => rule(index + 1, { state: "archived", reason: "deleted", changedAt: ago(20, Math.floor(index / 3)) }));
+  put(...old, level(SCOPE, []));
+  expect((await all("changes")).items).toEqual([]);
+  const { items, sizes } = await all<PanelLocatedRule>("rules", { list: "removed", order: "left" });
+  expect([items.length, new Set(items.map(item => item.rule.id)).size, Math.max(...sizes)]).toEqual([70, 70, 32]);
+  expect(items[0]!.rule.id).toBe(id(70));
+  restoreRule(id(1));
+  expect(ids(await read<PanelRuleList>("rules"))).toEqual([id(1)]);
+});
+
+test("a rule was reworded when its present words came, for its row and for every count alike", async () => {
+  const at = (n: number) => ago(5, n);
+  put(rule(1, { source: { roleId: "builder" } as RoleMemoryRule["source"] }), rule(2), rule(3), rule(4, { revisedBy: { by: "curator", at: ago(1) }, curatedAt: ago(1), changedAt: ago(1) }), level(SCOPE, [1, 2, 3, 4].map(id)), level(OTHER, []));
+  const run = claimPass({ project: PROJECT, repoDir: root, now: START - 5 * DAY })!;
+  applyCuration(run, { scopes: [{ scope: SCOPE, revision: held(SCOPE).revision, order: [id(4), id(3), id(1)] }, { scope: OTHER, revision: held(OTHER).revision, order: [id(2)] }],
+    rewrite: [{ id: id(1), rule: "Read the first record and its date before changing it.", note: "Clearer." }], move: [{ id: id(2), to: OTHER, note: "It is for the other role." }] }, at(1));
+  patchPass(run.id, { state: "succeeded", endedAt: at(2) });
+  const reworded = async () => {
+    const overview = await read<RoleMemoryPanelView>("overview"), rules = (await read<PanelRuleList>("rules")).items;
+    return { count: overview.numbers!.reworded, levels: overview.scopes.reduce((sum, scope) => sum + scope.week.reworded, 0),
+      listed: ids(await read<PanelRuleList>("rules", { only: "reworded" })), dated: rules.filter(item => item.rule.worded).map(item => [item.rule.id, item.rule.worded]) };
+  };
+  expect(await reworded()).toEqual({ count: 1, levels: 1, listed: [id(1)], dated: [[id(1), { at: at(1), by: "curator" }]] });
+  // An undo that brings only the order back rewords nothing; one that brings words back does, that day.
+  const turn = await curate(4, [id(3), id(4), id(1)], {});
+  await revertCuratorPass(turn, ago(3));
+  expect((await reworded()).dated).toEqual([[id(1), { at: at(1), by: "curator" }]]);
+});
+
+test("a report on a rule moves its level's number, so a held list knows that it is old", async () => {
+  put(rule(1), rule(2, { scope: OTHER }), level(SCOPE, [id(1)]), level(OTHER, [id(2)]));
+  const used = async () => { const { scopes } = await read<RoleMemoryPanelView>("overview"); return [SCOPE, OTHER].map(scope => scopes.find(row => row.scope === scope)!.used); };
+  const before = await used();
+  put(report(1, { applied: [id(1)], usageAt: ago(1) }));
+  const after = await used();
+  expect([after[0]! > before[0]!, after[1] === before[1]]).toEqual([true, true]);
+  put(report(2, { misled: [id(1)], usageAt: ago(1, 1) })); // The rule was not marked, then is; a second report leaves the count of marks alone.
+  const marked = await used();
+  put(report(3, { misled: [id(1)], usageAt: ago(1, 2) }));
+  expect((await used())[0]).toBeGreaterThan(marked[0]!);
+});
+
+/* What the reads ask the store for, statement by statement. */
+function watched() {
+  const statements = new Set<string>(), db = ruleFactsDatabase();
+  let rows = 0;
+  const spy = new Proxy(db, { get: (target, name) => name !== "query" ? Reflect.get(target, name) : (sql: string) => {
+    statements.add(sql);
+    const query = target.query(sql);
+    return { all: (...bound: string[]) => { const found = query.all(...bound); rows += found.length; return found; }, get: (...bound: string[]) => { const found = query.get(...bound); if (found) rows++; return found; } };
+  } }) as Database;
+  const context = (): PanelContext => ({ db: spy, family: [PROJECT], families: projectFamilies([PROJECT]), now: START, pageBytes: 512 * 1024, scope: raw => raw.startsWith(`${"role:"}${FOREIGN}`) ? null : raw,
+    rule: rule => ({ scope: SCOPE, rule: { id: rule } }) as PanelLocatedRule, pass: () => null });
+  const cursor = (from: string | null): PanelCursor => {
+    const decoded = from === null ? null : JSON.parse(from) as [string, string];
+    return { pair: () => decoded, next: (value: unknown) => JSON.stringify(value) } as PanelCursor;
+  };
+  const plans = () => [...statements].flatMap(sql => db.query<{ detail: string }, (string | null)[]>(`EXPLAIN QUERY PLAN ${sql}`).all(...Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => null)).map(row => row.detail));
+  return { context, cursor, plans, count: (work: () => void) => { const before = rows; work(); return rows - before; } };
+}
+
+test("the numbers of a project cost the same however many other projects and roles the store holds", () => {
+  const ranks = Array.from({ length: 12 }, (_, index) => `role:${PROJECT}:rank-${index}`);
+  const fill = (scope: string, from: number) => put(...Array.from({ length: 20 }, (_, index) => rule(from + index, { scope, createdAt: ago(index % 9), hints: index ? [] : ["email_address"] })), level(scope, Array.from({ length: 20 }, (_, index) => id(from + index))));
+  fill(SCOPE, 1);
+  const { context, cursor, plans, count } = watched();
+  let numbers = panelNumbers(context());
+  const overview = () => { numbers = panelNumbers(context()); levelNumbersReader(context())([SCOPE]); };
+  const alone = count(overview);
+  expect(numbers).toMatchObject({ active: 20, numbers: { marked: 1, removed: 0 } });
+  for (let n = 0; n < 40; n++) fill(`role:other-${n}:builder`, 1000 + n * 20);
+  for (const [n, scope] of ranks.entries()) fill(scope, 5000 + n * 20);
+  // Neither the roles of this project nor the other projects add a row to read.
+  expect(count(overview)).toBe(alone);
+  expect(numbers.active).toBe(260);
+  ruleListPage(context(), { list: "active", order: "oldest" }, cursor(null)); ruleListPage(context(), { list: "active", order: "newest", only: "marked", scope: SCOPE }, cursor(JSON.stringify([ago(1), id(1)])));
+  ruleListPage(context(), { list: "removed", order: "left" }, cursor(JSON.stringify([ago(1), id(1)]))); ruleListPage(context(), { list: "active", order: "oldest", only: "new" }, cursor(null));
+  for (const only of [undefined, "added", "removed"] as const) changesPage(context(), only, cursor(JSON.stringify([ago(1), "c"])));
+  runPage(context(), passId(1), undefined, cursor(null));
+  // Every one of them walks an index range; none passes over a table.
+  const read = plans();
+  expect(read.length).toBeGreaterThan(20);
+  expect(read.filter(step => /^SCAN (?!\(|value|wanted|range|json|left|level|\d+ CONSTANT)/u.test(step))).toEqual([]);
+});
+
+test("a list counts every row it takes, those it reads ahead among them, and still gives each match once", () => {
+  const levels = Array.from({ length: 24 }, (_, index) => index ? `role:${PROJECT}:rank-${index}` : SCOPE), each = 160;
+  /* Every second instant is shared by rules of all levels, and one rule in a hundred matches. */
+  const rows = levels.flatMap((scope, at) => Array.from({ length: each }, (_, index) => rule(at * each + index + 1, { scope, createdAt: ago(20 - Math.floor(index / 2) / 10), ...((at * each + index) % 100 ? {} : { rule: "Keep the needle where it was found." }) })));
+  put(...rows, ...levels.map((scope, at) => level(scope, rows.slice(at * each, (at + 1) * each).map(row => row.id))));
+  const { context, cursor, count } = watched();
+  for (const query of [{ list: "active", order: "oldest", search: "needle" }, { list: "active", order: "newest", only: "reworded" }, { list: "active", order: "newest" }] as const) {
+    const found: string[] = [];
+    let from: string | null = null, turns = 0;
+    do {
+      const page: { value?: PanelRuleList } = {}, start = from;
+      const read = count(() => { page.value = ruleListPage(context(), query, cursor(start)); });
+      // A search also reads the text of each rule it takes.
+      expect(read).toBeLessThanOrEqual(RULE_LIST_ROWS * ("search" in query ? 2 : 1));
+      found.push(...ids(page.value!)); from = page.value!.next;
+      if (++turns > 200) throw new Error("the pages did not end");
+    } while (from);
+    const wanted = "search" in query ? rows.filter(row => row.rule.includes("needle")) : "only" in query ? [] : rows;
+    expect(found).toHaveLength(wanted.length);
+    expect(new Set(found)).toEqual(new Set(wanted.map(row => row.id)));
+  }
 });

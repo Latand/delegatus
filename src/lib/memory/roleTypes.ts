@@ -187,17 +187,33 @@ export interface RoleMemoryRule {
   problemDeliveredAt?: string;
   /** The curator's last decision on a mark of this rule (ruleMarks.ts). */
   check?: RuleCheck;
+  /** Since when a wording that may hold private data waits for the curator. A
+      later edit keeps it: only the curator's decision (`check`) ends the wait. */
+  privateSince?: string;
 }
 
 export type CheckDecision = "keep" | "reword" | "remove";
 export interface RuleCheck {
   at: string;
-  /** Reports up to this time were in front of the curator; a later one is a new mark. */
+  /** The time of the last report in front of the curator, empty when it saw none.
+      A later one is a new mark. */
   through: string;
+  /** The requests that gave the reports of exactly that time. Another report of
+      the same millisecond was not in front of the curator. */
+  reports?: string[];
   pass: string;
   decision: CheckDecision;
   /** One line. */
   why: string;
+}
+/** What a curator pass was shown of one rule's mark. */
+export interface CheckSeen {
+  /** Since when the wording waited. */
+  private?: string;
+  /** Open reports, the time of the last one, and the requests that gave the reports of that time. */
+  misled?: number;
+  through?: string;
+  reports?: string[];
 }
 /** Why a rule in use is worth a check. The curator settles it, never a person. */
 export interface RuleMark {
@@ -226,6 +242,11 @@ export interface ScopeHistoryEntry {
   before?: string[];
   prior?: { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }[];
   created?: string[];
+  /** A curator call: the reason it gave for each rule of this scope, the marked
+      rules it left as they are, and whether only their order changed. */
+  notes?: { id: string; note: string }[];
+  kept?: string[];
+  reordered?: true;
   revertedAt?: string;
   undoSkipped?: string[];
   added: string[];

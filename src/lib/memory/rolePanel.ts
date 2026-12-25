@@ -12,8 +12,10 @@ import { pendingCorrection, scopeChars } from "./roleConsolidate";
 import { ruleVersionView, ruleViewDetails } from "./roleStore";
 import { ruleWordingHash } from "./roleViewSource";
 import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
+import { projectFamilies, storedLevels } from "./ruleMarks";
 import { changesPage, runPage, type ChangeFilter } from "./ruleChanges";
-import { leftCounts, panelNextRun, panelNumbers, ruleFactsReader, ruleListPage, type PanelContext, type PanelNextRun, type PanelNumbers, type PanelRuleFacts, type RuleListQuery } from "./rulePanelLists";
+import { levelNumbersReader, panelNextRun, panelNumbers, ruleFactsReader, ruleListPage, type LevelNumbers, type PanelContext, type PanelNextRun, type PanelNumbers, type PanelRuleFacts, type RuleListQuery } from "./rulePanelLists";
+import type { StoredChangeKind } from "./ruleFactsSchema";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { SWARM_ROLE_BOUND, SWARM_ROLE_IDS, swarmRulesForRole, swarmScope } from "./swarmPack";
 
@@ -46,8 +48,14 @@ export type PanelVersion = NonNullable<RuleView["versions"]>[number];
 export type PanelScope = {
   scope: string; kind: ReturnType<typeof scopeKind>; roleId: string | null; revision: number; bound: number;
   activeCount: number; leftCount: number;
+  /** Rules added and reworded in the last seven days, and those that wait for a check. */
+  week: LevelNumbers;
+  /** Goes up whenever agents report on a rule of this level, which moves no revision. */
+  used: number;
 };
-export type PanelPass = Omit<CuratorPassView, "skipped"> & { skippedCount: number };
+export type PanelPass = Omit<CuratorPassView, "skipped"> & { skippedCount: number;
+  /** It left something here that the feed tells and an undo takes back. */
+  told?: true };
 export type RoleMemoryPanelView = {
   project: string; enabled: boolean; pausedBy?: "memorySource"; revision?: number;
   scopes: PanelScope[]; scopeNext: string | null;
@@ -152,12 +160,6 @@ function scopeFor(project: string, family: string[], raw: string): string | null
   }
   if (raw.startsWith("project:") && family.includes(scopeProject(raw)!)) return `project:${project}`;
   return null;
-}
-
-function scopeFamily(scope: string, family: string[]) {
-  if (!scopeProject(scope)) return [scope];
-  const role = scopeRole(scope);
-  return role === null ? family.map(key => `project:${key}`) : family.filter(key => key !== "*").map(key => `role:${key}:${role}`);
 }
 
 function storedRule(db: Database, key: string): RuleDetails | null {
@@ -358,20 +360,22 @@ function historyKeys(db: Database, source: typeof LEFT, family: string[], cursor
   return result;
 }
 
-function passes(db: Database, family: string[], cursor: Cursor) {
-  const keys = historyKeys(db, PASSES, family, cursor, PASS_LIMIT + 1);
+function passReader(db: Database, families: string[]) {
+  const told = db.query<{ pass: string }, [string, string]>("SELECT run.pass FROM json_each(?) range CROSS JOIN role_memory_rule_runs run WHERE run.pass=? AND run.family=range.value LIMIT 1");
   const get = db.query<{ fields: string }, [string]>(`
     SELECT json_array(json_extract(value_json, '$.id'), json_extract(value_json, '$.state'),
       json_extract(value_json, '$.claimedAt'), json_extract(value_json, '$.endedAt'),
       substr(json_extract(value_json, '$.failure'), 1, 1024), json_extract(value_json, '$.counts'),
       json_extract(value_json, '$.revertedAt'), coalesce(json_array_length(value_json, '$.skipped'), 0)) AS fields
     FROM state_rows WHERE collection='role_memory_curation' AND row_key=?`);
-  return historyPage(keys, key => {
+  return (key: string): PanelPass => {
     const [id, state, claimedAt, endedAt, failure, counts, revertedAt, skippedCount] =
       parseSqliteJson(get.get(key)!.fields, db) as [string, PanelPass["state"], string, string | null, string | null, PanelPass["counts"], string | null, number];
-    return { id, state, claimedAt, endedAt, failure, counts, ...(revertedAt ? { revertedAt } : {}), skippedCount };
-  }, cursor, PASS_LIMIT, 128 * 1024);
+    return { id, state, claimedAt, endedAt, failure, counts, ...(revertedAt ? { revertedAt } : {}), skippedCount, ...(told.get(JSON.stringify(families), id) ? { told: true as const } : {}) };
+  };
 }
+const passes = (db: Database, family: string[], cursor: Cursor) =>
+  historyPage(historyKeys(db, PASSES, family, cursor, PASS_LIMIT + 1), passReader(db, projectFamilies(family)), cursor, PASS_LIMIT, 128 * 1024);
 
 function lastPassAt(db: Database, family: string[]) {
   const get = db.query<{ last_at: string | null }, [string]>(`
@@ -411,7 +415,7 @@ function overviewScopes(db: Database, family: string[], after: string) {
 
 function activePage(db: Database, family: string[], scope: string, basis: unknown, input: string,
   now: number): PanelActivePage {
-  const raw = scopeFamily(scope, family);
+  const raw = storedLevels(scope, family);
   const held = headers(db, raw);
   const cursor = panelCursor([basis, "active", scope, held], input);
   const lineage = lineageReader(db), reviewed = reviewedAt(db, held.map(row => row.row_key));
@@ -439,22 +443,21 @@ function overview(db: Database | null, family: string[], basis: unknown, input: 
   const project = family[0]!;
   const { scopes: wanted, next } = db ? overviewScopes(db, family, after ?? "") : { scopes: [], next: null };
   if (!after) wanted.push(`project:${project}`, MACHINE_SCOPE);
-  const byKey = db && headers(db, wanted.flatMap(scope => scopeFamily(scope, family)));
-  const left = context && leftCounts(context);
-  const leftCount = (stored: string[]) => stored.reduce((sum, raw) => { const held = left?.get(raw); return sum + (held ? held.removed + held.repeated : 0); }, 0);
+  const byKey = db && headers(db, wanted.flatMap(scope => storedLevels(scope, family)));
+  const numbersOf = context && levelNumbersReader(context), none = { leftCount: 0, used: 0, week: { added: 0, reworded: 0, marked: 0 } };
   const scopes: PanelScope[] = wanted.map(scope => {
-    const stored = scopeFamily(scope, family), held = byKey?.filter(row => stored.includes(row.row_key.slice(2))) ?? [];
+    const stored = storedLevels(scope, family), held = byKey?.filter(row => stored.includes(row.row_key.slice(2))) ?? [];
     return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), bound: ROLE_MEMORY_BOUND,
       revision: Math.max(0, ...held.map(row => row.revision)),
-      activeCount: held.reduce((sum, row) => sum + row.active_count, 0), leftCount: leftCount(stored) };
+      activeCount: held.reduce((sum, row) => sum + row.active_count, 0), ...(numbersOf?.(stored) ?? none) };
   });
   if (!after && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, bound: SWARM_ROLE_BOUND,
-      activeCount: swarmRulesForRole(role).length, leftCount: 0 });
+      activeCount: swarmRulesForRole(role).length, ...none });
   }
   const saved = db && !after ? passes(db, family, panelCursor([basis, "passes", ""])) : { items: [], next: null };
   const enabled = roleMemoryEnabled();
-  const counted = context && !after ? panelNumbers(context, left!) : null;
+  const counted = context && !after ? panelNumbers(context) : null;
   return { project, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}),
     scopes, scopeNext: next ? cursor.next(next) : null,
     curation: { lastAt: db && !after ? lastPassAt(db, family) : null, passes: saved.items, next: saved.next,
@@ -482,7 +485,7 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
     const scope = (raw: string) => scopeFor(family[0]!, family, raw);
     const lineage = db && lineageReader(db), reviewed = new Map<string, string>();
     const reviewedScope = (scope: string) => {
-      if (!reviewed.has(scope)) reviewed.set(scope, reviewedAt(db!, scopeFamily(scope, family).map(key => `s:${key}`)));
+      if (!reviewed.has(scope)) reviewed.set(scope, reviewedAt(db!, storedLevels(scope, family).map(key => `s:${key}`)));
       return reviewed.get(scope)!;
     };
     const rule = (id: string): PanelLocatedRule | null => {
@@ -490,7 +493,7 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
       if (!db || !found || shown === null) return null;
       return { scope: shown, rule: found.row.state === "active" ? activeRule(db, found, now, lineage!, reviewedScope(shown)) : leftRule(db, family, found, now) };
     };
-    const context: PanelContext | null = db && { db, family, now, pageBytes: PAGE_BYTES, scope, rule };
+    const context: PanelContext | null = db && { db, family, families: projectFamilies(family), now, pageBytes: PAGE_BYTES, scope, rule, pass: passReader(db, projectFamilies(family)) };
     if (kind === "overview") return { ...overview(db, family, basis, input, context), revision: collection?.revision };
     const cursor = panelCursor([basis, kind, target], kind === "active" || kind === "versions" ? "" : input);
     if (kind === "passes") return db ? passes(db, family, cursor) : { items: [], next: null };
@@ -512,11 +515,14 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
       if (level === null) throw new RolePanelInputError("Scope is outside the project");
       return context ? ruleListPage(context, { ...wanted, scope: level }, cursor) : { items: [], next: null };
     }
-    if (kind === "run") return context ? runPage(context, target, cursor) : { items: [], next: null, count: 0 };
+    if (kind === "run") {
+      const [pass, only] = target.split(" ") as [string, StoredChangeKind?];
+      return context ? runPage(context, pass, only, cursor) : { items: [], next: null, count: 0 };
+    }
     if (!db) return { items: [], next: null };
     if (kind === "changes") return changesPage(context!, target ? target as ChangeFilter : undefined, cursor);
     if (kind === "left") {
-      const keys = historyKeys(db, LEFT, scopeFamily(target, family), cursor, RULE_LIMIT + 1);
+      const keys = historyKeys(db, LEFT, storedLevels(target, family), cursor, RULE_LIMIT + 1);
       return historyPage(keys, key => leftRule(db, family, storedRule(db, key)!, now), cursor, RULE_LIMIT, PAGE_BYTES);
     }
     const key = `r:${target}`;

@@ -48,7 +48,7 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
-import { pressedView, rolePanelAnswer, type SampleRule, type SampleView } from "@/components/roleMemory/rolePanel.fixture";
+import { askedOf, pressedView, rolePanelAnswer, type SampleRule, type SampleView } from "@/components/roleMemory/rolePanel.fixture";
 import type { PanelChange, PanelChangeEntry } from "@/lib/memory/ruleChanges";
 import type { PanelNumbers } from "@/lib/memory/rulePanelLists";
 import { sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
@@ -5231,9 +5231,12 @@ describe("learned rules window", () => {
   /** What the big run reworded, by rule: the wording before it. The first change is longer than two lines. */
   const REWORDED: Record<string, string> = { "b-6": "Compare a slow page with the main branch before calling it slower, and write into the issue which build each of the two numbers came from and when it was taken.",
     "b-3": "Keep a fixture's clock fixed.", "b-4": "Close a browser by its name once the frames are drawn.", "b-5": "Quote the name of the failing file in the report." };
+  /** Why it did, by rule. */
+  const REASONS: Record<string, string> = { "b-6": "Two reports compared numbers from different builds, and neither said so; the rule now names the machine and the branch, which is what the readers of both reports had asked for.",
+    "b-3": "The rule did not say when a fixed clock is needed.", "b-4": "A name can belong to a browser that another agent started.", "b-5": "The file name alone sent a reader back to the log." };
   const counts = { calls: 1, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 };
   const change = (id: string, did: PanelChange["did"], rule: string, extra: Partial<PanelChange> = {}): PanelChange => ({ did, at: ago(BIG), by: "curator", scope: "role:garden:builder", id, state: "active", rule, why: "A review found the gap after the work was called finished.", ...extra });
-  type Kind = "full" | "decided" | "empty" | "paused" | "off" | "many";
+  type Kind = "full" | "decided" | "kept" | "empty" | "paused" | "off" | "many";
   const viewOf = (kind: Kind): SampleView => {
     const builder = "role:garden:builder";
     const marked = made("p-mark", "Send the weekly bed plan to the list the greenhouse desk keeps, and name the desk in the subject.", { roleId: "orchestrator", createdAt: ago(24), changedAt: ago(24), applied: { count: 6, at: ago(3) }, misled: { count: 2, at: ago(0.1) },
@@ -5244,17 +5247,19 @@ describe("learned rules window", () => {
     const gone = [made("x-code", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", note: "The server refuses any other address now.", removed: { at: ago(BIG), by: "curator" }, where: "src/server/listen.ts", createdAt: ago(80) }), made("x-mine", "Sort plant tables by the date they were sown.", { state: "archived", reason: "deleted", removed: { at: ago(1), by: "operator" }, createdAt: ago(30) }),
       made("x-merged", "Test the page of a list that has nothing on it.", { state: "merged", removed: { at: ago(BIG), by: "curator" }, mergedInto: "b-7", createdAt: ago(50) }), ...["Water the seedling tables first.", "Ask for the harvest sheet by its week.", "Keep one lamp plan per greenhouse."].map((text, index) => made(`x-old${index}`, text, { state: "archived", reason: (["stale", "no-reader", "problem"] as const)[index]!, removed: { at: ago(index ? OLDER : BIG), by: "curator" }, createdAt: ago(100) }))];
     const left = (id: string, did: PanelChange["did"], at = BIG) => { const held = gone.find(rule => rule.id === id)!; return change(id, did, held.rule, { at: ago(at), state: held.state, ...(held.reason ? { reason: held.reason } : {}), ...(held.note ? { note: held.note } : {}), ...(held.mergedInto ? { into: { id: held.mergedInto, rule: ONE[7]! } } : {}) }); };
-    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" } })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
+    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" }, note: REASONS[id]! })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
     const latest = kind === "decided" ? FRESH : QUIET;
     const curation: SampleView["curation"] = { lastAt: ago(latest), nextAt: ago(latest - 0.25), newLessons: 0, passes: [
       ...(kind === "decided" ? [{ id: "fresh", state: "succeeded" as const, claimedAt: ago(FRESH), endedAt: ago(FRESH), failure: null, counts: { ...counts, changed: 1, rewritten: 1 } }] : []),
+      ...(kind === "kept" ? [{ id: "order", state: "succeeded" as const, claimedAt: ago(0.4), endedAt: ago(0.4), failure: null, counts }, { id: "kept", state: "succeeded" as const, claimedAt: ago(0.65), endedAt: ago(0.65), failure: null, counts }] : []),
       { id: "quiet", state: "succeeded", claimedAt: ago(QUIET), endedAt: ago(QUIET), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(BIG), endedAt: ago(BIG), failure: null, counts: { ...counts, changed: 7, rewritten: 4, merged: 1, archived: 2 } },
       { id: "broken", state: "failed", claimedAt: ago(2.2), endedAt: ago(2.2), failure: "timed-out", counts }, { id: "older", state: "succeeded", claimedAt: ago(OLDER), endedAt: ago(OLDER), failure: null, counts: { ...counts, changed: 2, archived: 2 } }] };
     if (kind === "empty") return { project: "garden", enabled: true, scopes: [level("project:garden", []), level("machine", [])], curation: { lastAt: null, nextAt: null, newLessons: 0, passes: [] } };
     if (kind === "many") return { project: "garden", enabled: true, curation: { ...curation, passes: curation.passes.filter(pass => !pass.counts.changed) }, scopes: [
       level("project:garden", Array.from({ length: 40 }, (_, index) => made(`m-${index}`, ONE[index % ONE.length]!, { roleId: null, createdAt: ago(8 + index * 5) })), [], { chars: 13_100 }),
-      ...["builder", "reviewer", "architect", "orchestrator", "merger", "maintainer", "verifier", "visual-critic", "deployer"].flatMap(roleId => [level(`role:garden:${roleId}`, [made(`${roleId}-here`, ONE[1]!, { roleId })]), level(`role:*:${roleId}`, [made(`${roleId}-all`, ONE[2]!, { roleId })])])] };
-    return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(FRESH), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" } })] } : runs, scopes: [
+      ...["builder", "reviewer", "architect", "orchestrator", "merger", "maintainer", "verifier", "visual-critic", "deployer", "researcher"].flatMap(roleId => [level(`role:garden:${roleId}`, [made(`${roleId}-here`, ONE[1]!, { roleId })]), level(`role:*:${roleId}`, [made(`${roleId}-all`, ONE[2]!, { roleId })])])] };
+    return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(FRESH), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" }, note: marked.check!.why })] } : kind === "kept" ? { ...runs, kept: [change("b-7", "kept", ONE[7]!, { at: ago(0.65), note: "Both reports were about a list that is not paged." })] } : runs,
+      ...(kind === "kept" ? { reordered: ["order"] } : {}), scopes: [
       level(builder, [made("b-long", LONG, { createdAt: ago(75) }), made("b-path", PATH, { createdAt: ago(70) }), ...ONE.slice(2).map((rule, index) => { const id = `b-${index + 2}`, before = REWORDED[id]; return made(id, rule, { createdAt: ago(10 + index * 6), ...(before ? { changedAt: ago(BIG), revisedBy: { by: "curator" as const, at: ago(BIG) }, versions: [{ id: `${id}-1`, rule: before, why: "A review found the gap after the work was called finished.", hints: [], createdAt: ago(10 + index * 6) }] } : {}) }); }), worded, made("b-new", ONE[0]!, { roleId: "reviewer", stageId: "review", createdAt: ago(0.08), changedAt: ago(0.08), curatedAt: undefined, awaitingCuration: true })], gone, { chars: 6_000 }),
       level("role:*:builder", [made("be-1", "Keep a fix round to the handed findings and what they reveal.", { createdAt: ago(33) })]), level("role:garden:reviewer", [made("r-1", "Judge the narrow Ukrainian frame first: its labels run longer.", { roleId: "reviewer", createdAt: ago(20) }), made("r-2", "Check that a test turns red with the bug put back.", { roleId: "reviewer", createdAt: ago(26) })]),
       level("swarm:builder", [made("sw-1", "Name the file a change reaches before changing it.", { stageId: "release" })]),
@@ -5275,7 +5280,7 @@ describe("learned rules window", () => {
   };
 
   type Press = (selector: string) => Promise<void>;
-  interface State { id: string; kind?: Kind; told?: Told; focus?: string; act?: (page: Page, tools: { press: Press; phone: boolean }) => Promise<void>; define: string[]; /** What the server does with a read. */ reads?: (panel: string, target: string, first: boolean) => "hold" | "fail" | undefined; quick?: true }
+  interface State { id: string; kind?: Kind; told?: Told; focus?: string; act?: (page: Page, tools: { press: Press; phone: boolean }) => Promise<void>; define: string[]; /** What the server does with a read. */ reads?: (panel: string, target: string, first: boolean) => "hold" | "fail" | undefined; quick?: true; /** The project's name, where it is not the short one. */ named?: string; /** The only widths it is drawn at. */ at?: number[] }
   const row = (id: string) => `[data-learned-rule="${id}"]`, link = (id: string) => `[data-rules-layer]:not([hidden]) [data-rules-link="${id}"]`, HERE = "[data-rules-layer]:not([hidden])";
   const presses = (...selectors: string[]): State["act"] => async (_page, { press }) => { for (const selector of selectors) await press(selector); };
   /** Brings an element to the top of the pane it lies in. */
@@ -5301,8 +5306,11 @@ describe("learned rules window", () => {
     { id: "search-none", act: async page => { await page.locator("[data-rules-search]").fill("tomato ledger"); await page.waitForFunction(() => /tomato/.test(document.querySelector("[data-rules-found]")?.textContent ?? "")); }, define: ["[data-rules-found]"] },
     { id: "feed", act: presses(link("feed")), define: ["[data-rules-back]", "[data-rules-kind]", `${HERE} [data-rule-change="added"]`], quick: true },
     { id: "feed-run", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await toTop(page, '[data-curation-pass="big"]'); }, define: ['[data-curation-undo="big"]', '[data-run-group="reworded"]', '[data-run-rest="reworded"]'], quick: true },
+    { id: "feed-run-rest", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-run-rest="reworded"]'); await page.locator('[data-run-rule="b-5"]').waitFor(); await toTop(page, '[data-run-group="reworded"]'); }, define: ['[data-run-rule="b-6"] small', '[data-run-rule="b-3"] small'], quick: true },
+    { id: "feed-kept", kind: "kept", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="order"] > button'); await press('[data-curation-pass="kept"] > button'); await toTop(page, '[data-curation-pass="order"]'); }, define: ['[data-curation-undo="order"]', '[data-curation-undo="kept"]', '[data-run-group="kept"]'], quick: true },
     { id: "feed-run-undone", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-curation-undo="big"]'); await page.locator("[data-curation-skipped]").waitFor(); await toTop(page, '[data-curation-pass="big"]'); }, define: ["[data-curation-skipped]"] },
-    { id: "removed", act: presses("[data-rules-week-removed]"), define: [`${HERE} [data-rules-kind]`, '[data-rule-id="x-mine"]', '[data-left-rule-restore="x-mine"]'], quick: true },
+    { id: "removed", act: presses("[data-rules-week-removed]"), define: [`${HERE} [data-rules-kind]`, '[data-rule-id="x-mine"] .rw-said', '[data-left-rule-restore="x-mine"]'], quick: true },
+    { id: "removed-all", act: presses(link("feed"), link("removed")), define: [`${HERE} h3`, `${HERE} [data-left-rule="x-mine"]`], quick: true },
     { id: "removed-page", focus: "x-code", define: ["[data-rule-gone]", '[data-left-rule-restore="x-code"]'] },
     { id: "merged-page", focus: "x-merged", define: ["[data-rule-gone]", '[data-rule-counterpart="b-7"]'] },
     { id: "about", act: presses(link("about")), define: ["[data-rules-description] h3", link("topic-0")], quick: true },
@@ -5313,7 +5321,9 @@ describe("learned rules window", () => {
     { id: "about-unbroken", told: "unbroken", act: async (page, { press }) => { await press(link("about")); await press('[data-rules-part-of="role:garden:builder"]'); }, define: ['[data-rules-part-of="role:garden:builder"]'] },
     { id: "topic", act: presses(link("about"), link("topic-0")), define: [`${HERE} h3`, `${HERE} ${row("b-new")}`] },
     { id: "many", kind: "many", define: ["[data-rules-size]", '[data-rules-level="project:garden"]'], quick: true },
-    { id: "many-menu", kind: "many", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]"] },
+    { id: "many-menu", kind: "many", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]", '[data-rules-reader-choice=""]'], quick: true },
+    { id: "long-name", named: "north-greenhouse-seedling-automation", at: [320, 375, 390], define: ["[data-rules-total] > .rw-total"] },
+    { id: "long-name-paused", kind: "paused", named: "north-greenhouse-seedling-automation", at: [320, 375, 390], define: ["[data-rules-total] > .rw-total", "[data-rules-window-off]"] },
     { id: "empty", kind: "empty", define: ["[data-rules-empty]", link("feed")] },
     { id: "failed", reads: () => "fail", define: ["[data-rules-read-failed]", "[data-rules-retry]"] },
     { id: "level-failed", reads: (panel, target) => target === "project:garden" || panel === "rules" && !target ? "fail" : undefined, define: ['[data-rules-level="project:garden"] [data-rules-read-failed]'] },
@@ -5334,16 +5344,17 @@ describe("learned rules window", () => {
     };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
-        if (request.method === "POST") {
-          const body = await request.json() as { project: string; action: string; ruleId: string }, at = pageOf(body.project);
+        const sent: unknown = request.method === "POST" ? await request.json() : null, query = askedOf(request.url, sent);
+        if (!query) {
+          const body = sent as { project: string; action: string; ruleId: string }, at = pageOf(body.project);
           if (at.state.id === "refused") return Response.json({ error: "refused" }, { status: 500 });
           at.view = pressedView(at.view, body.action, body.ruleId, NOW.toISOString());
           if (body.action === "revert-pass") at.view.curation!.passes = at.view.curation!.passes.map(pass => pass.id === body.ruleId ? { ...pass, skipped: ["b-3", "x-code"] } : pass);
           return Response.json({ rule: { id: body.ruleId } });
         }
-        const query = new URL(request.url).searchParams, at = pageOf(query.get("project")), fate = at.state.reads?.(query.get("panel") ?? "", query.get("scope") ?? query.get("target") ?? "", at.reads++ === 0);
+        const at = pageOf(query.get("project")), fate = at.state.reads?.(query.get("panel") ?? "", query.get("scope") ?? query.get("target") ?? "", at.reads++ === 0);
         if (fate === "hold") await at.held;
-        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(at.view, request);
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(at.view, sent ? query : request);
       },
       "/api/role-memory/profile": (request: Request) => {
         const query = new URL(request.url).searchParams, at = pageOf(query.get("project")); at.profile.push(request.method);
@@ -5354,13 +5365,13 @@ describe("learned rules window", () => {
     return { server, pageOf };
   };
   const open = (browser: Browser, base: string, project: string, state: State, width: number, height: number, lang: "en" | "uk", theme: "light" | "dark", more = "") =>
-    openFixture(browser, `${base}?scenario=memory-profile&rolememory=1&project=${project}&named=garden${state.focus ? `&focus=${state.focus}` : ""}${more}`, { width, height }, theme, lang, "reduce", width < 640, 1, NOW);
+    openFixture(browser, `${base}?scenario=memory-profile&rolememory=1&project=${project}&named=${state.named ?? "garden"}${state.focus ? `&focus=${state.focus}` : ""}${more}`, { width, height }, theme, lang, "reduce", width < 640, 1, NOW);
 
   test("the sample tells one week: its numbers are its entries, a rule leaves once, and the curator changes rules in its runs alone", async () => {
     for (const kind of ["full", "decided", "many", "empty"] as const) {
       const view = { ...viewOf(kind), now: NOW.toISOString() }, read = async (query: string) => await rolePanelAnswer(view, `/api/role-memory?${query}`, 500).json();
       const { numbers } = await read("panel=overview") as { numbers: PanelNumbers }, { items } = await read("panel=changes") as { items: PanelChangeEntry[] };
-      const told = await Promise.all(items.map(async entry => entry.kind === "change" ? [entry.change] : (await read(`panel=run&target=${entry.run.id}`)).items as PanelChange[])).then(lists => lists.flat());
+      const told = await Promise.all(items.map(async entry => entry.kind === "change" ? [entry.change] : entry.kind === "broken" ? [] : (await read(`panel=run&target=${entry.run.id}`)).items as PanelChange[])).then(lists => lists.flat());
       const week = told.filter(change => change.at >= numbers.since), ids = (...did: PanelChange["did"][]) => week.filter(change => did.includes(change.did)).map(change => change.id);
       const left = told.filter(change => change.did === "removed" || change.did === "joined").map(change => change.id);
       expect({ kind, added: ids("added").length, reworded: ids("reworded").length, removed: ids("removed", "joined").length, removedInAll: left.length })
@@ -5400,8 +5411,8 @@ describe("learned rules window", () => {
         const planted = await read();
         for (const key of ["hidden", "cut", "overlaps", "targets", "contrast"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
       }, "planted");
-      const jobs = ([[1440, 900], [375, 812], [1000, 700], [640, 800], [320, 640]] as const).flatMap(([width, height]) => (width === 1440 || width === 375 ? [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const : [["uk", "dark"]] as const)
-        .flatMap(([lang, theme]) => STATES.filter(state => (width === 1440 || width === 375 || state.quick) && (!wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`))).map(state => ({ state, width, height, lang, theme }))));
+      const jobs = ([[1440, 900], [375, 812], [1000, 700], [640, 800], [320, 640], [390, 844]] as const).flatMap(([width, height]) => (width === 1440 || width === 375 || width === 390 || width === 320 ? [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const : [["uk", "dark"]] as const)
+        .flatMap(([lang, theme]) => STATES.filter(state => (state.at ? state.at.includes(width) : width === 1440 || width === 375 || width !== 390 && state.quick && (width !== 320 || lang === "uk" && theme === "dark")) && (!wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`))).map(state => ({ state, width, height, lang, theme }))));
       const next = async (): Promise<void> => {
         const job = jobs.shift(); if (!job) return;
         const { state, width, height, lang, theme } = job, frame = `${state.id}-${width}-${lang}-${theme}`;
@@ -5414,6 +5425,13 @@ describe("learned rules window", () => {
             if (window.left < 0 || window.right > width) say("window", "leaves the screen");
             const cut = await page.locator("[data-rules-window] :is(ins, del)").evaluateAll(marks => marks.filter(mark => { const box = mark.getBoundingClientRect(), holder = mark.closest("[data-run-rule], .rw-said")?.getBoundingClientRect(), clip = mark.parentElement!; return !!holder && box.height > 0 && clip.scrollHeight > clip.clientHeight + 1 && getComputedStyle(clip).overflowY === "hidden"; }).map(mark => mark.textContent));
             if (cut.length) say("rewording", `cut at ${cut.join(" / ")}`);
+            /* Every role is there to choose, or the list says that it goes on; the last choice is always in sight. */
+            const menu = await page.locator(".rw-menu-list").evaluateAll(([list]) => list ? { goes: list.scrollHeight > list.clientHeight + 1, says: list.hasAttribute("data-more"), last: list.nextElementSibling!.getBoundingClientRect().bottom } : null);
+            if (menu && (menu.goes !== menu.says || menu.last > height)) say("menu", JSON.stringify(menu));
+            if (menu?.goes && width === 375 && height === 812) say("menu", "the roles do not fit");
+            /* The line that joins a day's entries never runs through an opened run. */
+            const crossed = await page.locator(".rw-run[data-open]").evaluateAll(runs => runs.filter(run => { const line = getComputedStyle(run, "::before"), body = run.querySelector(".rw-run-more")!; return line.content !== "none" && line.display !== "none" && run.getBoundingClientRect().left + parseFloat(line.left) > body.getBoundingClientRect().left + parseFloat(getComputedStyle(body).paddingLeft) - 1; }).length);
+            if (crossed) say("line", `${crossed} opened runs`);
             if (window.nested.length) say("nested", window.nested.join(" "));
             if (width >= 1000 && Math.abs(window.height - Math.min(820, 0.9 * height)) > 1) say("window", `is ${window.height} px high`);
             (edges.get(width) ?? edges.set(width, new Set()).get(width)!).add(`${window.top}/${window.height}/${window.header}`);

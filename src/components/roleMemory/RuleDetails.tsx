@@ -64,7 +64,11 @@ function RuleLife({ entry }: { entry: PanelLocatedRule }) {
   type Wording = { id: string; text: string; why: string; who: Who; at: string; version?: PanelVersion; decided?: PanelVersion["decisionAuthor"]; returned?: boolean; revised: boolean };
   const wording = (id: string, held: Pick<PanelVersion, "rule" | "why" | "createdAt" | "revisedBy" | "decisionAuthor">, version?: PanelVersion): Wording => ({ id, text: held.rule, why: held.why, ...(version ? { version } : {}),
     who: held.revisedBy ? revisedBy(held.revisedBy) : held.decisionAuthor ? "you" : authorOf(rule), at: held.revisedBy?.at ?? held.createdAt, revised: !!held.revisedBy, ...(held.decisionAuthor ? { decided: held.decisionAuthor } : {}), ...(held.revisedBy?.revertedTo ? { returned: true } : {}) });
-  const told = [wording(rule.id, rule), ...earlier.map(version => wording(version.id, version, version))];
+  /* A rule that was moved or put in another order has the words it had: the day and the author are those of its present wording. */
+  const { worded, revisedBy: last } = rule, present: Wording = { id: rule.id, text: rule.rule, why: rule.why, at: worded?.at ?? rule.createdAt, revised: !!worded,
+    who: worded ? worded.by ? revisedBy({ ...worded, by: worded.by }) : last ? revisedBy(last) : "server" : rule.decisionAuthor ? "you" : authorOf(rule),
+    ...(rule.decisionAuthor ? { decided: rule.decisionAuthor } : {}), ...(last?.revertedTo && last.at === worded?.at ? { returned: true } : {}) };
+  const told = [present, ...earlier.map(version => wording(version.id, version, version))];
   return <section className="rw-life" data-rule-versions={rule.id}>
     <h4>{t("rulesWindow.life")}</h4>
     <ol>{told.map((entryWording, index) => {

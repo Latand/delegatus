@@ -21,7 +21,9 @@ it while another stands over it. The reads behind it are in
 2. **The feed by day is its own page**, behind "Changes, removed rules and the
    curator". It says who added, reworded or removed which rule and why, with the
    changed words marked, and holds one entry for a curator run with one undo. A
-   rewording inside a run is shown whole. The heading counts the week the way the
+   rewording inside a run is shown whole, with the curator's reason under it. A
+   run that only settled marks or changed the order is an entry too, because it
+   can be undone. The heading counts the week the way the
    entries do: a rule joined into another counts among those that left.
 3. **The short AI description is one step away**, beside the topics, and says
    that it is for people. It is read only when that page opens.
@@ -51,7 +53,9 @@ it while another stands over it. The reads behind it are in
   how often it misled, the curator's line, Remove, Stop syncing when a memory
   profile exists, and its earlier wordings.
 - A search looks through the rules in use and the removed ones.
-- On a phone the header and the search stay while the list scrolls.
+- On a phone the header and the search stay while the list scrolls. A long
+  project name gives way to the count in the header. The roles to choose from
+  take the height that is left, and fade at the end while more of them follow.
 
 **It is readable from the overview answer alone**: the total, the roles, the
 levels with their counts and the week. A level's rules are read when it comes
@@ -63,7 +67,7 @@ into view, its other pages when it is opened, everything else when its page is.
 | --- | --- |
 | Levels and their counts | The list itself; counts also in "For whom" |
 | Topics, the short description | "Topics and summary for people" |
-| Removed rules, restore | The feed, narrowed to removed ones; search; the rule's page |
+| Removed rules, restore | "All removed rules" in the feed, by the month they left, also those from before the feed kept what happened; search; the rule's page |
 | Earlier wordings, return to one | In the opened rule and on its page |
 | Delete with undo | In the opened rule; the undo stands in the rule's place |
 | Curator runs, undo one, a failed run | Entries in the feed |
@@ -76,7 +80,8 @@ into view, its other pages when it is opened, everything else when its page is.
 
 ## Choices to keep
 
-- **"New" follows the day a rule was created, "reworded" its last wording.**
+- **"New" follows the day a rule was created, "reworded" its last wording.** A
+  rule that was only moved keeps the date of its words everywhere.
 - **The window never says that an agent gets all these rules.** An agent receives
   a selection that fits its task; "in use" means that a rule can be chosen.
 - **A rule nobody applied lately is not marked.** The warning colour is left for

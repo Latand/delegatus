@@ -21,7 +21,9 @@
 .rw-head { position: relative; z-index: 1; display: flex; flex: none; align-items: center; gap: 16px; min-height: 60px; padding: 0 12px 0 28px; }
 .rw-heading { flex: 1 1 auto; min-width: 0; }
 .rw-heading h2 { font-size: var(--text-title); line-height: 20px; }
-.rw-heading p { overflow: hidden; font-size: var(--text-ui); line-height: 16px; color: var(--color-muted); text-overflow: ellipsis; white-space: nowrap; }
+.rw-heading p { display: flex; font-size: var(--text-ui); line-height: 16px; color: var(--color-muted); white-space: pre; }
+.rw-heading p > span:first-child { overflow: hidden; min-width: 0; text-overflow: ellipsis; }
+.rw-heading p > .rw-total { flex: none; }
 .rw-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: var(--radius-control); color: var(--color-muted); }
 .rw-close:hover { background: var(--color-sunken); }
 .rw-close svg { width: 18px; height: 18px; }
@@ -81,6 +83,8 @@
 .rw-choice > select { width: 100%; padding: 0 30px 0 10px; appearance: none; }
 .rw-choice > svg { position: absolute; top: calc(50% - 7px); right: 10px; width: 14px; height: 14px; color: var(--color-muted); pointer-events: none; }
 .rw-menu { position: absolute; z-index: 5; top: calc(100% + 6px); left: 0; width: 368px; padding: 8px; border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-raised); box-shadow: var(--shadow-2); }
+/* The rows end in a fade while more of them follow. */
+.rw-menu-list[data-more] { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 40px), transparent); }
 .rw-menu > div { max-height: min(400px, 50dvh); overflow-y: auto; scrollbar-width: thin; }
 .rw-menu :is(p, button) { display: grid; grid-template-columns: 26px minmax(0, 1fr) 88px 88px; align-items: center; width: 100%; min-height: 32px; padding: 0 8px; border-radius: 6px; text-align: left; }
 .rw-menu > p { grid-template-columns: 1fr 88px 88px; min-height: 24px; font-size: var(--text-ui); color: var(--color-muted); text-align: right; }
@@ -219,7 +223,7 @@
 .rw-touched { display: block; width: 100%; padding: 4px 0; border-radius: 4px; color: var(--color-secondary); text-align: left; }
 .rw-touched > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 /* A changed wording is shown whole: a change cut in the middle reads as all of it. */
-[data-run-group="reworded"] .rw-touched > span { display: block; }
+[data-run-group="reworded"] .rw-touched :is(span, small > span) { display: block; }
 .rw-touched small { display: block; }
 .rw-touched small > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 @media (hover: hover) { .rw-touched:hover > span { text-decoration: underline; text-decoration-color: var(--color-strong); text-underline-offset: 3px; } }
@@ -361,6 +365,8 @@
 .rw[data-phone] .rw-tell { min-height: 44px; }
 .rw[data-phone] .rw-touched { min-height: 44px; }
 .rw[data-phone] .rw-run-more { padding-left: 0; }
+/* An opened run takes the whole width, so the line of the day does not run through its text. */
+.rw[data-phone] .rw-run[data-open]::before { display: none; }
 .rw[data-phone] .rw-curator { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 12px; margin-bottom: 16px; }
 .rw[data-phone] .rw-curator h3 { margin-top: 0; }
 .rw[data-phone] .rw-curator > :not(img, div) { grid-column: 2; }

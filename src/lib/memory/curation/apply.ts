@@ -250,7 +250,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
             row.revisedBy = row.wordingRevision = { by: "curator", at: now };
           }
           // A new part has left nothing yet: the source's departures stay the source's.
-          delete row.keptByOperatorAt; delete row.versionOf; delete row.departures; delete row.check;
+          delete row.keptByOperatorAt; delete row.versionOf; delete row.departures; delete row.check; delete row.privateSince;
           created.set(id, row); work.set(id, row); placeholders[`split:${item.id}:${index}`] = id;
         }
       });
@@ -264,6 +264,10 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const into = work.get(item.into) ?? refuse("CURATE_INVALID", "merge target is not active in this call"); note(item.note);
       if (mergedTargets.has(item.into) || dispositions.has(item.into) || (input.rewrite ?? []).some(edit => edit.id === item.into) || !item.from.length || item.from.includes(item.into)) refuse("CURATE_PARTITION", "merge needs a distinct surviving target and sources");
       target(into.scope); mergedTargets.add(item.into);
+      // A rule the owner keeps can take others in, and keeps its own words.
+      const same = lessonText(item.rule) === lessonText(into.rule) && lessonText(item.why ?? into.why) === lessonText(into.why);
+      if (into.keptByOperatorAt && !same) refuse("CURATE_KEPT", "the operator returned this rule; a merge into it leaves its rule and why as they are");
+      const joined = into.keptByOperatorAt ? { rule: into.rule, why: into.why, hints: into.hints } : text(item.rule, item.why ?? into.why);
       for (const id of item.from) {
         if (mergedTargets.has(id)) refuse("CURATE_PARTITION", "every merge target must remain active after this call");
         const from = dispose(id, true);
@@ -271,7 +275,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         if (scopeKind(from.scope) === "role" && scopeKind(into.scope) !== "role") note(item.note);
         work.set(id, { ...from, state: "merged", reason: "duplicate", mergedInto: item.into, mergedAt: now, note: item.note });
       }
-      work.set(item.into, { ...into, ...mergedDecisionProvenance(into, item.from.map(get)), ...text(item.rule, item.why ?? into.why), note: item.note, ...(item.from.some(id => work.get(id)?.operatorCorrection) ? { operatorCorrection: true as const, correctionAt: now } : {}), mergedFrom: [...(into.mergedFrom ?? []), ...item.from] }); touched.add(item.into);
+      work.set(item.into, { ...into, ...mergedDecisionProvenance(into, item.from.map(get)), ...joined, note: item.note, ...(item.from.some(id => work.get(id)?.operatorCorrection) ? { operatorCorrection: true as const, correctionAt: now } : {}), mergedFrom: [...(into.mergedFrom ?? []), ...item.from] }); touched.add(item.into);
     }
     const reasons: (CuratorReason | "budget")[] = ["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"];
     const decisions = [...archives, ...reviews];
@@ -370,7 +374,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         if (rule.against === id || against?.kind !== "rule" || against.versionOf || against.state !== "active" || !allowedScopes.has(canonicalScope(against.scope))) refuse("CURATE_INVALID", "against must name a rule active after this call");
       }
     }
-    settleChecks({ pass: fresh, keep: input.keep, now, before, work, note, refuse });
+    const kept = settleChecks({ pass: fresh, keep: input.keep, now, before, work, note, refuse });
     // Rank is a change too; keep its prior metadata without manufacturing a text version.
     const prior = new Map<string, { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }>();
     for (const [id, row] of before) {
@@ -382,6 +386,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       const saved = edited ? versionedRule(tx, row, next, { by: "curator", at: now }) : null;
       tx.put({ ...next, versions: saved?.updated.versions ?? row.versions,
         wordingRevision: saved?.updated.wordingRevision ?? next.wordingRevision,
+        ...(saved?.updated.privateSince ? { privateSince: saved.updated.privateSince } : {}),
         revisedBy: saved?.updated.revisedBy ?? (touched.has(id) && row.revisedBy?.by !== "agent" ? { by: "curator", at: now } : row.revisedBy),
         changedAt: now, curatedAt: now });
       prior.set(id, { id, version: saved?.version ?? null, fields });
@@ -394,6 +399,19 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       tx.put({ ...next, ...(saved ? { versions: saved.updated.versions, revisedBy: revision, wordingRevision: revision } : {}),
         curatedAt: now, changedAt: now });
     }
+    /* The reason for each rule as it stands in this call: a later pass writes its own over it on the rule. */
+    const told = (scope: string) => {
+      const own = [...work.values()].filter(rule => canonicalScope((before.get(rule.id) ?? rule).scope) === scope), left = own.filter(rule => kept.has(rule.id)).map(rule => rule.id);
+      const notes = own.flatMap(({ id, note, check }) => {
+        const said = kept.has(id) ? check!.why : touched.has(id) || created.has(id) ? note : undefined;
+        return said ? [{ id, note: said }] : [];
+      });
+      return { ...(notes.length ? { notes } : {}), ...(left.length ? { kept: left } : {}) };
+    };
+    const reordered = (scope: string, held: readonly string[]) => {
+      const next = orders.get(scope)!, stays = new Set(next), was = held.filter(id => stays.has(id)), known = new Set(was);
+      return JSON.stringify(was) !== JSON.stringify(next.filter(id => known.has(id)));
+    };
     const counts = { calls: 1, changed: touched.size + created.size, rewritten: input.rewrite?.length ?? 0, merged: input.merge?.reduce((n, m) => n + m.from.length, 0) ?? 0, moved: input.move?.length ?? 0, split: input.split?.length ?? 0, archived: archives.length + problems.length, restored: restoredIds.length };
     for (const [scope, row] of scopes) {
       const revision = row.revision + 1;
@@ -404,7 +422,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         rewritten: [...prior.values()].flatMap(p => p.version && canonicalScope(p.fields.scope) === scope ? [{ id: p.id, version: p.version }] : []),
         moved: (input.move ?? []).filter(m => get(m.id).scope === scope).map(m => ({ id: m.id, from: scope, to: m.to })),
         split: (input.split ?? []).filter(s => get(s.id).scope === scope).map(s => ({ id: s.id, parts: [s.id, ...s.parts.slice(1).map((_, index) => placeholders[`split:${s.id}:${index + 1}`])] })),
-        merged: (input.merge ?? []).flatMap(m => m.from.map(from => ({ from, into: m.into }))), archived: [...archives.map(a => a.id), ...problems.map(p => p.id)], restored: restoredIds }, { window: false }));
+        merged: (input.merge ?? []).flatMap(m => m.from.map(from => ({ from, into: m.into }))), archived: [...archives.map(a => a.id), ...problems.map(p => p.id)], restored: restoredIds,
+        ...told(scope), ...(reordered(scope, row.active) ? { reordered: true as const } : {}) }, { window: false }));
     }
     result = { placeholders, counts };
     const record = fresh.importBatch ? readImportRecord(fresh.importBatch.importId) : null;
@@ -505,11 +524,14 @@ export function revertCuratorPass(id: string, now = new Date().toISOString(), op
       get: (key: string) => { if (!rows.has(key)) rows.set(key, whole(held.get(key))); return rows.get(key) ?? null; },
       put: (row: RoleMemoryRow) => { rows.set(key(row), row); changed.set(key(row), row); },
     };
+    /* "It's mine" is the owner's word and moves no other date. A rule kept since the run stays as it is. */
+    const keptSince = (rule: RoleMemoryRule) => histories.some(({ history }) => history.created?.includes(rule.id) && rule.keptByOperatorAt
+      || history.prior?.some(prior => prior.id === rule.id && prior.fields.keptByOperatorAt !== rule.keptByOperatorAt));
     const last = new Map<string, string>();
     for (const { history } of histories.slice().reverse()) for (const rule of [...(history.prior ?? []).map(p => p.id), ...(history.created ?? [])]) last.set(rule, history.at);
     const eligible = new Set([...last].filter(([rule, at]) => {
       const row = tx.get(`r:${rule}`);
-      if (row?.kind !== "rule") return false;
+      if (row?.kind !== "rule" || keptSince(row)) return false;
       const scope = tx.get(`s:${canonicalScope(row.scope)}`);
       if (scope?.kind !== "scope") return false;
       // An undo has its own write time. Its durable receipt identifies the

@@ -27,7 +27,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
+import { latestMisledAt, roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -424,11 +424,16 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   delete prior.versions;
   delete prior.mergedInto;
   tx.put(prior);
+  /* A mark on the displaced wording waits for the curator, whoever words the rule anew. */
+  const displaced = current.versions?.length ? tx.get(`r:${current.versions.at(-1)}`) : null, checked = current.check?.at ?? "";
+  const wordedAt = displaced?.kind === "rule" ? displaced.changedAt : current.createdAt;
+  const privateSince = current.privateSince && current.privateSince > checked ? current.privateSince : current.hints.length && wordedAt > checked ? wordedAt : undefined;
   const wordingRevision = revisedBy.revertedTo
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
+    ...(privateSince ? { privateSince } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
   tx.put(updated);
   return { updated, version };
@@ -500,7 +505,10 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       if ([...applied, ...misled].some(id => !delivered.has(id))) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "applied and misled must name rules this attempt actually received");
       if (input.applied !== undefined) request.applied = [...applied];
       if (input.misled !== undefined) request.misled = [...misled];
-      request.usageAt = now;
+      /* A decision covers the reports its curator saw, up to a time; one that
+         is saved after them is later, whenever its agent began to answer. */
+      const latest = latestMisledAt(misled);
+      request.usageAt = latest && latest >= now ? new Date(Date.parse(latest) + 1).toISOString() : now;
     }
     const policyFor = (scope: string) => ({
       get canCurate() { return basePolicy.forScope(scope).canCurate; },

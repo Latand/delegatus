@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TOOL_INPUT_SCHEMAS } from "@/lib/mcp/server";
 import { closeStateWriterConnections } from "@/lib/state/sqliteStateStore";
 import { ruleMarks } from "../ruleMarks";
-import { deleteRule, restoreRule, roleMemoryCollection } from "../roleStore";
+import { deleteRule, keepRuleForOperator, leaveLessons, recordLessonRequest, restoreRule, roleMemoryCollection } from "../roleStore";
 import type { RoleMemoryRule } from "../roleTypes";
 import { ruleFactsDatabase } from "../roleViewSource";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
-import { readCuration } from "./read";
+import { readCuration, reviewBatch } from "./read";
 import { claimPass, patchPass, type CuratorPass } from "./store";
 
 /* "Worth a check" from the two things that set it to the curator's decision
@@ -38,11 +39,13 @@ function seed(scope: string, rules: Partial<RoleMemoryRule>[]) {
   });
 }
 let reports = 0;
+const reportKey = (n: number) => `q:lane-${n}:build:1`;
+beforeEach(() => { reports = 0; });
 function report(rule: string, minutes: number) {
   roleMemoryCollection()!.boundedPatch(1, tx => tx.put({ kind: "request", project: PROJECT, roleId: "builder", pipelineId: `lane-${++reports}`, stageId: "build", attempt: 1,
     conversationId: "conversation_fixture", at: at(-120), usageAt: at(minutes), ruleIds: [], none: "Nothing new.", misled: [rule] }));
 }
-const mark = (rule: string) => ruleMarks(ruleFactsDatabase(), [rule]).get(rule);
+const mark = (rule: string) => ruleMarks(ruleFactsDatabase(), [rule]).get(rule)?.mark;
 const row = (rule: string) => roleMemoryCollection()!.get(`r:${rule}`) as RoleMemoryRule;
 const start = (minutes: number) => claimPass({ project: PROJECT, repoDir: root, now: NOW + minutes * 60_000 })!;
 const end = (pass: CuratorPass, minutes: number) => patchPass(pass.id, { state: "succeeded", endedAt: at(minutes) });
@@ -80,9 +83,9 @@ test("both kinds of mark lead the pass, and keep, reword and remove each settle 
   });
   expect([1, 2, 3].map(n => mark(id(n)))).toEqual([undefined, undefined, undefined]);
   expect([1, 2, 3].map(n => row(id(n)).check)).toEqual([
-    { at: at(2), through: at(-60), pass: pass.id, decision: "keep", why: "The address is an example, and it names nobody." },
-    { at: at(2), through: at(-20), pass: pass.id, decision: "reword", why: "Both reports lacked the date." },
-    { at: at(2), through: at(-25), pass: pass.id, decision: "remove", why: "Nothing stores that sample now." }]);
+    { at: at(2), through: "", pass: pass.id, decision: "keep", why: "The address is an example, and it names nobody." },
+    { at: at(2), through: at(-20), reports: [reportKey(2)], pass: pass.id, decision: "reword", why: "Both reports lacked the date." },
+    { at: at(2), through: at(-25), reports: [reportKey(3)], pass: pass.id, decision: "remove", why: "Nothing stores that sample now." }]);
   expect(row(id(4)).check).toBeUndefined();
   end(pass, 3);
 
@@ -166,4 +169,105 @@ test("the curator's tool takes keep with an apply only, and each kept rule needs
   expect(accepts({ action: "apply", scopes, keep })).toBe(true);
   expect(accepts({ action: "apply", scopes, keep: [{ id: id(1), note: "  " }] })).toBe(false);
   expect(accepts({ action: "read", keep })).toBe(false);
+});
+
+test("two reports of one instant are told apart: the one the pass never read stays open", async () => {
+  seed(SCOPE, [{ id: id(1) }]);
+  report(id(1), 1);
+  const pass = start(1);
+  await read(pass, 1);
+  report(id(1), 1);
+  const keep = [{ id: id(1), note: "The report misread the rule." }];
+  apply(pass, 2, [id(1)], { keep });
+  expect(mark(id(1))).toEqual({ reasons: ["misled"], at: at(1), misled: 1 });
+  await read(pass, 3);
+  apply(pass, 4, [id(1)], { keep });
+  expect([mark(id(1)), row(id(1)).check?.reports]).toEqual([undefined, [reportKey(1), reportKey(2)]]);
+});
+
+test("a report written through the lesson tool is always later than the reports before it", () => {
+  seed(SCOPE, [{ id: id(1) }]);
+  fs.mkdirSync(path.join(root, "role-memory"));
+  using deliveries = new Database(path.join(root, "role-memory", "delivery.sqlite"));
+  deliveries.exec("CREATE TABLE deliveries(body TEXT)");
+  for (const n of [1, 2]) deliveries.query("INSERT INTO deliveries VALUES (?)").run(JSON.stringify({ schemaVersion: 1, conversationId: "conversation_fixture", confirmed: true,
+    attempt: { pipelineId: `lane-tool-${n}`, stageId: "build", attempt: 1 }, rules: [{ id: id(1) }] }));
+  for (const n of [1, 2]) {
+    const from = { project: PROJECT, pipelineId: `lane-tool-${n}`, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" };
+    recordLessonRequest({ ...from, at: at(-5) });
+    leaveLessons({ request: from, source: from, none: "Nothing new.", now: at(1), lessons: [], misled: [id(1)] });
+  }
+  expect(mark(id(1))).toEqual({ reasons: ["misled"], at: new Date(Date.parse(at(1)) + 1).toISOString(), misled: 2 });
+});
+
+test("an ordinary rewrite leaves a privacy mark open until the curator decides, and a new hint opens another", async () => {
+  seed(SCOPE, [{ id: id(1), hints: ["email_address"] }]);
+  const rewrite = (n: number, minutes: number, rule: string) => {
+    const from = { project: PROJECT, pipelineId: `lane-edit-${n}`, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" };
+    recordLessonRequest({ ...from, at: at(minutes - 1) });
+    leaveLessons({ request: from, source: from, none: null, now: at(minutes), lessons: [], rewrite: { id: id(1), rule, why: "An earlier change was accepted unseen." } });
+  };
+  rewrite(1, -30, "Inspect the stored sample and its owner before changing it.");
+  rewrite(2, -20, "Inspect the stored sample, its owner and its date before changing it.");
+  expect([row(id(1)).hints, mark(id(1))]).toEqual([[], { reasons: ["private"], at: at(-60) }]);
+  const pass = start(0);
+  expect((await read(pass, 1)).rules[0]).toMatchObject({ id: id(1), worthACheck: { reasons: ["private"] } });
+  apply(pass, 2, [id(1)], { keep: [{ id: id(1), note: "The new words name nobody." }] });
+  expect([mark(id(1)), row(id(1)).check]).toMatchObject([undefined, { decision: "keep", why: "The new words name nobody." }]);
+  end(pass, 3);
+  rewrite(3, 10, "Write to owner@example.com before changing the stored sample.");
+  expect(mark(id(1))).toEqual({ reasons: ["private"], at: at(10) });
+});
+
+test.each([["at a later time", 5], ["in the same instant", 2]] as const)("an undo leaves a rule the owner took for theirs %s alone and undoes the rest", async (_, minutes) => {
+  seed(SCOPE, [{ id: id(1) }, { id: id(2) }, { id: id(3) }]);
+  const pass = start(0), note = "It reads better.";
+  await read(pass, 1);
+  apply(pass, 2, [id(1), id(2), id(3), `split:${id(3)}:1`], {
+    rewrite: [{ id: id(1), rule: "Inspect the first sample and its date.", note }, { id: id(2), rule: "Inspect the second sample and its date.", note }],
+    split: [{ id: id(3), note, parts: [{ to: SCOPE, rule: "Inspect the third sample before changing it." }, { to: SCOPE, rule: "Date the third sample before changing it." }] }] });
+  end(pass, 3);
+  const active = () => { const held = roleMemoryCollection()!.get(`s:${SCOPE}`); return held?.kind === "scope" ? held.active : []; };
+  const part = active().find(key => row(key).rule === "Date the third sample before changing it.")!;
+  for (const key of [id(1), part]) keepRuleForOperator(key, at(minutes));
+  const { skipped } = await revertCuratorPass(pass.id, at(6));
+  expect([...skipped].sort()).toEqual([id(1), part].sort());
+  expect(row(id(1))).toMatchObject({ rule: "Inspect the first sample and its date.", state: "active", keptByOperatorAt: at(minutes) });
+  expect(row(part)).toMatchObject({ rule: "Date the third sample before changing it.", state: "active", keptByOperatorAt: at(minutes) });
+  expect(row(id(2)).rule).toBe(`Inspect the stored sample ${id(2)} before changing it.`);
+  expect(active()).toEqual(expect.arrayContaining([id(1), id(2), part]));
+});
+
+test("a merge into a rule the owner keeps cannot reword it, and one that leaves its words keeps it theirs", async () => {
+  seed(SCOPE, [{ id: id(1), keptByOperatorAt: at(-50) }, { id: id(2) }, { id: id(3) }]);
+  report(id(1), -30);
+  const pass = start(0), note = "Both ask for the same thing.", words = row(id(1)).rule;
+  await read(pass, 1);
+  const merge = (rule: string) => ({ merge: [{ into: id(1), from: [id(2)], rule, note }] });
+  expect(() => apply(pass, 2, [id(1), id(3)], merge("Inspect any sample before it is changed."))).toThrow(expect.objectContaining({ code: "CURATE_KEPT" }));
+  expect(() => apply(pass, 2, [id(1), id(3)], { merge: [{ into: id(1), from: [id(2)], rule: words, why: "Another reason than the one the owner kept.", note }] })).toThrow(expect.objectContaining({ code: "CURATE_KEPT" }));
+  expect([row(id(1)).rule, row(id(1)).changedAt, row(id(2)).state, mark(id(1))?.misled]).toEqual([words, at(-60), "active", 1]);
+  apply(pass, 3, [id(1), id(3)], { ...merge(words), keep: [{ id: id(1), note: "The report misread the rule." }] });
+  expect([row(id(1)).rule, row(id(1)).keptByOperatorAt, row(id(2)).state, mark(id(1)), row(id(1)).check?.decision]).toEqual([words, at(-50), "merged", undefined, "keep"]);
+});
+
+test("marks that return every time leave room for a correction and for the scope longest without a review", () => {
+  const scopes = Array.from({ length: 10 }, (_, n) => ({ scope: `scope-${n}`, correction: n === 9, last: "" }));
+  const seen: string[][] = [], last = new Map<string, string>();
+  for (let pass = 1; pass <= 6; pass++) {
+    const now = at(pass * 60), before = at(pass * 60 - 1);
+    // Five scopes are marked again after every pass, and one gets its first mark in the fourth.
+    const batch = reviewBatch(scopes.map((row, n) => ({ ...row, last: last.get(row.scope) ?? "", correction: row.correction && !last.has(row.scope), ...(n < 5 || n === 7 && pass >= 4 ? { markedAt: before } : {}) })));
+    expect([batch.length, new Set(batch).size]).toEqual([4, 4]);
+    seen.push(batch); for (const scope of batch) last.set(scope, now);
+  }
+  expect(seen[0]).toContain("scope-9");
+  // Every scope has had its turn, the marked ones more than once.
+  expect(new Set(seen.flat()).size).toBe(10);
+  expect(seen.slice(0, 4).flat()).toEqual(expect.arrayContaining(["scope-5", "scope-6", "scope-8"]));
+  // A new mark beats marks that a review left open.
+  const open = (scope: string, reviewed: number, marked: number) => ({ scope, correction: false, last: at(reviewed), markedAt: at(marked) });
+  expect(reviewBatch([open("old-a", 10, 1), open("old-b", 9, 1), open("new", 20, 21)])[0]).toBe("new");
+  // With nothing marked, the order of ordinary work stands.
+  expect(reviewBatch(scopes.slice(3).map(row => ({ ...row, correction: false })))).toEqual(["scope-3", "scope-4", "scope-5", "scope-6"]);
 });

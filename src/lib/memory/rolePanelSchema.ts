@@ -12,6 +12,9 @@ export const passProject = "json_extract(value_json, '$.project')";
 export const passClaimedAt = "coalesce(json_extract(value_json, '$.claimedAt'), '')";
 export const passRows = `collection='role_memory_curation' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
   AND json_extract(value_json, '$.kind')='pass'`;
+/** Runs that broke off, by when they ended. */
+export const passEndedAt = "coalesce(json_extract(value_json, '$.endedAt'), json_extract(value_json, '$.claimedAt'), '')";
+export const unfinishedPassRows = `${passRows} AND json_extract(value_json, '$.state') IN ('failed', 'partial')`;
 
 export const validJson = (prefix: string) => `CASE WHEN json_valid(${prefix}value_json) THEN ${prefix}value_json END`;
 const scopes = (prefix: string, from = "") => `INSERT INTO role_memory_panel_scopes
@@ -95,6 +98,8 @@ export const rolePanelSchema = [
     ON state_rows(${leftScope}, ${ruleChangedAt} DESC, row_key DESC) WHERE ${leftRules}`,
   `CREATE INDEX IF NOT EXISTS role_memory_panel_pass
     ON state_rows(${passProject}, ${passClaimedAt} DESC, row_key DESC) WHERE ${passRows}`,
+  `CREATE INDEX IF NOT EXISTS role_memory_panel_unfinished
+    ON state_rows(${passProject}, ${passEndedAt} DESC, row_key DESC) WHERE ${unfinishedPassRows}`,
 ];
 
 export function backfillRolePanel(db: Database, prior: ReadonlySet<string>) {

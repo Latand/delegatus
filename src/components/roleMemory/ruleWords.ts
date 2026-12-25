@@ -91,7 +91,7 @@ export function ruleWords(t: TFunction, locale: Locale) {
     state: (rule: PanelRule, since: string, acting: boolean): { tone: Tone | null; words: string; more?: string } => {
       if (rule.mark) return { tone: "doubt", words: doubt(rule.mark), ...(acting ? { more: t("rulesWindow.doubt.row") } : {}) };
       if (isNew(rule, since)) return { tone: "new", words: t("rulesWindow.state.new", { when: when(rule.createdAt) }), more: by("added", authorOf(rule)) };
-      if (isReworded(rule, since)) return { tone: "reworded", words: t("rulesWindow.state.reworded", { when: when(rule.revisedBy!.at) }), more: by("changed", revisedBy(rule.revisedBy!)) };
+      if (isReworded(rule, since)) return { tone: "reworded", words: t("rulesWindow.state.reworded", { when: when(rule.worded!.at) }), ...(rule.worded!.by ? { more: by("changed", revisedBy({ ...rule.worded, by: rule.worded!.by })) } : {}) };
       return { tone: null, words: t(acting ? "rulesWindow.state.inUse" : "rulesWindow.state.added", { age: age(rule.createdAt) }) };
     },
     /** Who the rule came from, when, and after what. */

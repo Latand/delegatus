@@ -11,8 +11,8 @@ import type { LevelNumbers, PanelNumbers, RuleListQuery } from "@/lib/memory/rul
    draws; the store reads those that are missing or older than the overview
    and keeps what it held until the newer list is whole. */
 
-/** Names one read: `overview`, `passes`, or a kind with what it is asked about: `rules|<query>`, `active|<scope>`,
-    `versions|<rule id>`, `rule|<ids>`, `changes|<filter>`, `run|<pass id>`. */
+/** Names one read: `overview`, or a kind with what it is asked about: `rules|<query>`, `active|<scope>`,
+    `versions|<rule id>`, `rule|<ids>`, `changes|<filter>`, `run|<pass id> <kind of change>`. */
 export type ReadKey = string;
 export const readKey = (kind: "active" | "versions" | "rule" | "changes" | "run", target: string): ReadKey => `${kind}|${target}`;
 /** One list of rules; equal lists have equal names. */
@@ -26,7 +26,8 @@ export interface RulesReading {
   project: string; enabled: boolean; pausedBy?: "memorySource";
   scopes: PanelScope[];
   numbers?: PanelNumbers;
-  curation: { lastAt: string | null; nextAt?: string | null; running: boolean; passes: Rows<PanelPass> };
+  /** `passes` are the latest runs; `more` says that older ones are kept too. The feed tells what each did. */
+  curation: { lastAt: string | null; nextAt?: string | null; running: boolean; passes: PanelPass[]; more: boolean };
 }
 export type RuleAction = "delete" | "restore" | "revert" | "revert-pass";
 /** What the reader pressed, with the rule or text it was pressed on: neither has to be in a list that was read. */
@@ -54,7 +55,7 @@ export interface HeldList {
   chars?: number;
   /** For a search: how many rules match, and whether that is all of them. */
   matches?: number; complete?: boolean;
-  /** Everything one curator run changed. */
+  /** Everything one curator run did of a kind. */
   count?: number;
 }
 export type Lists = ReadonlyMap<ReadKey, HeldList>;
@@ -65,9 +66,13 @@ export function rowsOf<T>(lists: Lists, key: ReadKey): Rows<T> {
 
 /** Added within the week that the numbers count, or reworded within it. A rule is one of them at most. */
 export const isNew = (rule: PanelRule, since: string) => rule.createdAt >= since;
-export const isReworded = (rule: PanelRule, since: string) => !isNew(rule, since) && !!rule.revisedBy && rule.revisedBy.at >= since;
+export const isReworded = (rule: PanelRule, since: string) => !isNew(rule, since) && !!rule.worded && rule.worded.at >= since;
 
 export interface Held { overview: RoleMemoryPanelView; lists: Lists }
+
+/** One rule fewer in each number it counted in, or one more with a step of -1. */
+const taken = (rule: PanelRule, since: string, step: number) => <T extends LevelNumbers>(counted: T): T => ({ ...counted, added: counted.added - (isNew(rule, since) ? step : 0),
+  reworded: counted.reworded - (isReworded(rule, since) ? step : 0), marked: counted.marked - (rule.mark ? step : 0) });
 
 /** What is held as `press` leaves it, as far as the client can tell. Undoing a run changes what only the server knows. */
 export function predictedRules(held: Held, press: RulePress): Held {
@@ -78,11 +83,14 @@ export function predictedRules(held: Held, press: RulePress): Held {
   if (action === "revert") {
     const { version } = press;
     if (!version || !target) return held;
-    const revise = (rule: PanelRule): PanelRule => rule.id !== target.id ? rule : { ...rule, rule: version.rule, why: version.why, hints: version.hints };
+    const revise = (rule: PanelRule): PanelRule => rule.id !== target.id ? rule : { ...rule, rule: version.rule, why: version.why, hints: version.hints, worded: { at, by: "operator" } };
     for (const [key, { items }] of held.lists) {
       if (/^(?:rules|rule)\|/u.test(key) && (items as PanelLocatedRule[]).some(entry => entry.rule.id === target.id)) put(key, (items as PanelLocatedRule[]).map(entry => ({ ...entry, rule: revise(entry.rule) })));
     }
-    return { ...held, lists };
+    /* Its words are of today now, so the week counts it among the reworded. */
+    const since = held.overview.numbers?.since ?? "", told = <T extends LevelNumbers>(counted: T): T => taken(revise(target), since, -1)(taken(target, since, 1)(counted));
+    return { lists, overview: { ...held.overview, scopes: held.overview.scopes.map(scope => scope.scope === level ? { ...scope, week: told(scope.week) } : scope),
+      ...(held.overview.numbers ? { numbers: told(held.overview.numbers) } : {}) } };
   }
   if (!target || !level || !held.overview.scopes.some(scope => scope.scope === level)) return held;
   const gone = action === "delete", since = held.overview.numbers?.since ?? "";
@@ -96,7 +104,7 @@ export function predictedRules(held: Held, press: RulePress): Held {
     if (kind === "rule") put(key, (list.items as PanelLocatedRule[]).map(entry => entry.rule.id === id ? { ...entry, rule: settle(entry.rule) } : entry));
     else if (kind === "run") put(key, (list.items as PanelChange[]).map(restate));
     else if (kind === "changes") {
-      const items = (list.items as PanelChangeEntry[]).map((entry): PanelChangeEntry => entry.kind === "change" ? { ...entry, change: restate(entry.change) }
+      const items = (list.items as PanelChangeEntry[]).map((entry): PanelChangeEntry => entry.kind === "change" ? { ...entry, change: restate(entry.change) } : entry.kind === "broken" ? entry
         : { ...entry, run: { ...entry.run, groups: Object.fromEntries(Object.entries(entry.run.groups).map(([did, group]) => [did, { ...group, items: group.items.map(restate) }])) } });
       put(key, asked === "" || asked === "removed" ? [change, ...items] : items);
     } else if (kind === "rules") {
@@ -118,13 +126,11 @@ export function predictedRules(held: Held, press: RulePress): Held {
     }
   }
   const step = gone ? 1 : -1, { numbers } = held.overview;
-  const moved = { added: isNew(target, since) ? step : 0, reworded: isReworded(target, since) ? step : 0, marked: target.mark ? step : 0 };
-  const less = <T extends LevelNumbers>(counted: T): T => ({ ...counted, added: counted.added - moved.added, reworded: counted.reworded - moved.reworded, marked: counted.marked - moved.marked });
+  const less = taken(target, since, step);
   const wasRemoved = gone || !target.removed || target.removed.at >= since;
   return { lists, overview: { ...held.overview,
-    scopes: held.overview.scopes.map(scope => scope.scope !== level ? scope : { ...scope, activeCount: Math.max(0, scope.activeCount - step), leftCount: Math.max(0, scope.leftCount + step) }),
-    ...(numbers ? { numbers: { ...less(numbers), levels: { ...numbers.levels, [level]: less(numbers.levels[level] ?? { added: 0, reworded: 0, marked: 0 }) },
-      removed: numbers.removed + (wasRemoved ? step : 0), removedInAll: numbers.removedInAll + step } } : {}) } };
+    scopes: held.overview.scopes.map(scope => scope.scope !== level ? scope : { ...scope, activeCount: Math.max(0, scope.activeCount - step), leftCount: Math.max(0, scope.leftCount + step), week: less(scope.week) }),
+    ...(numbers ? { numbers: { ...less(numbers), removed: numbers.removed + (wasRemoved ? step : 0), removedInAll: numbers.removedInAll + step } } : {}) } };
 }
 
 interface Snapshot { reading: RulesReading | null; served: RulesReading | null; failed: ReadonlySet<ReadKey>; saveFailed: boolean; lists: Lists }
@@ -134,7 +140,7 @@ class ChangedDuringRead extends Error {}
 function overviewOf(value: unknown): RoleMemoryPanelView {
   const view = value as RoleMemoryPanelView | null;
   if (!view || typeof view.enabled !== "boolean" || !Array.isArray(view.curation?.passes) || !Array.isArray(view.scopes)
-    || !view.scopes.every(scope => Number.isSafeInteger(scope?.activeCount) && Number.isSafeInteger(scope.leftCount))) throw new Error("role memory answer");
+    || !view.scopes.every(scope => Number.isSafeInteger(scope?.activeCount) && Number.isSafeInteger(scope.leftCount) && !!scope.week)) throw new Error("role memory answer");
   return view;
 }
 type Page = PanelPage<unknown> & Pick<HeldList, "chars" | "matches" | "complete" | "count"> & { revision?: number };
@@ -144,11 +150,13 @@ function pageOf(value: unknown): Page {
   return page;
 }
 
+/** What a level's rows depend on: its rules and what agents reported of them. */
+const rowsStamp = (scope: PanelScope) => `${levelStamp(scope)}:${scope.leftCount}:${scope.used}`;
 const levelStamp = (scope: Pick<PanelScope, "revision" | "activeCount">) => `${scope.revision}:${scope.activeCount}`;
 /** What tells one row of a list from another. A run can change one rule twice, in two ways. */
 const rowId = (row: unknown): string => {
-  const { id, did, rule, run, change, at } = row as { id?: string; did?: string; rule?: PanelRule | string; run?: { id: string }; change?: PanelChange; at?: string };
-  return run ? run.id : change ? `${at}/${change.did}/${change.id}` : id !== undefined ? `${did ?? ""}/${id}` : (rule as PanelRule).id;
+  const { id, did, rule, run, pass, change, at } = row as { id?: string; did?: string; rule?: PanelRule | string; run?: { id: string }; pass?: { id: string }; change?: PanelChange; at?: string };
+  return run ?? pass ? (run ?? pass)!.id : change ? `${at}/${change.did}/${change.id}` : id !== undefined ? `${did ?? ""}/${id}` : (rule as PanelRule).id;
 };
 
 class ProjectRules {
@@ -237,13 +245,11 @@ class ProjectRules {
     for (const [key, list] of after.lists) if (list !== this.lists.get(key)) this.lists.set(key, { ...list, stamp: "" });
   }
 
-  private static reading({ overview, lists }: Held): RulesReading {
-    const known = new Set(overview.curation.passes.map(pass => pass.id)), older = rowsOf<PanelPass>(lists, "passes");
+  private static reading({ overview }: Held): RulesReading {
     return { project: overview.project, enabled: overview.enabled, ...(overview.pausedBy ? { pausedBy: overview.pausedBy } : {}), scopes: overview.scopes,
       ...(overview.numbers ? { numbers: overview.numbers } : {}),
       curation: { lastAt: overview.curation.lastAt, ...(overview.curation.nextAt === undefined ? {} : { nextAt: overview.curation.nextAt }), running: overview.curation.running ?? false,
-        passes: { read: true, pages: older.pages, more: older.read ? older.more : overview.curation.next !== null,
-          items: [...overview.curation.passes, ...older.items.filter(pass => !known.has(pass.id))] } } };
+        passes: overview.curation.passes, more: overview.curation.next !== null } };
   }
 
   private publish() {
@@ -253,26 +259,27 @@ class ProjectRules {
     for (const listener of this.listeners) listener();
   }
 
-  private levels() { return this.overview!.scopes.map(scope => `${scope.scope}=${levelStamp(scope)}`).join("|"); }
 
   /** What the overview says a list should look like; null when it no longer names its level. */
   private stampOf(want: RuleWant): string | null {
-    const { curation, numbers, scopes } = this.overview!;
+    const { curation, numbers, scopes } = this.overview!, every = (stamp: (scope: PanelScope) => string) => scopes.map(scope => `${scope.scope}=${stamp(scope)}`).join("|");
     if (want.stamp !== undefined) return want.stamp;
-    if (want.key === "passes") return `${curation.next}:${this.undone}`;
-    const level = want.key.startsWith("active|") ? want.key.slice(7) : want.key.startsWith("rules|") ? new URLSearchParams(want.key.slice(6)).get("target") : null;
+    /* A run tells of itself: it can start, end or break off without a change to a rule, and its undo moves only what it had changed. */
+    if (/^(?:changes|run)\|/u.test(want.key)) return `${every(scope => `${levelStamp(scope)}:${scope.leftCount}`)}:${curation.passes[0]?.id}:${curation.passes[0]?.state}:${curation.passes[0]?.endedAt}:${curation.lastAt}:${this.undone}`;
+    const query = want.key.startsWith("rules|") ? new URLSearchParams(want.key.slice(6)) : null, level = want.key.startsWith("active|") ? want.key.slice(7) : query?.get("target") ?? null;
     const scope = level === null ? undefined : scopes.find(candidate => candidate.scope === level);
     if (level !== null && !scope) return null;
     if (want.key.startsWith("active|")) return levelStamp(scope!);
-    /* An agent's report can mark a rule without changing its level, and a run can end without changing a rule. */
-    return `${scope ? `${levelStamp(scope)}:${scope.leftCount}` : `${this.levels()}:${curation.lastAt}:${this.undone}`}:${numbers?.marked}`;
+    /* A list of the week also changes as the week goes by: what it held falls out of it without a write. */
+    const only = query?.get("only"), counted = scope ? scope.week : numbers, week = only === "new" ? counted?.added : only === "reworded" ? counted?.reworded : "";
+    return `${scope ? rowsStamp(scope) : every(rowsStamp)}:${week}`;
   }
 
   private task(): { key: ReadKey; want?: RuleWant; stamp?: string } | null {
     if (this.due && !this.waiting.has("overview")) return { key: "overview" };
     if (!this.overview) return null;
     for (const want of [...this.wants.values()].flat()) {
-      if (this.waiting.has(want.key) || want.key === "passes" && this.overview.curation.next === null) continue;
+      if (this.waiting.has(want.key)) continue;
       const stamp = this.stampOf(want), held = this.lists.get(want.key);
       if (stamp === null || (held?.stamp === stamp && (held.next === null || held.pages >= want.pages))) continue;
       return { key: want.key, want, stamp };
@@ -302,9 +309,12 @@ class ProjectRules {
   }
 
   private async get(panel: string, target: string, cursor: string, signal: AbortSignal): Promise<unknown> {
-    const asked = panel === "rules" ? Object.fromEntries(new URLSearchParams(target)) : !target ? {} : panel === "changes" ? { only: target } : { target };
-    const query = new URLSearchParams({ project: this.project, panel, ...asked, ...(cursor ? { cursor } : {}) });
-    const response = await fetch(`/api/role-memory?${query}`, { cache: "no-store", signal });
+    const asked = panel === "rules" ? Object.fromEntries(new URLSearchParams(target)) : !target ? {} : panel === "changes" ? { only: target }
+      : panel === "run" ? (([id, only]) => ({ target: id!, ...(only ? { only } : {}) }))(target.split(" ")) : { target };
+    const question = { project: this.project, panel, ...asked, ...(cursor ? { cursor } : {}) };
+    /* What a person typed goes in the body: a URL is written down by servers on its way. */
+    const response = await ("q" in question ? fetch("/api/role-memory", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(question), signal })
+      : fetch(`/api/role-memory?${new URLSearchParams(question)}`, { cache: "no-store", signal }));
     /* A cursor is refused once the list it belongs to changed. */
     if (response.status === 400 && cursor) throw new ChangedDuringRead();
     if (!response.ok) throw new Error("role memory read");
@@ -330,7 +340,7 @@ class ProjectRules {
     const from = held?.stamp === stamp ? held : draft?.stamp === stamp ? draft : null;
     const bar = key.indexOf("|");
     const [kind, target] = bar < 0 ? [key, ""] : [key.slice(0, bar), key.slice(bar + 1)];
-    const cursor = from ? from.next! : key === "passes" ? this.overview!.curation.next! : "";
+    const cursor = from ? from.next! : "";
     const page = pageOf(await this.get(kind, target, cursor, signal));
     const known = new Set(from?.items.map(rowId));
     const before = from?.items ?? [], chars = page.chars ?? from?.chars;

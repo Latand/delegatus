@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
-import { ago, dom, level, many, pass, rule, withRules, type Mounted, type Read } from "./rulesWindow.harness";
+import { logRequests } from "next/dist/server/dev/log-requests";
+import { ago, ahead, clockAt, dom, level, many, pass, rule, withRules, type Mounted, type Read } from "./rulesWindow.harness";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
 import type { PanelChange } from "@/lib/memory/ruleChanges";
@@ -20,7 +21,7 @@ const sample = (project: string, more: Partial<SampleView> = {}): SampleView => 
   level("role:*:builder", [rule("be_one")]), level(HERE(project, "reviewer"), [rule("rv_one", { roleId: "reviewer" }), rule("rv_two", { roleId: "reviewer", createdAt: ago(20) })]),
   level(`project:${project}`, [rule("p_mark", { hints: ["sample"] as never, misled: { count: 2, at: ago(1) }, mark: { reasons: ["private", "misled"], at: ago(1), misled: 2 } }), rule("p_one", { createdAt: ago(90) })]),
   level("machine", []),
-], curation: { lastAt: ago(0.25), nextAt: new Date(Date.now() + 3_600_000).toISOString(), newLessons: 0, passes: [pass("pass_same")] }, ...more });
+], curation: { lastAt: ago(0.25), nextAt: ahead(1), newLessons: 0, passes: [pass("pass_same")] }, ...more });
 
 const show = (screen: Mounted, project: string, focusRule?: string) => screen.show(<RulesWindow project={project} focusRule={focusRule} onClose={() => {}} />);
 const asked = (reads: Read[], panel: string) => reads.filter(read => read.panel === panel);
@@ -47,11 +48,11 @@ test("the first screen is readable from the overview alone, and a level is read 
   expect(screen.reads).toHaveLength(2);
   expect(screen.ids()).toEqual(["p_mark", "p_one"]);
   /* A longer one waits for what stands out in it, so no row moves later. Forty rules can fill a level, so its size is asked for as well. */
-  screen.server.hold = read => read.query.get("only") === "marked";
+  screen.server.hold = read => read.query.get("only") === "reworded";
   await screen.scroll(LEVEL(HERE("overview")));
   expect(screen.all(`${LEVEL(HERE("overview"))} [data-learned-rule]`)).toHaveLength(0);
   screen.server.hold = () => false; await screen.open()[0]!.answer(); await screen.settle();
-  expect(screen.reads.slice(2).map(read => `${read.panel}/${read.query.get("only") ?? read.query.get("target")}`)).toEqual([`rules/${HERE("overview")}`, "rules/marked", "rules/reworded", `active/${HERE("overview")}`]);
+  expect(screen.reads.slice(2).map(read => `${read.panel}/${read.query.get("only") ?? read.query.get("target")}`)).toEqual([`rules/${HERE("overview")}`, "rules/reworded", `active/${HERE("overview")}`]);
   expect(screen.ids()).toEqual(["p_mark", "p_one", "b_new", "b_worded"]);
   expect(screen.profileCalls).toEqual([]);
 }));
@@ -59,7 +60,7 @@ test("the first screen is readable from the overview alone, and a level is read 
 test("every page of a long level is read when it is opened, one read at a time and never the whole project", () => withRules(sample("pages"), async screen => {
   screen.server.page = 7;
   await show(screen, "pages"); await screen.scroll();
-  expect(asked(screen.reads, "rules").filter(read => read.query.get("target") === HERE("pages"))).toHaveLength(1);
+  expect(asked(screen.reads, "rules").filter(read => read.query.get("target") === HERE("pages") && !read.query.has("only"))).toHaveLength(1);
   await screen.press(`[data-rules-whole="${HERE("pages")}"]`); await screen.settle(60);
   expect(screen.all(`${LEVEL(HERE("pages"))} [data-learned-rule]`)).toHaveLength(40);
   expect(new Set(screen.all(`${LEVEL(HERE("pages"))} [data-learned-rule]`).map(row => row.dataset.learnedRule)).size).toBe(40);
@@ -224,7 +225,119 @@ test("a page without a match is not the end of a list", () => withRules(sample("
   expect(screen.ids("data-rule-change")).toEqual(["removed"]);
 }));
 
+test("what was searched for stands in no address and in no line a server logs, on the first page, the next and a refused one", () => withRules(sample("quiet-search"), async screen => {
+  const lines: string[] = [], write = process.stdout.write;
+  process.stdout.write = ((line: string) => { lines.push(line); return true; }) as typeof write;
+  try {
+    screen.server.page = 6;
+    await show(screen, "quiet-search");
+    await screen.type("[data-rules-search]", "what to do");
+    await screen.scroll();
+    expect(screen.ids().length).toBeGreaterThan(6);
+    screen.server.refuse = () => true;
+    await screen.type("[data-rules-search]", "what else to do");
+    expect(screen.$("[data-rules-read-failed]")).not.toBeNull();
+    for (const read of screen.reads) logRequests({ method: "POST", url: read.url } as never, { statusCode: 200 } as never, undefined as never, BigInt(0), BigInt(1), undefined, undefined, undefined, undefined);
+  } finally { process.stdout.write = write; }
+  const searches = screen.reads.filter(read => read.query.has("q"));
+  expect(searches.some(read => read.query.has("cursor"))).toBe(true);
+  expect(new Set(searches.map(read => read.query.get("list")))).toEqual(new Set(["active", "removed"]));
+  expect(lines.length).toBeGreaterThanOrEqual(screen.reads.length);
+  for (const line of [...lines, ...screen.reads.map(read => read.url)]) expect(line).not.toMatch(/what|to.do|q=/u);
+}));
+
+test("a chip reads the chosen role alone, a page as it is scrolled, and every match is reached under its role", () => {
+  const marked = (index: number) => ({ mark: { reasons: ["misled" as const], at: ago(1), misled: 1 }, misled: { count: 1, at: ago(1) }, createdAt: ago(60 + index) });
+  const roles = ["builder", "reviewer", "architect"], view = (project: string): SampleView => ({ ...sample(project), scopes: [level(`project:${project}`, [rule("p_one")]), ...roles.map(role => level(HERE(project, role), many(`${role}_`, 25, marked)))] });
+  return withRules(view("chip-pages"), async screen => {
+    screen.server.page = 10;
+    await show(screen, "chip-pages");
+    await screen.press("[data-rules-whose]"); await screen.press('[data-rules-reader-choice="reviewer"]'); await screen.scroll();
+    const narrowed = () => screen.reads.filter(read => read.query.get("only") === "marked");
+    await screen.press('[data-rules-state="marked"]');
+    expect(narrowed().map(read => read.query.get("target"))).toEqual([HERE("chip-pages", "reviewer")]);
+    expect(screen.text(`${LEVEL(HERE("chip-pages", "reviewer"))} [data-rules-count]`)).toBe("25");
+    expect(screen.ids()).toHaveLength(10);
+    for (const length of [20, 25, 25]) { await screen.scroll(); expect(screen.ids()).toHaveLength(length); }
+    expect([narrowed().length, new Set(screen.ids()).size]).toEqual([3, 25]);
+    /* For every role the levels follow each other, and one that has none is not asked about. */
+    await screen.press("[data-rules-whose]"); await screen.press('[data-rules-reader-choice=""]');
+    for (let page = 0; page < 6; page++) await screen.scroll();
+    expect(screen.ids()).toHaveLength(75);
+    expect(screen.all("[data-rules-reader]").map(row => row.dataset.rulesReader)).toEqual(["builder", "reviewer", "architect"]);
+    expect(narrowed().map(read => read.query.get("target"))).not.toContain("project:chip-pages");
+    expect(screen.busiest()).toBe(1);
+  });
+});
+
+test("rules that left are browsed by the day they left without a question, a page at a time, and one of them comes back", () => {
+  const left = Array.from({ length: 14 }, (_, index) => rule(`old${String(index).padStart(2, "0")}`, { state: "archived", reason: "stale", removed: { at: ago(200 + index), by: "server" } }));
+  return withRules({ ...sample("browse"), scopes: [level("project:browse", [rule("p_one")], left)] }, async screen => {
+    screen.server.page = 6;
+    await show(screen, "browse");
+    await screen.press('[data-rules-link="feed"]');
+    await screen.press(`${shown} [data-rules-link="removed"]`);
+    expect(screen.text(`${shown} h3`)).toBe(en("rulesWindow.feed.goneInAll", { count: 14 }));
+    expect(screen.ids("data-left-rule")).toHaveLength(6);
+    for (let page = 0; page < 3; page++) await screen.scroll(shown);
+    expect(screen.ids("data-left-rule")).toEqual(left.map(entry => entry.id));
+    expect(asked(screen.reads, "rules").filter(read => read.query.get("list") === "removed").every(read => !read.query.has("q"))).toBe(true);
+    await screen.press(`${shown} [data-left-rule="old03"] > button`);
+    await screen.press(`${shown} [data-left-rule-restore="old03"]`);
+    expect(screen.posts).toEqual([{ action: "restore", ruleId: "old03" }]);
+    await screen.press(`${shown} [data-rules-back]`);
+    expect(screen.ids("data-left-rule")).not.toContain("old03");
+    expect(screen.text(`${shown} h3`)).toBe(en("rulesWindow.feed.goneInAll", { count: 13 }));
+  });
+});
+
+test("what agents report of a rule reaches the lists and the opened rule at the next poll, and a poll that brings nothing reads no list", () => withRules(sample("reports"), async screen => {
+  const held = screen.server.view.scopes.find(scope => scope.scope === "project:reports")!, change = (extra: object) => { held.active = held.active.map(entry => entry.id === "p_mark" ? { ...entry, ...extra } : entry); };
+  await show(screen, "reports"); await screen.scroll();
+  await screen.press(line("p_mark") + PRESS);
+  const doubt = () => screen.text(`${line("p_mark")} [data-rule-doubt]`), before = screen.reads.length;
+  await screen.poll();
+  expect(screen.reads.slice(before).map(read => read.panel)).toEqual(["overview"]);
+  /* One report more: the rule was marked already, so neither its level nor the number of marks moves. */
+  change({ misled: { count: 3, at: ago(0) }, mark: { reasons: ["private", "misled"], at: ago(0), misled: 3 }, applied: { count: 7, at: ago(0) } });
+  await screen.poll(); await screen.settle();
+  expect(doubt()).toContain(en("rulesWindow.doubt.misled.last", { count: 3, when: en("rulesWindow.today") }));
+  expect(screen.text(line("p_mark"))).toContain(en("rulesWindow.applied", { when: en("rulesWindow.today"), count: 7 }));
+  expect(screen.reads.slice(before).filter(read => read.panel === "rules").map(read => read.query.get("target"))).toEqual(["project:reports"]);
+  /* Closed and opened again, on the page of the rule itself. */
+  await show(screen, "reports", "p_mark");
+  await screen.show(null);
+  change({ applied: { count: 8, at: ago(0) } });
+  await show(screen, "reports", "p_mark"); await screen.settle();
+  expect(screen.text(`${shown} [data-rule-page="p_mark"]`)).toContain(en("rulesWindow.applied", { when: en("rulesWindow.today"), count: 8 }));
+}));
+
+test("a rule that is no longer of this week leaves the narrowed list without a write", () => withRules(sample("week-ends"), async screen => {
+  await show(screen, "week-ends");
+  await screen.press('[data-rules-state="reworded"]');
+  expect(screen.ids()).toEqual(["b_worded"]);
+  screen.server.view = { ...screen.server.view, now: ahead(24 * 6) };
+  await screen.poll(); await screen.settle();
+  expect(screen.ids()).toEqual([]);
+  expect(screen.text(shown)).toContain(en("rulesWindow.nothing"));
+}));
+
 /* ---- one rule ---- */
+
+test("a rule that was only moved keeps the day of its words, in its row, its chip and its life", () => withRules({ ...sample("moved"), scopes: [level("project:moved", [
+  rule("p_moved", { createdAt: ago(40), changedAt: ago(1), revisedBy: { by: "curator", at: ago(1) }, worded: undefined }),
+  rule("p_both", { createdAt: ago(40), changedAt: ago(1), revisedBy: { by: "curator", at: ago(1) }, worded: { at: ago(20), by: "agent", roleId: "reviewer" }, versions: [{ id: "v0", rule: "Rule p_both said less.", why: "", hints: [], createdAt: ago(40) }] }),
+  rule("p_worded", { createdAt: ago(40), revisedBy: { by: "curator", at: ago(2) } })])] }, async screen => {
+  await show(screen, "moved"); await screen.scroll();
+  expect(screen.text('[data-rules-state="reworded"]')).toBe(en("rulesWindow.chip.reworded", { count: 1 }));
+  await screen.press('[data-rules-state="reworded"]');
+  expect(screen.ids()).toEqual(["p_worded"]);
+  await screen.press('[data-rules-state="reworded"]'); await screen.press('[data-rules-whole="project:moved"]');
+  expect(["p_moved", "p_both", "p_worded"].map(id => screen.$(`${line(id)} [data-rule-state]`)!.dataset.ruleState)).toEqual(["age", "age", "reworded"]);
+  await screen.press(line("p_both") + PRESS);
+  const present = screen.text(`${line("p_both")} [data-rule-wording="p_both"] .rw-who`), words = ruleWords((key, params) => translate("en", key, params), "en");
+  expect(present).toContain(words.whoName("reviewer")); expect(present).toContain(words.date(ago(20)));
+}));
 
 test("an opened rule says why, whence, and how often it was applied, and reads its wordings only then", () => withRules(sample("opened"), async screen => {
   screen.server.view.scopes[0]!.active.find(held => held.id === "b_worded")!.tasks = 3;
@@ -399,6 +512,8 @@ test("the feed tells each change and each run once, and a run's rules past the f
   expect(screen.ids("data-run-rule")).toHaveLength(4);
   expect(asked(screen.reads, "run")).toHaveLength(0);
   await screen.press('[data-run-rest="reworded"]'); await screen.settle(40);
+  expect(screen.all('[data-run-group="reworded"] [data-run-rule]')).toHaveLength(5);
+  await screen.scroll(`${shown} [data-run-group="reworded"]`);
   expect(screen.all('[data-run-group="reworded"] [data-run-rule]')).toHaveLength(6);
   expect(screen.busiest()).toBe(1);
 }));
@@ -443,6 +558,71 @@ test("a run is undone from the feed, and says how many rules it left as they wer
   expect(screen.$('[data-curation-undo="pass_big"]')).toBeNull();
   expect(screen.text("[data-curation-skipped]")).toBe(en("rulesWindow.run.skipped", { count: 2 }));
 }));
+
+test("the feed reads a page of what happened, however many runs broke off before it, and the oldest is reached", () => {
+  const broken = Array.from({ length: 40 }, (_, index) => pass(`broken${String(index).padStart(2, "0")}`, { state: "failed", failure: "timed-out", claimedAt: ago(20 + index), endedAt: ago(20 + index) }));
+  return withRules({ ...sample("broken-runs"), scopes: [level("project:broken-runs", [rule("p_one", { createdAt: ago(300) })])], curation: { lastAt: ago(1), nextAt: null, newLessons: 0, passes: broken } }, async screen => {
+    screen.server.page = 10;
+    await show(screen, "broken-runs"); await screen.press('[data-rules-link="feed"]');
+    for (let poll = 0; poll < 3; poll++) await screen.poll();
+    expect(asked(screen.reads, "changes")).toHaveLength(1);
+    expect(asked(screen.reads, "passes")).toHaveLength(0);
+    for (let page = 0; page < 6; page++) await screen.scroll(shown);
+    expect(screen.ids("data-curation-pass")).toEqual(broken.map(held => held.id));
+  });
+});
+
+test("a run that only kept marked rules, or changed their order alone, says so and can be undone; one that changed nothing is only counted", () => withRules({ ...sample("kept-run"),
+  runs: { pass_kept: [change("p_one", "kept", { note: "The reports misread it." })] }, reordered: ["pass_order"],
+  curation: { lastAt: ago(1), nextAt: null, newLessons: 0, passes: [pass("pass_order", { claimedAt: ago(1) }), pass("pass_kept", { claimedAt: ago(2) }), pass("pass_same", { claimedAt: ago(3) })] } }, async screen => {
+  await show(screen, "kept-run"); await screen.press('[data-rules-link="feed"]');
+  expect(screen.ids("data-curation-pass")).toEqual(["pass_order", "pass_kept"]);
+  expect(screen.text('[data-curation-pass="pass_order"]')).toContain(en("rulesWindow.run.reordered"));
+  expect(screen.text('[data-curation-pass="pass_kept"]')).toContain(en("rulesWindow.run.kept", { count: 1 }));
+  expect(screen.text("[data-curator]")).toContain(`${en("rulesWindow.curator.same")}1`);
+  await screen.press('[data-curation-pass="pass_kept"] > button');
+  expect(screen.text('[data-run-group="kept"]')).toContain("The reports misread it.");
+  for (const id of ["pass_kept", "pass_order"]) {
+    if (id === "pass_order") await screen.press('[data-curation-pass="pass_order"] > button');
+    await screen.press(`[data-curation-undo="${id}"]`); await screen.settle();
+    expect(screen.$(`[data-curation-undo="${id}"]`)).toBeNull();
+  }
+  expect(screen.posts.map(post => post.ruleId)).toEqual(["pass_kept", "pass_order"]);
+}));
+
+for (const locale of ["en", "uk"] as const) for (const phone of [false, true]) test(`a rule the curator reworded shows its reason beside the changed words, among the first two and among the rest (${locale}, ${phone ? "phone" : "desktop"})`, () => {
+  setLocale(locale);
+  const project = `reasons-${locale}-${phone}`, changes = Array.from({ length: 5 }, (_, index) => change(`b0${index}`, "reworded", { before: { rule: `Rule b0${index} said it otherwise.`, why: "" }, ...(index === 4 ? {} : { note: `Reason ${index} of the curator.` }) }));
+  return withRules({ ...sample(project), runs: { pass_big: changes }, curation: { lastAt: ago(1), nextAt: null, newLessons: 0, passes: [pass("pass_big")] } }, async screen => {
+    await show(screen, project); await screen.press('[data-rules-link="feed"]');
+    await screen.press('[data-curation-pass="pass_big"] > button');
+    const said = () => screen.all('[data-run-group="reworded"] [data-run-rule]').map(row => [row.querySelectorAll("ins, del").length > 0, row.querySelector("small")!.textContent]);
+    expect(said()).toEqual([0, 1].map(index => [true, `Reason ${index} of the curator.`]));
+    await screen.press('[data-run-rest="reworded"]'); await screen.settle(40);
+    /* The rule's own reason is never given for the curator's. */
+    expect(said()).toEqual([...[0, 1, 2, 3].map(index => [true, `Reason ${index} of the curator.`]), [true, ""]]);
+  }, phone);
+});
+
+/* Midnight, and the days when the clocks go forward and back where this runs. */
+const zone = process.env.TZ;
+for (const [name, at] of [["noon", "2026-10-14T12:00:00"], ["midnight", "2026-10-14T00:00:00"], ["just after midnight", "2026-10-14T00:20:00"], ["the day after the clocks went forward", "2026-03-30T00:30:00"], ["the day the clocks go forward", "2026-03-29T12:00:00"],
+  ["the day the clocks go back", "2026-10-25T12:00:00"], ["the day after the clocks went back", "2026-10-26T00:30:00"]] as const) test(`days are told as the reader counts them: ${name}`, async () => {
+  process.env.TZ = "Europe/Kyiv";
+  const back = clockAt(new Date(at)), project = `clock-${at}`;
+  try {
+    await withRules({ ...sample(project), scopes: [level(`project:${project}`, [rule("today", { createdAt: ago(0) }), rule("yesterday", { createdAt: ago(1) }), rule("week", { createdAt: ago(6) }), rule("older", { createdAt: ago(8) })])] }, async screen => {
+      await show(screen, project); await screen.press(`[data-rules-whole="project:${project}"]`);
+      const words = ruleWords((key, params) => translate("en", key, params), "en"), state = (id: string) => screen.text(`${line(id)} .rw-status, ${line(id)} .rw-age`);
+      expect([state("today"), state("yesterday")]).toEqual(["today", "yesterday"].map(when => en("rulesWindow.state.new", { when: en(`rulesWindow.${when as "today"}`) })));
+      expect(state("week")).toBe(en("rulesWindow.state.new", { when: words.date(ago(6)) }));
+      expect(screen.text('[data-rules-state="new"]')).toBe(en("rulesWindow.chip.new", { count: 3 }));
+      await screen.press('[data-rules-link="feed"]');
+      expect(screen.all(`${shown} .rw-day > h4`).slice(0, 2).map(day => day.textContent)).toEqual([words.day(ago(0)), words.day(ago(1))]);
+      expect(words.day(ago(1))).toBe(words.sentence(en("rulesWindow.yesterday")));
+    });
+  } finally { back(); if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; }
+});
 
 test("another project's run offers no undo here", () => withRules(withRun("foreign"), async screen => {
   screen.server.empty = read => {
@@ -540,8 +720,8 @@ test("the window is a modal: Escape closes it once", () => withRules(sample("mod
 
 test("every state of a rule and of a run has its words in both languages", () => {
   const reasons = ["merged", "task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "problem", "budget", "deleted", "rewritten", "undone"];
-  const did = ["added", "reworded", "removed", "restored", "joined", "moved", "split"];
+  const did = ["added", "reworded", "removed", "restored", "joined", "moved", "split", "kept"];
   const keys = [...reasons.map(reason => `rulesWindow.reason.${reason}`), ...did.flatMap(verb => [`rulesWindow.did.${verb}`, `rulesWindow.did.you.${verb}`, `rulesWindow.group.${verb}`, `rulesWindow.run.${verb}`]),
-    "rulesWindow.checked.keep", ...["typed", "voice", "clicked"].map(author => `rulesWindow.origin.${author}`)];
+    "rulesWindow.checked.keep", "rulesWindow.run.reread", "rulesWindow.run.reordered", ...["typed", "voice", "clicked"].map(author => `rulesWindow.origin.${author}`)];
   for (const locale of ["en", "uk"] as const) for (const key of keys) expect(translate(locale, key as MessageKey)).not.toBe(key);
 });

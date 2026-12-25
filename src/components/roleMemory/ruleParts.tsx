@@ -16,7 +16,7 @@ import { EVERYONE, wordDiff, type Reach, type Reader, type RuleWords, type Tone,
 /** What the memory profile does with the rules, once there is one: the rules it leaves out, and the two presses that change that. */
 export interface RuleSync { excluded: ReadonlySet<string>; busy: boolean; onStop: (id: string) => void; onAgain: (id: string) => void }
 
-export type RulesPage = { at: "rules" } | { at: "feed"; kind: FeedKind } | { at: "rule"; id: string } | { at: "about" } | { at: "topic"; title: string; text?: string; ids: string[] };
+export type RulesPage = { at: "rules" } | { at: "feed"; kind: FeedKind } | { at: "removed" } | { at: "rule"; id: string } | { at: "about" } | { at: "topic"; title: string; text?: string; ids: string[] };
 export type FeedKind = "all" | "added" | "reworded" | "removed";
 
 export interface RulesScreen {
@@ -143,7 +143,20 @@ export function Choice<T extends string>({ id, label, value, options, onChange }
 export function WhoseChoice({ readers, value, onChange }: { readers: readonly { reader: Reader; counts: Record<Reach, number> }[]; value: Reader | null; onChange: (value: Reader | null) => void }) {
   const { phone, words: { t, readerName, reachName, sentence } } = useScreen();
   const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null), list = useRef<HTMLDivElement>(null);
+  /* On the phone the roles take the height that the window has left above its lower fade, and where it is not enough the list says that it goes on. */
+  const follow = () => { const at = list.current; if (at) at.toggleAttribute("data-more", at.scrollHeight - at.clientHeight - at.scrollTop > 1); };
+  useLayoutEffect(() => {
+    if (!open || !list.current) return;
+    const fit = () => {
+      const at = list.current!, menu = at.parentElement!, frame = menu.closest("[data-rules-window]");
+      if (phone && frame) at.style.maxHeight = `${Math.max(154, frame.getBoundingClientRect().bottom - 28 - menu.getBoundingClientRect().top - (menu.offsetHeight - at.offsetHeight))}px`;
+      follow();
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [open, phone]);
   useEffect(() => {
     if (!open) return;
     const away = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
@@ -166,7 +179,7 @@ export function WhoseChoice({ readers, value, onChange }: { readers: readonly { 
     </button>
     {open ? <div role="menu" data-rules-whose-menu="" className="rw-menu">
       <p aria-hidden><span /><span>{reachName("here")}</span><span>{reachName("everywhere")}</span></p>
-      <div>{readers.map(({ reader, counts }) => <button key={reader} type="button" role="menuitemradio" data-rules-reader-choice={reader} aria-checked={value === reader} onClick={() => pick(reader)}>
+      <div ref={list} onScroll={follow} className="rw-menu-list">{readers.map(({ reader, counts }) => <button key={reader} type="button" role="menuitemradio" data-rules-reader-choice={reader} aria-checked={value === reader} onClick={() => pick(reader)}>
         <Face who={reader} size={18} /><span>{readerName(reader)}</span>
         {(["here", "everywhere"] as const).map(reach => <span key={reach} className="rw-amount" data-none={counts[reach] ? undefined : ""}>{counts[reach] || t("rulesWindow.none")}</span>)}
       </button>)}</div>
@@ -218,7 +231,7 @@ export function RowsEnd({ pages, failed, onSeen, onRetry }: { pages: number; fai
 
 /** What stands out comes first, then the newest wording. */
 export function byNews(since: string) {
-  const fresh = (rule: PanelRule) => rule.createdAt >= since, worded = (rule: PanelRule) => rule.revisedBy?.at ?? rule.createdAt;
+  const fresh = (rule: PanelRule) => rule.createdAt >= since, worded = (rule: PanelRule) => rule.worded?.at ?? rule.createdAt;
   const weight = (rule: PanelRule) => (fresh(rule) ? 4 : 0) + (rule.mark ? 3 : 0) + (!fresh(rule) && worded(rule) >= since ? 2 : 0);
   return { weight, order: (a: PanelLocatedRule, b: PanelLocatedRule) => weight(b.rule) - weight(a.rule) || worded(b.rule).localeCompare(worded(a.rule)) || a.rule.id.localeCompare(b.rule.id) };
 }

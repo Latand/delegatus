@@ -96,7 +96,7 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
   const position = cursor ? readScopeCursor(cursor, pass.id, resolvedScope, revision) : null;
   const since = held.curatedAt ?? "";
   const departuresSince = held.hasPass ? held.departuresSince : since;
-  const { entries, usage, order, reviewEnd } = withProjectAliasSnapshot(aliases, () => scopePageEntries(pass, resolvedScope, views, since, departuresSince));
+  const { entries, usage, order, reviewEnd, checks } = withProjectAliasSnapshot(aliases, () => scopePageEntries(pass, resolvedScope, views, since, departuresSince));
   if (position && position.order !== order) throw staleScope();
   const offset = position?.offset ?? 0;
   const role = scopeRole(resolvedScope);
@@ -118,10 +118,27 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     }
     page.push(entry); bytes += size;
   }
-  await recordChecksRead(pass.id, page, signal);
+  await recordChecksRead(pass.id, page.flatMap(entry => { const mark = checks.get(entry.id as string); return mark ? [[mark.id, mark.seen] as const] : []; }), signal);
   const next = offset + page.length;
   return { ...meta, rules: page, reviewComplete: next >= reviewEnd, cursor: next < entries.length
     ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
+}
+
+type Waiting = { scope: string; correction: boolean; /** Its last review, empty when it had none. */ last: string; markedAt?: string };
+/** Four scopes for one pass, from those that wait, given in the order of ordinary work.
+ * Marks have the first attention: a mark set since its scope's last review
+ * before one a review left open, and among equals the scope longest without a
+ * review. Two places go to them at most while other work waits, one of the
+ * others to a correction and one to the scope longest without a review, so
+ * marks that return every time hold up nobody. */
+export function reviewBatch(waiting: readonly Waiting[]): string[] {
+  const oldest = [...waiting].sort((a, b) => a.last.localeCompare(b.last)), fresh = (row: Waiting) => row.markedAt! > row.last;
+  const marked = oldest.filter(row => row.markedAt), leading = [...marked.filter(fresh), ...marked.filter(row => !fresh(row))];
+  if (!marked.length) return waiting.slice(0, 4).map(row => row.scope);
+  const batch = new Set(leading.slice(0, 2));
+  const add = (from: readonly Waiting[], most = 1) => { for (const row of from) { if (!most || batch.size === 4) return; if (!batch.has(row)) { batch.add(row); most--; } } };
+  add(oldest.filter(row => row.correction)); add(oldest); add(leading, 4); add(waiting, 4);
+  return [...batch].map(row => row.scope);
 }
 
 function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
@@ -147,10 +164,9 @@ function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
       ...(marked(key) ? { worthACheck: checks.get(key)!.count } : {}), ...(committed ? { committed: true } : {}) };
   });
   const last = (key: string) => (byScope.get(key) ?? membership.get(key))?.curationCheckpoint?.at ?? "";
-  const reviewScopes = rows.filter(row => !row.committed && (row.active || row.corrections || byScope.get(row.scope)?.left.some(rule => rule.reason === "budget")))
-    .sort((a, b) => Number(marked(b.scope)) - Number(marked(a.scope)) || Number(b.corrections > 0) - Number(a.corrections > 0)
-      || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)))
-    .slice(0, 4).map(row => row.scope);
+  const waiting = rows.filter(row => !row.committed && (row.active || row.corrections || byScope.get(row.scope)?.left.some(rule => rule.reason === "budget")))
+    .sort((a, b) => Number(b.corrections > 0) - Number(a.corrections > 0) || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)));
+  const reviewScopes = reviewBatch(waiting.map(({ scope, corrections }) => ({ scope, correction: corrections > 0, last: last(scope), markedAt: checks.get(scope)?.at })));
   return { pass: pass.id, reviewScopes, ...(pass.resumedFrom ? { resumedFrom: pass.resumedFrom } : {}),
     ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
       decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
@@ -176,6 +192,8 @@ type ScopePageEntries = {
   usage: ReturnType<typeof ruleUsageCounts>;
   order: string;
   reviewEnd: number;
+  /** The marks on this scope's entries, with what the pass is shown of each. */
+  checks: ReturnType<typeof checksFor>;
 };
 type ScopePageMemo = ScopePageEntries & {
   views: WeakRef<ScopeView[]>; scope: string; pass: WeakRef<CuratorPass>; memoryRevision: string | undefined;
@@ -198,7 +216,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   const reviewEnd = rules.active.length + required.length + Math.min(window, optional.length - start);
   const checks = checksFor(rules.active.map(rule => rule.id));
   const local = [
-    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, ...(checks.has(rule.id) ? { worthACheck: checks.get(rule.id) } : {}), newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
+    ...rules.active.slice().reverse().map(({ versions, ...rule }) => ({ kind: "active", ...rule, ...(checks.has(rule.id) ? { worthACheck: checks.get(rule.id)!.mark } : {}), newSincePass: !!rule.awaitingCuration || rule.changedAt > since, versionCount: versions?.length ?? 0, earlierText: versions?.at(-1) })),
     ...[...required, ...optional.slice(start), ...optional.slice(0, start)]
       .map(({ versions, ...rule }) => ({ kind: "left", ...rule, ...(candidates.has(rule.id) ? { sweepCandidate: true } : {}), newSincePass: rule.changedAt > departuresSince, versionCount: versions?.length ?? 0 })),
   ].sort((a, b) => Number(checks.has(b.id)) - Number(checks.has(a.id)) || Number(isPendingCorrection(b)) - Number(isPendingCorrection(a)));
@@ -214,7 +232,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   // The order also includes read-only evidence from other projects. Those
   // writers can move the offset without updating the local scope's revision.
   const order = createHash("sha256").update(JSON.stringify(entries.map(({ id, kind }) => [id, kind]))).digest("base64url");
-  const value = { entries, usage, order, reviewEnd };
+  const value = { entries, usage, order, reviewEnd, checks };
   // One machine curator reads one scope at a time. Cache derived evidence only
   // while its frozen scope view is live, with a fixed serialized byte bound.
   delete pageOwner.__llvCuratorScopePage;

@@ -844,20 +844,29 @@ and the curator alike. No person has to settle a mark; the curator does
 - The inventory gives `worthACheck`, the number of marked rules, on a scope and
   puts marked scopes first in `reviewScopes`. A scope's page puts marked rules
   first, each with `worthACheck` (`reasons`, `at`, `misled`). The page size, the
-  number of scopes and the pass's time stay as they were.
+  number of scopes and the pass's time stay as they were. Marks never take every
+  place in a pass: a scope with a correction to handle and the scope that has
+  waited longest keep theirs.
 - `apply` takes `keep: [{ id, note }]` for a rule that is right as it stands.
   Any other edit of the rule is a decision too: `reword` when its text changed,
-  `remove` when it left. The note becomes the reason. The rule stores `check`
+  `remove` when it left. A merge into a marked rule is a decision on that rule
+  as well, also when its words stay. The note becomes the reason. The rule stores `check`
   (`at`, `through`, `pass`, `decision`, `why`) in the same transaction.
 - A decision settles only the mark that this pass read, which the pass keeps in
   `checksRead`. A report that comes later is a new mark, and it reopens a scope
-  that the pass had committed. A new wording with a private data hint is a new
-  mark as well.
+  that the pass had committed, even one of the same millisecond: a decision
+  names the reports it read, not only their time. A new wording with a private
+  data hint is a new mark as well.
+- A private data mark outlives an ordinary rewording, by an agent or a person,
+  also one that takes the hint out of the words. Only a curator's decision or the
+  rule's removal ends it, so a rewording never hides that a rule held such data.
 - A marked rule that the pass leaves without a decision keeps its mark and leads
   the next pass.
 - Rules the operator accepted or returned keep their protection. `keep` settles
   their mark, and the refusals of a rewrite or an archive stay.
-- Undoing the pass takes its decisions back, so the marks return.
+- Undoing the pass takes its decisions back, so the marks return. A rule that the
+  operator accepted after the pass keeps its wording and the operator's answer.
+  A pass that only kept marked rules or only changed the order can be undone too.
 
 **Revert a pass**, `revertCuratorPass(passId)`, for the operator (slice C's
 control): every rule the pass changed and nothing has changed since (its
