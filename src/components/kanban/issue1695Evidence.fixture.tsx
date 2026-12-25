@@ -5020,6 +5020,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (ALBUM && /^\/api\/tasks\/[^/]+\/files(?:\/content)?$/.test(url.pathname)) return serverFetch(url.pathname + url.search, init);
   if (WORKSPACES) {
     const answered = await WORKSPACES.answer(url, init);
+    if (memberBoard && answered && url.pathname === "/api/team/workspaces") {
+      // The board reader belongs to the client workspace alone.
+      const view = await answered.json() as { workspaces: { id: string }[] };
+      return json({ ...view, workspaces: view.workspaces.filter(row => row.id === FIXTURE_WORKSPACE_IDS.client) });
+    }
     if (answered) return answered;
   }
   if (PIPELINE_LINK && url.pathname === "/api/pipelines/preflight") return json({ ok: true, repoDir: "/project", gitCommonDir: "/project/.git", worktreeParent: "/" });

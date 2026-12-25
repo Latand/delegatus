@@ -732,11 +732,18 @@ describe("workspace member bootstrap", () => {
             await page.waitForFunction(() => (window as unknown as ProjectPerformanceWindow).projectConnection() === "live");
             expect(await page.locator("[data-system]").count()).toBe(0);
             if (phone) await page.locator('[data-mobile2-open="projects"]').first().click();
-            else await page.locator("[data-rail-filter]").waitFor();
+            const choice = page.locator(phone ? "[data-mobile2-workspace]" : "[data-rail-filter]");
+            await choice.waitFor();
+            expect(await choice.innerText()).toContain(phone ? "Клієнтська робота" : "Client work");
             const row = page.locator(phone ? '[data-mobile2-project="atlas"]' : '[data-rail-project="atlas"]');
             await row.waitFor();
             await row.click();
             await page.locator(phone ? "[data-phone-card]" : '.card[data-id="task:t-export"] .tile').first().waitFor();
+            const dismiss = page.locator("[data-attention-toast-dismiss]").first();
+            if (await dismiss.isVisible()) await dismiss.click();
+            const expanded = page.locator('[data-orchestrator-toggle][aria-pressed="true"]');
+            if (!phone && await expanded.isVisible()) await expanded.click();
+            await page.evaluate(() => document.fonts.ready.then(() => undefined));
             await page.screenshot({ path: path.join(out, `board-${width}.png`), animations: "disabled" });
             if (!phone) {
               await page.evaluate(() => { location.hash = "#f=unavailable.jsonl"; });

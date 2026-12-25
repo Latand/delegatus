@@ -77,8 +77,7 @@ async function boot(): Promise<number> {
   }
   return -1;
 }
-/** The streams and polls that belong to the owner. A one-time read of an
-    owner's setting is refused once and then remembered (`teamClient`). */
+/** The streams and polls that belong to the owner. */
 const RECURRING = ["/api/attention", "/api/self-update", "/api/self-update/events", "/api/view/presence", "/api/streams", "/api/limits", "/api/resources", "/api/runtime/deployments", "/api/operator/settings"];
 const ownerReads = () => [...asked, ...streams].map(url => url.split("?")[0]!).filter(url => RECURRING.includes(url));
 
@@ -110,13 +109,15 @@ for (const role of ["member", null]) test(`a member starts no read of the owner'
   expect(dom.localStorage.getItem(TEAM_ROLE_KEY)).toBe("member");
 });
 
-test("a first visit starts the owner's reads as soon as the server names the owner", async () => {
+const OWNER = { ...MEMBER, me: { ...MEMBER.me, role: "owner" } };
+for (const reader of [SOLO, OWNER]) test(`a first visit starts the owner's reads on confirmation (${reader.mode})`, async () => {
   await boot();
   await Bun.sleep(50);
   expect(ownerReads()).toEqual([]);
-  answerTeam(SOLO);
+  answerTeam(reader);
   await Bun.sleep(100);
-  expect(ownerReads()).not.toEqual([]);
+  expect(ownerReads()).toEqual(expect.arrayContaining(["/api/attention", "/api/view/presence"]));
+  expect(dom.document.querySelector("[data-system]")).not.toBeNull();
   expect(dom.localStorage.getItem(TEAM_ROLE_KEY)).toBe("whole");
 });
 
