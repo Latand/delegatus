@@ -1,6 +1,6 @@
 import type { ProcessIdentity } from "@/lib/processIdentity";
 import type { PipelineCheckoutPlan } from "./git";
-import type { Pipeline } from "./types";
+import { withMergeHoldDetail, type Pipeline } from "./types";
 import type { PrivateInstallIntent, PrivateInstallReceipt } from "./provisionPrivateDependencies";
 import type { DependencyCacheFence } from "./lockedDependencies";
 import { validCacheFence, validCacheIdentity, validPrivateIntent, validPrivateReceipt } from "./provisionToolchainProtocol";
@@ -148,6 +148,7 @@ export function provisioningStepView(pipeline: Pick<Pipeline, "state" | "provisi
 
 /** Write authority and native evidence stay in the registry. */
 export function publicProvisioningPipeline(pipeline: Pipeline): Pipeline {
+  pipeline = withMergeHoldDetail(pipeline);
   if (!Object.hasOwn(pipeline, "provisioningJob") && !Object.hasOwn(pipeline, "lastProvisioningInterruption")) return pipeline;
   const rest = { ...pipeline };
   delete rest.provisioningJob;

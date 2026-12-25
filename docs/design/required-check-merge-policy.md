@@ -34,7 +34,14 @@ rules again instead of the cached answer.
 
 ## Draft readiness
 
-Lane PRs open as drafts. Each pass marks a draft ready once its exact
+Lane PRs open as drafts. With `mergeHold: true`, `create_pipeline` keeps the
+lane out of automatic readiness and the merge queue. Marking the PR ready on
+GitHub leaves the hold in place. The lane creator, current project seat or
+operator can use `pipeline_action` with `action: "set-merge-hold"` and
+`mergeHold: true` to hold an existing lane, or `false` to resume both checks.
+The lane status names whoever set the hold.
+
+For an unheld lane, each pass marks a draft ready once its exact
 published head has every required check green. It never turns a ready PR back
 into a draft, whoever readied it. A ready PR leaves its draft stop to the merge
 step, which judges it on the same evidence: a changed head, a red or missing

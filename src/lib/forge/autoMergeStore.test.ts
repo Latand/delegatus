@@ -898,6 +898,62 @@ process.exit(1);
     expect(JSON.parse(output)).toEqual([["missed-admission", HEAD]]);
   });
 
+  test("a hold during a queued PR read survives reload and release starts a fresh check", async () => {
+    resetAutoMergeForTests();
+    setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));
+    const lane = completedLane("hold-queued");
+    savePipelines([lane]);
+    let clock = T0;
+    const toggle = (mergeHold: boolean) => patchPipeline(lane.id, { action: "set-merge-hold", mergeHold },
+      { ...defaultPipelinePorts(), now: () => iso(clock) }, { kind: "operator" });
+    let holdDuringRead = false;
+    const writes: string[] = [];
+    const ports = productionAutoMergePorts({
+      now: () => clock, loadPipelines: loadPipelinesForList, cachedState: () => null,
+      pullRequestOf: () => ({ repository: REPO, number: 7 }), log: () => undefined,
+      run: async args => {
+        if (args[0] === "pr" && args[1] === "view") {
+          if (holdDuringRead) {
+            holdDuringRead = false;
+            await toggle(true);
+          }
+          return JSON.stringify({ state: writes.length ? "MERGED" : "OPEN", isDraft: false, headRefOid: HEAD, baseRefName: "main",
+            mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", statusCheckRollup: [{ name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] });
+        }
+        if (args[1]?.includes("/reviews")) return "";
+        if (args[1]?.includes("/branches/")) return "[]";
+        if (args[0] === "repo") return JSON.stringify({ squashMergeAllowed: true });
+        throw new Error("unexpected forge read");
+      },
+      write: async args => { writes.push(args[1]!); return ""; },
+    });
+    await sweepAutoMerge(ports);
+    const queued = loadPipelines()[0]!.merge!;
+    expect(queued.state).toBe("waiting-checks");
+    clock += MERGE_SETTLE_MS;
+    holdDuringRead = true;
+    await sweepAutoMerge(ports);
+    const held = loadPipelines()[0]!;
+    expect(held.mergeHeldBy).toBe("operator");
+    expect(held.merge).toEqual({ ...queued, updatedAt: iso(clock) });
+    expect((await patchPipeline(lane.id, { action: "retry-merge" })).status).toBe(409);
+    clock += 4 * 24 * 60 * 60_000;
+    await sweepAutoMerge(ports);
+    expect(loadPipelines()[0]).toEqual(held);
+    expect(writes).toEqual([]);
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect((await toggle(false)).error).toBeUndefined();
+    expect(await archiveSettledPipelines(clock)).toBe(0);
+    expect(loadPipelines()[0]!.mergeHeldBy).toBeUndefined();
+    await sweepAutoMerge(ports);
+    expect(writes).toEqual([]);
+    clock += MERGE_SETTLE_MS;
+    await sweepAutoMerge(ports);
+    expect(writes).toEqual(["merge"]);
+    expect(loadPipelines()[0]!.merge?.state).toBe("merged");
+    expect((await toggle(true)).status).toBe(409);
+  });
+
   test("retry-merge creates a missing record for a completed eligible lane and preserves it on a duplicate retry", async () => {
     resetAutoMergeForTests();
     setMergeOnReview(PROJECT, true, "operator", iso(T0 - 7_200_000));

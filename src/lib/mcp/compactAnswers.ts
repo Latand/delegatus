@@ -21,7 +21,7 @@ import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection"
 import { boundedStageExecution, clampChars, clampLine, cloudAttemptRead } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { attemptAccountPin, currentRuntimeSeat } from "@/lib/pipelines/runtimeSwitch";
-import type { Pipeline, PipelineStage, PipelineStageAttempt, PipelineStageReport } from "@/lib/pipelines/types";
+import { withMergeHoldDetail, type Pipeline, type PipelineStage, type PipelineStageAttempt, type PipelineStageReport } from "@/lib/pipelines/types";
 import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { modelTierWindows, type LimitWindow } from "@/lib/types";
@@ -34,6 +34,7 @@ const SUMMARY_CHARS = 2_000;
 export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
       state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
       ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
@@ -58,7 +59,7 @@ export function pipelineAcknowledgement(pipeline: Pipeline) {
   return {
     pipelineId: pipeline.id,
     state: pipeline.state,
-    stateDetail: clampChars(pipeline.stateDetail, ACK_DETAIL_CHARS),
+    stateDetail: clampChars(withMergeHoldDetail(pipeline).stateDetail, ACK_DETAIL_CHARS),
     cursor: pipeline.cursor ? { stageId: pipeline.cursor.stageId, state: pipeline.cursor.state } : null,
     closedAt: pipeline.closedAt ?? null,
     ...pipelineCheckFields(pipeline),

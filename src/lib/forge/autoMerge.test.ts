@@ -2112,6 +2112,37 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
   const declaredRead = (args: string[]) => args[1]?.startsWith(`repos/${REPO}/contents/`) ?? false;
   const readinessRead = (args: string[]) => args[1] === "graphql";
 
+  test.each([false, true])("a hold survives manual readiness (%s) and leaves the queue free for a peer", async manual => {
+    const lanes = draftLanes([11, 12]);
+    lanes[0]!.mergeHeldBy = "creator";
+    const pr = openPr(11, { isDraft: true });
+    const h = harness({ required: ["ci"], lanes, prs: [pr, openPr(12)] });
+    await h.sweep();
+    expect(pr.isDraft).toBe(true);
+    if (manual) pr.isDraft = false;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.merge("draft-11")).toBeUndefined();
+    expect(h.merge("draft-12")?.state).toBe("merged");
+    expect(h.writes.map(write => write.args.slice(1, 3))).toEqual([["merge", "12"]]);
+
+    delete h.pipeline("draft-11").mergeHeldBy;
+    await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+    expect(h.merge("draft-11")?.state).toBe("merged");
+    expect(h.writes.slice(1).map(write => write.args.slice(1, 3))).toEqual(
+      manual ? [["merge", "11"]] : [["ready", "11"], ["merge", "11"]]);
+  });
+
+  test("a hold taken during credential acquisition stops the ready write", async () => {
+    const h = harness({ required: ["ci"], lanes: draftLanes([11]), prs: [openPr(11, { isDraft: true })] });
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").mergeHeldBy = "project seat";
+      return h.ports.write(args, repository, guard);
+    } });
+    expect(h.pipeline("draft-11").mergeHeldBy).toBe("project seat");
+    expect(h.writes).toEqual([]);
+    expect(h.merge("draft-11")).toBeUndefined();
+  });
+
   test("draft readiness reads the required-check policy once per repository and base in a pass", async () => {
     const h = harness({ setting: { enabled: false }, rulesRefusal: planRefusal, declaredChecks: '{"requiredChecks":["ci"]}',
       lanes: draftLanes([11, 12, 13]), prs: [11, 12, 13].map(number => openPr(number, { isDraft: true }))});

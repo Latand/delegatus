@@ -34,7 +34,7 @@ export const dynamic = "force-dynamic";
 
 const ACTIONS = new Set<PipelineAction>(PIPELINE_ACTIONS);
 
-const CONTROLLER_ACTIONS = new Set<PipelineAction>(["start", "resume", "retry-stage", "skip-stage", "resolve-decision", "continue-review", "accept-head", "retry-merge"]);
+const CONTROLLER_ACTIONS = new Set<PipelineAction>(["start", "resume", "retry-stage", "skip-stage", "resolve-decision", "continue-review", "accept-head", "retry-merge", "set-merge-hold"]);
 
 type PipelineApiError = ApiError & {
   code?: TeamError["code"] | "workspace_forbidden" | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | PipelineRepoPreflightErrorCode | PipelineGuardErrorCode | "store_busy" | typeof ENGINE_NOT_CONNECTED
@@ -143,7 +143,9 @@ async function workspacePATCH(
         && registry.canonicalConversationId(seat.conversationId as `conversation_${string}`) === caller);
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
-    const actor = body.action === "skip-stage" ? skipActor
+    const actor = body.action === "set-merge-hold"
+      ? admission.actor.kind === "agent" || directOperatorActivityAuthority(req).ok ? admission.actor : null
+      : body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
       || body.action === "publish"
       ? admission.actor
