@@ -18,15 +18,18 @@
 // are injected through the wrapper's dependencies; the real scan is the SSH
 // client's. The privacy stub can also wait before it answers, which stands
 // for a slow capture or scan.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { dgRunProject, dgRunRoute, dgRunSetting, plan, REMOTE_BUN, REMOTE_CODEX, REMOTE_ROOT, routes, RunnerNoVerdict, runnerPreference, runSteps, stepPlace, STEP_PLACES, TEST_MACHINE, type PushDeadline, type Prepared, type RemoteNeeds, type Step, type StepPasses } from "./local-gate";
 import { decisiveRefusal, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
-import { BUN_ARG, checkInputsLeftOut, CODEX_ARG, launchBudgets, prepareCopy, QUEUE_CEILING_MS, QUEUE_FLOOR_MS, QUEUE_UNKNOWN_MS, queueBudget, ROOT_ARG, runnerLoad, TYPICAL_JOB_MS } from "./dg-run-step";
+import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
+import { SCAN_ADMISSION_MS } from "../src/lib/git/publicationCheckReceipt";
+import { acquirePrivacyPublicationSlot } from "./privacy-publication-slot";
+import { main, BUN_ARG, checkInputsLeftOut, CODEX_ARG, launchBudgets, prepareCopy, QUEUE_CEILING_MS, QUEUE_FLOOR_MS, QUEUE_UNKNOWN_MS, queueBudget, ROOT_ARG, runnerLoad, TYPICAL_JOB_MS } from "./dg-run-step";
 import { findTree, ship } from "./gate-runner/client";
 
 const roots: string[] = [];
@@ -52,15 +55,29 @@ sent() { git -C "$src" ls-files | grep -Ev '(^|/)build/|[.]log$'; }
 if [ -n "$list" ]; then echo list >> "$STUB_DG_CALLS"; sent; exit 0; fi
 if [ -n "$status" ]; then echo status >> "$STUB_DG_CALLS"; printf '{"action":"status","exit":0,"host":"test-host","id":"s","project":"p","tree":"t","message":"test-host, regular 2/2, light 2/2","last":{"id":"${JOB}","state":"interrupted"}%s}\\n' "\${STUB_STATUS_LOAD:+,$STUB_STATUS_LOAD}" >&2; exit 0; fi
 echo "run queue=$queue timeout=$timeout" >> "$STUB_DG_CALLS"
+if [ "$STUB_DG_MODE" = delayed ]; then touch "$STUB_DG_CALLS.setup"; fi
+if [ "$STUB_DG_MODE" = setup ]; then exec sleep 60; fi
 record "requesting regular slot for project p, job ${JOB}"
 record "waiting for an earlier eligible request, regular queue #2, waited 0s, job ${JOB}"
 case "$STUB_DG_MODE" in
   refused) echo "dg-run: connection refused" >&2; exit 125;;
   busy) echo "dg-run: job ${JOB}: regular queue timeout after \${queue}s, command did not start" >&2; exit 125;;
+  silent) trap 'exit 130' INT; while :; do sleep 0.05; done;;
   queued) sleep "$STUB_QUEUE_S";;
 esac
-record "running on test-host, tree t, job ${JOB}" ',"queue_seconds":0'
+record "running on test-host, tree t, job ${JOB}" ',"queue_seconds":'"\${STUB_QUEUE_S:-0}"
 case "$STUB_DG_MODE" in
+  lost|nested|project|tree|transport|duplicate)
+    echo "$5 started"
+    case "$STUB_DG_MODE" in
+      lost) ;;
+      nested) record "nested" ',"id":"another","action":"run","exit":0';;
+      project) record "nested" ',"project":"another","action":"run","exit":0'; exit 0;;
+      tree) record "nested" ',"tree":"another","action":"run","exit":0'; exit 0;;
+      transport) record "finished" ',"action":"run","exit":0';;
+      duplicate) record "failed" ',"action":"run","exit":1'; record "finished" ',"action":"run","exit":0'; exit 0;;
+    esac
+    exit 125;;
   interrupted) echo "partial output"; exit 255;;
   slow) trap 'exit 130' INT; while :; do sleep 0.05; done;;
 esac
@@ -68,7 +85,7 @@ remote=$(mktemp -d)
 sent | tar -C "$src" -T - -cf - | tar -C "$remote" -xf -
 (cd "$remote" && PATH="$STUB_REMOTE_BIN:$PATH" CHECK_PLACE=runner "$@"); status=$?
 rm -rf "$remote"
-record "test-host, job ${JOB}, exit $status, worktree removed" ",\\"action\\":\\"run\\",\\"exit\\":$status,\\"queue_seconds\\":0"
+record "test-host, job ${JOB}, exit $status, worktree removed" ",\\"action\\":\\"run\\",\\"exit\\":$status,\\"queue_seconds\\":\${STUB_QUEUE_S:-0}"
 exit $status
 `;
 const STUB_BUN = `#!/bin/sh
@@ -86,7 +103,7 @@ exec /bin/rm "$@"
 `;
 const PRIVACY_LINE = "PRIVACY GATE: FAIL notes.md:1 transcript_content";
 const entry = (calls: string) => `import { main } from ${JSON.stringify(path.join(import.meta.dir, "dg-run-step.ts"))};
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const mode = process.env.STUB_PRIVACY;
 // STUB_LEFT_AT_LAUNCH: the wrapper's clock reads that many milliseconds before
 // the deadline at its first reading, then runs at real speed, however long
@@ -96,16 +113,46 @@ const deadline = Number(argv[argv.indexOf("--deadline") + 1]);
 let first: number | undefined;
 const now = left ? () => { first ??= Date.now(); return deadline - left + Date.now() - first; } : undefined;
 const progressMs = process.env.STUB_PROGRESS_MS ? Number(process.env.STUB_PROGRESS_MS) : undefined;
-process.exit(await main(argv, process.env, process.cwd(), { now, progressMs, privacy: async () => {
+// Advance only the queue timer, once the stub has really started and is
+// stuck before its running record. Each fixture starts a new wrapper.
+const delayed = process.env.STUB_DG_MODE === "delayed";
+const setup = process.env.STUB_DG_CALLS + ".setup";
+const start = Date.now() - 1_210_000;
+let admitted = false;
+if (delayed) {
+  // Synthetic intervals belong only to the fixture plan and its step.
+  process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify(JSON.parse(process.env.LLV_CPU_WAIT_ROOTS).slice(-2));
+  delete process.env.LLV_RECORDED_CHECK_WAIT_ROOT;
+  Date.now = () => start + (existsSync(setup) ? 10_000 : 0) + (admitted ? 1_200_000 : 0);
+}
+const queueTimer = delayed ? (expire, ms) => {
+  if (!existsSync(setup) || ms !== 1_440_000) throw new Error("queue timer did not start at the request");
+  admitted = true;
+  return setTimeout(expire, ms);
+} : process.env.STUB_DG_MODE === "silent" ? (expire, ms) => {
+  if (ms !== 1_200_000) throw new Error("incorrect queue bound");
+  const advance = () => readFileSync(${JSON.stringify(calls)}, "utf8").includes("run queue=") ? expire() : setTimeout(advance, 10);
+  return setTimeout(advance, 10);
+} : undefined;
+const report = argv[argv.indexOf("--report") + 1];
+const code = await main(argv, process.env, process.cwd(), { now, progressMs, queueTimer, privacy: async (_tree, _shipment, env) => {
   appendFileSync(${JSON.stringify(calls)}, "privacy\\n");
   await Bun.sleep(Number(process.env.STUB_PRIVACY_DELAY_MS || 0));
   if (mode === "refuse") return { ok: false, line: ${JSON.stringify(PRIVACY_LINE)} };
   if (mode === "unfinished") return { ok: false, line: "it did not finish within 30 s (the push deadline less a minute)", unfinished: true };
   return { ok: true };
-} }));
+} });
+const damage = process.env.STUB_REPORT;
+if (damage) {
+  const receipt = JSON.parse(readFileSync(report, "utf8"));
+  if (damage === "absent") (await import("node:fs")).unlinkSync(report);
+  else if (damage === "truncated") writeFileSync(report, "{");
+  else writeFileSync(report, JSON.stringify({ ...receipt, [damage]: damage === "exit" ? 1 : "other" }));
+}
+process.exit(code);
 `;
 
-type Route = "local" | "remote" | "interrupted" | "refused" | "busy" | "slow" | "queued" | "install-fails" | "missing";
+type Route = "delayed" | "lost" | "nested" | "project" | "tree" | "transport" | "duplicate" | "setup" | "local" | "remote" | "interrupted" | "refused" | "busy" | "silent" | "slow" | "queued" | "install-fails" | "missing";
 const git = (cwd: string, ...args: string[]) => {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@invalid" } });
@@ -140,7 +187,7 @@ interface Setting { privacy?: "pass" | "refuse" | "unfinished"; deadlineMs?: num
   /** A shell command each check also runs; its output lands in `placed` as `probe <step> <output>`. */
   probe?: string;
   /** The status record's slot fields (JSON members without braces), how long a `queued` job waits and how often it says so. */
-  statusLoad?: string; queueSeconds?: number; progressMs?: number }
+  statusLoad?: string; queueSeconds?: number; progressMs?: number; damage?: string }
 async function judge(route: Route, steps: Step[], check: { output: string; code: number }, setting: Setting = {}) {
   const { privacy = "pass", deadlineMs = 60_000, leftAtLaunchMs, privacyDelayMs, extra, probe, statusLoad, queueSeconds, progressMs } = setting;
   const dir = mkdtempSync(path.join(tmpdir(), "gate-dg-run-route-")); roots.push(dir);
@@ -162,6 +209,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   // probe sees only what each place gives a check.
   const gitIdentity = Object.fromEntries(["NAME", "EMAIL", "DATE"].flatMap(field => [`GIT_AUTHOR_${field}`, `GIT_COMMITTER_${field}`]).map(name => [name, undefined]));
   const caller: Record<string, string | undefined> = { ...process.env, ...gitIdentity, LLV_VIEWER_CONTROL_URL: undefined, STUB_DG_MODE: route, STUB_DG_CALLS: calls,
+    STUB_REPORT: setting.damage,
     STUB_REMOTE_BIN: bin, STUB_PRIVACY: privacy, STUB_LEFT_AT_LAUNCH: leftAtLaunchMs === undefined ? undefined : String(leftAtLaunchMs),
     STUB_PRIVACY_DELAY_MS: privacyDelayMs === undefined ? undefined : String(privacyDelayMs), LLV_GATE_RUNNER: "off",
     STUB_STATUS_LOAD: statusLoad, STUB_QUEUE_S: queueSeconds === undefined ? undefined : String(queueSeconds), STUB_PROGRESS_MS: progressMs === undefined ? undefined : String(progressMs) };
@@ -192,7 +240,7 @@ async function judge(route: Route, steps: Step[], check: { output: string; code:
   const receipts = Array.from({ length: reports }, (_, at) => path.join(dir, `report-${at + 1}.json`))
     .flatMap(file => { try { return [JSON.parse(readFileSync(file, "utf8"))]; } catch { return []; } });
   const stepLog = (name: string) => { try { return readFileSync(path.join(dir, `${name.replace(/[^\w.-]+/g, "-")}.log`), "utf8"); } catch { return ""; } };
-  return { error, lines, verdict, passed, placed, baseTree, log, runs, receipts, stepLog, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at };
+  return { error, lines, verdict, passed, placed, baseTree, log, runs, receipts, stepLog, attempts: runs.length, elapsed: Date.now() - started, deadline: deadline.at, wait: deadline.cpuWaitMs };
 }
 
 const group = (...names: string[]): Step[] => names.map(name => ({ name, command: [], group: "push checks", lane: ["touched tests", "Linux tests"].includes(name) ? "tests" : "types and lint" }));
@@ -368,6 +416,51 @@ test("dg-run's queue budget comes from the runner's queue depth and its executio
   expect(deep.stepLog("types")).toContain("gate-runner: dg-run budgets: queue up to 4320s for a regular slot (regular 4/4 running, 6 queued), run up to 54s; the queue wait is excluded from the execution budget; a caller's own timeout must exceed 4374s");
 }, 120_000);
 
+test("only the current job, project and tree can confirm a started command and the transport must agree", async () => {
+  for (const route of ["lost", "nested", "project", "tree", "transport", "duplicate"] as const) {
+    const result = await judge(route, group("types"), { output: "never printed", code: 0 });
+    expect(result.error, route).toBeInstanceOf(RunnerNoVerdict);
+    expect(result.passed).toEqual([]);
+    expect(result.wait).toBe(0);
+    if (route === "transport") expect(String(result.error)).toContain("exited 125 but job");
+  }
+}, 90_000);
+
+test("a zero wrapper exit needs a fresh matching success receipt", async () => {
+  for (const damage of ["absent", "truncated", "request", "project", "exit", "cause", "headTree", undefined]) {
+    const result = await judge("remote", group("types"), { output: "ok", code: 0 }, { damage });
+    if (damage) expect(result.error, damage).toBeInstanceOf(RunnerNoVerdict);
+    else expect(result.error).toBeNull();
+    expect(result.passed).toEqual(damage ? [] : ["types"]);
+    expect(result.wait).toBe(0);
+  }
+}, 90_000);
+
+test("a delayed request starts a full queue window and credits only confirmed time", async () => {
+  const result = await judge("delayed", group("types"), { output: "ok", code: 0 }, {
+    deadlineMs: 90 * 60_000, queueSeconds: 1200, statusLoad: '"regular_slots":4,"regular_jobs":0,"queue":{"regular":0}',
+  });
+  expect(result.error).toBeNull();
+  expect(result.wait).toBe(1_200_000);
+  expect(result.receipts).toMatchObject([{ exit: 0, queueSeconds: 1200, queueTimeout: 1440 }]);
+}, 30_000);
+
+test("silence during setup consumes execution time without queue credit", async () => {
+  const result = await judge("setup", group("types"), { output: "never printed", code: 0 }, { leftAtLaunchMs: 3000 });
+  expect(result.error).toBeInstanceOf(RunnerNoVerdict);
+  expect(result.receipts).toMatchObject([{ kind: "remote-runner-deadline", attempts: 1 }]);
+  expect(result.wait).toBe(0);
+}, 30_000);
+
+test("a silent runner cannot keep the publication waiting past the queue limit", async () => {
+  const result = await judge("silent", group("types"), { output: "never printed", code: 0 });
+  expect(result.error).toBeInstanceOf(RunnerNoVerdict);
+  expect(result.passed).toEqual([]);
+  expect(result.receipts[0].queueSeconds).toBeLessThan(5);
+  expect(result.wait).toBe(0);
+  expect(result.receipts).toMatchObject([{ kind: "remote-runner-queue-timeout", queueTimeout: 1200, attempts: 1 }]);
+}, 30_000);
+
 test("the queue budget grows with the runner's queue depth within a floor and a ceiling, and the execution budget keeps what is left of the deadline", () => {
   const load = (running: number, slots: number, queued: number) => ({ running, slots, queued });
   // Empty: a slot is free, so only the one job length of headroom applies.
@@ -383,7 +476,7 @@ test("the queue budget grows with the runner's queue depth within a floor and a 
   expect(QUEUE_CEILING_MS).toBe(90 * 60_000);
   // Light slots use their own length; a free one still gets the floor.
   expect(queueBudget(load(6, 6, 12), true)).toEqual({ ms: 4 * TYPICAL_JOB_MS.light, basis: "light 6/6 running, 12 queued" });
-  expect(queueBudget(load(6, 6, 0), true).ms).toBe(2 * TYPICAL_JOB_MS.light);
+  expect(queueBudget(load(6, 6, 0), true).ms).toBe(24 * 60_000);
   expect(queueBudget(load(5, 6, 0), true).ms).toBe(QUEUE_FLOOR_MS);
   // Measured on 2026-12-23: behind 39 light jobs a request moved 18 places in
   // 1354 s, so its turn comes after about 49 minutes. The budget covers that
@@ -737,3 +830,68 @@ test("steps the test machine runs take no local test runner slot, so a routed co
   // Run here, the same two share the one local slot and the comparator gives up.
   expect(await judgeSlots(false)).toBeInstanceOf(Error);
 }, 60_000);
+
+test.if(process.platform === "linux")("a 90 minute push shares one held privacy slot for 20 minutes and charges each step for scan work", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "shared-admission-")); roots.push(dir);
+  const scanning = path.join(dir, "scanning"), resume = path.join(dir, "resume");
+  const { repo } = fixture(dir, {
+    "scripts/privacy-publication-gate.ts": `
+      import fs from "node:fs";
+      if (process.argv.includes("--check-commits")) {
+        fs.appendFileSync(${JSON.stringify(scanning)}, "scan");
+        while (!fs.existsSync(${JSON.stringify(resume)})) await Bun.sleep(10);
+      }`,
+  });
+  const dg = path.join(dir, "dg-run");
+  writeFileSync(dg, STUB_DG_RUN, { mode: 0o755 });
+  writeFileSync(path.join(dir, "bun"), STUB_BUN, { mode: 0o755 });
+  const shared = cpuWaitBudget({ ...process.env, CI: undefined, LLV_CPU_WAIT_ROOTS: "[]", LLV_RECORDED_CHECK_WAIT_ROOT: undefined,
+    LLV_GATE_LOCK_DIR: dir, TMPDIR: dir, LLV_GATE_RUNNER_CACHE: path.join(dir, "cache"),
+    STUB_REMOTE_BIN: dir, STUB_DG_CALLS: path.join(dir, "calls") });
+  const budgets = [cpuWaitBudget(shared.env), cpuWaitBudget(shared.env), cpuWaitBudget(shared.env)];
+  const held = await acquirePrivacyPublicationSlot(shared.env);
+  let released = false;
+  const minute = 60_000, start = Date.now(), deadline = start + 90 * minute;
+  let elapsed = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => start + elapsed);
+  const monotonic = spyOn(performance, "now").mockImplementation(() => elapsed);
+  const report = (index: number) => path.join(dir, `report-${index}`);
+  const run = (index: number) => main(["--dg-run", dg, "--project", "p", "--report", report(index), "--deadline", String(deadline), "--", "true"],
+    { ...budgets[index]!.env, LLV_GATE_RUNNER_SCAN_TIMEOUT_MS: index === 2 ? "1000" : "10000" }, repo);
+  const pending: Promise<number>[] = [];
+  try {
+    pending.push(run(0));
+    await Promise.resolve();
+    pending.push(run(1), run(2));
+    elapsed = 20 * minute;
+    held.release(); released = true;
+    for (let i = 0; i < 500 && !existsSync(scanning); i++) await Bun.sleep(10);
+    expect(existsSync(scanning)).toBeTrue();
+    elapsed += 2000;
+    writeFileSync(resume, "");
+    expect(await Promise.all(pending)).toEqual([0, 0, 75]);
+    expect(readFileSync(scanning, "utf8")).toBe("scan");
+    expect([shared, ...budgets].map(b => b.elapsed())).toEqual(Array(4).fill(20 * minute));
+    for (const index of [0, 1]) expect(JSON.parse(readFileSync(report(index), "utf8"))).toMatchObject({ timeout: 5383, exit: 0 });
+    expect(readFileSync(report(2), "utf8")).toContain("concurrent scan");
+  } finally {
+    if (!released) held.release();
+    writeFileSync(resume, "");
+    await Promise.allSettled(pending);
+    clock.mockRestore(); monotonic.mockRestore();
+    for (const b of [...budgets, shared]) b.close();
+  }
+}, 30_000);
+
+test.if(process.platform === "linux")("the held scan slot expires at the finite admission bound and can be claimed again", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "admission-limit-")); roots.push(dir);
+  const env = { ...process.env, LLV_GATE_LOCK_DIR: dir, LLV_CPU_WAIT_ROOTS: "[]" };
+  const held = await acquirePrivacyPublicationSlot(env);
+  const clock = spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const pending = acquirePrivacyPublicationSlot(env, undefined, { timeoutMs: SCAN_ADMISSION_MS, observeWait() {} });
+    clock.mockReturnValue(SCAN_ADMISSION_MS);
+    await expect(pending).rejects.toThrow("privacy publication slot unavailable");
+  } finally { held.release(); clock.mockRestore(); }
+  (await acquirePrivacyPublicationSlot(env)).release();
+});

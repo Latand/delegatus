@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { removeAbandonedCopies, unreadBySourceCheck } from "./dg-run-step";
@@ -17,7 +17,7 @@ test("only the compiler and the linter go without evidence, prose and media; a t
 });
 
 /** A step whose dg-run holds the job until it is told to stop. */
-function step() {
+function step(mode: "normal" | "detached" | "pipe" = "normal") {
   const root = mkdtempSync(path.join(tmpdir(), "dg-run-copy-")); roots.push(root);
   const repo = path.join(root, "repo"), scratch = path.join(root, "tmp"), dgRun = path.join(root, "dg-run"), launched = path.join(root, "launched"), entry = path.join(root, "entry.ts");
   mkdirSync(path.join(repo, "scripts/gate-runner"), { recursive: true }); mkdirSync(scratch);
@@ -35,6 +35,13 @@ for arg do
   case "$arg" in --list) exec git -C "$src" ls-files;; status) exit 0;; --) break;; esac
   previous=$arg
 done
+if [ "${mode}" != normal ]; then
+  setsid bash -c 'trap "" INT TERM HUP; exec 8>"$1.slot"; flock 8; echo $$ > "$1.tmp"; mv "$1.tmp" "$1"; exec sleep 60' transport "${launched}" &
+  if [ "${mode}" = pipe ]; then exit 125; fi
+  trap "" INT TERM
+  wait
+  exit 125
+fi
 trap 'exit 130' INT
 touch ${JSON.stringify(launched)}
 while [ -d ${JSON.stringify(root)} ] && [ -e ${JSON.stringify(launched)} ]; do sleep 0.05; done
@@ -76,3 +83,26 @@ test("the next step removes the copy of one that was killed, and keeps a copy it
   removeAbandonedCopies(f.scratch);
   expect(f.copies()).toEqual(["dg-run-step-abcdef"]);
 }, 30_000);
+
+for (const mode of ["detached", "pipe"] as const) {
+  test.if(process.platform === "linux")(`bounded cleanup drains the ${mode} transport even if it retains the client pipes`, async () => {
+    const f = step(mode);
+    await f.ready();
+    const pid = Number(readFileSync(f.launched, "utf8"));
+    const running = () => {
+      try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); }
+      catch { return false; }
+    };
+    try {
+      expect(running()).toBeTrue();
+      expect(spawnSync("flock", ["-n", f.launched + ".slot", "true"]).status).toBe(1);
+      if (mode === "detached") f.child.kill("SIGTERM");
+      expect(await f.ended).toBe(mode === "detached" ? 143 : 75);
+      expect(spawnSync("flock", ["-n", f.launched + ".slot", "true"]).status).toBe(0);
+      expect(running()).toBeFalse();
+      expect(f.copies()).toEqual([]);
+    } finally {
+      if (running()) process.kill(pid, "SIGKILL");
+    }
+  }, 30_000);
+}
