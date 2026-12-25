@@ -237,7 +237,12 @@ export async function preflightCodexSource(
   } finally { assertOwner(); }
 }
 
-/** Pin only the source generation and host custody; progress counters may move. */
+function sourceAccess(profile?: LaunchProfile) {
+  return profile && [profile.cwd, profile.sandbox, profile.readOnly, profile.permissionMode, profile.allowSubagents,
+    profile.codexApprovalsReviewer, profile.ownerRelayHandoffOnly, profile.agentMemoryRoleParams?.mode];
+}
+
+/** Pin access and host custody. Inventory can still update the title and progress. */
 export function captureCodexSourceAuthority(
   registry: AgentRegistry,
   conversationId: ViewerConversationId,
@@ -248,7 +253,7 @@ export function captureCodexSourceAuthority(
     const current = snapshot.conversations[conversationId]?.generations.at(-1);
     const entry = snapshot.entries[sessionKeyId({ engine: "codex", sessionId: source.id })];
     if (!current || current.id !== source.id || current.path !== source.path || current.accountId !== source.accountId) return null;
-    return JSON.stringify([current.launchProfile, entry?.launchProfile, entry?.structuredHostOperationId,
+    return JSON.stringify([sourceAccess(current.launchProfile), sourceAccess(entry?.launchProfile), entry?.structuredHostOperationId,
       entry?.artifactPath, entry?.accountId, entry?.claimOwner, entry?.claimEpoch,
       entry?.host, entry?.structuredHost?.writerClaimEpoch, entry?.structuredHost?.endpoint, entry?.structuredHost?.process]);
   };

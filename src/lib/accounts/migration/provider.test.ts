@@ -6,6 +6,8 @@ import path from "node:path";
 
 import { emptyLaunchProfile, migrationSuccessorLaunchProfile, sameProviderReceiptOutcome, type NativeGeneration, type ProviderReceipt, type SuccessorProviderPort } from "./contracts";
 import {
+  captureCodexSourceAuthority,
+  SourceOwnershipChangedError,
   preflightCodexSource,
   authorizeCodexForkRetry,
   persistedCodexOperationJournal,
@@ -254,6 +256,27 @@ test.each(["allowed", "revoked", "ownership-error", "cleanup-error"] as const)("
     expect(cleanups).toBe(mode === "cleanup-error" ? 2 : 1);
     expect(publications).toBe(1);
   } finally { registry.close(); fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test("a change to the original reviewer invalidates migration authority even when custody is unchanged", () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "migration-authority-"));
+  roots.push(cwd);
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  try {
+    const id = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
+    const artifactPath = path.join(cwd, `rollout-${id}.jsonl`);
+    const conversation = registry.ensureConversation("codex", artifactPath, "source");
+    const source = conversation.generations.at(-1)!;
+    const profile = emptyLaunchProfile({ cwd, sandbox: "restricted", allowSubagents: true, permissionMode: "on-request", codexApprovalsReviewer: "user" });
+    const row = { key: { engine: "codex" as const, sessionId: source.id }, artifactPath, cwd, accountId: "source",
+      launchProfile: profile, status: "dead" as const, host: null, claimEpoch: 0, claimOwner: null, pendingAction: null };
+    registry.upsert(row);
+    const assertCurrent = captureCodexSourceAuthority(registry, conversation.id, source);
+    registry.upsert({ ...row, launchProfile: { ...profile, title: "Updated title" } });
+    assertCurrent();
+    registry.upsert({ ...row, launchProfile: { ...profile, codexApprovalsReviewer: "auto_review" } });
+    expect(assertCurrent).toThrow(SourceOwnershipChangedError);
+  } finally { registry.close(); }
 });
 
 test("a terminal scan with no launch evidence refuses account migration before any native client or publication", async () => {
