@@ -1,4 +1,4 @@
-import { restoreRejectedPublicationRepair } from "./publicationRepairRollback";
+import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
 import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type BriefWarning } from "./briefWarnings";
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
@@ -30,8 +30,8 @@ import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktr
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
 import { pipelinePauseInputSchema } from "./pauseMetadata";
-import { stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
-import { prepareStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
+import { stageAttemptCreatedRepairHead, stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
+import { prepareStageGitGuard, reopenStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
 import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
@@ -163,7 +163,7 @@ import { BACKGROUND_TASK_WAIT_CEILING_MS, BACKGROUND_TASK_WAIT_DETAIL_PREFIX, ba
 import { attemptAwaitsAnswer } from "./parkedAttempt";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, publishedHistoryRefusal, dirtyPipelineWorktree } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, pipelineWorktreeStamp, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration, publishedHistoryRefusal, dirtyPipelineWorktree, isStageSettlementCommit } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -4209,6 +4209,18 @@ async function retireAttemptGitBinding(pipeline: Pipeline, launchId: string | nu
   else await retireStageGitGuard(launchId);
 }
 
+/** A repair that already holds a commit, kept by ref or named by the commit
+ * intent, is settled from that commit and never replaced by a new producer. */
+function publicationRepairHoldsCommit(repair: PipelineStageAttempt["publicationRepair"]): boolean {
+  return !!repair && !repair.committedSha && repair.outcome?.status !== "rejected"
+    && !!(repair.retainedHead || repair.outcome && repair.commitStartedHead);
+}
+
+/** The producer of an open publication repair may commit until it settles. */
+function publicationRepairIsOpen(repair: PipelineStageAttempt["publicationRepair"]): boolean {
+  return !!repair && !repair.settledAt && !repair.outcome && !repair.committedSha;
+}
+
 async function writeEngineParkedTaskNote(pipeline: Pipeline, detail: string, attempt?: PipelineStageAttempt | null, reason?: ParkedTaskReason): Promise<void> {
   const effects = stageSettlementEffects.get(pipeline);
   if (effects) effects.push(() => writeParkedTaskNote(pipeline, detail, attempt, reason, taskNoteAuthority.get(pipeline)));
@@ -7221,7 +7233,16 @@ async function sendStageCommitRepair(
   }
   const producerIdentity = publication ? repairProducerIdentity(worker.attempt) : null;
   const publicationOperationId = attempt.publicationRepair?.operationId;
-  const text = publication ? await stagePublicationRepairText(pipeline, worker.stage, worker.attempt, attempt.publicationRepair!, ports.exec)
+  const repairLaunch = publication && worker.attempt.effectiveRole.access === "read-write" ? worker.attempt.launchId : null;
+  let mayCommit = false;
+  if (repairLaunch) {
+    // The pass retired the producer's commit binding, and this turn is asked
+    // for a commit. A settlement that still owes that retirement runs it first.
+    const reopen = () => reopenStageGitGuard(repairLaunch, pipeline.worktreeDir, ports.exec);
+    mayCommit = await reopen();
+    if (mayCommit) stageSettlementEffects.get(pipeline)?.push(async () => { await reopen(); });
+  }
+  const text = publication ? await stagePublicationRepairText(pipeline, worker.stage, worker.attempt, attempt.publicationRepair!, mayCommit, ports.exec)
     : stageCommitRepairText(stage, attempt, repair.detail, repair.paths);
   const deliveryEpoch = pipeline.delivery?.epoch;
   /* A false answer leaves the request owed: the next tick asks again under the
@@ -7432,6 +7453,10 @@ function publicationRepairProducerRefusal(pipeline: Pipeline, attempt: PipelineS
   // its own lifecycle can settle it later.
   if (outstanding && !canProceedWithUnrelatedHeldDelivery) return refusal;
   if (active === true) return refusal;
+  if (repair?.retainedHead && !repair.committedSha && repair.outcome?.status !== "rejected") {
+    return active === false && !outstanding && liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now)).length === 0
+      ? null : refusal;
+  }
   if (active === false && evidence.hostGone !== false) return abandon("the producer is gone or idle.");
   const background = liveBackgroundTasks(durable?.backgroundTasks ?? [], unixMs(now));
   const progressAt = durable?.lastRecordAt ?? durable?.message?.ts;
@@ -7485,9 +7510,15 @@ function publicationRepairPreservesTree(pipeline: Pipeline, attempt: PipelineSta
     || /^pre-push: (?:[^;:\n]+: failed \()?"[^"\n]+" supervisor was terminated by SIG[A-Z0-9]+; command completion is unconfirmed(?:\)|; gate failed)$/m.test(diagnostic);
 }
 
+/** The refusal a new producer may take over. A repair that already holds a
+ * commit is settled from it first. */
+function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt, retryStage?: PipelineStage): string | null {
+  return publicationRepairHoldsCommit(attempt.publicationRepair) ? null : publicationCodeRefusalDetail(pipeline, attempt, retryStage);
+}
+
 /** Only code-check refusals authorize another producer. Transport, privacy and
  * capacity failures retain their existing recovery paths. */
-function publicationCodeRepairDetail(pipeline: Pipeline, attempt: PipelineStageAttempt, retryStage?: PipelineStage): string | null {
+function publicationCodeRefusalDetail(pipeline: Pipeline, attempt: PipelineStageAttempt, retryStage?: PipelineStage): string | null {
   const refused = settledPublicationRefusal(pipeline);
   if (publicationRepairPreservesTree(pipeline, attempt, refused)) return null;
   const repair = attempt.publicationRepair;
@@ -7618,11 +7649,15 @@ async function reconcileParkedPublicationRepair(pipeline: Pipeline, ports: Pipel
   return before !== JSON.stringify([attempt.publicationRepair, attempt.publicationRepairAbandonment]);
 }
 
-async function stagePublicationRepairText(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>, exec: ExecPort): Promise<string> {
+async function stagePublicationRepairText(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>, mayCommit: boolean, exec: ExecPort): Promise<string> {
   const readOnly = attempt.effectiveRole.access !== "read-write";
+  const minutes = COMMIT_REPAIR_WAIT_MS / 60_000;
+  const commitInstructions = mayCommit
+    ? `If a check has to wait for a slot, commit the repair first: after ${minutes} minutes only a clean commit of yours is kept. Commit only on top of ${shortId(repair.sha)}: a reset, amend, rebase or merge is refused.`
+    : `This conversation can no longer commit on this branch, so do not commit. End the turn within ${minutes} minutes and do not wait for a check slot: the repository's hooks check the controller's commit, and later work is refused.`;
   const changeInstructions = readOnly
     ? `Change only your declared outputs (${(attemptStage(stage, attempt).outputs ?? []).join(", ")}); leave them uncommitted for the controller. Do not stage, commit or push.`
-    : `Fix the files named by the refusal. Preserve all work through ${shortId(repair.baseSha)} and leave the repair uncommitted for the controller. If a privacy refusal requires changing unpublished commit metadata, report that it needs a fresh attempt so the refused metadata can be replaced before publication.`;
+    : `Fix the files named by the refusal. The accepted commit ${shortId(repair.sha)} and all work before it must stay. Leave the repair uncommitted for the controller. ${commitInstructions} If a privacy refusal requires changing unpublished commit metadata, report that it needs a fresh attempt so the refused metadata can be replaced before publication.`;
   const refusal = await publicationRefusalHandoff(pipeline, { publicationRepair: repair }, repair.detail);
   return composeStageMessage((printed) => [
     `Your work was accepted at ${shortId(repair.sha)}, and its publication was refused. Repair that refusal on this pipeline's current branch.`,
@@ -7699,8 +7734,110 @@ async function settlePublicationRepair(
   const exec: ExecPort = (command, args, cwd, env, options) => ports.exec(command, args, cwd, env, {
     ...options, additionalInheritedFds: [descriptor, ...options?.additionalInheritedFds ?? []],
   });
-  try { return await settlePublicationRepairWithCustody(pipeline, stage, attempt, { ...ports, exec }, persist); }
-  finally { releasePublicationFileLock(descriptor); }
+  try {
+    const settled = await settlePublicationRepairWithCustody(pipeline, stage, attempt, { ...ports, exec }, persist);
+    if (pipeline.state !== "running" || !publicationRepairIsOpen(attempt.publicationRepair)) {
+      await retireAttemptGitBinding(pipeline, publicationRepairWorker(pipeline, attempt)?.attempt.launchId);
+    }
+    return settled;
+  } finally { releasePublicationFileLock(descriptor); }
+}
+
+/** A refusal names the commit it leaves out: once the branch has moved back,
+ * nothing else on the lane points at it. */
+async function unpublishedRepairCommit(pipeline: Pipeline, repair: NonNullable<PipelineStageAttempt["publicationRepair"]>,
+  ports: PipelinePorts): Promise<string> {
+  const head = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  const sha = head.stdout.trim();
+  return head.code === 0 && /^[0-9a-f]{40}$/.test(sha) && sha !== repair.sha ? ` Commit ${sha} was not published.` : "";
+}
+
+/** Once the repair window is over, its message is recorded as failed, or its
+ * producer died with no review stage to read uncommitted output, a clean commit
+ * this producer made on the refused head is the repair. It gets a ref at once,
+ * and is published when the producer lets go of the checkout: it may still be
+ * queued for a check slot, and may add another commit.
+ * "none" leaves the ordinary refusal to decide. */
+async function settleTimedPublicationRepairCommit(
+  pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, worker: PipelineStageAttempt,
+  ports: PipelinePorts, persist: () => void | Promise<void>,
+): Promise<"none" | "waiting" | "ready"> {
+  const repair = attempt.publicationRepair!;
+  const git = (args: string[]) => ports.exec("git", args, pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  const headSha = async () => {
+    const head = await git(["rev-parse", "HEAD"]);
+    const sha = head.stdout.trim();
+    return head.code === 0 && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+  };
+  const cleanHead = async () => {
+    const sha = await headSha();
+    const branch = await git(["symbolic-ref", "--quiet", "HEAD"]);
+    if (!sha || branch.code !== 0 || branch.stdout.trim() !== `refs/heads/${repair.cleanHead!.branch}`) return null;
+    const status = await git(["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]);
+    return status.code === 0 && !status.stdout.trim() && await headSha() === sha ? sha : null;
+  };
+  const wait = (reason: string) => {
+    pipeline.stateDetail = publicationRepairParkDetail(repair, reason);
+    ports.scheduleTick?.(5_000);
+    return "waiting" as const;
+  };
+  const parkRetained = async (reason: string) => {
+    attempt.error = publicationRepairParkDetail(repair, reason);
+    await park(pipeline, attempt.error);
+    return "waiting" as const;
+  };
+  const observed = await headSha();
+  if (observed && observed !== repair.sha && observed !== repair.retainedHead && await cleanHead() === observed
+    && await stageAttemptCreatedRepairHead(pipeline, worker, repair.sha, observed, ports.exec)
+    && (await git(["merge-base", "--is-ancestor", repair.baseSha, observed])).code === 0) {
+    if (!await retainPublicationRepairHead(pipeline, observed, ports.exec)) {
+      return parkRetained(`Repair commit ${observed} could not be given a ref. Preserve the checkout and retry publication.`);
+    }
+    repair.retainedHead = observed;
+    await persist();
+  }
+  const evidence = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+  const background = liveBackgroundTasks(evidence?.durable?.backgroundTasks ?? [], unixMs(ports.now())).length > 0;
+  const sha = repair.retainedHead;
+  if (!sha) {
+    // Cleanup of a changed checkout waits for a working producer anyway. Judge
+    // the repair when that wait ends, so a commit made meanwhile still counts.
+    if (repair.preserveTree || evidence?.active !== true && !background) return "none";
+    const changed = await git(["status", "--porcelain", "--untracked-files=normal"]);
+    if (observed === repair.sha && changed.code === 0 && !changed.stdout.trim()) return "none";
+    return wait("The repair window is over and the producer is still working. Its clean commit will be published; uncommitted work will be refused.");
+  }
+  const held = () => wait(`Repair commit ${sha} is kept. Waiting for the producer to release the checkout.`);
+  if (!evidence?.conversationId || evidence.active !== false || background
+    || evidence.repairIdentity !== publicationRepairIdentity(pipeline, attempt)
+    || !(evidence.idle || (evidence.hostGone ?? evidence.dead) === true || evidence.durable?.turn === "terminal")
+    || ports.conversationDeliveryOutstanding?.(evidence.conversationId)) return held();
+  if (publicationRepairDeclined(repair, evidence.durable)) return "none";
+  const diff = await git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", repair.sha, sha]);
+  if (await cleanHead() !== sha) {
+    const now = await headSha();
+    return parkRetained(`Repair commit ${sha} is kept but not published: the checkout ${now === sha ? "has uncommitted changes"
+      : `moved to ${now ?? "an unreadable head"}`}. Publication needs that commit checked out and clean.`);
+  }
+  if (await ports.conversationAgentActive(evidence.conversationId) === true
+    || ports.conversationDeliveryOutstanding?.(evidence.conversationId)) return held();
+  if (diff.code !== 0 && diff.code !== 1) return parkRetained(`The content change of repair commit ${sha} could not be verified.`);
+  repair.outcome = { status: "accepted" };
+  repair.settledAt = ports.now();
+  // An environmental repair still has to prove an unchanged tree below.
+  if (!repair.preserveTree) {
+    repair.committedSha = sha;
+    repair.reviewRequired = diff.code === 1 && (worker !== attempt || attempt.effectiveRole.roleId === "reviewer");
+  }
+  await persist();
+  return "ready";
+}
+
+function publicationRepairDeclined(repair: NonNullable<PipelineStageAttempt["publicationRepair"]>,
+  durable: Awaited<ReturnType<typeof stageRepairEvidence>>): boolean {
+  return !!repair.requestedAt && durable?.turn === "terminal" && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
+    && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
+    && stageCommitRepairDeclined(durable.message?.text ?? "") !== null;
 }
 
 async function settlePublicationRepairWithCustody(
@@ -7727,12 +7864,17 @@ async function settlePublicationRepairWithCustody(
     && !ports.conversationDeliveryOutstanding?.(observed.conversationId!)
     && liveBackgroundTasks(observed.durable?.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
   const deadProducer = producerGone(evidence);
-  const durable = evidence?.durable;
-  const declined = !!repair.requestedAt && durable?.turn === "terminal"
-    && (durable.message?.ts ?? 0) > (repair.messageTs ?? 0)
-    && (durable.lastRecordAt ?? durable.message?.ts ?? 0) >= unixMs(repair.requestedAt)
-    && stageCommitRepairDeclined(durable.message?.text ?? "") !== null;
+  const declined = publicationRepairDeclined(repair, evidence?.durable ?? null);
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
+  // Uncommitted output of a dead producer has to be read by a review stage.
+  const unreviewed = deadProducer && attempt.effectiveRole.roleId !== "reviewer"
+    && !pipeline.stages.some(next => next.id === stage.next && next.kind === "run" && next.effectiveRole.roleId === "reviewer");
+  if (worker?.attempt.launchId && worker.attempt.effectiveRole.access === "read-write" && repair.cleanHead
+    && (repair.requestedAt || repair.sendingAt) && !repair.outcome && !declined && !repair.rollback && !repair.commitStartedHead && !repair.committedSha
+    && (repair.retainedHead || evidence?.delivery?.state === "failed" || unreviewed
+      || unixMs(ports.now()) >= unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS)) {
+    if (await settleTimedPublicationRepairCommit(pipeline, stage, attempt, worker.attempt, ports, persist) === "waiting") return false;
+  }
   // An explicit publication retry replaces the refused operation. Preserve
   // the rejection as history while allowing that new push, with no new turn.
   // A saved refusal owns cleanup even if its producer has since disappeared.
@@ -7743,7 +7885,8 @@ async function settlePublicationRepairWithCustody(
     }
     if (!await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist, true)) return false;
   }
-  const fail = async (reason: string) => {
+  const fail = async (why: string) => {
+    const reason = why + await unpublishedRepairCommit(pipeline, repair, ports);
     repair.outcome = { status: "rejected", reason };
     await persist();
     if (!await settleRejectedPublicationRepair(pipeline, stage, attempt, ports, persist)) return false;
@@ -7759,7 +7902,8 @@ async function settlePublicationRepairWithCustody(
   if (preserveTree) {
     const refuse = async (reason: string) => {
       retirePendingStageReservation(pipeline);
-      attempt.error = publicationRepairParkDetail(repair, `${reason}; preserve the checkout. A changed tree requires fresh independent review.`);
+      attempt.error = publicationRepairParkDetail(repair,
+        `${reason}; preserve the checkout. A changed tree requires fresh independent review.${await unpublishedRepairCommit(pipeline, repair, ports)}`);
       await park(pipeline, attempt.error);
       return false;
     };
@@ -7797,8 +7941,7 @@ async function settlePublicationRepairWithCustody(
     }
   } else if (!repair.committedSha) {
     if (!worker) return fail("The recorded publication repair producer is missing.");
-    if (deadProducer && attempt.effectiveRole.roleId !== "reviewer"
-      && !pipeline.stages.some(next => next.id === stage.next && next.kind === "run" && next.effectiveRole.roleId === "reviewer")) {
+    if (unreviewed) {
       return fail("The dead producer's repaired head requires a next review stage.");
     }
     const writable = worker.attempt.effectiveRole.access === "read-write";
@@ -7853,6 +7996,20 @@ async function settlePublicationRepairWithCustody(
       }
       producerReplay = proof;
     }
+    // A producer that answered can have moved the branch itself. Its commits
+    // take the same proof as a commit found after the window, before the
+    // controller adds anything on top.
+    const provedRepairHead = async (sha: string) => sha === repair.sha
+      || await stageAttemptCreatedRepairHead(pipeline, worker.attempt, repair.sha, sha, ports.exec, repair.baseSha);
+    const refuseUnproved = async (sha: string) => {
+      // The branch may have left either commit, so each gets a ref.
+      const kept = [await retainPublicationRepairHead(pipeline, sha, ports.exec), await retainPublicationRepairHead(pipeline, repair.sha, ports.exec)];
+      return fail(`Repair commit ${sha} is not an addition by this repair turn to the accepted commit ${repair.sha}.${kept.every(Boolean) ? ""
+        : " A ref for these commits could not be written; preserve the checkout."}`);
+    };
+    const liveStart = repair.commitStartedHead ?? starting.stdout.trim();
+    const live = !deadProducer && writable && !repair.commitCustody;
+    if (live && !await provedRepairHead(liveStart)) return refuseUnproved(liveStart);
     if (!replay) {
       if (deadProducer) {
         if (starting.stdout.trim() !== repair.sha) {
@@ -7926,6 +8083,10 @@ async function settlePublicationRepairWithCustody(
       ? custodyMoved : result.error);
     const current = await currentPipelineBranchHead(pipeline, ports.exec);
     if (!current.ok || current.sha !== result.sha) return fail(current.ok ? "The publication repair head moved during settlement." : current.error);
+    // The head may have moved after the first proof, or while a controller was
+    // down with its commit intent saved.
+    if (live && !await provedRepairHead(result.sha)
+      && !await isStageSettlementCommit(pipeline, repair.commitStartedHead!, result.sha, ports.exec)) return refuseUnproved(result.sha);
     if (deadProducer && (await exec("git", ["merge-base", "--is-ancestor", repair.sha, result.sha], pipeline.worktreeDir)).code !== 0) {
       return fail("The dead producer's settled repair does not preserve its accepted history; preserve the checkout.");
     }
@@ -7936,8 +8097,9 @@ async function settlePublicationRepairWithCustody(
     if (deadProducer && !producerGone(await readRepairProducerEvidence(pipeline, stage, attempt, ports, true))) {
       return fail("The publication repair producer changed before its repaired head was accepted; preserve its work.");
     }
-    // A dead producer's accepted head still goes on to review.
-    if (!deadProducer && result.sha === repair.sha && publicationCodeRepairDetail(pipeline, attempt)) {
+    // A dead producer's accepted head still goes on to review. The commit
+    // intent saved above is this settlement's own, so only the refusal counts.
+    if (!deadProducer && result.sha === repair.sha && publicationCodeRefusalDetail(pipeline, attempt)) {
       return fail("The repair left the refused commit unchanged. Retry the producer in the lane worktree.");
     }
     repair.committedSha = result.sha;
@@ -8148,7 +8310,8 @@ async function stageCommitRepairSettled(
   if (repair.settledAt) return true;
   const deadline = unixMs(repair.refusedAt) + COMMIT_REPAIR_WAIT_MS;
   const expired = unixMs(ports.now()) >= deadline;
-  const giveUp = async (why: string) => {
+  const giveUp = async (cause: string) => {
+    const why = publication ? cause + await unpublishedRepairCommit(pipeline, attempt.publicationRepair!, ports) : cause;
     repair.outcome = { status: "rejected", reason: why };
     if (publication) {
       await persist();
@@ -8179,6 +8342,8 @@ async function stageCommitRepairSettled(
     && ports.conversationDeliveryOutstanding?.(worker.attempt.conversationId) !== true
     && await ports.conversationAgentActive(worker.attempt.conversationId) !== true
     && liveBackgroundTasks(durable.backgroundTasks ?? [], unixMs(ports.now())).length === 0;
+  const declined = answered ? stageCommitRepairDeclined(durable.message?.text ?? "") : null;
+  if (publication && declined !== null) return giveUp(`${asked} and reported it cannot: ${declined}`);
   // A delayed tick may first see a terminal turn. Its durable timestamps must
   // still fall inside the repair window; a timely turn can survive a late tick.
   const completedAt = Math.max(durable?.lastRecordAt ?? 0, durable?.message?.ts ?? 0);
@@ -8190,7 +8355,6 @@ async function stageCommitRepairSettled(
     if (publication) ports.scheduleTick?.(Math.max(1_000, deadline - unixMs(ports.now())));
     return false;
   }
-  const declined = stageCommitRepairDeclined(durable.message?.text ?? "");
   if (declined !== null) return giveUp(`${asked} and reported it cannot: ${declined}`);
   repair.outcome = { status: "accepted" };
   repair.settledAt = ports.now();
@@ -15743,7 +15907,9 @@ function isPrepublicationSpawnFailure(failure: string): boolean {
   // Keep its retry identity so later ticks recheck the same safety fences.
   // Setup custody can refuse both before exec and while recording a child.
   // Reuse journal proof and confirmed host termination before replacing it.
+  // A snapshot conflict during native setup takes the same proof.
   return isLaunchWriterRefusal(failure)
+    || failure === new StateSnapshotChangedError().message
     || interruptedStageLaunch(failure) !== null
     || failure === releasedBeforePublication
     || failure.startsWith(`${releasedBeforePublication}${PREPUBLICATION_RETRY_REFUSAL_SUFFIX}`)
@@ -17473,10 +17639,13 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
           const current = await findControllerPipeline(snapshot.id);
           if (!current) continue;
           const terminalLane = current.state === "closed" || current.state === "completed";
+          const repaired = current.cursor && currentAttempt(current, current.cursor.stageId);
+          const repairing = repaired && publicationRepairIsOpen(repaired.publicationRepair)
+            ? publicationRepairWorker(current, repaired)?.attempt.launchId : null;
           for (const run of controllerRuns(current)) for (const attempt of run.attempts) {
             if (!attempt.launchId) continue;
             const terminalAttempt = ["passed", "failed", "skipped"].includes(attempt.state);
-            if (terminalLane || terminalAttempt) await retireStageGitGuard(attempt.launchId);
+            if (terminalLane || terminalAttempt && attempt.launchId !== repairing) await retireStageGitGuard(attempt.launchId);
           }
         }
       })();
