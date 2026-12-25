@@ -37,7 +37,7 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
-import { readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -785,8 +785,12 @@ function rememberTaskList(collection: SqliteStateCollection<TaskStateRow>, snaps
  * write reads its rows through clones, so freezing the nested values a task
  * shares with its row leaves no writer holding a frozen object. */
 export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<readonly BoardTask[]> {
-  await taskCollection(filePath, "read")?.loadReadonlyAsync();
-  return loadTasksForList(filePath);
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return legacyTaskList(filePath);
+  const identity = databaseFileIdentity(collection.filename), revision = collection.revision();
+  const rows = await collection.loadReadonlyAsync();
+  if (collection.revision() !== revision || databaseFileIdentity(collection.filename) !== identity) throw new StateSnapshotChangedError();
+  return taskListFromRows(filePath, collection, identity, revision, rows);
 }
 
 const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
@@ -816,15 +820,20 @@ export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly Board
   return open;
 }
 
+function legacyTaskList(filePath: string): readonly BoardTask[] {
+  const tasks = deepFreeze(readLegacyTasksFile(filePath).tasks);
+  replaceProjectKeySource(`tasks:${filePath}`, canonicalProjectKeys(tasks.map(task => task.project)));
+  return tasks;
+}
+
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
   const collection = taskCollection(filePath, "read");
-  if (!collection) {
-    const tasks = deepFreeze(readLegacyTasksFile(filePath).tasks);
-    replaceProjectKeySource(`tasks:${filePath}`, canonicalProjectKeys(tasks.map(task => task.project)));
-    return tasks;
-  }
-  const identity = databaseFileIdentity(collection.filename), revision = collection.revision();
-  const rows = collection.loadReadonly();
+  if (!collection) return legacyTaskList(filePath);
+  return taskListFromRows(filePath, collection, databaseFileIdentity(collection.filename), collection.revision(), collection.loadReadonly());
+}
+
+function taskListFromRows(filePath: string, collection: SqliteStateCollection<TaskStateRow>, identity: string | null,
+  revision: number, rows: readonly TaskStateRow[]): readonly BoardTask[] {
   const aliasSnapshot = projectAliasSnapshot();
   const aliases = JSON.stringify(aliasSnapshot.aliases);
   const cached = listSnapshots.get(rows);

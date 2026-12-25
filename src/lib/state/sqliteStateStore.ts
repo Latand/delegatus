@@ -274,8 +274,9 @@ type CachedRecord<T> = {
   rowRevision: number;
 };
 
-interface CollectionCache<T> {
-  revision: number;
+type ReadVersion = CollectionMeta & { archiveSchema?: number; archiveClock?: number };
+
+interface CollectionCache<T> extends ReadVersion {
   records: Map<string, CachedRecord<T>>;
   orderedKeys: readonly string[];
   ordered: readonly T[];
@@ -2581,34 +2582,133 @@ export class SqliteStateCollection<T> {
     return mapCooperatively(await this.loadReadonlyAsync(), record => this.options.clone(record), { batchSize: 4, timeBudgetMs: 16 });
   }
 
-  /** Cold fills use bounded pages; warm readers keep the same revision cache. */
-  async loadReadonlyAsync(): Promise<readonly T[]> {
-    const revision = this.revision();
-    const context = this.refreshReadCache();
-    const meta = this.collectionMeta()!;
-    if (!this.cache || this.cache.revision > revision || this.cache.revision < meta.change_floor) {
-      const records = new Map<string, CachedRecord<T>>();
-      let order = -1, key = "";
+  /** The archive has a trigger-maintained index of changed keys, including
+      tombstones. It survives pruning of the collection journal and observes
+      writers that leave the collection revision alone. */
+  private readVersion(): ReadVersion {
+    const meta = this.collectionMeta();
+    if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
+    if (!acceptsCollectionSchema(meta.schema_version, this.options)) {
+      throw new Error(`unsupported ${this.options.collection} SQLite schema: ${meta.schema_version}`);
+    }
+    if (this.options.collection !== "pipelines_archive") return meta;
+    const schema = this.readDb.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
+    if (!evidenceIndexReadyAt(this.readDb, `${this.filename}:${this.cacheIdentity}:${schema}`)) return meta;
+    const clock = this.readDb.query<{ revision: number }, []>("SELECT revision FROM pipeline_evidence_clock WHERE id=1").get()!;
+    return { ...meta, archiveSchema: schema, archiveClock: clock.revision };
+  }
+
+  private reusableCache(version: ReadVersion): CollectionCache<T> | null {
+    const cache = this.cache;
+    if (!cache || cache.schema_version !== version.schema_version || cache.revision > version.revision
+      || cache.archiveSchema !== version.archiveSchema) return null;
+    if (version.archiveClock !== undefined) {
+      return cache.archiveClock !== undefined && cache.archiveClock <= version.archiveClock ? cache : null;
+    }
+    return cache.revision >= version.change_floor ? cache : null;
+  }
+
+  private archiveChanges(after: number, through: number, limit: number, key = "") {
+    return this.readDb.query<{ revision: number; row_key: string }, [number, number, string, number, number]>(`
+      SELECT revision, row_key FROM pipeline_evidence_rows INDEXED BY pipeline_evidence_changed
+      WHERE collection='pipelines_archive' AND revision >= ? AND (revision > ? OR row_key > ?)
+        AND revision <= ? ORDER BY revision, collection, row_key LIMIT ?
+    `).all(key ? after : after + 1, after, key, through, limit);
+  }
+
+  /** Select keys before fetching payloads. A missing journal revision cannot
+      certify a delta, even when a later revision still has entries. */
+  private async changedKeys(cache: CollectionCache<T>, version: ReadVersion): Promise<Set<string> | null> {
+    const keys = new Set<string>();
+    const limit = 256;
+    if (version.archiveClock !== undefined && cache.archiveClock !== undefined) {
+      let revision = cache.archiveClock, key = "";
       for (;;) {
-        const rows = withViewerOperation("pipelines.controller-read", () => this.readDb.query<CollectionRow,
-          [string, number, number, string, number]>(`
+        const rows = this.archiveChanges(revision, version.archiveClock, limit, key);
+        for (const row of rows) {
+          keys.add(row.row_key);
+          revision = row.revision;
+          key = row.row_key;
+        }
+        if (rows.length < limit) return keys;
+        await yieldToRuntime();
+      }
+    }
+    let revision = cache.revision, key = "";
+    for (;;) {
+      const page = this.changesAfter(revision, key, limit, false);
+      if (page.revision !== version.revision) throw new StateSnapshotChangedError();
+      for (const entry of page.entries) {
+        if (entry.revision > revision + 1) return null;
+        keys.add(entry.key);
+        revision = entry.revision;
+        key = entry.key;
+      }
+      if (page.entries.length < limit) return revision === version.revision ? keys : null;
+      await yieldToRuntime();
+    }
+  }
+
+  /** No read transaction spans a yield. Recheck the database, decoder and
+      stored revision before publishing any part of the prepared snapshot. */
+  async loadReadonlyAsync(): Promise<readonly T[]> {
+    const context = this.refreshReadCache();
+    const version = this.readVersion();
+    const cache = this.reusableCache(version);
+    if (cache?.revision === version.revision && cache.archiveClock === version.archiveClock) {
+      this.assertReadContext(context);
+      return cache.ordered;
+    }
+    const keys = cache ? await this.changedKeys(cache, version) : null;
+    let next: CollectionCache<T>;
+    if (keys && cache) {
+      if (!keys.size) {
+        // The evidence clock also moves for active lanes.
+        next = { ...cache, ...version };
+      } else {
+        this.options.onIncrementalReadSnapshot?.(version.revision);
+        const records = new Map(cache.records);
+        await forEachCooperatively([...keys], key => {
+          const row = withViewerOperation("pipelines.controller-read", () => this.readDb.query<CollectionRow, [string, string]>(`
+            SELECT row_key, value_json, row_order, row_revision, controller_active
+            FROM state_rows WHERE collection = ? AND row_key = ?
+          `).get(this.options.collection, key));
+          const value = row && withViewerOperation("pipelines.controller-decode", () => this.decodeRow(row.value_json));
+          if (!row || value === null) records.delete(key);
+          else records.set(key, this.cachedRecord(row, value));
+        }, { batchSize: 4, timeBudgetMs: 16 });
+        next = this.createCache(version, records);
+      }
+    } else {
+      const records = new Map<string, CachedRecord<T>>();
+      let key: string | null = null;
+      for (;;) {
+        // The primary key bounds each page even when every row has the same
+        // display order. createCache restores that order after decoding.
+        const rows: CollectionRow[] = withViewerOperation("pipelines.controller-read", () => this.readDb.query<CollectionRow, [string, string]>(`
           SELECT row_key, value_json, row_order, row_revision, controller_active FROM state_rows
-          WHERE collection = ? AND row_order >= ? AND (row_order > ? OR row_key > ?)
-          ORDER BY row_order, row_key LIMIT ?
-        `).all(this.options.collection, order, order, key, 16));
-        await mapCooperatively(rows, row => {
+          WHERE collection = ? AND row_key ${key === null ? ">=" : ">"} ? ORDER BY row_key LIMIT 16
+        `).all(this.options.collection, key ?? ""));
+        await forEachCooperatively(rows, row => {
           const value = withViewerOperation("pipelines.controller-decode", () => this.decodeRow(row.value_json));
           if (value !== null) records.set(row.row_key, this.cachedRecord(row, value));
-          order = row.row_order; key = row.row_key;
+          key = row.row_key;
         }, { batchSize: 4, timeBudgetMs: 16 });
         if (rows.length < 16) break;
         await yieldToRuntime();
       }
-      if (this.revision() !== revision) throw new StateSnapshotChangedError();
-      const source = this.publishCache(this.createCache(revision, records), context);
-      return source;
+      next = this.createCache(version, records);
     }
-    return this.loadReadonly();
+    const current = this.readVersion();
+    if (current.revision !== version.revision || current.schema_version !== version.schema_version
+      || current.archiveSchema !== version.archiveSchema) throw new StateSnapshotChangedError();
+    // An active lane can advance the shared clock during a long archive read.
+    if (version.archiveClock !== undefined && current.archiveClock !== undefined && current.archiveClock !== version.archiveClock) {
+      if (current.archiveClock < version.archiveClock || this.archiveChanges(version.archiveClock, current.archiveClock, 1).length) {
+        throw new StateSnapshotChangedError();
+      }
+    }
+    return this.publishCache(next, context);
   }
 
   /** The indexed maximum records this pass's provisioning boundary without
@@ -3724,26 +3824,26 @@ export class SqliteStateCollection<T> {
     const context = this.refreshReadCache();
     this.readDb.exec("BEGIN");
     try {
-      const meta = this.collectionMeta();
-      if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
+      const meta = this.readVersion();
       const revision = meta.revision;
-      const cache = this.cache;
-      if (cache?.revision === revision) {
+      const cache = this.reusableCache(meta);
+      if (!cache) return this.commitReadCache(this.loadFull(meta), context);
+      if (cache.revision === revision && cache.archiveClock === meta.archiveClock) {
         this.readDb.exec("COMMIT");
         this.assertReadContext(context);
         return cache.ordered;
       }
-      if (!cache || cache.revision > revision || cache.revision < meta.change_floor) {
-        return this.commitReadCache(this.loadFull(revision), context);
-      }
 
-      const changes = this.readDb.query<{ row_key: string }, [string, number, number]>(`
+      const indexed = meta.archiveClock !== undefined && cache.archiveClock !== undefined
+        ? this.archiveChanges(cache.archiveClock, meta.archiveClock, -1) : null;
+      const changes = indexed ?? this.readDb.query<{ row_key: string }, [string, number, number]>(`
         SELECT DISTINCT row_key FROM state_changes
         WHERE collection = ? AND revision > ? AND revision <= ?
         ORDER BY revision, row_key
       `).all(this.options.collection, cache.revision, revision);
       if (changes.length === 0) {
-        return this.commitReadCache(this.loadFull(revision), context);
+        if (indexed) return this.commitReadCache({ ...cache, ...meta }, context);
+        return this.commitReadCache(this.loadFull(meta), context);
       }
       this.options.onIncrementalReadSnapshot?.(revision);
 
@@ -3769,7 +3869,7 @@ export class SqliteStateCollection<T> {
         }
         const held = next.get(key);
         if (!held || held.order !== row.row_order) orderChanged = true;
-        if (held?.rowRevision === row.row_revision) {
+        if (!indexed && held?.rowRevision === row.row_revision) {
           next.set(key, { ...held, order: row.row_order, rowRevision: row.row_revision });
           continue;
         }
@@ -3778,8 +3878,8 @@ export class SqliteStateCollection<T> {
         else next.set(key, this.cachedRecord(row, decoded));
       }
       const ordered = orderChanged
-        ? this.createCache(revision, next)
-        : this.createCacheWithOrder(revision, next, cache.orderedKeys);
+        ? this.createCache(meta, next)
+        : this.createCacheWithOrder(meta, next, cache.orderedKeys);
       return this.commitReadCache(ordered, context);
     } catch (error) {
       rollbackQuietly(this.readDb);
@@ -4293,7 +4393,7 @@ export class SqliteStateCollection<T> {
     return records;
   }
 
-  private loadFull(revision: number): CollectionCache<T> {
+  private loadFull(version: ReadVersion): CollectionCache<T> {
     const records = new Map<string, CachedRecord<T>>();
     for (const row of this.readDb.query<CollectionRow, [string]>(`
       SELECT row_key, value_json, row_order, row_revision
@@ -4303,7 +4403,7 @@ export class SqliteStateCollection<T> {
       if (decoded === null) continue;
       records.set(row.row_key, this.cachedRecord(row, decoded));
     }
-    return this.createCache(revision, records);
+    return this.createCache(version, records);
   }
 
   /** What the read cache keeps for one decoded row. */
@@ -4314,6 +4414,13 @@ export class SqliteStateCollection<T> {
       // The accessors keep the key, revision and database identity, never the
       // row's JSON text.
       const key = row.row_key, rowRevision = row.row_revision, identity = this.cacheIdentity;
+      // A raw archive rewrite can preserve row_revision.
+      const prior = this.textSources.get(key);
+      if (prior) {
+        this.textSources.delete(key);
+        this.textSourceBytes -= prior.bytes;
+        this.textSourceTelemetry.set(this.textSources.size, this.textSourceBytes);
+      }
       const { released, deferred } = deferLongText(value, bound, {
         built: () => this.textSource(key, rowRevision, identity),
         current: () => this.textSource(key, null, null),
@@ -4358,16 +4465,16 @@ export class SqliteStateCollection<T> {
     return value;
   }
 
-  private createCache(revision: number, records: Map<string, CachedRecord<T>>): CollectionCache<T> {
+  private createCache(version: ReadVersion, records: Map<string, CachedRecord<T>>): CollectionCache<T> {
     const entries = [...records.entries()]
       .sort((left, right) => left[1].order - right[1].order || left[0].localeCompare(right[0]));
     const orderedKeys = entries.map((entry) => entry[0]);
     const ordered = entries.map((entry) => entry[1].value);
-    return { revision, records, orderedKeys, ordered };
+    return { ...version, records, orderedKeys, ordered };
   }
 
   private createCacheWithOrder(
-    revision: number,
+    version: ReadVersion,
     records: Map<string, CachedRecord<T>>,
     orderedKeys: readonly string[],
   ): CollectionCache<T> {
@@ -4375,7 +4482,7 @@ export class SqliteStateCollection<T> {
       const held = records.get(key);
       return held ? [held.value] : [];
     });
-    return { revision, records, orderedKeys, ordered };
+    return { ...version, records, orderedKeys, ordered };
   }
 
   private invalidateAfterCommit(): void {

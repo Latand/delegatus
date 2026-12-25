@@ -8,6 +8,7 @@ import { pipelineRepository } from "@/lib/forge/resolve";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { readHistory } from "@/lib/limitsHistoryStore";
 import { findPipelineRecord, loadArchivedPipelinesForListAsync, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { recordedProjectRemotes } from "@/lib/projects/aliases";
 import { namedProjectDirectory, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
@@ -68,10 +69,27 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
     return tasks;
   };
   let pipelines: Promise<readonly Pipeline[]> | null = null;
-  const laneList = () => (pipelines ??= Promise.all([
-    loadPipelinesForListAsync().catch(() => [] as readonly Pipeline[]),
-    loadArchivedPipelinesForListAsync().catch(() => [] as readonly Pipeline[]),
-  ]).then(([live, archived]) => [...live, ...archived]));
+  // A lane can move between the two sources. Retry both together on a
+  // revision race and defer the projection if the second snapshot also moves.
+  const unavailable = (error: unknown): readonly Pipeline[] => {
+    if (error instanceof StateSnapshotChangedError) throw error;
+    return [];
+  };
+  const readLanes = () => Promise.all([
+    loadPipelinesForListAsync().catch(unavailable),
+    loadArchivedPipelinesForListAsync().catch(unavailable),
+  ]).then(([live, archived]) => [...live, ...archived]);
+  const laneList = () => (pipelines ??= readLanes().catch(error => {
+    if (error instanceof StateSnapshotChangedError) return readLanes();
+    throw error;
+  }));
+  // Resolve the remote document once per sweep, including for missing projects.
+  let remotes: Readonly<Record<string, string>> | undefined;
+  const projectRemotes = () => remotes ??= recordedProjectRemotes();
+  const remote = (project: string) => {
+    const recorded = projectRemotes();
+    return Object.hasOwn(recorded, project) ? recorded[project]! : null;
+  };
   let repositories: NamedProjectDirectory | null = null;
   const labels = new Map<string, Map<string, string>>();
   // One pass owns this bounded tier cache; a new pass reads fresh decisions.
@@ -117,12 +135,12 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
     },
     reports: () => quietly(() => readBridgeReportLog().reports, []),
     limits: () => quietly(() => readHistory().series, {}),
-    pipelineRepository: (pipeline) => quietly(() => pipelineRepository(pipeline), null),
+    pipelineRepository: (pipeline) => quietly(() => pipelineRepository(pipeline, remote), null),
     pipelineRecord: (pipelineId) => quietly(() => findPipelineRecord(pipelineId), null),
     repositoryProject(repository) {
       return quietly(() => {
         if (!repositories) {
-          const remotes = recordedProjectRemotes();
+          const remotes = projectRemotes();
           repositories = namedProjectDirectory({}, Object.keys(remotes));
           // This projection receives a full repository identifier from forge
           // records. Restrict its candidates to that identity vocabulary.

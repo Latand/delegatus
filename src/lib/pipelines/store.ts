@@ -990,7 +990,10 @@ export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
  */
 const pipelineProjectKeys = new WeakMap<readonly Pipeline[], { aliases: string; projects: ReadonlySet<string> }>();
 export function loadPipelinesForList(): readonly Pipeline[] {
-  const pipelines = cachedPipelines();
+  return registerPipelineProjects(cachedPipelines());
+}
+
+function registerPipelineProjects(pipelines: readonly Pipeline[]): readonly Pipeline[] {
   const aliases = JSON.stringify(projectAliasSnapshot().aliases);
   let membership = pipelineProjectKeys.get(pipelines);
   if (membership?.aliases !== aliases) {
@@ -1003,14 +1006,17 @@ export function loadPipelinesForList(): readonly Pipeline[] {
 
 /** Seat startup fills and freezes the shared list with timer opportunities. */
 export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> {
-  const rows = await pipelineStore().loadReadonlyAsync();
+  const store = pipelineStore();
+  const identity = evidenceFileIdentity(store.filename), revision = store.revision();
+  const rows = await store.loadReadonlyAsync();
   if (!Object.isFrozen(rows)) {
     // Incremental snapshots retain frozen records. Only changed graphs owe
     // work; yielding for every retained row can exhaust a busy seat's budget.
     await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
     Object.freeze(rows);
   }
-  return loadPipelinesForList();
+  if (store.revision() !== revision || evidenceFileIdentity(store.filename) !== identity) throw new StateSnapshotChangedError();
+  return registerPipelineProjects(rows);
 }
 
 /** How long a pipeline mutation waits for the registry lease before it refuses
