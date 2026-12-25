@@ -6378,7 +6378,8 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
     // replacement is reserved under this tick's current ownership and fence.
     recordSettledPublicationFailure(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null,
       { now: () => new Date().toISOString() });
-    delete delivery.operation;
+    // Skip reuse, but keep the reservation on the lane until validRetry
+    // has checked the challenge against its continuation SHA.
     operation = undefined;
   }
   if (operation?.state === "running") return pipelinePublicationInFlight(pipeline);

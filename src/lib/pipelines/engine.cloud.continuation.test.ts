@@ -473,6 +473,53 @@ test.each(["success", "admission", "reservation", "transport"] as const)(
     } finally { await f.cleanup(); }
   }, 90_000);
 
+test.each(["pause", "override"] as const)("a fresh grant replaces a continuation reservation superseded by %s", async change => {
+  const f = await partialCloudBuilder(`continuation-superseded-${change}`);
+  try {
+    const { ports } = f.h, exec = ports.exec, id = lane().id, head = await f.head(), verdict = attempt().verdict;
+    savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+    const allow = refusePushes(f.origin);
+    expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+    allow();
+    let pushes = 0;
+    ports.exec = async (command, args, ...rest) => {
+      if (command === "git" && args[0] === "push") pushes++;
+      return exec(command, args, ...rest);
+    };
+    const publish = (publicationRetryChallenge: string | undefined) =>
+      rawPatchPipeline(id, { action: "publish", acceptedSha: head, publicationRetryChallenge }, ports, operator);
+    const stale = publicationChallenge(lane());
+    expect((await publish(stale)).error).toBeUndefined();
+    const reservation = lane().delivery!.operation!;
+    expect(reservation.state).toBe("pending");
+    if (change === "pause") {
+      expect((await rawPatchPipeline(id, { action: "pause", reason: "hold" }, ports, operator)).error).toBeUndefined();
+      expect((await rawPatchPipeline(id, { action: "resume" }, ports, operator)).error).toBeUndefined();
+    } else {
+      expect((await rawPatchPipeline(id, { action: "override-stage", stageId: "build", runtime: "local" }, ports, operator)).error).toBeUndefined();
+    }
+    await f.settle(f.h);
+    expect(lane().delivery!.operation).toMatchObject({ id: reservation.id, state: "settled", result: { outcome: "superseded" } });
+    expect(pushes).toBe(0);
+    expect(await f.remoteHead()).toBe(f.base);
+    const fresh = publicationChallenge(lane());
+    expect(fresh).toBeTruthy();
+    expect(fresh).not.toBe(stale);
+    expect((await publish(stale)).status).toBe(409);
+    expect((await publish(fresh)).error).toBeUndefined();
+    expect((await publish(fresh)).status).toBe(409);
+    await f.settle(f.h);
+    expect((await publish(fresh)).status).toBe(409);
+    expect(lane().publicationRecovery?.[head]?.history.filter(entry => entry.operationId === reservation.id))
+      .toEqual([expect.objectContaining({ cause: "superseded", retryAt: null })]);
+    expect(pushes).toBe(1);
+    expect(await f.remoteHead()).toBe(head);
+    expect(lane()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.base });
+    expect(attempt().verdict).toEqual(verdict);
+    expect(attempt().acceptedForReview).not.toBe(true);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 /** Another lane for the same branch, as creation records it. */
 async function competingLane(name: string, owner = lane()) {
   const { buildPipeline, createPipelineWithDelivery } = await import("./store");
