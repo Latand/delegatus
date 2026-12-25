@@ -677,7 +677,7 @@ test("a superseded preparation stays terminal after history rolls over and the w
     let ports;
     const spy = spyOn(run, "productionReleaseController").mockImplementation(value => { ports = value; return {}; });
     releaseControllerForSources({ now: () => Date.parse(${JSON.stringify(at)}), pipelines: () => [preparation], archivedPipelines: () => [],
-      settings: () => ({}), seatFor: () => ({ active: { conversationId: "seat" } }),
+      settings: () => (${JSON.stringify(defaultSeatTickSettings(project))}), seatFor: () => ({ active: { conversationId: "seat" } }),
       registry: () => ({ conversation: () => ({ generations: [{ path: "fixture-seat" }] }) }) });
     spy.mockRestore();
     console.log(JSON.stringify((await ports.observe(${JSON.stringify(project)})).policy.live));

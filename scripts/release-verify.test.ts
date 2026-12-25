@@ -38,6 +38,37 @@ describe("README capture provenance", () => {
   });
   afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
+  test("release evidence binds the integrated tree to the successful capture", async () => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("add", ".");
+    const captured = git("write-tree");
+    const verify = await import("./release-verify");
+    const seal = runId + ":" + sha256(fs.readFileSync(record));
+    const valid = (tree: string, expected?: string) =>
+      verify.verifyCapturedTree(root, tree, readmeCaptureInputs(root), expected, evidenceDir);
+    expect(await valid(captured, seal)).toBe(true);
+    expect(await valid(captured)).toBe(false);
+    expect(await valid(captured, seal + "0")).toBe(false);
+    expect(await verify.captureSealAt(root, captured)).toBe(seal);
+    for (const name of ["provenance.json", "capture-run.json", "frame-2.svg", "extra.svg"]) {
+      const file = path.join(mediaDir, name);
+      fs.appendFileSync(file, "changed");
+      git("add", ".");
+      const changed = git("write-tree");
+      git("read-tree", captured);
+      if (name === "extra.svg") fs.unlinkSync(file);
+      else git("checkout-index", "-f", "--", path.relative(root, file));
+      expect(await valid(changed, seal)).toBe(false);
+    }
+    const original = readManifest();
+    writeReadmeCaptureRecord(evidenceDir, mediaDir, "llv-readme-replaced", Date.parse(time), readmeCaptureInputs(root), original.assets);
+    git("add", ".");
+    expect(await valid(git("write-tree"), seal)).toBe(false);
+    fs.unlinkSync(path.join(evidenceDir, runId + ".json"));
+    expect(await valid(captured, seal)).toBe(false);
+  });
+
   test("accepts the record emitted by a complete capture", () => {
     expect(readManifest()).toMatchObject({ runId, capturedAt: time });
     expect(fs.readFileSync(record)).toEqual(fs.readFileSync(path.join(evidenceDir, `${runId}.json`)));

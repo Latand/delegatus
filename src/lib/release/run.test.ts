@@ -962,17 +962,35 @@ test("a refreshed release is blocked when product changes arrive after its cut a
     "docs/media/readme/provenance.json", "existing.ts", "feature.ts", "package.json",
     "scripts/capture-readme-media.ts", "scripts/readme-demo-state.ts",
   ]);
-  const { readmeProvenance } = await import("../../../scripts/release-verify");
+  const { verifyCapturedTree } = await import("../../../scripts/release-verify");
+  const { approvedReadmeCapture } = await import("./production");
+  const capture = lane.runs.find(run => run.stageId === "capture")!;
+  const recapture = lane.runs.find(run => run.stageId === "shots-fix")!;
+  expect(await approvedReadmeCapture(root, lane)).toBeUndefined();
+  const proof = { head: reviewed, uncommitted: [] as string[] };
+  const passed = { state: "passed", report: { provenance: proof } };
+  capture.attempts.push(passed as never);
+  const seal = await approvedReadmeCapture(root, lane);
+  expect(seal).toMatch(/^llv-readme-sample:[a-f0-9]{64}$/);
+  recapture.attempts.push({ state: "failed" } as never);
+  expect(await approvedReadmeCapture(root, lane)).toBeUndefined();
+  recapture.attempts.push(passed as never);
+  proof.uncommitted.push("docs/media/readme/frame-0.svg");
+  expect(await approvedReadmeCapture(root, lane)).toBeUndefined();
+  proof.uncommitted.length = 0;
+  expect(await approvedReadmeCapture(root, lane)).toBe(seal);
   const ports = { now: () => 0, wait: async () => {}, registry: async () => null,
     readFileAt: async (revision: string, file: string) => execFileSync("git", ["show", `${revision}:${file}`], { cwd: root, env }),
-    provenance: (inputs?: { generatorSha256: string; seedSha256: string }) => readmeProvenance(root, inputs, directory),
+    provenance: (inputs: { generatorSha256: string; seedSha256: string }, revision: string, approved?: string) =>
+      verifyCapturedTree(root, revision, inputs, approved, directory),
     command: async (file: string, args: string[]) => {
       if (file === "git") return git(...args);
       expect(args.slice(0, 3)).toEqual(["pr", "view", "7"]);
       return JSON.stringify({ state: "MERGED", baseRefName: "main", headRefOid: reviewed, mergeCommit: { oid: merged } });
     } };
   expect(await verifyRelease("v1.1.0", cut, ports)).toEqual({ errors: ["release preflight requires --pr with the merged release PR number"] });
-  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber));
+  expect((await verifyRelease("v1.1.0", cut, ports, "7")).errors.length).toBeGreaterThan(0);
+  const result = await verifyRelease("v1.1.0", cut, ports, String(lane.merge?.prNumber), seal);
   expect(result.errors).toEqual([]);
   expect(result.nextStep).toBe("create-and-push");
   expect(git("tag", "--list", "v1.1.0")).toBe("");

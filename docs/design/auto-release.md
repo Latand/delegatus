@@ -506,8 +506,11 @@ with `needs_decision` until a quoted operator go names them. Its brief:
 
 - The merged release PR, its integrated main commit and the version name the
   tag action. Review and publish both run
-  `bun scripts/release-verify.ts --preflight --cut <cut> --tag vX.Y.Z --pr <number>`
-  at that exact commit. Preflight rejects a moved checkout, a commit off
+  `bun scripts/release-verify.ts --preflight --cut <cut> --tag vX.Y.Z --pr <number> --capture-seal <seal>`
+  at that exact commit. The controller reads the run ID and record digest at
+  the clean head reported by the successful capture or latest visual correction.
+  Both manifests and all eight image blobs in the integrated tree must match
+  that seal and the retained external evidence. Preflight rejects a moved checkout, a commit off
   main, invalid provenance (compared with the reviewed PR head's capture inputs),
   conflicting release tags or a product path in
   the release PR's own diff from the commit's first parent. It permits later

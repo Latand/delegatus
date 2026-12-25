@@ -232,9 +232,14 @@ chooses «Випустити й більше не питати» or turns the ch
    and publish stages in the successor lane use the clean checkout at that
    exact integrated commit. Both set `LLV_README_EVIDENCE_DIR` to the preparation
    lane’s retained `readme` directory and run
-   `bun scripts/release-verify.ts --preflight --cut <full-cut-sha> --tag vX.Y.Z --pr <number>`
+   `bun scripts/release-verify.ts --preflight --cut <full-cut-sha> --tag vX.Y.Z --pr <number> --capture-seal <seal>`
    with the version from that commit's `package.json`. Preflight verifies the
    merged PR, current `origin/main`, ancestry from the cut and README provenance.
+   Supply the seal from the controller. It combines the capture run ID and the
+   SHA-256 digest of the original record from the successful capture commit.
+   A later visual correction replaces the original capture. If the seal is
+   missing, recover that evidence before tagging. Preflight reads both records
+   and all eight vectors from the integrated Git tree.
    Provenance is compared with the capture driver and seed at the merged PR's
    reviewed head; the original production cut remains the changelog boundary.
    It checks the release PR's own delta and verifies that the frozen cut is an
