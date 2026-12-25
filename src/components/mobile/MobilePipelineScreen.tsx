@@ -627,7 +627,7 @@ export function MobilePipelineScreen({
               />
             ) : null}
             <LaneAnswerRows pipeline={pipeline} acting={acting} onAnswer={lane.answer} close={close} />
-            {/* The lane's changed files, read-only on the phone (docs/design/lane-diff-comments.md §7). */}
+            {/* The lane's changed files (docs/design/lane-diff-comments.md §4). */}
             <MobileSheetRow
               icon={<FileDiff className="h-[18px] w-[18px]" aria-hidden />}
               label={t("laneReview.phoneRow")}

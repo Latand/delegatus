@@ -173,6 +173,8 @@ const ACCOUNTS = SCENARIO === "accounts" || TIER_LIMITS || NEXT_CHOICE_FIXTURE;
 /* `&overlay-links`: the running verifier's last answer links one file of each preview kind, so a driver opens
    the document preview from the feed the way an operator does. */
 const OVERLAY_LINKS = new URLSearchParams(location.search).has("overlay-links");
+/* `&made-files=1`: one message links what an agent made, and the driver's own server answers for those files and for the lane that made them. */
+const MADE_FILES = new URLSearchParams(location.search).has("made-files");
 /* The orchestrator's long report (#2179): a status answer with a heading,
    lists, a code block and a table, the shape of reply the seat wrapped into a
    narrow ribbon, so its measure can be read beside the operator's bubble. It
@@ -3021,6 +3023,9 @@ function transcriptOf(pathname: string): string {
     const long = [asked(90 * MIN, `${file.title} — pick it up from the task text.`)];
     for (let step = 0; step < 24; step += 1) long.push(said((88 - step * 3) * MIN, `Step ${step + 1}: re-ran the rebuild against live traffic and checked the alias swap window.`));
     if (OVERLAY_LINKS) long.push(said(2 * MIN, "Files from this run: [plan](/repo/notes/plan.md), [page](/repo/notes/page.html), [log](/repo/notes/run.txt), [shot](/repo/notes/shot.png), [report](/repo/notes/report.pdf), [gone](/repo/notes/gone.md)."));
+    if (MADE_FILES) long.push(said(2 * MIN, L(
+      "The empty search is ready. What to look at:\n\n- [What a person sees](/repo/docs/search/empty-search-en.md)\n- [The screen on a computer](/repo/evidence/search-empty-1440-en-dark.png)\n- [The screen on a phone](/repo/evidence/search-empty-390-en-light.png)\n- [The whole page](/repo/evidence/search-whole-page.png)\n- [All widths side by side](/repo/evidence/search-side-by-side.png)\n- [Timings](/repo/docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf)\n- [The result list](/repo/src/components/search/SearchResults.tsx:14)\n- [Report](/repo/docs/search/timings.html)\n- [Notes](/repo/docs/search/notes.md)\n- [Accounts](/private/accounts.md)\n- [Recording](/repo/evidence/recording.txt)\n- [Every recorded query](/repo/evidence/queries.log)",
+      "Порожній пошук готовий. Що подивитися:\n\n- [Що бачить людина](/repo/docs/search/empty-search-uk.md)\n- [Екран на комп'ютері](/repo/evidence/search-empty-1440-uk-dark.png)\n- [Екран на телефоні](/repo/evidence/search-empty-390-uk-light.png)\n- [Уся сторінка](/repo/evidence/search-whole-page.png)\n- [Усі ширини поруч](/repo/evidence/search-side-by-side.png)\n- [Заміри](/repo/docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf)\n- [Список результатів](/repo/src/components/search/SearchResults.tsx:14)\n- [Звіт](/repo/docs/search/timings.html)\n- [Нотатки](/repo/docs/search/notes.md)\n- [Акаунти](/private/accounts.md)\n- [Запис](/repo/evidence/recording.txt)\n- [Усі записані запити](/repo/evidence/queries.log)")));
     return `${long.join("\n")}\n`;
   }
   if (FIRST_MESSAGE && file === orchestrator) {
@@ -4901,10 +4906,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (new URLSearchParams(location.search).has("background") && ["/api/resources", "/api/operator/settings"].includes(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
   }
-  /* The lane review case answers these from the driver's own server, through
-     the real route handlers over a real repository (docs/design/lane-diff-comments.md). */
+  if (MADE_FILES && (url.pathname.startsWith("/api/artifact") || /^\/api\/pipelines\/p-stop-once(?:\/changes)?$/.test(url.pathname)
+    || /^\/api\/tasks\/t-stop-once\/(?:files(?:\/content)?|album)$/.test(url.pathname))) return serverFetch(url.pathname + url.search, init);
+  /* The lane review case answers this from the driver's own server, through
+     the real route handler over a real repository (docs/design/lane-diff-comments.md). */
   if (new URLSearchParams(location.search).has("laneReview")
-    && (/^\/api\/pipelines\/[^/]+\/(?:changes|review)$/.test(url.pathname) || url.pathname.startsWith("/api/runtime/operations/"))) {
+    && /^\/api\/pipelines\/[^/]+\/changes$/.test(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
   }
   /* The task album's Files view reads the driver's own server: real route handlers over a real repository. */
