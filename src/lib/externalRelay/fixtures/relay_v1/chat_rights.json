@@ -1,30 +1,66 @@
 {
   "tools": [
     {
-      "name": "change_chat_rights", "summary": "Change group rights", "mode": "direct", "effect": "action",
+      "name": "change_chat_rights", "summary": "Change rights in this chat only when the chat owner explicitly asked.", "mode": "direct", "effect": "action",
       "parameters": {
         "type": "object", "required": ["action"], "additionalProperties": false,
         "properties": {
           "action": {"enum": ["promote", "demote", "set_title", "restrict", "unrestrict", "set_chat_defaults", "trusted_access"]},
-          "target_user_id": {"type": "string", "pattern": "^u_[0-9a-f]{24}$"},
-          "target_message_id": {"type": "string", "pattern": "^m_[0-9a-f]{24}$"},
-          "rights": {"type": "object", "additionalProperties": {"type": "boolean"}},
-          "permissions": {"type": "object", "additionalProperties": {"type": "boolean"}},
-          "custom_title": {"type": "string", "maxLength": 16},
-          "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 527040},
-          "enabled": {"type": "boolean"},
+          "target_user_id": {"anyOf": [{"type": "string", "pattern": "^u_[0-9a-f]{24}$"}, {"type": "null"}], "default": null},
+          "target_message_id": {"anyOf": [{"type": "string", "pattern": "^m_[0-9a-f]{24}$"}, {"type": "null"}], "default": null},
+          "rights": {"type": ["object", "null"], "additionalProperties": false, "properties": {
+            "is_anonymous": {"type": ["boolean", "null"]},
+            "can_manage_chat": {"type": ["boolean", "null"]},
+            "can_delete_messages": {"type": ["boolean", "null"]},
+            "can_manage_video_chats": {"type": ["boolean", "null"]},
+            "can_restrict_members": {"type": ["boolean", "null"]},
+            "can_promote_members": {"type": ["boolean", "null"]},
+            "can_change_info": {"type": ["boolean", "null"]},
+            "can_invite_users": {"type": ["boolean", "null"]},
+            "can_post_stories": {"type": ["boolean", "null"]},
+            "can_edit_stories": {"type": ["boolean", "null"]},
+            "can_delete_stories": {"type": ["boolean", "null"]},
+            "can_send_welcome_messages": {"type": ["boolean", "null"]},
+            "can_post_messages": {"type": ["boolean", "null"]},
+            "can_edit_messages": {"type": ["boolean", "null"]},
+            "can_pin_messages": {"type": ["boolean", "null"]},
+            "can_manage_topics": {"type": ["boolean", "null"]},
+            "can_manage_direct_messages": {"type": ["boolean", "null"]},
+            "can_manage_tags": {"type": ["boolean", "null"]}
+          }},
+          "permissions": {"type": ["object", "null"], "additionalProperties": false, "properties": {
+            "can_send_messages": {"type": ["boolean", "null"]},
+            "can_send_audios": {"type": ["boolean", "null"]},
+            "can_send_documents": {"type": ["boolean", "null"]},
+            "can_send_photos": {"type": ["boolean", "null"]},
+            "can_send_videos": {"type": ["boolean", "null"]},
+            "can_send_video_notes": {"type": ["boolean", "null"]},
+            "can_send_voice_notes": {"type": ["boolean", "null"]},
+            "can_send_polls": {"type": ["boolean", "null"]},
+            "can_send_other_messages": {"type": ["boolean", "null"]},
+            "can_add_web_page_previews": {"type": ["boolean", "null"]},
+            "can_react_to_messages": {"type": ["boolean", "null"]},
+            "can_edit_tag": {"type": ["boolean", "null"]},
+            "can_change_info": {"type": ["boolean", "null"]},
+            "can_invite_users": {"type": ["boolean", "null"]},
+            "can_pin_messages": {"type": ["boolean", "null"]},
+            "can_manage_topics": {"type": ["boolean", "null"]}
+          }},
+          "custom_title": {"type": ["string", "null"], "maxLength": 16},
+          "duration_minutes": {"type": ["integer", "null"], "minimum": 1, "maximum": 527040},
+          "enabled": {"type": ["boolean", "null"]},
           "target_is_this_bot": {"type": "boolean", "default": false}
         }
       }
     },
     {
-      "name": "get_chat_rights", "summary": "Read group rights", "mode": "direct", "effect": "read",
+      "name": "get_chat_rights", "summary": "Read rights in this chat.", "mode": "direct", "effect": "read",
       "parameters": {
         "type": "object", "additionalProperties": false,
         "properties": {
           "scope": {"enum": ["administrators", "member", "bot", "chat_defaults"], "default": "administrators"},
-          "target_user_id": {"type": "string", "pattern": "^u_[0-9a-f]{24}$"},
-          "target_message_id": {"type": "string", "pattern": "^m_[0-9a-f]{24}$"}
+          "target_user_id": {"anyOf": [{"type": "string", "pattern": "^u_[0-9a-f]{24}$"}, {"type": "null"}], "default": null},
+          "target_message_id": {"anyOf": [{"type": "string", "pattern": "^m_[0-9a-f]{24}$"}, {"type": "null"}], "default": null}
         }
       }
     }

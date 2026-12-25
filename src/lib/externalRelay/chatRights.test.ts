@@ -1,12 +1,14 @@
+import { cloudEnvironment, runCloudRelay } from "./cloud";
+import { prepareOwnerPrompt } from "./ownerRun";
 import { expect, test } from "bun:test";
 import { actionOutcomeAnswer } from "./actionOutcome";
 import { clonePairing } from "./clone.fixture";
 import { results, tools } from "./fixtures/relay_v1/chat_rights.json";
 import { openOwnerServiceTools } from "./ownerServiceTools";
 import { CLAIM_FEATURES, relayClaimBody } from "./poller";
-import { elevatedRequesterFor } from "./profile";
+import { elevatedRequesterFor, ownerTierFor } from "./profile";
 import { directToolRules, toolRoundPrompt } from "./prompt";
-import { requestSchema, roundSchema, toolCallResultSchema } from "./protocol";
+import { checkedRound, requestSchema, roundSchema, toolCallResultSchema } from "./protocol";
 import { relayClock } from "./relayClock";
 import { readRelayStore, updateRelayStore } from "./store";
 import { startTestRelay } from "./testRelay";
@@ -82,7 +84,9 @@ test(`group rights index for ${tier}, change listed=${listed}`, async () => {
       expect(bridge.loop.tools).toEqual(offered);
       expect(roundSchema(bridge.loop.tools).properties.calls.items.properties.tool.enum).toEqual(listed ? [change, read] : [read]);
       if (elevated) {
-        expect(await bridge.op({ op: "describe", names: [change, read] }, 1000)).toMatchObject({ tools: offered });
+        expect(await bridge.op({ op: "describe", names: [change, read] }, 1000)).toMatchObject({
+          tools: offered, guidance: tier === "trusted" && listed ? [{ tools: [change] }] : [],
+        });
         expect(await bridge.op({ op: "call", calls: [{ tool: read, arguments: member }, { tool: change, arguments: promote }] }, 1000))
           .toMatchObject({ results: [{ output: results.member.output }, { status: listed ? "ok" : "denied" }] });
       } else {
@@ -148,13 +152,13 @@ test("group rights forwards every scope, action and argument", async () => {
 const samples = { ...results, confirmation: { ...x1Results.confirmation_pending!, tool: change, audience: undefined } };
 for (const [name, sample] of Object.entries(samples)) test(`group rights result and finality for ${name}`, async () => {
   const request = group();
+  request.chat!.key = "rights_sample_" + name.padEnd(12, "_");
   const result = toolCallResultSchema.parse(sample);
   expect<unknown>(result).toEqual(sample);
   const posts: unknown[] = [];
   const server = await startTestRelay((_, raw) => {
     const body = raw as { tool: string; call_id: string };
     posts.push(body);
-    if (name === "unknown" && body.tool === read) return { body: { ...results.member, call_id: body.call_id } };
     return { body: { ...result, call_id: body.call_id, replayed: posts.length > 1 } };
   });
   try {
@@ -168,6 +172,7 @@ for (const [name, sample] of Object.entries(samples)) test(`group rights result 
     const [row] = JSON.parse(prompt.split("<tool_results>\n")[1]!.split("\n</tool_results>")[0]!);
     expect(row).toMatchObject({ tool: result.tool, arguments: args, status: result.status, output: result.output });
     for (const field of ["reason_code", "reason_text", "code", "summary"] as const) expect(row[field]).toBe(result[field]);
+    if (name === "denied") expect(row.refused_before_execution).toBe(true);
     if (name === "failed") expect(JSON.parse(row.output).missing_rights).toEqual(["can_restrict_members"]);
     const answer = actionOutcomeAnswer(request, loop.results);
     if (name === "unknown") {
@@ -180,14 +185,135 @@ for (const [name, sample] of Object.entries(samples)) test(`group rights result 
     } else expect(answer).toBeNull();
     expect(posts).toEqual(Array(name === "unknown" ? 1 + UNKNOWN_OUTCOME_READS : 1)
       .fill(callBody(request, { tool: result.tool, arguments: args })));
-    if (name === "unknown") {
-      // Only a new request can inspect the rights before considering a repeat.
-      const next = { ...request, request_id: "rights_followup" };
-      const followup = createToolLoop(clonePairing(server.origin), next, lease(), runtime);
-      await followup.runCalls([call(read, member)], 1);
-      expect(posts.at(-1)).toEqual(callBody(next, { tool: read, arguments: member }));
-      expect(followup.results[0]?.output).toBe(results.member.output);
-      expect(followup.actionSent).toBe(false);
-    }
   } finally { await server.close(); }
+});
+
+for (const reason of [true, false]) test(`rights denial closes calls, proven refusal=${reason}`, async () => {
+  const request = group();
+  request.chat!.key = "rights_refusal_" + reason;
+  const server = await startTestRelay((_, raw) => ({ body: { ...results.denied, call_id: (raw as { call_id: string }).call_id,
+    reason_code: reason ? "owner_required" : undefined } }));
+  const relay = clonePairing(server.origin);
+  const bridge = openOwnerServiceTools(relay, relay.targets[0]!, request, [], lease(), runtime, () => true);
+  try {
+    await bridge.op({ op: "describe", names: [change] }, 1000);
+    const reply = await bridge.op({ op: "call", calls: [{ tool: change, arguments: promote }] }, 1000);
+    expect(reply).toMatchObject({ callsLeft: 0, results: [{ status: "denied", code: "not_permitted" }] });
+    const row = (reply as { results: { note?: string; refused_before_execution?: boolean }[] }).results[0]!;
+    expect(row.refused_before_execution).toBe(reason || undefined);
+    expect(!!row.note).toBe(!reason);
+  } finally { await bridge.dispose(); await server.close(); }
+});
+
+test("a fresh request must see current member rights before repeating an unresolved restriction", async () => {
+  const restrict = { action: "restrict", target_user_id, duration_minutes: 60, permissions: { can_send_messages: false } };
+  const writes: string[] = [];
+  let readResult = results.failed;
+  const server = await startTestRelay((_, raw) => {
+    const body = raw as { call_id: string; tool: string };
+    if (body.tool === read) return { body: { ...readResult, call_id: body.call_id } };
+    writes.push(body.call_id);
+    return { body: { ...(writes.length <= 1 + UNKNOWN_OUTCOME_READS ? results.unknown : results.completed), call_id: body.call_id } };
+  });
+  const relay = clonePairing(server.origin);
+  const next = (id: string) => createToolLoop(relay, { ...group(), request_id: id, lease_id: "lease_" + id }, lease(), runtime);
+  try {
+    const child = Bun.spawn([process.execPath, import.meta.dir + "/actionOutcome.client.fixture.ts",
+      server.origin, "rights_original", "next", change, JSON.stringify(restrict)], { stdout: "pipe", stderr: "inherit" });
+    expect(await child.exited).toBe(0);
+    expect(JSON.parse(await new Response(child.stdout).text())[0]).toMatchObject({ execution_unknown: true });
+    expect(writes).toEqual(Array(1 + UNKNOWN_OUTCOME_READS).fill(writes[0]));
+    const blocked = next("direct");
+    await blocked.runCalls([call(change, restrict)], 1);
+    expect(blocked.actionSent).toBe(false);
+    expect(blocked.results[0]?.code).toBe("rights_read_required");
+    await blocked.runCalls([call(read, member)], 2);
+    await blocked.runCalls([call(change, restrict)], 3);
+    expect(blocked.actionSent).toBe(false);
+    readResult = results.member;
+    const retry = next("later");
+    await retry.runCalls([call(read, member), call(change, restrict)], 1);
+    expect(retry.results[0]?.output).toBe(results.member.output);
+    expect(retry.actionSent).toBe(false);
+    expect(new Set(writes).size).toBe(1);
+    await retry.runCalls([call(change, restrict)], 2);
+    expect(retry.results.at(-1)?.status).toBe("ok");
+    expect(new Set(writes).size).toBe(2);
+    expect(writes).toHaveLength(2 + UNKNOWN_OUTCOME_READS);
+  } finally { await server.close(); }
+});
+
+test("only a fresh, visible read of the unresolved target unlocks a later native call", async () => {
+  const request = group();
+  request.chat!.key = "rights_native_retry";
+  request.input.conversation.push({ ...request.input.conversation[0]!, id: target_message_id,
+    author: { key: target_user_id, self: false, name: "Member" } });
+  let writes = 0;
+  let sample: object = results.member;
+  const server = await startTestRelay((_, raw) => {
+    const body = raw as { tool: string; call_id: string };
+    const result = body.tool === read ? sample : ++writes === 1 ? results.unknown : writes === 2 ? results.denied : results.completed;
+    return { body: { ...result, call_id: body.call_id } };
+  });
+  const relay = clonePairing(server.origin);
+  const first = createToolLoop(relay, request, lease(), runtime);
+  const followup = (id: string) => ({ ...request, request_id: id, lease_id: "lease_" + id });
+  try {
+    await first.runCalls([call(change, { ...promote, target_user_id: null, target_message_id })], 1);
+    expect(first.results[0]).toMatchObject({ execution_unknown: true, status: "outcome_unknown" });
+    expect(first.results[0]).not.toHaveProperty("refused_before_execution");
+    for (const [id, patch] of Object.entries({
+      stale: { replayed: true }, partial: { truncated: true }, wrong: { output: results.member.output.replace(target_user_id, "u_" + "3".repeat(24)) },
+    })) {
+      sample = { ...results.member, ...patch };
+      const loop = createToolLoop(relay, followup(id), lease(), runtime);
+      await loop.runCalls([call(read, member)], 1);
+      await loop.runCalls([call(change, promote)], 2);
+      expect(loop.actionSent).toBe(false);
+    }
+    sample = results.member;
+    const bridge = openOwnerServiceTools(relay, relay.targets[0]!, followup("native"), [], lease(), runtime, () => true);
+    try {
+      const write = () => bridge.op({ op: "call", calls: [{ tool: change, arguments: promote }] }, 1000);
+      await bridge.op({ op: "describe", names: [change] }, 1000);
+      expect(await write()).toMatchObject({ results: [{ code: "rights_read_required" }] });
+      expect(await bridge.op({ op: "call", calls: [{ tool: read, arguments: member }] }, 1000))
+        .toMatchObject({ results: [{ output: results.member.output }] });
+      expect(writes).toBe(2);
+      expect(await write()).toMatchObject({ results: [{ status: "ok" }] });
+      expect(writes).toBe(3);
+    } finally { await bridge.dispose(); }
+  } finally { await server.close(); }
+});
+
+test("Cloud owner can disable trusted access using the advertised schemas", async () => {
+  const request = group();
+  request.input.request_text = "Disable trusted access.";
+  const posts: unknown[] = [];
+  const server = await startTestRelay((_, raw) => {
+    posts.push(raw);
+    return { body: { ...results.completed, call_id: (raw as { call_id: string }).call_id } };
+  });
+  const relay = clonePairing(server.origin);
+  const target = { ...relay.targets[0]!, ownerTier: true, project: "fixture", cloudEnvironmentId: "repo-env" };
+  const bridge = openOwnerServiceTools(relay, target, request, [], lease(), runtime, () => true);
+  try {
+    const round = toolRoundPrompt(request, 1, { results: [], callsLeft: 16, final: false }, "codex-cloud", clock);
+    const { prompt } = prepareOwnerPrompt(request, ownerTierFor(target, request)!, 1, {
+      structuredAnswer: true, requireToolTable: true, inlineOnly: true, seatProjects: [], clock,
+      mandatory: round.slice(round.lastIndexOf("[Answer with one JSON object")),
+    });
+    const run = runCloudRelay({ prompt, schema: roundSchema(bridge.loop.tools), environmentId: cloudEnvironment(target, true)!,
+      fullAccess: true, timeoutMs: 1000, local: async () => { throw Error("unexpected fallback"); },
+      transport: async input => {
+        const index = JSON.parse(input.prompt.split("<tools>\n")[1]!.split("\n</tools>")[0]!);
+        expect(index).toEqual(tools);
+        const action = index[0].parameters.properties.action.enum.find((value: string) => value === "trusted_access");
+        return JSON.stringify({ action: "call", text: "", reply_to: null, calls: [call(index[0].name, { action, enabled: false })] });
+      } });
+    const decision = checkedRound((await run.done).answer, request);
+    if (!decision || !("kind" in decision)) throw Error("missing Cloud call");
+    await bridge.loop.runCalls(decision.calls, 1);
+    expect(posts).toEqual([callBody(request, { tool: change, arguments: { action: "trusted_access", enabled: false } })]);
+  } finally { await bridge.dispose(); await server.close(); }
 });

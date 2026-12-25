@@ -444,7 +444,12 @@ the code:
     The service lists `change_chat_rights` for eligible owners and trusted
     requesters with chat access enabled. It rechecks authority on execution.
     Changes require an explicit request. An unknown outcome closes the turn
-    to new calls. Read current rights before any later requested repeat.
+    to new calls. The install keeps the unresolved call ID under a key for
+    the pairing, target, chat and affected member or setting. A later turn
+    must show the model a fresh, successful member or chat defaults read
+    before accepting another change there. A read in the same batch cannot
+    authorize the write. The service exposes no read for `trusted_access`,
+    so an unresolved toggle cannot be repeated from a permissions read.
 
 ## A.3 Pairing
 
