@@ -414,6 +414,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&
     isSpawnAdmissionBudget(attempt.spawnAdmissionBudget) &&
+    isStageCommitWait(attempt.stageCommitWait) &&
     isStageReport(attempt.report) &&
     isRetiredLaunches(attempt.retiredLaunches) &&
     isStartupOwnerWait(attempt.startupOwnerWait) &&
@@ -452,6 +453,15 @@ function isRoleMemoryDelivery(value: unknown): boolean {
   const delivery = value as Record<string, unknown>;
   return [delivery.launchId, delivery.conversationId, delivery.transcript].every(item => typeof item === "string" && item.length > 0)
     && (delivery.retryClaimId === null || typeof delivery.retryClaimId === "string" && delivery.retryClaimId.length > 0);
+}
+
+function isStageCommitWait(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const wait = value as Record<string, unknown>;
+  return typeof wait.retryAt === "string" && Number.isFinite(Date.parse(wait.retryAt))
+    && typeof wait.detail === "string" && Number.isSafeInteger(wait.failures) && Number(wait.failures) > 0
+    && (wait.lockedIndexHead === undefined || typeof wait.lockedIndexHead === "string" && /^[a-f0-9]{40}$/.test(wait.lockedIndexHead));
 }
 
 function isStartupOwnerWait(value: unknown): boolean {

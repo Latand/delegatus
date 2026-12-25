@@ -184,6 +184,9 @@ export async function commitAndAdoptStageBranch(
   const deliveryBranch = pipeline.delivery?.disposition === "owner"
     ? pipeline.delivery.target.branch.replace(/^refs\/heads\//, "") : null;
   const refused = (reason: string): PipelineGitResult => ({ ok: false, error: `adopting the stage branch: ${reason}` });
+  const lockedHead = attempt?.stageCommitWait?.lockedIndexHead;
+  if (lockedHead && (adoption || checkedOut !== pipeline.branch && checkedOut !== deliveryBranch))
+    return refused("the stage branch changed while waiting for the Git index");
   const names = new Set([pipeline.branch, source, ...(deliveryBranch ? [deliveryBranch] : [])]);
   const deliveryTarget = pipeline.delivery?.target;
   const exactCollision = (other: Pipeline) => other.worktreeDir === cwd
@@ -267,6 +270,8 @@ export async function commitAndAdoptStageBranch(
   // The proof and ordinary committer share one parent. Its existing head guard
   // also applies to clean worktrees, which otherwise accept a late foreign tip.
   const commitOwned = async (): Promise<PipelineGitResult> => {
+    // Recovery may only clean the controller paths on the original clean pass.
+    if (lockedHead) return commitPipelineStage(pipeline, stageId, false, exec, [], lockedHead);
     const result = await commitPipelineStage(pipeline, stageId, true, exec, undefined, custodyHead, receiptFile, control);
     if (!result.ok && custodyHead !== null && result.error === `read-only stage ${stageId} created a commit`) {
       return { ...result, error: "settling the stage push: the lane head raced the attempt proof; both tips are preserved" };

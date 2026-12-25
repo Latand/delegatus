@@ -66,6 +66,8 @@ export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } 
   commitTimeout?: true;
   /** A cancelled child with no hook diagnostic; custody is re-read on retry. */
   commitCancelled?: true;
+  /** A clean pass could not reset the controller paths while Git held the index. */
+  lockedIndexHead?: string;
   /** Set when Git or index validation refuses the proposed stage commit. */
   commitRefusal?: StageCommitRefusal;
 };
@@ -1101,6 +1103,8 @@ export async function commitPipelineStage(
   }
   const settleWithoutCommit = async (): Promise<PipelineGitResult> => {
     const unstage = await unstageControllerArtifacts(exec, pipeline.worktreeDir);
+    if (unstage && !unstage.ok && /index\.lock['"]?: File exists/i.test(unstage.error)
+      && /^[a-f0-9]{40}$/.test(sha)) return { ...unstage, lockedIndexHead: sha };
     return unstage ?? { ok: true, sha };
   };
   const stagingFailure = (result: ExecResult): PipelineGitResult => ({

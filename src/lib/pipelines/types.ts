@@ -764,7 +764,7 @@ export type PipelineStageAttempt = {
       once the work has reported. */
   backgroundWait?: BackgroundWait;
   /** A controller commit interruption keeps the passed attempt retrying itself. */
-  stageCommitWait?: { retryAt: string; detail: string; failures: number };
+  stageCommitWait?: { retryAt: string; detail: string; failures: number; lockedIndexHead?: string };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
   settlementAdmissionRetry?: { retryAt: string; failures: number };
   /** A refused call stays counted until its original receipt is reconciled. */

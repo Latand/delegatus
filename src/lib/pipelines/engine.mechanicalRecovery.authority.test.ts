@@ -147,3 +147,38 @@ test.skipIf(process.platform === "win32")("the production authority signal cance
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
 }, 120_000);
+
+test.each(["released", "changed", "moved", "held"] as const)(
+  "a clean pass waits for the index writer across a restart (%s)", async scenario => {
+    const f = await realWorktreeLane("index-writer", [
+      { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null },
+    ]);
+    try {
+      const lane = loadPipelines()[0]!;
+      const attempt = lane.runs[0]!.attempts[0]!;
+      const head = await f.git(f.worktree, "rev-parse", "HEAD");
+      lane.cursor!.state = "committing";
+      attempt.state = "committing";
+      attempt.verdict = { status: "pass" };
+      savePipelines([lane]);
+      const lock = await f.git(f.worktree, "rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+      fs.writeFileSync(lock, "another writer", { flag: "wx" });
+      const tick = (seconds: number) => restartedTick(new Date(Date.parse("2026-10-29T08:48:00Z") + seconds * 1000).toISOString(),
+        "commit-free", f.repo, lane.id);
+      const waiting = await tick(0);
+      expect(waiting.lane.state, waiting.lane.stateDetail ?? "").toBe("running");
+      expect(waiting.lane.runs[0]!.attempts[0]!.stageCommitWait).toMatchObject({ failures: 1 });
+      expect(fs.readFileSync(lock, "utf8")).toBe("another writer");
+      if (scenario !== "held") fs.unlinkSync(lock);
+      if (scenario === "changed") fs.writeFileSync(path.join(f.worktree, "late.txt"), "preserve");
+      if (scenario === "moved") await f.git(f.worktree, "commit", "--allow-empty", "-m", "late change");
+      const expected = await f.git(f.worktree, "rev-parse", "HEAD");
+      const after = await tick(30);
+      expect(after.lane.state).toBe(scenario === "released" ? "completed" : scenario === "held" ? "running" : "needs_decision");
+      if (scenario === "held") expect(after.lane.runs[0]!.attempts[0]!.stageCommitWait?.failures).toBe(2);
+      if (scenario === "released") expect(after.lane.lastPassedCommit).toBe(head);
+      expect(after.spawns).toEqual([]);
+      expect(await f.git(f.worktree, "rev-parse", "HEAD")).toBe(expected);
+      expect(after.lane.runs[0]!.attempts).toHaveLength(1);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }, 60_000);

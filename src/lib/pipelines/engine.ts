@@ -8400,6 +8400,14 @@ async function commitPassedStage(
      custody refusal also names its in-place recovery. */
   const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
     /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
+  const lockedHead = attempt.stageCommitWait?.lockedIndexHead;
+  if (lockedHead !== undefined) {
+    const current = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (!current.ok || current.sha !== lockedHead) {
+      await parkStage(current.ok ? "The passed head changed while waiting for the Git index." : current.error);
+      return;
+    }
+  }
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
@@ -8435,21 +8443,21 @@ async function commitPassedStage(
       attempt.branchAdoption = intent;
       await persist();
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
-    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, pushRefusal === null ? attemptStage(stage, attempt).outputs : [],
+    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, pushRefusal === null && !lockedHead ? attemptStage(stage, attempt).outputs : [],
       protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
-    if (result.commitTimeout || result.commitCancelled) {
+    if (result.commitTimeout || result.commitCancelled || result.lockedIndexHead) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
       if (failures > 4) {
         const detail = `${result.error}; stopped after 4 automatic retries; retry-stage to settle the preserved head`;
-        attempt.stageCommitWait = { retryAt: ports.now(), detail, failures };
+        attempt.stageCommitWait = { retryAt: ports.now(), detail, failures, lockedIndexHead: result.lockedIndexHead };
         await parkStage(detail);
         return;
       }
       const delay = Math.min(5 * 60_000, 30_000 * 2 ** Math.min(failures - 1, 4));
       const retryAt = new Date(unixMs(ports.now()) + delay).toISOString();
       const detail = `${result.error}; controller will retry the passed stage's commit at ${retryAt}`;
-      attempt.stageCommitWait = { retryAt, detail, failures };
+      attempt.stageCommitWait = { retryAt, detail, failures, lockedIndexHead: result.lockedIndexHead };
       // A controller expiry did not spend the repaired commit's hook verdict.
       // The retry revalidates the worktree and its ownership receipt.
       if (repair) delete repair.recommit;
@@ -8471,6 +8479,13 @@ async function commitPassedStage(
     }
     await parkStage(result.error);
     return;
+  }
+  if (lockedHead) {
+    const after = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (!after.ok || after.sha !== lockedHead || result.sha !== lockedHead) {
+      await parkStage(after.ok ? "The passed head changed during index recovery." : after.error);
+      return;
+    }
   }
   if (attempt.stageCommitWait) {
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
