@@ -240,7 +240,16 @@ To continue from partial work instead, the seat can publish a commit explicitly.
 
    The requester's right to publish is checked again when the request is
    recorded, so a creator replaced during the Git checks publishes nothing.
-3. When the publication has settled, call `retry-stage`. Until then
+3. When the publication has succeeded, call `retry-stage`. If a refusal or a
+   cancelled reservation requires a fresh owner decision, read `get_pipeline`
+   with `publicationRetrySha` set to the full clean HEAD. Repeat `publish`
+   with the same SHA as `acceptedSha` and the returned `publicationRetryChallenge`.
+   After divergence, fetch and merge the remote branch into the refused work
+   first, then request the challenge for the merge. If you return to an earlier
+   published head and a later attempt fails, request a challenge for that
+   attempt's new commit on top of the published head. The approval requirement
+   survives the reset. Each challenge binds the attempt and the exact SHA.
+   While a push is pending or running,
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
    attempt would cancel the push. Call `override-stage` before `publish` or after
    the publication has settled: between the two it cancels the push, and the head

@@ -655,10 +655,8 @@ test.each(["running", "paused", "extra commit", "amended", "failed"] as const)(
       } else {
         if (shape === "paused") expect((await patch({ action: "resume" })).error).toBeUndefined();
         if (shape === "failed") {
-          expect((await patch({ action: "publish", acceptedSha: head })).error).toBeUndefined();
-          await tickPipelines([], f.h.ports);
-          expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: before.lastPassedCommit, publishedCommit: head });
-          expect(current().runs[0]!.attempts[0]!.verdict).toEqual(before.runs[0]!.attempts[0]!.verdict);
+          // Follow the stale-SHA hint directly, while this local commit is unpublished.
+          expect(before.publishedCommit).not.toBe(head);
           expect((await patch({ action: "retry-stage" })).error).toBeUndefined();
           await tickPipelines([], f.h.ports);
           expect(current().runs[0]!.attempts).toHaveLength(2);
@@ -668,6 +666,29 @@ test.each(["running", "paused", "extra commit", "amended", "failed"] as const)(
       }
     } finally { f.close(); }
   }, 30_000);
+
+test("the owner can publish a failed local builder's continuation before retrying", async () => {
+  const f = await fixture();
+  try {
+    const head = await f.commit("implementation");
+    await tickPipelines([f.h.finish("/codex/stage-1.jsonl", "fail", "one check is still red")], f.h.ports);
+    const before = current();
+    const patch = (request: Parameters<typeof rawPatchPipeline>[1]) => rawPatchPipeline(before.id, request, f.h.ports, OPERATOR_PAUSE_RESUME_ACTOR);
+    const publish = { action: "publish" as const, acceptedSha: head };
+    expect((await patch({ ...publish, publicationRetryChallenge: "0".repeat(64) })).status).toBe(409);
+    expect(current()).toEqual(before);
+    expect((await patch(publish)).error).toBeUndefined();
+    expect(current().delivery!.operation!.origin).toMatchObject({ source: "owner-action", actor: OPERATOR_PAUSE_RESUME_ACTOR });
+    await tickPipelines([], f.h.ports);
+    expect(current()).toMatchObject({ state: "needs_decision", lastPassedCommit: before.lastPassedCommit, publishedCommit: head });
+    expect(current().runs[0]!.attempts[0]!.verdict).toEqual(before.runs[0]!.attempts[0]!.verdict);
+    expect((await patch({ action: "retry-stage" })).error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    await f.finish(2);
+    expect(current()).toMatchObject({ lastPassedCommit: head, publishedCommit: head, cursor: { stageId: "review" } });
+  } finally { f.close(); }
+}, 30_000);
 
 test("a refused acceptedSha on a failed stage that committed nothing names the passed commit, which publishes", async () => {
   const f = await fixture();

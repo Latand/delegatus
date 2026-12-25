@@ -7106,9 +7106,10 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   }
   /* Stage conclusions and graph guards stay reachable without retained bodies. */
   const stageId = text(args.stageId);
+  const retrySha = typeof args.publicationRetrySha === "string" ? args.publicationRetrySha : undefined;
   if (stageId) {
     const attempt = typeof args.attempt === "number" ? args.attempt : undefined;
-    return redactPayload({ ...pipelineStageRead(projectReadText(pipeline, context), stageId, attempt), task: pipeline.task, revision: recordRevision(pipeline) });
+    return redactPayload({ ...pipelineStageRead(projectReadText(pipeline, context), stageId, attempt, retrySha), task: pipeline.task, revision: recordRevision(pipeline) });
   }
   if (!fullAnswer(args)) {
     const compact = pipelineCompactRow(projectReadText(pipeline, context));
@@ -7119,7 +7120,7 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       // A detail read retains role metadata without retained prompts/history.
       stages: compact.stages.map(stage => ({ ...stage, kind: definitions.get(stage.id)?.kind ?? null,
         roleId: definitions.get(stage.id)?.effectiveRole?.roleId ?? null })),
-      ...pipelineCheckFields(pipeline),
+      ...pipelineCheckFields(pipeline, retrySha),
       revision: recordRevision(pipeline),
       taskIds: pipeline.taskIds,
       stageDigests: stageDigests(pipeline.stages),
@@ -7134,7 +7135,7 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     attempts: run.attempts.map(attempt => ({ ...attempt, execution: stageExecution(definitions.get(run.stageId) ?? {}, attempt) })),
   })) };
   /* The digests a guarded graph edit names as expectedStageDigest. */
-  return { ...redactPayload({ pipelineId, pipeline: projected, briefWarnings: briefWarnings(pipeline) }), revision: recordRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages), workLinks: pipelineWorkLinks(pipeline) };
+  return { ...redactPayload({ pipelineId, ...(pipeline.publicationRetryGate ? pipelineCheckFields(pipeline, retrySha) : {}), pipeline: projected, briefWarnings: briefWarnings(pipeline) }), revision: recordRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages), workLinks: pipelineWorkLinks(pipeline) };
 }
 
 /** Filter and page original records, then scrub only the selected source before

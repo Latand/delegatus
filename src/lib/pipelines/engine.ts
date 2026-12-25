@@ -25,7 +25,7 @@ import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSe
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, headContinuationsOf, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
+import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -232,7 +232,10 @@ import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
 import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { canonicalOrchestratorProject, orchestratorSeatIn, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
+import { automaticPublication, matchesPublicationChallenge, retryRequired, validRetry } from "./publicationGrant";
+import type { PublicationOrigin } from "./types";
+import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
@@ -6348,7 +6351,7 @@ async function keepPassedStageUnpublished(
     committing cursor becomes a publication retry seam, so later ticks never
     rerun or reset stage work. An internal pipeline has nothing to wait for:
     a pass an older build left waiting here closes on its own record. */
-function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
+function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string; origin?: PublicationOrigin }, recheckSettled = false): import("./git").PipelinePublishResult {
   if (!pipeline.delivery) {
     return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "awaiting durable delivery admission" };
   }
@@ -6363,7 +6366,8 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
     // replacement is reserved under this tick's current ownership and fence.
     recordSettledPublicationFailure(pipeline, pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId) : null,
       { now: () => new Date().toISOString() });
-    delete delivery.operation;
+    // Skip reuse, but keep the reservation on the lane until validRetry
+    // has checked the challenge against its continuation SHA.
     operation = undefined;
   }
   if (operation?.state === "running") return pipelinePublicationInFlight(pipeline);
@@ -6375,7 +6379,11 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
     if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
   }
-  delivery.operation = { id: crypto.randomUUID(), epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
+  const origin = request.origin ?? automaticPublication;
+  if (!validRetry(pipeline, request.acceptedSha, origin)) return { ok: false, error: retryRequired };
+  const id = origin.decisionId ?? crypto.randomUUID();
+  if (pipeline.publicationRetryGate?.after) pipeline.publicationRetryGate.after = id;
+  delivery.operation = { id, origin, epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
     ...(request.app403Deadline ? { app403Deadline: request.app403Deadline } : {}) };
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
@@ -6414,26 +6422,6 @@ function passedStageCustodyPark(pipeline: Pipeline, attempt: PipelineStageAttemp
       || detail?.startsWith("stage push refused:") === true);
 }
 
-/** The parked stage attempt whose committed head can be published as the
-    start of a cloud retry. Only a read-write stage that did not pass
-    qualifies: a pass (or a head already accepted for review) takes the
-    passed-stage routes, a read-only stage can only settle on the accepted
-    head, and nothing here changes `lastPassedCommit` or the verdict. An
-    attempt that still owns its Cloud execution does not qualify: that task is
-    bound to the head it started from, so a moved remote branch would leave its
-    result impossible to collect. */
-function failedStageContinuationAttempt(pipeline: Pipeline): PipelineStageAttempt | null {
-  const stage = currentStage(pipeline);
-  const attempt = stage ? currentAttempt(pipeline, stage.id) : null;
-  if (!stage || !attempt || pipeline.state !== "needs_decision" || !pipeline.delivery) return null;
-  if (pipeline.cursor?.state === "committing" || awaitingPassedPublication(pipeline)) return null;
-  if (!continuesFailedHead(stage) || attempt.effectiveRole.access !== "read-write") return null;
-  if (attempt.state !== "failed" && attempt.state !== "needs_decision") return null;
-  if (attempt.verdict?.status === "pass" || attempt.acceptedForReview === true) return null;
-  if (ownsCloudExecution(attempt)) return null;
-  return attempt;
-}
-
 /** Why the head of a parked stage cannot be published while its attempt still
     owns the Cloud execution, and the way on. The way has to match what
     retry-stage does next: it collects the work only on the runtime that owns
@@ -6461,14 +6449,36 @@ function cloudCustodyPublicationRefusal(pipeline: Pipeline): string | null {
     taskId ? "" : ". If the outcome stays unknown, resolve-decision gives the submission up"}`;
 }
 
-function continuesFailedHead(stage: PipelineStage): boolean {
-  return stage.kind === "run" && stage.effectiveRole.access === "read-write";
-}
-
 const READ_ONLY_HEAD_WAY = "This stage is read-only and settles only on the accepted head, so a commit made on top of it cannot be published for a retry. Move the lane worktree back to the accepted head before retrying, and make the change in a read-write stage.";
 const FAILED_HEAD_PUBLISHER_REFUSAL = "only the pipeline creator conversation, the project's current designated seat, or a direct user action can publish the head of a stage that did not pass";
 const CONTINUATION_PUBLICATION_UNSETTLED = "the failed stage's head is still being published for its retry; wait for that publication to settle, then retry";
 const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed work in Cloud, publish its clean worktree HEAD with pipeline_action publish and acceptedSha set to that commit (the lane's creator, its project's seat or the operator), wait for the publication to settle, then retry-stage.";
+
+/** Cloud can restart on the published checkout. A new local commit needs a
+    grant from the parked attempt, even if a previous attempt hit the gate. */
+function gatedCloudBase(pipeline: Pipeline): string | null {
+  const stage = currentStage(pipeline);
+  if (!pipeline.publicationRetryGate?.after || !pipeline.delivery?.active || !stage || !isCloudRuntime(stage.runtime)) return null;
+  const attempt = failedStageContinuationAttempt(pipeline);
+  return attempt ? pipeline.publishedCommit ?? attempt.cloud?.continuedFrom?.sha ?? pipeline.lastPassedCommit : null;
+}
+
+type ContinuationCheckout = { fence: string; head: Awaited<ReturnType<typeof currentPipelineBranchHead>> };
+
+function continuationRetryRefusal(pipeline: Pipeline, checkout?: ContinuationCheckout): PipelinePatchResult | null {
+  if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+  const base = gatedCloudBase(pipeline);
+  if (!base) return null;
+  if (!checkout || checkout.fence !== remoteActionFence(pipeline, base)) {
+    return { status: 409, error: "the lane changed during continuation verification; read it again" };
+  }
+  if (!checkout.head.ok) return { status: 409, error: checkout.head.error };
+  const sha = checkout.head.sha;
+  if (sha === base) return null;
+  return { status: 409, error: `Cloud needs the continuation on the remote. A lane owner must read get_pipeline with publicationRetrySha=${sha} `
+    + `for a fresh publicationRetryChallenge and call pipeline_action publish with acceptedSha=${sha} `
+    + "and that publicationRetryChallenge. Wait for publication to succeed, then repeat this action." };
+}
 
 /** The accepted-head start a new Cloud attempt takes: a head an authorized
     requester published for this stage after a failed attempt, while the lane
@@ -6687,6 +6697,12 @@ async function retryRefusedPublication(
   published: RefusedPublication,
   ports: PipelinePorts,
 ): Promise<boolean> {
+  if (pipeline.publicationRetryGate?.after) {
+    recordSettledPublicationFailure(pipeline, attempt, ports);
+    attempt.error = `publishing the passed stage: ${retryRequired}\n${published.error}`;
+    await park(pipeline, attempt.error);
+    return true;
+  }
   const operation = pipeline.delivery?.operation;
   const failure = published.failure;
   const notLanded = publicationNotLanded(published);
@@ -11850,23 +11866,6 @@ async function stopSuspendedStage(pipeline: Pipeline, stage: PipelineStage, atte
   return true;
 }
 
-function terminalCloudResultRejected(attempt: PipelineStageAttempt): boolean {
-  const cloud = attempt.cloud;
-  return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;
-}
-
-/** The attempt still owns Cloud execution custody: a known task that has not
- * been collected, given up or confirmed failed, or a submission that may have
- * started one. Shared by retry-stage, which resumes that execution instead of
- * paying for another, and by the publication of a failed stage's head. */
-function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
-  const cloud = attempt.cloud;
-  if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;
-  if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return false;
-  return !!cloud.taskId || cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
-    || cloud.submissionUnresolved === undefined && !!(cloud.accountId || attempt.accountId));
-}
-
 async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
   ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
   if (pipeline.state === "paused" && stage.kind === "run" && attempt.suspension && !attempt.suspension.stoppedAt) {
@@ -16378,7 +16377,7 @@ async function admitExistingPipelineDelivery(pipeline: Pipeline, ports: Pipeline
       && current.state !== "closed" && current.state !== "completed") {
       assignPipelineDelivery(current, target, false, tx.pipelineLookup);
       if (admission) {
-        const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha });
+        const result = queuePipelinePublication(current, ports.exec, { acceptedSha: admission.sha, origin: admission.origin });
         current.publicationAdmission = { ...admission, state: "settled", ...(!result.ok ? { error: result.error } : {}) };
         current.stateDetail = result.ok ? PUBLICATION_PENDING_DETAIL : result.error;
         if (current.delivery) deliveryJournal(current, "recovery", current.stateDetail);
@@ -16431,6 +16430,7 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
     setCursorState(pipeline, stage.id, "committing");
     const published = queuePipelinePublication(pipeline, ports.exec, {
       acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
+      ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}),
     }, true);
     if (!published.ok) {
       await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
@@ -16611,7 +16611,8 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           setCursorState(pipeline, stage.id, "pending");
           recordHandLaunch(pipeline, action.actor, ports.now());
           if (publishesRemoteBranch(pipeline)) {
-            const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null });
+            const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null,
+              ...(action.actor ? { origin: { source: "owner-action", actor: action.actor, decisionId: action.id } as const } : {}) });
             if (!reserved.ok) { pipeline.stateDetail = reserved.error; await persist(); return; }
             pipeline.publishedCommit = reserved.remote === "published" ? reserved.sha : null;
           }
@@ -18666,6 +18667,7 @@ async function admitPipelineFromRequest(
   if (req.spec !== undefined && typeof req.spec !== "string") violations.push({ field: "spec", message: "spec must be a string", expected: `string up to ${MAX_SPEC_LENGTH} characters` });
   if (spec && spec.length > MAX_SPEC_LENGTH) violations.push({ field: "spec", message: `spec exceeds ${MAX_SPEC_LENGTH} characters`, expected: `string up to ${MAX_SPEC_LENGTH} characters` });
   if (req.autoStart !== undefined && typeof req.autoStart !== "boolean") violations.push({ field: "autoStart", message: "autoStart must be a boolean", expected: "boolean (false creates a draft the operator starts)" });
+  if (req.requirePublicationRetryGrant !== undefined && typeof req.requirePublicationRetryGrant !== "boolean") return { error: "invalid publication retry policy", status: 400 };
   if (req.publication !== undefined && req.publication !== "internal" && req.publication !== "remote-branch") {
     violations.push({ field: "publication", message: "publication must be internal or remote-branch", expected: PIPELINE_PUBLICATION_SHAPE });
   }
@@ -18858,6 +18860,7 @@ async function admitPipelineFromRequest(
     state: req.autoStart === false ? "draft" : "provisioning",
     ...(req.publication === "internal" || req.publication === "remote-branch" ? { publication: req.publication } : {}),
   });
+  if (req.requirePublicationRetryGrant) pipeline.publicationRetryGate = {};
   const workspace = resolveWorkspace();
   if (workspace && !workspacePrincipalAllows(workspace, project)) return { error: "workspace access denied", code: "workspace_forbidden", status: 403 };
   if (workspace) pipeline.workspace = workspace;
@@ -19703,42 +19706,6 @@ function editPipelineWorkLinks(pipeline: Pipeline, req: PatchPipelineRequest, ac
   return { changed: true, repositories: [...new Set(links.map((link) => link.repository))] };
 }
 
-/** Decision authority follows a project's designated seat across rotations.
-    Read one server-side seat snapshot for both lineage and current authority;
-    caller-supplied roles confer no authority. Revocation is project-scoped. */
-/**
- * Who answers what a parked lane waits on: the operator, the conversation
- * that created it, and its project's current designated seat. The seat answers
- * every lane of its project, because «Waiting for you» routes a worker's or an
- * operator's lane to it first (docs/design/attention-auto-resolve.md), except
- * the one wait the operator kept for themselves: accepting the unreviewed head
- * of a lane they created by hand (`review`). Moving a running stage
- * (`control`) is no wait anyone is routed, and stays with a seat-created lane.
- */
-function mayAnswerPipelineDecision(pipeline: Pipeline, actor: PauseResumeActor | null, kind: "decision" | "review" | "control"): actor is PauseResumeActor {
-  if (!actor) return false;
-  if (actor.kind === "operator") return true;
-  if (!actor.conversationId) return false;
-  const file = readOrchestratorSeatFileOrNull();
-  if (!file) return false;
-  const project = canonicalOrchestratorProject(pipeline.project);
-  const creator = pipeline.srcConversationId;
-  const creatorIsSeat = Boolean(creator && (
-    (file.seatLineage ?? []).some((seat) => seat.project === project && seat.conversationId === creator)
-    || file.revocations.some((entry) => entry.project === project && entry.conversationId === creator)
-  ));
-  const seatEpochs = (file.seatLineage ?? []).filter((seat) => seat.project === project && seat.conversationId === actor.conversationId).map((seat) => seat.seatEpoch);
-  const activeSeat = orchestratorSeatIn(file, project).active;
-  if (activeSeat?.conversationId === actor.conversationId) seatEpochs.push(activeSeat.seatEpoch);
-  const actorEpoch = Math.max(0, ...seatEpochs);
-  const revokedInProject = file.revocations.some((entry) =>
-    entry.project === project && entry.conversationId === actor.conversationId && entry.seatEpoch >= actorEpoch);
-  if (actor.conversationId === creator) return !creatorIsSeat || !revokedInProject;
-  if (revokedInProject || activeSeat?.conversationId !== actor.conversationId) return false;
-  if (creatorIsSeat) return true;
-  return kind === "decision" || (kind === "review" && Boolean(creator));
-}
-
 /** Also checked before MCP receipt access; authorization refusals must never spend an answer's key. */
 export function decisionAnswerActorRefusal(
   pipeline: Pipeline, actor: PauseResumeActor | null, clientRequestId: unknown,
@@ -19883,6 +19850,7 @@ async function resolveDecision(
   pipeline: Pipeline, req: PatchPipelineRequest, actor: PauseResumeActor | null, ports: PipelinePorts,
   persist: () => Promise<void>,
   producerEvidence?: RepairProducerEvidence,
+  checkout?: ContinuationCheckout,
 ): Promise<PipelinePatchResult> {
   const refusal = decisionAnswerActorRefusal(pipeline, actor, req.clientRequestId);
   if (refusal) return refusal;
@@ -19928,7 +19896,8 @@ async function resolveDecision(
   }
   const budgetRefusal = terminalBudgetDecisionRefusal(attempt);
   if (budgetRefusal) return budgetRefusal;
-  if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+  const continuationRefusal = continuationRetryRefusal(pipeline, checkout);
+  if (continuationRefusal) return continuationRefusal;
   const custodyDecision = pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, attempt);
   const publicationDecision = pipeline.state === "needs_decision" && (passedStagePublicationPark(pipeline, attempt) || custodyDecision);
   const providerError = attempt && parkedProviderError(pipeline, attempt);
@@ -20298,11 +20267,14 @@ export async function patchPipeline(
   actor: PauseResumeActor | null = OPERATOR_PAUSE_RESUME_ACTOR,
   assertAuthority?: () => void,
   workspaceMemberId?: string,
+  /** False when a request was admitted without a capability or direct operator
+      proof. Only a lane held by its publication retry gate reads it. */
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   let before: BriefTextSnapshot | undefined;
   try {
     const result = await applyPipelinePatch(id, req, ports, actor, assertAuthority, workspaceMemberId,
-      pipeline => { before = briefTextSnapshot(pipeline); });
+      pipeline => { before = briefTextSnapshot(pipeline); }, callerProven);
     return result.pipeline ? withBriefWarnings(result, before ?? briefTextSnapshot(result.pipeline)) : result;
   } catch (error) {
     if (!["retry-stage", "resume", "resolve-decision"].includes(req.action) || !(error instanceof InterruptionJournalBusyError)) throw error;
@@ -20318,6 +20290,7 @@ async function applyPipelinePatch(
   assertAuthority?: () => void,
   workspaceMemberId?: string,
   observeText?: (pipeline: Pipeline) => void,
+  callerProven = true,
 ): Promise<PipelinePatchResult> {
   if (req.repeatReason !== undefined && (!repeatReasonSchema.safeParse(req.repeatReason).success || !["retry-stage", "resolve-decision"].includes(req.action)))
     return { error: "invalid repeatReason for this action", status: 400 };
@@ -20471,6 +20444,10 @@ async function applyPipelinePatch(
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
+    if (pipeline.publicationRetryGate?.after) {
+      if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
+      if (!matchesPublicationChallenge(pipeline, req.acceptedSha, req.publicationRetryChallenge)) return { error: retryRequired, status: 409 };
+    }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
@@ -20497,6 +20474,7 @@ async function applyPipelinePatch(
     // start of a Cloud retry, never accepted as passed or reviewed.
     const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
       ? failedStageContinuationAttempt(pipeline) : null;
+    if (pipeline.publicationRetryGate?.after && moved && !failedContinuation) return { error: retryRequired, status: 409 };
     let continuationRemoteSha = pipeline.publishedCommit;
     let replacesPassed = false;
     let custodyProducer: RepairProducerEvidence | undefined;
@@ -20560,7 +20538,23 @@ async function applyPipelinePatch(
         const movedRefusal = await acceptedHeadRefusal();
         if (movedRefusal) return { error: movedRefusal, status: 409 };
       }
-      if (failedContinuation) {
+      if (failedContinuation && pipeline.publicationRetryGate?.after && failedContinuation.headContinuation?.sha !== accepted) {
+        // A replacement must keep the work this attempt tried to publish.
+        // A later attempt starts from its own published input, not a discarded
+        // commit from the previous attempt. Verify the live branch as well.
+        const remote = await readRemotePipelineBranch(pipeline, ports.exec, "reading the remote lane branch", pipeline.delivery!.target.branch);
+        if (!remote.ok) return { error: remote.error, status: 409 };
+        continuationRemoteSha = remote.sha;
+        const required = new Set([failedContinuation.headContinuation?.sha, failedContinuation.cloud?.continuedFrom?.sha,
+          pipeline.publishedCommit, remote.sha]);
+        for (const sha of required) {
+          if (!sha || sha === accepted || sha === pipeline.lastPassedCommit) continue;
+          const kept = await ports.exec("git", ["merge-base", "--is-ancestor", sha, accepted], pipeline.worktreeDir, pipelineLiteralGitEnv());
+          if (kept.code !== 0) return { status: 409, error: `Cannot verify that the replacement keeps ${sha}. Fetch and merge the required history, then request a fresh challenge for the clean HEAD.` };
+        }
+        const changed = await acceptedHeadRefusal();
+        if (changed) return { error: changed, status: 409 };
+      } else if (failedContinuation) {
         const abandoned = await abandonedPublishedHead(pipeline, accepted, ports.exec);
         if (abandoned) return { error: abandonedHeadWay(abandoned), status: 409 };
         const unconfirmed = unconfirmedContinuationBefore(pipeline, failedContinuation, accepted);
@@ -20597,12 +20591,24 @@ async function applyPipelinePatch(
       if (moved && current.delivery?.operation?.state === "running") return { error: "publisher is still in flight; reconcile before accepting a moved head", status: 409 };
       const ownerError = current.delivery && deliveryOwnerError(current, pipelineDeliveryLookup({ ...current.delivery.target, active: true }));
       if (ownerError) return { error: ownerError, status: 409 };
+      const after = current.publicationRetryGate?.after;
+      const challenge = req.publicationRetryChallenge;
+      if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return { error: "publication retry requires a lane owner", status: 403 };
+      if (!matchesPublicationChallenge(current, req.acceptedSha, challenge)) {
+        return { error: retryRequired, status: 409 };
+      }
+      const origin: PublicationOrigin = { source: "owner-action", actor: actor ?? { kind: "agent", role: null, conversationId: null }, decisionId: crypto.randomUUID(),
+        ...(workspaceMemberId ? { memberId: workspaceMemberId } : {}),
+        ...(after && challenge ? { retry: { after, challenge } } : {}) };
       if (failedContinuation) {
         // The lane's creator or seat can change while git verifies the head.
         if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
         const stageAttempt = failedStageContinuationAttempt(current);
         if (!stageAttempt || stageAttempt.n !== failedContinuation.n || stageAttempt.launchId !== failedContinuation.launchId
           || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery
+          || stageAttempt.headContinuation?.sha !== failedContinuation.headContinuation?.sha
+          || stageAttempt.cloud?.continuedFrom?.sha !== failedContinuation.cloud?.continuedFrom?.sha
+          || current.publishedCommit !== pipeline.publishedCommit
           // An earlier push that settled meanwhile can have landed after the remote was read.
           || current.delivery.operation?.state !== pipeline.delivery?.operation?.state) {
           return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
@@ -20618,7 +20624,7 @@ async function applyPipelinePatch(
         current.stateDetail = PUBLICATION_PENDING_DETAIL;
         deliveryJournal(current, "recovery", `publishing the head ${accepted} of stage attempt ${stageAttempt.n} that did not pass, as the start of a Cloud retry; it is not accepted or reviewed and the accepted head stays ${current.lastPassedCommit}`,
           actor?.kind === "agent" ? actor.conversationId : null);
-        const queued = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted }, true);
+        const queued = queuePipelinePublication(current, ports.exec, { acceptedSha: accepted, origin }, true);
         if (!queued.ok) return { error: queued.error, status: 409 };
         await persist();
         requestPipelineTick();
@@ -20704,7 +20710,7 @@ async function applyPipelinePatch(
           attempt.state = "passed"; attempt.error = null;
         }
         current.publicationAdmission = { id: current.publicationAdmission?.state === "pending" ? current.publicationAdmission.id : crypto.randomUUID(),
-          sha: acceptedSha, fence: remoteActionFence(current), state: "pending" };
+          sha: acceptedSha, origin, fence: remoteActionFence(current), state: "pending" };
         current.stateDetail = "publication accepted; repository and remote verification pending";
         await persist(); requestPipelineTick();
         return { pipeline: current };
@@ -20719,7 +20725,7 @@ async function applyPipelinePatch(
         retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
-      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,
+      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha, origin,
         ...(resumesPass ? { publishedSha: current.publishedCommit ?? null } : {}) }, true);
       if (!reserved.ok) return { error: reserved.error, status: 409 };
       if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = PUBLICATION_PENDING_DETAIL;
@@ -20734,10 +20740,17 @@ async function applyPipelinePatch(
 
   let decisionProducerEvidence: RepairProducerEvidence | undefined;
   let dirtyOperationId: string | undefined;
+  let checkout: ContinuationCheckout | undefined;
   if (req.action === "resolve-decision" || req.action === "retry-stage") {
     const snapshot = findPipelineRecord(id);
     const snapshotStage = snapshot ? currentStage(snapshot) : null;
     const snapshotAttempt = snapshot && snapshotStage ? currentAttempt(snapshot, snapshotStage.id) : null;
+    // The owner can put the checkout back on the earlier published head.
+    // Read Git outside the writer and bind this exception to the same refusal.
+    const base = snapshot && gatedCloudBase(snapshot);
+    if (snapshot && base && !continuationPublicationUnsettled(snapshot)) {
+      checkout = { fence: remoteActionFence(snapshot, base), head: await currentPipelineBranchHead(snapshot, ports.exec) };
+    }
     if (req.action === "retry-stage" && snapshot && snapshotAttempt
       && snapshot.state === "needs_decision" && restoreParkedPublishedPass(snapshot)) {
       const resumed = await withDeliveryMutationAsync<PipelinePatchResult>(tx => {
@@ -20838,7 +20851,7 @@ async function applyPipelinePatch(
     if (req.action === "resolve-decision") {
       const stage = currentStage(pipeline);
       const attempt = stage && currentAttempt(pipeline, stage.id);
-      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence);
+      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence, checkout);
       if (result.pipeline && !result.replayed) {
         if (attempt?.pausedHostExit) {
           const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
@@ -21308,7 +21321,8 @@ async function applyPipelinePatch(
         && ["running", "paused", "needs_decision"].includes(pipeline.state);
       // The parked attempt is part of the publication's fence. Replacing it now
       // would cancel the push and leave the retry nothing to continue from.
-      if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+      const continuationRefusal = continuationRetryRefusal(pipeline, checkout);
+      if (continuationRefusal) return continuationRefusal;
       if (!unstartedPending && pipelineHasActivation(pipeline)) {
         return { error: "the original stage activation is still reconciling", status: 409 };
       }
