@@ -280,7 +280,8 @@ async function main() {
   const report = { platform: process.platform, arch: process.arch, source: target.endsWith(".tgz") ? "checkout tarball" : "npm release", rows, passed: false };
   try {
     const prompt = readInstallPrompt("claude", "en", promptRoot);
-    shell(promptCommand(prompt, "curl -fsSL https://bun.com/install"), env);
+    const bunInstaller = promptCommand(prompt, `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://bun.com/install`);
+    shell(bunInstaller, env);
     env.PATH = `${home}/.bun/bin:${home}/.local/bin:${env.PATH}`;
     const bunVersion = shell(promptCommand(prompt, "bun --version"), env);
     report.bunVersion = bunVersion;

@@ -78,7 +78,7 @@ export function roleRegistryAnswer(snapshot: RoleRegistrySnapshot, options: { de
     revision: snapshot.revision,
     health: snapshot.health,
     roles: snapshot.roles.map((role) => {
-      const base = { id: role.id, name: role.name, config: role.config, ...(role.variants ? { variants: role.variants } : {}) };
+      const base = { id: role.id, name: role.name, config: role.config, ...(role.engineLock ? { engineLock: role.engineLock } : {}), ...(role.variants ? { variants: role.variants } : {}) };
       if (!options.detail) return base;
       const shipped = ROLE_DEFAULTS.find((candidate) => candidate.id === role.id)!;
       const shippedVariants = role.id in ROLE_VARIANT_DEFAULTS ? ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] : undefined;

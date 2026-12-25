@@ -412,6 +412,52 @@ test.each(["timeout", "uncertain"] as const)("a staged launch parked for runtime
 });
 
 
+test.each(["build", "plan"] as const)("editing %s while plan prepares its prompt reopens only the edited stage", async stageId => {
+  const h = await reserveActivationOnly();
+  const lane = loadPipelines()[0]!;
+  const input = await import("./stageInput");
+  const compose = input.composeStageInput;
+  const revised = "Use the updated requirements";
+  const preparation = spyOn(input, "composeStageInput").mockImplementationOnce(async (...args) => {
+    const changed = await patchPipeline(lane.id, { action: "override-stage", stageId, prompt: revised }, h.ports);
+    expect(changed.error).toBeUndefined();
+    return compose(...args);
+  });
+  try {
+    await engineModule.drainStageActivations(h.ports);
+    expect(preparation).toHaveBeenCalledTimes(1);
+    expect(loadPipelines()[0]!.stages.find(stage => stage.id === stageId)?.prompt).toContain(revised);
+    if (stageId === "plan") {
+      expect(h.spawnInputs).toHaveLength(0);
+      expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ n: 1, state: "pending", launchId: null, definition: null });
+      await tickPipelines([], h.ports);
+      expect(h.spawnInputs[0]?.prompt).toContain(revised);
+    } else expect(h.spawnInputs[0]?.prompt).not.toContain(revised);
+    const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ n: 1, state: "running", spawnCalls: 1 });
+    expect(h.spawnInputs.map(call => call.clientAttemptId)).toEqual([`pipeline_${lane.id}_plan_1`]);
+  } finally { preparation.mockRestore(); }
+});
+
+test.each([false, true])("editing a later stage keeps a launch waiting for its dispatch permit (granted %s)", async granted => {
+  const f = await activationDrainFixture(granted);
+  try {
+    const changed = await patchPipeline(f.id, { action: "override-stage", stageId: "build", prompt: "Build the revised design" }, f.h.ports);
+    expect(changed.error).toBeUndefined();
+    await engineModule.drainStageActivations(f.h.ports);
+    expect(f.calls()).toBe(1);
+    f.release();
+    await f.ticking;
+    expect(f.launches()).toBe(1);
+    const live = loadPipelines()[0]!;
+    expect(live.cursor).toMatchObject({ stageId: "plan", state: "running" });
+    expect(live.runs[0]!.attempts).toHaveLength(1);
+    expect(live.runs[0]!.attempts[0]).toMatchObject({ n: 1, state: "running", launchId: "activation-launch", spawnCalls: 1 });
+    expect(live.stages[1]!.prompt).toContain("Build the revised design");
+  } finally { f.release(); await f.ticking; delete process.env.LLV_PIPELINE_ACTIVATION_DRAIN; }
+});
+
 test.each(["pause", "close", "set-edge"] as const)("activation drain honors %s before the dispatch permit", async (action) => {
   const f = await activationDrainFixture();
   try {

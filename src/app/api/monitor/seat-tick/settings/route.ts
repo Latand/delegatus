@@ -165,6 +165,8 @@ export async function PUT(req: NextRequest): Promise<NextResponse<SeatTickSettin
   if (body.wakeIntervalMinutes !== undefined) change.wakeIntervalMinutes = body.wakeIntervalMinutes as number | null;
   if (body.reason !== undefined) change.reason = body.reason as string | null;
   if (body.monitorPrompt !== undefined) change.monitorPrompt = body.monitorPrompt as string | null;
+  if (body.noteOrigin !== undefined) change.noteOrigin = body.noteOrigin as SeatTickSettingsChange["noteOrigin"];
+  if (body.noteSource !== undefined) change.noteSource = body.noteSource as string;
   if (body.clearUnknownInstructions !== undefined && typeof body.clearUnknownInstructions !== "boolean") {
     return NextResponse.json({ error: "clearUnknownInstructions must be a boolean" }, { status: 400 });
   }
@@ -209,6 +211,12 @@ export async function PUT(req: NextRequest): Promise<NextResponse<SeatTickSettin
         return NextResponse.json({ error: "only the operator browser can remove seat notes" }, { status: 403 });
       }
       change.removeSeatNotes = body.removeSeatNotes as SeatTickSettingsChange["removeSeatNotes"];
+    }
+    if (body.removeNoteLines !== undefined) {
+      if (actor.kind !== "gateway" || !operatorBrowserRequest(req) || req.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) {
+        return NextResponse.json({ error: "only the operator browser can remove lines of the standing note" }, { status: 403 });
+      }
+      change.removeNoteLines = body.removeNoteLines as SeatTickSettingsChange["removeNoteLines"];
     }
     const struck = body.strikeOrders;
     if (struck !== undefined) {

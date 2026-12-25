@@ -9,7 +9,6 @@ import type { Root } from "react-dom/client";
 
 import { translate } from "@/lib/i18n";
 import { equivalentConfig } from "@/lib/roles/equivalents";
-import { lockedEngine } from "@/lib/roles/locks";
 import type { RoleConfig, RoleEngine } from "@/lib/roles/types";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { installOnboardingDom, jsonResponse, settle } from "@/test-helpers/onboardingDom";
@@ -145,12 +144,9 @@ test("the rule over the accounts: the five rows of the design's table, with the 
   const { roles } = await serverCatalog();
   const shipped = (row: RowKey) => shippedOf(roles, row)!;
   const on = (engine: RoleEngine) => ALL_ROWS.filter((row) => shipped(row).engine === engine);
-  const locked = (engine: RoleEngine) => ALL_ROWS.filter((row) => lockedEngine(row.roleId) === engine);
   const ids = (rows: readonly RowKey[]) => rows.map(rowId).sort();
-  /* The catalogue has rows on both engines, a role locked to Claude, and the orchestrator on Claude: every branch of the rule is exercised. */
   expect(on("claude").length).toBeGreaterThan(0);
   expect(on("codex").length).toBeGreaterThan(0);
-  expect(ids(locked("claude"))).toEqual(["visual-critic"]);
   expect(shipped({ roleId: "orchestrator" }).engine).toBe("claude");
 
   /* Claude and Codex, with or without Antigravity: every row on its shipped runtime. */
@@ -169,13 +165,13 @@ test("the rule over the accounts: the five rows of the design's table, with the 
   expect(claudeOnly.waiting).toEqual([]);
   for (const change of claudeOnly.changes) expect(change.config).toEqual(equivalentConfig(shipped(change.row), "claude", change.row));
 
-  /* Codex only: every Claude row moves but the one locked to Claude, which stays and waits; the orchestrator's own row moves too. */
   const codexOnly = accountsMove(roles, accounts(false, true, false));
-  const claudeFree = on("claude").filter((row) => lockedEngine(row.roleId) !== "claude");
-  expect(ids(codexOnly.rows)).toEqual(ids(claudeFree));
-  expect(codexOnly.count).toBe(on("claude").length - 1);
+  expect(ids(codexOnly.rows)).toEqual(ids(on("claude")));
+  expect(codexOnly.count).toBe(on("claude").length);
   expect(ids(codexOnly.rows)).toContain("orchestrator");
-  expect(codexOnly.waiting).toEqual([{ row: { roleId: "visual-critic" }, engine: "claude" }]);
+  expect(codexOnly.waiting).toEqual([]);
+  const locked = roles.map(role => role.id === "visual-critic" ? { ...role, engineLock: "claude" as const } : role);
+  expect(accountsMove(locked, accounts(false, true, false)).waiting).toEqual([{ row: { roleId: "visual-critic" }, engine: "claude" }]);
   for (const change of codexOnly.changes) expect(change.config).toEqual(equivalentConfig(shipped(change.row), "codex", change.row));
 
   /* Antigravity only: the rule never lands a row on Gemini by itself (the operator's rule, 2026-12-09), so every row stays
@@ -194,7 +190,7 @@ test("the rule over the accounts: the five rows of the design's table, with the 
   /* The first signed-in engine in the order Claude, Codex, Antigravity takes the rows: with Codex and Antigravity the Claude rows land on Codex. */
   const noClaude = accountsMove(roles, accounts(false, true, true));
   expect(noClaude.to).toEqual(["codex"]);
-  expect(noClaude.count).toBe(on("claude").length - 1);
+  expect(noClaude.count).toBe(on("claude").length);
 });
 
 test("a row the install changed stays while its engine is signed in, goes back to its shipped runtime when only that engine is, and moves on from where it stands otherwise", async () => {
@@ -553,12 +549,11 @@ test("nothing signed in: the shipped mapping with one sentence, no row said to m
 
 test("Codex only and Antigravity only: the rows that cannot move say what they need, in the lead and on the row", async () => {
   const codex = await mountStep(accounts(false, true, false));
-  expect(text(codex.host.querySelector("[data-onboarding-roles-lead]"))).toEndWith("start on Codex. Still needs Claude: Visual critic.");
-  expect(text(rowOf(codex.host, "visual-critic").querySelector("[data-roles-row-note]"))).toBe("needs Claude");
+  expect(text(codex.host.querySelector("[data-onboarding-roles-lead]"))).toEndWith("start on Codex.");
+  expect(text(rowOf(codex.host, "visual-critic").querySelector("[data-roles-row-note]"))).toBe("moved from Claude");
   expect(rowOf(codex.host, "visual-critic").querySelector("[data-roles-reset]")).toBeNull();
   expect(text(rowOf(codex.host, "architect").querySelector("[data-roles-row-note]"))).toBe("moved from Claude");
-  /* The critic's other segments are refused, as in the mapping's table. */
-  expect(rowOf(codex.host, "visual-critic").querySelector<HTMLButtonElement>("[data-engine-segment=codex]")!.disabled).toBe(true);
+  expect(rowOf(codex.host, "visual-critic").querySelector<HTMLButtonElement>("[data-engine-segment=codex]")!.disabled).toBe(false);
 
   /* Antigravity alone moves nothing: no row lands on Gemini from the accounts, and every row whose engine is out says what it needs. */
   const agy = await mountStep(accounts(false, false, true));
@@ -650,7 +645,7 @@ test("the lead and every count read in Ukrainian with its own plural forms", asy
   const form = moved % 10 === 1 && moved % 100 !== 11 ? "роль, яка працювала б на іншому рушії, запускається" : moved % 10 >= 2 && moved % 10 <= 4 && (moved % 100 < 12 || moved % 100 > 14) ? "ролі, які працювали б на іншому рушії, запускаються" : "ролей, які працювали б на іншому рушії, запускаються";
   expect(flat(rolesLead(rolesView(roles, accounts(true, false, false)), uk))).toBe(`Вхід виконано лише в Claude. ${moved} ${form} на Claude.`);
   expect(flat(rolesLead(rolesView(roles, accounts(true, true, true)), uk))).toBe("Вхід виконано в Claude, Codex і Antigravity. Кожна роль запускається на своєму звичному рушії.");
-  expect(flat(rolesLead(rolesView(roles, accounts(false, true, false)), uk))).toEndWith("запускаються на Codex. Ще потрібен Claude: Критик вигляду.");
+  expect(flat(rolesLead(rolesView(roles, accounts(false, true, false)), uk))).toEndWith("запускаються на Codex.");
   expect(flat(rolesLead(rolesView(roles, accounts(false, false, false)), uk))).toBe("Жоден акаунт агента ще не увійшов. Нижче звичні рушії; щоб почати, увійдіть в акаунт.");
   /* English names three engines without a comma before "and". */
   expect(rolesLead(rolesView(roles, accounts(true, true, true)), t)).toBe("Claude, Codex and Antigravity are signed in. Every role starts on its usual engine.");

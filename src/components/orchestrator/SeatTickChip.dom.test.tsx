@@ -1512,6 +1512,38 @@ test("curation shows an interrupted run and its committed work", async () => {
   expect(last.querySelector('[role="status"]')).toBeNull();
 });
 
+test.each([
+  ["changed", "succeeded", null, null, "Changed rules", null], ["reviewed", "succeeded", null, null, "nothing to change", null],
+  ["unread", "failed", "rules-unread", "fixture read deadline", "Could not read the rules", "fixture read deadline"],
+  ["unread", "failed", "timed-out", null, "Could not read the rules", "run timed out"],
+  ["partial", "partial", "host-died", null, "Part of the work done", "the agent process stopped"],
+  ["partial", "partial", null, "fixture read deadline", "Part of the work done", "fixture read deadline"],
+  ["not-started", "failed", "launch-refused", "fixture refusal", "Did not start", "launch refused: fixture refusal"],
+] as const)("curation: the last run tells how it ended (%s, %s, %s)", async (outcome, state, failure, detail, headline, cause) => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_outcome", state, outcome, claimedAt: ago(65), endedAt: ago(5), conversationId: null, failure, ...(detail ? { detail } : {}),
+    counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } } });
+  const { root } = await mount(); await open(root);
+  const last = cGroup().querySelector('[data-seat-tick-curation-row="last"]')!;
+  expect(last.textContent).toContain(headline);
+  expect(last.querySelector('[role="status"]')?.textContent ?? null).toBe(cause);
+});
+
+test.each(["starting", "unknown"] as const)("curation: an open launch shows its state and reason (%s)", async state => {
+  getAnswer = curatorRecord({ waitingOn: "live-run", live: { id: "curate_open", state: "launching", claimedAt: ago(5), endedAt: null, conversationId: null, failure: null,
+    launch: { state, wait: state === "starting" ? "deployment" : null, deadlineAt: ago(1) } } });
+  const { root } = await mount(); await open(root);
+  const row = cGroup().querySelector('[data-seat-tick-curation-row="running"]')!;
+  expect(row.textContent).toContain(state === "starting" ? "Starting since" : "result unknown");
+  expect(row.querySelector(`[data-seat-tick-curation-launch="${state}"]`)!.textContent)
+    .toBe(state === "starting" ? "Waits for the running deployment to finish." : "Checking whether the launch happened. No second curator is started.");
+});
+
+test("curation: a failed launch names the failure and its cause in plain words", async () => {
+  getAnswer = curatorRecord({ lastRun: { id: "curate_refused", state: "failed", claimedAt: ago(20), endedAt: ago(15), conversationId: null, failure: "launch-refused", detail: "fixture cause" } });
+  const { root } = await mount(); await open(root);
+  expect(cGroup().querySelector('[data-seat-tick-curation-row="last"]')!.textContent).toContain("launch refused: fixture cause");
+});
+
 test("curation: a failed run with zero counts shows its result without a counts row", async () => {
   const failed = { id: "curate_failed", state: "failed" as const, claimedAt: ago(20), endedAt: ago(15), conversationId: "conversation_failed", failure: "fixture failure",
     counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } };
@@ -2031,3 +2063,79 @@ for (const locale of ["en", "uk"] as const) {
     }
   });
 }
+
+/* #5047: a line a seat wrote on its own authority stands in the open panel, and one click takes it out. */
+test("the seat's own conclusions stand in the panel and one click removes one at once, keeping an unsaved draft", async () => {
+  const { applySeatTickSettingsChange } = await import("@/lib/monitor/seatTickSettings");
+  const operator = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+  const seat = { kind: "manager" as const, conversationId: "conversation_seat", project: PROJECT, seatEpoch: 7 };
+  const base = configured();
+  const write = (settings: typeof base.settings, change: Record<string, unknown>, at: string, actor: typeof operator | typeof seat) => {
+    const result = applySeatTickSettingsChange(settings, change, { at, actor });
+    if (!result.ok) throw new Error(result.error);
+    return result.settings as typeof base.settings;
+  };
+  const ban = "The permission to rent a GPU is used up.";
+  let settings = write({ ...base.settings, monitorPrompt: "Older line." }, { monitorPrompt: `Older line.\n${ban}` }, "2026-10-01T12:00:00.000Z", seat);
+  settings = write(settings, { monitorPrompt: `${settings.monitorPrompt}\nDeploy after review.`, noteOrigin: "operator", noteSource: "message of 1 October" }, "2026-10-01T13:00:00.000Z", seat);
+  for (const [index, text] of ["Second.", "Third.", "Fourth."].entries()) settings = write(settings, { monitorPrompt: `${settings.monitorPrompt}\n${text}` }, `2026-10-01T1${4 + index}:00:00.000Z`, seat);
+  getAnswer = { ...base, settings, monitorPromptLength: settings.monitorPrompt!.length };
+  putHandler = (sent) => {
+    const change = { ...sent };
+    delete change.project;
+    const result = applySeatTickSettingsChange(getAnswer.settings, change, { at: "2026-10-02T12:00:00.000Z", actor: operator });
+    if (!result.ok) return { status: 400, body: { error: result.error } };
+    getAnswer = { ...getAnswer, at: new Date().toISOString(), settings: result.settings as typeof base.settings };
+    return { status: 200, body: getAnswer };
+  };
+  const { root } = await mount();
+  await open(root);
+  const rows = () => [...body().querySelectorAll<HTMLElement>("[data-seat-tick-conclusion]")];
+  const texts = () => rows().map(row => row.querySelectorAll("p")[1]!.textContent);
+  // Newest first; the order the operator gave and the line of unrecorded origin are not among them.
+  expect(texts()).toEqual(["Fourth.", "Third.", "Second."]);
+  expect(body().querySelector("[data-seat-tick-conclusions-all]")?.textContent).toBe("Show all: 4");
+  press(body().querySelector<HTMLButtonElement>("[data-seat-tick-conclusions-all]"));
+  expect(texts()).toEqual(["Fourth.", "Third.", "Second.", ban]);
+  expect(rows().every(row => !row.closest("details"))).toBe(true);
+  expect(rows()[3]!.textContent).toContain("Orchestrator");
+
+  type(field<HTMLTextAreaElement>("[data-seat-tick-reason]"), "a release afternoon, edited");
+  press(rows()[3]!.querySelector<HTMLButtonElement>("[data-seat-tick-note-line-remove]"));
+  await settle(root, 8);
+  expect(puts().map(entry => entry.body)).toEqual([{ project: PROJECT, removeNoteLines: [{ index: 1, text: ban, at: "2026-10-01T12:00:00.000Z" }] }]);
+  expect(texts()).toEqual(["Fourth.", "Third.", "Second."]);
+  expect(getAnswer.settings.monitorPrompt).toBe("Older line.\nDeploy after review.\nSecond.\nThird.\nFourth.");
+  expect(field<HTMLTextAreaElement>("[data-seat-tick-reason]").value).toBe("a release afternoon, edited");
+
+  // Details names each run's origin, and an older line of no recorded origin can be removed there.
+  const note = body().querySelector<HTMLElement>("[data-seat-tick-details] [data-seat-tick-note]")!;
+  expect([...note.querySelectorAll("[data-seat-tick-note-line]")]).toHaveLength(5);
+  const origins = [...note.querySelectorAll("[data-seat-tick-note-origin]")].map(entry => entry.textContent!);
+  expect(origins[0]).toBe("Origin not recorded");
+  expect(origins[1]).toContain("Operator's order");
+  expect(origins[1]).toContain("message of 1 October");
+  press(note.querySelector<HTMLButtonElement>('[data-seat-tick-note-line-remove="0"]'));
+  await settle(root, 8);
+  expect(getAnswer.settings.monitorPrompt).toBe("Deploy after review.\nSecond.\nThird.\nFourth.");
+
+  // The seat changed its note after the panel read it: refused, said in words, nothing lost.
+  const seen = getAnswer.settings;
+  putHandler = (sent) => {
+    const change = { ...sent };
+    delete change.project;
+    const result = applySeatTickSettingsChange(write(seen, { monitorPrompt: "Rewritten." }, "2026-10-03T12:00:00.000Z", seat), change, { at: "2026-10-03T12:01:00.000Z", actor: operator });
+    return result.ok ? { status: 200, body: getAnswer } : { status: 400, body: { error: result.error } };
+  };
+  press(rows()[0]!.querySelector<HTMLButtonElement>("[data-seat-tick-note-line-remove]"));
+  await settle(root, 8);
+  expect(body().querySelector("[data-seat-tick-error]")?.textContent).toBe("The note changed while the panel was open. Nothing was removed\u00A0— check it and try again.");
+});
+
+test("a note with no recorded origin raises no conclusions", async () => {
+  getAnswer = configured({ settings: { ...configured().settings, monitorPrompt: "Look at the release lane first." }, monitorPromptLength: 31 });
+  const { root } = await mount();
+  await open(root);
+  expect(body().querySelector("[data-seat-tick-conclusions]")).toBeNull();
+  expect(body().querySelector("[data-seat-tick-details] [data-seat-tick-note]")?.textContent).toContain("Look at the release lane first.");
+});

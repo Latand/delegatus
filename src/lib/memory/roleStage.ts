@@ -5,12 +5,12 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { automaticMemoryExcluded, roleIsClean } from "./eligibility";
 import { LESSON_MATCH_MIN_CHARS, lettersAndDigits } from "./roleConsolidate";
 import { lessonRequestLines, type HandedFindings } from "./roleRender";
-import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
+import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, replaceSavedLesson, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
 import { assertGenericRule, problemInput, WORKING_WAY_STEER } from "./roleProblems";
 import { scopeKind } from "./roleScopes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled } from "./settings";
 import { operatorMemoryEnabled } from "./operatorMemory";
-import { lessonText, lessonTextLength, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type RewriteInput, type ProblemInput } from "./roleTypes";
+import { lessonText, lessonTextLength, OPERATOR_QUOTE_MAX_CHARS, OPERATOR_QUOTE_MIN_CHARS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type LessonInput, type OperatorQuote, type ReplaceInput, type RewriteInput, type ProblemInput, type RuleSource } from "./roleTypes";
 
 /* The three points where role memory meets a pipeline stage: the selector at
    spawn, the request in the answer to an accepted stage_report, and the
@@ -70,7 +70,22 @@ function recognisable(value: string, field: string): string {
   return value;
 }
 
-export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown }
+export interface LessonAnswerArgs { correction?: unknown; lesson?: unknown; rewrite?: unknown; none?: unknown; lessons?: unknown; problem?: unknown; applied?: unknown; misled?: unknown; replace?: unknown; operatorQuote?: unknown }
+
+/** Finds the operator's delivered message to a seat of the project that holds the quote. */
+export type OperatorQuoteFinder = (project: string, conversationId: string, quote: string) => OperatorQuote | null;
+
+/** Only a project seat amends operator guidance on the operator's word. */
+function refuseOperatorQuote(args: LessonAnswerArgs): void {
+  if (args.operatorQuote !== undefined) throw new RoleMemoryRefusal("LESSON_INVALID", "operatorQuote goes only with a project seat's rewrite or replacement");
+}
+
+function operatorQuoteText(value: unknown): string {
+  const quote = text(value, "operatorQuote", 1, OPERATOR_QUOTE_MAX_CHARS);
+  const count = lettersAndDigits(quote);
+  if (count < OPERATOR_QUOTE_MIN_CHARS) throw new RoleMemoryRefusal("LESSON_INVALID", `operatorQuote needs at least ${OPERATOR_QUOTE_MIN_CHARS} letters or digits of the operator's own words; it has ${count}`);
+  return quote;
+}
 
 export function lessonUsage(args: Pick<LessonAnswerArgs, "applied" | "misled">): { applied?: string[]; misled?: string[] } {
   const parse = (value: unknown): string[] | undefined => {
@@ -97,8 +112,26 @@ function ruleText(value: unknown, field: string): string {
   return rule;
 }
 
+/** The end of a temporary rule, kept as one UTC spelling so equal ends compare equal. */
+export function ruleEnd(value: unknown, now: string): string {
+  const at = typeof value === "string" && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u.test(value) ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(at)) throw new RoleMemoryRefusal("LESSON_INVALID", "until must be an ISO date and time with Z or a numeric offset");
+  if (at <= Date.parse(now)) throw new RoleMemoryRefusal("LESSON_INVALID", "until must be in the future");
+  return new Date(at).toISOString();
+}
+
+/** The link between a lesson already saved and the older rule it replaces. */
+function parseReplace(args: LessonAnswerArgs): ReplaceInput {
+  const value = args.replace as Record<string, unknown> | null;
+  if ([args.none, args.rewrite, args.lesson, args.problem, args.applied, args.misled, args.lessons].some(item => item !== undefined)
+    || !value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RoleMemoryRefusal("LESSON_INVALID", "replace {id, replaces} is an answer of its own");
+  }
+  return { id: text(value.id, "replace.id", 1, 128), replaces: text(value.replaces, "replace.replaces", 1, 128) };
+}
+
 /** Exactly one answer, validated before the request can be consumed. */
-export function parseLessons(args: LessonAnswerArgs, writerRole: string | null): { lessons: LessonInput[]; none: string | null; rewrite?: RewriteInput; problem?: ProblemInput } {
+export function parseLessons(args: LessonAnswerArgs, writerRole: string | null, now = new Date().toISOString()): { lessons: LessonInput[]; none: string | null; rewrite?: RewriteInput; problem?: ProblemInput } {
   if (args.correction !== undefined && args.correction !== true) throw new RoleMemoryRefusal("LESSON_INVALID", "correction must be true when supplied");
   if (args.correction && (!args.lesson || args.applied !== undefined || args.misled !== undefined)) throw new RoleMemoryRefusal("LESSON_INVALID", "a correction requires lesson and carries no delivery measurement");
   if (args.lessons !== undefined || [args.none, args.rewrite, args.lesson, args.problem].filter(value => value !== undefined).length !== 1) {
@@ -126,7 +159,9 @@ export function parseLessons(args: LessonAnswerArgs, writerRole: string | null):
   }
   if (!args.correction && scope === "role" && roleIsClean(role ?? writerRole)) throw new RoleMemoryRefusal("LESSON_CLEAN_ROLE", "this role receives no learned rules; its own know-how has no memory scope");
   if (scope === "role" && !role && !writerRole) throw new RoleMemoryRefusal("LESSON_INVALID", "this stage has no role; name one in role, or use scope project");
-  return { lessons: [{ scope, ...(role ? { role } : {}), rule, why }], none: null };
+  return { lessons: [{ scope, ...(role ? { role } : {}), rule, why,
+    ...(item.replaces !== undefined ? { replaces: text(item.replaces, "lesson.replaces", 1, 128) } : {}),
+    ...(item.until !== undefined ? { until: ruleEnd(item.until, now) } : {}) }], none: null };
 }
 
 export interface LeaveLessonResult {
@@ -140,11 +175,19 @@ export interface LeaveLessonResult {
 
 /** leave_lesson: the calling conversation's attempt that was asked for a lesson, resolved by the server. */
 export function leaveLessonForConversation(pipelines: readonly Pipeline[], conversationId: string | null, args: LessonAnswerArgs, now = new Date().toISOString()): LeaveLessonResult {
+  refuseOperatorQuote(args);
   if (!conversationId) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, or by a project's designated orchestrator seat; this conversation is neither");
   const held = pipelines.flatMap((pipeline) => pipeline.runs.flatMap((run) => run.attempts
     .filter((attempt) => (!attempt.historical || args.correction === true) && attempt.conversationId === conversationId)
     .map((attempt) => ({ pipeline, stage: pipeline.stages.find((candidate) => candidate.id === run.stageId) ?? null, stageId: run.stageId, attempt }))));
   if (!held.length) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, or by a project's designated orchestrator seat; this conversation is neither");
+  if (args.replace !== undefined) {
+    // The lesson is saved and its request spent; authorship alone admits the link.
+    if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
+    const { pipeline, stageId, attempt } = held.at(-1)!;
+    const source: RuleSource = { project: pipeline.project, pipelineId: pipeline.id, stageId, attempt: attempt.n, roleId: attempt.effectiveRole.roleId ?? null, fixRound: false, conversationId };
+    return { pipelineId: pipeline.id, stageId, attempt: attempt.n, ...replaceSavedLesson({ source, replace: parseReplace(args), now }) };
+  }
   if (args.correction === true) {
     // Operators can correct a result after its stage has settled. The authenticated
     // conversation still proves its provenance; no closing request is spent.
@@ -153,7 +196,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
     if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
     const target = current[0];
     const roleId = target.attempt.effectiveRole.roleId ?? null;
-    const parsed = parseLessons(args, roleId);
+    const parsed = parseLessons(args, roleId, now);
     const result = leaveCorrectionLessons({ source: {
       project: target.pipeline.project, pipelineId: target.pipeline.id, taskId: target.pipeline.taskIds?.[0], stageId: target.stageId, attempt: target.attempt.n,
       roleId, fixRound: target.attempt.activatedBy?.edge === "fail", conversationId,
@@ -168,7 +211,7 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
   if (stageMemoryExcluded(latest.stage, roleId)) throw new RoleMemoryRefusal("LESSON_CLEAN_STAGE", "a review stage reads no learned rules and leaves only explicit operator correction lessons");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   if (!target) throw new RoleMemoryRefusal("LESSON_NOT_REQUESTED", "report the stage with stage_report first; its answer asks for the lesson");
-  const parsed = parseLessons(args, roleId);
+  const parsed = parseLessons(args, roleId, now);
   const usage = lessonUsage(args);
   if (parsed.rewrite) {
     const row = roleMemoryCollection()?.get(`r:${parsed.rewrite.id}`);
@@ -186,21 +229,34 @@ export function leaveLessonForConversation(pipelines: readonly Pipeline[], conve
 }
 
 /** The binding supplies the fresh server-authorized designation, never the caller's arguments. */
-export function leaveLessonForSeat(seat: { project: string | null; conversationId: string; roleId?: "orchestrator" | "legatus" }, args: LessonAnswerArgs, now = new Date().toISOString()) {
+export function leaveLessonForSeat(seat: { project: string | null; conversationId: string; roleId?: "orchestrator" | "legatus" }, args: LessonAnswerArgs, now = new Date().toISOString(), findQuote?: OperatorQuoteFinder) {
   if (!seat.project || seat.project === "*") throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "the designated seat has no concrete project");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   try {
     const usage = lessonUsage(args);
     if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
     const roleId = seat.roleId ?? "orchestrator";
-    const parsed = parseLessons(args, roleId);
+    const source = { origin: "seat" as const, project: seat.project, roleId, fixRound: false as const, conversationId: seat.conversationId };
+    const verifiedQuote = (): OperatorQuote | undefined => {
+      if (args.operatorQuote === undefined) return undefined;
+      const found = findQuote?.(source.project, source.conversationId, operatorQuoteText(args.operatorQuote)) ?? null;
+      if (!found) throw new RoleMemoryRefusal("OPERATOR_QUOTE_NOT_FOUND", "no delivered operator message to this project's seat contains operatorQuote; copy the operator's own words exactly from their message");
+      return found;
+    };
+    if (args.replace !== undefined) {
+      const replace = parseReplace(args), operatorQuote = verifiedQuote();
+      return { project: seat.project, roleId, ...replaceSavedLesson({ source, replace, ...(operatorQuote ? { operatorQuote } : {}), now }) };
+    }
+    const parsed = parseLessons(args, roleId, now);
     if (parsed.none !== null) throw new RoleMemoryRefusal("LESSON_INVALID", "an unasked seat gives lesson or rewrite; there is no request to decline");
     if (parsed.problem) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "a seat handles its own defects");
     if (parsed.rewrite) {
       const row = roleMemoryCollection()?.get(`r:${parsed.rewrite.id}`);
       if (row?.kind === "rule") assertGenericRule(parsed.rewrite.rule, scopeKind(row.scope));
     }
-    const result = leaveSeatLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "seat", project: seat.project, roleId, fixRound: false, conversationId: seat.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
+    if (args.operatorQuote !== undefined && !parsed.rewrite && !parsed.lessons[0]?.replaces) throw new RoleMemoryRefusal("LESSON_INVALID", "operatorQuote goes only with rewrite, or with a lesson or replace that names the rule it replaces");
+    const operatorQuote = verifiedQuote();
+    const result = leaveSeatLessons({ ...(args.correction ? { correction: true as const } : {}), source, lessons: parsed.lessons, rewrite: parsed.rewrite, ...(operatorQuote ? { operatorQuote } : {}), now });
     return { project: seat.project, roleId, ...result };
   } catch (error) {
     if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, `this names a defect: find or create its board task with create_task. Tell the operator in chat when it is critical. For a practice that holds on other tasks, express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
@@ -213,10 +269,12 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
 /** Non-pipeline role identity and project come from the authenticated registry caller. */
 export function leaveCorrectionForRole(caller: { project: string | null; conversationId: string; roleId: string | null }, args: LessonAnswerArgs, now = new Date().toISOString()) {
   const roleId = caller.roleId;
+  refuseOperatorQuote(args);
   if (args.correction !== true || !caller.project || caller.project === "*" || !roleId || !(ROLE_IDS as readonly string[]).includes(roleId)) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a correction needs a registered role and concrete project");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
-  const parsed = parseLessons(args, roleId);
-  const result = leaveCorrectionLessons({ source: { origin: "conversation", project: caller.project, roleId, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, now });
+  const source = { origin: "conversation" as const, project: caller.project, roleId, fixRound: false as const, conversationId: caller.conversationId };
+  const result = args.replace !== undefined ? replaceSavedLesson({ source, replace: parseReplace(args), now })
+    : leaveCorrectionLessons({ source, lessons: parseLessons(args, roleId, now).lessons, now });
   return { project: caller.project, roleId: caller.roleId, ...result };
 }
 
@@ -226,18 +284,21 @@ export function leaveLessonForOperator(caller: { project: string | null; convers
   if (!caller.project || caller.project === "*" || !operatorMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_NOT_AN_ATTEMPT", "a lesson is left by a stage that was asked for one, by a project's designated orchestrator seat, or by the operator's own conversation while Delegatus memory is on; this conversation is none of them");
   if (!roleMemoryEnabled()) throw new RoleMemoryRefusal("LESSON_SWITCHED_OFF", "learned rules are switched off on this installation");
   try {
+    refuseOperatorQuote(args);
     const usage = lessonUsage(args);
     if (usage.applied?.length || usage.misled?.length) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "usage measurement belongs to a stage attempt's delivered rules");
+    const source = { origin: "operator" as const, project: caller.project, roleId: null, fixRound: false as const, conversationId: caller.conversationId };
+    if (args.replace !== undefined) return { project: caller.project, roleId: null, ...replaceSavedLesson({ source, replace: parseReplace(args), now }) };
     const lesson = args.lesson as { scope?: unknown } | undefined;
     if (lesson && typeof lesson === "object" && lesson.scope === "role") throw new RoleMemoryRefusal("LESSON_WRONG_LEVEL", "an operator conversation leaves project or machine rules; a role's practice is its seat's or its stages'");
-    const parsed = parseLessons(args, null);
+    const parsed = parseLessons(args, null, now);
     if (parsed.none !== null) throw new RoleMemoryRefusal("LESSON_INVALID", "an unasked conversation gives lesson or rewrite; there is no request to decline");
     if (parsed.problem) throw new RoleMemoryRefusal("LESSON_IS_PROBLEM", "a defect is not a rule");
     if (parsed.rewrite) {
       const row = roleMemoryCollection()?.get(`r:${parsed.rewrite.id}`);
       if (row?.kind === "rule") assertGenericRule(parsed.rewrite.rule, scopeKind(row.scope));
     }
-    const result = leaveOperatorLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "operator", project: caller.project, roleId: null, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
+    const result = leaveOperatorLessons({ ...(args.correction ? { correction: true as const } : {}), source, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
     return { project: caller.project, roleId: null, ...result };
   } catch (error) {
     if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, `this names a defect: find or create its board task with create_task, or tell the operator in chat. For a practice that holds on other tasks, express the generic check without the project's fact. ${WORKING_WAY_STEER}`);

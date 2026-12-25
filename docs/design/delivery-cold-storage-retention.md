@@ -319,7 +319,7 @@ period is then a retryable miss and never corruption. A view inside an open read
 transaction keeps its WAL snapshot and still sees the version.
 
 **Space.** The live file has auto-vacuum off, so retired pages go to the freelist
-and later writes reuse them. New churn requires a separate list and approval. Backups shrink at the next hourly copy, because
+and later writes reuse them. New churn requires a separate list and approval. Backups shrink at the next copy, because
 `VACUUM INTO` does not copy free pages. Shrinking the live file itself is
 deferred.
 

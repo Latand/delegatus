@@ -18,7 +18,7 @@ function fixture(scenario = "complete", rejectedId = "../../sentinel") {
     const base = execFileSync("git", ["-C", repo, "hash-object", "-t", "commit", "-w", "--stdin"], { input: `tree ${tree}\nauthor Fixture <noreply> 1 +0000\ncommitter Fixture <noreply> 1 +0000\n\nbase\n`, encoding: "utf8" }).trim();
     git("update-ref", "refs/heads/main", base);
     const role = { roleId: "builder", engine: "codex", access: "read-write", promptScaffold: "Check {{task}} and {{prev.output}}" };
-    const pipeline = { id: "lane", project: "fixture", repoDir: repo, baseRef: base, branch: "work", task: "Build a widget", spec: "Validate shape", stages: [{ id: "build", role: { roleId: "builder" } }, { id: "review", role: { roleId: "reviewer" } }, { id: "fix", role: { roleId: "builder" } }], runs: [
+    const pipeline = { id: "lane", project: "fixture", taskIds: [], repoDir: repo, baseRef: base, branch: "work", task: "Build a widget", spec: "Validate shape", stages: [{ id: "build", role: { roleId: "builder" } }, { id: "review", role: { roleId: "reviewer" } }, { id: "fix", role: { roleId: "builder" } }], runs: [
       { stageId: "build", attempts: [{ n: 1, startedAt: "2026-01-02", completedAt: "2026-01-03", effectiveRole: role, definition: { prompt: "{{task}} {{prev.output}}" }, input: "Frozen relay" }] },
       { stageId: "review", attempts: [{ n: 1, startedAt: "2026-01-04", completedAt: "2026-01-05", effectiveRole: { roleId: "reviewer" }, verdict: { status: "fail", findings: [{ text: "Schema defect; reproduce: run shape probe" }] } }] },
       { stageId: "fix", attempts: [{ n: 1, startedAt: "2026-01-06", effectiveRole: role, activatedBy: { stageId: "review", attempt: 1, edge: "fail" } }] },
@@ -117,7 +117,7 @@ function fixture(scenario = "complete", rejectedId = "../../sentinel") {
     expect(input.rules.map(({ id, text }: { id: string; text: string }) => ({ id, text }))).toEqual(expectedRules);
     expect(input.learnedRuleLines).toBe(expectedRules.map(r => `- [${r.id}] ${r.text}`).join("\n"));
     const blockLines = input.learnedRuleBlock.split("\n").filter((line: string) => line.startsWith("- ["));
-    expect(blockLines).toEqual(expectedRules.map(r => `- [${r.id}] ${r.text}`));
+    expect(blockLines).toEqual(expectedRules.map(r => `- [${r.id}] 2026-01-01 ${r.text}`));
     expect(JSON.stringify(input)).not.toContain("Schema defect");
     const oracle = JSON.parse(fs.readFileSync(path.join(out, "oracle", "lane.json"), "utf8"));
     expect(oracle.findings[0].reproduction).toContain("run shape probe");

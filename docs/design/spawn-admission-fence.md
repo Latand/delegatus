@@ -10,7 +10,8 @@ what durable state can prove:
 | --- | --- |
 | a launch receipt for the key | `accepted` / `in-flight` / `settled` |
 | an admission fence whose digest is the bound request | `not-executed` |
-| neither | `unknown` — execution remains possible |
+| neither, within two minutes of the claim | `unknown` — execution remains possible |
+| neither, later than that | `not-executed`, once the lookup has written the fence |
 
 `unknown` is the safe answer and it never decays into `failed`. A bare HTTP 400,
 or the current absence of a conversation, proves nothing about what the server
@@ -39,6 +40,38 @@ predicate behind both, and `/api/spawn/validate` — the endpoint recovery probe
 — applies it too. A validator that calls a launch admissible while the route
 refuses it is the drift that made this unrecoverable; sharing the predicate is
 what prevents it returning.
+
+## A request that reserved nothing in time is closed by its lookup
+
+A launch whose process died before the reservation leaves neither a receipt nor
+a refusal. Its lookup would answer `unknown` forever. Two minutes after the
+claim (`SPAWN_ADMISSION_EXPIRY_MS` in `src/lib/mcp/bindings.ts`) the lookup asks
+`/api/spawn/validate?expired=1`, which writes the ordinary fence. The clock alone
+decides nothing: the fence and the reservation share the account lock, so the
+late request either finds the fence and is refused, or already owns the key, and
+then the next lookup reports its launch. A lookup by a seat successor writes no
+expiry fence.
+
+## A process tree is gone only when it was followed to its end
+
+A second tool check and a retried launch both start an engine in a worktree that
+an earlier engine used, so both need the earlier process tree proven gone. One
+read of that tree is no proof: a captured tool that runs on can start another
+process, and once the tool exits nothing names its child. `StoppingTree`
+(`src/lib/runtime/stoppingTree.ts`) walks the children of every live member from
+the last whole read until all have exited, about every 25 ms and across every
+wait of the stop. What it finds is recorded and stopped like the rest.
+
+There is no proof when a member exited more than half a second after its last
+walk, when the root was already dead before anyone read its tree, when a new
+process in the tree's control group had already lost its parent and left its
+process group, or after a Viewer restart. An emptied scope or PID namespace and
+a reboot remain proof by themselves. Only Linux can answer from the live process
+table, so elsewhere a retry waits for one of those and a slow tool check is not
+repeated.
+
+The second tool check waits up to ten seconds for the first engine's processes,
+as long as thirty seconds of the launch deadline remain for the check itself.
 
 ## The caller is authenticated before any fence is written
 

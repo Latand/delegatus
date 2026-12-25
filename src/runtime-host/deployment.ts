@@ -71,6 +71,13 @@ export interface ViewerDeploymentAdapter {
   currentMcpRuntime(): Promise<ViewerMcpRuntimeIdentity>;
   reconcileMcpRuntime(revision: string): Promise<ViewerMcpRuntimeReconciliation | null>;
   verifyCandidate(candidate: ViewerReleaseIdentity): Promise<ViewerHealthEvidence>;
+  /** Makes sure both large state databases have a local copy from the last
+      hour, while the serving release still answers. Throws a
+      {@link CandidateBuildRefusal} when one cannot be made; the deployment then
+      ends before the switch. `resumed` names the candidate of a promotion this
+      host inherited: once that promotion fenced the serving release or
+      published its target, no copy is taken. */
+  copyState(resumed?: ViewerReleaseIdentity): Promise<void>;
   promote(candidate: ViewerReleaseIdentity): Promise<ViewerMcpRuntimePublicationEvidence>;
   verifyPromoted(candidate: ViewerReleaseIdentity, signal?: AbortSignal): Promise<PromotedHealth>;
   candidateLog(candidate: ViewerReleaseIdentity): Promise<string[]>;
@@ -503,8 +510,27 @@ export class ViewerDeploymentCoordinator {
     catch { return this.journal.viewerDeployment(status.deploymentId) ?? status; } // A diagnostic write must never prevent rollback.
   }
 
+  /** Ends a deployment whose switch never began: the serving release stays as
+      it is and only the candidate is removed. The reason and its evidence are
+      durable before that, because image cleanup can fail and must never replace
+      why the candidate was refused. */
+  private async endUnswitched(
+    status: ViewerDeploymentStatus,
+    reason: string,
+    evidence: Partial<Pick<ViewerDeploymentStatus, "health" | "retryReason" | "retryAfter">> = {},
+  ): Promise<ViewerDeploymentStatus> {
+    const refused = await writeRefusalTransition(() =>
+      this.journal.updateViewerDeployment(status.deploymentId, { ...evidence, error: reason }));
+    let error = reason;
+    try { await this.adapter.retire(refused.candidate!); }
+    catch (cleanupError) { error += `; candidate cleanup failed: ${safeError(cleanupError)}`; }
+    return writeRefusalTransition(() =>
+      this.journal.updateViewerDeployment(status.deploymentId, { phase: "failed", terminal: true, error }));
+  }
+
   private async run(initial: ViewerDeploymentStatus): Promise<void> {
     let status = initial;
+    let stateCopied = false;
     try {
       while (!status.terminal && this.owns(status)) {
         if (status.phase === "admitted") {
@@ -543,24 +569,16 @@ export class ViewerDeploymentCoordinator {
             const refusal = priorRefusal
               ? status.error!
               : evidence.detail ?? "candidate health gate failed";
-            /* Keep the diagnosis and its evidence durable before retirement:
-               image cleanup can fail, and must never replace the reason the
-               candidate was refused. */
-            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
-              health,
-              error: refusal,
+            status = await this.endUnswitched(status, refusal, { health,
               ...(evidence.retry ? { retryReason: evidence.retry.reason, retryAfter: evidence.retry.after } : {}),
-            }));
-            let error = refusal;
-            try { await this.adapter.retire(status.candidate!); }
-            catch (cleanupError) { error += `; candidate cleanup failed: ${safeError(cleanupError)}`; }
-            status = await writeRefusalTransition(() => this.journal.updateViewerDeployment(status.deploymentId, {
-              phase: "failed",
-              terminal: true,
-              error,
-            }));
+            });
             continue;
           }
+          /* Before the `promoting` record: a failure here retires the
+             candidate and never enters the rollback, which fences the
+             release that is still serving. */
+          await this.adapter.copyState();
+          stateCopied = true;
           const previous = await this.adapter.currentRelease();
           if (!previous) throw new Error("previous healthy release identity is unavailable");
           const previousMcpRuntime = await this.adapter.currentMcpRuntime();
@@ -574,6 +592,9 @@ export class ViewerDeploymentCoordinator {
         }
         if (status.phase === "promoting") {
           if (!status.candidate) throw new Error("candidate identity is missing");
+          /* The only error a row can carry here is a refused copy whose
+             cleanup was interrupted. */
+          if (status.error) { status = await this.endUnswitched(status, status.error); continue; }
           /* Move the controller to the candidate's runtime-host image before
              it changes the Viewer target. The predecessor image may contain
              an adapter that cannot fence provisioning from the release it
@@ -583,6 +604,19 @@ export class ViewerDeploymentCoordinator {
           if (handoff) {
             this.onHostHandoff?.(handoff);
             return;
+          }
+          /* Another host wrote this row, a crash or a handover ago, so its
+             copies may be old. A refusal ends here: the rollback is for a
+             release this promotion already fenced. */
+          if (!stateCopied) {
+            try { await this.adapter.copyState(status.candidate); }
+            catch (error) {
+              if (!(error instanceof CandidateBuildRefusal)) throw error;
+              status = await this.endUnswitched(status, safeError(error), error.retry
+                ? { retryReason: error.retry.reason, retryAfter: error.retry.after } : {});
+              continue;
+            }
+            stateCopied = true;
           }
           const publication = await this.adapter.promote(status.candidate);
           /* #1216: the promote's hot-state hand-over used to leave no trace in

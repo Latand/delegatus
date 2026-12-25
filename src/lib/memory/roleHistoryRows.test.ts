@@ -11,7 +11,7 @@ import { takeSourceSnapshot } from "@/lib/transfer/stores";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./curation/apply";
 import { claimPass, curationScopes, curationStatus, patchPass } from "./curation/store";
 import { drainRoleHistory, drainRoleHistoryStep, ROLE_HISTORY_BACKUP_AGE_MS, ROLE_HISTORY_BACKUP_KEPT_MS, roleHistoryDrainTick, RoleHistoryDrainRefusal, roleHistoryRowsEnabled, roleHistoryRowsStatus, setRoleHistoryRowsEnabled, unclaimedRoleHistoryTokens } from "./roleHistoryDrain";
-import { BACKUP_DIRECTORY, listBackups, pruneBackups, runBackupPass, stateDatabases } from "@/lib/state/durability";
+import { BACKUP_DIRECTORY, ensureFreshCopies, listBackups, pruneBackups, runBackupPass, stateDatabases } from "@/lib/state/durability";
 import { keepHistory, ROLE_HISTORY_COLLECTION, roleHistoryCollection } from "./roleHistoryRows";
 import { joinMovedScopes, leaveLessons, projectView, recordLessonRequest, roleMemoryCollection, roleScope } from "./roleStore";
 import { activeRoleRuleRows, projectViewRows, projectViewRowsCooperatively, roleScopePassLastAt, roleScopeReadMetadata, scopeRowForRewrite, scopeRowWithHistory } from "./roleViewSource";
@@ -490,6 +490,24 @@ test("turning the drain on takes a state backup, keeps it out of retention and n
   expect(roleHistoryRowsStatus()).toMatchObject({ enabled: false, backup: { present: true } });
 });
 
+test("turning the drain on between two regular copies takes one of its own", async () => {
+  const scope = roleScope(PROJECT, "builder");
+  seed(scope, entries(40, 300, scope));
+  const directory = path.join(dir, BACKUP_DIRECTORY);
+  runBackupPass(dir, new Map(), { now: new Date(Date.now() - 3 * 60 * 60 * 1000) });
+  const older = listBackups(directory, "state.sqlite")[0]!;
+  const freshPass = async () => ensureFreshCopies(dir, ["state.sqlite"]);
+  await setRoleHistoryRowsEnabled(true, { takeBackup: freshPass });
+  expect(listBackups(directory, "state.sqlite").map((copy) => copy.at > older.at)).toEqual([true, false]);
+  const { backup } = roleHistoryRowsStatus();
+  expect(backup).toMatchObject({ present: true });
+  await setRoleHistoryRowsEnabled(false);
+  // That copy is young enough for the next time, so no third one is made.
+  await setRoleHistoryRowsEnabled(true, { takeBackup: freshPass });
+  expect(listBackups(directory, "state.sqlite")).toHaveLength(2);
+  await setRoleHistoryRowsEnabled(false);
+});
+
 test("turning the drain on is refused when no backup could be taken, and a refused pass says why", async () => {
   const scope = roleScope(PROJECT, "builder");
   seed(scope, entries(40, 300, scope));
@@ -575,13 +593,14 @@ const HISTORY_TOUCHES: Record<string, number> = {
   "src/lib/i18n/uk.ts": 9,
   "src/lib/mcp/bindings.ts": 6,
   "src/lib/memory/curation/apply.ts": 9,
+  "src/lib/memory/curation/inventory.ts": 2,
   "src/lib/memory/curation/store.ts": 2,
   "src/lib/memory/importLifecycle.ts": 1,
   "src/lib/memory/roleHistoryDrain.ts": 7,
   "src/lib/memory/roleHistoryRows.ts": 4,
   "src/lib/memory/roleStore.ts": 9,
   "src/lib/memory/roleTypes.ts": 1,
-  "src/lib/memory/roleViewSource.ts": 10,
+  "src/lib/memory/roleViewSource.ts": 16,
   "src/lib/memory/weeklyMetrics.ts": 4,
   "src/lib/pipelines/types.ts": 1,
   "src/lib/runtime/contracts.ts": 1,

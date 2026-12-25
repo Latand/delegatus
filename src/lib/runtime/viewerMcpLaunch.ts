@@ -1,5 +1,20 @@
 type JsonObject = Record<string, unknown>;
 
+const FAILURE = "Viewer MCP launch failed";
+
+const STATE_DIRECTORY = "; state directory ";
+
+export function viewerMcpLaunchFailed(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith(FAILURE);
+}
+
+/** The check ran out of time. Any other refusal is the server's final answer,
+ * given after the engine's own connection retries, and a new engine would
+ * only meet it again. */
+export function viewerMcpCheckTimedOut(error: unknown): boolean {
+  return viewerMcpLaunchFailed(error) && /timed?[ -]?out/i.test((error as Error).message.split(STATE_DIRECTORY, 1)[0]!);
+}
+
 /** Check the catalog the engine actually connected, before admitting work. */
 export function assertViewerMcpTools(entries: unknown, stateDirectory: string): void {
   const viewer = Array.isArray(entries)
@@ -15,5 +30,5 @@ export function assertViewerMcpTools(entries: unknown, stateDirectory: string): 
   if (viewer && available && (status === undefined || status === "connected" || status === "starting")) return;
   const detail = diagnostic ?? (!viewer ? "viewer server is missing"
     : status && status !== "connected" ? `viewer server is ${status}` : "viewer has no tools");
-  throw new Error(`Viewer MCP launch failed: ${detail}; state directory ${stateDirectory}`);
+  throw new Error(`${FAILURE}: ${detail}${STATE_DIRECTORY}${stateDirectory}`);
 }

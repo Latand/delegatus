@@ -10,6 +10,7 @@ import type { CurationAnswer } from "@/lib/memory/curation/answer";
 import type { BoardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import { SEAT_NOTE_REMOVAL_STALE, hasUnknownAuthor, isSeatNote, operatorFieldText, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionEdit, type SeatTickInstructionLine } from "@/lib/monitor/seatTickInstructions";
+import { noteWrittenByOperator, SEAT_TICK_NOTE_REMOVAL_STALE, seatTickNoteConclusions, seatTickNoteLines, type SeatTickNoteLine } from "@/lib/monitor/seatTickNote";
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
 
 import { autonomyActive, type AutonomySetting } from "@/lib/monitor/autonomy";
@@ -485,7 +486,9 @@ export function SeatTickActions({ read, state, surface }: {
       ? t("seatTick.instructionsRequiredError")
       : notesChanged
         ? t("seatTick.instruction.notesChangedError")
-        : read.error;
+        : read.error === SEAT_TICK_NOTE_REMOVAL_STALE
+          ? t("seatTick.note.changedError")
+          : read.error;
   /* Written out rather than interpolated: a Tailwind class assembled from a
      variable is a class Tailwind never sees and never emits. */
   const button = phone
@@ -883,6 +886,8 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
           </div>
         ) : null}
 
+        <SeatTickConclusions project={project} record={record} read={read} saving={state.saving} now={now} locale={locale} phone={phone} />
+
         {reading.offDefault ? (
           <button
             type="button"
@@ -932,7 +937,7 @@ export function SeatTickBody({ project, projectName, read, state, surface, actio
       ) : null}
 
       {/* DETAILS — the only place an id, a path or journal text may appear. */}
-      {record ? <SeatTickDetails project={project} record={record} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} /> : null}
+      {record ? <SeatTickDetails project={project} record={record} read={read} saving={state.saving} autonomy={state.storedAutonomy} lastDelivery={reading.lastDelivery} now={now} locale={locale} phone={phone} /> : null}
     </div>
   );
 }
@@ -1083,6 +1088,17 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
   const { curation: draft, setCuration: setDraft } = state;
   const run = value.lastRun;
   const running = value.live;
+  const launch = running?.launch;
+  const liveState = running?.state === "running" ? "running" : launch?.state ?? "starting";
+  const failures: Record<string, string> = {
+    "no-account": t("roleMemory.failure.noAccount"), "no-repository": t("roleMemory.failure.noRepository"),
+    "launch-refused": t("roleMemory.failure.launchRefused"), "launch-failed": t("roleMemory.failure.launchFailed"),
+    "launch-preparation": t("roleMemory.failure.launchPreparation"), "host-died": t("roleMemory.failure.hostDied"),
+    "turn-error": t("roleMemory.failure.turnError"), "timed-out": t("roleMemory.failure.timedOut"),
+  };
+  // The headline already says that the rules went unread, or that work is left; the cause is in the detail.
+  const failure = !run?.failure || run.failure === "rules-unread" ? run?.detail ?? null
+    : `${failures[run.failure] ?? run.failure}${run.detail ? `: ${run.detail}` : ""}`;
   const endedAt = run ? seatTickLocalTime(run.endedAt ?? run.claimedAt, now, locale) ?? t("seatTick.unknown") : null;
   const startedAt = running ? seatTickLocalTime(running.claimedAt, now, locale) : null;
   const nextAt = seatTickLocalTime(value.nextRunAt, now, locale);
@@ -1120,9 +1136,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
     <div data-seat-tick-curation-rows className="flex min-w-0 flex-col gap-1">
       {running ? <div data-seat-tick-curation-row="running" className="flex min-w-0 flex-col gap-0.5">
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
-          <span className="shrink-0 text-caption text-muted">{t(running.state === "running" ? "seatTick.curation.runningLabel" : "seatTick.curation.startingLabel")}</span>
-          <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{t(running.state === "running" ? "seatTick.curation.runningSince" : "seatTick.curation.startingSince", { time: startedAt ?? t("seatTick.unknown") })}</span>
+          <span className="shrink-0 text-caption text-muted">{t(`seatTick.curation.${liveState}Label`)}</span>
+          <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{t(`seatTick.curation.${liveState}Since`, { time: startedAt ?? t("seatTick.unknown") })}</span>
         </div>
+        {launch && (launch.wait || launch.state === "unknown") ? <span role="status" data-seat-tick-curation-launch={launch.state} className={`break-words text-right text-caption ${launch.state === "unknown" ? "text-warning" : "text-secondary"}`}>{
+          t(`seatTick.curation.wait.${launch.wait ?? "none"}`)}{running.detail ? ` ${running.detail}` : ""}</span> : null}
         {running.conversationId ? <div className="flex min-w-0 flex-wrap justify-end gap-x-3">
           <a data-seat-tick-curation-live-conversation href={"#c=" + encodeURIComponent(running.conversationId)} onClick={onOpened}
             className={`${LINK} text-ui ${phone ? "min-h-11" : "h-7"}`}>{t("seatTick.curation.conversation")}<ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden /></a>
@@ -1132,11 +1150,11 @@ function SeatTickCuration({ value, state, control, row, phone, now, locale, onOp
         <div className={`flex min-w-0 items-baseline gap-2 ${phone ? "min-h-6" : ""}`}>
           <span className="shrink-0 text-caption text-muted">{t("seatTick.maintenance.row.last")}</span>
           <span className="min-w-0 flex-1 break-words text-right text-ui text-primary">{run
-            ? t(run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
+            ? t(run.outcome ? `seatTick.curation.outcome.${run.outcome}` : run.state === "partial" ? "seatTick.curation.partial" : run.state === "succeeded" ? "seatTick.maintenance.status.done" : "seatTick.maintenance.status.failed", { time: endedAt ?? t("seatTick.unknown") })
             : t(value.runsError ? "seatTick.unknown" : "seatTick.curation.never")}</span>
         </div>
         {counts ? <span data-seat-tick-curation-counts className="break-words text-right text-caption text-secondary">{counts}</span> : null}
-        {run?.failure ? <span role="status" className="break-words text-right text-caption text-warning">{run.failure}</span> : null}
+        {failure ? <span role="status" className="break-words text-right text-caption text-warning">{failure}</span> : null}
         {run?.conversationId ? <div className="flex min-w-0 flex-wrap justify-end gap-x-3">
           <a data-seat-tick-curation-conversation href={"#c=" + encodeURIComponent(run.conversationId)} onClick={onOpened}
             className={`${LINK} text-ui ${phone ? "min-h-11" : "h-7"}`}>{t("seatTick.curation.conversation")}<ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden /></a>
@@ -1362,9 +1380,113 @@ const ACTORS = {
   unidentified: "seatTick.actor.unidentified",
 } as const;
 
-function SeatTickDetails({ project, record, autonomy, lastDelivery, now, locale, phone }: {
+const noteAuthorKey = (author: SeatTickNoteLine["author"]): MessageKey => author?.kind === "legatus" ? "legatus.title"
+  : author?.kind === "manager" ? "seatTick.instruction.seat"
+  : noteWrittenByOperator(author) ? "seatTick.instruction.operator"
+  : author?.kind === "agent" || author?.kind === "gateway" ? "seatTick.instruction.agent" : "seatTick.instruction.authorUnknown";
+const NOTE_ORIGINS = { operator: "seatTick.note.origin.operator", decision: "seatTick.note.origin.decision", conclusion: "seatTick.note.origin.conclusion" } as const;
+
+/** Takes one line out of the standing note at once: the click is the whole
+    action, and no draft waits for Save. */
+function RemoveNoteLine({ line, index, read, saving, phone, project }: {
+  line: SeatTickNoteLine; index: number; read: SeatTickSettingsRead; saving: boolean; phone: boolean; project: string;
+}) {
+  const { t } = useSeatLocale(project);
+  return (
+    <button
+      type="button"
+      data-seat-tick-note-line-remove={index}
+      aria-label={t("seatTick.note.removeAria", { text: line.text.trim().slice(0, 80) })}
+      disabled={saving}
+      onClick={() => { void read.save({ removeNoteLines: [{ index, text: line.text, at: line.at }] }); }}
+      className={`inline-flex ${phone ? "min-h-11 min-w-11" : "h-7"} shrink-0 items-center justify-center rounded-control px-1 font-sans text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50`}
+    >
+      {t("seatTick.instruction.remove")}
+    </button>
+  );
+}
+
+const CONCLUSIONS_SHOWN = 3;
+
+/** What seats and agents wrote into the standing note on their own authority
+    (#5047), newest first: the seat obeys these lines and nobody ordered them. */
+function SeatTickConclusions({ project, record, read, saving, now, locale, phone }: {
+  project: string; record: SeatTickSettingsAnswer; read: SeatTickSettingsRead; saving: boolean; now: number; locale: string; phone: boolean;
+}) {
+  const { t } = useSeatLocale(project);
+  const [all, setAll] = useState(false);
+  const lines = seatTickNoteConclusions(record.settings)
+    .sort((a, b) => (Date.parse(b.at ?? "") || 0) - (Date.parse(a.at ?? "") || 0) || b.index - a.index);
+  if (!lines.length) return null;
+  const shown = all ? lines : lines.slice(0, CONCLUSIONS_SHOWN);
+  return (
+    <div data-seat-tick-conclusions={lines.length} className="flex min-w-0 flex-col gap-1.5">
+      <p className="text-ui text-primary">{t("seatTick.note.conclusionsHead")}</p>
+      <p className="text-caption leading-4 text-muted">{t("seatTick.note.conclusionsHint")}</p>
+      <ul className="flex min-w-0 flex-col gap-2 text-ui">
+        {shown.map(line => (
+          <li key={line.index} data-seat-tick-conclusion className="flex min-w-0 items-start gap-2">
+            <div className={`flex min-w-0 flex-1 flex-col gap-0.5 ${phone ? "pt-3.5" : "pt-1.5"}`}>
+              <p className="min-w-0 break-words text-caption leading-4 text-muted">
+                <span>{t(noteAuthorKey(line.author))}</span>
+                {"\u00A0· "}
+                {line.at ? <time dateTime={line.at}>{seatTickLocalTime(line.at, now, locale) ?? line.at}</time> : t("seatTick.instruction.dateUnknown")}
+              </p>
+              <p className="line-clamp-6 whitespace-pre-wrap break-words text-primary">{line.text}</p>
+            </div>
+            <RemoveNoteLine line={line} index={line.index} read={read} saving={saving} phone={phone} project={project} />
+          </li>
+        ))}
+      </ul>
+      {!all && lines.length > CONCLUSIONS_SHOWN ? (
+        <button
+          type="button"
+          data-seat-tick-conclusions-all
+          onClick={() => setAll(true)}
+          className={`inline-flex ${phone ? "min-h-11" : "h-7"} items-center self-start rounded-control px-1 text-ui font-semibold text-secondary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}
+        >
+          {t("seatTick.note.showAll", { count: lines.length })}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** The whole note, each run of lines under where it came from. */
+function SeatTickNoteText({ project, record, read, saving, now, locale, phone }: {
+  project: string; record: SeatTickSettingsAnswer; read: SeatTickSettingsRead; saving: boolean; now: number; locale: string; phone: boolean;
+}) {
+  const { t } = useSeatLocale(project);
+  const lines = seatTickNoteLines(record.settings);
+  const label = (line: SeatTickNoteLine) => [
+    t(line.origin ? NOTE_ORIGINS[line.origin] : "seatTick.note.origin.unknown"),
+    ...(line.author ? [t(noteAuthorKey(line.author))] : []),
+    ...(line.at ? [seatTickLocalTime(line.at, now, locale) ?? line.at] : []),
+    ...(line.source ? [line.source] : []),
+  ].join("\u00A0· ");
+  const labels = lines.map(line => line.text.trim() ? label(line) : null);
+  return (
+    <div data-seat-tick-note className="max-h-60 min-w-0 overflow-auto rounded-control border border-border bg-sunken p-2 font-mono text-caption leading-4 text-secondary">
+      {lines.map((line, index) => labels[index] === null ? null : (
+        <div key={index} className="min-w-0">
+          {labels[index] !== labels.slice(0, index).findLast(entry => entry !== null) ? (
+            <p data-seat-tick-note-origin className="pt-1 font-sans font-semibold text-muted">{labels[index]}</p>
+          ) : null}
+          <div data-seat-tick-note-line className="flex min-w-0 items-start gap-2">
+            <p className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${phone ? "py-3.5" : "py-1.5"}`}>{line.text}</p>
+            <RemoveNoteLine line={line} index={index} read={read} saving={saving} phone={phone} project={project} />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SeatTickDetails({ project, record, read, saving, autonomy, lastDelivery, now, locale, phone }: {
   project: string;
   record: SeatTickSettingsAnswer;
+  read: SeatTickSettingsRead;
+  saving: boolean;
   autonomy: AutonomyView;
   lastDelivery: string;
   now: number;
@@ -1418,9 +1540,9 @@ function SeatTickDetails({ project, record, autonomy, lastDelivery, now, locale,
         {prompt ? (
           <div className="flex min-w-0 flex-col gap-1">
             <p className="text-caption font-semibold text-muted">{t("seatTick.promptHead", { chars: record.monitorPromptLength })}</p>
-            {/* The seat's own words, read only: editing them from the browser
-                is a stated non-goal — they are the agent's record (#1280). */}
-            <pre className="max-h-40 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-control border border-border bg-sunken p-2 font-mono text-caption leading-4 text-secondary">{prompt}</pre>
+            {/* The agents' record (#1280): the operator takes a line out of it
+                and never rewrites one from the browser. */}
+            <SeatTickNoteText project={project} record={record} read={read} saving={saving} now={now} locale={locale} phone={phone} />
           </div>
         ) : (
           <p className="text-caption leading-4 text-muted">{t("seatTick.promptNone")}</p>

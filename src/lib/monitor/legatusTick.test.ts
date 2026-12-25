@@ -1,5 +1,5 @@
 // Set the isolated state roots before project modules resolve state at import time.
-import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
+import { childFixture, emptyLaunchProfile, emptySeatTickState, fs, hostedSeat, path, NOW, MINUTE, harness, readSeatTickState, OPEN_LANE, realTransport, runSeatTickCheck, setAgentRegistryForTests, writeSeatTickState } from "./seatTickController.fixture";
 import { resumeLegatusMessages } from "@/app/api/conversation-host/legatusSeatMessage";
 import { legatusDispatchAllowed } from "./legatusRelay";
 import { onLegatusRelayChange } from "@/lib/orchestrator/seatChannelSignal";
@@ -31,16 +31,16 @@ import { orderBound } from "@/lib/decisions/orderBlock";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
 import { recordOrder } from "@/lib/decisions/orders";
 import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
-import { compactionMark } from "@/lib/orchestrator/compactionScan";
+import { newestCompaction, NO_COMPACTION } from "@/lib/orchestrator/compactionScan";
 import { operatorDecisions } from "@/lib/prototypeReview/read";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
-import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
+import { applySeatTickSettingsChange, readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
 import { acknowledgeSeatAgenda, agendaVersionFor, legatusAgendaItem, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
-import { seatTickWakePayload } from "./report";
+import { seatTickCompactionSection, seatTickNoteRevision, seatTickWakePayload } from "./report";
 import { seatTickWakeCommitPlan } from "./seatTick";
 import { requeueWaitingLegatusFormsSql, retireSupersededLegatusFormsSql } from "./seatAgendaSchema";
 import { seatTickStatePath } from "./seatTickState";
@@ -615,6 +615,50 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   expect(rig.sent[1]!.text).toContain("Review the approved plan.");
 }));
 
+/* #5055 */
+test("an urgent wake after a compaction carries the note and where the mandate is, and the rules it left out return on the next wake", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const destination = designate(DESTINATION, destinationWorker);
+  const autonomy = applySeatTickSettingsChange({ ...defaultSeatTickSettings(DESTINATION), monitorPrompt: "Lane 7 waits for its review." },
+    { autonomy: { enabled: true, hours: null } }, { at: AT, actor: { kind: "gateway", conversationId: null, project: null, seatEpoch: null } });
+  if (!autonomy.ok) throw new Error(autonomy.error);
+  const stateFile = path.join(process.env.LLV_STATE_DIR!, "compacted-urgent.json");
+  const shown = { ...emptySeatTickState(), seatEpoch: destination.seatEpoch, lastWakeAt: AT, noteShown: seatTickNoteRevision("Lane 7 waits for its review."),
+    autonomyShown: `${autonomy.settings.autonomy!.startedAt}:${autonomy.settings.autonomy!.updatedAt}` };
+  writeSeatTickState(DESTINATION, shown, stateFile);
+  let compaction: string | null = null;
+  const recovery = seatTickCompactionSection("Lane 7 waits for its review.");
+  const options: Parameters<typeof harness>[0] = { seat: destination, stateFile, now: NOW + 5 * MINUTE, settings: autonomy.settings };
+  const urgent = async (id: string) => {
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: id, text: `Review ${id}.`, urgent: true });
+    const rig = withAgenda(harness({ ...options, delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: `fixture-${id}` } }));
+    rig.deps.sources!.seatCompaction = async () => compaction;
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const landing = withAgenda(harness({ ...options, wakeState: "landed" }));
+    await runSeatTickCheck(DESTINATION, landing.deps);
+    options.now! += 5 * MINUTE;
+    expect(rig.sent).toHaveLength(1);
+    expect(rig.sent[0]!.text).toContain(`Review ${id}.`);
+    return rig.sent[0]!.text;
+  };
+  // Without a compaction an urgent wake is only its message, and forgets nothing.
+  expect(await urgent("urgent-plain")).not.toContain("Lane 7 waits for its review.");
+  expect(readSeatTickState(DESTINATION, stateFile)).toMatchObject({ noteShown: shown.noteShown, autonomyShown: shown.autonomyShown });
+  compaction = AT;
+  expect(await urgent("urgent-compacted")).toContain(recovery);
+  const after = readSeatTickState(DESTINATION, stateFile);
+  expect(after).toMatchObject({ noteShown: shown.noteShown, compactionShown: AT });
+  expect(after.autonomyShown).toBeUndefined();
+  expect(await urgent("urgent-again")).not.toContain(recovery);
+
+  const next = withAgenda(harness({ ...options, now: options.now! + 61 * MINUTE, pipelines: OPEN_LANE }));
+  next.deps.sources!.seatCompaction = async () => compaction;
+  await runSeatTickCheck(DESTINATION, next.deps);
+  expect(next.sent).toHaveLength(1);
+  expect(next.sent[0]!.text).not.toContain(recovery);
+  expect(readSeatTickState(DESTINATION, stateFile).autonomyShown).toBe(shown.autonomyShown);
+}));
+
 test("an old restriction and a fresh order hold on urgent wakes: whole when new, changed or compacted, else one line", () => isolated(async project => {
   const { LLV_ROLE_MEMORY: memory } = process.env;
   process.env.LLV_ROLE_MEMORY = "off"; // No learning, no curator pass and no selection takes part.
@@ -642,7 +686,7 @@ test("an old restriction and a fresh order hold on urgent wakes: whole when new,
   const seatRig = () => {
     rig = withAgenda(harness(options));
     rig.deps.sources!.operatorOrders = of => { if (!readable) throw new Error("fixture database is busy"); return readOrdersInForce(of, options.now!); };
-    rig.deps.sources!.seatCompaction = () => compactionMark(transcript);
+    rig.deps.sources!.seatCompaction = async () => newestCompaction(transcript)?.mark ?? NO_COMPACTION;
   };
   const urgentWake = async (text: string) => {
     options.now! += 5 * MINUTE;

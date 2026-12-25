@@ -117,8 +117,10 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
             ? { state: host.exitCode === null && host.signalCode === null ? "alive" : "gone", pid: host.pid }
             : await hostProcess?.(conversationId) ?? { state: "unknown", pid: null };
         };
+        // The fixture cannot prove whose writer this is, so the retry stops nothing and refuses.
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports))
-          .toMatchObject({ error: expect.stringContaining("live stage host") });
+          .toMatchObject({ status: 409, error: expect.stringContaining("delivery evidence changed; retry was cancelled") });
+        expect(host.exitCode === null && host.signalCode === null).toBe(true);
         host.kill();
         await host.exited;
         expect(await patchPipeline(parked.id, { action: "retry-stage" }, h.ports)).not.toHaveProperty("error");
@@ -682,15 +684,29 @@ test.each([
   { explicit: true, delivery: "killed-owner-compacted", cut: "killed-setup" },
   { explicit: true, delivery: "killed-owner-compacted-turn", cut: "killed-setup" },
   { explicit: true, delivery: "killed-owner-compacted-message", cut: "killed-setup" },
+  // One busy writer refused the setup record and then the launch's failure, so
+  // the receipt still says "starting" under the Viewer that is retrying it.
+  { explicit: true, delivery: "writer-cut", cut: "setup" },
+  { explicit: false, delivery: "writer-cut-after-refusal", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-failed", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-compaction-race", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-compaction-lost", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-dispatch", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-late-permit", cut: "setup" },
+  { explicit: true, delivery: "writer-cut-live-waiter", cut: "setup" },
 ])
 ("MCP retry-stage reconciles a stuck replacement: %j", async ({ explicit, delivery, cut }) => {
-  const f = await fixture();
+  const writerCut = delivery.startsWith("writer-cut");
+  const f = await fixture("resume", undefined, writerCut);
   let sdk: Awaited<ReturnType<typeof connect>> | undefined;
   let liveSetup: Bun.Subprocess | undefined;
   let setupCleanupProof: ReturnType<typeof captureStructuredSetupCleanupTree> | undefined;
   try {
     // Preserve the old controller's exact park, before automatic retirement.
     f.h.ports.unpublishedLaunchRetrySafe = async () => false;
+    if (delivery.startsWith("writer-cut-compaction")) {
+      f.journal.append({ scope: { type: "operation", id: "compaction-prefix" }, kind: "fixture-marker", payload: {} });
+    }
     await f.launchOnce();
     const lane = f.row();
     const first = lane.runs[0]!.attempts[0]!;
@@ -755,22 +771,35 @@ test.each([
           await Promise.all([waiter.exited, engine.exited]);
         }
       }
-      f.journal.transitionOperation(active.launchId, "failed", {
-        reason: delivery === "different-journal-failure" ? "native session setup failed" : failure,
-      });
-      if (!preHost && !["cleanup-unproven", "waiter-unconfirmed"].includes(delivery) && !interruptedOwner) {
+      if (delivery === "writer-cut-live-waiter") {
+        liveSetup = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+        f.registry.recordStructuredHostSetupWaiter(active.launchId, ownerIdentity, captureProcessIdentity(liveSetup.pid));
+      }
+      if (writerCut) await f.holder.hold();
+      try {
+        if (writerCut) expect(() => f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity)).toThrow(FAILURE);
+        f.journal.transitionOperation(active.launchId, "failed", {
+          reason: delivery === "different-journal-failure" ? "native session setup failed" : failure,
+        });
+        if (writerCut) expect(await f.registry.failStructuredSpawnOffLoop(active.launchId, failure)).toMatchObject({ claimed: false,
+          receipt: { state: "starting", hostSetup: { phase: "preparing" } } });
+      } finally { if (writerCut) await f.holder.release(); }
+      if (!preHost && !writerCut && !["cleanup-unproven", "waiter-unconfirmed"].includes(delivery) && !interruptedOwner) {
         expect(f.registry.confirmStructuredHostSetupCleanup(active.launchId, ownerIdentity, setupCleanupProof))
           .toBe(delivery !== "waiter-permitted");
       }
     }
-    const starting = interruptedRetirement || ["pending-reservation", "unbound-reservation", "killed-owner-starting"].includes(delivery);
+    const starting = interruptedRetirement || writerCut && delivery !== "writer-cut-failed" || ["pending-reservation", "unbound-reservation", "killed-owner-starting"].includes(delivery);
     if (!starting) await f.registry.failStructuredSpawnOffLoop(active.launchId, failure);
-    if (!interruptedOwner && delivery !== "cleanup-unproven") f.registry.releaseStructuredSpawnAdmissionOwner(active.launchId, ownerIdentity);
+    if (!interruptedOwner && !writerCut && delivery !== "cleanup-unproven") f.registry.releaseStructuredSpawnAdmissionOwner(active.launchId, ownerIdentity);
     Object.assign(attempt, { launchId: active.launchId, conversationId: active.conversationId, spawnCalls: 1, error: failure });
+    if (writerCut) attempt.error = delivery === "writer-cut-after-refusal"
+      ? "stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired"
+      : `${failure}; original launch and first-message journal evidence do not prove a safe replacement; use retry-stage with the original launch ID after registry and journal reads recover`;
     if (delivery === "unbound-reservation") Object.assign(attempt, { launchId: null, conversationId: null });
     lane.runs[0]!.attempts.push(attempt);
     delete lane.stages[0]!.effort; // Taken from the role table, not named.
-    lane.state = "needs_decision"; lane.stateDetail = failure; lane.cursor!.state = "spawning";
+    lane.state = "needs_decision"; lane.stateDetail = writerCut ? attempt.error : failure; lane.cursor!.state = "spawning";
     savePipelines([lane]);
     expect(f.registry.conversation(active.conversationId)).toBeNull();
     expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({ key: null, artifactPath: null });
@@ -791,7 +820,7 @@ test.each([
       f.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "turn-started",
         payload: { conversationId: active.conversationId, turnId: "retained-turn" } });
     }
-    if (delivery === "uncertain" || delivery === "killed-owner-compacted-message") {
+    if (["uncertain", "killed-owner-compacted-message", "writer-cut-dispatch"].includes(delivery)) {
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
     }
@@ -826,6 +855,29 @@ test.each([
         return replay;
       };
     }
+    if (delivery === "writer-cut-late-permit") {
+      const events = f.client.events;
+      f.client.events = async (...args) => {
+        const replay = await events(...args);
+        f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity);
+        return replay;
+      };
+    }
+    if (delivery.startsWith("writer-cut-compaction")) {
+      const events = f.client.events;
+      let compactions = 0;
+      f.client.events = async (...args) => {
+        if (compactions++ === 0) {
+          const { snapshotSeq, retentionFloorSeq } = f.journal.snapshot();
+          const admission = f.journal.replay(retentionFloorSeq).events.find(event => event.scope.type === "operation"
+            && event.scope.id === active.launchId && event.producer.kind === "viewer-command")!;
+          const floor = delivery === "writer-cut-compaction-lost" ? admission.seq : retentionFloorSeq + 1;
+          f.journal.compact(snapshotSeq - floor);
+          expect(f.journal.snapshot().retentionFloorSeq).toBe(floor);
+        }
+        return events(...args);
+      };
+    }
     const production = defaultPipelinePorts({ spawnRecoveryClient: () => delivery === "journal-down" ? null : f.client });
     f.h.ports.spawnReceipt = production.spawnReceipt;
     f.h.ports.failStoppedStageLaunch = production.failStoppedStageLaunch;
@@ -836,7 +888,7 @@ test.each([
     if (cut === "killed-setup" && delivery === "waiter-permitted") {
       expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
     }
-    if (delivery !== "uncertain" && delivery !== "killed-owner-compacted-message") {
+    if (!["uncertain", "killed-owner-compacted-message", "writer-cut-dispatch"].includes(delivery)) {
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
     }
     if (["waiter-permitted", "waiter-unconfirmed"].includes(delivery)) {
@@ -865,16 +917,19 @@ test.each([
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
-      "killed-owner-compacted", "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)
+      "killed-owner-compacted", "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused",
+      "writer-cut", "writer-cut-after-refusal", "writer-cut-failed", "writer-cut-compaction-race"].includes(delivery)
       || cut === "killed-setup" && delivery === "compacted") {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
       if (cut !== "setup") expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "pending", launchId: null });
       expect(f.registry.spawnReceipt(active.launchId)?.retryClaim?.claimId).toBe(`${lane.id}:plan:${active.launchId}`);
-      if (interruptedOwner) expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({
+      if (interruptedOwner || writerCut) expect(f.registry.spawnReceipt(active.launchId)).toMatchObject({
         state: "failed", admissionOwner: null, hostSetup: { cleanupConfirmed: true },
       });
+      // The setup that lost its writer can no longer start an engine.
+      if (writerCut) expect(() => f.registry.recordStructuredHostSetup(active.launchId, ownerIdentity)).toThrow();
       expect((await sdk.retry(explicit, requestId)).isError).not.toBe(true);
       expect(sdk.calls()).toBe(retryCalls);
       if (explicit && cut !== "setup") {
@@ -901,6 +956,10 @@ test.each([
         expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();
         expect(f.registry.spawnReceipt(active.launchId)?.admissionOwner).toEqual(ownerIdentity);
       }
+      if (writerCut) expect(f.registry.spawnReceipt(active.launchId)?.state).toBe("starting");
+      if (delivery === "writer-cut-dispatch" || delivery === "writer-cut-compaction-lost") expect(JSON.stringify(answer)).toContain("never started");
+      if (delivery === "writer-cut-late-permit") expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
+      if (delivery === "writer-cut-live-waiter") expect(JSON.stringify(answer)).toContain("native setup process cleanup is unconfirmed");
       if (delivery === "legacy-waiter") {
         expect(JSON.stringify(answer)).toContain("native setup process cleanup is unconfirmed");
         expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.cleanupConfirmed).toBeUndefined();

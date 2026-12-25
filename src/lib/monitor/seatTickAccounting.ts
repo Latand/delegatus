@@ -133,6 +133,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       if (state.announcedDeploys !== undefined && (!Array.isArray(state.announcedDeploys) || !state.announcedDeploys.every(string))) return null;
       /* Absent on every row written before #2030; absent shows the note again. */
       if (state.noteShown !== undefined && state.noteShown !== null && !string(state.noteShown)) return null;
+      if (state.compactionShown !== undefined && !string(state.compactionShown)) return null;
       /* Absent shows the operator's orders whole again. */
       if (state.ordersShown !== undefined && !string(state.ordersShown)) return null;
       /* Absent on every row written before reported stalls; absent keeps every
@@ -164,6 +165,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
           || (wake.commit.announcedDeploys !== undefined
             && (!Array.isArray(wake.commit.announcedDeploys) || !wake.commit.announcedDeploys.every(string)))
           || (wake.commit.noteShown !== undefined && wake.commit.noteShown !== null && !string(wake.commit.noteShown))
+          || (wake.commit.compactionShown !== undefined && !string(wake.commit.compactionShown))
           || (wake.commit.ordersShown !== undefined && !string(wake.commit.ordersShown))
           || (wake.commit.reportedStalls !== undefined
             && (!Array.isArray(wake.commit.reportedStalls) || !wake.commit.reportedStalls.every(string)))

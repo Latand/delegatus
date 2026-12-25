@@ -9,6 +9,8 @@ import {
   accountProjectRows,
   carrierConversations,
   carryingAccountIds,
+  engineIdle,
+  namedCarriers,
   projectEngineAccounts,
   type BoundAccount,
 } from "@/lib/accounts/projectAccountsView";
@@ -16,6 +18,8 @@ import {
   AccountProjectBindingsUnreadableError,
   accountProjectBindings,
   bindAccountToProject,
+  chooseProjectAccounts,
+  ownAccountIdsForProject,
   unbindAccountFromProject,
   type BindingEngine,
 } from "@/lib/accounts/projectBindings";
@@ -24,6 +28,7 @@ import { headCwd } from "@/lib/agent/transcript";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { workspaceDefaultsForProject } from "@/lib/team/workspaceDefaultsRead";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,11 +55,21 @@ function projectView(project: string, bindings = accountProjectBindings()) {
      pool is what the Viewer selects from on its own, and this is what somebody
      decided to do anyway. */
   const overrides = accountProjectOverrides({ project });
+  const workspace = workspaceDefaultsForProject(project)?.accounts;
   return {
     project,
     projectName: displayNames[project] ?? project,
     engines: Object.fromEntries(ENGINES.map((engine) => {
-      const catalog = engine === "claude" ? listClaudeAccounts() : listCodexAccounts();
+      const claude = engine === "claude" ? listClaudeAccounts() : [];
+      /* The selector passes over a sign-in that lacks its token or its plan;
+         this is how the panel can say why. */
+      const unfit = claude.flatMap((account) => !account.credentialGap ? [] : [{
+        accountId: account.id,
+        /* An earlier reading that named a paid plan is what makes it an ended one. */
+        reason: account.credentialGap === "no_subscription" && (facts.quotaObservations.claude[account.id]?.limits?.plan ?? "free") !== "free"
+          ? "subscription_ended" as const : account.credentialGap,
+      }]);
+      const catalog = engine === "claude" ? claude : listCodexAccounts();
       const selected = selectProjectAccount({
         project,
         engine,
@@ -74,6 +89,16 @@ function projectView(project: string, bindings = accountProjectBindings()) {
           overrides,
         ),
         nextChosenAccountId: selected.kind === "available" ? selected.accountId : null,
+        /* False only when no allowed account can take a launch; a selection that
+           settles on the engine's own default names no account and is not that. */
+        launchable: selected.kind === "available",
+        idle: engineIdle(carrying, project, engine),
+        /* Every account there is, so a tab that loaded its accounts earlier learns of a new one. */
+        accounts: catalog.map((account) => ({ accountId: account.id, label: account.label })),
+        bound: ownAccountIdsForProject(project, engine, bindings),
+        workspace: workspace?.[engine].length ? workspace[engine] : null,
+        named: namedCarriers(carrying, project, engine, overrides),
+        unfit,
       }];
     })),
     bindings: bindings.filter((binding) => binding.project === project),
@@ -121,6 +146,8 @@ const FAILURE_STATUS: Record<string, number> = {
      selects an account. A conflict rather than a server fault: the request was
      well formed and the state it addresses is the thing that is wrong. */
   RECORD_UNREADABLE: 409,
+  /* The list moved since the caller read it; the answer carries the new view. */
+  CHANGED: 409,
   /* Nothing was refused and nothing was written; the same request works on
      retry, which is what 503 tells a caller. */
   BUSY: 503,
@@ -138,7 +165,10 @@ function unreadableResponse(error: AccountProjectBindingsUnreadableError): NextR
 }
 
 /**
- * `action: "add" | "remove"`. What comes back is the record re-read after the
+ * `action: "add" | "remove"` moves one account; `action: "choose"` replaces one
+ * engine's whole list (`accountIds`, null for any account) if the caller's view
+ * still stands: the project's list (`expected`), its workspace's
+ * (`expectedWorkspace`) and the accounts there are (`expectedAccounts`). What comes back is the record re-read after the
  * write — never an echo of the request — so a caller can tell a binding that
  * landed from an action that answered `ok` and changed nothing.
  */
@@ -155,8 +185,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     ? payload as Record<string, unknown>
     : null;
   const action = record?.action;
-  if (action !== "add" && action !== "remove") {
-    return NextResponse.json({ error: "INVALID_REQUEST", message: "action must be add or remove" }, { status: 400, headers });
+  if (action !== "add" && action !== "remove" && action !== "choose") {
+    return NextResponse.json({ error: "INVALID_REQUEST", message: "action must be add, remove or choose" }, { status: 400, headers });
   }
   const project = typeof record?.project === "string" ? record.project.trim() : "";
   if (!project || project.length > 256) {
@@ -166,12 +196,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   // Catalog and transcript discovery can start a subprocess or read history.
   // The confirming view uses this mutation's returned bindings throughout.
   try {
-    const result = await withAccountMutationLockAsync(() => action === "add"
+    const engine = ENGINES.find((item) => item === record?.engine);
+    const existing = action === "choose" && engine ? accountsFor(engine).map((account) => account.accountId) : [];
+    const result = await withAccountMutationLockAsync(() => action === "choose"
+      ? chooseProjectAccounts(record?.engine, record?.accountIds,
+        { accountIds: record?.expected, workspace: record?.expectedWorkspace, accounts: record?.expectedAccounts }, canonical, existing)
+      : action === "add"
       ? bindAccountToProject(record?.engine, record?.accountId, canonical)
       : unbindAccountFromProject(record?.engine, record?.accountId, canonical));
     if (!result.ok) {
       return NextResponse.json(
-        { error: result.code, message: result.message, bindings: result.bindings },
+        { error: result.code, message: result.message, bindings: result.bindings,
+          ...(result.code === "CHANGED" ? { project: projectView(canonical, result.bindings) } : {}) },
         { status: FAILURE_STATUS[result.code] ?? 400, headers },
       );
     }

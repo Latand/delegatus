@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { compactionMark, scanAutoCompactions } from "./compactionScan";
+import { newestCompaction, scanAutoCompactions } from "./compactionScan";
 
 const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
@@ -25,28 +25,6 @@ describe("automatic compaction scan", () => {
     expect(scanAutoCompactions(file)).toEqual({ count: 2, lastPreTokens: 366_783, lastAt: "2026-12-19T03:25:43.939Z", complete: true });
     // A second read of an unchanged file counts nothing twice.
     expect(scanAutoCompactions(file)?.count).toBe(2);
-  });
-
-  test("the mark moves with every compaction of either engine and with nothing else", () => {
-    const file = transcript();
-    fs.writeFileSync(file, text(100));
-    let mark = compactionMark(file);
-    const append = (row: string, moves: boolean) => {
-      fs.appendFileSync(file, row);
-      const next = compactionMark(file);
-      expect(next).not.toBeNull();
-      expect(next !== mark).toBe(moves);
-      mark = next;
-    };
-    append(boundary(200_000, "2026-12-18T20:00:00.000Z", "manual"), true);
-    append(boundary(367_000, "2026-12-19T20:00:00.000Z"), true);
-    append(JSON.stringify({ type: "user", message: { role: "user", content: "Compact the list, compact_boundary" } }) + "\n", false);
-    append(JSON.stringify({ type: "event_msg", payload: { type: "context_compacted" } }) + "\n", true);
-    append(text(10), false);
-    // A row still being written, and a missing file, leave it unknown.
-    fs.appendFileSync(file, "{\"type\":");
-    expect(compactionMark(file)).toBeNull();
-    expect(compactionMark(`${file}.missing`)).toBeNull();
   });
 
   test("a row still being written is read once it is complete", () => {
@@ -96,5 +74,64 @@ describe("automatic compaction scan", () => {
     const file = transcript();
     fs.writeFileSync(file, `{"subtype":"compact_boundary", broken\n` + JSON.stringify({ type: "user", message: { content: "\"compact_boundary\"" } }) + "\n");
     expect(scanAutoCompactions(file)).toMatchObject({ count: 0, complete: true });
+  });
+});
+
+describe("newest compaction of either engine", () => {
+  const codexEvent = (at: string) => JSON.stringify({ timestamp: at, type: "event_msg", payload: { type: "item_completed", item: { type: "ContextCompaction" } } }) + "\n";
+  const codexHistory = (at: string, bytes: number, ordinal = true) => JSON.stringify({ timestamp: at, ...(ordinal ? { ordinal: 9 } : {}), type: "compacted",
+    payload: { message: "", replacement_history: ["x".repeat(bytes)] } }) + "\n";
+
+  test("no compaction has no mark, and text that names one is not one", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(20) + JSON.stringify({ type: "user", timestamp: "2026-12-20T00:00:00.000Z", message: { role: "user", content: '{"type":"system","subtype":"compact_boundary"}' } }) + "\n");
+    expect(newestCompaction(file)).toEqual({ mark: null, complete: true });
+    expect(newestCompaction(path.join(path.dirname(file), "missing.jsonl"))).toBeNull();
+  });
+
+  test("the mark moves with every compaction of either engine and with nothing else", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(100));
+    let mark = newestCompaction(file)!.mark;
+    const append = (row: string, moves: boolean) => {
+      fs.appendFileSync(file, row);
+      const next = newestCompaction(file)!.mark;
+      expect(next !== mark).toBe(moves);
+      mark = next;
+    };
+    append(boundary(200_000, "2026-12-18T20:00:00.000Z", "manual"), true);
+    append(boundary(367_000, "2026-12-19T20:00:00.000Z"), true);
+    append(JSON.stringify({ type: "user", message: { role: "user", content: "Compact the list, compact_boundary" } }) + "\n", false);
+    append(JSON.stringify({ type: "event_msg", payload: { type: "context_compacted" } }) + "\n", true);
+    append(text(10), false);
+  });
+
+  test("Claude's manual and automatic compactions both move the mark", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(20) + boundary(300_000, "2026-12-20T01:00:00.000Z"));
+    expect(newestCompaction(file)?.mark).toBe("2026-12-20T01:00:00.000Z");
+    expect(newestCompaction(file)?.mark).toBe("2026-12-20T01:00:00.000Z");
+    fs.appendFileSync(file, boundary(200_000, "2026-12-20T02:00:00.000Z", "manual"));
+    expect(newestCompaction(file)?.mark).toBe("2026-12-20T02:00:00.000Z");
+  });
+
+  for (const ordinal of [true, false]) for (const bytes of [10, 2 * 1024 * 1024]) {
+    test(`Codex's two rows are one compaction, read together or apart (${bytes} bytes, ordinal ${ordinal})`, () => {
+      const file = transcript();
+      fs.writeFileSync(file, text(20) + codexHistory("2026-12-20T03:00:00.000Z", bytes, ordinal));
+      expect(newestCompaction(file)?.mark).toBe("2026-12-20T03:00:00.000Z");
+      fs.appendFileSync(file, codexEvent("2026-12-20T03:00:00.035Z") + text(20));
+      expect(newestCompaction(file)?.mark).toBe("2026-12-20T03:00:00.000Z");
+      fs.appendFileSync(file, codexHistory("2026-12-20T04:00:00.000Z", bytes, ordinal) + codexEvent("2026-12-20T04:00:00.035Z"));
+      expect(newestCompaction(file)?.mark).toBe("2026-12-20T04:00:00.000Z");
+    });
+  }
+
+  test("a long transcript says it is still being read, and a row being written holds nothing back", () => {
+    const file = transcript();
+    fs.writeFileSync(file, text(3 * 1024 * 1024) + boundary(300_000, "2026-12-20T05:00:00.000Z") + '{"type":"user"');
+    expect(newestCompaction(file, 1024 * 1024)).toEqual({ mark: null, complete: false });
+    for (let reads = 0; reads < 6; reads++) newestCompaction(file, 1024 * 1024);
+    expect(newestCompaction(file)).toEqual({ mark: "2026-12-20T05:00:00.000Z", complete: true });
   });
 });

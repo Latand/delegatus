@@ -970,6 +970,43 @@ test("the operator browser edits lines with no known author and removes seat not
 });
 
 
+test("a ban a seat concluded from one answer reaches the panel with its origin, and only the operator's browser removes it (#5047)", async () => {
+  setSystemTime(new Date("2026-12-23T10:00:00.000Z"));
+  seatFile({ project: PROJECT, conversationId: SEAT_CONVERSATION, seatEpoch: 12 });
+  const seat = viewerMcpBindings(undefined, undefined, {
+    callerAttribution: () => ({ kind: "manager", conversationId: SEAT_CONVERSATION }),
+    callerProject: () => PROJECT,
+    authorizedSeats: () => [{ project: PROJECT, conversationId: SEAT_CONVERSATION, path: null }],
+  } as never);
+  const ban = "The permission to rent a GPU is used up.";
+  await seat.seat_tick_settings({ clientRequestId: "note-ledger", monitorPrompt: "lane one: waiting on CI" });
+  await seat.seat_tick_settings({ clientRequestId: "note-ban", appendLine: ban });
+  const read = await seat.seat_tick_settings({ clientRequestId: "note-read", verbose: true }) as Record<string, unknown>;
+  expect(read.monitorPrompt).toBe(`lane one: waiting on CI\n${ban}`);
+  expect(read.monitorPromptOrigins).toEqual([{ lines: "0-1", origin: "conclusion", at: "2026-12-23T10:00:00.000Z", author: "seat epoch 12" }]);
+  expect(JSON.stringify(read).split(ban)).toHaveLength(2);
+  await expect(seat.seat_tick_settings({ clientRequestId: "note-unsourced", appendLine: "Never deploy.", noteOrigin: "operator" })).rejects.toThrow();
+
+  const answer = await (await get(`?project=${PROJECT}`)).json() as { settings: { monitorPrompt: string; monitorPromptLines: { text: string; at: string; origin: string }[] } };
+  const index = answer.settings.monitorPromptLines.findIndex(line => line.text === ban);
+  const line = answer.settings.monitorPromptLines[index]!;
+  expect(line.origin).toBe("conclusion");
+  const removeNoteLines = [{ index, text: line.text, at: line.at }];
+  // The seat itself, a script and a cross-site page cannot do it.
+  setCallerConversationResolverForTests(() => SEAT_CONVERSATION);
+  expect((await put({ project: PROJECT, removeNoteLines }, { ...browser, [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY })).status).toBe(403);
+  setCallerConversationResolverForTests(() => null);
+  expect((await put({ project: PROJECT, removeNoteLines }, { "content-type": "application/json", host: "127.0.0.1:8898" })).status).toBe(403);
+  expect(readSeatTickSettings(PROJECT, settingsFile).monitorPrompt).toContain(ban);
+
+  const removed = await put({ project: PROJECT, removeNoteLines });
+  expect(removed.status).toBe(200);
+  expect(readSeatTickSettings(PROJECT, settingsFile).monitorPrompt).toBe("lane one: waiting on CI");
+  expect((await put({ project: PROJECT, removeNoteLines })).status).toBe(400);
+  expect(readSeatTickSettings(PROJECT, settingsFile).monitorPrompt).toBe("lane one: waiting on CI");
+});
+
+
 test("the operator browser strikes orders out, alone or with other changes, and a refused change ends none", async () => {
   setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
   setCallerConversationResolverForTests(() => null);

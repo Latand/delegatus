@@ -56,9 +56,8 @@ test("fresh installs and config:null resets restore every shipped role and varia
       expect(Object.fromEntries(roles.filter((role) => role.variants).map(({ id, variants }) => [id, variants]))).toEqual(expectedVariants);
     };
     check();
-    /* The visual critic runs on Claude only, so its edit stays there. */
     const edited = Object.fromEntries(Object.keys(expected).map((id) => [id, {
-      config: id === "visual-critic" ? claude("fable", "max") : codex("gpt-6-astra", "max"),
+      config: codex("gpt-6-astra", "max"),
       ...(id in expectedVariants ? { variants: Object.fromEntries(Object.keys(expectedVariants[id as keyof typeof expectedVariants]).map((variant) => [variant, codex("gpt-5.6-terra", "high")])) } : {}),
     }]));
     const write = parseRoleMappingPatch(edited);
@@ -107,7 +106,8 @@ test("role overrides fail closed and preserve malformed or future-schema bytes",
   try {
     for (const content of [
       "{",
-      JSON.stringify({ schemaVersion: 7, overrides: {} }),
+      JSON.stringify({ schemaVersion: 8, overrides: {} }),
+      JSON.stringify({ schemaVersion: 7, overrides: { architect: { engineLock: "invalid" } } }),
       JSON.stringify({ schemaVersion: 1, overrides: { builder: { config: { engine: "invalid" } } } }),
       JSON.stringify({ schemaVersion: 1, overrides: { builder: { config: { model: "fable", effort: "banana" } } } }),
       JSON.stringify({ schemaVersion: 1, overrides: { builder: { unexpected: true } } }),

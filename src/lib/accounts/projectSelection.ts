@@ -2,6 +2,7 @@ import { selectHeadlessAccount, type AccountCapacityRanking } from "./headlessSe
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import type { DurableQuotaObservation } from "./migration/contracts";
+import type { ClaudeCredentialGap, ClaudeCredentialRead } from "./claudeCredentials";
 import { readInactiveAccountIds } from "./accountsStore";
 import {
   allowedAccountIdsForProject,
@@ -39,8 +40,9 @@ import {
  * 6. **The lazy active-account migration** on the delivery path —
  *    `requestConversationMigrationToActiveAccount`. → same, for one conversation,
  *    and it moves nothing while `placedAccountHolds` keeps the conversation on
- *    its own account, unless the operator switched the whole engine while the
- *    conversation was inactive (`EngineRoute.switchOnMessage`).
+ *    its own account, which a changed project list does not end, unless the
+ *    operator switched the whole engine while the conversation was inactive
+ *    (`EngineRoute.switchOnMessage`).
  * 7. **The one-click reseat** — `chooseProjectReseatTarget`. Drawn from the pool;
  *    it keeps its own STRICTER capacity bar (real headroom, not merely "not
  *    exhausted"), because a successor seat picked on a nearly spent account is
@@ -117,8 +119,11 @@ export type ProjectAccountSelection =
       engine's own default account stands. */
   | { kind: "available"; accountId: string | null }
   | { kind: "not_allowed"; accountId: string; allowedAccountIds: string[] }
-  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[] }
-  | { kind: "unavailable"; allowedAccountIds: string[] }
+  /** `signInAgain`: the consulted accounts whose sign-in is known to be gone
+      or to lack its token or its plan, so a refusal can say which to repair.
+      Beside an exhausted account that repair ends the wait before the reset. */
+  | { kind: "exhausted"; resetsAt: number | null; allowedAccountIds: string[]; signInAgain?: string[] }
+  | { kind: "unavailable"; allowedAccountIds: string[]; signInAgain?: string[] }
   /** The account the work names is hidden by the operator («Сховати»). Never
       substituted: the work waits until somebody names another account or
       shows this one again. */
@@ -134,10 +139,22 @@ export function selectionInactiveIds(engine: ProjectAccountSelectionInput["engin
   return engine === "claude" || engine === "codex" ? readInactiveAccountIds(engine) : new Set();
 }
 
+/** One account as its engine's catalog lists it. Pass the catalog's own rows:
+    `credentialGap` is what keeps a sign-in that cannot work out of the pick, and
+    `credentialState` tells a sign-in that is gone from one that cannot be read. */
+export interface SelectionAccount { id: string; authPresent: boolean; credentialGap?: ClaudeCredentialGap; credentialState?: ClaudeCredentialRead["state"] }
+
+/** Whether the account is known to need a new sign-in: its credentials are
+    gone, or the readable ones lack the token or the plan. A store that could
+    not be read proves neither. */
+export function signInMissing(account: Pick<SelectionAccount, "credentialGap" | "credentialState">): boolean {
+  return account.credentialGap !== undefined || account.credentialState === "absent";
+}
+
 export interface ProjectAccountSelectionInput {
   project: string | null;
   engine: BindingEngine | "copilot" | "antigravity";
-  accounts: readonly { id: string; authPresent: boolean }[];
+  accounts: readonly SelectionAccount[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
   /** The account the launch named, if it named one. */
@@ -250,7 +267,9 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   const permitted = allowed === null
     ? [...input.accounts]
     : input.accounts.filter((account) => allowed.includes(account.id));
-  const candidates = permitted.filter((account) => !unavailable.has(account.id) && (!requestedId || account.id === requestedId));
+  /* A sign-in that lacks its token or its plan is refused by the engine host,
+     so it is no candidate, here for launches and forecasts alike. */
+  const candidates = permitted.filter((account) => !unavailable.has(account.id) && !account.credentialGap && (!requestedId || account.id === requestedId));
   /* A preference outside the allowed set only orders candidates, so dropping it
      changes the order and never the set — the set is the fence. */
   const preferred = input.preferredId && inactive.has(input.preferredId) ? null
@@ -272,9 +291,9 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
   );
   if (selected.kind === "available") return selected;
   const consulted = requestedId ? [requestedId] : (allowed ?? permitted.map((account) => account.id)).filter((id) => !inactive.has(id));
-  return selected.kind === "exhausted"
-    ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: consulted }
-    : { kind: "unavailable", allowedAccountIds: consulted };
+  const signInAgain = permitted.filter((account) => signInMissing(account) && consulted.includes(account.id)).map((account) => account.id);
+  const refused = { allowedAccountIds: consulted, ...(signInAgain.length ? { signInAgain } : {}) };
+  return selected.kind === "exhausted" ? { kind: "exhausted", resetsAt: selected.resetsAt, ...refused } : { kind: "unavailable", ...refused };
 }
 
 /**
@@ -299,6 +318,12 @@ export interface AutomaticAccountTargetInput {
   engine: BindingEngine;
   /** The account the machine already settled on, for everything at once. */
   targetId: string;
+  /** The catalog's rows for the target and, when a project keeps it as a
+      fallback, for that project's accounts, read before the writer. A target
+      whose sign-in is known to be missing takes no work. A primary that cannot
+      work holds no fallback back. No row for the target proves nothing about
+      it; no rows at all count every primary as signed in. */
+  accounts?: readonly SelectionAccount[];
   observations: readonly DurableQuotaObservation[];
   bindings: readonly AccountProjectBinding[];
   /** The model this launch names, so capacity is judged on the window that
@@ -308,43 +333,62 @@ export interface AutomaticAccountTargetInput {
   now?: number;
   /** Accounts the operator hid from work. Omitted reads the durable record. */
   inactiveIds?: readonly string[];
+  /** The operator switched the whole engine to this account by hand, and this
+      work follows that switch: its sign-in is not asked about. */
+  operatorSwitch?: boolean;
+}
+
+type OneAccountInput = Omit<AutomaticAccountTargetInput, "targetId" | "bindings" | "accounts" | "operatorSwitch">;
+
+/** The paid-credit guard on one account, unless Turbo's approval covers it for this project. */
+function creditGuardBlock(input: OneAccountInput, accountId: string) {
+  const block = accountCreditGuardBlock(input.engine, accountId, input.observations.find(item => item.accountId === accountId)?.limits);
+  return block && !turboCreditExemptFor(input.project, accountId, input.now) ? block : null;
+}
+
+/** Whether one account named by its id has room for this work. */
+function accountCapacity(input: OneAccountInput, accountId: string) {
+  return selectHeadlessAccount(
+    /* `authPresent` is asserted rather than read from a catalog on purpose:
+       this seam judges CAPACITY, and the observation itself reports a signed
+       out account as unavailable. The target's sign-in is judged by the caller
+       from the catalog's row, and whether its home exists at all is
+       the migration's own question and it answers it where it resolves the
+       account, not here. */
+    [{ id: accountId, authPresent: true }],
+    [...input.observations],
+    accountId,
+    [],
+    input.now,
+    input.model,
+    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
+  );
 }
 
 export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput): ProjectAccountSelection {
   const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
   const targetId = input.targetId.trim();
   if (selectionInactiveIds(input.engine, input.inactiveIds).has(targetId)) return { kind: "inactive", accountId: targetId, allowedAccountIds: allowed ?? [] };
-  const blocked = accountCreditGuardBlock(input.engine, targetId, input.observations.find(item => item.accountId === targetId)?.limits);
-  const guarded = blocked && !turboCreditExemptFor(input.project, targetId, input.now) ? blocked : null;
+  const guarded = creditGuardBlock(input, targetId);
   if (guarded) return { kind: "exhausted", ...guarded, allowedAccountIds: allowed ?? [targetId] };
+  const target = input.accounts?.find(({ id }) => id === targetId);
+  const signedOut = target && !input.operatorSwitch && signInMissing(target);
   if (allowed === null) {
     /* An unbound migration already names its target. Preserve its historical
        admission; the reset-aware ranking applies when choosing a new account. */
-    return { kind: "available", accountId: targetId };
+    return signedOut ? { kind: "unavailable", allowedAccountIds: [targetId], signInAgain: [targetId] } : { kind: "available", accountId: targetId };
   }
   if (!allowed.includes(targetId)) {
     return { kind: "not_allowed", accountId: targetId, allowedAccountIds: allowed };
   }
+  if (signedOut) return { kind: "unavailable", allowedAccountIds: allowed, signInAgain: [targetId] };
   const fallbackIds = fallbackAccountIdsForProject(input.project, input.engine, input.bindings);
   if (fallbackIds.includes(targetId)) {
     const primary = selectProjectAccount({ ...input,
-      accounts: allowed.filter(id => !fallbackIds.includes(id)).map(id => ({ id, authPresent: true })) });
+      accounts: (input.accounts ?? allowed.map(id => ({ id, authPresent: true }))).filter(({ id }) => !fallbackIds.includes(id)) });
     if (primary.kind === "available") return { kind: "unavailable", allowedAccountIds: allowed };
   }
-  const selected = selectHeadlessAccount(
-    /* `authPresent` is asserted rather than read from a catalog on purpose:
-       this seam judges CAPACITY, and the observation itself reports a signed
-       out account as unavailable. Whether the target's home exists at all is
-       the migration's own question and it answers it where it resolves the
-       account, not here. */
-    [{ id: targetId, authPresent: true }],
-    [...input.observations],
-    targetId,
-    [],
-    input.now,
-    input.model,
-    id => input.engine === "codex" && turboCreditExemptFor(input.project, id, input.now),
-  );
+  const selected = accountCapacity(input, targetId);
   if (selected.kind === "available") return { kind: "available", accountId: targetId };
   return selected.kind === "exhausted"
     ? { kind: "exhausted", resetsAt: selected.resetsAt, allowedAccountIds: allowed }
@@ -357,9 +401,11 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * broke a tie there, so a later send that moves it onto the routed account
  * undoes the placement for no reason and pays for a migration.
  *
- * Launches of an unbound project are placed by the same ranking over every
- * listed account, so the answer is the same with a binding and without one.
- * An account the pool dropped or the operator hid never holds the work.
+ * The project's list is not asked. It decides what new launches may take, and
+ * running work keeps its account when the list drops it
+ * (docs/design/project-accounts.md), so the answer is the same with a binding,
+ * without one and after one changed. An account the operator hid never holds
+ * the work.
  *
  * Codex work stays while its account has room; one that is signed out or
  * confirmed full lets the move go ahead.
@@ -368,12 +414,9 @@ export function admitAutomaticAccountTarget(input: AutomaticAccountTargetInput):
  * the operator decides where it goes (decision of 2026-12-19). Their own
  * engine-wide switch is read by the caller and still moves it.
  */
-export function placedAccountHolds(input: Omit<AutomaticAccountTargetInput, "targetId"> & { accountId: string }): boolean {
-  if (input.engine === "claude") {
-    const allowed = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
-    return (allowed === null || allowed.includes(input.accountId))
-      && !selectionInactiveIds(input.engine, input.inactiveIds).has(input.accountId);
-  }
-  return selectProjectAccount({ ...input, accounts: [{ id: input.accountId, authPresent: true }],
-    requestedId: input.accountId, requireCapacity: true }).kind === "available";
+export function placedAccountHolds(input: OneAccountInput & { accountId: string }): boolean {
+  const { accountId } = input;
+  if (selectionInactiveIds(input.engine, input.inactiveIds).has(accountId)) return false;
+  if (input.engine === "claude") return true;
+  return creditGuardBlock(input, accountId) === null && accountCapacity(input, accountId).kind === "available";
 }

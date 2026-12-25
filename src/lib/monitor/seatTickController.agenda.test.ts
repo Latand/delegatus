@@ -2488,3 +2488,23 @@ function wakeLimitWithReviews(text: string): number {
   const newLines = text.split("\n").filter(line => line.startsWith("Instructions to review:") || line.startsWith("Open decision forms: not read"));
   return 4_000 + newLines.reduce((size, line) => size + line.length + 2, 0);
 }
+
+test("a wake names where each note line came from, and an unchanged note keeps its short line (#5047)", async () => {
+  const { applySeatTickSettingsChange } = await import("./seatTickSettings");
+  const { renderSeatTickNote } = await import("./seatTickNote");
+  const applied = applySeatTickSettingsChange(promptSettings(), { monitorPrompt: `${MONITOR_PROMPT}\n${REPLACEMENT_PROMPT}` },
+    { at: new Date(NOW).toISOString(), actor: { kind: "manager", conversationId: CONVERSATION, project: PROJECT, seatEpoch: 6 } });
+  if (!applied.ok) throw new Error(applied.error);
+  const settings = applied.settings;
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "note-origin-")), "state.json");
+  writeSeatTickState(PROJECT, { ...emptySeatTickState(), seatEpoch: 7, ...OVERDUE }, stateFile);
+  const first = harness({ stateFile, pipelines: busyBoard(NOW - MINUTE), settings });
+  await runSeatTickCheck(PROJECT, first.deps);
+  expect(first.sent[0]!.text).toContain(renderSeatTickNote(settings)!);
+  expect(first.sent[0]!.text).toContain("seat epoch 6");
+  const later = NOW + 61 * MINUTE;
+  const second = harness({ stateFile, now: later, pipelines: busyBoard(later - MINUTE), settings });
+  await runSeatTickCheck(PROJECT, second.deps);
+  expect(second.sent[0]!.text).toContain("Standing monitor note unchanged");
+  expect(second.sent[0]!.text).not.toContain(REPLACEMENT_PROMPT);
+});

@@ -305,13 +305,10 @@ test("the mapping blames no engine while the accounts read is out or after it fa
   }
 });
 
-/* Visual judgement runs on Claude, never Codex: its row offers no Codex segment
-   to click, and with Claude out the banner moves every other Claude row, the
-   orchestrator's own among them (docs/design/onboarding-v2.md §5). */
-test("the visual critic's row cannot move to Codex, alone or with the banner's bulk move", async () => {
+test("an explicitly locked visual critic cannot move to Codex, alone or with the banner's bulk move", async () => {
   const { mergeRoleDefinitions } = await import("@/lib/roles/store");
   const { AgentMappingTable } = await import("./AgentMappingTable");
-  const roles = mergeRoleDefinitions({}).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
+  const roles = mergeRoleDefinitions({ "visual-critic": { engineLock: "claude" } }).map((role) => ({ ...role, promptPreview: role.promptScaffold, shipped: { config: role.config } }));
   rolesBody = { roles };
   requests.length = 0;
   const host = document.createElement("div");
@@ -2117,16 +2114,16 @@ test("a person who leaves Roles while its write is out is not pulled to Project 
   }
 });
 
-test("only Codex: Roles moves every Claude row but the visual critic, the orchestrator's own among them, and the orchestrator step then starts on that row", async () => {
+test("only Codex: Roles moves every Claude row, the orchestrator's own among them, and the orchestrator step then starts on that row", async () => {
   await statefulRoles();
   codexOnly();
   agyBody = AGY_MISSING;
-  const moved = (await factoryRowsOn("claude")).filter((id) => id !== "visual-critic");
+  const moved = await factoryRowsOn("claude");
   expect(moved).toContain("orchestrator");
   const { host, done } = openOn("agents");
   try {
     await until(() => Boolean(host.querySelector("[data-onboarding-roles-lead]")) && !primaryOf(host).disabled);
-    expect(host.querySelector("[data-onboarding-roles-lead]")!.textContent).toBe(`Only Codex is signed in. ${moved.length} roles that would run on another engine start on Codex. Still needs Claude: Visual critic.`);
+    expect(host.querySelector("[data-onboarding-roles-lead]")!.textContent).toBe(`Only Codex is signed in. ${moved.length} roles that would run on another engine start on Codex.`);
     flushSync(() => primaryOf(host).click());
     await until(() => currentOf(host) === "project");
     expect(writtenRows(rolesWrites()[0]!.body)).toEqual(moved);

@@ -139,6 +139,7 @@ test.each(["drain", "early-switch-off", "host-fallback"] as const)("a stage comp
     meta: { branch: "main", remote: "https://github.com/example/project", checkout: null, pollMinutes: 15, serverTime: new Date(now).toISOString() } });
   const deps = { dir, now: () => now, env: {}, remote: "https://github.com/example/project", branch: "main", pollMinutes: 15, mode: async () => ({ mode: "checkout", record }),
     green: { read: async () => ({ state: "green" }) }, quiet: { runtimeSnapshot: async () => ({ sessions: [] }), pipelines: loadPipelines, presence: () => [] },
+    stateCopies: { due: () => false, take: async () => {} },
     prune: async () => {}, findDeploymentByIdempotencyKey: async () => null,
     web: { pid: 101, port: 0, startedAt: "" }, processAlive: () => true, hostHealth: async () => ({ pid: 102 }),
     describe: async (_repo: string, sha: string) => rev(sha), buildEnv: () => ({}),
@@ -1175,6 +1176,7 @@ test("a terminal historical adoption settles without changing the cursor", async
   const historical = settled.runs.find((run) => run.stageId === "plan")!.attempts[1]!;
   expect(historical).toMatchObject({
     historical: true,
+    gitRetiredLaunchId: "launch-child",
     state: "passed",
     completedAt: new Date(2_000_000).toISOString(),
     verdict: { status: "pass" },
@@ -1416,25 +1418,20 @@ test("a merger stage resolves through production role lookup during pipeline nor
   });
 });
 
-/* Every UI lane ends with a visual-critic stage: create_pipeline takes it, and
-   its agent launches read-only on the role's own Claude Opus row. */
-test("a visual-critic stage is accepted and launches read-only on the role's runtime", async () => {
+test("a visual-critic stage on Codex launches read-only with a compatible runtime", async () => {
   const h = harness();
   savePipelines([]);
   const { pipelineRoleLookup } = await import("./roles");
   h.ports.roleLookup = pipelineRoleLookup;
-  await create(h.ports, [{ id: "shots", kind: "run", role: { roleId: "visual-critic" }, prompt: "Judge the frames", next: null }] as never);
-  const expected = { roleId: "visual-critic", engine: "claude", model: "opus", effort: "high", access: "read-only" };
+  await create(h.ports, [{ id: "shots", kind: "run", role: { roleId: "visual-critic" }, engine: "codex", prompt: "Judge the frames", next: null }] as never);
+  const expected = { roleId: "visual-critic", engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" };
   expect(loadPipelines()[0]!.stages[0]).toMatchObject({ role: { roleId: "visual-critic" }, effectiveRole: expected });
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   expect(h.spawnInputs[0]).toMatchObject({ role: expected, runtimeProfile: { access: "read-only" } });
 });
 
-/* Visual judgement runs on Claude and the critic never writes, whoever asks:
-   creation refuses a Codex runtime and read-write access, and an override that
-   turns a writable builder stage into the critic launches it read-only. */
-test("a visual-critic stage refuses Codex and read-write on create and override", async () => {
+test("a visual-critic stage refuses writable creation and stays read-only on override", async () => {
   const h = harness();
   savePipelines([]);
   const { pipelineRoleLookup } = await import("./roles");
@@ -1442,17 +1439,14 @@ test("a visual-critic stage refuses Codex and read-write on create and override"
   const critic = { id: "shots", kind: "run", role: { roleId: "visual-critic" }, prompt: "Judge the frames", next: null };
   const refusal = async (stage: Record<string, unknown>) => JSON.stringify(await createPipelineFromRequest(
     { task: "Ship pipelines", spec: "AC1", repoDir: "/repo", stages: [{ ...critic, ...stage }] as never, src: "/codex/creator.jsonl", publication: "internal" }, h.ports));
-  expect(await refusal({ engine: "codex", model: "gpt-6.1-sol", effort: "high" })).toContain("visual-critic runs on claude only");
   expect(await refusal({ access: "read-write" })).toContain("role visual-critic is read-only; a stage cannot give it read-write access");
   expect(loadPipelines()).toEqual([]);
 
   const pipeline = await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: null }] as never);
   expect(pipeline.stages[0]!.effectiveRole.access).toBe("read-write");
-  const codex = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "visual-critic" }, engine: "codex", model: "gpt-6.1-sol" }, h.ports);
-  expect(codex).toMatchObject({ status: 400, error: "visual-critic runs on claude only" });
-  const edited = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "visual-critic" }, access: "read-write" }, h.ports);
+  const edited = await patchPipeline(pipeline.id, { action: "override-stage", stageId: "build", role: { roleId: "visual-critic" }, engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-write" }, h.ports);
   expect(edited.error).toBeUndefined();
-  const expected = { roleId: "visual-critic", engine: "claude", model: "opus", effort: "high", access: "read-only" };
+  const expected = { roleId: "visual-critic", engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only" };
   expect(loadPipelines()[0]!.stages[0]).toMatchObject({ access: "read-only", effectiveRole: expected });
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);

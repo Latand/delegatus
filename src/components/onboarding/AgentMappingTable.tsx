@@ -10,9 +10,8 @@ import { clampEffortToScale, effortScale } from "@/lib/agent/efforts";
 import { ENGINE_MODELS, listedModels } from "@/lib/agent/models";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { costClass, effortRank, tightestHeadroom, type CostClass } from "@/lib/roles/costHints";
-import { equivalentConfig } from "@/lib/roles/equivalents";
+import { equivalentConfig, type EquivalentRow } from "@/lib/roles/equivalents";
 import { quotaReadingFromAccountLimits, reconcileQuotaReadings } from "@/lib/rateLimit";
-import { lockedEngine } from "@/lib/roles/locks";
 import { mappingRowRefusal } from "@/lib/roles/sizing";
 import type { RoleConfig, RoleEngine, RoleId, RoleMappingReset, RoleVariantId } from "@/lib/roles/types";
 
@@ -49,7 +48,12 @@ export type EngineStatus = {
   account: AccountOption | null;
 };
 
-export type RowKey = { roleId: RoleId; variant?: RoleVariantId };
+export type RowKey = EquivalentRow;
+
+export function catalogRow(roles: readonly MappingCatalogItem[], row: RowKey): RowKey {
+  const engineLock = roles.find(role => role.id === row.roleId)?.engineLock;
+  return engineLock ? { ...row, engineLock } : row;
+}
 
 export const ENGINE_NAME: Record<RoleEngine, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 
@@ -152,7 +156,9 @@ export function configOf(roles: readonly MappingCatalogItem[], row: RowKey): Rol
 export function shippedOf(roles: readonly MappingCatalogItem[], row: RowKey): RoleConfig | null {
   const role = roles.find((candidate) => candidate.id === row.roleId);
   if (!role?.shipped) return null;
-  return row.variant ? role.shipped.variants?.[row.variant] ?? null : role.shipped.config;
+  const shipped = row.variant ? role.shipped.variants?.[row.variant] ?? null : role.shipped.config;
+  // A reset is unavailable when the shipped engine would violate the lock.
+  return role.engineLock && role.engineLock !== shipped?.engine ? null : shipped;
 }
 
 /** A role row whose prompt text this install replaced (docs/design/agent-prompt-contract.md
@@ -190,7 +196,7 @@ const LANDING_ORDER: readonly RoleEngine[] = ["claude", "codex"];
 
 /** Whether the rule may put `row` on `engine`: a locked role runs on its one engine, and the orchestrator on Claude or Codex. */
 function mayMoveTo(row: RowKey, engine: RoleEngine): boolean {
-  const locked = lockedEngine(row.roleId);
+  const locked = row.engineLock ?? null;
   if (locked) return locked === engine;
   return row.roleId !== "orchestrator" || engine !== "antigravity";
 }
@@ -216,7 +222,7 @@ export function ruledRuntime(row: RowKey, config: RoleConfig, shipped: RoleConfi
   const unknown = (engine: RoleEngine) => statuses[engine]?.unknown !== undefined;
   if (connected(config.engine) || unknown(config.engine)) return { config, waiting: false };
   /* The engines the row could land on, in the order the rule tries them. The first one not confirmed absent decides: signed in, it takes the row; not known yet, it holds the row where it is. */
-  const target = [...(shipped && shipped.engine !== "antigravity" ? [shipped.engine] : []), ...LANDING_ORDER.filter((engine) => mayMoveTo(row, engine))].find((engine) => connected(engine) || unknown(engine));
+  const target = [...(shipped && shipped.engine !== "antigravity" && mayMoveTo(row, shipped.engine) ? [shipped.engine] : []), ...LANDING_ORDER.filter((engine) => mayMoveTo(row, engine))].find((engine) => connected(engine) || unknown(engine));
   if (!target) return { config, waiting: true };
   if (unknown(target)) return { config, waiting: false };
   /* The memory cap does not depend on the engine: a row sent back to its shipped runtime keeps the cap the install gave it, as `equivalentConfig` carries it on any other move. */
@@ -270,7 +276,7 @@ export function accountsMove(roles: readonly MappingCatalogItem[], statuses: Con
     const config = configOf(roles, row);
     if (!config) continue;
     const shipped = shippedOf(roles, row);
-    const ruled = ruledRuntime(row, config, shipped, statuses);
+    const ruled = ruledRuntime(catalogRow(roles, row), config, shipped, statuses);
     if (ruled.waiting) waiting.push({ row, engine: config.engine });
     else if (!sameRuntime(ruled.config, config)) moved.push({ row, from: config, to: ruled.config, shipped });
   }
@@ -394,7 +400,7 @@ export function EngineSegments({ value, label, locked, statuses, compact, onChan
     <div role="radiogroup" data-engine-segments="" aria-label={t("onboarding.agents.engineAria", { role: label })} className={`inline-flex shrink-0 rounded-[8px] border border-border bg-sunken p-0.5 ${compact ? "" : "h-8 max-sm:h-auto"}`}>
       {(["claude", "codex", "antigravity"] as const).map((engine) => {
         const checked = value === engine;
-        /* A role locked to one engine (visual judgement runs on Claude) cannot be pointed at the other. */
+        /* A role locked to one engine cannot be pointed at the other. */
         const refused = !!locked && engine !== locked;
         /* Only a confirmed absence carries the warning dot and the blocked name; an engine not known yet reads as its name. */
         const absent = engineAbsent(statuses[engine]);
@@ -496,7 +502,7 @@ export function runtimeControls({ row, config, label, statuses, compact, t, onCh
       {scale.map((tier) => <option key={tier} value={tier}>{tier}</option>)}
     </select>
   );
-  const engineControl = <EngineSegments value={config.engine} label={label} locked={lockedEngine(row.roleId)} statuses={statuses} compact={compact} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;
+  const engineControl = <EngineSegments value={config.engine} label={label} locked={row.engineLock ?? null} statuses={statuses} compact={compact} onChange={(engine) => onChange(equivalentConfig(config, engine, row))} />;
   return { engineControl, modelSelect, effortSelect };
 }
 
@@ -984,7 +990,7 @@ export function AgentMappingTable({ statuses: rawStatuses, layout: requestedLayo
                   return (
                     <RowControls
                       key={rowId(row)}
-                      row={row}
+                      row={catalogRow(roles, row)}
                       config={config}
                       shipped={shippedOf(roles, row)}
                       project={!!project}

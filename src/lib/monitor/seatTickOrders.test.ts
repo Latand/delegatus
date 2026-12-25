@@ -8,7 +8,7 @@ import { seatTickOrders } from "./seatTickOrders";
 const order = (n: number, words: string, over: Partial<OperatorOrder> = {}): OperatorOrder => ({ id: `o_${String(n).padStart(12, "0")}`, decisionId: `chat:${n}`, scope: "project", project: "project-a", taskId: null,
   term: "changed", until: null, about: "other", givenBy: "operator", givenAt: `2026-11-${String(n % 28 + 1).padStart(2, "0")}T10:00:00.000Z`, question: words, decision: words, comment: null, quote: words, ...over });
 const read = (orders: readonly OperatorOrder[], shown?: string, compaction: string | null = "0") =>
-  seatTickOrders({ operatorOrders: () => orders, seatCompaction: () => compaction }, "project-a", "conversation_seat", shown)!;
+  seatTickOrders({ operatorOrders: () => orders }, "project-a", compaction, shown)!;
 const wake = (orders: readonly string[], items = 5) => seatTickWakePayload({ project: "project-a", now: Date.parse("2026-12-01T10:00:00.000Z"), reasons: [{ kind: "interval", detail: "the interval passed" }],
   items: Array.from({ length: items }, (_, n) => ({ kind: "task" as const, id: `task-${n}`, label: `Fixture task ${n}` })), deferred: 0, signals: [], orders } as unknown as Parameters<typeof seatTickWakePayload>[0]).text;
 
@@ -62,5 +62,5 @@ test("a chat whose compactions cannot be told is shown the list whole every time
   const orders = [order(1, "Never merge on Friday.")];
   const first = read(orders, undefined, null);
   expect(read(orders, first.shown, null).lines).toHaveLength(2);
-  expect(seatTickOrders({}, "project-a", "conversation_seat", undefined)).toBeUndefined();
+  expect(seatTickOrders({}, "project-a", null, undefined)).toBeUndefined();
 });

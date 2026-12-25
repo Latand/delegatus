@@ -23,7 +23,7 @@ import { workspaceDirectory } from "@/lib/team/workspaces";
 import { assertWorkspaceExecution, runWithWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { composerUploadOwner } from "@/lib/composerUploads";
 import { selectedContextArg } from "./selectedContextTarget";
-import { McpToolRefusal, retainResponseAuthority, type McpToolBindings, type McpToolService } from "./server";
+import { McpToolRefusal, retainResponseAuthority, type McpToolArgs, type McpToolCallContext, type McpToolName, type McpToolBindings, type McpToolService } from "./server";
 import { captureBoardAliasProof, captureBoardCaller, openPinnedTranscript, resolveBoardSelection, type ViewerMcpDomainDependencies } from "./bindings";
 import type { NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { SHOW_VISUAL } from "@/lib/visual/tool";
@@ -93,10 +93,15 @@ function oauthMemberPrincipal(team: ReturnType<typeof existingTeamStore>, member
 }
 
 /** Checks also surround bindings, including their HTTP dispatch after preparation. */
-export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string): McpToolBindings {
+export function workspaceGuardedBindings(bindings: McpToolBindings, receiptIdentity?: () => string, beforeDispatch?: (name: McpToolName, args: McpToolArgs, context?: McpToolCallContext) => void | ((error: unknown) => unknown)): McpToolBindings {
   return Object.fromEntries(Object.entries(bindings).map(([name, binding]) => [name, Object.assign((...args: Parameters<typeof binding>) => {
     assertWorkspaceMcpCall();
-    return binding(...args);
+    // A binding answers with a promise, so its refusal is a rejection too.
+    // The check may hand back how this call's own refusal is to be read.
+    let read: void | ((error: unknown) => unknown);
+    try { read = beforeDispatch?.(name as McpToolName, args[0], args[1]); } catch (error) { return Promise.reject(error); }
+    const translate = read;
+    return translate ? (async () => binding(...args))().catch(error => { throw translate(error); }) : binding(...args);
   }, binding, { receiptIdentity })])) as McpToolBindings;
 }
 
@@ -229,7 +234,7 @@ export function withWorkspaceMcpFence(
         && (input.target as { kind?: unknown } | undefined)?.kind === "unconfirmed-delivery";
       // The binding checks the caller's exact current seat before exposing or clearing its rows.
       if (!unconfirmedDelivery && !recordedRead && !PROJECT_TOOLS.has(tool) && !seatTelegram && !ROUTE_FENCED_TOOLS.has(tool)) denied("tool");
-      if (tool === "leave_lesson" && (input.rewrite || (input.lesson as { scope?: string } | undefined)?.scope === "machine")) denied("lesson-scope");
+      if (tool === "leave_lesson" && (input.rewrite || input.replace || (input.lesson as { scope?: string; replaces?: unknown } | undefined)?.scope === "machine" || (input.lesson as { replaces?: unknown } | undefined)?.replaces !== undefined)) denied("lesson-scope");
       let allowed = liveAccess(principal);
       // Arguments of these tools name chats and files, never project identities,
       // so the identity pass skips them. The result scan below still runs.

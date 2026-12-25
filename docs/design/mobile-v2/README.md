@@ -151,7 +151,7 @@ Project switcher (sheet)
    │  Overview · crowned projects · projects · Archive · Create project
    ▼
 Board (screen, one project)  ──── ⋯ ▸ New agent / task / pipeline · Tasks · All conversations ·
-   │                                   Accounts & limits · Host details [degraded] · Sound · Keep awake · Archive project
+   │                                   Claude / Codex accounts for this project · Accounts & limits · Host details [degraded] · Sound · Keep awake · Archive project
    ├─ Orchestrator card ──▸ Orchestrator conversation        (no seat: "Create an orchestrator ›" ▸ create draft)
    │        └─ ⚙ ───────▸ Seat sheet (status · context · predecessor · mandate · Rotate · Open)
    │                            └─ Rotate draft (fullscreen: engine · model · reasoning · account · mandate)

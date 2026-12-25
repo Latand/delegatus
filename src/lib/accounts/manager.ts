@@ -14,12 +14,12 @@ import { unavailableLimits } from "./contracts";
 import { afterAccountMutationAdmission, accountProbeSnapshot, accountProbeIdentity, AccountAdmissionChangedError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "./accountMutation";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, projectAccountRefusalDetail, hiddenAccountsSelectionRefusal, type AccountProjectBinding } from "./projectBindings";
-import { automaticSeatAccountIds, selectProjectAccount } from "./projectSelection";
+import { automaticSeatAccountIds, selectionInactiveIds, selectProjectAccount, signInMissing } from "./projectSelection";
 import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } from "./inactiveAccounts";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
-import { ClaudeCredentialUnavailableError, selectHealthyClaudeAccount } from "./spawnHealth";
+import { ClaudeCredentialUnavailableError, NoHealthyClaudeAccountError, selectHealthyClaudeAccount } from "./spawnHealth";
 import { classifySpawnAccountAdmission, type SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readProviderMessageHealth } from "./claudeProviderHealth";
 import { gatingWindows } from "./migration/quotaPolicy";
@@ -172,6 +172,7 @@ export async function resolveHealthySpawnAccount(
   const discovered = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
     ? recordUnreadable && named ? new Set([named]) : undefined
     : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
+  const hidden = selectionInactiveIds(engine);
   // The Claude health pass can choose a different account from the first
   // capacity pick. Give both passes and tier discovery the same seat pool.
   const codexAccounts = engine === "codex" ? listCodexAccounts() : [];
@@ -181,6 +182,7 @@ export async function resolveHealthySpawnAccount(
   const selectionInput = {
     project,
     engine,
+    inactiveIds: [...hidden],
     accounts: listed,
     observations: registry.quotaObservations(engine),
     bindings,
@@ -223,8 +225,19 @@ export async function resolveHealthySpawnAccount(
     // Preserve that diagnosis when capacity selection has no candidate, before
     // its authPresent filter can hide the health pass's uncertainty refusal.
     if (engine === "claude" && automatic.kind === "unavailable" && selectionInput.accounts.some(account =>
-      (allowed === null || allowed.has(account.id)) && "credentialState" in account && account.credentialState === "unknown")) {
+      (allowed === null || allowed.has(account.id)) && !hidden.has(account.id) && "credentialState" in account && account.credentialState === "unknown")) {
       throw new ClaudeCredentialUnavailableError();
+    }
+    /* No sign-in here can work, at least one because it is gone or lacks its
+       token or its plan: name the accounts to sign in again, as the health pass
+       below does. An account the operator hid is not one of them, and neither
+       is one whose credentials cannot be read safely. */
+    const listed = claudeAccounts.filter(account => !hidden.has(account.id));
+    if (automatic.kind === "unavailable" && listed.some(signInMissing)
+      && listed.every(account => account.credentialGap || !account.authPresent)) {
+      const unhealthy = new NoHealthyClaudeAccountError(listed.filter(account => account.credentialState !== "unsafe"));
+      if (allowedAccountIds === null && listed.some(account => account.credentialGap)) throw unhealthy;
+      throw new ProjectAccountRefusedError({ kind: "unavailable", allowedAccountIds: automatic.allowedAccountIds }, engine, project, unhealthy.message);
     }
     throw new ProjectAccountRefusedError(automatic, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
   }
@@ -289,13 +302,20 @@ export async function resolveHealthySpawnAccount(
   const selectionTime = Date.now();
   const claudeCapacity = new Map(claudeAccounts.map(account => [account.id,
     accountQuotaVerdict(selectionInput.observations, account.id, selectionTime, model).capacity]));
-  const hasVerifiedHeadroom = [...claudeCapacity.values()].includes("available");
-  const accounts = named === null ? claudeAccounts.filter(account => {
+  /* Room counts only on an account the selector could pick, or a reading left
+     on a hidden or signed-out one drops every account still to be read. */
+  const hasVerifiedHeadroom = claudeAccounts.some(account => account.authPresent && !account.credentialGap
+    && !hidden.has(account.id) && claudeCapacity.get(account.id) === "available");
+  const accounts = (named === null ? claudeAccounts.filter(account => {
     const capacity = claudeCapacity.get(account.id);
     return ranking
       ? capacity === "available" || (!hasVerifiedHeadroom && capacity === "unknown")
       : capacity !== "exhausted";
-  }) : claudeAccounts;
+  }) : claudeAccounts)
+    // Only a caller's own choice reaches a sign-in that lacks its token or plan.
+    // The health pass may settle on any account left here, so the ones the
+    // selector passed over, hidden ones included, leave first.
+    .filter(account => account.id === named || !account.credentialGap && !hidden.has(account.id));
   const requestedExists = named === null || accounts.some((account) => account.id === named);
   /* ...and with the record unreadable, a named account the machine does not
      have leaves that set EMPTY. The health pass would then refuse with "no
@@ -332,12 +352,17 @@ export async function resolveHealthySpawnAccount(
        learns which account to repair. An UNBOUND project keeps the failure it
        always had: nobody drew a boundary, so the failure is about the machine's
        accounts and is answered as such. */
-    if (named !== null || allowedAccountIds === null) throw error;
+    /* The refusal names every sign-in to repair: those that failed the health
+       pass, and those left out of it for want of a token or a plan. */
+    const refusal = named === null && error instanceof NoHealthyClaudeAccountError
+      ? new NoHealthyClaudeAccountError([...accounts, ...claudeAccounts.filter(account => !hidden.has(account.id) && signInMissing(account))])
+      : error;
+    if (named !== null || allowedAccountIds === null) throw refusal;
     throw new ProjectAccountRefusedError(
       { kind: "unavailable", allowedAccountIds },
       engine,
       project,
-      error instanceof Error ? error.message : String(error),
+      refusal instanceof Error ? refusal.message : String(refusal),
     );
   }
 }

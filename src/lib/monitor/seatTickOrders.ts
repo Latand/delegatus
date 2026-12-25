@@ -11,8 +11,6 @@ import { redactMonitorText } from "./redact";
 export interface SeatOrderPorts {
   /** The orders in force for a project; throws when they cannot be read. Absent: this wake has no such source. */
   operatorOrders?: (project: string) => readonly OperatorOrder[];
-  /** What tells one compaction of the seat's chat from the next; null when the transcript cannot say. */
-  seatCompaction?: (conversationId: string) => string | null;
 }
 export interface SeatTickOrders {
   lines: readonly string[];
@@ -27,14 +25,13 @@ const wakeLine = (line: string) => {
   return shown === line ? line : `${shown} (Part of it is hidden in a wake; operatorOrders holds the exact words.)`;
 };
 
-export function seatTickOrders(ports: SeatOrderPorts, project: string, conversationId: string, shownBefore: string | undefined): SeatTickOrders | undefined {
+/** `compaction` tells one compaction of the seat's chat from the next; null, when
+    the transcript cannot say, shows the list whole. */
+export function seatTickOrders(ports: SeatOrderPorts, project: string, compaction: string | null, shownBefore: string | undefined): SeatTickOrders | undefined {
   if (!ports.operatorOrders) return undefined;
   let orders: readonly OperatorOrder[];
   try { orders = ports.operatorOrders(project); }
   catch { return { lines: [ORDERS_UNREADABLE] }; }
-  let compaction: string | null = null;
-  try { compaction = ports.seatCompaction?.(conversationId) ?? null; }
-  catch { /* Not knowing shows the list whole. */ }
   const version = orderListVersion(orders);
   const members = orders.filter(order => order.givenBy === "member").length;
   const count = `Orders in force: ${orders.length}, list ${version}${members ? `, ${members} of them from a member and not the operator` : ""}`;

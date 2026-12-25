@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { initialAuto, readAuto, writeAuto } from "./auto";
@@ -842,6 +842,7 @@ function scenario() {
       pipelines: () => stageRunning ? [{ state: "running", cursor: { state: "spawning" } }] : [], presence: () => [], memoryAvailableMb: () => 8_192 },
     green: { read: async () => ({ state: greenState }) },
     targetOnBranch: async () => true,
+    stateCopies: { due: () => false, take: async () => {} },
     prune: async () => { prunes += 1; },
     findDeploymentByIdempotencyKey: async () => null,
     web: { pid: 101, port: 0, startedAt: "" }, processAlive: () => true, processIdentity: (pid: number) => pid === 102 ? "host" : null,
@@ -1258,6 +1259,48 @@ test("two quiet probes persist a web request; a fresh process continues with the
   expect(h.prunes()).toBe(1);
   expect(readAuto(join(h.dir, "auto.json")).waitingSince).toBeNull();
   service.stop();
+});
+
+test("an automatic switch waits for the state copies, and a failed copy holds it for half an hour", async () => {
+  const h = scenario();
+  const attempts: PromiseWithResolvers<void>[] = [];
+  let due = true;
+  h.deps.stateCopies = { due: () => due, take: () => { const attempt = Promise.withResolvers<void>(); attempts.push(attempt); return attempt.promise; } };
+  const service = h.service();
+  const reason = () => (service as unknown as { autoBlockers: { unreadable: string | null } | null }).autoBlockers?.unreadable ?? null;
+  /* A settled copy asks for a tick of its own; let it end before the next. */
+  const settle = async () => { for (let i = 0; i < 10; i++) await Bun.sleep(1); };
+  const minute = async () => { h.advance(60_000); await service.autoTick(); };
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await service.autoTick();
+    expect(attempts).toHaveLength(0);
+    await minute();
+    expect(attempts).toHaveLength(1);
+    await service.autoTick();
+    expect({ attempts: attempts.length, request: existsSync(h.record.requestFile) }).toEqual({ attempts: 1, request: false });
+
+    attempts[0]!.reject(new Error("fixture disk is full"));
+    await settle();
+    for (let elapsed = 0; elapsed < 29; elapsed++) await minute();
+    expect(attempts).toHaveLength(1);
+    expect(existsSync(h.record.requestFile)).toBe(false);
+
+    for (let elapsed = 0; elapsed < 30 && attempts.length === 1; elapsed++) {
+      await service.autoTick();
+      if (elapsed === 0) expect([null, "fixture disk is full"]).toContain(reason());
+      await minute();
+    }
+    expect(attempts).toHaveLength(2);
+    expect(existsSync(h.record.requestFile)).toBe(false);
+    due = false;
+    attempts[1]!.resolve();
+    await settle();
+    for (let elapsed = 0; elapsed < 30 && !h.pending(); elapsed++) await minute();
+    expect(h.pending()?.role).toBe("web");
+    expect(attempts).toHaveLength(2);
+    expect(reason()).toBeNull();
+  } finally { errors.mockRestore(); service.stop(); }
 });
 
 test("a persisted untested-tree verdict is refreshed after upgrading the reader", async () => {

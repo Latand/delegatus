@@ -82,6 +82,7 @@ import { listFiles } from "@/lib/scanner";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
+import { catalogAccountRowsAsync } from "@/lib/accounts/selectionCatalog";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
@@ -1242,6 +1243,10 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       () => dependencies.resolveSpawnAccount(engine, account.accountId),
       { holder: "spawn catalog snapshot", caller: "spawn" },
     );
+    /* Read after the identity snapshot, so a sign-in that changes from here on
+       is refused by that identity and the row stays true until the writer. */
+    const rankedAccounts = !existingAttempt && ranking && (engine === "claude" || engine === "codex")
+      ? await catalogAccountRowsAsync(engine, [account.accountId]) : [];
     if (!existingAttempt) {
       try { await dependencies.preflightProtocol?.(account); }
       catch (error) {
@@ -1307,7 +1312,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         }
         if (ranking && (engine === "claude" || engine === "codex")) {
           const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-            accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+            accounts: rankedAccounts, observations: registry.quotaObservations(engine),
             bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
@@ -1634,6 +1639,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         const fromScratch = (candidate: SpawnReceipt) => registry.spawnReceiptDispatchStranded(candidate);
         const commitReplayAdmission = fromScratch(current)
           ? await dependencies.prepareAccountAdmission?.(account.accountId) : undefined;
+        const replayAccounts = ranking && (engine === "claude" || engine === "codex") && fromScratch(current)
+          ? await catalogAccountRowsAsync(engine, [account.accountId]) : [];
         const revalidate = () => {
           const latest = registry.spawnReceipt(receipt.launchId);
           if (!latest || !fromScratch(latest)) return;
@@ -1641,7 +1648,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           dependencies.assertLaunchReservation?.();
           if (ranking && (engine === "claude" || engine === "codex")) {
             const selection = selectProjectAccount({ project: spawnProject, engine, model: selectedModel.model,
-              accounts: [{ id: account.accountId, authPresent: true }], observations: registry.quotaObservations(engine),
+              accounts: replayAccounts, observations: registry.quotaObservations(engine),
               bindings: accountProjectBindings(), requestedId: account.accountId, requireCapacity: true, ranking });
             if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
           }

@@ -5,7 +5,6 @@ import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeRes
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
 import type { SeatOrderPorts } from "./seatTickOrders";
 import { readOrdersInForce } from "@/lib/decisions/orderReads";
-import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -30,6 +29,7 @@ import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
 import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
+import { newestCompaction, NO_COMPACTION } from "@/lib/orchestrator/compactionScan";
 import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
@@ -37,7 +37,7 @@ import { readPassState } from "@/lib/maintenance/passLedger";
 import { attemptTempSweepStatus, tempSweepMode, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
-import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
+import { acknowledgeCurationNoAccountWarning, acknowledgeCurationTrouble, curationNoAccountWarning, curationTroubleNotices } from "@/lib/memory/curation/store";
 import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenance/types";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
@@ -580,6 +580,10 @@ export interface SeatTickSources extends SeatOrderPorts {
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
   seatContextUsage?: (conversationId: string) => SeatContextUsage | null;
+  /** The newest compaction of the seat's conversation, by the mark that names
+      it (#5055), or NO_COMPACTION; null when its transcript cannot say or is
+      still being read. */
+  seatCompaction?: (conversationId: string) => Promise<string | null>;
   diskPressure?: () => Promise<DiskPressure>;
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
   memoryPressure?: () => MemoryPressure | null;
@@ -872,11 +876,19 @@ export function defaultSeatTickSources(): SeatTickSources {
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
     operatorOrders: project => readOrdersInForce(project),
-    seatCompaction: (conversationId) => {
-      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
-      return generation ? compactionMark(generation.path) : null;
-    },
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
+    seatCompaction: async (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      if (!generation) return null;
+      // A first read of a long transcript spans several steps, and checks if need be.
+      for (let step = 0; step < 32; step++) {
+        const scan = newestCompaction(generation.path, 8 * 1024 * 1024);
+        if (!scan) return null;
+        if (scan.complete) return scan.mark ?? NO_COMPACTION;
+        await yieldToRuntime();
+      }
+      return null;
+    },
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
       const generation = conversation?.generations.at(-1);
@@ -1751,6 +1763,18 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
           label: "The role memory curator could not run because no account was available for this project (no-account).",
         };
         if (shown.includes(seatTickSignalVersion(signal, seat))) acknowledgeCurationNoAccountWarning(warning.project, warning.episode);
+        else found.push(signal);
+      }
+      for (const notice of curationTroubleNotices(projectKeys)) {
+        const about = notice.scopes.length ? `the rules of ${notice.scopes.join(", ")}` : "this project's rules";
+        const signal = {
+          // Scopes of one episode can recover in different passes, each its own notice.
+          id: notice.recovered ? `curator-recovered:${notice.episode}:${notice.recovered}` : `curator-failing:${notice.episode}`, episode: notice.episode,
+          ...(notice.recovered ? {} : { actionable: true }),
+          label: redactBounded(notice.recovered ? `The role memory curator works again on ${about}.`
+            : `The role memory curator failed twice in a row on ${about}. Cause: ${notice.cause || "unknown"}. It keeps trying at its ordinary interval; you will hear once when it works again.`, 800),
+        };
+        if (shown.includes(seatTickSignalVersion(signal, seat))) acknowledgeCurationTrouble(projectKeys, notice);
         else found.push(signal);
       }
     } catch { /* An unreadable curation store leaves other wake evidence available. */ }

@@ -10,13 +10,15 @@ import { defaultRoleParameterValue } from "@/lib/roles/parameters";
 import { canonicalProject, projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { canonicalScope, curatorScopeViews, roleMemoryCollection, RoleMemoryRefusal } from "../roleStore";
 import { scopeRole, scopeProject } from "../roleScopes";
-import { legacyDecisionPairs, scopeChars } from "../roleConsolidate";
 import { ROLE_MEMORY_BOUND, type RuleView, type ScopeView } from "../roleTypes";
-import { leftRuleCounts, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts, scopeMembershipRows } from "../roleViewSource";
+import { prepareDecisionWordDates, otherProjectRoleRules, roleScopeReadMetadata, ruleUsageCounts } from "../roleViewSource";
 import { swarmRulesForRole } from "../swarmPack";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { readDecisionEvidence } from "./decisionEvidence";
-import { recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import { readInventory } from "./inventory";
+import type { CurationEvidence } from "./outcome";
+import { recordCurationEvidence, recordDecisionEvidenceRead, type CuratorPass } from "./store";
+import { redactMonitorText } from "@/lib/monitor/redact";
 import { readabilityHint } from "./readability";
 import { waitForStateLock } from "@/lib/state/lockWait";
 
@@ -53,14 +55,52 @@ export function readCuration(pass: CuratorPass, scope: "imports", cursor?: strin
 export function readCuration(pass: CuratorPass, scope: "decisions", cursor?: string, now?: number): Promise<ReturnType<typeof decisionPage>>;
 export function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now?: number, assertCurrent?: () => void, signal?: AbortSignal): ReturnType<typeof readRuleCuration>;
 export async function readCuration(pass: CuratorPass, scope?: string, cursor?: string, now = Date.now(), assertCurrent?: () => void, signal?: AbortSignal) {
-  if (scope === "imports") return { pass: pass.id, candidates: await withViewerOperation("memory.import.curation", () => readImportBatch(pass)) };
+  if (scope === "imports") {
+    const candidates = await withViewerOperation("memory.import.curation", () => readImportBatch(pass));
+    await recordRead(pass, held => held, assertCurrent, signal);
+    return { pass: pass.id, candidates };
+  }
+  await prepareDecisionWordDates();
   if (scope === "decisions") return waitForStateLock("memory.curation-decision-page", () => {
     assertCurrent?.();
     const page = decisionPage(pass, cursor);
     recordDecisionEvidenceRead(pass.id, page.decisions.map(item => item.id));
     return page;
   }, { signal });
-  return withViewerOperation("memory.curation-read", () => readRuleCuration(pass, scope, cursor, now, signal));
+  let answer: Awaited<ReturnType<typeof readRuleCuration>>;
+  try { answer = await withViewerOperation("memory.curation-read", () => readRuleCuration(pass, scope, cursor, now, signal)); }
+  catch (error) {
+    // A refusal answers the caller; anything else means the rules went unread.
+    if (!(error instanceof RoleMemoryRefusal)) noteReadFailure(pass.id, error);
+    throw error;
+  }
+  await recordRead(pass, held => {
+    if ("reviewScopes" in answer) {
+      if (held.assigned) return held;
+      const over = answer.scopes.filter(row => row.chars > row.bound && answer.reviewScopes.includes(row.scope)).map(row => row.scope);
+      return { ...held, assigned: answer.reviewScopes, ...(over.length ? { over } : {}) };
+    }
+    const seen: CurationEvidence = held.rulesRead ? held : { ...held, rulesRead: true };
+    return answer.reviewComplete && held.reviewed?.[answer.scope] !== answer.revision
+      ? { ...seen, reviewed: { ...held.reviewed, [answer.scope]: answer.revision } } : seen;
+  }, assertCurrent, signal);
+  return answer;
+}
+/** The pass's own record that its curator saw the rules. It is written before
+ * the answer leaves, so a pass that worked cannot be settled as unread. */
+async function recordRead(pass: CuratorPass, add: (held: CurationEvidence) => CurationEvidence, assertCurrent?: () => void, signal?: AbortSignal) {
+  await waitForStateLock("memory.curation-read-evidence", () => {
+    assertCurrent?.();
+    recordCurationEvidence(pass.id, held => {
+      const next = add(held.readAt ? held : { ...held, readAt: new Date().toISOString() });
+      return next === held ? null : next;
+    });
+  }, { signal });
+}
+function noteReadFailure(pass: string, error: unknown) {
+  const cause = redactMonitorText(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 200);
+  try { recordCurationEvidence(pass, held => ({ ...held, readFailures: (held.readFailures ?? 0) + 1, readFailure: cause })); }
+  catch { /* The caller already has the read's own error. */ }
 }
 
 async function readRuleCuration(pass: CuratorPass, scope: string | undefined, cursor: string | undefined, now: number, signal?: AbortSignal) {
@@ -74,19 +114,19 @@ async function readRuleCuration(pass: CuratorPass, scope: string | undefined, cu
 }
 
 async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined, cursor: string | undefined, now: number, signal?: AbortSignal) {
+  if (!scope) return readInventory(pass, now, signal);
   const aliases = projectAliasSnapshot();
-  const { scopes, resolvedScope, project } = withProjectAliasSnapshot(aliases, () => {
+  const { resolvedScope, project } = withProjectAliasSnapshot(aliases, () => {
     const scopes = [...new Set(pass.scopes.map(canonicalScope))];
-    const resolvedScope = scope ? canonicalScope(scope) : null;
-    if (resolvedScope && !scopes.includes(resolvedScope)) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
-    return { scopes, resolvedScope, project: canonicalProject(resolvedScope && scopeProject(resolvedScope) || pass.project) };
+    const resolvedScope = canonicalScope(scope);
+    if (!scopes.includes(resolvedScope)) throw new RoleMemoryRefusal("CURATE_SCOPE", "scope does not belong to this pass");
+    return { resolvedScope, project: canonicalProject(scopeProject(resolvedScope) ?? pass.project) };
   });
-  if (resolvedScope) pipelineSelectionSource();
-  const attempts = resolvedScope ? await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal }) : {};
+  pipelineSelectionSource();
+  const attempts = await readHistoryProjection(db => historyAttemptCounts(db, project, now), { collections: ["pipelines", "pipelines_archive"], signal });
   const views = await curatorScopeViews(project, resolvedScope, now, signal);
   signal?.throwIfAborted();
   if (JSON.stringify(projectAliasSnapshot().aliases) !== JSON.stringify(aliases.aliases)) throw new StateSnapshotChangedError();
-  if (!resolvedScope) return withProjectAliasSnapshot(aliases, () => inventory(pass, scopes, views));
 
   const held = roleScopeReadMetadata(resolvedScope, pass.id);
   const rules = views[0]!;
@@ -122,39 +162,6 @@ async function readRuleCurationOnce(pass: CuratorPass, scope: string | undefined
     ? Buffer.from(JSON.stringify({ pass: pass.id, scope: resolvedScope, revision, order, offset: next })).toString("base64url") : null };
 }
 
-function inventory(pass: CuratorPass, scopes: string[], views: ScopeView[]) {
-  const byScope = new Map(views.map(view => [view.scope, view]));
-  const foreign = scopes.filter(scope => !byScope.has(scope));
-  const membership = new Map(scopeMembershipRows(foreign).map(row => [row.scope, row]));
-  const leftCounts = leftRuleCounts(foreign.filter(scope => membership.has(scope) || pass.budgetSweepCandidates?.[scope]?.length));
-  const collection = roleMemoryCollection();
-  const correctionCounts = new Map(views.map(s => [s.scope, s.active.filter(isPendingCorrection).length + s.left.filter(isPendingCorrection).length]));
-  const corrections = (key: string) => correctionCounts.get(key) ?? 0;
-  const ordered = scopes.slice().sort((a, b) => Number(corrections(b) > 0) - Number(corrections(a) > 0));
-  const rows = ordered.map(key => {
-    const held = byScope.get(key);
-    const row = membership.get(key);
-    const active = row?.active.flatMap(id => { const rule = collection?.get(`r:${id}`); return rule?.kind === "rule" ? [rule] : []; }) ?? [];
-    const revision = held?.revision ?? row?.revision ?? 0;
-    const mark = held?.curationCheckpoint ?? row?.curationCheckpoint;
-    const committed = mark?.revision === revision && (mark.pass === pass.id || pass.checkpoint?.[key] === revision);
-    return { scope: key, corrections: corrections(key), revision, chars: held?.chars ?? scopeChars(active), bound: ROLE_MEMORY_BOUND,
-      active: held?.active.length ?? active.length, left: held?.left.length ?? leftCounts.get(key) ?? 0,
-      ...(committed ? { committed: true } : {}) };
-  });
-  const last = (key: string) => (byScope.get(key) ?? membership.get(key))?.curationCheckpoint?.at ?? "";
-  const reviewScopes = rows.filter(row => !row.committed && (row.active || row.corrections || byScope.get(row.scope)?.left.some(rule => rule.reason === "budget")))
-    .sort((a, b) => Number(b.corrections > 0) - Number(a.corrections > 0)
-      || Number(b.chars > b.bound) - Number(a.chars > a.bound) || last(a.scope).localeCompare(last(b.scope)))
-    .slice(0, 4).map(row => row.scope);
-  return { pass: pass.id, reviewScopes, ...(pass.resumedFrom ? { resumedFrom: pass.resumedFrom } : {}),
-    ...(pass.decisionRecoveryCopies?.length ? { decisionRecoveryCopies: pass.decisionRecoveryCopies,
-      decisionRecoveryPairs: legacyDecisionPairs.filter(pair => pass.decisionRecoveryCopies!.includes(pair.copy)) } : {}),
-    ...(pass.budgetSweepCandidates ? { budgetSweep: Object.entries(pass.budgetSweepCandidates).map(([scope, ids]) => ({ scope, candidates: ids.length })) } : {}),
-    ...(roleMemoryEnabled() && pass.decisionEvidence?.length ? { decisions: { scope: "decisions", count: pass.decisionEvidence.length } } : {}),
-    ...(pass.importBatch ? { import: { candidates: pass.importBatch.candidates.length, scope: "imports" } } : {}), scopes: rows };
-}
-
 const staleScope = () => new RoleMemoryRefusal("CURATE_STALE", "scope or cursor changed; read it again");
 function readScopeCursor(cursor: string, pass: string, scope: string, revision: number): { offset: number; order: string } {
   try {
@@ -174,13 +181,13 @@ type ScopePageEntries = {
   reviewEnd: number;
 };
 type ScopePageMemo = ScopePageEntries & {
-  views: WeakRef<ScopeView[]>; scope: string; pass: WeakRef<CuratorPass>; memoryRevision: string | undefined;
+  views: WeakRef<ScopeView[]>; scope: string; pass: string; memoryRevision: string | undefined;
 };
 const pageOwner = globalThis as typeof globalThis & { __llvCuratorScopePage?: ScopePageMemo };
 function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], since: string, departuresSince: string): ScopePageEntries {
   const memoryRevision = roleMemoryCollection()?.signature();
   const cached = pageOwner.__llvCuratorScopePage;
-  if (cached?.views.deref() === views && cached.scope === scope && cached.pass.deref() === pass && cached.memoryRevision === memoryRevision) return cached;
+  if (cached?.views.deref() === views && cached.scope === scope && cached.pass === pass.id && cached.memoryRevision === memoryRevision) return cached;
 
   const rules = views[0]!;
   const candidates = new Set(pass.budgetSweepCandidates?.[scope]);
@@ -214,7 +221,7 @@ function scopePageEntries(pass: CuratorPass, scope: string, views: ScopeView[], 
   // while its frozen scope view is live, with a fixed serialized byte bound.
   delete pageOwner.__llvCuratorScopePage;
   if (Buffer.byteLength(JSON.stringify(value)) <= 8 * 1024 * 1024) {
-    pageOwner.__llvCuratorScopePage = { ...value, views: new WeakRef(views), scope, pass: new WeakRef(pass), memoryRevision };
+    pageOwner.__llvCuratorScopePage = { ...value, views: new WeakRef(views), scope, pass: pass.id, memoryRevision };
   }
   return value;
 }

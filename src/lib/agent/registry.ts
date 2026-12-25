@@ -57,7 +57,8 @@ import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
-import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
+import { admitAutomaticAccountTarget, placedAccountHolds, type SelectionAccount } from "@/lib/accounts/projectSelection";
+import { rowsForTarget } from "@/lib/accounts/selectionCatalog";
 import {
   emptyLaunchProfile,
   DELIVERY_ATTEMPT_LIMIT,
@@ -299,6 +300,10 @@ export interface AgentRegistryEntry {
   /** Names the newest capture of those identities. A capture withdrawn after
       a later one re-captured them leaves them to that later stop. */
   structuredTerminationCaptureId?: string;
+  /** Proof that the whole process tree of this exited root is gone. An empty
+      survivor list only says that nothing is retained: a retirement that never
+      captured a tree writes one too. Read it through structuredTreeExitConfirmed. */
+  structuredTreeExit?: { process: ProcessIdentity; claimEpoch: number };
   claimEpoch: number;
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
@@ -314,6 +319,9 @@ export interface StructuredHostCustody {
   claimOwner: string | null;
   writerClaimEpoch: number | null;
   process: Readonly<ProcessIdentity> | null;
+  /** This stop ended the host through its own runtime, which gives the claim
+      up as the host exits. A row without an owner is then the stop's own doing. */
+  claimMayBeReleased?: boolean;
 }
 
 function hasCompleteProcessIdentity(identity: ProcessIdentity | null): identity is ProcessIdentity & {
@@ -1721,8 +1729,8 @@ function routeEngineTo(route: EngineRoute, accountId: string | null): void {
 }
 
 /** Whether the operator's engine-wide switch still owes this conversation its move. */
-function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryConversation): boolean {
-  const awaited = file.engineRouting[conversation.engine].switchOnMessage;
+function engineSwitchAwaitsMessage(route: EngineRoute, conversation: Pick<RegistryConversation, "stopsSettledThrough">): boolean {
+  const awaited = route.switchOnMessage;
   return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
@@ -2312,13 +2320,15 @@ function migrationEnrollmentAdmission(
   }
   const project = conversationProjectKey(conversation.projectOwnership, source.launchProfile);
   try {
+    const bindings = accountProjectBindings();
     const resolution = admitAutomaticAccountTarget({
       project,
       engine: conversation.engine,
       targetId: intent.targetId,
+      accounts: rowsForTarget(conversation.engine, intent.targetId, bindings),
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings: accountProjectBindings(),
+      bindings,
     });
     return resolution.kind === "available"
       ? { kind: "accepted" }
@@ -2659,7 +2669,7 @@ function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
     && !setupExecAckWithheld(setup, root));
 }
 
-function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+export function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
   return (!missingSetupProcess(setup) || withheldExec)
     && !setup.processes.some(setupProcessMayOwn)
     && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
@@ -3552,6 +3562,27 @@ export function storedPaneAgentRuns(
   if (agent.startIdentity === null) return probe.pidAlive(agent.pid);
   const identity = probe.processIdentity(agent.pid);
   return identity === null ? probe.pidAlive(agent.pid) : identity === agent.startIdentity;
+}
+
+/** Whether a stop captured the process tree of this row's exited root and
+    confirmed all of it gone. The claim epoch voids the proof as soon as anyone
+    claims the row again, including an older release that keeps the field. */
+export function structuredTreeExitConfirmed(
+  entry: Pick<AgentRegistryEntry, "structuredTreeExit" | "hostExitProcess" | "claimEpoch">,
+): boolean {
+  const proof = entry.structuredTreeExit;
+  const exited = entry.hostExitProcess;
+  return Boolean(proof?.process && exited && proof.claimEpoch === entry.claimEpoch
+    && sameRecordedProcessIdentity(proof.process, exited) && sameRecordedProcessIdentity(exited, proof.process));
+}
+
+/** Records that proof for the root a stop just ended. A PID namespace takes
+    every member with it, so the confirmed end of the root's own domain is
+    proof by itself. */
+function confirmStructuredTreeExit(entry: AgentRegistryEntry, root: ProcessIdentity | null, treeConfirmed: boolean): void {
+  const domain = entry.structuredHost?.signalDomain;
+  if (!root || !treeConfirmed && !(domain && sameRecordedProcessIdentity(domain.native, root))) return;
+  entry.structuredTreeExit = { process: { ...(entry.structuredHost?.exitProcess ?? root) }, claimEpoch: entry.claimEpoch };
 }
 
 function normalizeEntry(value: AgentRegistryEntry, policy?: McpGrantPolicy): AgentRegistryEntry {
@@ -9700,6 +9731,8 @@ export class AgentRegistry {
   async beginSpawnRequestAsync(input: SpawnRequest, guard?: () => void, options: {
     /** Absolute monotonic cutoff supplied by a caller with a persisted budget. */
     deadline?: number;
+    /** Pipeline stages replace a refused launch under a fresh attempt key. */
+    failOnWriterRefusal?: boolean;
   } = {}): Promise<SpawnBeginResult> {
     const caller = input.purpose === "resume-successor" ? "resume" : "spawn";
     // One bounded admission slice; the pipeline persists its longer lane deadline.
@@ -9751,8 +9784,27 @@ export class AgentRegistry {
       // so a later claimant or a settled host keeps its custody.
       try {
         if (result.kind === "created" && result.receipt.admissionOwner) {
-          await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
-            this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+          const { launchId, admissionOwner } = result.receipt;
+          if (options.failOnWriterRefusal && error instanceof RegistryWriterBusyError) {
+            // No dispatch is possible before this method returns. A replay,
+            // host setup or new owner that progressed meanwhile wins the CAS.
+            await this.failStructuredSpawnOffLoop(launchId, error.message, {
+              announce: false,
+              recoveryFence: (file, row) => {
+                if (row.transport !== "structured" || row.purpose !== "launch" || row.state !== "starting"
+                  || row.key || row.pane || row.verifiedHost || row.artifactPath || row.hostSetup || row.hostSetupStartedAt
+                  || file.conversations[resolveConversationAlias(file, row.conversationId)]?.generations.length
+                  || row.membershipAdmitted !== result.receipt.membershipAdmitted
+                  || row.queuedPinnedSpawn || !row.admissionOwner
+                  || !sameRecordedProcessIdentity(row.admissionOwner, admissionOwner)) return false;
+                row.admissionOwner = null;
+                return true;
+              },
+            });
+          } else {
+            await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: launchId }, () =>
+              this.releaseSpawnActuation(launchId, admissionOwner));
+          }
         }
       } finally {
         if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
@@ -11235,16 +11287,26 @@ export class AgentRegistry {
     return written.value.result;
   }
 
+  /** A membership writer can outlast even the failure write. Reuse the
+      admission liveness bound before recovering such a parked reservation. */
+  abandonedStageAdmission(receipt: SpawnReceipt): boolean {
+    return receipt.state === "starting" && receipt.membershipAdmitted === false
+      && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
+      && !receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+      && !this.spawnReceiptAdmissionLive(receipt);
+  }
+
   /** Fails an unpublished stage only while no recorded agent can still run.
       The evidence is checked inside the failure transaction, so a new writer,
       generation or transcript arriving before the write retains the launch. */
-  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string): boolean {
+  failNeverStartedStageSpawnNow(launchId: string, conversationId: string, error: string, abandonedAdmission = false): boolean {
     const written = this.deliveryWriteNow({ label: "spawn.fail", operationId: `spawn_message_${launchId}` },
       () => this.failStructuredSpawnInFile(launchId, error, {
         recoveryFence: (file, receipt) => {
           if (receipt.conversationId !== conversationId || receipt.transport !== "structured" || receipt.purpose !== "launch"
             || !["starting", "path-pending"].includes(receipt.state) || receipt.pane || receipt.verifiedHost
-            || (receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
+            || (abandonedAdmission ? !this.abandonedStageAdmission(receipt)
+              : receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) return false;
           const recovery = stagedLaunchRecovery(receipt);
           if (recovery && recovery.phase !== "unpublished") return false;
           // The unpublished envelope predates an independent first-message
@@ -11273,6 +11335,7 @@ export class AgentRegistry {
               || !isFirstMessage(owner) || owner.terminalState !== null || owner.terminalDisposition !== null) return false;
           }
           const conversation = file.conversations[resolveConversationAlias(file, receipt.conversationId)];
+          if (abandonedAdmission && conversation?.generations.length) return false;
           const absent = (pathname: string | null) => {
             if (!pathname) return true;
             try { fs.statSync(pathname); return false; }
@@ -11307,6 +11370,7 @@ export class AgentRegistry {
             if (!entry.structuredHost?.process && !entry.claimOwner
               && entry.status !== "dead" && entry.status !== "unhosted") return false;
           }
+          if (abandonedAdmission) receipt.admissionOwner = null;
           return true;
         },
       }));
@@ -11728,13 +11792,16 @@ export class AgentRegistry {
   /** Clears a structured row after its host was ended. `expected` binds the
       clearing to the process the caller actually terminated: a row that names
       a different live process belongs to a replacement host and is left
-      alone, inside the same mutation that would otherwise clear it (#1199). */
+      alone, inside the same mutation that would otherwise clear it (#1199).
+      `treeConfirmed` is the caller's evidence that the root's whole process
+      tree was captured and is gone; a dead root alone is no such evidence. */
   terminateStructuredHost(
     key: SessionKey,
     expected?: Readonly<ProcessIdentity>,
     confirmedSurvivors: readonly ProcessIdentity[] = [],
     expectedCustody?: StructuredHostCustody | null,
     confirmedScope: AgentScopeIdentity | null = null,
+    treeConfirmed = false,
   ): boolean {
     return this.mutateHostExit(key, (file) => {
       const keyId = sessionKeyId(key);
@@ -11744,7 +11811,9 @@ export class AgentRegistry {
       const current = recordedScopeProcess(entry.structuredHost);
       if (expectedCustody !== undefined) {
         if (!expectedCustody || entry.claimEpoch !== expectedCustody.claimEpoch
-          || entry.claimOwner !== expectedCustody.claimOwner
+          || (entry.claimOwner !== expectedCustody.claimOwner
+            // A successor's claim moves the epoch, so a missing owner is still this host's row.
+            && !(expectedCustody.claimMayBeReleased && entry.claimOwner === null))
           || (entry.structuredHost?.writerClaimEpoch ?? null) !== expectedCustody.writerClaimEpoch
           || ((current === null) !== (expectedCustody.process === null))
           || (current && expectedCustody.process && !sameRecordedProcessIdentity(current, expectedCustody.process))) return false;
@@ -11756,6 +11825,7 @@ export class AgentRegistry {
       if (retained.some(identity => !confirmed.has(`${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`))) return false;
       const domain = entry.structuredHost?.signalDomain;
       if (domain && [domain.monitor, domain.bubblewrap, domain.init, domain.native].some(identity => processIdentityStatus(identity) !== "dead")) return false;
+      confirmStructuredTreeExit(entry, current, treeConfirmed);
       const retiredHost = entry.structuredHost ? { ...entry.structuredHost } : null;
       if (retiredHost && confirmedScope) {
         delete retiredHost.scope;
@@ -11887,6 +11957,7 @@ export class AgentRegistry {
     confirmedSurvivors: readonly ProcessIdentity[],
     source = "unspecified",
     confirmedScope: AgentScopeIdentity | null = null,
+    treeConfirmed = false,
   ): boolean {
     const identityKey = (identity: Readonly<ProcessIdentity>) => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
     const settled = this.mutate((file): ProcessIdentity[] | null => {
@@ -11903,6 +11974,7 @@ export class AgentRegistry {
         entry.structuredHost!.signalDomain = { ...domain, retired: true };
         entry.updatedAt = now();
       }
+      confirmStructuredTreeExit(entry, current, treeConfirmed);
       if (entry.structuredHost && confirmedScope) {
         delete entry.structuredHost.scope;
         if (entry.structuredHost.memory) entry.structuredHost.memory = { ...entry.structuredHost.memory, unit: null };
@@ -12027,6 +12099,7 @@ export class AgentRegistry {
         || (structuredProcess !== null && !staleStructuredWrapper)
         || (entry.claimOwner && !staleStructuredWrapper)
         || (!staleStructuredWrapper && entry.status !== "dead" && entry.status !== "unhosted")) return false;
+      confirmStructuredTreeExit(entry, structuredProcess, false);
       const replacement = {
         ...entry,
         host: null,
@@ -12244,6 +12317,7 @@ export class AgentRegistry {
       if (!claimedHost) return refuse("missing-host");
       entry.claimOwner = requestedOwner;
       entry.claimEpoch += 1;
+      delete entry.structuredTreeExit;
       entry.structuredHost = claimedHost;
       entry.updatedAt = now();
       if (!existing) {
@@ -12279,6 +12353,7 @@ export class AgentRegistry {
       if (entry.claimOwner && entry.claimOwner !== owner) throw new Error("agent session is claimed by another operation");
       entry.claimOwner = owner;
       entry.claimEpoch += 1;
+      delete entry.structuredTreeExit;
       entry.updatedAt = now();
       return clone(entry);
     });
@@ -13101,6 +13176,11 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Every recorded id of one conversation, for authority kept under any of them. */
+  conversationIds(id: string): ViewerConversationId[] {
+    return this.readKeyed(file => conversationIdentities(file, id as ViewerConversationId), { skipColdKeyInitialization: true });
+  }
+
   conversationAuthorityFacts(id: string): ConversationAuthorityFacts | null {
     return withViewerOperation("orchestrator.authority", () => performanceSpans.sync("authority.facts", () => {
       if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.conversationAuthorityFacts(id);
@@ -13449,12 +13529,13 @@ export class AgentRegistry {
       }
       return Object.values(file.conversations).flatMap((row): CarrierSource[] => {
         const latest = row.generations.at(-1);
-        if (row.turn.state !== "busy" || !latest?.accountId || (row.engine !== "claude" && row.engine !== "codex")) return [];
+        if (row.turn.state !== "busy" || !latest || (row.engine !== "claude" && row.engine !== "codex")) return [];
         return [{
           engine: row.engine,
           busy: true,
+          conversationId: row.id,
           path: latest.path,
-          accountId: latest.accountId,
+          accountId: latest.accountId || null,
           ownership: row.projectOwnership,
           launchProfile: latest.launchProfile,
         }];
@@ -13651,6 +13732,7 @@ export class AgentRegistry {
        carried out — outside the pool included — and an unreadable record does
        not veto it, so it reads no bindings at all. */
     const bindings = input.origin === "auto" ? accountProjectBindings() : null;
+    const accounts = bindings ? rowsForTarget(input.engine, input.targetId, bindings) : undefined;
     return withAccountMutationLock(() => this.mutate((file) => {
       const repeated = Object.values(file.migrationIntents).find((intent) =>
         intent.engine === input.engine && intent.requestIds.includes(input.requestId));
@@ -13744,6 +13826,7 @@ export class AgentRegistry {
           project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
           engine: input.engine,
           targetId: input.targetId,
+          accounts,
           model: source.launchProfile.model,
           observations: Object.values(file.quotaObservations[input.engine]),
           bindings,
@@ -13778,11 +13861,12 @@ export class AgentRegistry {
 
   /**
    * What a send does about the account (#1279): this conversation runs on one
-   * account and the engine's routing names another. While its own account is
-   * allowed for the project and has room, the send stays there, with a project
-   * binding or without one. It follows routing in two cases: the account can
-   * no longer serve the work, or the operator switched the whole engine while
-   * the conversation was inactive ({@link EngineRoute.switchOnMessage}).
+   * account and the engine's routing names another. While its own account holds
+   * it ({@link placedAccountHolds}), the send stays there, whatever the
+   * project's list names. It follows routing in two cases: the account no
+   * longer holds the work (hidden, or for Codex full or signed out), or the
+   * operator switched the whole engine while the conversation was inactive
+   * ({@link EngineRoute.switchOnMessage}).
    * Nobody named this conversation and nobody named its project, so the target
    * obeys the automatic rule in both.
    *
@@ -13804,7 +13888,25 @@ export class AgentRegistry {
     options: { launchId?: string | null } = {},
   ): RegistryConversation {
     const bindings = accountProjectBindings();
-    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings));
+    const accounts = this.activeAccountRows(id, bindings);
+    return this.mutate((file) => this.requestConversationMigrationToActiveAccountInFile(file, id, options, bindings, accounts));
+  }
+
+  /** The rows a move onto the engine's routed account is judged with, for a
+      conversation that runs on another one. Read before the writer, and only
+      when something can move the conversation: Claude work stays put unless its
+      account is hidden or the operator switched the engine, so an ordinary send
+      reads no credentials. */
+  private activeAccountRows(id: ViewerConversationId, bindings: ReturnType<typeof accountProjectBindings>): SelectionAccount[] | undefined {
+    const conversation = this.conversation(id);
+    if (conversation?.engine !== "claude" && conversation?.engine !== "codex") return undefined;
+    const route = this.engineRouting(conversation.engine);
+    const targetId = route.activeAccountId;
+    const accountId = conversation.generations.at(-1)?.accountId;
+    if (!accountId || accountId === targetId) return undefined;
+    if (conversation.engine === "claude" && !engineSwitchAwaitsMessage(route, conversation)
+      && placedAccountHolds({ project: null, engine: "claude", accountId, observations: [] })) return undefined;
+    return rowsForTarget(conversation.engine, targetId, bindings);
   }
 
   private requestConversationMigrationToActiveAccountInFile(
@@ -13812,6 +13914,7 @@ export class AgentRegistry {
     id: ViewerConversationId,
     options: { launchId?: string | null },
     bindings: ReturnType<typeof accountProjectBindings>,
+    accounts?: readonly SelectionAccount[],
   ): RegistryConversation {
     const canonicalId = resolveConversationAlias(file, id);
     const conversation = file.conversations[canonicalId];
@@ -13835,25 +13938,29 @@ export class AgentRegistry {
        held continuation on the chosen account. */
     if (file.migrationIntents[conversation.migration?.intentId ?? ""]?.scope === "conversation"
       && migrationTargetWithPendingDelivery(file, conversation)) return clone(conversation);
+    const operatorSwitch = engineSwitchAwaitsMessage(file.engineRouting[conversation.engine], conversation);
     if (admitAutomaticAccountTarget({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       targetId,
+      accounts,
+      operatorSwitch,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
     }).kind !== "available") return clone(conversation);
     /* Past its first message the same holds: the thread was placed by room, in
-       a bound project and in an unbound one, and while that account is still
-       allowed and still has room a send keeps it there. Only the operator's
-       own engine-wide switch, by its record, moves it from there. */
-    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
+       a bound project and in an unbound one, and while that account still
+       holds it a send keeps it there, also when the project's list has dropped
+       the account since: a list decides new launches. Claude work holds
+       without room too. Beyond that only the operator's own engine-wide
+       switch, by its record, moves it. */
+    if (!operatorSwitch && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
       model: source.launchProfile.model,
       observations: Object.values(file.quotaObservations[conversation.engine]),
-      bindings,
     })) return clone(conversation);
     /* A failed-recoverable migration stays parked (#708). Re-arming it from a
        lazy active-account request minted a fresh operation identity on every
@@ -14671,6 +14778,7 @@ export class AgentRegistry {
     assertStructuredTextEnvelope(text);
     const recoveryIntent = admission.recoveryIntent ?? null;
     const bindings = admission.reseatToActiveAccount ? accountProjectBindings() : null;
+    const accounts = bindings ? this.activeAccountRows(conversationId, bindings) : undefined;
     return this.mutate((file) => {
       /* A send that arrives after a stop is not held behind the migration the
          stop ended: the rollback is written first, as it stood when the stop
@@ -14696,7 +14804,7 @@ export class AgentRegistry {
       // A later reservation failure rolls back the executable migration too.
       if (!existing) admission.admissionGuard?.();
       if (admission.reseatToActiveAccount && bindings) {
-        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings);
+        this.requestConversationMigrationToActiveAccountInFile(file, canonicalId, admission.reseatToActiveAccount, bindings, accounts);
       }
       /* The stale terminal failed record stays for audit but releases the
          client message id: the new reservation below owns the key from now on

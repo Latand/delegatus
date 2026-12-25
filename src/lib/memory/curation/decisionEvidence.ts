@@ -12,12 +12,15 @@ import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
 import { loadPrototypeTask } from "@/lib/tasks/store";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { crossProjectRoleScope } from "../roleScopes";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { crossProjectRoleScope, scopeProject } from "../roleScopes";
 import { projectScope, roleMemoryCollection } from "../roleStore";
-import type { DecisionAuthor, DecisionRuleSource } from "../roleTypes";
+import { lessonText, type DecisionAuthor, type DecisionRuleSource, type OperatorQuote } from "../roleTypes";
 
 export const DECISION_BATCH_LIMIT = 50;
 export const LEGATUS_SCOPE = crossProjectRoleScope("legatus");
+/** A scope of the service project, which cannot host a curator itself. */
+export const isLegatusScope = (scope: string) => isLegatusProject(scopeProject(scope) ?? "");
 
 type EvidenceLocation = { reviewId: string; taskId: string | null } | { messageRef: string };
 export type DecisionEvidenceRef = EvidenceLocation & { id: string; project: string; at: string };
@@ -141,6 +144,28 @@ function recentMessages(project: string, after: string, through: string, exclude
       seen.add(key);
       return [evidence];
     }));
+}
+
+/** The operator's message to a seat conversation of `project` that contains
+ * `quote` verbatim (spacing collapsed on both sides), newest first. The calling
+ * seat and the project's former seats are searched; the operator's words are
+ * the server-stamped delivered text, never the caller's claim about them. */
+export function findOperatorQuote(project: string, conversationId: string, quote: string): OperatorQuote | null {
+  const wanted = lessonText(quote);
+  if (!wanted) return null;
+  const conversations = [conversationId, ...previousOrchestratorSeats(project).map(seat => seat.conversationId)];
+  const seen = new Set<string>();
+  let found: OperatorQuote | null = null;
+  for (const recipient of conversations) {
+    if (seen.has(recipient)) continue;
+    seen.add(recipient);
+    for (const owner of agentRegistry().recentTerminalDeliveryOwners(recipient as ViewerConversationId)) {
+      if (!isOperatorMessage(owner) || !lessonText(owner.evidenceText).includes(wanted)) continue;
+      if (found && found.at >= owner.settledAt) continue;
+      found = { text: wanted, messageRef: owner.command.operationId, conversationId: owner.conversationId, at: owner.settledAt };
+    }
+  }
+  return found;
 }
 
 export function selectDecisionEvidence(after: string, through: string, reviewedIds: readonly string[] = []): { refs: DecisionEvidenceRef[]; hasMore: boolean } {

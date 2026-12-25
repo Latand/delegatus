@@ -1,4 +1,5 @@
 import { OPEN_LANE, OVERDUE } from "./seatTickController.fixture";
+import { claudeSignIn } from "@/lib/accounts/claudeSignIn.fixture";
 import { describe, expect, test, fs, path, spawn, SANDBOX, RESTORE, SESSIONS, reconcileSeatTick, runSeatTickCheck, startSeatTick, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, readSeatTickState, writeSeatTickState, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, NOW, MINUTE, pipelineRecord, harness, outstandingWake, childFixture, childRig, ago, agendaOf, idleWakeRig, finishIdleWorker } from "./seatTickController.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 
@@ -31,7 +32,7 @@ describe("seat auto-rotation through production seams", () => {
     const { readBridgeReportLog } = await import("@/lib/bridge/store");
     const { loadTasks } = await import("@/lib/tasks/store");
     const account = createManagedClaudeAccount("Account A");
-    fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+    fs.writeFileSync(path.join(account.home, ".credentials.json"), claudeSignIn(), { mode: 0o600 });
     seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [{ engine: "claude", accountId: account.id, project: PROJECT, createdAt: AT }] });
     const transcript = path.join(account.projectsDir, "fixture", `${crypto.randomUUID()}.jsonl`);
     fs.mkdirSync(path.dirname(transcript), { recursive: true }); fs.writeFileSync(transcript, "");

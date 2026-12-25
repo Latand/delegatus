@@ -1002,11 +1002,11 @@ export async function bindStructuredDeliveryQueue(
   const coolingNativeHosts = new Set<string>();
   const queuelessNativeHosts = new Set<string>();
   const nativeRetries = new Map<string, RetryBackoff>();
-  const seatRecipient = (conversationId: string) => {
+  const seatRecipient = (conversationId: string, operationId?: string) => {
     const snapshot = registry.conversationDeliverySnapshot({ conversationId });
     const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
     return seatRecipientVerdict(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
-      id => lookup.canonicalConversationId(id as ViewerConversationId));
+      id => lookup.canonicalConversationId(id as ViewerConversationId), operationId);
   };
   const authorizeAccountDispatch = (conversationId: string, operationId: string) => {
     const guard = startupRecipientGuards.get(conversationId);
@@ -1066,7 +1066,7 @@ export async function bindStructuredDeliveryQueue(
       || pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
     authorizeDispatch: (conversationId, operationId, origin) => {
-      const verdict = seatRecipient(conversationId);
+      const verdict = seatRecipient(conversationId, operationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
       if (!legatusDispatchAllowed(operationId, origin, conversationId, registry)) throw new StructuredSendRefusedError(LEGATUS_ACCESS_CHANGED);
@@ -1425,11 +1425,11 @@ export async function bindStructuredDeliveryQueue(
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
           throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
       },
-      seatRecipientAsync: async conversationId => {
+      seatRecipientAsync: async (conversationId, operationId) => {
         const snapshot = registry.conversationDeliverySnapshot({ conversationId });
         const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
         return seatRecipientVerdictAsync(conversationIdsResolvingTo(snapshot, lookup.canonicalConversationId(conversationId as ViewerConversationId)),
-          id => lookup.canonicalConversationId(id as ViewerConversationId));
+          id => lookup.canonicalConversationId(id as ViewerConversationId), operationId);
       },
       seatRecipient,
       conversationRetired: conversationId => runtimeSwitchRetirementReason(conversationId, registry),
@@ -1820,9 +1820,9 @@ export async function bindStructuredDeliveryQueue(
             controllerCapture = null;
             capturedRetirement = null;
           },
-          retireRegistryEntry: (key, expected, confirmed, custody, confirmedScope) =>
+          retireRegistryEntry: (key, expected, confirmed, custody, confirmedScope, treeConfirmed) =>
             registry.deliveryWriteOrBusy(stopWrite("registry.controller-stop-settle"),
-              () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope)),
+              () => registry.terminateStructuredHost(key, expected, confirmed, custody, confirmedScope, treeConfirmed)),
         });
         if (!outcome.ok) {
           if (outcome.terminationStarted && outcome.survivors.length > 0) {

@@ -1,4 +1,4 @@
-import { hasRoleOverrides, loadRoleOverrides } from "@/lib/roles/store";
+import { hasRoleOverrides, loadRoleOverrides, loadRoleRegistrySnapshot } from "@/lib/roles/store";
 import type { RoleMappingAuditEntry } from "@/lib/roles/audit";
 import fs from "node:fs";
 import os from "node:os";
@@ -64,7 +64,7 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
 
 test("roles route returns all merged role definitions with scaffold previews and shipped runtimes", async () => {
   const body = await (await getRoles()).json() as Catalog;
-  expect(body.schemaVersion).toBe(6);
+  expect(body.schemaVersion).toBe(7);
   expect(body.roles.map((role) => role.id)).toEqual([
     "orchestrator", "legatus", "reviewer", "verifier", "builder", "architect",
     "cleaner", "prod-auditor", "deployer", "merger", "maintainer", "curator", "issue-reporter", "visual-critic",
@@ -114,13 +114,38 @@ test("PUT refuses Sonnet on the reviewer, the architect and the orchestrator, an
   expect(hasRoleOverrides()).toBe(false);
 });
 
-/* Visual judgement runs on Claude, never Codex: the row keeps its editable Claude runtime. */
-test("PUT refuses a Codex row for the visual critic and saves an edited Claude one", async () => {
-  const refused = await put({ overrides: { "visual-critic": { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } } } });
+test("a machine lock survives reads, guards launches and resets, and can be removed", async () => {
+  const { resolveSpawnRole } = await import("@/lib/roles/registry");
+  const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
+  const role = "visual-critic";
+  const write = (change: unknown) => put({ overrides: { [role]: change } });
+  const stage = () => resolvePipelineRole({ role: { roleId: role }, engine: "claude" }, "run", pipelineRoleLookup);
+  const config = { engine: "codex", model: "gpt-6.1-sol", effort: "high" } as const;
+  expect((await write({ engineLock: "other" })).status).toBe(400);
+  expect((await write({ engineLock: "codex" })).status).toBe(400);
+  expect((await write({ config, engineLock: "codex" })).status).toBe(200);
+  expect(loadRoleOverrides()).toMatchObject({ schemaVersion: 7, overrides: { [role]: { engineLock: "codex", config } } });
+  const catalog = await (await getRoles()).json() as Catalog;
+  expect(catalog.roles.find(row => row.id === role)).toMatchObject({ engineLock: "codex", config });
+  const { roleRegistryAnswer } = await import("@/lib/roles/mcpMapping");
+  expect(roleRegistryAnswer(loadRoleRegistrySnapshot()).roles).toContainEqual(expect.objectContaining({ id: role, engineLock: "codex" }));
+  expect(resolveSpawnRole({ role })).toMatchObject({ ok: true, value: { config } });
+  const error = "visual-critic runs on codex only";
+  expect(resolveSpawnRole({ role, engine: "claude", model: "opus" })).toEqual({ ok: false, error });
+  expect(stage()).toEqual({ error });
+  const refused = await write({ config: null });
   expect(refused.status).toBe(400);
-  expect((await refused.json() as { error: string }).error).toBe("visual-critic runs on claude only");
+  expect(await refused.json()).toMatchObject({ error });
+  expect((await write({ engineLock: null })).status).toBe(200);
+  expect(loadRoleOverrides().overrides[role]).toEqual({ config });
+  expect(auditLines().at(-1)?.rows).toEqual([{ row: "visual-critic:engineLock", before: "codex", after: null }]);
+  expect(stage().role?.engine).toBe("claude");
+  expect(resolveSpawnRole({ role, engine: "claude" }).ok).toBe(true);
+});
+
+test("a lock covers every variant, including omitted rows", async () => {
+  expect((await put({ overrides: { builder: { engineLock: "codex" } } })).status).toBe(400);
   expect(hasRoleOverrides()).toBe(false);
-  expect((await put({ overrides: { "visual-critic": { config: { engine: "claude", model: "fable", effort: "max" } } } })).status).toBe(200);
 });
 
 test("PUT admits Sonnet 5.5 on the verifier and the size=trivial reviewer", async () => {

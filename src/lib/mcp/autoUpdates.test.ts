@@ -156,6 +156,7 @@ function serviceDeps(dir: string): ServiceDeps {
     describe: async (_repo, revision) => ({ version: "", sha: revision, short: revision.slice(0, 7), date: "" }),
     createRunner: () => { throw new Error("no runner in managed mode"); },
     requestRestart: () => { throw new Error("no restart in this fixture"); },
+    stateCopies: { due: () => false, take: async () => {} },
     processAlive: () => true,
     processIdentity: () => null,
     hostHealth: async () => {

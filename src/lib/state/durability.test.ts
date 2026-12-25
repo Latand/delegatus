@@ -21,18 +21,31 @@ import {
   checkDatabaseAtActivation,
   checkStateDatabasesAtActivation,
   checkpointHotStateRollbackMirrorsInWorker,
+  databasesWithoutFreshCopy,
+  DeploymentCopyRefusal,
+  ensureDeploymentCopiesInWorker,
+  ensureFreshCopies,
+  FRESH_COPY_MAX_AGE_MS,
+  freshCopyFailure,
+  LARGE_STORES,
+  listBackups,
   pruneBackups,
   raiseStorageIncidentCard,
   readStorageIncidents,
+  reportBackupIntervalMode,
   runBackupPass,
   runBackupPassInWorker,
   removeDeadStateFiles,
+  startStateDurability,
+  STORAGE_INCIDENTS_FILE,
   storageIncidentTaskText,
   stateDatabases,
   sweepStaleTempFiles,
+  type BackupIntervalMode,
   type StateDatabase,
   type StorageIncident,
 } from "./durability";
+import { BACKUP_SETTINGS_FILE, OFFSITE_COPY_CLOCK_SKEW_MS, OFFSITE_COPY_MAX_AGE_MS, readLargeStoreBackupInterval } from "./backupInterval";
 import { readJsonCache, writeJsonDurably } from "./durableJson";
 import { HOT_STATE_RELEASE_REVISION_ENV, publishHotStateAuthority } from "./hotStateAuthority";
 import { legacyRollbackMirrorBudget } from "./checkpointRollbackMirrors";
@@ -181,14 +194,14 @@ test("a corrupted state database is restored from the newest good backup and rai
   const first = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:00:00Z") });
   expect(first.state).toBe("taken");
   seedTasks(directory, ["older", "newer"]);
-  const second = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T11:00:00Z") });
+  const second = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T16:00:00Z") });
   expect(second.state).toBe("taken");
   seedTasks(directory, ["older", "newer", "lost"]);
   checkpoint(database.filename);
   /* The newest backup is itself damaged: the fallback skips it. */
   if (second.state !== "taken") throw new Error("unreachable");
   overwrite(second.file, 0, Buffer.alloc(100, 0x41));
-  const third = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T12:00:00Z") });
+  const third = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T22:00:00Z") });
   expect(third.state).toBe("taken");
   if (third.state !== "taken") throw new Error("unreachable");
   overwrite(third.file, 0, Buffer.alloc(100, 0x41));
@@ -196,7 +209,7 @@ test("a corrupted state database is restored from the newest good backup and rai
   const size = fs.statSync(database.filename).size;
   overwrite(database.filename, 4096, Buffer.alloc(Math.min(8192, size - 4096), 0xff));
 
-  const incidents = checkStateDatabasesAtActivation(directory, { now: new Date("2026-09-19T12:30:00Z") });
+  const incidents = checkStateDatabasesAtActivation(directory, { now: new Date("2026-09-19T22:30:00Z") });
 
   expect(incidents).toHaveLength(1);
   const [incident] = incidents;
@@ -213,7 +226,7 @@ test("a corrupted state database is restored from the newest good backup and rai
   /* The store serves the backup's rows. */
   expect(readTaskIds(directory)).toEqual(["older"]);
   /* The incident is durable, for the files route in another process. */
-  expect(readStorageIncidents(directory, { now: new Date("2026-09-19T12:31:00Z") })).toEqual([incident!]);
+  expect(readStorageIncidents(directory, { now: new Date("2026-09-19T22:31:00Z") })).toEqual([incident!]);
 });
 
 test("a database whose header is not SQLite and has no readable backup starts fresh and serves an empty store", () => {
@@ -308,6 +321,7 @@ test("agent registry schema repair rechecks with its activation pragma", () => {
 
 test("a backup is skipped when nothing changed or it is not due, and taken after a change", () => {
   const directory = sandbox();
+  writeSettings(directory, { offsiteCopyMarker: null });
   const database = stateDatabase(directory);
   const backups = backupDirectory(directory);
   expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:00:00Z") }).state).toBe("absent");
@@ -321,15 +335,591 @@ test("a backup is skipped when nothing changed or it is not due, and taken after
 
   /* Twenty minutes after the last copy the database is not due, changed or not. */
   expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision }).state).toBe("not-due");
-  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T11:00:00Z"), lastRevision: taken.revision }).state).toBe("unchanged");
+  expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T16:00:00Z"), lastRevision: taken.revision }).state).toBe("unchanged");
   seedTasks(directory, ["a", "b"]);
   const revisions = new Map([["state.sqlite", taken.revision]]);
   expect(backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:20:00Z"), lastRevision: taken.revision }).state).toBe("not-due");
   expect(backupsDue(directory, revisions, new Date("2026-09-19T10:20:00Z"))).toEqual([]);
-  expect(backupsDue(directory, revisions, new Date("2026-09-19T11:00:00Z"))).toEqual(["state.sqlite"]);
-  const next = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T11:00:00Z"), lastRevision: taken.revision });
+  /* An hour is too soon at the configured interval; six hours are due. */
+  expect(backupsDue(directory, revisions, new Date("2026-09-19T11:00:00Z"))).toEqual([]);
+  expect(backupsDue(directory, revisions, new Date("2026-09-19T15:59:59Z"))).toEqual([]);
+  expect(backupsDue(directory, revisions, new Date("2026-09-19T16:00:00Z"))).toEqual(["state.sqlite"]);
+  const next = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T16:00:00Z"), lastRevision: taken.revision });
   expect(next.state).toBe("taken");
   expect(fs.readdirSync(backups).filter((name) => name.endsWith(".sqlite"))).toHaveLength(2);
+});
+
+/** A small database under the name of a large store: these cases are about
+    when a copy is taken, never about what is in it. */
+function touchStore(directory: string, name: string): void {
+  const db = new Database(path.join(directory, name), { create: true });
+  try {
+    const revision = name === "state.sqlite" ? "state_collections(revision INTEGER)" : "registry_meta(key TEXT PRIMARY KEY, value TEXT)";
+    db.exec(`PRAGMA synchronous = OFF; CREATE TABLE IF NOT EXISTS ${revision}`);
+    if (name === "state.sqlite") db.exec("INSERT INTO state_collections VALUES (1)");
+    else db.exec("INSERT INTO registry_meta VALUES ('revision', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1");
+  } finally { db.close(); }
+}
+
+function touchLargeStores(directory: string): void {
+  for (const name of LARGE_STORES) touchStore(directory, name);
+}
+
+function writeInterval(directory: string, contents: string): void {
+  fs.writeFileSync(path.join(directory, BACKUP_SETTINGS_FILE), contents);
+}
+
+function writeSettings(directory: string, settings: Record<string, unknown>): void {
+  writeInterval(directory, JSON.stringify(settings));
+}
+
+/** What the outside job does as its last successful step, at a chosen time. */
+function touchMarker(marker: string, at: Date): void {
+  fs.writeFileSync(marker, "");
+  fs.utimesSync(marker, at, at);
+}
+
+const modeIncidents = (directory: string) => readStorageIncidents(directory, { now: new Date("2026-09-19T00:00:00Z") })
+  .filter((incident) => incident.kind === "backup-interval-mode");
+
+function copies(directory: string, name: string): string[] {
+  return listBackups(backupDirectory(directory), name).map((copy) => new Date(copy.at).toISOString()).reverse();
+}
+
+test("both large stores are copied every six hours, and the receipts store stays on its day", () => {
+  const directory = sandbox();
+  writeSettings(directory, { offsiteCopyMarker: null });
+  touchLargeStores(directory);
+  const receipts = new Database(path.join(directory, "mcp-receipts.sqlite"), { create: true });
+  receipts.exec("CREATE TABLE fixture(id)");
+  receipts.close();
+  const start = Date.parse("2026-09-19T00:00:00Z");
+  const revisions = new Map<string, string>();
+  /* The Viewer's clock over two days, asked every half hour. */
+  for (let elapsed = 0; elapsed <= 48 * HOUR; elapsed += HOUR / 2) {
+    const now = new Date(start + elapsed);
+    const due = backupsDue(directory, revisions, now);
+    expect(due.filter((name) => LARGE_STORES.includes(name))).toEqual(elapsed % (6 * HOUR) === 0 ? [...LARGE_STORES] : []);
+    if (due.includes("mcp-receipts.sqlite")) expect(elapsed % (24 * HOUR)).toBe(0);
+    if (!due.length) continue;
+    runBackupPass(directory, revisions, { now });
+    touchLargeStores(directory);
+  }
+  expect(stateDatabases(directory).find((database) => database.name === "mcp-receipts.sqlite")?.backup)
+    .toEqual({ intervalMs: 24 * HOUR, retention: { kind: "newest", count: 3 } });
+});
+
+test("an interval raised and lowered between two passes decides the next one", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const revisions = new Map<string, string>();
+  const at = (hours: number) => new Date(Date.parse("2026-09-19T00:00:00Z") + hours * HOUR);
+  const dueAt = (hours: number) => backupsDue(directory, revisions, at(hours));
+  runBackupPass(directory, revisions, { now: at(0) });
+  touchLargeStores(directory);
+
+  writeInterval(directory, JSON.stringify({ largeStoreIntervalHours: 1, offsiteCopyMarker: null }));
+  expect(dueAt(0.9)).toEqual([]);
+  expect(dueAt(1)).toEqual([...LARGE_STORES]);
+  runBackupPass(directory, revisions, { now: at(1) });
+  expect(copies(directory, "state.sqlite")).toEqual([at(0).toISOString(), at(1).toISOString()]);
+  touchLargeStores(directory);
+
+  writeInterval(directory, JSON.stringify({ largeStoreIntervalHours: 12, offsiteCopyMarker: null }));
+  expect(dueAt(7)).toEqual([]);
+  expect(dueAt(13)).toEqual([...LARGE_STORES]);
+
+  /* Without the key the default applies again. */
+  writeSettings(directory, { offsiteCopyMarker: null });
+  expect(dueAt(6.9)).toEqual([]);
+  expect(dueAt(7)).toEqual([...LARGE_STORES]);
+  /* Without the file nothing proves an outside copy either: hourly. */
+  fs.rmSync(path.join(directory, BACKUP_SETTINGS_FILE));
+  expect(dueAt(1.9)).toEqual([]);
+  expect(dueAt(2)).toEqual([...LARGE_STORES]);
+  expect(readStorageIncidents(directory, { now: at(7) })).toEqual([]);
+});
+
+test.each([
+  ["zero", '{"largeStoreIntervalHours":0,"offsiteCopyMarker":null}', 6],
+  ["negative", '{"largeStoreIntervalHours":-1,"offsiteCopyMarker":null}', 6],
+  ["far too long", '{"largeStoreIntervalHours":8760,"offsiteCopyMarker":null}', 6],
+  ["beyond a number", '{"largeStoreIntervalHours":1e999,"offsiteCopyMarker":null}', 6],
+  ["below the shortest", '{"largeStoreIntervalHours":0.001,"offsiteCopyMarker":null}', 6],
+  ["text", '{"largeStoreIntervalHours":"1","offsiteCopyMarker":null}', 6],
+  ["null", '{"largeStoreIntervalHours":null,"offsiteCopyMarker":null}', 6],
+  ["broken JSON", '{"largeStoreIntervalHours":', 1],
+  ["a list", "[1]", 1],
+  ["a directory", null, 1],
+  ["a marker that is a number", '{"offsiteCopyMarker":7}', 1],
+  ["a marker with a relative path", '{"offsiteCopyMarker":"last-success"}', 1],
+  ["an empty marker", '{"largeStoreIntervalHours":3,"offsiteCopyMarker":""}', 1],
+] as const)("an unusable setting (%s) never stops the copies and is reported once", async (_label, contents, hours) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  if (contents === null) fs.mkdirSync(path.join(directory, BACKUP_SETTINGS_FILE));
+  else writeInterval(directory, contents);
+  const { intervalMs, problem } = readLargeStoreBackupInterval(directory);
+  expect(intervalMs).toBe(hours * HOUR);
+  expect(problem).toBeString();
+  const now = new Date("2026-09-19T00:00:00Z");
+  const revisions = new Map<string, string>();
+  runBackupPass(directory, revisions, { now });
+  touchLargeStores(directory);
+  expect(backupsDue(directory, revisions, new Date(now.getTime() + hours * HOUR - 1))).toEqual([]);
+  expect(backupsDue(directory, revisions, new Date(now.getTime() + hours * HOUR))).toEqual([...LARGE_STORES]);
+
+  /* The running clock and a restarted one name the problem once between them. */
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (let boot = 0; boot < 2; boot += 1) {
+      let ticks = 0;
+      const ticked = Promise.withResolvers<void>();
+      const clock = startStateDurability({ stateDirectory: directory, incidents: [], tickMs: 1, runPass: async () => {},
+        ownsTraffic: () => { ticks += 1; if (ticks === 4) ticked.resolve(); return true; } });
+      await ticked.promise;
+      clock.stop();
+    }
+  } finally { errors.mockRestore(); }
+  const reported = readStorageIncidents(directory).filter((incident) => incident.kind === "backup-interval-invalid");
+  expect(reported).toHaveLength(1);
+  expect(reported[0]).toMatchObject({ detail: problem, message: expect.stringContaining(BACKUP_SETTINGS_FILE) });
+});
+
+test("the configured interval applies only while the marker proves an outside copy from the last two hours", () => {
+  const directory = sandbox();
+  const now = new Date("2026-09-19T00:00:00Z");
+  const marker = path.join(directory, "last-success");
+  const interval = (hours?: number) => {
+    writeSettings(directory, { ...(hours === undefined ? {} : { largeStoreIntervalHours: hours }), offsiteCopyMarker: marker });
+    const read = readLargeStoreBackupInterval(directory, now);
+    expect(read.problem).toBeNull();
+    return [read.intervalMs / HOUR, read.fallback];
+  };
+  const aged = (ageMs: number) => { touchMarker(marker, new Date(now.getTime() - ageMs)); return interval(); };
+  expect(aged(0)).toEqual([6, false]);
+  expect(aged(OFFSITE_COPY_MAX_AGE_MS)).toEqual([6, false]);
+  expect(aged(OFFSITE_COPY_MAX_AGE_MS + 1)).toEqual([1, true]);
+  expect(aged(30 * 24 * HOUR)).toEqual([1, true]);
+  expect(aged(-OFFSITE_COPY_CLOCK_SKEW_MS)).toEqual([6, false]);
+  expect(aged(-OFFSITE_COPY_CLOCK_SKEW_MS - 1)).toEqual([1, true]);
+
+  /* An interval of an hour or less has nothing to fall back to. */
+  touchMarker(marker, new Date(0));
+  expect(interval(12)).toEqual([1, true]);
+  expect(interval(1)).toEqual([1, false]);
+  expect(interval(0.5)).toEqual([0.5, false]);
+});
+
+test("a marker that proves no age means hourly copies; an explicit null keeps the configured interval", () => {
+  const directory = sandbox();
+  const now = new Date("2026-09-19T00:00:00Z");
+  const marker = path.join(directory, "last-success");
+  const read = () => { const { intervalMs, fallback, reason } = readLargeStoreBackupInterval(directory, now); return [intervalMs / HOUR, fallback, reason]; };
+  /* No settings file, and a file that does not name a marker. */
+  expect(read()).toEqual([1, true, expect.stringContaining("no marker")]);
+  writeSettings(directory, { largeStoreIntervalHours: 6 });
+  expect(read()).toEqual([1, true, expect.stringContaining("no marker")]);
+
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  expect(read()).toEqual([1, true, expect.stringContaining("does not exist")]);
+  fs.mkdirSync(marker);
+  fs.utimesSync(marker, now, now);
+  expect(read()).toEqual([1, true, expect.stringContaining("not a regular file")]);
+  fs.rmdirSync(marker);
+
+  /* Unreadable: a path that runs through a file, and one without permission. */
+  touchMarker(marker, now);
+  writeSettings(directory, { offsiteCopyMarker: path.join(marker, "inside") });
+  expect(read()).toEqual([1, true, expect.stringContaining("could not be read")]);
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    fs.chmodSync(marker, 0);
+    expect(read()).toEqual([1, true, expect.stringContaining("could not be read")]);
+    fs.chmodSync(marker, 0o644);
+  }
+  expect(read()).toEqual([6, false, expect.any(String)]);
+
+  for (const [settings, hours] of [[{ offsiteCopyMarker: null }, 6], [{ largeStoreIntervalHours: 12, offsiteCopyMarker: null }, 12]] as const) {
+    writeSettings(directory, settings);
+    expect(read()).toEqual([hours, false, expect.stringContaining("no outside copy is required")]);
+  }
+});
+
+test("an outside copy that goes stale and recovers moves the running clock both ways, with one incident for each change", async () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const start = Date.parse("2026-09-18T00:00:00Z");
+  const at = (hours: number) => new Date(start + hours * HOUR);
+  touchMarker(marker, at(0));
+
+  let now = at(0), ticks = 0, passes: string[] = [];
+  let waiting: { at: number; resolve: () => void } | null = null;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const clock = () => startStateDurability({
+    stateDirectory: directory, incidents: [], tickMs: 1, now: () => now,
+    ownsTraffic: () => { ticks += 1; if (waiting && ticks >= waiting.at) waiting.resolve(); return true; },
+    runPass: async (state, revisions) => {
+      if ([...runBackupPass(state, revisions, { now }).values()].some((outcome) => outcome.state === "taken")) passes.push(now.toISOString());
+      touchLargeStores(directory);
+    },
+  });
+  /** Several ticks at one moment: a change has to show in the first and never repeat. */
+  const tickAt = async (hours: number) => {
+    now = at(hours); passes = [];
+    const reached = Promise.withResolvers<void>();
+    waiting = { at: ticks + 5, resolve: reached.resolve };
+    await reached.promise;
+    waiting = null;
+    return passes.length;
+  };
+  const modes = () => modeIncidents(directory).map((incident) => [incident.at, incident.detail]);
+  let running = clock();
+  try {
+    expect(await tickAt(0)).toBe(1);
+    expect(modes()).toEqual([]);
+    /* Fresh for two hours, so nothing is due; then the last copy is too old for the hourly rule. */
+    expect(await tickAt(2)).toBe(0);
+    expect(modes()).toEqual([]);
+    expect(await tickAt(2.01)).toBe(1);
+    const stale = [at(2.01).toISOString(), "hourly-fallback"];
+    expect(modes()).toEqual([stale]);
+    expect(await tickAt(3)).toBe(0);
+    expect(await tickAt(3.01)).toBe(1);
+    /* Another reason inside the same mode is no change, and neither is a restart. */
+    fs.rmSync(marker);
+    expect(await tickAt(3.5)).toBe(0);
+    running.stop();
+    running = clock();
+    expect(await tickAt(3.6)).toBe(0);
+    expect(modes()).toEqual([stale]);
+
+    touchMarker(marker, at(4));
+    const recovered = [at(4.5).toISOString(), "configured"];
+    expect(await tickAt(4.5)).toBe(0);
+    expect(modes()).toEqual([stale, recovered]);
+    running.stop();
+    running = clock();
+    touchMarker(marker, at(8));
+    expect(await tickAt(9)).toBe(0);
+    expect(await tickAt(9.01)).toBe(1);
+    expect(modes()).toEqual([stale, recovered]);
+
+    expect(await tickAt(10.02)).toBe(1);
+    expect(modes()).toEqual([stale, recovered, [at(10.02).toISOString(), "hourly-fallback"]]);
+  } finally { running.stop(); errors.mockRestore(); }
+});
+
+test("an outside copy that keeps coming and going leaves earlier incidents on the record", () => {
+  const directory = sandbox();
+  const restored: StorageIncident = { kind: "database-restored", database: "state.sqlite", at: "2026-09-18T00:00:00.000Z", message: "fixture",
+    corruptFiles: [], backup: null, backupAt: null, backupAgeMs: null, detail: null };
+  writeJsonDurably(path.join(directory, STORAGE_INCIDENTS_FILE), { version: 1, incidents: [restored] });
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    let mode: BackupIntervalMode | null = null;
+    for (let change = 0; change < 120; change += 1) {
+      writeSettings(directory, change % 2 ? { offsiteCopyMarker: null } : {});
+      mode = reportBackupIntervalMode(directory, mode, new Date(Date.parse("2026-09-18T01:00:00Z") + change * 60_000));
+    }
+  } finally { errors.mockRestore(); }
+  const recorded = readStorageIncidents(directory, { now: new Date("2026-09-19T00:00:00Z") });
+  expect(recorded[0]).toEqual(restored);
+  expect(recorded.slice(1).map((incident) => incident.detail)).toEqual(Array.from({ length: 10 }, (_, index) => index % 2 ? "configured" : "hourly-fallback"));
+});
+
+test.each(["configured", "hourly-fallback"] as const)("a release switch copies both stores in the %s mode, though the clock takes none", async (mode) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const revisions = new Map<string, string>();
+  const now = new Date();
+  touchMarker(marker, new Date(now.getTime() - (mode === "configured" ? HOUR : 3 * HOUR)));
+  runBackupPass(directory, revisions, { now: new Date(now.getTime() - 1.5 * HOUR) });
+  /* Not due at six hours; due hourly, but unchanged since the last copy. */
+  const regular = runBackupPass(directory, revisions, { now });
+  expect(LARGE_STORES.map((name) => regular.get(name)?.state)).toEqual(mode === "configured" ? ["not-due", "not-due"] : ["unchanged", "unchanged"]);
+  expect(LARGE_STORES.map((name) => copies(directory, name).length)).toEqual([1, 1]);
+
+  /* The self-update asks the service's own dependencies; the container and
+     checkout deployments call the same copy from their own processes. */
+  const { productionDeps } = await import("@/lib/selfUpdate/instance");
+  const { stateCopies } = productionDeps();
+  expect(stateCopies.due()).toBe(true);
+  const direct = ensureFreshCopies(directory, ["state.sqlite"]);
+  expect(direct.get("state.sqlite")?.state).toBe("taken");
+  expect(stateCopies.due()).toBe(true);
+  await stateCopies.take();
+  expect(stateCopies.due()).toBe(false);
+  expect(LARGE_STORES.map((name) => copies(directory, name).length)).toEqual([2, 2]);
+}, 30_000);
+
+test("a copy from the last hour counts before a deployment; older, future and empty ones do not", () => {
+  const directory = sandbox();
+  writeSettings(directory, { offsiteCopyMarker: null });
+  const now = new Date("2026-09-19T12:00:00Z");
+  const missing = () => databasesWithoutFreshCopy(directory, LARGE_STORES, now).map((database) => database.name);
+  /* A store that does not exist has nothing to copy. */
+  expect(missing()).toEqual([]);
+  expect(ensureFreshCopies(directory, LARGE_STORES, { now }).size).toBe(0);
+  touchLargeStores(directory);
+  expect(missing()).toEqual([...LARGE_STORES]);
+
+  const fresh = fakeBackup(backupDirectory(directory), "state.sqlite", new Date(now.getTime() - FRESH_COPY_MAX_AGE_MS), 10);
+  for (const [age, bytes] of [[FRESH_COPY_MAX_AGE_MS + 1, 10], [-1, 10], [1, 0]] as const) {
+    const stale = fakeBackup(backupDirectory(directory), "agent-registry.sqlite", new Date(now.getTime() - age), bytes);
+    expect(missing()).toEqual(["agent-registry.sqlite"]);
+    fs.rmSync(path.join(backupDirectory(directory), stale));
+  }
+
+  /* An unchanged store copied two hours ago is copied again: the switch wants
+     an hour, whatever the interval and the revision say. */
+  fakeBackup(backupDirectory(directory), "agent-registry.sqlite", new Date(now.getTime() - 2 * HOUR), 10);
+  expect(backupsDue(directory, new Map(), now)).toEqual([]);
+  const outcomes = ensureFreshCopies(directory, LARGE_STORES, { now });
+  expect([...outcomes].map(([name, outcome]) => [name, outcome.state])).toEqual([["agent-registry.sqlite", "taken"]]);
+  expect(freshCopyFailure(outcomes)).toBeNull();
+  expect(missing()).toEqual([]);
+  expect(listBackups(backupDirectory(directory), "state.sqlite").map((copy) => copy.name)).toEqual([fresh]);
+  /* The regular clock counts from that copy. */
+  touchLargeStores(directory);
+  expect(backupsDue(directory, new Map(), new Date(now.getTime() + 5 * HOUR))).toEqual(["state.sqlite"]);
+});
+
+test("a copy before a deployment applies the retention and keeps two generations", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  for (const name of LARGE_STORES) for (let hours = 2; hours <= 12; hours += 2) fakeBackup(backupDirectory(directory), name, new Date(now.getTime() - hours * HOUR), 10);
+  ensureFreshCopies(directory, LARGE_STORES, { now, budgetBytes: 1 });
+  for (const name of LARGE_STORES) expect(copies(directory, name)).toEqual(["2026-09-19T10:00:00.000Z", now.toISOString()]);
+});
+
+test("attempts whose second store is refused never pile up copies of the first", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const start = Date.parse("2026-09-19T12:00:00Z");
+  for (const name of LARGE_STORES) for (const hours of [6, 12]) fakeBackup(backups, name, new Date(start - hours * HOUR), 5000);
+  const registry = copies(directory, "agent-registry.sqlite");
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const now = new Date(start + attempt * 61 * 60_000);
+    let asked = 0;
+    const outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, budgetBytes: 1, freeBytes: () => (asked++ === 0 ? 1e12 : 1) });
+    expect([...outcomes].map(([name, outcome]) => [name, outcome.state])).toEqual([["state.sqlite", "taken"], ["agent-registry.sqlite", "skipped-low-space"]]);
+    expect(copies(directory, "state.sqlite")).toHaveLength(2);
+    expect(copies(directory, "state.sqlite").at(-1)).toBe(now.toISOString());
+    expect(copies(directory, "agent-registry.sqlite")).toEqual(registry);
+  }
+});
+
+test.each([["state.sqlite", [6, 12, 18]], ["agent-registry.sqlite", [6, 12]]] as const)("the room a superseded copy of state.sqlite holds is freed before %s is copied", (last, ages) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const size = (name: string) => fs.statSync(path.join(directory, name)).size;
+  for (const hours of ages) fakeBackup(backups, "state.sqlite", new Date(now.getTime() - hours * HOUR), size("state.sqlite"));
+  for (const hours of [6, 12]) fakeBackup(backups, "agent-registry.sqlite", new Date(now.getTime() - hours * HOUR), size("agent-registry.sqlite"));
+  const used = () => LARGE_STORES.flatMap((name) => listBackups(backups, name)).reduce((sum, copy) => sum + copy.bytes, 0);
+  const names = LARGE_STORES.slice(0, LARGE_STORES.indexOf(last) + 1);
+  /* A byte short for the last copy unless the superseded one goes first: it is
+     there from the start, or this pass's own copy of state.sqlite makes it. */
+  const capacity = used() + 2 * size(last) - 1 + (last === "state.sqlite" ? 0 : size("state.sqlite"));
+  const outcomes = ensureFreshCopies(directory, names, { now, budgetBytes: 1, freeBytes: () => capacity - used() });
+  expect([...outcomes].map(([name, outcome]) => [name, outcome.state])).toEqual(names.map((name) => [name, "taken"]));
+  for (const name of names) expect(copies(directory, name)).toHaveLength(2);
+});
+
+test("a copy that cannot be made ends the pass with its reason", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const low = ensureFreshCopies(directory, LARGE_STORES, { now, freeBytes: () => 1 });
+  expect([...low.keys()]).toEqual(["state.sqlite"]);
+  expect(freshCopyFailure(low)).toContain("free");
+  expect(copies(directory, "agent-registry.sqlite")).toEqual([]);
+
+  fs.writeFileSync(path.join(directory, "state.sqlite"), Buffer.alloc(8192));
+  const damaged = ensureFreshCopies(directory, LARGE_STORES, { now });
+  expect([...damaged].map(([name, outcome]) => [name, outcome.state])).toEqual([["state.sqlite", "failed"]]);
+  expect(freshCopyFailure(damaged)).toContain("the copy of state.sqlite failed");
+  expect(readStorageIncidents(directory, { now }).map((incident) => incident.kind).sort()).toEqual(["backup-failed", "backup-skipped-low-space"]);
+});
+
+test("a deployment gets its copies from the worker, and a refusal when they cannot be made", async () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const launch = { executable: process.execPath, workerPath: path.join(import.meta.dir, "../stateBackup.worker.ts") };
+  await ensureDeploymentCopiesInWorker(directory, { launch });
+  const taken = LARGE_STORES.map((name) => copies(directory, name));
+  expect(taken.map((list) => list.length)).toEqual([1, 1]);
+  /* With both present no worker starts, so an unusable one changes nothing. */
+  await ensureDeploymentCopiesInWorker(directory, { launch: { ...launch, workerPath: path.join(directory, "absent.ts") } });
+  expect(LARGE_STORES.map((name) => copies(directory, name))).toEqual(taken);
+
+  fs.rmSync(backupDirectory(directory), { recursive: true });
+  fs.writeFileSync(path.join(directory, "agent-registry.sqlite"), Buffer.alloc(8192));
+  const refused = await ensureDeploymentCopiesInWorker(directory, { launch }).then(() => null, (error: unknown) => error);
+  expect(refused).toBeInstanceOf(DeploymentCopyRefusal);
+  expect((refused as Error).message).toContain("agent-registry.sqlite");
+  await expect(ensureDeploymentCopiesInWorker(directory, { launch: { ...launch, workerPath: path.join(directory, "absent.ts") } })).rejects.toThrow(DeploymentCopyRefusal);
+}, 30_000);
+
+/* The clock moved back past existing copies: stamps from before the step prove
+   no age, and a new copy sorts below them until they are restamped. */
+
+test.each(["configured", "hourly-fallback"] as const)("copies dated ahead of the clock never push out the copy before a deployment (%s mode)", (mode) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  touchMarker(marker, new Date(now.getTime() + (mode === "configured" ? 0 : 3 * HOUR)));
+  expect(readLargeStoreBackupInterval(directory, now).fallback).toBe(mode === "hourly-fallback");
+  /* The copy dated five minutes ago is older than those ahead of it, so it is no fresh one. */
+  for (const name of LARGE_STORES) for (const [hours, bytes] of [[2, 22], [1, 11], [-1 / 12, 5]] as const) {
+    fakeBackup(backups, name, new Date(now.getTime() + hours * HOUR), bytes);
+  }
+  expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now).map((database) => database.name)).toEqual([...LARGE_STORES]);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  let outcomes;
+  try { outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, budgetBytes: 1 }); } finally { errors.mockRestore(); }
+  expect(freshCopyFailure(outcomes)).toBeNull();
+  expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now)).toEqual([]);
+  for (const name of LARGE_STORES) {
+    const outcome = outcomes.get(name);
+    if (outcome?.state !== "taken") throw new Error(`${name}: ${outcome?.state}`);
+    /* The new copy first, then the last one made before the step. */
+    expect(listBackups(backups, name).map(({ file, at, bytes }) => [file, now.getTime() - at, bytes]))
+      .toEqual([[outcome.file, 0, outcome.bytes], [expect.any(String), 1, 22]]);
+  }
+});
+
+test("copies dated ahead keep their order, their contents and the names already taken", () => {
+  const directory = sandbox();
+  seedTasks(directory, ["a"]);
+  const backups = backupDirectory(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  for (const [offset, bytes] of [[3 * HOUR, 33], [2 * HOUR, 22], [HOUR, 11], [-1, 5], [-HOUR, 6]] as const) {
+    fakeBackup(backups, "state.sqlite", new Date(now.getTime() + offset), bytes);
+  }
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try { expect(backupDatabase(stateDatabase(directory), { backupDirectory: backups, now }).state).toBe("taken"); } finally { errors.mockRestore(); }
+  expect(listBackups(backups, "state.sqlite").slice(1).map(({ at, bytes }) => [now.getTime() - at, bytes]))
+    .toEqual([[1, 5], [2, 33], [3, 22], [4, 11], [HOUR, 6]]);
+});
+
+test("a copy that is gone when the pass ends refuses the switch", async () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  let asked = 0;
+  /* The room is asked for before each copy: the first one is gone by the second. */
+  const outcomes = ensureFreshCopies(directory, LARGE_STORES, { now, freeBytes: (backups) => {
+    if (asked++ === 1) for (const copy of listBackups(backups, "state.sqlite")) fs.rmSync(copy.file);
+    return 1e12;
+  } });
+  expect(asked).toBe(2);
+  expect(LARGE_STORES.map((name) => outcomes.get(name)?.state)).toEqual(["failed", "taken"]);
+  expect(freshCopyFailure(outcomes)).toContain("the copy of state.sqlite failed");
+  expect(readStorageIncidents(directory, { now }).map((incident) => [incident.kind, incident.database])).toEqual([["backup-failed", "state.sqlite"]]);
+
+  /* A worker that names no failure proves nothing: the caller looks for itself. */
+  const workerPath = path.join(directory, "silent.ts");
+  fs.writeFileSync(workerPath, 'process.stdout.write(JSON.stringify({ outcomes: [] }) + "\\n");');
+  const refused = await ensureDeploymentCopiesInWorker(directory, { launch: { executable: process.execPath, workerPath } })
+    .then(() => null, (error: unknown) => error);
+  expect(refused).toBeInstanceOf(DeploymentCopyRefusal);
+  expect((refused as Error).message).toContain("no copy from the last hour");
+}, 30_000);
+
+test.each([
+  /* While the marker is ahead the interval is an hour. Once this clock reaches
+     it, it proves a copy for two hours, then it is stale. In ticks of five minutes. */
+  ["left in the future", 3, false, [0, 12, 24, 61, 73, 85]], ["left in the future", 8, false, [0, 12, 24, 36, 48, 60, 72, 84, 121, 133, 145]],
+  ["kept fresh", 3, true, [0, 72, 144]], ["kept fresh", 8, true, [0, 72, 144]],
+] as const)("after a step back, with the marker %s (%i h), the running clock copies at once and then at the interval in use", async (_label, step, fresh, expected) => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const marker = path.join(directory, "last-success");
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const before = Date.parse("2026-09-18T12:00:00Z");
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  const revisions = new Map<string, string>();
+  for (const hours of [-2, -1, 0]) {
+    runBackupPass(directory, revisions, { now: new Date(before + hours * HOUR), budgetBytes: 1 });
+    touchLargeStores(directory);
+  }
+  touchMarker(marker, new Date(before));
+
+  const start = before - step * HOUR;
+  const last = expected.at(-1)! + 5;
+  const at = (tick: number) => new Date(start + tick * 5 * 60_000);
+  let ticks = 0, tick = 0;
+  const taken: number[] = [];
+  const done = Promise.withResolvers<void>();
+  const running = startStateDurability({
+    stateDirectory: directory, incidents: [], tickMs: 1,
+    now: () => {
+      tick = ticks++;
+      if (fresh) touchMarker(marker, at(tick));
+      return at(tick);
+    },
+    ownsTraffic: () => { if (ticks <= last) return true; done.resolve(); return false; },
+    runPass: async (state, seen) => {
+      const now = at(tick);
+      const outcomes = runBackupPass(state, seen, { now, budgetBytes: 1 });
+      expect(LARGE_STORES.map((name) => outcomes.get(name)?.state)).toEqual(["taken", "taken"]);
+      for (const name of LARGE_STORES) expect(copies(directory, name).at(-1)).toBe(now.toISOString());
+      taken.push(tick);
+      touchLargeStores(directory);
+    },
+  });
+  try { await done.promise; } finally { running.stop(); errors.mockRestore(); }
+  expect(taken).toEqual([...expected]);
+  for (const name of LARGE_STORES) expect(copies(directory, name)).toHaveLength(2);
+}, 30_000);
+
+test("a clock one minute apart from the last copy is no step back", () => {
+  const directory = sandbox();
+  writeSettings(directory, { offsiteCopyMarker: null });
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const newest = (ahead: number) => {
+    fs.rmSync(backupDirectory(directory), { recursive: true, force: true });
+    for (const name of LARGE_STORES) fakeBackup(backupDirectory(directory), name, new Date(now.getTime() + ahead), 10);
+    return backupsDue(directory, new Map(), now);
+  };
+  expect(newest(OFFSITE_COPY_CLOCK_SKEW_MS)).toEqual([]);
+  expect(newest(OFFSITE_COPY_CLOCK_SKEW_MS + 1)).toEqual([...LARGE_STORES]);
+});
+
+test("a marker with a time no date can hold means hourly copies and stops neither the schedule nor a deployment", () => {
+  const directory = sandbox();
+  touchLargeStores(directory);
+  const now = new Date("2026-09-19T12:00:00Z");
+  const marker = path.join(directory, "last-success");
+  touchMarker(marker, now);
+  writeSettings(directory, { offsiteCopyMarker: marker });
+  const statSync = fs.statSync;
+  for (const mtimeMs of [-8.64e15 - 1000, 8.64e15 + 1000]) {
+    /* Few file systems store such a time, so the answer about the marker is made here. */
+    const stat = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, ...rest: []) => {
+      const stats = statSync(file, ...rest);
+      if (file !== marker) return stats;
+      return Object.defineProperties(stats, { mtimeMs: { value: mtimeMs }, mtime: { value: new Date(mtimeMs) } });
+    }) as typeof fs.statSync);
+    try {
+      expect(readLargeStoreBackupInterval(directory, now)).toMatchObject({ intervalMs: HOUR, fallback: true, reason: expect.stringContaining("no usable date") });
+      expect(backupsDue(directory, new Map(), now)).toEqual([...LARGE_STORES]);
+      expect(databasesWithoutFreshCopy(directory, LARGE_STORES, now)).toHaveLength(2);
+    } finally { stat.mockRestore(); }
+  }
 });
 
 test("a backup is skipped with an incident when free space is below twice the database", () => {
@@ -376,6 +966,38 @@ test("retention keeps the newest three, one per four hours for a day and one per
   /* The eight copies of the last day span seven four-hour windows: only 11:00 and 10:00 share one. */
   const windows = kept.slice(0, 8).map((name) => Math.floor((now.getTime() - names.indexOf(name) * HOUR) / (4 * HOUR)));
   expect(new Set(windows).size).toBe(7);
+});
+
+test("over a week at six hours each store keeps at least two generations and no more than hourly copies did", () => {
+  const start = Date.parse("2026-09-13T00:00:00Z");
+  const simulate = (everyHours: number, budgetBytes: number) => {
+    const directory = sandbox();
+    const backups = backupDirectory(directory);
+    const databases = stateDatabases(directory);
+    const kept: number[] = [];
+    for (let hours = 0; hours <= 7 * 24; hours += everyHours) {
+      const now = new Date(start + hours * HOUR);
+      for (const name of LARGE_STORES) fakeBackup(backups, name, now, 100);
+      pruneBackups(backups, databases, { now, budgetBytes });
+      for (const name of LARGE_STORES) {
+        const generations = listBackups(backups, name);
+        expect(generations.length).toBeGreaterThanOrEqual(Math.min(2, hours / everyHours + 1));
+        expect(generations[0]?.at).toBe(now.getTime());
+        kept.push(generations.length);
+      }
+    }
+    return { peak: Math.max(...kept), final: listBackups(backups, "state.sqlite").map((copy) => (start + 7 * 24 * HOUR - copy.at) / HOUR) };
+  };
+  const sixHourly = simulate(6, Number.MAX_SAFE_INTEGER);
+  const hourly = simulate(1, Number.MAX_SAFE_INTEGER).peak;
+  expect(sixHourly.peak).toBeLessThan(hourly);
+  /* Deployments every two hours add copies and still stay under it. */
+  expect(simulate(2, Number.MAX_SAFE_INTEGER).peak).toBeLessThanOrEqual(hourly);
+  /* Twelve hours of single steps, the rest of the day, then one a day. */
+  expect(sixHourly.final.slice(0, 4)).toEqual([0, 6, 12, 18]);
+  expect(Math.max(...sixHourly.final)).toBeGreaterThanOrEqual(72);
+  /* A budget smaller than one generation leaves the two protected ones. */
+  expect(simulate(6, 1)).toEqual({ peak: 2, final: [0, 6] });
 });
 
 test("the size budget evicts the oldest generations first and never the newest two", () => {

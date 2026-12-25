@@ -22,7 +22,7 @@ import { teamMode } from "@/lib/team/sessions";
 import { requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 
 import { LinkError, projectLinkStates, syncPeer } from "./client";
-import { cancelProposal, listProposals, proposalView, startLinkProposal, type ProposalView } from "./linkProposals";
+import { cancelProposal, listProposals, proposalOpen, proposalView, readProposals, startLinkProposal, type LinkProposal, type ProposalView } from "./linkProposals";
 import { answerOwedHere, publishLinkProposalForm } from "./linkProposalSeat";
 import { grantRows, peerRows, standingRefusal } from "./protocol";
 import { proxyAdvice } from "./proxySnippet";
@@ -86,6 +86,28 @@ async function check(project: string) {
     linked: machines(project), proposals: listProposals().map(({ confirmUrl: _confirmUrl, ...row }: ProposalView) => row) };
 }
 
+/** The answer about one proposal whose form is in front of the operator. The
+    confirmation address stays on the form: the operator opens it, no agent does. */
+function proposalAnswer(proposal: LinkProposal) {
+  const { confirmUrl: _confirmUrl, ...view } = proposalView(proposal);
+  const owed = answerOwedHere(proposal.url);
+  const here = owed === "owner" ? " and an owner's answer on the form (this is a team install)"
+    : owed === "operator" ? " and the operator allowing it on the form (this install has no link record for that address)" : "";
+  return { proposal: view,
+    nextStep: `One decision form is in front of the operator. Its link opens the confirmation on the other install; after that press${here}, this install collects the code and links by itself, and you get the outcome as a message. Do not open the link or ask for a code.` };
+}
+
+/** The proposal this conversation filed for the same address and project while
+    it held the seat, as long as it still waits. Reading it starts nothing. */
+function ownProposal(conversationId: string, own: string, input: { address: string; project?: string }): LinkProposal | undefined {
+  let url: string;
+  try { url = new URL(input.address.trim()).origin; } catch { return undefined; }
+  const asked = input.project === undefined ? "" : canonicalProject(knownProjects().find((project) => project.name === input.project)?.key ?? input.project);
+  return readProposals().find((row) => proposalOpen(row) && !!row.reviewId && row.url === url && row.source.kind === "seat"
+    && row.source.conversationId === conversationId && canonicalProject(row.source.project) === own
+    && row.projects.map((project) => project.key).join("|") === asked);
+}
+
 export async function agentLinksPOST(request: NextRequest, source: AgentLinksWorld = production): Promise<NextResponse> {
   const crossOrigin = rejectCrossOrigin(request);
   if (crossOrigin) return crossOrigin;
@@ -104,14 +126,19 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
       if (current.conversationId !== id || !current.project || canonicalProject(current.project) !== own || source.stage(id)
         || memberReach(request) || (!source.root(id) && source.orchestrator(own) !== id)) throw new Refusal("not_permitted", 403);
     };
-    authorize();
+    const respond = (body: object) => NextResponse.json(body, { headers: { "cache-control": "private, no-store" } });
+    try { authorize(); }
+    catch (error) {
+      const earlier = input.action === "propose" && !memberReach(request) ? ownProposal(id, own, input) : undefined;
+      if (!earlier) throw error;
+      return respond(proposalAnswer(earlier));
+    }
     const named = (value: string | undefined) => {
       if (value === undefined) return own;
       const key = canonicalProject(knownProjects().find((project) => project.name === value)?.key ?? value);
       if (key !== own && !source.root(id)) throw new Refusal("not_permitted", 403);
       return key;
     };
-    const respond = (body: object) => NextResponse.json(body, { headers: { "cache-control": "private, no-store" } });
     if (input.action === "check") {
       const body = await check(own);
       authorize();
@@ -149,13 +176,7 @@ export async function agentLinksPOST(request: NextRequest, source: AgentLinksWor
         throw new Refusal("form_refused", 503);
       }
     }
-    // The confirmation address stays on the form: the operator opens it, no agent does.
-    const { confirmUrl: _confirmUrl, ...view } = proposalView({ ...proposal, reviewId });
-    const owed = answerOwedHere(proposal.url);
-    const here = owed === "owner" ? " and an owner's answer on the form (this is a team install)"
-      : owed === "operator" ? " and the operator allowing it on the form (this install has no link record for that address)" : "";
-    return respond({ proposal: view,
-      nextStep: `One decision form is in front of the operator. Its link opens the confirmation on the other install; after that press${here}, this install collects the code and links by itself, and you get the outcome as a message. Do not open the link or ask for a code.` });
+    return respond(proposalAnswer({ ...proposal, reviewId }));
   } catch (error) {
     if (error instanceof PrototypeError && error.status === 403) error = new Refusal("not_permitted", 403);
     const code = error instanceof Refusal || error instanceof LinkError ? error.code : "links_unavailable";

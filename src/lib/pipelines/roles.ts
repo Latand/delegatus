@@ -4,6 +4,8 @@ import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/store";
 import { codexLaunchTier } from "@/lib/accounts/codexServiceTiers";
 import { effortScale } from "@/lib/agent/efforts";
 import { validateLaunchModel } from "@/lib/agent/models";
+import { equivalentConfig } from "@/lib/roles/equivalents";
+import type { RoleEngine } from "@/lib/roles/types";
 import { isReadOnlyLockedRole, roleEngineRefusal } from "@/lib/roles/locks";
 import { defaultRoleParameterValue } from "@/lib/roles/parameters";
 
@@ -23,7 +25,8 @@ export const PIPELINE_ROLE_IDS: readonly PipelineRoleId[] = [
 ];
 
 export type PipelineRoleDefaults = {
-  engine: "claude" | "codex" | "antigravity";
+  engine: RoleEngine;
+  engineLock?: RoleEngine;
   model: string | null;
   effort: string | null;
   serviceTier?: string;
@@ -95,6 +98,7 @@ export const pipelineRoleLookup: PipelineRoleLookup = (roleId, params, project =
        matching the registry so an omitted override does not silently fall
        back to the base config. */
     ...configForParams(definition, parameters),
+    ...(definition.engineLock ? { engineLock: definition.engineLock } : {}),
     access: definition.capabilities.includes("read-only") ? "read-only" : "read-write",
     promptScaffold: `${storedBody}${fences}`,
     ...(parameterOverflow ? { parameterOverflow } : {}),
@@ -167,13 +171,16 @@ export function resolvePipelineRole(
     return fallback ?? null;
   };
   const engine = stage.engine ?? registered?.engine ?? builder.engine;
-  const engineRefusal = roleEngineRefusal(roleId, engine);
+  const engineRefusal = roleEngineRefusal(roleId, engine, registered?.engineLock);
   if (engineRefusal) return { error: engineRefusal };
   if (stage.preferredServiceTier !== undefined && engine !== "codex") {
     return { error: "preferredServiceTier is Codex only", field: "preferredServiceTier" };
   }
-  const model = value(stage.model, registered?.model ?? builder.model);
-  const effort = value(stage.effort, registered?.effort ?? builder.effort);
+  const target = roleId === "visual-critic" && registered?.model && registered.effort
+    ? equivalentConfig({ engine: registered.engine, model: registered.model, effort: registered.effort }, engine)
+    : registered;
+  const model = value(stage.model, target?.model ?? builder.model);
+  const effort = value(stage.effort, target?.effort ?? builder.effort);
   const row = registered ?? builder;
   const tier = codexLaunchTier({ engine, model, fast: undefined, serviceTier: stage.serviceTier,
     roleDefault: stage.preferredServiceTier ?? row.serviceTier,

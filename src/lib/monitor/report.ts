@@ -272,6 +272,26 @@ export function seatTickPromptPreview(monitorPrompt: string, limit = SEAT_TICK_P
   return `${monitorPrompt.slice(0, limit).trimEnd()}… [preview, ${monitorPrompt.length} chars; seat_tick_settings returns the full note]`;
 }
 
+/** How much of the note a wake after a compaction carries, in UTF-8 bytes. */
+const SEAT_TICK_RECOVERY_NOTE_BYTES = 10_000;
+
+/**
+ * What the first wake after a compaction of the seat's conversation carries
+ * (#5055): where the seat reads its mandate back, and the standing note, whole
+ * up to a bound of its own. It stands beside the wake's ordinary length bound,
+ * so neither the agenda nor the reports are cut to make room for it.
+ */
+export function seatTickCompactionSection(monitorPrompt: string | null | undefined): string {
+  const bytes = Buffer.from(monitorPrompt ?? "", "utf8");
+  const limit = bytes.length <= SEAT_TICK_RECOVERY_NOTE_BYTES ? Infinity
+    : bytes.subarray(0, SEAT_TICK_RECOVERY_NOTE_BYTES).toString("utf8").replace(/\uFFFD+$/, "").length;
+  return [
+    "Your conversation was compacted since your last wake. If your mandate is not in view, read it before you act: get_orchestrator with full:true returns it as seat.mandate.",
+    ...(monitorPrompt ? [...seatTickPromptSection(monitorPrompt, false, limit),
+      ...(limit === Infinity ? [] : ["Read the rest of the note now: seat_tick_settings with verbose:true."])] : []),
+  ].join("\n");
+}
+
 type WakeWorkers = { limit: number; source: string; machine: number; running: number };
 function workerSection(workers: WakeWorkers | undefined): string[] {
   return workers ? ["", `Worker limit here: ${workers.limit} (${workers.source === "project" ? `this project's own; machine default ${workers.machine}` : "the machine default"}). It replaces any number your mandate or launch text names. Running here now: ${workers.running}.`] : [];
@@ -362,8 +382,11 @@ export function seatTickWakeMessage(input: {
   reportLines?: readonly string[];
   /** The machine's RAM, swap and tmpfs /tmp line; reserved like the worker limit. */
   machine?: string;
+  /** {@link seatTickCompactionSection}; it carries the note, so `monitorPrompt` is absent beside it. */
+  compactionSection?: string;
 }, reservedAgendaItem?: SeatTickItem): string {
-  const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
+  const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : []),
+    ...(input.compactionSection ? ["", input.compactionSection] : [])];
   const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,
@@ -647,8 +670,10 @@ export function seatTickProposalMessage(input: {
   /** The seat's delivered mandate states the contract (#2030); otherwise the
       wake carries its clauses. */
   mandateCarriesContract?: boolean;
+  compactionSection?: string;
 }): string {
-  const added = input.formPage?.lines.length ? ["", ...input.formPage.lines] : [];
+  const added = [...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : []),
+    ...(input.compactionSection ? ["", input.compactionSection] : [])];
   const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = [
     `Seat tick — ${input.project}. No lane is open and no board task is waiting, and the proposal slot is due.`,

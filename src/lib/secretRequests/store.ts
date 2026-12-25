@@ -135,6 +135,9 @@ export interface CreateSecretRequest {
 const sha256 = (data: string) => createHash("sha256").update(data).digest("hex");
 const unsafePurpose = new RegExp(UNSAFE_TEXT.source, "gu");
 
+export const secretRequestId = (conversationId: string, clientRequestId: string) =>
+  "sr_" + sha256(`secret-request-v1:${conversationId}:${clientRequestId}`).slice(0, 32);
+
 export async function createSecretRequest(
   caller: { project: string; requester: SecretRequester }, input: CreateSecretRequest, now = Date.now(),
 ): Promise<SecretRequestRecord> {
@@ -160,7 +163,7 @@ export async function createSecretRequest(
       : { kind: "file", path: destination.path, replace: destination.replace ?? false, trailingNewline: destination.trailingNewline ?? true };
     const taskId = input.taskId ?? requester.stage?.taskId ?? null;
     if (taskId !== null && typeof taskId !== "string") throw new SecretRequestError("secret_request_input");
-    const id = "sr_" + sha256(`secret-request-v1:${requester.conversationId}:${clientRequestId}`).slice(0, 32);
+    const id = secretRequestId(requester.conversationId, clientRequestId);
     const argumentDigest = sha256(JSON.stringify([input.purpose, target, format, minLength ?? null, expiresInMinutes, input.taskId ?? null]));
     const replay = (row: SecretRequestRecord) => {
       if (row.argumentDigest !== argumentDigest) throw new SecretRequestError("idempotency_conflict");

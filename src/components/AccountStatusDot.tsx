@@ -5,13 +5,15 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { Loader2 } from "./icons";
 import { TooltipBubble, type BubblePosition } from "./TooltipBubble";
 
-export type AccountDotTone = "success" | "muted" | "warning" | "danger" | "pending";
+export type AccountDotTone = "success" | "muted" | "warning" | "danger" | "hollow" | "pending";
 
 const DOT_INK: Record<Exclude<AccountDotTone, "pending">, string> = {
   success: "bg-success",
   muted: "bg-muted",
   warning: "bg-warning",
   danger: "bg-danger",
+  /* A ring: the account is out of work until somebody signs it in or shows it. */
+  hollow: "border-2 border-secondary",
 };
 
 /** How near a line may come to the open status before it is hidden whole. */
@@ -112,7 +114,7 @@ function placeBelowName(anchor: HTMLElement | null, bubble: HTMLElement): Bubble
  * carrier of the state; the popover adds the plan, the next-for-unpinned note
  * and the account id when it differs from the label.
  */
-export function AccountStatusDot({ accountId, label, word, tone, plan, note, phone }: {
+export function AccountStatusDot({ accountId, label, word, tone, plan, note, phone, idShown = true }: {
   accountId: string;
   label: string;
   /** The sign-in state in words, shown first in the popover and named by the button. */
@@ -122,6 +124,8 @@ export function AccountStatusDot({ accountId, label, word, tone, plan, note, pho
   /** The next-for-unpinned note, when this account carries it. */
   note: string | null;
   phone: boolean;
+  /** Off where the popover is to say the state alone. */
+  idShown?: boolean;
 }) {
   const anchorRef = useRef<HTMLButtonElement>(null);
   const bubbleId = useId();
@@ -209,7 +213,7 @@ export function AccountStatusDot({ accountId, label, word, tone, plan, note, pho
             <span className="font-semibold text-primary">{capital(word)}</span>
             {plan ? <span className="text-secondary"> · {capital(plan)}</span> : null}
             {note ? <span className="text-secondary"> · {note}</span> : null}
-            {accountId !== label ? <code data-account-id className="block break-all font-mono text-[10.5px] text-secondary">{accountId}</code> : null}
+            {idShown && accountId !== label ? <code data-account-id className="block break-all font-mono text-[10.5px] text-secondary">{accountId}</code> : null}
           </span>
         </TooltipBubble>
       ) : null}

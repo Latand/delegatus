@@ -310,7 +310,7 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 921 files: 650 with asynchronous primitives and
+The recorded census contains 922 files: 651 with asynchronous primitives and
 271 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
@@ -524,6 +524,7 @@ repeated for this inventory correction.
 | `bin/cli.loginService.integration.test.ts` | 18 | owned |
 | `bin/cli.selfUpdate.deadline.integration.test.ts` | 47, 61, 96, 135, 147, 193, 339, 534 | owned |
 | `bin/cli.selfUpdate.terminal.integration.test.ts` | 113, 117, 142, 153, 201, 230, 311, 330, 339, 417, 454, 565, 568, 577, 620, 828, 847, 926, 999, 1037, 1154, 1209 | owned |
+| `bin/cli.selfUpdate.terminalCopies.integration.test.ts` | 53 | owned; the terminal command is awaited, and the launcher it leaves running is recorded for the file's cleanup |
 | `bin/cli.selfUpdate.webRestart.integration.test.ts` | 497 | owned |
 | `bin/doctor.test.ts` | 65, 363, 431 | owned |
 | `bin/forge-app-connect.test.ts` | 104, 115, 121, 128 | owned |
@@ -1419,6 +1420,12 @@ Parameterized Linux, macOS and Windows policy tests check permitted admission an
 Every owned-process check now gives recorded processes the same bounded drain before it reports them: the preload's cgroup check, both portable guardians, the service runner and the worker entry's subreaper verdict (`OWNED_PROCESS_DRAIN_MS` in `src/lib/testing/ownedDrain.ts`, three seconds). Before this, only the cgroup check waited. The remote test runner has no user manager, so its runs use the portable guardians and the worker entry, which judged at the instant the command finished. A process still acting on its teardown signal, or ending because it saw its owner go, then failed clean runs under load. A process still running after the drain is reported and ended as before. A stop, a deadline, a supervisor refusal or a cancelled entry skips the drain. `scripts/owned-runner.portable.test.ts` and `scripts/check-worker-entry.test.ts` each run one grandchild that ends within the drain and one that would run on. The second still fails its run.
 
 The preload's own check of the test process's direct children has the same drain. Bun sends SIGTERM to a timed-out test's children, and when that test is the file's last one the teardown follows at once, so a child already ending was refused as a survivor. Every process a check still finds running is named on its own line, `owned process still running: <pid>: <command>; <origin>`, where the origin is the test or product line that started it or the parent it was seen under. The per-file comparison copies those lines beside the refusal. A guardian that its enclosing runner stops, at the file's deadline or on a cancellation, prints `run stopped; ending its processes:` for whatever the test was still using. The run already fails for its own cause, and the comparison no longer reads that deadline as an ownership refusal. `src/lib/testing/testChildren.test.ts` holds a leaving and a staying child against the timed-out case, and `scripts/owned-runner.portable.test.ts` holds a file that reaches its deadline against one that finishes with a live child. The staying child and the finished file are still refused.
+
+A portable guardian holds the limit declared for its run (`LLV_OWNED_RUN_TIMEOUT_MS`, fifteen minutes when none is declared) plus thirty seconds, less the queue waits its runner recorded. The owned runner enforces the limit itself with exit 124 and marks a command it ended there. The guardian then prints `declared limit of <ms> ms reached` and ends what is left. Before this, a guardian outside a publication kept its own fifteen-minute timer and ended a command that had been given an hour. The preload's guardian gets the limit of the runner that started its test process. A gate service at its limit sends its command SIGTERM and waits up to a second before it closes the admission broker, so the log names the deadline and no failed admission.
+
+The ledger is read while the test process appends to it. A guardian parses up to the last line break and keeps the rest for its next pass. When the tests are over and the last line is still unfinished, it prints `ledger ends with an unfinished line` with the length and the PID if one is readable, exits 1, and writes no cleanup receipt for a recorded check. If only the line break is missing, the identity is whole and its process is ended like any other. A shorter line proves no identity, so nothing is signalled for it. `scripts/test-child-guardian.test.ts` covers a half-written line that is completed and lines that never are.
+
+A pre-push hook that receives SIGTERM, SIGINT or SIGHUP ends the process trees of its running steps, including a queued CPU admission, and then ends by the same signal. `scripts/local-gate.publication.test.ts` stops a hook whose checks wait behind a held slot.
 
 A nested `bun test` needs its own machine test permit. At saturation the broker stops the parent run and lends its permit. The lent permit goes straight to the waiting relative, and a stopped run is resumed before any run that has not started. Earlier the permit returned to the queue, an unrelated file could keep it for its whole run, and the stopped parent's test timers expired meanwhile. A nested run whose launcher is the one waiting keeps the permit for 500 ms at a time, because each handover costs up to two polls in which neither side runs.
 

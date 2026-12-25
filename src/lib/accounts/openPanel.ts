@@ -4,10 +4,10 @@
  * footer's per-engine block answers by opening its panel scrolled to that
  * account. No new menu is introduced — this only steers the existing surface.
  *
- * Desktop: the limits footer is always mounted, so the window event lands
- * synchronously. Mobile: the footer mounts only once the project drawer opens,
- * so the most recent request is also retained briefly and claimed by that
- * late-mounting block on mount.
+ * Desktop: the limits footer is mounted unless the rail is hidden or its system
+ * block is folded; a request brings both back. Mobile: the block mounts with the
+ * accounts screen. So the most recent request is also retained briefly and
+ * claimed by a late-mounting block on mount.
  */
 
 export type AccountPanelEngine = "claude" | "codex" | "copilot" | "antigravity";
@@ -31,8 +31,12 @@ export function requestAccountPanel(engine: AccountPanelEngine, accountId: strin
   }
 }
 
-/** Claim a request dispatched just before this engine's block mounted (mobile
-    drawer). Returns and clears it only while fresh and engine-matched. */
+/** Whether a request is still waiting for a block to answer it. */
+export function accountPanelRequestWaiting(): boolean {
+  return pending !== null && Date.now() - pending.at <= PENDING_TTL_MS;
+}
+
+/** Claim a request, on hearing it or just after this engine's block mounted. Returns and clears it only while fresh and engine-matched. */
 export function consumePendingAccountPanel(engine: AccountPanelEngine): AccountPanelRequest | null {
   if (!pending || pending.engine !== engine) return null;
   if (Date.now() - pending.at > PENDING_TTL_MS) {

@@ -4,11 +4,13 @@ import { dirname, join } from "node:path";
 import { expect, test } from "bun:test";
 import { finalizeCases, installedPackageIdentity, promptCommand, readInstallPrompt, runCases, safeStubCall, startCase, writeReport } from "./newcomer-install.mjs";
 
+const bunInstaller = `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://bun.com/install -o "$installer" && bash "$installer" </dev/null)`;
+
 test("rehearsal consumes the shipped commands for both prompt variants", () => {
   for (const agent of ["claude", "codex"]) {
     const prompt = readInstallPrompt(agent);
-    expect(promptCommand(prompt, "bun add -g delegatus-cli")).toBe("bun add -g delegatus-cli");
-    expect(promptCommand(prompt, "curl -fsSL https://bun.com/install")).toBe("curl -fsSL https://bun.com/install | bash");
+    expect(promptCommand(prompt, "bun add -g delegatus-cli")).toBe("bun add -g delegatus-cli </dev/null");
+    expect(promptCommand(prompt, "(installer=$(mktemp)")).toBe(bunInstaller);
     expect(promptCommand(prompt, `${agent} --version`)).toBe(`${agent} --version`);
     expect(promptCommand(prompt, `${agent} mcp add viewer`)).toContain('-- "$(command -v bun)" "$HOME/.bun/bin/delegatus-mcp"');
     expect(promptCommand(prompt, "mkdir -p ~/.cache/delegatus")).toContain("~/.bun/bin/delegatus --no-open");
@@ -292,7 +294,7 @@ fs.mkdtempSync = () => mkdtempSync(path.join(process.env.TMPDIR, "rehearsal-"));
 child.spawnSync = (file, args, options) => {
   const command = args[1];
   const install = options.env.BUN_INSTALL;
-  if (command.startsWith("curl -fsSL https://bun.com/install")) {
+  if (command === ${JSON.stringify(bunInstaller)}) {
     const bin = path.join(install, "bin");
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(path.join(bin, "bun"), "", { mode: 0o755 });
@@ -300,7 +302,7 @@ child.spawnSync = (file, args, options) => {
     return { status: 0, stdout: "" };
   }
   if (command === "bun --version") return { status: 0, stdout: "1.4.0" };
-  if (command.startsWith("bun add -g ")) {
+  if (command === 'bun add -g "$NEWCOMER_PACKAGE" </dev/null' && options.env.NEWCOMER_PACKAGE === "fixture.tgz") {
     const pkg = path.join(install, "install/global/node_modules/delegatus-cli");
     fs.mkdirSync(pkg, { recursive: true });
     fs.writeFileSync(path.join(pkg, "package.json"), '{"name":"delegatus-cli","version":"2.2.0"}');

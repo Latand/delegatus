@@ -800,6 +800,95 @@ test("a held payload scan expires under the sealed-graph step and adopts without
     }
   }), 24_000);
 
+test.each([["recovers", 4, 35_000], ["parks after its bounded retries", 2, Infinity]] as const)(
+  "a sealed graph scan that several new lanes slow down %s", (outcome, count, scanMs) => withControllerAuditState(async () => {
+    const { h, git, repo, root } = await realWorktreeLane("concurrent-sealed-graph-scans", BUILD_ONLY as never);
+    const { prepareLockedDependencies } = await import("./lockedDependencies");
+    const { recordWorktreeProvenance } = await import("./worktreeProvenance");
+    let supply: (() => Promise<void>) | undefined;
+    const origin = Date.parse("2026-12-15T10:00:00Z");
+    let monotonic = 0;
+    const wall = () => origin + monotonic;
+    const timers = new Set<{ at: number; run: () => void }>();
+    const scans = new Map<string, { at: number; token: string; done: () => void }>();
+    const attempts = new Map<string, number>();
+    try {
+      supply = await seedProvisioningPackage(repo, root, process.env, process.execPath);
+      await git(repo, "add", ".");
+      await git(repo, "commit", "-m", "fixture inputs for concurrent sealed graph scans");
+      await git(repo, "push", "origin", "main");
+      const sha = await git(repo, "rev-parse", "HEAD");
+      delete h.ports.provisionExec;
+      h.ports.now = () => new Date(wall()).toISOString();
+      h.ports.provisionClock = {
+        wallMs: wall, monotonicMs: () => monotonic,
+        arm(delay, run) {
+          const timer = { at: monotonic + delay, run };
+          timers.add(timer);
+          return () => { timers.delete(timer); };
+        },
+      };
+      const lanes: Pipeline[] = [];
+      for (let i = 0; i < count; i++) {
+        const lane = (await createPipelineFromRequest({ task: `Validate the shared graph beside other lanes ${i + 1}`,
+          repoDir: repo, baseRef: sha, publication: "internal", stages: BUILD_ONLY as never }, h.ports)).pipeline!;
+        await git(repo, "worktree", "add", "-b", lane.branch, lane.worktreeDir, sha);
+        expect(recordWorktreeProvenance(lane.worktreeDir, { creator: "pipeline", id: lane.id })).toBe(true);
+        expect(await prepareLockedDependencies(lane.worktreeDir, { repository: repo })).toBe(true);
+        lanes.push(lane);
+      }
+      h.ports.provisionToolchainReply = async (id, type) => {
+        if (type !== "payloadScanComplete") return;
+        const { token } = (await findControllerPipeline(id))!.provisioningJob!;
+        attempts.set(id, (attempts.get(id) ?? 0) + 1);
+        await new Promise<void>(resolve => scans.set(id, { at: monotonic + scanMs, token, done: resolve }));
+      };
+      // Real child work runs with the clock held. Time moves to the next event
+      // only when every unfinished lane is waiting for it.
+      const events = async (): Promise<number[] | null> => {
+        const due: number[] = [];
+        for (const { id } of lanes) {
+          const row = (await findControllerPipeline(id))!;
+          if (row.state !== "provisioning") continue;
+          const slot = row.provisioningJob, scan = scans.get(id);
+          if (slot?.status === "waiting" && slot.retryAt! > wall()) due.push(slot.retryAt! - origin);
+          else if (slot?.status === "running" && scan?.token === slot.token) due.push(Math.min(scan.at, slot.deadlineAt - origin));
+          else return null;
+        }
+        return due;
+      };
+      await driveProvisioning(h.ports, async () => {
+        const due = await events();
+        if (!due) return false;
+        if (!due.length) return true;
+        monotonic = Math.max(monotonic, Math.min(...due));
+        for (const [id, scan] of scans) if (scan.at <= monotonic) { scans.delete(id); scan.done(); }
+        for (const timer of [...timers]) if (timer.at <= monotonic) { timers.delete(timer); timer.run(); }
+        return false;
+      }, 50_000);
+      for (const { id } of lanes) {
+        const row = (await findControllerPipeline(id))!;
+        expect(attempts.get(id)).toBeGreaterThan(1);
+        if (outcome === "recovers") {
+          expect(row.stateDetail).toBeNull();
+          expect(row.state).toBe("running");
+          expect(row.lastProvisioningInterruption).toMatchObject({ step: "validatingSealedGraph", reason: "provision-step-timeout" });
+        } else {
+          expect(row.state).toBe("needs_decision");
+          expect(row.stateDetail).toContain("inspect the last provisioning step and retry-stage");
+          expect(attempts.get(id)).toBeLessThanOrEqual(6);
+        }
+      }
+    } finally {
+      for (const scan of scans.values()) scan.done();
+      await settleProvisioningJobsForTests();
+      await supply?.();
+      await settlePipelineControllerJobs();
+      await settlePipelineStopReadLanes();
+      await removeProvisioningFixture(root);
+    }
+  }), 60_000);
+
 test("the leased worker borrows matching source tools without an install lockfile", () => withControllerAuditState(async () => {
   const { h, git, repo, root } = await realWorktreeLane("matching-private-source", BUILD_ONLY as never);
   try {

@@ -100,6 +100,16 @@ test("a project's row carries no memory cap and no prompt text, and keeps the ma
   expect(row("atlas", "builder")).toEqual({ ...SOL, agentMemoryMaxBytes: 8 * 1024 ** 3 });
 });
 
+test("a role locked to one engine takes no project row on another, and the lock itself stays the machine's", () => {
+  expect(changeProjectRoleMapping("atlas", { builder: { engineLock: "codex" } }, {})).toMatchObject({ state: "invalid", error: expect.stringContaining("engineLock") });
+  changeRoleMapping({ architect: { config: SOL, engineLock: "codex" } }, {});
+  expect(changeProjectRoleMapping("atlas", { architect: { config: OPUS } }, {})).toEqual({ state: "invalid", error: "architect runs on codex only" });
+  expect(changeProjectRoleMapping("atlas", { architect: { config: SOL } }, {}).state).toBe("written");
+  changeRoleMapping({ architect: { engineLock: null } }, {});
+  expect(changeProjectRoleMapping("atlas", { architect: { config: OPUS } }, {}).state).toBe("written");
+  changeRoleMapping({ architect: { config: null } }, {});
+});
+
 test("every write is recorded with its project and author, and a repeat of the same order records nothing", () => {
   changeProjectRoleMapping("atlas", { builder: { config: SOL } }, { writer: SEAT });
   expect(changeProjectRoleMapping("atlas", { builder: { config: SOL } }, { writer: SEAT })).toMatchObject({ state: "written", rows: [] });

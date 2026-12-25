@@ -6976,7 +6976,7 @@ describe("shipped role defaults rendered evidence", () => {
              select (the table), a visible and spoken state on a not-ready engine (the card), and no model name
              cut by the select's arrow. */
           const layout = await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout");
-          expect(layout).toBe(width >= 740 ? "table" : "card");
+          expect(layout).toBe(width >= 740 ? "table" : width >= 550 ? "dense" : "card");
           const geometry = await page.evaluate(() => {
             const ARROW = 24;
             const canvas = document.createElement("canvas").getContext("2d")!;
@@ -7015,8 +7015,7 @@ describe("shipped role defaults rendered evidence", () => {
               expect(row.labelRoom).toBeGreaterThanOrEqual(0);
               expect(row.optionRoom).toBeGreaterThanOrEqual(0);
             }
-            /* The visual critic is locked to Claude: its other segments say so instead. */
-            expect(row.agyLabel).toBe(row.id === "visual-critic" ? translate(locale, "onboarding.agents.engineLocked", { role: translate(locale, "onboarding.agents.role.visualCritic"), engine: "Claude" }) : notReady);
+            expect(row.agyLabel).toBe(notReady);
             expect(row.agyDot).toBe(true);
           }
           expect(pageErrors).toEqual([]);
@@ -7040,7 +7039,7 @@ describe("shipped role defaults rendered evidence", () => {
         try {
           const row = page.locator('[data-mapping-row="builder"]');
           await row.waitFor();
-          expect(await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout")).toBe(width >= 740 ? "table" : "card");
+          expect(await page.locator("[data-agent-mapping]").getAttribute("data-mapping-layout")).toBe(width >= 740 ? "table" : width >= 550 ? "dense" : "card");
           expect(await row.locator("[data-engine-segment=antigravity]").getAttribute("aria-checked")).toBe("true");
           const reading = await row.evaluate((node) => {
             const ARROW = 24;
@@ -27694,6 +27693,194 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
 
+  browserTest("standing note: the seat's own conclusions and the origins at 1440, 768 and 390, en and uk, light and dark", async () => {
+    /* #5047: one line the operator ordered, four the seat decided alone, one
+       with no recorded origin, each written through the production module. */
+    const out = path.join(process.env.LLV_EVIDENCE_DIR || SHOTS, "seat-tick-note-origins");
+    fs.mkdirSync(out, { recursive: true });
+    const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
+    type Stored = ReturnType<typeof defaultSeatTickSettings>;
+    const operator = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+    const seat = { kind: "manager" as const, conversationId: "conversation_seat", project: "atlas", seatEpoch: 7 };
+    const words = {
+      en: { old: "Keep the docs lane on one branch.", ban: "The permission to rent a GPU is used up. Do not rent one again.", order: "Deploy after two clean reviews.", source: "chat, 1 October", more: ["The release lane waits for the runtime host review.", "Never start a lane at night.", "Never message the design agent."] },
+      uk: { old: "Тримай лінію документації на одній гілці.", ban: "Дозвіл орендувати GPU вичерпано. Більше не орендуй.", order: "Розгортай після двох чистих перевірок.", source: "чат, 1 жовтня", more: ["Лінія випуску чекає на перевірку хоста виконання.", "Ніколи не запускай лінію вночі.", "Ніколи не пиши агентові-дизайнеру."] },
+    };
+    const write = (current: Stored, change: Parameters<typeof applySeatTickSettingsChange>[1], at: string, actor: typeof operator | typeof seat = seat) => {
+      const result = applySeatTickSettingsChange(current, change, { at, actor });
+      if (!result.ok) throw new Error(result.error);
+      return result.settings as Stored;
+    };
+    const note = (lang: "en" | "uk") => {
+      const text = words[lang];
+      let row: Stored = { ...defaultSeatTickSettings("atlas"), monitorPrompt: text.old };
+      row = write(row, { monitorPrompt: `${row.monitorPrompt}\n${text.ban}` }, "2026-10-01T09:00:00.000Z");
+      row = write(row, { monitorPrompt: `${row.monitorPrompt}\n${text.order}`, noteOrigin: "operator", noteSource: text.source }, "2026-10-01T10:00:00.000Z");
+      for (const [index, line] of text.more.entries()) row = write(row, { monitorPrompt: `${row.monitorPrompt}\n${line}` }, `2026-10-01T1${index + 1}:00:00.000Z`);
+      return row;
+    };
+    let stored = note("en");
+    /* One answer's stamps per case: a record that moves between reads looks changed. */
+    let frozen = tickAnswer("");
+    const sent: Record<string, unknown>[] = [];
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async (request: Request) => {
+        if (request.method === "PUT") {
+          const body = await request.json() as Record<string, unknown>;
+          sent.push(body);
+          const change = { ...body };
+          delete change.project;
+          const result = applySeatTickSettingsChange(stored, change, { at: "2026-10-02T12:00:00.000Z", actor: operator });
+          if (!result.ok) return Response.json({ error: result.error }, { status: 400 });
+          stored = result.settings as Stored;
+        }
+        return Response.json({ ...frozen, settings: stored, monitorPromptLength: stored.monitorPrompt?.length ?? 0, effective: { ...frozen.effective, reason: null, monitorPrompt: stored.monitorPrompt, until: null } });
+      },
+      "/api/roles": rolesAnswer,
+    });
+    const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+    const readings: Record<string, unknown>[] = [];
+
+    /** Every line and button of the block, scrolled into view: whole inside the
+        window and its scroller, clear of the pinned bar, text beside its button. */
+    async function measure(page: Page, label: string, block: string, row: string) {
+      const reading = await page.evaluate(([block, row]) => {
+        const rows = [...document.querySelectorAll<HTMLElement>(`${block} ${row}`)];
+        const faults: string[] = [];
+        const buttons = rows.map((entry, index) => {
+          entry.scrollIntoView({ block: "center" });
+          const button = entry.querySelector("[data-seat-tick-note-line-remove]")!.getBoundingClientRect();
+          const bars = [...document.querySelectorAll("[data-seat-tick-save]")].map(save => save.closest(".sticky")).filter(Boolean).map(bar => bar!.getBoundingClientRect());
+          const rects = [...entry.querySelectorAll("p")].flatMap(node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return [...range.getClientRects()].filter(rect => rect.width > 0);
+          });
+          let view: DOMRect | null = null;
+          for (let parent = entry.parentElement; parent && !view; parent = parent.parentElement) if (/(auto|scroll)/.test(getComputedStyle(parent).overflowY) && parent.scrollHeight > parent.clientHeight) view = parent.getBoundingClientRect();
+          for (const rect of [...rects, button]) {
+            if (rect.left < 0 || rect.right > innerWidth + 0.5 || rect.top < 0 || rect.bottom > innerHeight + 0.5) faults.push(`row ${index} leaves the window`);
+            if (view && (rect.left < view.left - 0.5 || rect.right > view.right + 0.5 || rect.top < view.top - 0.5 || rect.bottom > view.bottom + 0.5)) faults.push(`row ${index} is cut by its scroller`);
+            if (bars.some(bar => rect.bottom > bar.top + 0.5 && rect.top < bar.bottom - 0.5)) faults.push(`row ${index} is under the pinned Save`);
+          }
+          if (rects.some(rect => rect.right > button.left + 0.5 && rect.left < button.right - 0.5 && rect.bottom > button.top + 0.5 && rect.top < button.bottom - 0.5)) faults.push(`row ${index} text meets its button`);
+          return { width: button.width, height: button.height };
+        });
+        return { rows: rows.length, faults: [...new Set(faults)], buttons, pageOverflow: document.documentElement.scrollWidth - innerWidth };
+      }, [block, row] as const);
+      expect(reading.faults, label).toEqual([]);
+      expect(reading.pageOverflow, `${label} page width`).toBeLessThanOrEqual(0);
+      if (label.startsWith("390-")) expect(reading.buttons.every(button => button.width >= 44 && button.height >= 44), `${label} phone targets`).toBe(true);
+      await page.locator(block).evaluate(node => node.scrollIntoView({ block: "center" }));
+      await page.screenshot({ path: path.join(out, `${label}.png`) });
+      readings.push({ label, ...reading });
+    }
+
+    try {
+      for (const width of [1440, 768, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const text = words[lang];
+        stored = note(lang);
+        frozen = tickAnswer("");
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (width === 390) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            const inbox = page.locator('[role="tab"][aria-controls="kb-col-inbox"]');
+            if (await inbox.isVisible()) await inbox.click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          const rows = page.locator("[data-seat-tick-conclusion]");
+          await rows.first().waitFor();
+          const lines = () => page.locator("[data-seat-tick-conclusion] p:nth-of-type(2)").allTextContents();
+          expect(await lines()).toEqual([...text.more].reverse());
+          await measure(page, `${name}-conclusions`, "[data-seat-tick-conclusions]", "[data-seat-tick-conclusion]");
+          await page.locator("[data-seat-tick-conclusions-all]").click();
+          expect(await lines()).toEqual([...[...text.more].reverse(), text.ban]);
+          await measure(page, `${name}-all`, "[data-seat-tick-conclusions]", "[data-seat-tick-conclusion]");
+
+          const before = sent.length;
+          await rows.nth(3).locator("[data-seat-tick-note-line-remove]").click();
+          await page.waitForFunction(() => document.querySelectorAll("[data-seat-tick-conclusion]").length === 3);
+          expect(sent.slice(before)).toEqual([{ project: "atlas", removeNoteLines: [{ index: 1, text: text.ban, at: "2026-10-01T09:00:00.000Z" }] }]);
+          expect(stored.monitorPrompt).toBe([text.old, text.order, ...text.more].join("\n"));
+
+          await page.locator("[data-seat-tick-details] > summary").click();
+          expect(await page.locator("[data-seat-tick-note-line] p").allTextContents()).toEqual([text.old, text.order, ...text.more]);
+          expect(await page.locator("[data-seat-tick-note-origin]").first().textContent()).toBe(lang === "en" ? "Origin not recorded" : "Походження не записано");
+          expect(await page.locator("[data-seat-tick-note-origin]").nth(1).textContent()).toContain(text.source);
+          await measure(page, `${name}-details`, "[data-seat-tick-note]", "[data-seat-tick-note-line]");
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-${name}.png`) });
+          throw error;
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
+  }, 600_000);
+
+  browserTest("curator launch and how its last run ended read in plain words at 1440 and 390, en and uk, light and dark", async () => {
+    const out = path.resolve(process.env.LLV_SEAT_TICK_SHOTS_DIR ?? ".artifacts/seat-tick-shots", "curator-launch");
+    fs.mkdirSync(out, { recursive: true });
+    const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const base = { id: "curate_fixture", claimedAt: at(20), endedAt: null, conversationId: null, failure: null };
+    const last = { ...base, id: "curate_last", state: "failed", endedAt: at(400), failure: "launch-refused", detail: "directory does not exist" };
+    const states = {
+      starting: { live: { ...base, state: "launching", launch: { state: "starting", wait: "deployment", deadlineAt: at(-40) } }, lastRun: last, waitingOn: "live-run" },
+      unknown: { live: { ...base, state: "launching", launch: { state: "unknown", wait: "unproven", deadlineAt: at(5) } }, lastRun: last, waitingOn: "live-run" },
+      failed: { live: null, lastRun: { ...last, failure: "launch-failed", detail: undefined }, waitingOn: null, nextRunAt: at(-120) },
+      ...Object.fromEntries(([
+        ["changed", "succeeded", null, undefined, { calls: 3, changed: 8 }], ["reviewed", "succeeded", null, undefined, {}],
+        ["unread", "failed", "rules-unread", "MCP tool deadline exceeded", {}], ["partial", "partial", "host-died", undefined, { calls: 1, changed: 2 }],
+        ["not-started", "failed", "launch-refused", "directory does not exist", {}],
+      ] as const).map(([outcome, state, failure, detail, done]) => [outcome, { live: null, waitingOn: null, nextRunAt: at(-15), lastRun: { ...last, state, outcome, failure, detail, conversationId: "conversation_fixture",
+        counts: { calls: 0, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0, ...done } } }])),
+    };
+    let shown = "starting";
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async () => Response.json({ ...tickAnswer("fixture"), curation: { enabled: true, intervalHours: 6, intervalMs: 21_600_000,
+        defaultIntervalHours: 6, minIntervalHours: 1, maxIntervalHours: 168, updatedAt: null, nextRunAt: null, runsError: null, ...(states as Record<string, object>)[shown] } }),
+      "/api/roles": rolesAnswer,
+    });
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of Object.keys(states)) {
+        shown = state;
+        const label = `${width}-${lang}-${theme}-${state}`;
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: 900 }, theme, lang, "reduce", width === 390);
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (width === 390) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          const rows = page.locator("[data-seat-tick-curation-rows]");
+          await rows.waitFor({ timeout: 10_000 });
+          await rows.evaluate(node => node.scrollIntoView({ block: "center" }));
+          expect(await page.locator(`[data-seat-tick-curation-launch="${state}"]`).count(), label).toBe(state === "starting" || state === "unknown" ? 1 : 0);
+          expect(await rows.evaluate(node => [node, ...node.querySelectorAll("*")].every(item => item.scrollWidth <= item.clientWidth + 1 || getComputedStyle(item).display === "inline")), `${label} fits`).toBe(true);
+          expect(await rows.textContent(), label).not.toMatch(/launch-|rules-unread|host-died|seatTick\.|undefined/);
+          await page.screenshot({ path: path.join(out, `${label}.png`) });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+
   browserTest("the operator's orders in the seat panel: listed, unfolded, struck out and saved at 1440 and 390, en and uk, light and dark", async () => {
     /* docs/design/operator-decisions-table.md §3.9. Seven synthetic orders:
        every reach and term, a two-word answer, and one more than the fold shows. */
@@ -37528,11 +37715,14 @@ describe("creating a new agent: the composer alone, and the conversation after S
               expect(within(found.message), `${label(state)} the first message in the window`).toBe(true);
               return found;
             };
-            /* The account the conversation's window names: the phone's top bar, or the chip nearest the row
-               on the board. */
+            const conversation = page.locator(view.touch
+              ? '[data-mobile2-screen="chat"]'
+              : "[data-agent-window] .reader-slot:not([data-incoming]) [data-kanban-reader]");
+            const conversationRows = (text: string) => conversation.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true });
+            /* The account the conversation names in its phone bar or desktop reader. */
             const accountShown = async (text: string) => {
               if (view.touch) return (await page.locator("[data-mobile2-chat-account-runs]").filter({ visible: true }).first().innerText()).replace(/^@\s*/, "").trim();
-              return page.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true }).first().evaluate((row) => {
+              return conversationRows(text).first().evaluate((row) => {
                 for (let at: Element | null = row; at; at = at.parentElement) {
                   const chip = at.querySelector(".ch-account");
                   if (chip) return (chip.querySelector(".cur") ?? chip).textContent?.trim() ?? "";
@@ -37540,25 +37730,94 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 return "";
               });
             };
-            /* The launch answered: the product's own conversation window took the pane over. The first
-               message is the same row in the same place and of the same height, the picture's count under
-               it included; nothing the operator was reading moved. */
+            /* On desktop the launch hands the in-card draft over to the agent window. On the phone
+               the conversation takes over the same screen and preserves the message's position. */
             const receipt = async (state: string, text: string, before: { message: { left: number; top: number; right: number; bottom: number } }) => {
               await page.locator("[data-draft-pane]").first().waitFor({ state: "detached", timeout: 10_000 });
-              const row = page.locator("[data-message-row]").filter({ hasText: text }).filter({ visible: true }).first();
+              const row = conversationRows(text);
               await row.waitFor({ timeout: 5_000 });
+              expect(await row.count(), `${label(state)} one first message in the active conversation`).toBe(1);
               const message = await box(row);
+              expect(within(message), `${label(state)} the first message in the viewport`).toBe(true);
+              if (view.touch) {
+                const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - before.message[edge])));
+                expect(moved, `${label(state)} the first message where it was: ${JSON.stringify({ before: before.message, after: message })}`).toBeLessThanOrEqual(1);
+              } else {
+                const panel = await box(conversation);
+                expect(message.left >= panel.left && message.right <= panel.right && message.top >= panel.top && message.bottom <= panel.bottom,
+                  `${label(state)} the entire first message inside the active reader`).toBe(true);
+                const visibility = await row.evaluate((messageRow, probeClipping) => {
+                  const feed = messageRow.closest<HTMLElement>("[data-log-feed-scroller]");
+                  const bubble = messageRow.querySelector("[data-user-bubble]");
+                  if (!feed || !bubble) throw new Error("First message must have a bubble in the conversation feed");
+
+                  // Text ranges include wrapped lines and the attachment caption inside the bubble.
+                  const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+                  const ranges: Range[] = [];
+                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    if (!node.textContent?.trim()) continue;
+                    const range = document.createRange();
+                    range.selectNodeContents(node);
+                    ranges.push(range);
+                  }
+                  const measure = () => {
+                    const feedBox = feed.getBoundingClientRect();
+                    const left = feedBox.left + feed.clientLeft;
+                    const top = feedBox.top + feed.clientTop;
+                    const visible = {
+                      left: Math.max(0, left), top: Math.max(0, top),
+                      right: Math.min(document.documentElement.clientWidth, left + feed.clientWidth),
+                      bottom: Math.min(document.documentElement.clientHeight, top + feed.clientHeight),
+                    };
+                    const lines = ranges.flatMap((range) => {
+                      const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0);
+                      if (!rects.length || !range.startContainer.parentElement?.checkVisibility({ visibilityProperty: true })) {
+                        throw new Error(`Missing rendered text: ${range.toString()}`);
+                      }
+                      return rects.map(({ left, top, right, bottom }) => ({ left, top, right, bottom }));
+                    });
+                    const clipped = lines.filter((line) => line.left < visible.left || line.right > visible.right
+                      || line.top < visible.top || line.bottom > visible.bottom);
+                    return { visible, lines, clipped };
+                  };
+                  const receipt = measure();
+                  let probe = null;
+                  if (probeClipping && receipt.lines.length && !receipt.clipped.length) {
+                    // The receipt can have a short transcript. Give it room to scroll and restore it
+                    // in the same browser turn, before taking the receipt screenshot.
+                    const scrollTop = feed.scrollTop;
+                    const paddingBottom = feed.style.paddingBottom;
+                    try {
+                      feed.style.paddingBottom = `${feed.clientHeight}px`;
+                      const { visible, lines: [firstLine] } = measure();
+                      const lineMidpoint = (firstLine!.top + firstLine!.bottom) / 2;
+                      feed.scrollTo({ top: feed.scrollTop + lineMidpoint - visible.top, behavior: "instant" });
+                      const scrolled = measure();
+                      const line = scrolled.lines[0]!;
+                      probe = {
+                        partiallyVisible: line.top < scrolled.visible.top && line.bottom > scrolled.visible.top,
+                        detected: scrolled.clipped.includes(line),
+                      };
+                    } finally {
+                      feed.style.paddingBottom = paddingBottom;
+                      feed.scrollTo({ top: scrollTop, behavior: "instant" });
+                    }
+                  }
+                  return { visible: receipt.visible, lineCount: receipt.lines.length, clipped: receipt.clipped, probe };
+                }, state === "task-card-receipt");
+                expect(visibility.lineCount, `${label(state)} rendered first-message text`).toBeGreaterThan(0);
+                expect(visibility.clipped, `${label(state)} first-message text outside ${JSON.stringify(visibility.visible)}`).toEqual([]);
+                if (state === "task-card-receipt") {
+                  expect(visibility.probe, `${label(state)} a partially scrolled line is clipped`).toEqual({ partiallyVisible: true, detected: true });
+                }
+              }
               const account = await accountShown(text);
               await shoot(state);
-              /* Each edge within a pixel: the window lays the row out a fraction of a pixel off the pane's, which
-                 rounds either way; the jump this guards against was 18 px. */
-              const moved = Math.max(...(["left", "top", "right", "bottom"] as const).map((edge) => Math.abs(message[edge] - before.message[edge])));
-              expect(moved, `${label(state)} the first message where it was: ${JSON.stringify({ before: before.message, after: message })}`).toBeLessThanOrEqual(1);
               return { message, account };
             };
             /* The loaded conversation is the product's own window: the first message once, and the agent's answer. */
             const loaded = async (state: string, text: string) => {
-              const answer = page.getByText("Summary: the README describes the layout above", { exact: false }).filter({ visible: true }).first();
+              const answer = conversation.getByText("Summary: the README describes the layout above", { exact: false }).filter({ visible: true }).first();
               await answer.waitFor({ timeout: 30_000 });
               await page.waitForTimeout(400);
               await settle();
@@ -37584,6 +37843,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const sent = await opening(`${pass}-sent`, words || count);
               const caption = await draft.locator("[data-draft-opening] [data-message-row]").getByText(count, { exact: true }).count();
               const answered = await receipt(`${pass}-receipt`, words || count, sent);
+              expect(await conversationRows(words || count).getByText(count, { exact: true }).count(), `${label(`${pass}-receipt`)} the picture's count in the conversation`).toBe(1);
               const posted = await launches();
               const launchedWith = { count: posted.length, images: (posted[0]?.images as unknown[] | undefined)?.length ?? 0, prompt: posted[0]?.prompt };
               readings.push({ view: view.name, scheme, lang, state: pass, refusedForm, attachedForm, caption, launchedWith, sent, receipt: answered, pageErrors });
@@ -37698,9 +37958,13 @@ describe("creating a new agent: the composer alone, and the conversation after S
               const sent = await opening("task-card-sent", TYPED[lang]);
               const answered = await receipt("task-card-receipt", TYPED[lang], sent);
               const done = await loaded("task-card-loaded", TYPED[lang]);
-              /* The conversation is on the card whose button was pressed. */
-              const holder = await page.locator("[data-message-row]").filter({ hasText: TYPED[lang] }).filter({ visible: true }).first().evaluate((row) => row.closest(".card")?.getAttribute("data-id") ?? "");
-              expect(holder, `${label("task-card-loaded")} the conversation on its card`).toBe(card);
+              /* The agent's reader opens in the window and its board tile stays with the original task. */
+              const readerPath = await conversation.getAttribute("data-reader-path");
+              expect(readerPath).toBeTruthy();
+              const holders = await page.locator("[data-member]").evaluateAll((tiles, readerPath) => tiles
+                .filter((tile) => tile.getAttribute("data-member") === readerPath)
+                .map((tile) => tile.closest(".card")?.getAttribute("data-id")), readerPath);
+              expect(holders, `${label("task-card-loaded")} the conversation's task on the board`).toEqual([card]);
               const posted = await launches();
               expect({ count: posted.length, taskId: posted[0]?.taskId, cwd: posted[0]?.cwd, role: posted[0]?.role ?? null }, `${label("task-card-sent")} what was launched`).toEqual({ count: 1, taskId: card.slice("task:".length), cwd: "/repo", role: null });
               expect(answered.account, `${label("task-card-receipt")} the account the window names`).toBe(done.account);
@@ -37727,7 +37991,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 sheetTitle = (await runtimeSheet.locator("h2").innerText()).trim();
                 expect(sheetTitle, `${label("picker")} the sheet says it is a new agent`).toBe(tr("draft.sheetTitle"));
                 expect(await nextMessageNames(), `${label("picker")} the sheet speaks of no next message`).toEqual([]);
-                await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: "Claude · Fable" }).click();
+                await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: "Claude · Fable 5.2" }).click();
                 await runtimeSheet.locator("[data-runtime-sheet-row]").filter({ hasText: /^high$/ }).click();
                 await runtimeSheet.locator('[data-runtime-sheet-account="account-c"]').click();
                 await runtimeSheet.locator("[data-runtime-sheet-close]").click();
@@ -37739,7 +38003,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
                 await settle();
                 await shoot("picker");
                 expect(within(await box(popover)), `${label("picker")} the popover in the window`).toBe(true);
-                await popover.locator('[data-runtime-value="fable"]').click();
+                await popover.locator('[data-runtime-value="claude-fable-5-2"]').click();
                 await pill.click();
                 await popover.locator('[data-runtime-value="tier-high"]').click();
                 await pill.click();
@@ -37751,7 +38015,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await settle();
               await shoot("chosen");
               const face = (await pill.getAttribute("title")) ?? "";
-              expect(face, `${label("chosen")} the pill names the model`).toContain("Fable");
+              expect(face, `${label("chosen")} the pill names the model`).toContain("Fable 5.2");
               expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
                  does not, and its sheet marks the account the launch goes to. */
@@ -37779,7 +38043,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               /* One press launched it, with what the pill said and the directory the board derived. */
               const posted = await launches();
               const launchedWith = { count: posted.length, engine: posted[0]?.engine, model: posted[0]?.model, effort: posted[0]?.effort, accountId: posted[0]?.accountId, cwd: posted[0]?.cwd, role: posted[0]?.role ?? null };
-              expect(launchedWith, `${label("sent")} what was launched`).toEqual({ count: 1, engine: "claude", model: "fable", effort: "high", accountId: "account-c", cwd: "/repo", role: null });
+              expect(launchedWith, `${label("sent")} what was launched`).toEqual({ count: 1, engine: "claude", model: "claude-fable-5-2", effort: "high", accountId: "account-c", cwd: "/repo", role: null });
               /* The window names the account the pill chose, from the launch's answer on. */
               expect({ receipt: answered.account, loaded: done.account }, `${label("receipt")} the account the window names`).toEqual({ receipt: "Account C", loaded: "Account C" });
               readings.push({ view: view.name, scheme, lang, state: pass, empty, defaultFace, sheetTitle, face, pillName, dictatingForm, launchedWith, sent, receipt: answered, loaded: done, pageErrors });
@@ -50128,7 +50392,7 @@ describe("first-run guide: variant 1 on the real components", () => {
        the driver to unfold More, change a row, and press Continue and open the table with its receipt. */
     { token: "roles-both", label: { en: "Roles · Claude, Codex and Antigravity signed in: nothing moves", uk: "Ролі · вхід виконано в Claude, Codex і Antigravity: нічого не переноситься" } },
     { token: "roles-claude-only", label: { en: "Roles · Claude alone: the Codex roles start on Claude", uk: "Ролі · лише Claude: ролі Codex запускаються на Claude" } },
-    { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic still needs Claude", uk: "Ролі · лише Codex: критикові вигляду ще потрібен Claude" } },
+    { token: "roles-codex-only", label: { en: "Roles · Codex alone: the visual critic starts on Codex", uk: "Ролі · лише Codex: критик вигляду запускається на Codex" } },
     { token: "roles-antigravity-only", label: { en: "Roles · Antigravity alone: nothing moves to Gemini, the rows still need Claude or Codex", uk: "Ролі · лише Antigravity: на Gemini нічого не переноситься, рядкам ще потрібен Claude або Codex" } },
     { token: "roles-nothing", label: { en: "Roles · nobody signed in: the usual engines", uk: "Ролі · входу немає ніде: звичні рушії" } },
     { token: "roles-open", label: { en: "Roles · More pressed: every role listed", uk: "Ролі · натиснуто «Додатково»: перелічено всі ролі" } },
@@ -51169,7 +51433,7 @@ describe("first-run guide: variant 1 on the real components", () => {
           }) : [];
           const signedInRoles = ROLES_SIGNED_IN[spec.token] ?? [];
           /* The rule of section 5 on a fresh catalogue with one engine or all of them signed in. */
-          const movable = (row: { id: string }, engine: string) => row.id === "visual-critic" ? engine === "claude" : row.id !== "orchestrator" || engine !== "antigravity";
+          const movable = (row: { id: string }, engine: string) => row.id !== "orchestrator" || engine !== "antigravity";
           const mappingOrder = MAPPING_GROUPS.flatMap((group) => group.rows.map(mappingRowId));
           /* The roles the step lists at once (each role's own row, the rarely used ones aside), and the ones under More. */
           const ROLES_MAIN = MAPPING_GROUPS.filter((group) => group.id !== "rare").flatMap((group) => group.rows.filter((row) => !row.variant).map(mappingRowId));
@@ -56789,4 +57053,304 @@ describe("Year in Delegatus", () => {
       expect(errors).toEqual([]);
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 360_000);
+});
+
+/* The accounts of one project in the engine popover (docs/design/project-accounts.md): the header's real switch and
+   panel over the real stores. Frames go to `LLV_EVIDENCE_DIR/frames`, or to `.artifacts` without it. */
+describe("project accounts", () => {
+  browserTest("the panel holds its layout and its controls in every state, width, scheme and language", async () => {
+    const { FIXTURE_NOW, projectAccountsFixture } = await import("@/components/projectAccountsFixture");
+    const { measureProjectAccountsPanel } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const fixture = projectAccountsFixture();
+    const { control } = fixture;
+    const server = await serveEvidenceFixture(scratch, undefined, fixture.routes);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const width of [390, 900, 1440]) for (const theme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
+        const phone = width === 390;
+        const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, new Date(FIXTURE_NOW * 1000));
+        const text = (key: Parameters<typeof translate>[1], params?: Record<string, string>) => translate(lang, key, params);
+        const row = (id: string) => page.locator(`[data-account-row="${id}"]`);
+        const box = (id: string) => row(id).locator("[data-account-choice]");
+        const order = () => page.locator("[data-account-group], [data-account-row]").evaluateAll((items) => items.map((item) => (item as HTMLElement).dataset.accountGroup ?? (item as HTMLElement).dataset.accountRow));
+        /* A tick is drawn before its save reaches the server. */
+        const savesOnServer = async (count: number) => {
+          for (const until = Date.now() + 5_000; control.saves.length < count && Date.now() < until;) await Bun.sleep(10);
+          return control.saves;
+        };
+        const visit = async (state: Parameters<typeof control.reset>[0], engine: "claude" | "codex" = "claude") => {
+          control.reset(state, engine);
+          await page.goto(`${server.base}?scenario=project-accounts&state=${state}-${engine}`);
+          await page.locator(`[data-account-switch-engine="${engine}"] > button`).click();
+          await page.locator(`[data-project-accounts-panel="${engine}"]`).waitFor();
+          await page.waitForFunction(() => !document.querySelector("[data-skeleton-account]"));
+        };
+        const frame = async (state: string) => {
+          await page.mouse.move(0, 0);
+          await page.waitForTimeout(60);
+          const name = `v1-${state}-${width}-${theme}-${lang}.png`;
+          failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${name}: ${issue}`));
+          await page.screenshot({ path: path.join(out, name) });
+        };
+        const openRow = async (id: string) => {
+          await row(id).locator("[data-account-toggle]").click();
+          await row(id).locator('[data-account-week="line"], [data-account-week="empty"], [data-account-week="failed"]').waitFor();
+        };
+        try {
+          await visit("open");
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          expect(await page.locator("[data-next]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["kite"]);
+          expect(await page.locator("[data-current]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["sun"]);
+          expect(await page.locator("[data-account-any]").isChecked()).toBe(false);
+          await frame("open");
+
+          /* A press opens and closes the row, and saves nothing. */
+          await openRow("kite");
+          expect(await row("kite").locator("[data-account-make-default]").isVisible()).toBe(true);
+          await frame("row");
+          await row("kite").locator("[data-account-toggle]").click();
+          expect(await row("kite").getAttribute("data-open")).toBeNull();
+          expect(control.saves).toEqual([]);
+
+          /* A tick saves at once, moves the row and keeps the focus on its box. */
+          await box("sun").click();
+          await page.waitForFunction(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row") === "sun");
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "sun"], expected: ["kite", "moss"] }]);
+          expect(await order()).toEqual(["here", "kite", "moss", "sun", "elsewhere", "snow", "sky"]);
+          await openRow("sun");
+          await frame("change");
+          if (phone) expect(await page.locator("[data-project-accounts-panel]").evaluate((panel) => panel.scrollHeight - panel.clientHeight)).toBeLessThanOrEqual(0);
+
+          await visit("any");
+          expect(await page.locator("[data-account-any]").isChecked()).toBe(true);
+          expect(await order()).toEqual(["here", "kite", "moss", "sun", "snow", "sky"]);
+          await frame("any");
+          for (const id of ["snow", "sky"]) {
+            await row(id).locator("[data-account-status]").click();
+            await page.locator("[data-account-status-popover]").waitFor();
+            await frame(`dot-${id}`);
+            await page.keyboard.press("Escape");
+          }
+          expect(await page.locator("[data-project-accounts-panel]").count()).toBe(1);
+          await page.locator("[data-project-accounts-hidden]").click();
+          await row("bay").scrollIntoViewIfNeeded();
+          expect(await row("bay").locator("[data-account-show]").isVisible()).toBe(true);
+          await frame("hidden");
+
+          /* An account another device added has its row once the panel opens, and unticking another one keeps it. */
+          await visit("any");
+          await page.keyboard.press("Escape");
+          await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          control.rows.push({ id: "newer", label: "Cloudberry", health: "ready" });
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("newer").waitFor();
+          await box("sun").click();
+          await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=sun]"));
+          expect(await savesOnServer(1)).toEqual([{ accountIds: ["kite", "moss", "snow", "sky", "newer", "bay"], expected: null }]);
+          expect(await order()).toEqual(["here", "kite", "moss", "snow", "sky", "newer", "elsewhere", "sun"]);
+          await frame("added-elsewhere");
+          /* The workspace set its list after the panel was read: the tick goes back and the list is shown. */
+          await visit("any");
+          control.workspace = ["kite", "sun"];
+          await box("sun").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor();
+          expect(await page.locator("[data-project-accounts-inherited]").innerText()).toBe(text("projectAccounts.inherited"));
+          expect(await order()).toEqual(["here", "kite", "sun", "elsewhere", "moss", "snow", "sky"]);
+          expect(control.bound).toBeNull();
+          await frame("workspace-changed");
+
+          /* A failed save puts the tick back and says why. */
+          await visit("open");
+          control.refuse = { status: 503, error: "BUSY" };
+          await box("sun").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor();
+          expect(await box("sun").isChecked()).toBe(false);
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          await frame("save-failed");
+          control.refuse = null;
+          await box("moss").click();
+          await page.locator('[data-project-accounts-alert="save"]').waitFor({ state: "detached" });
+          await box("kite").click();
+          await page.locator('[data-project-accounts-alert="last"]').waitFor();
+          expect(await box("kite").isChecked()).toBe(true);
+          await frame("last");
+
+          await visit("inherited");
+          expect(await page.locator("[data-project-accounts-inherited]").innerText()).toBe(text("projectAccounts.inherited"));
+          expect(await page.locator("[data-account-choice]:enabled").count()).toBe(0);
+          await frame("inherited");
+          for (const state of ["within", "failed", "unavailable", "exhausted", "idle", "same"] as const) {
+            await visit(state);
+            await page.locator(state === "failed" ? '[data-project-accounts-alert="load"]' : state === "within" ? "[data-project-accounts-inherited]" : state === "idle" ? "[data-project-accounts-idle]" : state === "same" ? "[data-current][data-next]" : "[data-project-accounts-none]").waitFor();
+            await frame(state);
+            if (state === "within") {
+              /* A barred box says why once its row is open. */
+              await openRow("moss");
+              expect(await row("moss").locator("[data-account-barred]").innerText()).toBe(text("projectAccounts.barred"));
+              await frame("within-row");
+            }
+            if (state === "idle") expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Claude" }));
+          }
+          await visit("open");
+          control.actor = "agent";
+          await page.reload();
+          await page.locator('[data-account-switch-engine="claude"] > button').click();
+          await row("sun").locator("[data-account-named]").waitFor();
+          await frame("by-agent");
+          await visit("idle", "codex");
+          expect(await page.locator("[data-project-accounts-idle]").innerText()).toBe(text("projectAccounts.idle", { engine: "Codex" }));
+          await frame("codex-idle");
+          await visit("open", "codex");
+          expect(await order()).toEqual(["here", "kite", "moss", "elsewhere", "sun", "snow", "sky"]);
+          await frame("codex");
+
+          if (!phone) {
+            /* The keyboard alone: the switch, the "any" box, a row's box, the row, then out one step at a time. */
+            await visit("open");
+            await page.keyboard.press("Escape");
+            expect(await page.evaluate(() => document.activeElement?.closest("[data-account-switch-engine]") !== null)).toBe(true);
+            await page.keyboard.press("Enter");
+            await page.locator("[data-project-accounts-panel]").waitFor();
+            for (let step = 0; step < 12 && !(await page.evaluate(() => document.activeElement?.matches("[data-account-any]"))); step++) await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.closest("label")?.textContent)).toBe(text("projectAccounts.anyAccount"));
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.closest("[data-account-row]")?.getAttribute("data-account-row"))).toBe("kite");
+            await page.keyboard.press("Space");
+            await page.waitForFunction(() => document.querySelector("[data-account-group=elsewhere] ~ [data-account-row=kite]"));
+            expect((await savesOnServer(1)).at(-1)).toEqual({ accountIds: ["moss"], expected: ["kite", "moss"] });
+            expect(await page.evaluate(() => document.activeElement?.matches("[data-account-row=kite] [data-account-choice]"))).toBe(true);
+            await frame("keyboard");
+            await page.keyboard.press("Tab");
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.getAttribute("data-account-toggle"))).toBe("kite");
+            await page.keyboard.press("Enter");
+            expect(await row("kite").getAttribute("data-open")).toBe("true");
+            await page.keyboard.press("Escape");
+            expect(await row("kite").getAttribute("data-open")).toBeNull();
+            await page.keyboard.press("Escape");
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          }
+          const box1 = page.getByRole("checkbox", { name: text("projectAccounts.tick", { label: "Lichen" }) });
+          await visit("open");
+          expect(await box1.isChecked()).toBe(true);
+          failures.push(...pageErrors.map((error) => `${width}-${theme}-${lang}: ${error}`));
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-${width}-${theme}-${lang}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 600_000);
+
+  browserTest("Sign in opens the accounts screen on that account with the system block folded and with the rail hidden", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const server = await serveEvidenceFixture(scratch);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts&signedout=account-g`, { width: 1440, height: 900 }, theme, lang, "reduce");
+        const screen = page.locator(`aside [role="dialog"][aria-label="${translate(lang, "accounts.titleFor", { engine: "Claude" })}"]`);
+        try {
+          for (const rail of ["shown", "hidden"] as const) {
+            await page.locator("[data-rail-footer=open] [data-rail-footer-toggle]").click();
+            await page.locator("[data-rail-footer=folded]").waitFor();
+            if (rail === "hidden") await page.locator("[data-rail-hide]").click();
+            await page.locator('header.bar [data-account-switch-engine="claude"] > button').click();
+            await page.locator('[data-account-toggle="account-g"]').click();
+            await page.locator('[data-account-sign-in="account-g"]').click();
+            await screen.waitFor();
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+            await page.waitForTimeout(300);
+            await page.screenshot({ path: path.join(out, `sign-in-rail-${rail}-folded-1440x900-${theme}-${lang}.png`) });
+            const place = (await screen.boundingBox())!;
+            expect(place.x).toBeGreaterThanOrEqual(0);
+            expect(place.y).toBeGreaterThanOrEqual(0);
+            expect(place.y + place.height).toBeLessThanOrEqual(900);
+            await page.keyboard.press("Escape");
+            await screen.waitFor({ state: "detached" });
+          }
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-sign-in-${theme}-${lang}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 120_000);
+
+  browserTest("the board opens the same panel from its bar, its ⋯ menu and the phone's menu", async () => {
+    const { measureProjectAccountsPanel } = await import("./issue1695BrowserHarness");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/project-accounts", "frames");
+    fs.mkdirSync(out, { recursive: true });
+    const scratch = fs.mkdtempSync(path.join(process.cwd(), ".project-accounts-fixture-"));
+    const server = await serveEvidenceFixture(scratch);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    try {
+      for (const [width, height] of [[390, 844], [1000, 700], [1000, 900], [1440, 900], [2254, 900]] as const) for (const [theme, lang] of [["dark", "uk"], ["light", "en"]] as const) {
+        const phone = width === 390;
+        const at = `${width}x${height}-${theme}-${lang}`;
+        const { page, context, pageErrors } = await openFixture(browser, `${server.base}?scenario=accounts`, { width, height }, theme, lang, "reduce", phone);
+        try {
+          for (const engine of ["claude", "codex"] as const) {
+            if (phone) {
+              await page.locator('[data-mobile2-open="menu"]').first().click();
+              await page.locator(`[data-mobile2-menu-row="accounts-${engine}"]`).click();
+            } else {
+              const bar = page.locator("header.bar");
+              await bar.locator("[data-bar-more]").waitFor();
+              await page.waitForTimeout(1_000);
+              /* A row out of room keeps its switches undrawn and lists them in ⋯. */
+              let switches = bar;
+              if (!(await bar.locator(`[data-account-switch-engine="${engine}"] > button`).first().isVisible())) {
+                switches = page.locator("[data-bar-more-menu]");
+                if (!(await switches.isVisible())) await bar.locator("[data-bar-more]").click();
+                if (!(await switches.locator(`[data-account-switch-engine="${engine}"] > button`).isVisible())) await switches.locator('[data-bar-menu-head="accounts"]').click();
+              }
+              await switches.locator(`[data-account-switch-engine="${engine}"] > button`).click();
+            }
+            const panel = page.locator(`[data-project-accounts-panel=${engine}]`);
+            await panel.locator("[data-account-row]").first().waitFor();
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `board-${engine}-${at}.png`) });
+            failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `${engine} ${at}: ${issue}`));
+            /* The board shows agents of both engines at work, so neither panel may deny it. */
+            expect(await panel.locator("[data-project-accounts-idle]").count()).toBe(0);
+            expect(await panel.locator("[data-current]").evaluateAll((rows) => rows.map((item) => item.getAttribute("data-account-row")))).toEqual(["default"]);
+            if (engine === "claude") expect(await panel.locator("[data-account-choice]:checked").count()).toBe(3);
+            expect(await panel.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+            if (!phone && engine === "claude") {
+              /* An opened row makes the list taller: the panel lifts with it, and comes back. */
+              const top = () => panel.evaluate((element) => element.getBoundingClientRect().top);
+              const before = await top();
+              const toggle = panel.locator('[data-account-toggle="account-g"]');
+              await toggle.click();
+              await panel.locator('[data-account-details="account-g"] [data-account-make-default]').waitFor();
+              await page.waitForTimeout(100);
+              expect(await top()).toBeLessThanOrEqual(before);
+              await page.screenshot({ path: path.join(out, `board-row-${at}.png`) });
+              failures.push(...(await page.evaluate(measureProjectAccountsPanel)).map((issue) => `row ${at}: ${issue}`));
+              await toggle.click();
+              await page.waitForTimeout(100);
+              expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1);
+            }
+            await page.keyboard.press("Escape");
+            await page.locator("[data-project-accounts-panel]").waitFor({ state: "detached" });
+          }
+          failures.push(...pageErrors.map((error) => `${at}: ${error}`));
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `error-board-${at}.png`) }).catch(() => {});
+          throw error;
+        } finally { await context.close(); }
+      }
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 300_000);
 });

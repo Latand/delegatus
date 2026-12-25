@@ -26,7 +26,29 @@ would require translating their payloads, binding a task, tracking publication
 and supplying an engine response through another delivery path. Denial keeps
 one form contract. The role recorded at launch selects this policy; an active
 seat designation also selects it when an existing conversation is re-hosted.
-Worker launches retain their existing tools and hooks.
+Worker launches retain their existing tools and hooks, with one exception.
+
+## A launched Codex worker's message to the user
+
+Codex answers `send_message_to_user_async` itself. It returns
+`{"accepted":true}` and writes the text into the worker's own thread; no client
+request reaches Delegatus, so the conversation that launched the worker never
+hears of it. A launched worker therefore gets a trusted `PreToolUse` denial for
+that one tool, appended behind the cleanup hook. The refusal names the launching
+conversation, `send_message`, `message_receipt` and `stage_report`.
+
+Delegatus refuses `send_message` to some roles (`ROLE_WRITE_BOUNDARIES` in
+`src/lib/mcp/toolAllowlist.ts`). Their native call is refused as well, and the
+refusal names that role's own path: the `issue_report` preview for an issue
+reporter, the attention list for a maintainer, and the final message.
+
+`launchedWorker` (`src/lib/agent/launchedWorker.ts`) decides who is a worker: a
+launcher stamp, or a delegation depth above zero. Launches through the Delegatus
+MCP are recorded at depth zero, so the stamp is read first. Conversations a
+person started and seats keep the tool. The rule applies to fresh launches,
+resumes, boot re-hosts, account migration and terminal resume commands. It was
+checked against Codex 0.178.0, where the model, the catalog and the hook input
+all use the plain tool name.
 
 This takes effect at the next engine process launch. A running process keeps
 the tool policy it started with.

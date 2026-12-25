@@ -37,6 +37,63 @@ first, then decides integrate, rewrite or drop through the existing operations,
 notes and reversible scope history. Scheduling and operator deletions retain
 their existing rules. See [the observation and verification](../verification/operator-correction-lessons.md).
 
+## One rule in force (2026-12-24 amendment)
+
+Two active rules could give opposite instructions, and nothing said which one
+holds. A lesson can now name the rule it replaces.
+
+**Replacement.** Every saved lesson answers with `closest`: up to three rules in
+force at the same scope that share the most telling words, each with the date of
+its original word and `operator:true` for the operator's own. The writer names
+the older rule with `lesson.replaces`, or afterwards with
+`replace {id, replaces}`, which needs no open lesson request. The older rule is
+archived with reason `contradicted` and `against` naming its successor; the
+successor lists it in `replaces`. The next start reads the active list, so the
+older rule is gone from it. Restoring the older rule archives the successor in
+the same way. Both rules must belong to one scope: a rule of another project,
+machine or role is refused. A newer rule that names no older one cancels nothing.
+
+A rule the operator holds (accepted on a form, returned to the list, spoken in a
+message, or already replaced on their word) yields only to their own word: in
+their own conversation, or through the project seat with a verified
+`operatorQuote`. The words must be newer than the rule
+(`OPERATOR_WORD_OLDER`). An agent's lesson is refused. In the operator's own
+conversation a replacement, a rewrite and a lesson with `correction:true` are
+always their word, whatever rule stood there before. A plain lesson there stays
+a lesson, because the agent also leaves its own practices.
+
+**End dates.** `lesson.until` gives a rule an end. With `replaces`, the older
+rule stays active and is listed in `covers`; a start leaves it out until the end
+and delivers it again afterwards. Nothing is written when the time comes. An
+exception that replaces another also covers what that one covered, so the standing
+rule waits for the later end; an operator's rule among them still needs the
+operator's newer word. A lesson's exception covers a rule only while that rule
+is a lesson too: once the operator rewrites, corrects or names it as their own
+word, starts, search and the notice of a resumed attempt treat it as in force
+beside the exception. `heldBack` decides this for all of them. The emergency
+size limit never archives a rule that an unexpired one covers, from any scope,
+and archives rules past their end first.
+
+**Dates.** A delivered line reads `- [id] YYYY-MM-DD text`, with `*` after the
+date for the operator's own word and the end in brackets for a temporary rule.
+The date is that of the original word: a split part takes its source's, an
+imported rule the day it was written, a decision the day of the answer or
+message, an amended rule the day of the quoted word. An edit never moves it. The
+date counts against what one start may carry. The stored scope bound counts
+texts as before, so the upgrade makes no rule leave.
+
+**A resumed attempt** keeps its first text. When a rule in it has since been
+replaced or covered, or an exception in it has ended, one added line names that
+rule and the one that holds now, when that one stands at a level the attempt reads. The frozen selection and its receipt do not change.
+When a rule was deleted, or the block has to be cut or loses its swarm rules, the
+remaining lines and notices stay exactly as first given, without a date where
+they had none.
+
+**Stored rows.** All of this lives in optional fields of rule rows. Rows from
+before need no migration, and an older release reads new rows: a replaced rule
+is an archived rule to it, and both an exception and its standing rule are
+active ones.
+
 ## Originating requirement
 
 Operator, 2026-10-07 11:41 UTC (14:41 Kyiv), by voice, in Russian, in the
@@ -155,7 +212,7 @@ justifies a store of Delegatus's own, and why it does not compete.
 | `stage_report` | `src/lib/mcp/server.ts:3216`, `reportStageCompletion` at `engine.ts:11113` | The one completion channel. It resolves the calling conversation to its live attempt (`resolveStageCompletionTarget`, `engine.ts:10952`), records the report, and answers the agent. "The stage settles when this turn ends, so you may keep working after it" (`prompts.ts:107`). |
 | The role registry | `src/lib/roles/types.ts:1`, `src/lib/roles/defaults.ts` | Twelve roles: orchestrator, reviewer, verifier, builder, architect, cleaner, prod-auditor, deployer, merger, maintainer, issue-reporter, visual-critic. A fixer is the builder in `mode: apply-fixes` (`defaults.ts:223`). |
 | One-turn headless Codex | `runHeadlessCodexOnce`, `src/lib/agent/headless.ts:477` | A bounded, read-only, schema-free single answer. The rotation digest uses it with a small model (`handoffDigest.ts:562`). |
-| State in SQLite | `SqliteStateCollection`, `src/lib/state/sqliteStateStore.ts:919`; `docs/design/state-sqlite-migration.md` decision 1 | Durable collections in `state.sqlite` with WAL, integrity checks and the hourly backups. "No new database file is introduced." `patchSync` with a `companion` (`sqliteStateStore.ts:1338-1368`) writes two collections of the same database in one transaction. |
+| State in SQLite | `SqliteStateCollection`, `src/lib/state/sqliteStateStore.ts:919`; `docs/design/state-sqlite-migration.md` decision 1 | Durable collections in `state.sqlite` with WAL, integrity checks and the regular backups. "No new database file is introduced." `patchSync` with a `companion` (`sqliteStateStore.ts:1338-1368`) writes two collections of the same database in one transaction. |
 | Privacy detectors | `staticSensitiveClasses`, `src/lib/privacy/staticDetectors.ts:32`; `scrubIssueReport`, `src/lib/issueReports/scrub.ts:67` | Hints for home paths, credentials, private addresses and ids, already used on text bound for a public issue. |
 | Linked lane rows | `src/lib/links/laneFeed.ts:1-7` | By construction carry identifiers and counts only: "no prompt, spec, finding text, summary, path or conversation id". |
 | The board maintainer | `docs/design/board-maintainer.md` | A per-project agent on the seat tick, every few hours, with board tools. |
@@ -230,7 +287,7 @@ launch envelope holds on its own; 2.6 says where such a block goes.
 
 **Storage.** Three collections in `state.sqlite` through
 `SqliteStateCollection`, so the store inherits WAL, the activation integrity
-check and the hourly backups, and adds no database file:
+check and the regular backups, and adds no database file:
 
 | Collection | One record per | Fields |
 | --- | --- | --- |
@@ -1011,11 +1068,42 @@ Project filtering includes that project's role and project rules, every
 cross-project role scope, and machine rules. Omitting the project searches
 across projects, as it does for engine memories. These are explicit reads,
 including for clean review stages; automatic memory exclusion still applies.
-Kind `instruction` includes learned rules. Role hits precede engine hits and
-share the result limit and 16 KB response budget. Search reads current active
+Kind `instruction` includes learned rules. Rules and engine memories share one
+order, the result limit and the 16 KB response budget. Search reads current active
 membership directly, so a rewrite or archive needs no index refresh; provenance
 and immutable versions stay outside results. Archived-rule search remains
 in slice 3 below.
+
+An entry no longer has to hold every word of the query
+(`src/lib/memory/searchRank.ts`). Words are reduced to stems with the
+conversation search's `queryUnits`, small words are set aside, and the rest
+score by how many an entry holds and how rare each is among all the rules the
+caller may read and all indexed entries, matching or not. A stem matches only at
+the start of a word, so `ports` does not find "support". Equal scores keep the
+earlier order: rules first, newest first. Each hit carries `match`, `matched`
+and `missing`, as in `search_transcripts`:
+
+- `exact`: the whole query stands in the entry as a phrase, or the query names
+  the rule's id. These come first.
+- `strong`: every telling word, or at least two that carry half of the query's
+  weight.
+- `weak`: less than that. Below 20 % (30 % for a single word of three or more),
+  or below a third of the best hit's score, an entry is not returned, so a query
+  about nothing in the store stays empty. A query of small words alone finds
+  only entries that hold them all, and calls them weak unless the phrase itself
+  stands there.
+
+A long text is ranked by the twelve rarest of its first 32 telling words. A word
+found only in the body of an engine memory counts for half. Matching is by
+words: a Ukrainian question does not find a rule written in English. The replay
+set is `src/lib/memory/searchReplay.fixture.ts`: 36 invented cases, on which the
+former search was right first time in 18 and this one in 34.
+
+A block that holds fewer rules than its reader has says so in one line under the
+notice (`src/lib/memory/leftOutRules.ts`): how many were left out, up to five of
+their most common telling words, and `search_memory` with the project key. The
+line counts toward the block's byte limit, is absent when nothing was left out,
+and stays as first given when a start is resumed.
 
 ### 3.3 Slice 3
 

@@ -9,7 +9,8 @@ import { validateLaunchModel } from "@/lib/agent/models";
 import { ORCHESTRATOR_TASK_OWNERSHIP_HEADING } from "@/lib/orchestrator/prompt";
 
 import { BUILDER_FINISH_LINE, BUILDER_WORK_RULES, EARLIER_ANSWERS_MECHANICS, FIX_ROUND_FINISH_LINE, OPERATOR_CORRECTION_RULE, ORCHESTRATOR_WITHOUT_MANDATE_RULES, RENDERED_RULES } from "./defaults";
-import { roleEngineRefusal } from "./locks";
+import { equivalentConfig } from "./equivalents";
+import { isRoleEngine, roleEngineRefusal } from "./locks";
 import { configForVariant } from "./paramConfig";
 import { defaultRoleParameterValue } from "./parameters";
 import { loadRoleDefinitions } from "./store";
@@ -205,9 +206,11 @@ export function configForParams(definition: RoleDefinition, params: RoleParamVal
 }
 
 function resolveConfig(definition: RoleDefinition, params: RoleParamValues, explicit: ExplicitRoleConfig): { ok: true; value: RoleConfig } | { ok: false; error: string } {
-  const config = { ...configForParams(definition, params), ...explicit };
-  if (config.engine !== "claude" && config.engine !== "codex" && config.engine !== "antigravity") return { ok: false, error: "engine must be claude, codex or antigravity" };
-  const locked = roleEngineRefusal(definition.id, config.engine);
+  const base = configForParams(definition, params);
+  const target = definition.id === "visual-critic" && explicit.engine ? equivalentConfig(base, explicit.engine) : base;
+  const config = { ...target, ...explicit };
+  if (!isRoleEngine(config.engine)) return { ok: false, error: "engine must be claude, codex or antigravity" };
+  const locked = roleEngineRefusal(definition.id, config.engine, definition.engineLock);
   if (locked) return { ok: false, error: locked };
   const model = validateLaunchModel(config.engine, config.model);
   if ("error" in model) return { ok: false, error: model.error };
@@ -258,8 +261,11 @@ export function resolveSpawnRole(body: { role?: unknown; roleParams?: unknown; c
   if (!base.ok) return base;
   const explicit: ExplicitRoleConfig = {};
   if (body.engine !== undefined) {
-    if (body.engine !== "claude" && body.engine !== "codex" && body.engine !== "antigravity") return { ok: false, error: "engine must be claude, codex or antigravity" };
-    if (body.engine !== base.value.config.engine && body.model === undefined) return { ok: false, error: "model is required when overriding a role engine" };
+    if (!isRoleEngine(body.engine)) return { ok: false, error: "engine must be claude, codex or antigravity" };
+    if (body.role !== "visual-critic" && body.engine !== base.value.config.engine && body.model === undefined) {
+      const locked = roleEngineRefusal(body.role, body.engine, base.value.definition.engineLock);
+      return { ok: false, error: locked ?? "model is required when overriding a role engine" };
+    }
     explicit.engine = body.engine;
   }
   if (typeof body.model === "string" && body.model.trim()) explicit.model = body.model.trim();

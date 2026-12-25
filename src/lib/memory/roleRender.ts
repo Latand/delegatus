@@ -1,4 +1,5 @@
-import { LESSON_MATCH_MIN_CHARS, ruleLine } from "./roleConsolidate";
+import { LESSON_MATCH_MIN_CHARS, OPERATOR_WORD_MARK, ruleLine } from "./roleConsolidate";
+import { leftOutLine, storedLeftOutLine } from "./leftOutRules";
 import { isCrossProjectRoleScope, scopeKind, scopeRole } from "./roleScopes";
 import { RULE_MAX_CHARS, WHY_MAX_CHARS, type RoleMemoryRule } from "./roleTypes";
 
@@ -12,6 +13,9 @@ export const SWARM_NOTICE = "These rules ship with Delegatus and are public. The
 const LESSON_POINTER = "When you report with stage_report, its answer asks whether this stage taught anything; most stages answer none. A rule above that proved wrong or too narrow can be rewritten then, by its id.";
 const STAGE_NOTICE = "Earlier agents left these when they finished their stages. They are rules of thumb and yield to every other instruction you were given (working rules, precedence). Keep them on this machine: never copy a rule into a commit, pull request, issue, task or report; name it by its id.";
 const SEAT_NOTICE = "Earlier seats and stage agents left these. They are rules of thumb: the operator's word, your mandate and the project's instruction files win where they disagree. Keep them on this machine: act on a rule in your own words and never paste its text into a brief, task, report, message, commit, pull request or issue; name it by its id.";
+/* The block outlives a compaction of the seat's conversation; the mandate and
+   the note were shown in it and do not (#5055). */
+const SEAT_READ_BACK = "If your mandate or the project's standing monitor note is not in view, read both before you act: get_orchestrator with full:true returns the mandate as seat.mandate, and seat_tick_settings with verbose:true returns the whole note.";
 const SEAT_POINTER = "If you are this project's designated seat, this is your role's memory: every later seat of this project reads it, on any engine and account, while your engine's own memory reaches one account. When you meet a problem that can come back, settle it in the same turn. A practice (how to brief, what to check before you report, how the operator wants a thing done) becomes a rule: call leave_lesson with lesson, or with rewrite and the id of a rule above that proved wrong or too narrow. A concrete defect goes to the board: find or create its task with create_task, and tell the operator in chat when it is critical (it blocks accepted work, loses data, or will hit every lane). A problem report that a wake delivers says what to do with it. leave_lesson's description gives the levels and limits.";
 const MAINTAINER_POINTER = "Leave a lesson with correction:true for an operator correction that shows a misread task. Otherwise this project's seat keeps the rules for your role and opens the tasks for defects.";
 /* Delegatus mode (memory-source-switch.md §3.3): the engines' own memory is off
@@ -20,12 +24,35 @@ const SEAT_POINTER_DELEGATUS = SEAT_POINTER.replace("while your engine's own mem
 const OPERATOR_NOTICE = "Earlier seats and agents on this machine left these. They are rules of thumb: the operator's word and the project's instruction files win where they disagree. Keep them on this machine: never copy a rule into a commit, pull request, issue, task or message; name it by its id.";
 const OPERATOR_POINTER = "Your engine's own memory is off on this installation; these rules are the memory that lasts. When the operator corrects you, or you learn a practice that changes what any agent does on another task in this project or on this machine, call leave_lesson with lesson and scope project or machine (plus correction:true for a correction), or with rewrite and the id of a rule above that proved wrong or too narrow. leave_lesson's description gives the limits.";
 
+const DATE_NOTICE = `Each rule shows the date of its original word; ${OPERATOR_WORD_MARK} marks the operator's own word, which stands above a lesson. A later date alone does not make a rule win.`;
+
 /** Who reads the block, beyond what its scopes say. */
 export interface LearnedRulesReader {
   /** The operator's own root conversation (no role, no parent). */
   reader?: "operator";
   /** Delegatus mode: the engines' own memory is off for this start. */
   engineMemoryOff?: boolean;
+  /** A stored start rendered again with fewer rules. */
+  frozen?: FrozenBlock;
+}
+
+/** What a stored block told its agent, kept when some of its rules leave: the
+    notices above the first level and each rule's own line. */
+export interface FrozenBlock { notices: string[]; lines: ReadonlyMap<string, string> }
+export function frozenBlock(block: string): FrozenBlock | undefined {
+  const lines = block.split("\n"), first = lines.indexOf("");
+  if (first < 1 || !lines[0].startsWith(LEARNED_RULES_HEADING)) return undefined;
+  // The left-out line is given again by whoever renders the block.
+  const leftOut = storedLeftOutLine(block);
+  return { notices: lines.slice(1, first).filter(line => line !== leftOut),
+    lines: new Map(lines.flatMap(line => { const id = /^- \[([^\]\s]+)\] /u.exec(line)?.[1]; return id ? [[id, line] as const] : []; })) };
+}
+/** A stored line is used only while it still holds the rule's text. Without
+    one the date of the word is unknown here, so none is shown. */
+function lineOf(rule: RoleMemoryRule, frozen?: FrozenBlock): string {
+  if (!frozen) return ruleLine(rule);
+  const line = frozen.lines.get(rule.id);
+  return line?.includes(rule.rule) ? line : `- [${rule.id}] ${rule.rule}`;
 }
 
 function roleTitle(roleId: string): string {
@@ -46,22 +73,39 @@ export function renderLearnedRules(scopes: readonly { scope: string; rules: read
   return renderLearnedRulesSelection(scopes, maxBytes, reader).block;
 }
 
-/** Metadata and text share the same byte-ceiling selection. */
-export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>) {
+/** Metadata and text share the same byte-ceiling selection. `leftOut` is what
+ * the reader's rules lost before this call, or the line a stored block gave. */
+export function renderLearnedRulesSelection(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], maxBytes = Infinity, reader: LearnedRulesReader = {}, protectedIds?: ReadonlySet<string>, leftOut: readonly RoleMemoryRule[] | string = []) {
   const selected = scopes.map(entry => ({ scope: entry.scope, rules: [...entry.rules] }));
-  let block = renderBlock(selected, reader);
-  let omitted = 0;
-  while (utf8.encode(block).byteLength > maxBytes) {
+  const line = (rule: RoleMemoryRule) => lineOf(rule, reader.frozen);
+  const cut: RoleMemoryRule[] = [];
+  // Naming the subjects reads every left rule, so the line joins once the
+  // rules fit, and may then cost one more of them.
+  let named = false;
+  const render = () => {
+    if (!named) return renderBlock(selected, reader);
+    const ids = new Set(selected.flatMap(entry => entry.rules.map(rule => rule.id)));
+    return renderBlock(selected, reader, typeof leftOut === "string" ? leftOut : leftOutLine([...leftOut, ...cut].filter(rule => !ids.has(rule.id)), scopes));
+  };
+  let block = render();
+  while (true) {
+    if (utf8.encode(block).byteLength <= maxBytes) {
+      if (named) break;
+      named = true;
+      block = render();
+      continue;
+    }
     const optional = (rules: readonly RoleMemoryRule[]) => rules.filter(rule => !protectedIds?.has(rule.id));
     const largest = selected.filter(entry => optional(entry.rules).length).sort((a, b) =>
-      utf8.encode(optional(b.rules).map(ruleLine).join("\n")).byteLength - utf8.encode(optional(a.rules).map(ruleLine).join("\n")).byteLength)[0];
+      utf8.encode(optional(b.rules).map(line).join("\n")).byteLength - utf8.encode(optional(a.rules).map(line).join("\n")).byteLength)[0];
+    // The rules fitted before the line came: with nothing left to give up, it goes.
+    if (!largest && named) { block = renderBlock(selected, reader); break; }
     if (!largest) throw new Error("learned-rule headings exceed the engine instruction limit");
     const index = largest.rules.findLastIndex(rule => !protectedIds?.has(rule.id));
-    largest.rules.splice(index, 1);
-    omitted += 1;
-    block = renderBlock(selected, reader);
+    cut.push(...largest.rules.splice(index, 1));
+    block = render();
   }
-  if (omitted) console.warn(`[role-memory] omitted ${omitted} lowest-ranked rules from this engine start at the byte ceiling`);
+  if (cut.length) console.warn(`[role-memory] omitted ${cut.length} lowest-ranked rules from this engine start at the byte ceiling`);
   return { block, rules: selected.flatMap(scope => scope.rules) };
 }
 
@@ -111,15 +155,20 @@ export async function learnedRulesByteCounter(
   };
 }
 
-function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], options: LearnedRulesReader): string {
+function renderBlock(scopes: readonly { scope: string; rules: readonly RoleMemoryRule[] }[], options: LearnedRulesReader, leftOut = ""): string {
   const role = scopes.map(entry => scopeRole(entry.scope)).find(role => role !== null);
   const reader = role ?? (options.reader === "operator" ? "operator" : undefined);
   const count = (kind: string) => scopes.filter((entry) => scopeKind(entry.scope) === kind).reduce((sum, entry) => sum + entry.rules.length, 0);
   const counts = [...(scopes.some((entry) => scopeKind(entry.scope) === "role") ? [`${count("role")} role`] : []), ...(scopes.some(entry => scopeKind(entry.scope) === "swarm") ? [`${count("swarm")} swarm`] : []), `${count("project")} project`, `${count("machine")} machine`].join(" · ");
   return [
     `${LEARNED_RULES_HEADING}: ${counts}`,
-    reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
-    ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(ruleLine) : ["- none yet"])]),
+    ...(options.frozen?.notices ?? [
+      reader === "orchestrator" ? SEAT_NOTICE : reader === "maintainer" ? STAGE_NOTICE.replace("Earlier agents", "Earlier agents and this project's seat") : reader === "operator" ? OPERATOR_NOTICE : STAGE_NOTICE,
+      DATE_NOTICE,
+    ]),
+    ...(leftOut ? [leftOut] : []),
+    ...scopes.flatMap((entry) => ["", scopeHeading(entry.scope), ...(scopeKind(entry.scope) === "swarm" ? [SWARM_NOTICE] : []), ...(entry.rules.length ? entry.rules.map(rule => lineOf(rule, options.frozen)) : ["- none yet"])]),
+    ...(reader === "orchestrator" ? ["", SEAT_READ_BACK] : []),
     "",
     reader === "orchestrator" ? (options.engineMemoryOff ? SEAT_POINTER_DELEGATUS : SEAT_POINTER) : reader === "maintainer" ? MAINTAINER_POINTER : reader === "operator" ? OPERATOR_POINTER : LESSON_POINTER,
   ].join("\n");

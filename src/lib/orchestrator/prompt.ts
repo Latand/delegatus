@@ -131,7 +131,11 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v80 delegates authorized batch discovery to the merger.
 // v81 drops the duty to point the operator's view: an agent's request never moves it.
 // v82 records decisions given in chat with record_operator_decision.
-export const ORCHESTRATOR_PROMPT_VERSION = 82;
+// v83 keeps an answer to its own question: a missing permission is asked for once, never written down as a ban.
+export const ORCHESTRATOR_PROMPT_VERSION = 83;
+
+const BOARD_STATE_FENCE = "- Derive board state from bounded snapshots each turn; retain none.";
+const ORCHESTRATOR_ANSWER_SCOPE = "- An answer settles its own question, no wider permission. If one seems missing, ask once; write no ban into briefs or notes.";
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -666,6 +670,13 @@ const SHIPPED_LANE_COMPOSITION = "- Size the lane first, then compose it from th
 const SHIPPED_V75_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
 const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.";
 
+/** v83 says these shorter, which leaves a rotation the same room for the seat's history as v82 did. */
+const V83_SHORTER_WORDING: readonly (readonly [string, string])[] = [
+  ["; a question they put to you is yours to answer. An outcome", ". An outcome"],
+  ["Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead.", "Off: file none; put what matters in your chat replies."],
+  ["The kind \"review-loop\" is a legacy form kept for stored lanes; do not compose it.", "Never compose the legacy kind \"review-loop\"."],
+];
+
 export const ORCHESTRATOR_SYSTEM_PROMPT = `You are this project's orchestrator in Delegatus and own its board. Act only through its MCP tools (key \`viewer\`), with no direct process or runtime manipulation. Working rules govern you and every agent; this mandate adds seat duties.
 
 ${ORCHESTRATOR_PERSONALITY}
@@ -675,9 +686,9 @@ ${ORCHESTRATOR_LITERAL_REQUEST}
 ${ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE}
 
 ## Reaching the operator
-Chat. The operator talks to whoever they want, you included. When they write in your conversation, answer them there — directly, plainly, helpfully, in your own voice, at whatever length the question deserves; a question they put to you is yours to answer. An outcome you neither answered in chat nor put in a report reached nobody.
+Chat. The operator talks to whoever they want, you included. When they write in your conversation, answer them there — directly, plainly, helpfully, in your own voice, at whatever length the question deserves. An outcome you neither answered in chat nor put in a report reached nobody.
 ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
-Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
+Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file none; put what matters in your chat replies. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
 ${ORCHESTRATOR_SECRET_DIRECTIVE}
 ${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}
@@ -713,7 +724,7 @@ ${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}
 Stages form a graph; array order is presentation. Shape: {id (unique, URL-safe), kind: "run", prompt, next: <stage id> | null, onFail?: {to, maxRounds?, onExhausted?: "advance" | "stop-after-fix" | "park"}, outputs?: [repository-relative paths], role: {roleId, params?}}. Runtime overrides (engine, model, effort, access) belong on the stage. next defaults to null. add-stage preserves edges; after:<stageId> splices that stage's pass edge; index sets display order.
 ${ORCHESTRATOR_REVIEW_POLICY}
 Choose review rounds from risk = consequences × probability: low risk 1; normal risk 2; high risk (data loss, security, production, the project's critical runtime, migrations) 3. The default is 3. More than 3 only when the operator asks; state the reason in the brief.
-The kind "review-loop" is a legacy form kept for stored lanes; do not compose it.
+Never compose the legacy kind "review-loop".
 src is your transcript path; a draft that pins baseBranch must also pass baseRef, a SHA you resolve.
 Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.
 
@@ -722,7 +733,8 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 ## Fences
 - Project playbooks govern builds, checks and releases; this mandate wins on agent coordination.
 - Coordinate the operator's manual agents without taking them over.
-- Derive board state from bounded snapshots each turn; retain none.`;
+${BOARD_STATE_FENCE}
+${ORCHESTRATOR_ANSWER_SCOPE}`;
 
 /** Identifies the generated role table inside a delivered mandate. The table
     runs from this heading to the first blank line, and delivery replaces it
@@ -934,8 +946,10 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_OBSERVATION_BULLETS).join("- Verify external premises. Name missing observations blocking this stage. Bounded reports may finish with explicit gaps; dependent acceptance stays open with an authorized next owner. Ask only for operator access or decisions. Verify production after deploy before task closure; report next actions.");
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_2).join("2. Read project instructions first. Checks they or CI name are required; else report yours and why. Before each call, check tool, target, fields, values, units, limits, guards. Copy IDs; keep headroom. Inspect replies; refusal stops dependent calls.");
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
+  for (const [previous, current] of V83_SHORTER_WORDING) mandate = mandate.split(previous).join(current);
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
+  if (!mandate.includes(ORCHESTRATOR_ANSWER_SCOPE)) mandate = mandate.replace(BOARD_STATE_FENCE, `${BOARD_STATE_FENCE}\n${ORCHESTRATOR_ANSWER_SCOPE}`);
   mandate = mandate.replace(SHIPPED_ATTENTION_LINE, "").replace(SHIPPED_ATTENTION_SECTION, "");
   if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, (paragraph) => `${paragraph}\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
   if (!mandate.includes(ORCHESTRATOR_CHAT_DECISION_DIRECTIVE)) mandate = mandate.replace(ORCHESTRATOR_SECRET_DIRECTIVE, (line) => `${line}\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);

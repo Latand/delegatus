@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { claudeSignIn } from "./claudeSignIn.fixture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,8 +30,9 @@ process.env.LLV_CLAUDE_HOME = path.join(SANDBOX, "legacy-claude");
 
 const { createManagedCodexAccount, listCodexAccounts } = await import("./codex");
 const { setCodexAccountSpendCredits } = await import("./codex");
-const { createManagedClaudeAccount, listClaudeAccounts } = await import("./claude");
-const { accountManager, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
+const { createManagedClaudeAccount, listClaudeAccounts, setClaudeAccountInactive } = await import("./claude");
+const { catalogAccountRows, catalogAccountRowsAsync } = await import("./selectionCatalog");
+const { accountManager, ProjectAccountRefusedError, resolveContinuityAccount, resolveHealthySpawnAccount, resolveProjectSpawnAfterLiveRead, resolveResumeAccountId } = await import("./manager");
 const { resetAdmissionReadsForTests } = await import("./liveLimits");
 const { codexObservationFromProbe } = await import("./migration/quotaController");
 const { AccountProjectBindingsUnreadableError } = await import("./projectBindings");
@@ -92,6 +94,12 @@ let spare = "";
 let claudeReserved = "";
 let claudeSpare = "";
 
+/** Writes one invented Claude sign-in; `over` is what this case is about. */
+function signIn(accountId: string, over?: Record<string, unknown>): void {
+  const { home } = listClaudeAccounts().find((account) => account.id === accountId)!;
+  fs.writeFileSync(path.join(home, ".credentials.json"), claudeSignIn(over), { mode: 0o600 });
+}
+
 function seedAccounts(): void {
   const created = new Map<string, string>();
   for (const label of ["Reserved carrier", "Spare carrier"]) {
@@ -101,14 +109,14 @@ function seedAccounts(): void {
   }
   reserved = created.get("Reserved carrier")!;
   spare = created.get("Spare carrier")!;
-  /* Credentials with no OAuth expiry in them: the account is present enough to
+  /* A signed-in plan with no OAuth expiry in it: the account is present enough to
      be a candidate, and the Claude health pass then reads its metadata, finds
      nothing current or refreshable, and refuses by NAMING every account it
      considered — which is how the tests below read the candidate set without a
      network probe or a fake dependency between them and the rule. */
   for (const label of ["Reserved reviewer", "Spare reviewer"]) {
     const account = createManagedClaudeAccount(label);
-    fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+    signIn(account.id);
     created.set(label, account.id);
   }
   claudeReserved = created.get("Reserved reviewer")!;
@@ -183,6 +191,235 @@ afterAll(() => {
     else process.env[key] = value;
   }
   fs.rmSync(SANDBOX, { recursive: true, force: true });
+});
+
+/* The panel's "Next launch" and both launch seams answer from one rule: a
+   default account whose sign-in lacks its token or its plan is passed over. */
+test.each([
+  ["no plan", { subscriptionType: null }],
+  ["an empty token", { ["access" + "Token"]: "" }],
+] as const)("a default Claude account with %s is never forecast and never launched on by itself", async (_gap, lacking) => {
+  const { GET } = await import("@/app/api/account-project-bindings/route");
+  const { NextRequest } = await import("next/server");
+  const registry = new AgentRegistry(path.join(STATE, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const reset = Math.floor(NOW / 1_000) + 3_600;
+  const expiresAt = NOW + 3_600_000;
+  registry.setEngineRouting("claude", claudeReserved);
+  setAgentRegistryForTests(registry);
+  signIn(claudeSpare, { expiresAt });
+  signIn(claudeReserved, { expiresAt, ...lacking });
+  setSystemTime(new Date(NOW));
+  // The health probe reads live usage when it may; never from the network here.
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  const forecast = async () => (await (await GET(new NextRequest(`http://127.0.0.1/api/account-project-bindings?project=${ATLAS}`))).json() as
+    { engines: { claude: { nextChosenAccountId: string | null; launchable: boolean } } }).engines.claude;
+  const stage = () => {
+    const picked = accountManager.resolveProjectSpawn("claude", { project: ATLAS });
+    return picked.kind === "available" ? picked.account.accountId : null;
+  };
+  const headless = () => {
+    const picked = accountManager.resolveHeadlessSpawn("claude", null, [], ATLAS);
+    return picked.kind === "available" ? picked.account.accountId : null;
+  };
+  const direct = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then((picked) => picked.accountId, () => null);
+  const everySeam = async () => ({ next: await forecast(), stage: stage(), headless: headless(), direct: await direct() });
+  /* `account_limits` with its own production source; the call names no project. */
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const limits = async () => (await viewerMcpBindings().account_limits({ clientRequestId: crypto.randomUUID(), engine: "claude" }) as
+    { accounts: { accountId: string; nextChosen?: boolean }[] }).accounts.find((account) => account.nextChosen)?.accountId ?? null;
+  const observe = (usedPercent: number) => registry.recordQuotaObservations([{ ...observation(claudeSpare, usedPercent), engine: "claude" as const,
+    limits: { session: { usedPercent, resetsAt: reset }, weekly: { usedPercent, resetsAt: reset }, plan: "max", capturedAt: Math.floor(NOW / 1_000) - 1 } }]);
+  const takes = { next: { nextChosenAccountId: claudeSpare, launchable: true }, stage: claudeSpare, headless: claudeSpare, direct: claudeSpare };
+  const refuses = { next: { nextChosenAccountId: null, launchable: false }, stage: null, headless: null, direct: null };
+  try {
+    /* The other account is unread, then has room, then is full. */
+    expect(await everySeam()).toMatchObject(takes);
+    expect(await limits()).toBe(claudeSpare);
+    observe(40);
+    expect(await everySeam()).toMatchObject(takes);
+    observe(100);
+    expect(await everySeam()).toMatchObject(refuses);
+    expect(await limits()).toBeNull();
+    /* The lacking account is all the project may use: the refusal says which one to sign in. */
+    bind(claudeReserved, ATLAS, "claude");
+    expect(await everySeam()).toMatchObject(refuses);
+    await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("Re-login Reserved reviewer");
+    expect(accountManager.resolveProjectSpawn("claude", { project: ATLAS }))
+      .toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+    expect(() => resolveContinuityAccount("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+    expect(() => resolveResumeAccountId("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+    /* Naming it by hand stays a deliberate choice, which the selector does not veto. */
+    const named = accountManager.resolveProjectSpawn("claude", { project: ATLAS, requestedId: claudeReserved });
+    expect(named.kind === "available" && named.account.accountId).toBe(claudeReserved);
+    const chosen = await resolveHealthySpawnAccount("claude", claudeReserved, ATLAS).then((picked) => picked.accountId, (error: Error) => error.name);
+    expect(chosen).toBe("subscriptionType" in lacking ? claudeReserved : "NoHealthyClaudeAccountError");
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+  }
+});
+
+test("an unread Claude sign-in is never reported as one that lacks its token or its plan", async () => {
+  registryWith(spare, [], claudeSpare);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  signIn(claudeReserved, { subscriptionType: null });
+  fs.writeFileSync(path.join(listClaudeAccounts().find((account) => account.id === claudeSpare)!.home, ".credentials.json"), "{", { mode: 0o600 });
+  expect(accountManager.resolveProjectSpawn("claude", { project: ATLAS })).toMatchObject({ kind: "unavailable", signInAgain: [claudeReserved] });
+  await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS)).rejects.toThrow("credential store is unavailable");
+  expect(catalogAccountRows("claude", [claudeReserved, claudeSpare, "gone"])).toEqual([
+    { id: claudeReserved, authPresent: true, credentialGap: "no_subscription", credentialState: "present" },
+    { id: claudeSpare, authPresent: true, credentialGap: undefined, credentialState: "unknown" }]);
+  expect(await catalogAccountRowsAsync("claude", [claudeSpare])).toEqual(catalogAccountRows("claude", [claudeSpare]));
+});
+
+/** A Claude account's credentials file. */
+const credentialsOf = (accountId: string) => path.join(listClaudeAccounts().find((account) => account.id === accountId)!.home, ".credentials.json");
+
+test("a Claude account whose credentials are gone is named as one to sign in again", async () => {
+  registryWith(spare, [], claudeReserved);
+  bind(claudeReserved, ATLAS, "claude");
+  const stage = () => accountManager.resolveProjectSpawn("claude", { project: ATLAS });
+  const direct = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then(() => "", (error: Error) => error.message);
+  fs.rmSync(credentialsOf(claudeReserved));
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+  expect(await direct()).toContain("Re-login Reserved reviewer in");
+  expect(() => resolveContinuityAccount("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+  expect(() => resolveResumeAccountId("claude", null, ATLAS)).toThrow(`sign in again: ${claudeReserved}`);
+
+  /* One that cannot be read, or whose file others can read, is not known to be gone. */
+  fs.writeFileSync(credentialsOf(claudeReserved), "{", { mode: 0o600 });
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved] });
+  expect(await direct()).toContain("credential store is unavailable");
+  signIn(claudeReserved);
+  fs.chmodSync(credentialsOf(claudeReserved), 0o644);
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved] });
+  expect(await direct()).not.toContain("Re-login");
+
+  /* Beside another: only the one known to be gone is named, and a hidden one is
+     neither named nor taken for the store being unavailable. */
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  fs.rmSync(credentialsOf(claudeSpare));
+  expect(stage()).toMatchObject({ kind: "unavailable", signInAgain: [claudeSpare] });
+  expect(await direct()).toContain("Re-login Spare reviewer in");
+  fs.writeFileSync(credentialsOf(claudeReserved), "{", { mode: 0o600 });
+  fs.chmodSync(credentialsOf(claudeReserved), 0o600);
+  setClaudeAccountInactive(claudeReserved, true);
+  expect(await direct()).toContain("Re-login Spare reviewer in");
+  setClaudeAccountInactive(claudeReserved, false);
+  fs.rmSync(credentialsOf(claudeReserved));
+  setClaudeAccountInactive(claudeSpare, true);
+  expect(stage()).toEqual({ kind: "unavailable", allowedAccountIds: [claudeReserved], signInAgain: [claudeReserved] });
+  expect(await direct()).toContain("Re-login Reserved reviewer in");
+
+  /* A project with no list of its own hears the same. */
+  setClaudeAccountInactive(claudeSpare, false);
+  clearAccountFixture(BINDINGS_SOURCE);
+  expect(await direct()).toContain("Re-login Main, Reserved reviewer or Spare reviewer in");
+});
+
+/* The other allowed account is at its limit: one sign-in would let the work
+   start before that limit resets, so every refusal says which. */
+test.each([
+  ["without its plan", true], ["without its token", true], ["without its credentials", true],
+  ["unread", false], ["hidden", false], ["at its limit too", false],
+] as const)("beside a full account, a refusal over a Claude account %s names it: %p, and keeps the reset", async (state, named) => {
+  registryWith(spare, [], claudeReserved);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  const full = { ...observation(claudeSpare, 100), engine: "claude" as const };
+  const later = { ...observation(claudeReserved, 100), engine: "claude" as const };
+  later.limits.session.resetsAt += 3_600;
+  agentRegistry().recordQuotaObservations(state === "at its limit too" ? [full, later] : [full]);
+  signIn(claudeSpare, { expiresAt: NOW + 7_200_000 });
+  signIn(claudeReserved, { expiresAt: NOW + 7_200_000, ...(state === "without its token" ? { ["access" + "Token"]: "" }
+    : state === "without its plan" || state === "hidden" ? { subscriptionType: null } : {}) });
+  if (state === "without its credentials") fs.rmSync(credentialsOf(claudeReserved));
+  if (state === "unread") fs.writeFileSync(credentialsOf(claudeReserved), "{", { mode: 0o600 });
+  if (state === "hidden") setClaudeAccountInactive(claudeReserved, true);
+  const allowedAccountIds = state === "hidden" ? [claudeSpare] : [claudeReserved, claudeSpare];
+  const resetsAt = full.limits.session.resetsAt;
+  const message = `no allowed claude account has capacity for project ${ATLAS} (allowed claude accounts: ${allowedAccountIds.join(", ")}); `
+    + `resetsAt=${new Date(resetsAt * 1_000).toISOString()}${named ? `; sign in again: ${claudeReserved}` : ""}`;
+  const said = async (launch: () => unknown) => { try { await launch(); return "launched"; } catch (error) { return (error as Error).message; } };
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  setSystemTime(new Date(NOW));
+  try {
+    for (const ranking of [undefined, "seat-recovery"] as const) {
+      const stage = accountManager.resolveProjectSpawn("claude", { project: ATLAS, ranking });
+      expect(stage).toEqual({ kind: "exhausted", resetsAt, allowedAccountIds, ...(named ? { signInAgain: [claudeReserved] } : {}) });
+      if (stage.kind === "available") throw new Error("the pool has no account left");
+      expect(new ProjectAccountRefusedError(stage, "claude", ATLAS).message).toBe(message);
+      /* A member who may not see the accounts learns neither the name nor the reset. */
+      expect(new ProjectAccountRefusedError(stage, "claude", ATLAS, undefined, true).message).toBe(`no claude account can take work for project ${ATLAS} right now`);
+      expect(await said(() => resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, ranking))).toBe(message);
+    }
+    expect(await said(() => resolveContinuityAccount("claude", null, ATLAS))).toBe(message);
+    expect(await said(() => resolveResumeAccountId("claude", null, ATLAS))).toBe(message);
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+  }
+});
+
+/* A seat replacement keeps to accounts with room when one is known. Room read
+   on an account no launch may take says nothing about the others. */
+test.each(["hidden", "without its plan", "without its token", "without its credentials", "signed in"] as const)("a seat replacement beside a default account with room that is %s", async (state) => {
+  registryWith(spare, [], claudeReserved);
+  agentRegistry().recordQuotaObservations([{ ...observation(claudeReserved, 40), engine: "claude" as const }]);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  const expiresAt = NOW + 3_600_000;
+  signIn(claudeSpare, { expiresAt });
+  signIn(claudeReserved, { expiresAt, ...(state === "without its plan" ? { subscriptionType: null } : state === "without its token" ? { ["access" + "Token"]: "" } : {}) });
+  if (state === "without its credentials") fs.rmSync(credentialsOf(claudeReserved));
+  if (state === "hidden") setClaudeAccountInactive(claudeReserved, true);
+  const taken = state === "signed in" ? claudeReserved : claudeSpare;
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  setSystemTime(new Date(NOW));
+  try {
+    for (const ranking of ["seat-recovery", undefined] as const) {
+      const stage = accountManager.resolveProjectSpawn("claude", { project: ATLAS, ranking });
+      expect(stage.kind === "available" && stage.account.accountId).toBe(taken);
+      expect((await resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, ranking)).accountId).toBe(taken);
+    }
+  } finally {
+    globalThis.fetch = fetchBefore;
+    setSystemTime();
+  }
+});
+
+test("the health pass never settles on a sign-in without its plan, and its refusal names both to repair", async () => {
+  registryWith(spare, [], claudeReserved);
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  signIn(claudeReserved, { expiresAt: Date.now() + 3_600_000, subscriptionType: null });
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
+  try {
+    /* The other sign-in names no expiry, so the health pass refuses it. */
+    for (const ranking of ["seat-recovery", undefined] as const) {
+      await expect(resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, ranking)).rejects.toThrow("Re-login Reserved reviewer or Spare reviewer in");
+    }
+  } finally { globalThis.fetch = fetchBefore; }
+});
+
+test("a hidden Claude account is neither launched on by itself nor named among the sign-ins to repair", async () => {
+  registryWith(spare, [], claudeReserved);
+  const refusal = () => resolveHealthySpawnAccount("claude", undefined, ATLAS).then(() => "", (error: Error) => error.message);
+  /* Both sign-ins fail the health pass, so its refusal lists what it considered. */
+  expect(await refusal()).toContain("Spare reviewer");
+  setClaudeAccountInactive(claudeSpare, true);
+  expect(await refusal()).toContain("Re-login Main or Reserved reviewer in");
+  signIn(claudeReserved, { subscriptionType: null });
+  expect(await refusal()).toContain("Re-login Main or Reserved reviewer in");
+});
+
+test("a decision form offers only accounts whose sign-in can take the work", async () => {
+  const { signedInClaudeAccounts } = await import("./claudeAccountDecisionForms");
+  bind([claudeReserved, claudeSpare], ATLAS, "claude");
+  expect(signedInClaudeAccounts(ATLAS).map((account) => account.id)).toEqual([claudeReserved, claudeSpare]);
+  signIn(claudeSpare, { subscriptionType: null });
+  expect(signedInClaudeAccounts(ATLAS).map((account) => account.id)).toEqual([claudeReserved]);
 });
 
 test("an automatic pick on a bound project is drawn from the pool, not the engine's routing", () => {

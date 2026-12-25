@@ -1,4 +1,4 @@
-import { seatMessageKeys as keys } from "./seatDeliveryKeys";
+import { isSeatRetirementNoticeId, seatMessageKeys as keys, seatRetirementNoticeId } from "./seatDeliveryKeys";
 import { orchestratorSeatSlotFor, orchestratorSeatFor, orchestratorRecipientRefusal, orchestratorRecipientRefusalAsync } from "./seats";
 
 import crypto from "node:crypto";
@@ -17,6 +17,7 @@ import { existingTeamStore } from "@/lib/team/store";
 import { admitConversationMember, settleMessageAuthor } from "@/lib/team/authorship";
 import { bindLegatusRelay, earlierRelayBindings, finishRelayPredecessor, finishRelayReservation, legatusSenderAllowed, relayBinding } from "@/lib/monitor/legatusRelay";
 import { relaySeatRevocation } from "./seatStore";
+import { noticeRetiredSeat, refreshRetiredSeatRecords } from "./seatRetirement";
 import { onLegatusRelayChange, onSeatChannelChange } from "./seatChannelSignal";
 
 
@@ -27,15 +28,24 @@ export function currentSeat(project: string, evidence?: ReturnType<typeof orches
   const seat = (evidence ?? orchestratorSeatSlotFor(project)).active;
   return seat?.state === "active" && seat.conversationId ? seat : null;
 }
-function verdict(refusal: ReturnType<typeof orchestratorRecipientRefusal>): SeatRecipientVerdict {
+/** What stops one send. The retirement notice of the epoch that ended is the
+    one send a replaced seat still takes, and only while that replacement
+    stands: a seat designated again must not be told to stop. */
+export function seatSendRefusal(refusal: ReturnType<typeof orchestratorRecipientRefusal>, operationId?: string): ReturnType<typeof orchestratorRecipientRefusal> {
+  if (!isSeatRetirementNoticeId(operationId) || refusal?.status === 503) return refusal;
+  if (refusal?.revokedSeatEpoch && operationId === seatRetirementNoticeId(refusal.revokedSeatEpoch)) return null;
+  return refusal ?? { status: 409, error: "This orchestrator holds its seat again; the replacement notice no longer applies." };
+}
+function verdict(recipient: ReturnType<typeof orchestratorRecipientRefusal>, operationId?: string): SeatRecipientVerdict {
+  const refusal = seatSendRefusal(recipient, operationId);
   return !refusal ? { kind: "open" } : refusal.status === 503 ? { kind: "unknown", reason: refusal.error }
     : { kind: "revoked", reason: SEND_SEAT_REVOKED_REASON, successorConversationId: refusal.successorConversationId, project: refusal.project, revokedAt: refusal.revokedAt, revokedSeatEpoch: refusal.revokedSeatEpoch };
 }
-export function seatRecipientVerdict(ids: readonly string[], resolveAlias?: (id: string) => string): SeatRecipientVerdict {
-  return verdict(orchestratorRecipientRefusal(ids, resolveAlias));
+export function seatRecipientVerdict(ids: readonly string[], resolveAlias?: (id: string) => string, operationId?: string): SeatRecipientVerdict {
+  return verdict(orchestratorRecipientRefusal(ids, resolveAlias), operationId);
 }
-export async function seatRecipientVerdictAsync(ids: readonly string[], resolveAlias?: (id: string) => string): Promise<SeatRecipientVerdict> {
-  return verdict(await orchestratorRecipientRefusalAsync(ids, resolveAlias));
+export async function seatRecipientVerdictAsync(ids: readonly string[], resolveAlias?: (id: string) => string, operationId?: string): Promise<SeatRecipientVerdict> {
+  return verdict(await orchestratorRecipientRefusalAsync(ids, resolveAlias), operationId);
 }
 
 
@@ -86,6 +96,10 @@ interface ChannelState {
   running?: Promise<void>;
   started: boolean;
   resumeAgenda?: boolean;
+  /** Revocations whose outgoing seat has been told, or needs no telling. */
+  noticed?: Set<string>;
+  /** Replaced conversations whose shell records wait for a readable store. */
+  records?: { retired: Set<string>; failures: number; timer?: ReturnType<typeof setTimeout> };
   relayProjects?: Set<string>;
   withdrawNative?: (conversationId: string, operationId: string) => Promise<boolean>;
 }
@@ -200,6 +214,7 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
     const records = await store();
     const candidates = new Map<string, SeatChannelRecord>();
     for (const owner of owners) {
+      if (isSeatRetirementNoticeId(owner.command.operationId)) continue;
       const previous = records.get(owner.command.operationId);
       if (previous && !active(previous)) continue;
       if (owner.terminalState && owner.terminalReason !== SEND_SEAT_REVOKED_REASON) continue;
@@ -213,6 +228,7 @@ async function reconcileRevocation(revocation: OrchestratorRevocation, ports: Om
       });
     }
     for (const delivery of held) {
+      if (isSeatRetirementNoticeId(delivery.command.operationId)) continue;
       if (delivery.state === "delivered" || delivery.state === "failed" && delivery.error !== SEND_SEAT_REVOKED_REASON) continue;
       if (candidates.has(delivery.command.operationId)) continue;
       const previous = records.get(delivery.command.operationId);
@@ -499,11 +515,22 @@ async function run(): Promise<void> {
   ]);
   const client = runtimeHostClient();
   if (!client) return;
+  const noticed = shared.noticed ??= new Set();
   for (const [key, revocation] of [...state().pending].slice(0, 8)) {
     try {
+      if (!noticed.has(key)) try {
+        if (await noticeRetiredSeat(revocation, { registry: agentRegistry(), client, enqueue: enqueueStructuredMessage,
+          settleSuccessor: async project => {
+            const { reconcileActiveOrchestratorSeat } = await import("./seatCommand");
+            await reconcileActiveOrchestratorSeat(project);
+          } })) noticed.add(key);
+      } catch (error) { // The redirects below go on; the notice is tried again.
+        console.error("[seat channel] retirement notice failed", error instanceof Error ? error.message : String(error));
+      }
       if (await reconcileSeatChannel(revocation, { registry: agentRegistry(), client, enqueue: enqueueStructuredMessage,
-        ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative })) {
+        ownsTraffic: viewerReleaseOwnsTraffic, now: Date.now, withdrawNative: state().withdrawNative }) && noticed.has(key)) {
         state().pending.delete(key);
+        noticed.delete(key);
         queueRelayProject(revocation.project);
       }
     } finally {
@@ -519,14 +546,34 @@ function queueRevocations(revocations: readonly OrchestratorRevocation[]): void 
   for (const row of revocations) state().pending.set(`${row.project}:${row.seatEpoch}`, row);
   schedule();
 }
+/** The shell fence follows the store at once; the notice and the redirects
+    keep their one-second schedule. A failed refresh is repeated until it
+    succeeds: a record left behind refuses the shell of a working seat. */
+function publishRetirements(revocations: readonly OrchestratorRevocation[]): void {
+  const records = state().records ??= { retired: new Set(), failures: 0 };
+  clearTimeout(records.timer);
+  records.timer = undefined;
+  const retired = [...new Set([...records.retired, ...revocations.map(row => row.conversationId)])];
+  records.retired.clear();
+  void import("@/lib/agent/registry")
+    .then(({ agentRegistry }) => refreshRetiredSeatRecords(agentRegistry(), retired))
+    .then(() => { records.failures = 0; }, error => {
+      console.error("[seat channel] retired seat records failed", error instanceof Error ? error.message : String(error));
+      for (const id of retired) records.retired.add(id);
+      records.timer ??= setTimeout(() => publishRetirements([]), Math.min(10_000, 1000 * 2 ** records.failures++));
+      records.timer.unref?.();
+    });
+}
 export function startSeatChannel(): void {
   withViewerOperation("orchestrator.seat-channel", () => {
     if (state().started) return;
     state().started = true;
     state().resumeAgenda = true;
-    onSeatChannelChange(queueRevocations);
+    onSeatChannelChange(revocations => { publishRetirements(revocations); queueRevocations(revocations); });
     onLegatusRelayChange(queueRelayProject);
-    queueRevocations(orchestratorRevocations().filter(row => Date.now() - Date.parse(row.revokedAt) < 24 * 60 * 60_000));
+    const recent = orchestratorRevocations().filter(row => Date.now() - Date.parse(row.revokedAt) < 24 * 60 * 60_000);
+    publishRetirements(recent);
+    queueRevocations(recent);
     // Persisted open rows are also resumed after their revocation ages out of the boot window.
     for (const row of collection()?.snapshotForController() ?? []) queueRevocations([{
       project: row.project, conversationId: row.fromConversationId, seatEpoch: row.revokedSeatEpoch, revokedAt: row.revokedAt,

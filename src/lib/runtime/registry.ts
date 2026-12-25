@@ -60,6 +60,7 @@ import type { StructuredHostTerminationDependencies } from "./structuredHostCont
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
 import { withStructuredSetupCustody } from "./structuredSetupCustody";
+import { watchHostTree } from "./stoppingTree";
 
 export { structuredHostsEnabled };
 
@@ -277,11 +278,16 @@ interface ObservableStructuredHost {
   setWriterFence(check: () => boolean): void;
   setPersistenceFlush?(flush: () => Promise<void>): void;
   onStateChange(listener: (state: HostState) => void): () => void;
+  /** Whether this host signalled its child after the listener below recorded
+      the child's tree. */
+  capturedTreeSignalled?(): boolean;
   setTerminationCapture?(listener: ((root: number, tree: readonly ProcessIdentity[]) => boolean | Promise<boolean>) | null): void;
 }
 
 const DEFAULT_TERMINATION_RETRY_MS = 5_000;
 const HOST_STOP_SOURCE = "structured-host-stop";
+/** A captured tree whose host sent no signal by then is not being stopped. */
+const CAPTURED_STOP_START_MS = 2_000;
 
 export const DEFAULT_CURSOR_DEBOUNCE_MS = 30_000;
 
@@ -352,6 +358,7 @@ async function bindStructuredHostPersistence(
      captured. Another stop's capture is that stop's to finish, so this
      binding gives its terminal write up to it; its own it finishes itself. */
   let ownCapture = false;
+  let treeCaptured = false;
   const cursorDebounceMs = Number.isFinite(options.cursorDebounceMs)
     ? Math.max(0, options.cursorDebounceMs!)
     : DEFAULT_CURSOR_DEBOUNCE_MS;
@@ -425,37 +432,49 @@ async function bindStructuredHostPersistence(
      (#2790). That capture refuses a successor once the child is gone. A row
      recording another live process cannot take it; a refusal keeps the
      child running under its own fence. */
-  host.setTerminationCapture?.((rootPid, tree) => withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
-    let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
-    let root = entry?.structuredHost?.process ?? null;
-    /* The first checkpoint may still be deferred over a pending row or the
-       dead predecessor a reclaim retained. Keep the process we bound, even
-       if newer health is terminal. Install it only under this live claim,
-       then capture the tree in the same batch before its first signal. */
-    const columns = columnsFromState(initialState, writerClaimEpoch);
-    const boundRoot = columns.process;
-    if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
-    if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
-      && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
-      if (root && !processIdentityProvenDead(root)) return false;
-      const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
-      if (!bound) return false;
-      entry = bound;
-      root = bound.structuredHost?.process ?? null;
-    }
-    if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
-    if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
-      || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
-    if (!root.startIdentity || !root.bootEpoch) return false;
-    const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
-    const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
-    if (!capture) return false;
-    /* Another stop's capture is that stop's to finish, unless this one named
-       a process it had not. */
-    if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
-      && (!prior || capture.added.length > 0)) ownCapture = true;
-    return true;
-  })));
+  host.setTerminationCapture?.((rootPid, tree) => {
+    const boundRoot = columnsFromState(initialState, writerClaimEpoch).process;
+    /* Watched from here until the ladder below ends it: the write that follows
+       and the host's own stop both give a captured tool time to start more. */
+    const askedAt = performance.now();
+    const watch = boundRoot?.pid === rootPid && boundRoot.startIdentity && boundRoot.bootEpoch
+      ? watchHostTree(boundRoot, tree, { readAt: askedAt,
+        wanted: () => host.capturedTreeSignalled?.() === true || performance.now() - askedAt < CAPTURED_STOP_START_MS })
+      : null;
+    return withoutOperationLease(() => registry.deliveryWriteBatchOrBusy({ label: "registry.host-stop-capture" }, () => {
+      let entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+      let root = entry?.structuredHost?.process ?? null;
+      /* The first checkpoint may still be deferred over a pending row or the
+         dead predecessor a reclaim retained. Keep the process we bound, even
+         if newer health is terminal. Install it only under this live claim,
+         then capture the tree in the same batch before its first signal. */
+      const columns = columnsFromState(initialState, writerClaimEpoch);
+      if (!boundRoot || boundRoot.pid !== rootPid || !boundRoot.startIdentity || !boundRoot.bootEpoch) return false;
+      if (entry?.structuredHost && (!root || !sameRecordedProcessIdentity(root, boundRoot)) && entry.claimOwner === claimOwner
+        && entry.claimEpoch === writerClaimEpoch && entry.structuredHost.writerClaimEpoch === writerClaimEpoch) {
+        if (root && !processIdentityProvenDead(root)) return false;
+        const bound = registry.setStructuredHostClaimed(key, columns, registryStatus(initialState), claimOwner, writerClaimEpoch);
+        if (!bound) return false;
+        entry = bound;
+        root = bound.structuredHost?.process ?? null;
+      }
+      if (!entry || !root || !sameRecordedProcessIdentity(root, boundRoot)) return false;
+      if (entry.claimOwner !== claimOwner || entry.claimEpoch !== writerClaimEpoch
+        || entry.structuredHost?.writerClaimEpoch !== writerClaimEpoch) return false;
+      if (!root.startIdentity || !root.bootEpoch) return false;
+      const prior = (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
+      watch?.include(entry.structuredTerminationSurvivors ?? []);
+      const capture = registry.captureStructuredTerminationSurvivors(key, root, tree, HOST_STOP_SOURCE);
+      if (!capture) return false;
+      /* Another stop's capture is that stop's to finish, unless this one named
+         a process it had not. */
+      if (!failed && entry.claimOwner === claimOwner && entry.claimEpoch === writerClaimEpoch
+        && (!prior || capture.added.length > 0)) ownCapture = true;
+      // Read from the live child: it still ran after its tree was recorded.
+      treeCaptured = processIdentityStatus(root) === "alive";
+      return true;
+    }));
+  });
 
   let updates = Promise.resolve();
   let checkpointQueued = false;
@@ -561,7 +580,9 @@ async function bindStructuredHostPersistence(
   const settleHeldTerminal = () => {
     if (settling || failed || heldTerminal === null) return;
     settling = true;
-    void endHostStopCapture(registry, key, claimOwner, writerClaimEpoch, options.terminationStop)
+    void endHostStopCapture(registry, key, claimOwner, writerClaimEpoch, {
+      ...options.terminationStop, retainedTreeStopped: treeCaptured && host.capturedTreeSignalled?.() === true,
+    })
       .catch(() => "retry" as const)
       .then(async (outcome) => {
         settling = false;
@@ -1194,10 +1215,10 @@ async function endRecordedStructuredTree(
     withdrawCapturedTree: () => registry.deliveryWriteOrBusy({ label: "registry.orphan-withdraw" }, () => {
       if (capture) registry.withdrawStructuredTerminationSurvivors(key, root, capture, source);
     }),
-    retireRegistryEntry: (target, expected, confirmed, _custody, confirmedScope) =>
+    retireRegistryEntry: (target, expected, confirmed, _custody, confirmedScope, treeConfirmed) =>
       registry.deliveryWriteOrBusy({ label: "registry.orphan-settle" }, () => {
         if (authorize()) return false;
-        return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope);
+        return registry.settleStructuredTerminationSurvivors(target, expected, confirmed, source, confirmedScope, treeConfirmed);
       }),
     ...dependencies,
     /* Recovery acts without an operator's request, so it ends only the
@@ -1246,7 +1267,7 @@ async function endRecordedStructuredTree(
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
   "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
-  | "spareBackgroundCommands"> & {
+  | "spareBackgroundCommands" | "retainedTreeStopped"> & {
     /** Every pid the recorded scope holds. */
     scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
     /** Told why the stop refused, by a caller that reports it itself. */

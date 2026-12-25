@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 
-import { AgentRegistry, conversationLookupFromSnapshot, failedUnstagedLaunchSetup, CORRUPT_HELD_DELIVERY_IMAGES_ERROR, DeliveryReservationConflictError, SPAWN_STARTING_ADMISSION_LEASE_MS, SupersedenceConflictError } from "@/lib/agent/registry";
+import { AgentRegistry, conversationLookupFromSnapshot, failedUnstagedLaunchSetup, CORRUPT_HELD_DELIVERY_IMAGES_ERROR, DeliveryReservationConflictError, SPAWN_STARTING_ADMISSION_LEASE_MS, structuredTreeExitConfirmed, SupersedenceConflictError } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture, withLegacySpawnFixtureTitles } from "@/lib/agent/registryTestFixtures";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
@@ -3904,6 +3904,33 @@ describe("structured host retirement (issue #1199)", () => {
     });
   }
 
+  test("a stop through the host's own runtime retires the row whose claim that host gave up, and never a successor's", () => {
+    const root = { pid: 424_320, startIdentity: "424320:engine" };
+    const alive = new Set([root.pid]);
+    const store = registry((owner) => alive.has(owner.pid));
+    const owner = "structured-host:fixture";
+    const seeded = hostedEntry(root);
+    store.upsert({ ...seeded, claimEpoch: 1, claimOwner: owner, structuredHost: { ...seeded.structuredHost!, writerClaimEpoch: 1 } });
+    const read = { claimEpoch: 1, claimOwner: owner, writerClaimEpoch: 1, process: root };
+    const custody = { ...read, claimMayBeReleased: true };
+    expect(store.releaseStructuredHostClaim(KEY, owner, 1)).toBeTruthy();
+    alive.delete(root.pid);
+    const row = () => store.readOnlySnapshot().entries[`codex:${KEY.sessionId}`]!;
+    expect(row().claimOwner).toBeNull();
+    const released = structuredClone(row());
+
+    const next = { pid: 424_321, startIdentity: "424321:successor" };
+    alive.add(next.pid);
+    expect(store.claimStructuredHost(KEY, next, { allowUnhosted: true })).toMatchObject({ claimEpoch: 2 });
+    expect(store.terminateStructuredHost(KEY, root, [root], custody)).toBeFalse();
+    expect(row().claimEpoch).toBe(2);
+
+    store.upsert(released);
+    expect(store.terminateStructuredHost(KEY, root, [root], read)).toBeFalse();
+    expect(store.terminateStructuredHost(KEY, root, [root], custody)).toBeTrue();
+    expect(row()).toMatchObject({ status: "dead", claimOwner: null, structuredHost: null });
+  });
+
   /* #2790: an orphan stop lifts its captured tree only when every captured
      writer is proven gone, and leaves the stopped root recorded so the claim
      that follows reads the same columns a reaped host leaves. */
@@ -4172,5 +4199,52 @@ for (const proof of [true, false]) test(`failed setup cleanup ${proof ? "with a 
     if (engine.exitCode === null && engine.signalCode === null) engine.kill("SIGKILL");
     await Promise.all([waiter.exited, engine.exited]);
     store.close();
+  }
+});
+
+test.each(["off", "sqlite"] as const)("the proof that a host's tree is gone needs a capture, survives a reopen and ends with the next claim (sqlite %s)", (sqliteMode) => {
+  const filename = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "llv-registry-tree-exit-")), "agent-registry.json");
+  const open = () => new AgentRegistry(filename, () => false, undefined, { sqliteMode });
+  let store = open();
+  try {
+    const entry = { ...spawnEntry(`/sessions/${crypto.randomUUID()}.jsonl`), status: "dead" as const };
+    const row = () => store.readOnlySnapshot().entries[`codex:${entry.key.sessionId}`]!;
+    const root = (pid: number) => ({ pid, startIdentity: `${pid}:root`, bootEpoch: "fixture-boot" });
+    const host = (process: ReturnType<typeof root> | null) => ({ kind: "codex-app-server" as const, endpoint: "stdio:fixture", process,
+      eventCursor: 0, protocolVersion: null, writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] });
+
+    // A dead root alone proves nothing about its tree, whatever the row retains.
+    store.upsert({ ...entry, structuredHost: host(root(43_001)) });
+    expect(store.terminateStructuredHost(entry.key, root(43_001))).toBeTrue();
+    expect(row()).toMatchObject({ structuredTerminationSurvivors: [], hostExitProcess: root(43_001) });
+    expect(structuredTreeExitConfirmed(row())).toBeFalse();
+
+    store.setStructuredHost(entry.key, host(root(43_002)), "dead");
+    expect(store.terminateStructuredHost(entry.key, root(43_002), [], undefined, null, true)).toBeTrue();
+    // A later retirement of the same row keeps what was proven.
+    expect(store.terminateStructuredHost(entry.key)).toBeTrue();
+    store.close();
+    store = open();
+    expect(structuredTreeExitConfirmed(row())).toBeTrue();
+    // An older release claims without clearing the field: the epoch voids it.
+    expect(structuredTreeExitConfirmed({ ...row(), claimEpoch: row().claimEpoch + 1 })).toBeFalse();
+    expect(structuredTreeExitConfirmed({ ...row(), hostExitProcess: root(43_003) })).toBeFalse();
+
+    expect(store.claimStructuredHost(entry.key, root(43_010), { allowUnhosted: true, setupHost: host(null) })).not.toBeNull();
+    expect(row().structuredTreeExit).toBeUndefined();
+    expect(store.terminateStructuredHost(entry.key)).toBeTrue();
+    expect(row().hostExitProcess).toEqual(root(43_002));
+    expect(structuredTreeExitConfirmed(row())).toBeFalse();
+
+    // Settling a capture keeps the root on the row and carries the same proof.
+    store.setStructuredHost(entry.key, host(root(43_004)), "dead");
+    expect(store.settleStructuredTerminationSurvivors(entry.key, root(43_004), [])).toBeTrue();
+    expect(structuredTreeExitConfirmed(row())).toBeFalse();
+    expect(store.settleStructuredTerminationSurvivors(entry.key, root(43_004), [], "fixture", null, true)).toBeTrue();
+    expect(row().structuredHost?.process).toEqual(root(43_004));
+    expect(structuredTreeExitConfirmed(row())).toBeTrue();
+  } finally {
+    store.close();
+    fs.rmSync(path.dirname(filename), { recursive: true, force: true });
   }
 });

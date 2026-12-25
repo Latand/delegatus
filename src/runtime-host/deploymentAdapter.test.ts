@@ -157,6 +157,7 @@ test("host adapter exposes fixed actions and carries structured release data", a
     if (action === "build-candidate" || action === "current-release") return release;
     if (action === "current-mcp-runtime") return mcpRuntime;
     if (action === "reconcile-mcp-runtime") return reconciliation;
+    if (action === "copy-state") return { copied: true };
     if (action === "promote") return publication;
     if (action === "rollback") return { ...publication, action: "restore" };
     if (action === "verify-host-successor") return runtimeHostHandoff;
@@ -179,6 +180,7 @@ test("host adapter exposes fixed actions and carries structured release data", a
   await adapter.verifyCandidate(candidate);
   expect(await adapter.currentMcpRuntime()).toEqual(mcpRuntime);
   expect(await adapter.reconcileMcpRuntime(revision)).toEqual(reconciliation);
+  await adapter.copyState();
   expect(await adapter.promote(candidate)).toEqual(publication);
   await adapter.verifyPromoted(candidate);
   expect(await adapter.rollback(release, candidate, mcpRuntime)).toEqual({ ...publication, action: "restore" });
@@ -187,12 +189,26 @@ test("host adapter exposes fixed actions and carries structured release data", a
   await adapter.completeRuntimeHostHandoff({ image: candidate.image, revision: candidate.revision, container: "runtime-host-successor" });
 
   expect(calls.map((call) => call.action)).toEqual([
-    "resolve-revision", "build-candidate", "start-candidate", "verify-candidate", "current-mcp-runtime", "reconcile-mcp-runtime", "promote", "verify-promoted", "rollback", "stage-host-successor", "verify-host-successor", "complete-host-handoff", "complete-host-handoff",
+    "resolve-revision", "build-candidate", "start-candidate", "verify-candidate", "current-mcp-runtime", "reconcile-mcp-runtime", "copy-state", "promote", "verify-promoted", "rollback", "stage-host-successor", "verify-host-successor", "complete-host-handoff", "complete-host-handoff",
   ]);
   expect(calls[1]?.input).toEqual({ deploymentId: "deploy-1", revision: "a".repeat(40) });
-  expect(calls[11]?.input).toEqual({ generation: hostGeneration });
+  expect(calls[12]?.input).toEqual({ generation: hostGeneration });
   expect(calls.at(-1)?.input).toEqual({ generation: { image: candidate.image, revision: candidate.revision, container: "runtime-host-successor" } });
   expect(calls.every((call) => !Object.hasOwn(call.input, "command") && !Object.hasOwn(call.input, "args"))).toBe(true);
+});
+
+test("state copies the adapter refused or did not confirm stop the caller", async () => {
+  const retry = { reason: "candidate-rehearsal", after: "2026-12-01T00:30:00.000Z" };
+  const answering = (answer: Record<string, unknown>) => new HostCommandViewerDeploymentAdapter(async () => answer);
+  await expect(answering({ copyRefused: "1 bytes are free", retry }).copyState())
+    .rejects.toMatchObject({ message: "1 bytes are free", retry });
+  await expect(answering({}).copyState()).rejects.toThrow("did not confirm the state copies");
+  await expect(answering({ copied: "yes" }).copyState()).rejects.toThrow("did not confirm the state copies");
+  /* Only a resumed promotion can already be switching. */
+  await expect(answering({ switching: true }).copyState()).rejects.toThrow("did not confirm the state copies");
+  const release = { image: "viewer:abc", container: "candidate-abc", endpoint: "http://127.0.0.1:18001", revision: "a".repeat(40) };
+  await answering({ switching: true }).copyState(release);
+  await expect(answering({ copyRefused: "1 bytes are free", retry }).copyState(release)).rejects.toMatchObject({ message: "1 bytes are free", retry });
 });
 
 /* #1412: the adapter repeats `complete-host-handoff` after the successor's

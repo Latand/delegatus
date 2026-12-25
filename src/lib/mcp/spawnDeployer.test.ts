@@ -341,7 +341,9 @@ test.each(["worker", "unknown", "superseded", "no-generation", "cross-project", 
       rootConversationId: "conversation_operator", callerAttribution: SEAT, crossProjectRequest: "Deploy this project" };
     expect(await h.service.callTool("spawn_agent", args)).toMatchObject({ ok: false, code: "deployer_spawn_caller_unauthorized" });
     expect(await h.store.lookup(`spawn_agent:${args.clientRequestId}`)).toBeNull();
-    await expect(h.bindings.spawn_agent(args)).rejects.toThrow("only the target project's designated orchestrator seat");
+    // A replaced seat is told who holds the project now.
+    await expect(h.bindings.spawn_agent(args)).rejects.toThrow(scenario === "revoked"
+      ? "This orchestrator was replaced" : "only the target project's designated orchestrator seat");
     expect(h.posts).toEqual([]);
   },
 );
@@ -375,7 +377,7 @@ test("revocation after a deployer claim is rechecked before dispatch through an 
     return result;
   };
   expect(await h.service.callTool("spawn_agent", deployArgs())).toMatchObject({ ok: false, details: {
-    code: "deployer_spawn_caller_unauthorized", outcome: "not-executed", evidence: "dispatch-refused",
+    code: "orchestrator_seat_revoked", outcome: "not-executed", evidence: "dispatch-refused",
   } });
   expect(claims).toBe(1);
   expect(h.posts).toEqual([]);

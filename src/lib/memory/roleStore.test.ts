@@ -59,7 +59,7 @@ const rule = (id: string, text: string, createdAt = "2026-10-07T10:00:00.000Z"):
 
 test("startup lines keep rule ids and omit the recorded explanation", () => {
   const block = renderLearnedRules([{ scope: "machine", rules: [rule("r_example", "Check every write before returning its acknowledgement.")] }]);
-  expect(block).toContain("- [r_example] Check every write before returning its acknowledgement.");
+  expect(block).toContain("- [r_example] 2026-10-07 Check every write before returning its acknowledgement.");
   expect(block).not.toContain("Why:");
   expect(block).not.toContain("it cost a review round");
 });
@@ -180,7 +180,8 @@ test("two lessons stay two records with their own ids and render as two items, n
   /* The builder's own section; the machine scope is shared with the other tests in this file. */
   const section = learnedRulesBlock(project, "builder").split("\n\n").find((part) => part.startsWith("Role rules · Builder on this project"))!;
   const items = section.split("\n").filter((line) => line.startsWith("- ["));
-  expect(items).toEqual([`- [${left[1]!.id}] ${second}`, `- [${left[0]!.id}] ${first}`]);
+  const day = builder.active[0]!.createdAt.slice(0, 10);
+  expect(items).toEqual([`- [${left[1]!.id}] ${day} ${second}`, `- [${left[0]!.id}] ${day} ${first}`]);
 });
 
 test("a generated id that is already taken is drawn again: no lesson is ever overwritten, within one call or across scopes", () => {
