@@ -1,9 +1,11 @@
+import { bootEn } from "./boot";
 import type { Dictionary } from "./core";
 
 /* English is the default locale. Keys are grouped by feature namespace.
    Plural entries use Intl.LDMLPluralRule forms; {name} placeholders are
    filled from t()'s params. uk.ts must mirror this key set. */
 export const en = {
+  ...bootEn,
   "chatgptPlan.title": "ChatGPT plan",
   "chatgptPlan.ownerOnly": "The person who runs this Delegatus installation can connect the plan. Your Voice Delegatus calls do not use it.",
   "chatgptPlan.intro": "Sign in with ChatGPT so Voice Delegatus’s text turns run on your ChatGPT plan instead of the OpenAI API key.",
@@ -1001,7 +1003,6 @@ export const en = {
 
   /* The sidebar and the Overview (docs/design/navigation-rewrite/README.md). */
   "nav.newAgent": "New agent",
-  "nav.overview": "Overview",
   "nav.projects": "Projects",
   "nav.allProjects": "All projects",
   "nav.archive": "Archive",
@@ -1030,8 +1031,6 @@ export const en = {
   "nav.belowAccounts": { one: "{count} more account below", other: "{count} more accounts below" },
   "nav.belowAgents": { one: "{count} more agent below", other: "{count} more agents below" },
   "nav.belowMore": "More below",
-  "overview.needs": "Needs you",
-  "overview.inProgress": "In progress",
   "overview.stopped": "Stopped",
   "overview.noForms": "No questions for you",
   "overview.noFormsHint": "A form appears here when an agent needs your answer.",
@@ -1076,7 +1075,6 @@ export const en = {
   "nav.start.send": "Start",
   "nav.start.sending": "Starting…",
   "nav.start.refused": "The agent did not start. New agent keeps your text.",
-  "rail.overview": "Overview",
   "rail.menu": "More",
   "rail.menuLanguage": "Language",
   "rail.menuNotificationsOn": "Notifications: on",
@@ -1207,7 +1205,6 @@ export const en = {
   "dash.workflow": "Workflow",
   "dash.newTask": "New task",
   "dash.pipelinesUnavailable": "Pipelines are temporarily unavailable: the pipelines state file could not be read. Other panels stay live.",
-  "dash.loadingBoard": "Loading the board…",
   /* #2071: the title while a project's name is not known after a certified
      answer, and the line that says the board shows a cached answer. */
   "dash.projectUnnamed": "Unnamed project",
@@ -2784,7 +2781,6 @@ export const en = {
   "legatus.form.seatTick.wakesHead": "Legatus wakes",
   "legatus.form.status.awaitingDecision": "Legatus is waiting on your decision",
   "legatus.screenAria": "Legatus",
-  "legatus.rail.row": "Legatus",
   "legatus.rail.newAgent": "New agent",
   "legatus.notStarted.title": "Legatus is not running",
   "legatus.notStarted.body": "Legatus watches the orchestrators of every project on every linked machine. Starting it gives it a seat and a chat; it answers no form for you.",
@@ -4700,7 +4696,6 @@ export const en = {
   "catalog.unreachable": "catalog unavailable",
   "catalog.errorTitle": "Couldn't load the session catalog",
   "catalog.errorBody": "The Delegatus server did not answer, so what is running is unknown.",
-  "catalog.retry": "Retry",
   "catalog.attempts": { one: "{count} failed attempt", other: "{count} failed attempts" },
 
   "launch.account": "Account",
@@ -4710,7 +4705,6 @@ export const en = {
   "launch.signInFirst": "Sign in to {engine} first",
   "launch.accountSignedOut": "{label} is signed out of {engine}.",
 
-  "orchPanel.title": "Orchestrator",
   "orchPanel.toggleAria": "Orchestrator panel",
   "orchPanel.regionAria": "Orchestrator for {project}",
   "orchPanel.previousSeats": "Previous seats",
@@ -5587,9 +5581,7 @@ export const en = {
   /* Mobile v2 board + host sheet (#1439, lane 2): the triage list the phone
      opens on, and the one place host detail lives. Append-only, keys prefixed
      mobile2.board.* / mobile2.host.* */
-  "mobile2.board.orchestrator": "Orchestrator",
   "mobile2.board.needsYou": "Needs you",
-  "mobile2.board.working": "Working",
   "mobile2.board.recent": "Recent",
   "mobile2.board.pipelines": "Pipelines",
   "mobile2.board.nothingRunning": "Nothing is running.",
@@ -5967,10 +5959,6 @@ export const en = {
   "kanban.hold.kind.postponed": "Postponed",
   "kanban.hold.kind.external": "Outside dependency",
   "kanban.hold.kind.unstated": "No reason given",
-  "kanban.status.inbox": "Inbox",
-  "kanban.status.assigned": "In progress",
-  "kanban.status.blocked": "Waiting",
-  "kanban.status.done": "Done",
   "kanban.statusHint.inbox": "Not started yet",
   "kanban.statusHint.assigned": "Started tasks and work that has stopped",
   "kanban.statusHint.blocked": "Waiting for your decision, access or a setting you control",
@@ -8020,7 +8008,6 @@ export const en = {
   "selfUpdate.confirm.aria": "Confirm runtime host restart",
   "selfUpdate.reconnect.waiting": "Web is restarting. This page reconnects when it answers again.",
   "selfUpdate.reconnect.newVersion": "Web now runs {sha}. Reload the page to use it.",
-  "selfUpdate.reconnect.reload": "Reload",
   "selfUpdate.footer.live": "Live",
   "selfUpdate.footer.polling": "Live updates unavailable, polling",
   "selfUpdate.footer.connecting": "Connecting…",

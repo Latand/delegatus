@@ -1,0 +1,272 @@
+{
+ "design": "docs/design/board-cold-load-summary.md",
+ "section": "Result of the page, lane-row and first-screen work",
+ "measured": "2026-12-25 03:00–03:32 UTC",
+ "base": "0001db4080",
+ "head": "cd22d6cf2f",
+ "state": "synthetic with registry indexes prepared, 7000 tasks, 250 lanes and 1000 conversations. Board carries 1805 tasks and 222 lanes.",
+ "conditions": "production builds; opens alternate one by one; only the measured server runs; phone 390x844 uk, CPU x4, empty cache; wifi = 5 MB/s 20 ms, slow = 200 kB/s 150 ms; desktop 1440x900 without limits",
+ "values": "[lowest, median, highest]",
+ "runner": {
+  "pinnedCpus": 2,
+  "load1AtOpen": [
+   6.32,
+   9.66,
+   9.99
+  ]
+ },
+ "phone": {
+  "wifi:main": {
+   "opens": 5,
+   "firstCardMs": [
+    3183,
+    3271,
+    4108
+   ],
+   "wholeBoardMs": [
+    3125,
+    3215,
+    4000
+   ],
+   "idleMs": [
+    3368,
+    3465,
+    4334
+   ],
+   "pageDownloadMs": [
+    656,
+    741,
+    782
+   ],
+   "pageStartMs": [
+    604,
+    640,
+    820
+   ],
+   "serverMs": [
+    29,
+    32,
+    72
+   ],
+   "catalogDownloadMs": [
+    524,
+    539,
+    553
+   ],
+   "parseMs": [
+    53,
+    65,
+    74
+   ],
+   "drawMs": [
+    1215,
+    1350,
+    1823
+   ],
+   "pageBytes": 1887730,
+   "catalogBytes": 2340518,
+   "scrollWidth": [
+    390
+   ],
+   "cards": [
+    65
+   ]
+  },
+  "wifi:branch": {
+   "opens": 5,
+   "firstCardMs": [
+    2437,
+    3126,
+    4430
+   ],
+   "wholeBoardMs": [
+    2844,
+    3712,
+    5370
+   ],
+   "idleMs": [
+    3176,
+    4129,
+    6564
+   ],
+   "pageDownloadMs": [
+    510,
+    721,
+    809
+   ],
+   "pageStartMs": [
+    613,
+    760,
+    850
+   ],
+   "serverMs": [
+    21,
+    42,
+    680
+   ],
+   "catalogDownloadMs": [
+    303,
+    308,
+    331
+   ],
+   "parseMs": [
+    51,
+    88,
+    97
+   ],
+   "drawMs": [
+    901,
+    1476,
+    1909
+   ],
+   "pageBytes": 1316087,
+   "catalogBytes": 1327913,
+   "scrollWidth": [
+    390
+   ],
+   "cards": [
+    65
+   ]
+  },
+  "slow:main": {
+   "opens": 5,
+   "firstCardMs": [
+    23872,
+    24149,
+    25783
+   ],
+   "wholeBoardMs": [
+    23817,
+    24098,
+    25697
+   ],
+   "idleMs": [
+    24660,
+    24871,
+    27160
+   ],
+   "pageDownloadMs": [
+    9905,
+    9909,
+    9920
+   ],
+   "pageStartMs": [
+    480,
+    804,
+    1247
+   ],
+   "serverMs": [
+    151,
+    366,
+    698
+   ],
+   "catalogDownloadMs": [
+    11779,
+    11787,
+    11990
+   ],
+   "parseMs": [
+    37,
+    63,
+    125
+   ],
+   "drawMs": [
+    1213,
+    1239,
+    1860
+   ],
+   "pageBytes": 1887730,
+   "catalogBytes": 2340040,
+   "scrollWidth": [
+    390
+   ],
+   "cards": [
+    65
+   ]
+  },
+  "slow:branch": {
+   "opens": 5,
+   "firstCardMs": [
+    15501,
+    15633,
+    15763
+   ],
+   "wholeBoardMs": [
+    16295,
+    16333,
+    16865
+   ],
+   "idleMs": [
+    16464,
+    16653,
+    17273
+   ],
+   "pageDownloadMs": [
+    7048,
+    7062,
+    7115
+   ],
+   "pageStartMs": [
+    401,
+    525,
+    570
+   ],
+   "serverMs": [
+    347,
+    361,
+    386
+   ],
+   "catalogDownloadMs": [
+    6678,
+    6682,
+    6690
+   ],
+   "parseMs": [
+    33,
+    40,
+    52
+   ],
+   "drawMs": [
+    859,
+    1016,
+    1099
+   ],
+   "pageBytes": 1316087,
+   "catalogBytes": 1327425,
+   "scrollWidth": [
+    390
+   ],
+   "cards": [
+    65
+   ]
+  }
+ },
+ "desktop": {
+  "main": {
+   "opens": 7,
+   "firstCardMs": [
+    1505,
+    1839,
+    6060
+   ],
+   "conversationFirstRowMs": [
+    264,
+    281,
+    581
+   ]
+  },
+  "branch": {
+   "opens": 7,
+   "firstCardMs": [
+    1419,
+    1908,
+    2617
+   ],
+   "conversationFirstRowMs": [
+    281,
+    293,
+    326
+   ]
+  }
+ }
+}

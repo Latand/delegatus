@@ -10,8 +10,7 @@ import type { FileEntry } from "@/lib/types";
 import { ConversationRoleScope } from "../brand/RoleAvatar";
 import { HintScope } from "../Hint";
 import { AgentControlStrip } from "../AgentControlStrip";
-import { LogFeed } from "../LogFeed";
-import { ConversationComposer } from "../ConversationComposer";
+import { ConversationComposer, LogFeed } from "../onDemand/conversation";
 import { useAgentCapabilities } from "../useAgentCapabilities";
 
 const noop = () => undefined;

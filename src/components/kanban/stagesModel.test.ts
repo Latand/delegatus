@@ -315,6 +315,12 @@ test("an edit's outcome is read from the stage: waiting, untouched, included, en
   /* The stage's prompt froze with the edit's words in it. */
   expect(draftOutcome(started("{{prev.output}}\n\nMerge after the  warm query."), "merge", edit)).toBe("included");
   expect(draftOutcome(started("{{prev.output}}\n\nStage merge."), "merge", edit)).toBe("undelivered");
+  /* A board row carries no prompt, so it cannot tell the two apart; what its attempts tell, it still says. */
+  const row = (pipeline: Pipeline) => ({ ...pipeline, stages: pipeline.stages.map((entry) => ({ ...entry, prompt: "" })), omitted: { texts: true } }) as Pipeline;
+  expect(draftOutcome(row(started("{{prev.output}}\n\nMerge after the  warm query.")), "merge", edit)).toBe("unread");
+  expect(draftOutcome(row(started("{{prev.output}}\n\nStage merge.")), "merge", edit)).toBe("unread");
+  expect(draftOutcome(row(retrying), "merge", edit)).toBe("waiting");
+  expect(draftOutcome(row(started("{{prev.output}}\n\nStage merge.")), "merge", { text: "Stage merge.", base: "Stage merge." })).toBe("untouched");
   /* Closed while the stage's attempt was still only recorded. */
   expect(draftOutcome(started("{{prev.output}}\n\nStage merge.", neverRan, "closed"), "merge", edit)).toBe("ended-before-start");
   expect(draftOutcome({ ...retrying, state: "completed" } as Pipeline, "merge", edit)).toBe("ended-before-start");

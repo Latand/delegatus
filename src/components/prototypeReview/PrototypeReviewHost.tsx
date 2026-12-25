@@ -10,7 +10,7 @@ import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { isSecretRequestId, type SecretRequestNotice } from "@/lib/secretRequests/view";
 import type { BoardTask } from "@/lib/tasks/types";
 
-import { PrototypeReview } from "./PrototypeReview";
+import { PrototypeReview } from "@/components/onDemand/dialogs";
 import { publishPrototypeNotices, publishSecretRequestNotices } from "./prototypeReviewStore";
 
 /**

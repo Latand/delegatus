@@ -51,11 +51,12 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-test("the first subscriber on a settled stream connects on the short window", () => {
+test("the first pane connects in the next task and a closed pane never connects", () => {
   subscribe("/sessions/a.jsonl");
-  jest.advanceTimersByTime(39);
+  const undo = subscribe("/sessions/unused.jsonl");
+  undo();
   expect(FakeEventSource.connects.length).toBe(0);
-  jest.advanceTimersByTime(1);
+  jest.advanceTimersByTime(0);
   expect(FakeEventSource.connects.length).toBe(1);
   expect(FakeEventSource.connects[0]!.subs.map((sub) => sub.path)).toEqual(["/sessions/a.jsonl"]);
 });

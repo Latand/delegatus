@@ -19,7 +19,7 @@ const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
 const { GET, PUT } = await import("@/app/api/onboarding/route");
 const { GET: GET_ROLES } = await import("@/app/api/roles/route");
-const { OnboardingHost } = await import("@/components/onboarding/OnboardingDialog");
+const { OnboardingHost } = await import("@/components/onboarding/OnboardingHost");
 const { openOnboarding, resetOnboardingSnapshotForTests } = await import("@/components/onboarding/useOnboarding");
 
 /* Signed out, so the Accounts step marks nothing by itself and every write the tests see is the close. */

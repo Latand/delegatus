@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 
+import { LanguageGate } from "@/components/LanguageGate";
 import { TeamPage, type TeamTab } from "@/components/team/TeamPage";
 import { PRODUCT_NAME } from "@/lib/brand";
 
@@ -16,5 +17,5 @@ export default async function Team({ searchParams }: { searchParams: Promise<{ [
   const tab = Array.isArray(params.tab) ? params.tab[0] : params.tab;
   const initialTab = TABS.includes(tab as TeamTab) ? tab as TeamTab : "members";
   const create = Array.isArray(params.create) ? params.create[0] : params.create;
-  return <TeamPage initialTab={initialTab} initialCreate={initialTab === "workspaces" && create === "1"} />;
+  return <LanguageGate><TeamPage initialTab={initialTab} initialCreate={initialTab === "workspaces" && create === "1"} /></LanguageGate>;
 }

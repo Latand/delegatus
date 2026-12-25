@@ -10,7 +10,7 @@ import { useRuntimeSelector } from "@/hooks/useRuntime";
 import { useLocale } from "@/lib/i18n";
 
 import { BAR_PRESSED } from "@/components/ProjectBar";
-import { MobileAccountsPanel } from "../AccountsPanel";
+import { MobileAccountsPanel } from "../onDemand/dialogs";
 import { useWalkStop } from "../onboarding/walkStop";
 import { TelegramFooterRow } from "../TelegramConnect";
 import { ReportLog } from "../orchestrator/reportLog/ReportLog";

@@ -1216,6 +1216,27 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     } finally { warn.mockRestore(); }
   });
 
+  test("the phone card shortcut never returns the global board to scoped or delegated callers", async () => {
+    const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/spawnPolicy");
+    release?.();
+    await held;
+    const warm = await filesGET(request("/api/files?view=summary", owner));
+    expect(warm.status).toBe(200);
+    await warm.arrayBuffer();
+    const url = "/api/files?view=phone-cards&project=repo-alpha&status=assigned";
+    for (const actor of [member, manager, owner]) {
+      const probe = request(url, actor);
+      if (actor === owner) probe.headers.set(VIEWER_SPAWN_CAPABILITY_HEADER, "invalid");
+      const reply = await filesGET(probe);
+      expect(reply.status).toBe(204);
+      expect(await reply.text()).toBe("");
+      expect(reply.headers.get("cache-control")).toContain("no-store");
+    }
+    const foreign = await filesGET(request(url.replace("repo-alpha", "repo-beta"), member));
+    expect(foreign.status).toBe(403);
+    expect(await foreign.text()).not.toContain("cards");
+  });
+
   test("a catalog names the scope it was served under exactly as that member's browser does", async () => {
     const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
     const { browserCreationAuthority } = await import("@/hooks/useFiles");

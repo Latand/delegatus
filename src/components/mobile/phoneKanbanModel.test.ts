@@ -9,7 +9,8 @@ import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
 
-import { attentionKey, buildPhoneKanban, columnEmpty, DONE_WINDOW, nearestWithWork, shownPipeline, type PhoneCard } from "./phoneKanbanModel";
+import { openingColumn } from "./openingColumn";
+import { attentionKey, buildPhoneKanban, columnEmpty, DONE_WINDOW, nearestWithWork, shownPipeline, type PhoneRow } from "./phoneKanbanModel";
 
 /* Pure projection tests: invented tasks, transcripts and pipelines, the real
    band projection and the desktop's own model under the phone's reading. */
@@ -82,6 +83,20 @@ function lane(id: string, state: Pipeline["state"], taskIds: readonly string[], 
   } as unknown as Pipeline;
 }
 
+test("the opening column takes only matching saved tasks and their conversations and lanes", () => {
+  const files = [file(1), file(2), file(3)];
+  const saved = task("focus", "assigned", [files[0]!.path]);
+  const tasks = [saved, task("other", "blocked")];
+  const pipelines = [lane("linked", "running", [saved.id], { agentPath: files[1]!.path }), lane("other", "running", ["other"])];
+  const place = { column: "assigned" as const, offsets: {}, doneShown: 20 };
+  const elsewhere = task("separate", "assigned", [], { project: "elsewhere" });
+  expect(openingColumn("fixture", place, [...tasks, elsewhere], pipelines, files)).toEqual({ tasks: [saved], pipelines: [pipelines[0]], files: files.slice(0, 2) });
+  expect(openingColumn("fixture", place, [], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", place, [saved], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, column: "inbox" }, tasks, pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, offsets: { assigned: 400 } }, tasks, pipelines, files)).toBeNull();
+});
+
 function layout(files: readonly FileEntry[]): SchemeLayout {
   const nodes = files.map((entry, index) => ({ file: entry, x: index * 648, y: 100, w: 600, h: 680, isRoot: true, tasks: [], under: [], lineageOrderKey: String(index).padStart(5, "0") }));
   return {
@@ -99,7 +114,7 @@ function desktop(tasks: readonly BoardTask[], files: readonly FileEntry[], optio
   return buildKanbanModel({ bands, tasks, pipelines, projection, files, seat: options.seat ?? null, cardFilter: options.cardFilter, statusOverrides: options.overrides, now: NOW });
 }
 
-const keys = (items: readonly PhoneCard[]) => items.map((item) => item.card.task?.id ?? item.key);
+const keys = (items: readonly PhoneRow[]) => items.map((item) => item.card.task?.id ?? item.key);
 
 test("each column counts exactly what the desktop column counts, and holds the same cards", () => {
   const files = [working(1), file(2), asking(3, 600), file(4), working(5)];
@@ -165,8 +180,8 @@ test("what needs the operator comes first, in the attention queue's order, task 
   /* The loose ask left Not on a task for the pin; nothing else is loose. */
   expect(inbox.unlinked).toEqual([]);
   /* Its reason is the conversation, in the conversation's hue. */
-  expect(inbox.pinned[0]!.need?.kind).toBe("conversation");
-  expect(inbox.pinned[0]!.edge).toBe("warning");
+  expect(inbox.pinned[0]!.resolve().need?.kind).toBe("conversation");
+  expect(inbox.pinned[0]!.resolve().edge).toBe("warning");
 });
 
 test("a need the queue does not rank keeps the desktop's order behind the ranked ones", () => {
@@ -206,7 +221,7 @@ test("Not on a task is Inbox's alone, and a pipeline no task owns is a card titl
   const phone = buildPhoneKanban({ model, now: NOW });
   expect(phone.columns.inbox.unlinked.map((item) => [item.kind, item.key]).sort()).toEqual([["conversation", `lineage:${files[1]!.conversationId}`], ["pipeline", "pipeline:loose"]]);
   for (const status of ["assigned", "blocked", "done"] as const) expect(phone.columns[status].unlinked).toEqual([]);
-  const pipelineCard = phone.columns.inbox.unlinked.find((item) => item.kind === "pipeline")!;
+  const pipelineCard = phone.columns.inbox.unlinked.find((item) => item.kind === "pipeline")!.resolve();
   expect(pipelineCard.shown?.pipeline.id).toBe("loose");
   expect(pipelineCard.firstAgent?.path).toBe(files[2]!.path);
   /* A row no task owns draws no agents line: its meta line says it. */
@@ -254,7 +269,7 @@ test("a card shows the parked pipeline, else the newest unfinished one, and coun
   const column = buildPhoneKanban({ model, attention: [attentionKey.pipeline("parked")], now: NOW }).columns.assigned;
   /* The parked lane is its seat's: the card shows it, unpinned, without a need. */
   expect(column.pinned).toEqual([]);
-  const card = column.cards[0]!;
+  const card = column.cards[0]!.resolve();
   expect(card.shown?.pipeline.id).toBe("parked");
   expect(card.need).toBeNull();
   expect(card.edge).toBeNull();
@@ -263,13 +278,13 @@ test("a card shows the parked pipeline, else the newest unfinished one, and coun
 
   /* Without the decision: the running lane is the newest unfinished one. */
   const calmer = desktop([task("t", "assigned", [files[1]!.path])], files, { pipelines: pipelines.filter((entry) => entry.id !== "parked") });
-  const calm = buildPhoneKanban({ model: calmer, now: NOW }).columns.assigned.cards[0]!;
+  const calm = buildPhoneKanban({ model: calmer, now: NOW }).columns.assigned.cards[0]!.resolve();
   expect(calm.shown?.pipeline.id).toBe("running-one");
   expect(calm.others).toEqual({ needs: 0, running: 0, paused: 1 });
 
   /* Every lane over: the card is finished, and shows the newest. */
   const over = desktop([task("t", "assigned")], [], { pipelines: [lane("a-done", "completed", ["t"]), lane("b-done", "closed", ["t"])] });
-  const finished = buildPhoneKanban({ model: over, now: NOW }).columns.assigned.cards[0]!;
+  const finished = buildPhoneKanban({ model: over, now: NOW }).columns.assigned.cards[0]!.resolve();
   expect(finished.finished).toBe(true);
   expect(finished.shown).not.toBeNull();
   expect(shownPipeline([])).toBeNull();
@@ -287,7 +302,7 @@ test("the agents line says only what the pipeline line does not", () => {
     task("empty", "inbox"),
   ];
   const phone = buildPhoneKanban({ model: desktop(tasks, files, { pipelines }), now: NOW });
-  const byId = new Map([...phone.columns.assigned.cards, ...phone.columns.inbox.cards].map((item) => [item.card.task!.id, item] as const));
+  const byId = new Map([...phone.columns.assigned.cards, ...phone.columns.inbox.cards].map((item) => [item.card.task!.id, item.resolve()] as const));
   /* Its only working agent is its pipeline's stage: nothing to add. */
   expect(byId.get("staged")!.agents).toBeNull();
   /* An agent working outside the shown pipeline is said. */
@@ -323,7 +338,7 @@ test("a parked lane asks nothing here, set aside or not, and a closing lane no t
   expect(model.columns.assigned.cards[0]!.cleared).toEqual([]);
 
   const phone = buildPhoneKanban({ model, attention: [attentionKey.pipeline("loose")], now: NOW });
-  const card = phone.columns.assigned.cards[0]!;
+  const card = phone.columns.assigned.cards[0]!.resolve();
   expect(phone.columns.assigned.pinned).toEqual([]);
   expect(phone.columns.assigned.needsYou).toBe(0);
   expect(card.need).toBeNull();
@@ -332,7 +347,7 @@ test("a parked lane asks nothing here, set aside or not, and a closing lane no t
   expect(phone.columns.inbox.pinned).toEqual([]);
   expect(phone.columns.inbox.needsYou).toBe(0);
   expect(keys(phone.columns.inbox.unlinked)).toEqual(["pipeline:loose"]);
-  expect(phone.columns.inbox.unlinked[0]!.need).toBeNull();
+  expect(phone.columns.inbox.unlinked[0]!.resolve().need).toBeNull();
 
   /* Closing: the loose lane is gone from Inbox at once. */
   const closing = buildPhoneKanban({ model, attention: [], closing: ["loose"], now: NOW });
@@ -361,7 +376,7 @@ test("the Overview's narrowing keeps live work only, and each tab counts what it
   expect(narrowed.columns.done.count).toBe(0);
   expect(columnEmpty(narrowed.columns.done)).toBe(true);
   /* The working row no task owns is live, so Not on a task keeps it. */
-  expect(narrowed.columns.inbox.unlinked.map((item) => item.firstAgent?.path)).toEqual([files[4]!.path]);
+  expect(narrowed.columns.inbox.unlinked.map((item) => item.resolve().firstAgent?.path)).toEqual([files[4]!.path]);
 
   const whole = buildPhoneKanban({ model: desktop(tasks, files), now: NOW });
   expect(keys(whole.columns.assigned.cards)).toEqual(["a1", "a2"]);
@@ -378,7 +393,7 @@ test("a phone card carries the reasons its Dismiss clears, and a cleared card sa
   const parked = lane("parked", "needs_decision", ["t-ask"]);
   const model = desktop([task("t-ask", "assigned", [asker.path]), task("t-clear", "assigned", [clearedAsker.path])], [asker, clearedAsker], { pipelines: [parked] });
   const phone = buildPhoneKanban({ model, attention: [attentionKey.conversation(asker.path), attentionKey.pipeline("parked")], now: NOW });
-  const byId = new Map([...phone.columns.assigned.pinned, ...phone.columns.assigned.cards].map((item) => [item.card.task!.id, item] as const));
+  const byId = new Map([...phone.columns.assigned.pinned, ...phone.columns.assigned.cards].map((item) => [item.card.task!.id, item.resolve()] as const));
 
   const ask = byId.get("t-ask")!;
   /* The parked lane is no reason: its stop goes to its project's seat. */
@@ -399,10 +414,10 @@ test("a parked lane, closing or not, is not among the reasons a card's Dismiss w
   const model = desktop([task("t", "assigned")], [], { pipelines: [parked] });
   const open = buildPhoneKanban({ model, now: NOW });
   expect(open.columns.assigned.pinned).toEqual([]);
-  expect(open.columns.assigned.cards[0]!.reasons).toEqual([]);
+  expect(open.columns.assigned.cards[0]!.resolve().reasons).toEqual([]);
   const closing = buildPhoneKanban({ model, closing: ["parked"], now: NOW });
   expect(closing.columns.assigned.pinned).toEqual([]);
-  expect(closing.columns.assigned.cards[0]!.reasons).toEqual([]);
+  expect(closing.columns.assigned.cards[0]!.resolve().reasons).toEqual([]);
 });
 
 test("the phone's Inbox tab lifts work in flight, then takes high first and low last, as the desktop Inbox does; Assigned ignores priority", () => {
@@ -433,7 +448,7 @@ test("an operator hold is pinned and counted like the desktop needs-you motion",
   expect(model.columns.blocked.needsYou).toBe(1);
   expect(phone.columns.blocked.needsYou).toBe(1);
   expect(phone.columns.blocked.pinned[0]?.card.motion.key).toBe("needs-you");
-  expect(phone.columns.blocked.pinned[0]?.edge).toBe("warning");
+  expect(phone.columns.blocked.pinned[0]?.resolve().edge).toBe("warning");
 });
 
 test("an operator-held open step uses shared needs-you motion in the phone queue", () => {
@@ -470,7 +485,7 @@ test("a card that waits only on its prototype review is pinned, counted and says
   expect(model.columns.assigned.needsYou).toBe(2);
   expect(column.needsYou).toBe(2);
   expect(keys(column.pinned).sort()).toEqual(["asks", "prototype"]);
-  const card = (id: string) => [...column.pinned, ...column.cards].find((item) => item.card.task?.id === id)!;
+  const card = (id: string) => [...column.pinned, ...column.cards].find((item) => item.card.task?.id === id)!.resolve();
   expect(card("prototype").waitsOnPrototype).toBe(true);
   expect(card("prototype").edge).toBe("warning");
   expect(card("asks").waitsOnPrototype).toBe(false);
@@ -486,7 +501,7 @@ test("a covered prototype is unpinned and uncounted on the phone without recordi
   const phone = buildPhoneKanban({ model, now: NOW });
   expect(phone.columns.assigned.needsYou).toBe(0);
   expect(phone.columns.assigned.pinned).toHaveLength(0);
-  expect(phone.columns.assigned.cards[0]!.waitsOnPrototype).toBe(false);
+  expect(phone.columns.assigned.cards[0]!.resolve().waitsOnPrototype).toBe(false);
 });
 
 test("a message stuck in delivery is named on its card and neither pins nor counts under the tab's ⚠; an ask beside it still leads", () => {
@@ -503,10 +518,30 @@ test("a message stuck in delivery is named on its card and neither pins nor coun
   /* The stuck card keeps its reason, named on its card, behind every card that waits. */
   expect(keys(assigned.pinned).sort()).toEqual(["asks", "both"]);
   expect(assigned.needsYou).toBe(2);
-  const stuck = assigned.cards.find((item) => item.card.task?.id === "stuck")!;
+  const stuck = assigned.cards.find((item) => item.card.task?.id === "stuck")!.resolve();
   expect(stuck.reasons.map((need) => need.kind)).toEqual(["delivery"]);
   expect(stuck.card.needsYou).toBe(false);
   /* A card with an ask and a stuck delivery leads with the ask. */
-  const both = assigned.pinned.find((item) => item.card.task?.id === "both")!;
+  const both = assigned.pinned.find((item) => item.card.task?.id === "both")!.resolve();
   expect(both.need?.kind === "conversation" && both.need.reason.kind).toBe("question");
+});
+
+test("counting and slicing the phone rows leaves detail work until each card is drawn", () => {
+  const model = desktop([...Array.from({ length: 30 }, (_, i) => task(String(i), "assigned")), task("later", "blocked")], []);
+  const built: string[] = [];
+  for (const column of Object.values(model.columns)) for (const card of column.shown) {
+    // firstAgentOf reads members even on a task without agents.
+    const members = card.members;
+    Object.defineProperty(card, "members", { get() { built.push(card.id); return members; } });
+  }
+  const { columns } = buildPhoneKanban({ model, now: NOW });
+  expect(columns.assigned.count).toBe(30);
+  expect(columns.blocked.count).toBe(1);
+  expect(built).toEqual([]);
+  const first = columns.assigned.cards.slice(0, 9);
+  first.forEach(row => row.resolve());
+  expect([...new Set(built)]).toEqual(first.map(row => row.key));
+  built.length = 0;
+  [...columns.assigned.cards, ...columns.blocked.cards].forEach(row => row.resolve());
+  expect([...new Set(built)]).toEqual([...columns.assigned.cards.slice(9), ...columns.blocked.cards].map(row => row.key));
 });

@@ -18,7 +18,7 @@ import { LocalFilesContext, useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { Lightbox } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
-import { tr } from "./parse";
+import { tr } from "./tr";
 import type { VisualCall } from "@/lib/visual/tool";
 import { componentLanguage, COMPONENTS_PER_MESSAGE, componentSpans, FENCE_CLOSE_RE, FENCE_OPEN_RE, unitIsReview, type ComponentFailure, type ComponentLanguage } from "@/lib/visual/componentSpans";
 import { ComponentBlock, ComponentSource, OpenComponentBox } from "./visual/registry";

@@ -1,4 +1,4 @@
-import { Viewer } from "@/components/Viewer";
+import { ViewerStart } from "@/components/ViewerStart";
 
 /**
  * Nothing sensitive may appear here.
@@ -16,5 +16,5 @@ import { Viewer } from "@/components/Viewer";
  * there is nothing here for a local process to fetch and replay.
  */
 export default function Home() {
-  return <Viewer />;
+  return <ViewerStart />;
 }

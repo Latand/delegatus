@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { SettingSwitch } from "@/components/ProjectSettingRow";
 import { relativeTime } from "@/components/team/ui";
@@ -128,7 +128,8 @@ export function MemorySourceRow({ phone = false, inset = false, readEveryMs = RE
 
   const state = memorySourceState(view, readFailed);
   const line = memorySourceLine(view, readFailed, t, locale, undefined, !inset);
-  useEffect(() => { onState?.(state); }, [onState, state]);
+  /* Before the paint: what the host draws for a state stands in the frame that shows it. */
+  useLayoutEffect(() => { onState?.(state); }, [onState, state]);
   const enabled = view?.choice === "delegatus";
   const title = t("memorySource.title");
   /* A switch row of the Settings window: the title and its line in one block, the switch centred beside them and

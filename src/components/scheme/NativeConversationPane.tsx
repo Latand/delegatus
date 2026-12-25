@@ -3,7 +3,7 @@
 import { Component, memo, useCallback, useLayoutEffect, useState, type ComponentProps } from "react";
 import { createPortal } from "react-dom";
 import { BranchPane } from "@/components/BranchPane";
-import { ConversationComposer } from "@/components/ConversationComposer";
+import { ConversationComposer } from "@/components/onDemand/conversation";
 import { DormantView } from "@/components/conversation/DormantView";
 import { firstRowPastTop, readingRows } from "@/components/feed/scrollMemory";
 

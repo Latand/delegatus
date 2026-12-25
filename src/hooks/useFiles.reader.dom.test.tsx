@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { requestFilesRefresh } from "@/lib/filesEvents";
 import type { EarlyReader } from "@/lib/client/earlyReader";
 import type { TeamView, WorkspacesView } from "@/lib/team/contract";
 
@@ -165,6 +166,26 @@ test("until the application's own answer is there, the document's draws nothing"
   expect(page.shown).not.toContain("saved");
   await spaces.release();
   expect(page.text()).toBe("saved");
+});
+
+test("a late reader confirmation restores the board through a failed list and the retry replaces it", async () => {
+  const spaces = held(() => Response.json(spacesOf(A)));
+  const page = await open(server(A)[TEAM], { ...server(A), [SPACES]: spaces.answer });
+  expect(page.reads).toBe(1);
+  expect(page.shown).not.toContain("saved");
+  await spaces.release();
+  expect(page.text()).toBe("saved");
+  await page.list(() => refusal(503));
+  expect(page.restored).toBe(true);
+  expect(page.text()).toBe("saved");
+  // Late confirmation supersedes the initial request. Exercise the same
+  // explicit retry as a reader tapping Retry on the degraded board.
+  requestFilesRefresh();
+  await turns();
+  expect(page.lists()).toBe(1);
+  await page.list(page.fresh(A));
+  expect(page.text()).toBe("fresh member-a");
+  expect(page.shown.slice(page.shown.indexOf("saved"))).not.toContain("empty");
 });
 
 /* The document was answered for A. Then, before the scripts started: */

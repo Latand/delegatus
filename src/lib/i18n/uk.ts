@@ -1,9 +1,11 @@
+import { bootUk } from "./boot";
 import type { Message } from "./core";
 import type { en } from "./en";
 
 /* Ukrainian mirror of en.ts. The `Record<keyof typeof en, …>` annotation fails
    the build if a key is missing or extra, keeping both locales in lockstep. */
 export const uk: Record<keyof typeof en, Message> = {
+  ...bootUk,
   "chatgptPlan.title": "План ChatGPT",
   "chatgptPlan.ownerOnly": "Підключити план може той, хто керує цією інсталяцією Delegatus. Ваші розмови з голосовим Delegatus його не витрачають.",
   "chatgptPlan.intro": "Увійдіть через ChatGPT, і текстові запити голосового Delegatus працюватимуть за вашим планом ChatGPT замість ключа OpenAI API.",
@@ -996,7 +998,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "kind.handoff": "хендофф",
   /* The sidebar and the Overview (docs/design/navigation-rewrite/README.md). */
   "nav.newAgent": "Новий агент",
-  "nav.overview": "Огляд",
   "nav.projects": "Проєкти",
   "nav.allProjects": "Усі проєкти",
   "nav.archive": "Архів",
@@ -1025,8 +1026,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "nav.belowAccounts": { one: "Нижче ще {count} акаунт", few: "Нижче ще {count} акаунти", many: "Нижче ще {count} акаунтів", other: "Нижче ще {count} акаунта" },
   "nav.belowAgents": { one: "Нижче ще {count} агент", few: "Нижче ще {count} агенти", many: "Нижче ще {count} агентів", other: "Нижче ще {count} агента" },
   "nav.belowMore": "Нижче є ще",
-  "overview.needs": "Потрібні ви",
-  "overview.inProgress": "У роботі",
   "overview.stopped": "Зупинено",
   "overview.noForms": "Питань до вас немає",
   "overview.noFormsHint": "Форма з’явиться тут, коли агентові знадобиться ваша відповідь.",
@@ -1071,7 +1070,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "nav.start.send": "Запустити",
   "nav.start.sending": "Запускаємо…",
   "nav.start.refused": "Агент не запустився. Текст збережено в «Новий агент».",
-  "rail.overview": "Огляд",
   "rail.menu": "Ще",
   "rail.menuLanguage": "Мова",
   "rail.menuNotificationsOn": "Сповіщення: увімкнені",
@@ -1200,7 +1198,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "dash.workflow": "Воркфлоу",
   "dash.newTask": "Нова задача",
   "dash.pipelinesUnavailable": "Пайплайни тимчасово недоступні: файл стану пайплайнів не вдалося прочитати. Решта панелей працює.",
-  "dash.loadingBoard": "Завантаження дошки…",
   /* #2071: the title while a project's name is not known after a certified
      answer, and the line that says the board shows a cached answer. */
   "dash.projectUnnamed": "Проєкт без назви",
@@ -2745,7 +2742,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "legatus.form.seatTick.wakesHead": "Пробудження Легата",
   "legatus.form.status.awaitingDecision": "Легат чекає на ваше рішення",
   "legatus.screenAria": "Легат",
-  "legatus.rail.row": "Легат",
   "legatus.rail.newAgent": "Новий агент",
   "legatus.notStarted.title": "Легат не запущений",
   "legatus.notStarted.body": "Легат стежить за оркестраторами кожного проєкту на кожній під’єднаній машині. Запуск дає йому місце й чат; жодної форми він за вас не відповідає.",
@@ -4667,7 +4663,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "catalog.unreachable": "каталог недоступний",
   "catalog.errorTitle": "Не вдалося завантажити каталог сесій",
   "catalog.errorBody": "Сервер Delegatus не відповів, тож невідомо, що зараз працює.",
-  "catalog.retry": "Спробувати ще",
   "catalog.attempts": {
     one: "{count} невдала спроба",
     few: "{count} невдалі спроби",
@@ -4680,7 +4675,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "launch.signInFirst": "Спершу увійдіть у {engine}",
   "launch.accountSignedOut": "{label}: потрібен вхід у {engine}.",
 
-  "orchPanel.title": "Оркестратор",
   "orchPanel.toggleAria": "Панель оркестратора",
   "orchPanel.regionAria": "Оркестратор проєкту {project}",
   "orchPanel.previousSeats": "Попередні оркестратори",
@@ -5528,9 +5522,7 @@ export const uk: Record<keyof typeof en, Message> = {
      серії інструментів і картка запитання. Лише дописування, ключі mobile2.feed.* */
   "mobile2.feed.needsYou": "Потрібні ви",
   /* Mobile v2 board + host sheet (#1439, lane 2). */
-  "mobile2.board.orchestrator": "Оркестратор",
   "mobile2.board.needsYou": "Потребує вас",
-  "mobile2.board.working": "У роботі",
   "mobile2.board.recent": "Нещодавні",
   "mobile2.board.pipelines": "Пайплайни",
   "mobile2.board.nothingRunning": "Зараз нічого не виконується.",
@@ -5892,10 +5884,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "kanban.hold.kind.postponed": "Відкладено",
   "kanban.hold.kind.external": "Зовнішню залежність",
   "kanban.hold.kind.unstated": "Причину не вказано",
-  "kanban.status.inbox": "Вхідні",
-  "kanban.status.assigned": "У роботі",
-  "kanban.status.blocked": "Очікують",
-  "kanban.status.done": "Готові",
   "kanban.statusHint.inbox": "Ще не розпочато",
   "kanban.statusHint.assigned": "Розпочаті задачі та робота без руху",
   "kanban.statusHint.blocked": "Очікує на ваше рішення, доступ або налаштування",
@@ -7939,7 +7927,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "selfUpdate.confirm.aria": "Підтвердіть перезапуск runtime host",
   "selfUpdate.reconnect.waiting": "Веб перезапускається. Сторінка підключиться знову, щойно він відповість.",
   "selfUpdate.reconnect.newVersion": "Тепер веб працює на {sha}. Перезавантажте сторінку, щоб перейти на нього.",
-  "selfUpdate.reconnect.reload": "Перезавантажити",
   "selfUpdate.footer.live": "Наживо",
   "selfUpdate.footer.polling": "Живі оновлення недоступні, опитую",
   "selfUpdate.footer.connecting": "Підключаюся…",

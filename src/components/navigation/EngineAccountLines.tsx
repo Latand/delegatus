@@ -10,7 +10,7 @@ import { type TFunction, useLocale } from "@/lib/i18n";
 import { LIMITS_FRESHNESS_S, quotaAsEngineLimits, quotaReadingFromAccountLimits, quotaReadingFromEngineLimits, reconcileQuotaReadings, type ReconciledQuota, weeklyQuota } from "@/lib/rateLimit";
 import type { EngineLimits, LimitsProvenance } from "@/lib/types";
 
-import { AccountsPanel } from "../AccountsPanel";
+import { AccountsPanel } from "../onDemand/dialogs";
 import { BurndownPanel } from "../BurndownPanel";
 import { EngineMark } from "../EngineMark";
 import { fmtLimitsFailureReason, fmtQuotaStaleHint, limitsForActiveAccount, type LimitsSnapshot } from "../limitsSnapshot";

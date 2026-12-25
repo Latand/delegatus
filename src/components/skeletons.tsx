@@ -1,6 +1,8 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import type { FirstPhoneCards } from "./mobile/firstPhoneCards";
+import { TASK_COLOR_HEX } from "./tasks/taskColorHex";
+import { createContext, useContext, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
@@ -144,7 +146,7 @@ const PILL_WIDTHS = [[88, 66], [76, 72], [44, 82, 72], [], [68, 74]] as const;
 /** One placeholder card of the phone's columns (`MobileKanban`'s card): two
     title bars, a row of stage-pill shapes with the link bar at the right, or
     the agents line on a card that has no pipeline. */
-function PhoneCardSkeleton({ index }: { index: number }) {
+export function PhoneCardSkeleton({ index }: { index: number }) {
   const pills = PILL_WIDTHS[index % PILL_WIDTHS.length]!;
   const oneLine = index % 3 === 1;
   return (
@@ -168,8 +170,13 @@ function PhoneCardSkeleton({ index }: { index: number }) {
  * with its real labels, Assigned selected as the board opens, and dimmed
  * count placeholders, then cards in the card's own anatomy.
  */
-export function PhoneKanbanSkeleton({ seat = true, active = "assigned", className = "" }: { seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
+export const FirstCardsContext = createContext<FirstPhoneCards | null>(null);
+
+export function PhoneKanbanSkeleton({ project, seat = true, active = "assigned", className = "" }: { project?: string; seat?: boolean; active?: (typeof KANBAN_COLUMNS)[number]; className?: string }) {
   const { t } = useLocale();
+  const first = useContext(FirstCardsContext);
+  const cards = first && first.project === project ? first : null;
+  if (cards) active = cards.status;
   return (
     <Status testId="phone-kanban" label={t("dash.loadingBoard")} className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${className}`}>
       {seat ? <div className="shrink-0 pb-1 pt-1.5"><SkeletonSeat /></div> : null}
@@ -182,8 +189,17 @@ export function PhoneKanbanSkeleton({ seat = true, active = "assigned", classNam
           </span>
         ))}
       </div>
-      <div className="flex flex-col gap-2 px-3 pb-3 pt-2">
-        {Array.from({ length: 6 }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
+      <div className="flex min-h-0 flex-col gap-2 overflow-y-auto px-3 pb-3 pt-2">
+        {cards?.cards.map(card => (
+          <a key={card.key} data-phone-card={card.key} data-first-link="" href={card.href}
+            className="flex min-h-14 shrink-0 flex-col gap-1.5 rounded-[12px] bg-card px-3 py-2.5 text-left shadow-1 active:bg-sunken focus-visible:ring-2 focus-visible:ring-accent"
+            style={card.color ? { boxShadow: `inset 3px 0 0 ${TASK_COLOR_HEX[card.color]}, var(--shadow-1)` } : undefined}>
+            {card.projectName ? <span className="truncate text-label text-muted">{card.projectName}</span> : null}
+            <span data-phone-card-title="" className="line-clamp-2 text-body font-semibold leading-[1.25] text-primary [overflow-wrap:anywhere]">{card.title}</span>
+            {card.progress !== undefined ? <span className="text-label text-secondary">{card.progress}%</span> : <Bar width="38%" height={10} />}
+          </a>
+        ))}
+        {Array.from({ length: Math.max(0, 6 - (cards?.cards.length ?? 0)) }, (_, index) => <PhoneCardSkeleton key={index} index={index} />)}
       </div>
     </Status>
   );
