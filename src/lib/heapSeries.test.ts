@@ -176,3 +176,27 @@ test.each(["ready", "late", "expensive", "oversize", "demoted", "reserved", "dra
     expect(recorder.failures).toBe(mode === "failed" ? 1 : 0);
     expect(attempts).toBe(mode === "ready" || mode === "failed" ? 1 : 0);
   });
+
+test("a cached tick after a manual collection retains its own freshness in SQLite", async () => {
+  const { servingHeapDiagnostics } = await import("./heapDiagnostics");
+  const { cacheCounter } = await import("./cacheTelemetry");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "heap-fresh-"));
+  try {
+    const filename = path.join(root, "state.sqlite");
+    const store = createHeapSeriesStore(filename);
+    const diagnostics = (await servingHeapDiagnostics())!;
+    for (let i = 0; i < 75; i++) cacheCounter(store, String(i), i < 73 ? "early" : "late", "test").set(2, 8, 1);
+    const fresh = diagnostics.stats(true, false);
+    const cached = diagnostics.stats(false, false);
+    const at = Date.UTC(2026, 0, 1);
+    const first = await sampleHeapSeries(fresh.body);
+    const second = await sampleHeapSeries(cached.body);
+    store.append({ ...first, id: "fresh", at });
+    store.append({ ...second, id: "cached", at: at + 1 });
+    const samples = readHeapSeries(filename, at + 2).samples;
+    expect(samples[0]).toMatchObject({ cached: false, gc: { mode: "full" },
+      cacheOwners: { late: { count: 4, bytes: 16, unmeasured: 2 } } });
+    expect(samples[1]).toMatchObject({ cached: true, gc: { mode: "none" }, censusAt: first.censusAt });
+    expect(samples[1]?.cacheOwners).toBeUndefined();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

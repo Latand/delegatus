@@ -1,3 +1,4 @@
+import { cacheSizes } from "./cacheTelemetry";
 import { activeDrain } from "./selfUpdate/drain";
 import { activeRestartGate } from "./selfUpdate/restartGate";
 import { withViewerOperation } from "./viewerLoopMonitor";
@@ -18,6 +19,8 @@ const TYPES = ["Subprocess", "AsyncFunctionGenerator", "Promise", "Object", "Arr
 export interface HeapSeriesRow {
   id: string; at: number; pid: number; uptimeSeconds: number;
   censusAt: string; heapSize: number; extraMemorySize: number; rss: number;
+  cached?: boolean;
+  cacheOwners?: Record<string, { count: number; bytes: number; unmeasured: number }>;
   censusMs: number; gc: unknown; types: Record<string, number>; attribution: unknown;
   /** Added to new samples; older retained rows predate the breakdown. */
   heapUsed?: number | null; heapCapacity?: number | null; heapTotal?: number | null; external?: number | null; arrayBuffers?: number | null;
@@ -161,12 +164,25 @@ export async function sampleHeapSeries(body: Record<string, unknown>): Promise<H
   const heap = body.heap as { heapSize: number; extraMemorySize: number; heapCapacity?: number };
   const memory = body.memoryUsage as Partial<NodeJS.MemoryUsage> & { rss: number };
   const counts = body.objectTypeCounts as Record<string, number>;
+  const cached = body.cached === true;
+  const full = !cached && (body.gc as { mode?: string } | undefined)?.mode === "full";
+  const cacheOwners: NonNullable<HeapSeriesRow["cacheOwners"]> = Object.create(null);
+  if (full) {
+    // The telemetry registry bounds this list independently of the 64 detail rows.
+    for (const row of cacheSizes().caches) {
+      const total = cacheOwners[row.owner] ??= { count: 0, bytes: 0, unmeasured: 0 };
+      total.count += row.count;
+      total.bytes += row.bytes;
+      total.unmeasured += row.unmeasured;
+    }
+  }
   return { id: `${at}-${process.pid}`, at, pid: process.pid, uptimeSeconds: process.uptime(), censusAt: body.at as string,
     heapSize: heap.heapSize, extraMemorySize: heap.extraMemorySize, rss: memory.rss,
     heapUsed: memory.heapUsed ?? null, heapCapacity: heap.heapCapacity ?? null, heapTotal: memory.heapTotal ?? null,
     external: memory.external ?? null, arrayBuffers: memory.arrayBuffers ?? null,
     memoryBreakdown: await readHeapSeriesMemory(),
-    censusMs: body.blockedMs as number, gc: body.gc,
+    cached, censusMs: body.blockedMs as number, gc: cached ? { mode: "none", durationMs: 0 } : body.gc,
+    ...(full ? { cacheOwners } : {}),
     types: Object.fromEntries(TYPES.map(type => [type, counts[type] ?? 0])), attribution: body.attribution };
 }
 
