@@ -17,8 +17,9 @@ import { phaseColor, statusKey, TelegramAccount } from "./TelegramAccount";
 import { Z } from "@/components/layers";
 
 /**
- * The phone's Telegram row and the bottom sheet it opens (issue #1059): the
- * personal account (`TelegramAccount.tsx`) and the way into the bot's settings.
+ * The Telegram row and the panel it opens (issue #1059): the personal account
+ * (`TelegramAccount.tsx`) and the way into the bot's settings. The phone draws
+ * a row and a bottom sheet, the sidebar a line and a panel beside it.
  */
 
 export function TelegramPanel({ state, reports, bot, onClose }: { state: TelegramConnectionState; reports?: TelegramReportsState; bot?: TelegramBotState; onClose: () => void }) {
@@ -76,8 +77,8 @@ export function TelegramPanel({ state, reports, bot, onClose }: { state: Telegra
   );
 }
 
-/** The phone's entry point, on its accounts screen. The desktop reaches the account in Settings → Telegram. */
-export function TelegramFooterRow() {
+/** The Telegram row's state and its panel, for both of its drawings: the phone's row below and the sidebar's line (`navigation/TelegramLine.tsx`). */
+export function useTelegramRow() {
   const { t } = useLocale();
   const state = useTelegramConnection();
   const [open, setOpen] = useState(false);
@@ -101,7 +102,6 @@ export function TelegramFooterRow() {
     return () => { cancelled = true; };
   }, [open]);
   const botConnected = open ? bot.status?.connected === true : rowBotConnected;
-  const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const personalPhase = state.status?.phase ?? "disconnected";
   /* The personal account's own words win while it is anything but disconnected; with a bot and no account the row says so. */
@@ -114,6 +114,31 @@ export function TelegramFooterRow() {
     triggerRef.current?.focus();
   };
 
+  // Opening the panel refreshes the health reading it displays.
+  useEffect(() => {
+    if (open) void state.refresh(personalPhase === "connected" || personalPhase === "expired" || personalPhase === "error");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const dot = (
+    <span
+      aria-hidden
+      className="h-2 w-2 rounded-full"
+      style={{ backgroundColor: phaseColor(phase), boxShadow: phase === "disconnected" ? "inset 0 0 0 1.5px var(--color-border)" : "none" }}
+    />
+  );
+  return {
+    open, setOpen, triggerRef, statusText, dot, signingIn: Boolean(state.status?.login),
+    panel: open ? <TelegramPanel state={state} reports={reports} bot={bot} onClose={close} /> : null,
+  };
+}
+
+/** The phone's entry point, on its accounts screen. */
+export function TelegramFooterRow() {
+  const { t } = useLocale();
+  const { open, setOpen, triggerRef, statusText, dot, signingIn, panel } = useTelegramRow();
+  const containerRef = useRef<HTMLDivElement>(null);
+
   // Outside-pointer close only; Escape belongs to the panel's dialog subtree
   // (the EngineLimitsBlock pattern, so one press never closes two layers).
   useEffect(() => {
@@ -123,13 +148,7 @@ export function TelegramFooterRow() {
     };
     window.addEventListener("pointerdown", onDown);
     return () => window.removeEventListener("pointerdown", onDown);
-  }, [open]);
-
-  // Opening the panel refreshes the health reading it displays.
-  useEffect(() => {
-    if (open) void state.refresh(personalPhase === "connected" || personalPhase === "expired" || personalPhase === "error");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, setOpen]);
 
   return (
     <div ref={containerRef} className="relative">
@@ -145,16 +164,12 @@ export function TelegramFooterRow() {
         <Send className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
         <span className="text-[11.5px] font-bold text-primary">{t("telegram.title")}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
-          {state.status?.login ? <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none text-accent" aria-hidden /> : null}
+          {signingIn ? <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none text-accent" aria-hidden /> : null}
           <span className="text-[10px] font-semibold text-muted">{statusText}</span>
-          <span
-            aria-hidden
-            className="h-2 w-2 rounded-full"
-            style={{ backgroundColor: phaseColor(phase), boxShadow: phase === "disconnected" ? "inset 0 0 0 1.5px var(--color-border)" : "none" }}
-          />
+          {dot}
         </span>
       </button>
-      {open ? <TelegramPanel state={state} reports={reports} bot={bot} onClose={close} /> : null}
+      {panel}
     </div>
   );
 }

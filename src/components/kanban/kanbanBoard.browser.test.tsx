@@ -81,13 +81,6 @@ import { roleMemoryCollection } from "@/lib/memory/roleStore";
    opened before the next case starts, and sizes the deadline for a loaded
    machine. Launch through `chromium` from the harness so the case owns them. */
 const browserTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1");
-/** The share a "used / total" reading names, in percent. */
-const usedShare = (value: string): number | null => {
-  const ratio = /^([\d.,]+) (GiB|MiB) \/ ([\d.,]+) (GiB|MiB)$/.exec(value.trim());
-  if (!ratio) return null;
-  const gib = (amount: string, unit: string) => Number(amount.replace(",", ".")) / (unit === "MiB" ? 1024 : 1);
-  return (100 * gib(ratio[1]!, ratio[2]!)) / gib(ratio[3]!, ratio[4]!);
-};
 const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) };
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
@@ -3300,12 +3293,18 @@ describe("lane diff comments", () => {
   }, 600_000);
 });
 
-/** The cleanup window as the sidebar opens it, from its memory line; its head says what the line leaves out. */
-async function openSystemDetails(page: Page) {
-  await page.locator("[data-memory-line]").click();
-  const details = page.locator("[data-resources-panel] [data-system-details]");
-  await details.waitFor();
-  return details;
+/** The head of the cleanup window as the sidebar opens it, from its readings: a shortage, in words. */
+async function openSystemWarnings(page: Page) {
+  await page.locator("[data-system-readings]").click();
+  const warnings = page.locator("[data-resources-panel] [data-system-warnings]");
+  await warnings.waitFor();
+  return warnings;
+}
+
+/** The phone's block with its readings open: it rests as one line. */
+async function openPhoneReadings(page: Page) {
+  await page.locator("[data-resources-fold]").click();
+  await page.locator("[data-resources-readings]").waitFor();
 }
 
 describe("retained worktree drilldown", () => {
@@ -3322,7 +3321,7 @@ describe("retained worktree drilldown", () => {
           { width, height }, theme, lang, "reduce", width === 390);
         const text = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(lang, key, values);
         const dialog = page.locator("[data-worktree-drilldown]");
-        const footerButton = width === 390 ? page.getByRole("button", { name: text("resources.openAria"), exact: true }) : page.locator("[data-memory-line]");
+        const footerButton = width === 390 ? page.getByRole("button", { name: text("resources.openAria"), exact: true }) : page.locator("[data-system-readings]");
         const state = async (value: string) => page.evaluate(value => {
           const url = new URL(location.href); url.searchParams.set("worktree-state", value); history.replaceState(null, "", url);
         }, value);
@@ -3448,6 +3447,7 @@ describe("retained worktree drilldown", () => {
           readings.push({ width, lang, theme, name, ...geometry });
         };
         try {
+          if (width === 390) await openPhoneReadings(page);
           await open("ready", true);
           await page.waitForFunction(() => document.querySelectorAll("[data-retained-worktree]").length === 4);
           const firstText = await dialog.innerText();
@@ -13599,7 +13599,7 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
       toggle: { width: Math.round(toggleBox.width), height: Math.round(toggleBox.height), text: (toggle.textContent ?? "").trim() },
       /* Everything below the project list, as the operator reads it. */
       railText: (footer.textContent ?? "").replace(/\s+/g, " ").trim(),
-      subtrees: footer.querySelectorAll("[data-system-lines], [data-memory-line]").length,
+      subtrees: footer.querySelectorAll("[data-system-lines], [data-system-readings]").length,
       listHeight: Math.round(list.getBoundingClientRect().height),
     };
   });
@@ -13634,7 +13634,7 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
           await page.waitForSelector("[data-system]");
           /* The rail's resources probe starts 1.5 s after mount by design: wait
              for its figures, so the fold is asked to hide a painted footer. */
-          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-memory-line]")?.textContent ?? ""), null, { timeout: 20_000 });
+          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-system-readings]")?.textContent ?? ""), null, { timeout: 20_000 });
 
           const railOpen = await railFooter(page);
           if (!/\d/.test(railOpen.railText)) failures.push(`${scheme}: the open rail footer printed no figure to hide`);
@@ -13649,6 +13649,18 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
           if (railFolded.subtrees !== 0) failures.push(`${scheme}: the folded rail footer left ${railFolded.subtrees} subtree(s) mounted`);
           if (railFolded.footerHeight >= railOpen.footerHeight) failures.push(`${scheme}: folding did not shrink the footer (${railOpen.footerHeight} → ${railFolded.footerHeight})`);
           if (railFolded.listHeight <= railOpen.listHeight) failures.push(`${scheme}: the project list did not take the freed height`);
+
+          /* Opened again, it shows its last readings in the frame it opens in, while the server has not answered. */
+          await page.evaluate(() => {
+            const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch };
+            page.heldFetch = page.fetch;
+            page.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : page.heldFetch(input, init)) as typeof fetch;
+          });
+          const readingsOf = () => page.locator("[data-system-readings] [data-meter-value]").allInnerTexts();
+          await page.click("[data-system-toggle]");
+          const again = await readingsOf();
+          if (again.length < 2 || again.some((text) => !/\d/.test(text))) failures.push(`${scheme}: opened again, the readings are ${JSON.stringify(again)}`);
+          await page.evaluate(() => { const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch }; page.fetch = page.heldFetch; });
 
           /* The fixture's pending permission prompt raises an attention toast
              over the seat's right-hand controls; the operator closes it before
@@ -37901,30 +37913,32 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
   };
   const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
-  /** The readings over the sessions stand on the heading's left edge and end on one right edge, and name the processor as the line that opened them does. */
-  const memoryReadings = async (page: Page, say: Say) => {
-    const { heading, lefts, rights, text } = await page.evaluate(() => {
-      const panel = document.querySelector("[data-resources-panel]")!, details = panel.querySelector<HTMLElement>("[data-system-details]")!;
-      const ink = (element: Element) => {
-        if (element.matches("[data-meter-bar]")) return element.getBoundingClientRect();
-        const range = document.createRange(); range.selectNodeContents(element);
-        return range.getBoundingClientRect();
-      };
-      const edges = (selector: string, side: "left" | "right") => [...details.querySelectorAll(selector)].map((element) => ({ name: (element.textContent || "the bar").slice(0, 40), at: ink(element)[side] }));
+  /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
+  const memoryWindow = async (page: Page) => {
+    const { heading, lefts, meters, text } = await page.evaluate(() => {
+      const panel = document.querySelector("[data-resources-panel]")!, warnings = panel.querySelector<HTMLElement>("[data-system-warnings]")!;
+      const left = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return range.getBoundingClientRect().left; };
       return {
-        heading: ink(panel.querySelector("header span")!).left,
-        lefts: edges("dt, [data-service-priority] > div, [data-meter-label], [data-meter-bar], strong, strong ~ div", "left"),
-        rights: edges("dd, dl > div:last-child, [data-meter-value], [data-meter-bar]", "right"),
-        text: details.innerText,
+        heading: left(panel.querySelector("header span")!),
+        lefts: [...warnings.querySelectorAll("strong, strong ~ div")].map((element) => ({ name: element.textContent!.slice(0, 40), at: left(element) })),
+        meters: [...document.querySelectorAll("[data-system-readings] [data-meter-label]")].map((label) => label.textContent),
+        text: document.querySelector<HTMLElement>("[data-system]")!.innerText,
       };
     });
     const wrong: string[] = [];
-    if (lefts.length < 12 || rights.length < 5) wrong.push(`only ${lefts.length} left and ${rights.length} right edges were read`);
+    if (lefts.length < 6) wrong.push(`only ${lefts.length} left edges were read`);
     for (const { name, at } of lefts) if (Math.abs(at - heading) > 0.5) wrong.push(`«${name}» starts at ${at}, the heading at ${heading}`);
-    for (const { name, at } of rights) if (Math.abs(at - rights[0]!.at) > 0.5) wrong.push(`«${name}» ends at ${at}, «${rights[0]!.name}» at ${rights[0]!.at}`);
-    if (/CPU|ЦП/.test(text) || text.toLowerCase().split(say("nav.processor").toLowerCase()).length !== 4) wrong.push("the load and the two weights do not name the processor by one word");
+    if (meters.length !== 4) wrong.push(`the readings are ${JSON.stringify(meters)}`);
+    if (/1000/.test(text)) wrong.push("a service weight is on the screen");
     return wrong;
   };
+  /** Every account's name and every reading start on one edge, and every bar ends on one. */
+  const blockEdges = async (page: Page) => page.evaluate(() => {
+    const block = document.querySelector("[data-system]")!;
+    const side = (selector: string, edge: "left" | "right") => [...block.querySelectorAll(selector)].map((element) => Math.round(element.getBoundingClientRect()[edge] * 2) / 2);
+    const lefts = new Set(side("[data-meter-name], [data-meter-label]", "left")), rights = new Set(side("[data-meter-bar]", "right"));
+    return [...(lefts.size > 1 ? [`the lines start at ${[...lefts].join(", ")}`] : []), ...(rights.size > 1 ? [`the bars end at ${[...rights].join(", ")}`] : [])];
+  });
   const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
   const STATES: readonly State[] = [
@@ -38008,16 +38022,31 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         await page.waitForSelector("[data-telegram-account-page] button");
       },
     },
-    { name: "system-folded", query: "rail=few", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
-    { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-memory-warning]" },
-    { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-memory-line]" },
-    { name: "system-many", narrow: true, query: "rail=many&railaccounts=8", shows: "[data-system-line]" },
-    { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]" },
-    { name: "account-dot", query: "rail=few&railaccounts=3", shows: HINT, clear: HINT, act: async (page) => { await page.locator("[data-system-line] [data-hint]").first().hover(); await page.waitForSelector(HINT); } },
+    { name: "system-open", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]", check: blockEdges },
+    { name: "system-folded", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
+    {
+      name: "system-reopened", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]",
+      act: async (page) => {
+        await page.click("[data-system-toggle]");
+        await page.waitForSelector("[data-system='folded']");
+        /* The server is still reading when the block opens again. */
+        await page.evaluate(() => { const real = window.fetch; window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : real(input, init)) as typeof fetch; });
+        await page.click("[data-system-toggle]");
+      },
+      check: async (page) => { const count = await page.locator("[data-system-readings] [data-meter-line]").count(); return count === 3 ? blockEdges(page) : [`${count} readings are drawn before the server answers`]; },
+    },
+    { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-system-readings] [data-disk-level]" },
+    { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-system-readings]" },
+    { name: "system-many", narrow: true, query: "rail=many&railaccounts=8&load=calm", shows: "[data-system-line]" },
+    { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]", check: blockEdges },
     { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
-    { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.locator("[data-account-open-chart]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
+    { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-chart-open]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
     { name: "copilot", query: "rail=few&railstate=copilot", shows: "[data-engine-panel='copilot']", window: "[data-engine-panel='copilot']", act: async (page) => { await page.locator("[data-engine-limits='copilot'] [data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='copilot']"); } },
-    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=ready", shows: "[data-system-details]", window: "[data-system-details]", act: async (page) => { await page.click("[data-memory-line]"); await page.waitForSelector("[data-system-details]"); }, check: memoryReadings },
+    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=warning", shows: "[data-system-warnings]", window: "[data-system-warnings]", act: async (page) => { await page.click("[data-system-readings]"); await page.waitForSelector("[data-system-warnings]"); }, check: memoryWindow },
+    {
+      name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
+      act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
+    },
     { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
     {
       name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
@@ -38184,7 +38213,10 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     };
     for (const selector of roots) for (const root of document.querySelectorAll(selector)) for (const { text, boxes, owner } of words(root)) {
       /* The sessions under the cleanup window's head are the phone's list too, and scroll by the pixel. */
-      if (owner.closest("[data-resources-panel]") && !owner.closest("[data-system-details]")) continue;
+      if (owner.closest("[data-resources-panel]") && !owner.closest("[data-system-warnings]")) continue;
+      /* The reason an amount is missing takes what the account's name leaves; the line's tooltip says it whole. */
+      const note = owner.closest<HTMLElement>("[data-account-note]");
+      if (note?.closest<HTMLElement>("[title]")?.title.includes(note.textContent ?? "")) continue;
       const clip = clipOf(owner);
       for (const box of boxes) {
         const away = box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1;
@@ -38221,7 +38253,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     const rail = document.querySelector<HTMLElement>("aside[data-project-rail]");
     const system = rail?.querySelector<HTMLElement>("[data-system]");
     const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-    for (const mark of system?.querySelectorAll("[data-system-line] [data-hint] *") ?? []) {
+    for (const mark of system?.querySelectorAll("[data-system-line] [data-engine-mark]") ?? []) {
       const { color, backgroundColor } = getComputedStyle(mark);
       for (const ink of [color, backgroundColor]) {
         paint.clearRect(0, 0, 1, 1); paint.fillStyle = ink; paint.fillRect(0, 0, 1, 1);
@@ -38258,7 +38290,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         try {
           await page.waitForSelector(RAIL, { timeout: 20_000 });
           if (!state.bare) await page.waitForSelector("nav [data-rail-project], [data-testid='rail-create-project'] span", { timeout: 20_000 });
-          await page.waitForSelector("[data-memory-line]", { timeout: 20_000 });
+          await page.waitForSelector("[data-system-readings]", { timeout: 20_000 });
           await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
           await page.waitForTimeout(400);
           await state.act?.(page, say);
@@ -38476,8 +38508,12 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
             await gone("[data-rail-archived]");
             await see("nav [data-rail-project='pebble']");
           }],
-          ["S16 the memory line opens the cleanup window", async () => { await page.click("[data-memory-line]"); await see("[data-system-details]"); await page.keyboard.press("Escape"); await gone("[data-system-details]"); }],
-          ["S17, S18 an account's line opens its panel and chart", async () => {
+          ["S16 the readings open the cleanup window", async () => { await page.click("[data-system-readings]"); await see("[data-resources-panel]"); await page.keyboard.press("Escape"); await gone("[data-resources-panel]"); }],
+          ["S17, S18 an account's line opens its chart by its value and the accounts by its name, and the chart from there", async () => {
+            await page.locator("[data-account-chart-open]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
             await page.locator("[data-account-open]").first().click();
             await see("[data-engine-panel='claude'] [role='dialog']");
             await page.locator("[data-account-open-chart]").first().click();
@@ -38636,15 +38672,17 @@ describe("disk warning destinations", () => {
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&disk-role=${role}`, size, scheme, lang, "reduce", density === "full");
               try {
-                /* The sidebar's memory line takes the warning's colour and says it to a reader; its window prints the notice the phone's block prints. */
+                /* The sidebar's readings gain a disk line while its space is short; their window prints the notice the phone's block prints. */
                 if (density === "window") {
-                  await page.locator("[data-memory-line][data-memory-warning]").waitFor();
-                  expect(await page.locator("[data-memory-line]").getAttribute("title")).toContain(translate(lang, "nav.diskShort"));
-                  await openSystemDetails(page);
-                }
+                  await page.locator("[data-system-readings] [data-disk-level='critical']").waitFor();
+                  expect(await page.locator("[data-system-readings]").getAttribute("title")).toContain(translate(lang, "resources.diskLow"));
+                  await openSystemWarnings(page);
+                } else await openPhoneReadings(page);
                 const notice = page.locator("[data-disk-pressure]");
                 await notice.waitFor();
-                expect((await notice.innerText()).includes(translate(lang, "resources.diskWaiting"))).toBe(role !== "temp");
+                /* The phone's lines are drawn; the sentence is their spoken name. */
+                const words = density === "full" ? await notice.getAttribute("aria-label") ?? "" : await notice.innerText();
+                expect(words.includes(translate(lang, "resources.diskWaiting"))).toBe(role !== "temp");
                 const geometry = await notice.evaluate(element => {
                   const box = element.getBoundingClientRect();
                   return { width: box.width, right: box.right, bottom: box.bottom, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
@@ -38686,7 +38724,7 @@ describe("disk rows in the cleanup window", () => {
                 `${fixture.base}?disk-density=window&disk-rows=${scenario}`, { width, height: 900 }, theme, lang, "reduce", false, 1, now);
               const name = `${scenario}-${width}-${lang}-${theme}.png`;
               try {
-                const notice = (await openSystemDetails(page)).locator("[data-disk-pressure]");
+                const notice = (await openSystemWarnings(page)).locator("[data-disk-pressure]");
                 await notice.waitFor();
                 await page.evaluate(async () => { await document.fonts.ready; });
                 const same = scenario === "same-filesystem";
@@ -38732,78 +38770,11 @@ describe("disk rows in the cleanup window", () => {
   }, 180_000);
 });
 
-describe("service priority on the System panel", () => {
-  for (const installation of ["systemd", "container"] as const) browserTest(`${installation} weights and warning fit in English and Ukrainian`, async () => {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
-    const server = await serveEvidenceFixture(scratch);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
-    if (out) fs.mkdirSync(out, { recursive: true });
-    try {
-      for (const [density, width] of [["window", 900], ["window", 1280], ["full", 320], ["full", 390]] as const)
-        for (const lang of ["en", "uk"] as const)
-          for (const scheme of ["light", "dark"] as const)
-            for (const warning of [false, true]) {
-              const container = installation === "container";
-              const mode = (container ? "container-" : "") + (warning ? "warning" : "ready");
-              const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&service-priority=${mode}`,
-                { width, height: 700 }, scheme, lang, "reduce", density === "full");
-              try {
-                if (density === "window") await openSystemDetails(page);
-                const weights = page.locator("[data-service-priority]");
-                await weights.waitFor();
-                const values = await weights.innerText();
-                /* The sidebar's window writes the processor out; the phone's block keeps its short word. */
-                const spelled = density === "window";
-                const weightWords = spelled ? "nav.priorityWeights" : "resources.priorityWeights";
-                const missing = translate(lang, "resources.priorityMissing");
-                const label = translate(lang, container ? "resources.priorityContainer" : "resources.priorityViewer");
-                expect(values).toContain(`${label} · ${translate(lang, weightWords, { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
-                const agents = translate(lang, "resources.priorityAgents");
-                if (container) expect(values).not.toContain(agents);
-                else expect(values).toContain(`${agents} · ${translate(lang, weightWords, { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
-                const status = weights.getByRole("status");
-                expect(await status.count()).toBe(warning ? 1 : 0);
-                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? (spelled ? "nav.priorityContainerWarning" : "resources.priorityContainerWarning") : spelled ? "nav.priorityWarning" : "resources.priorityWarning"));
-                const cut = await weights.evaluate(element => {
-                  const clipped: string[] = [];
-                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                    const range = document.createRange();
-                    range.selectNodeContents(node);
-                    for (const rect of range.getClientRects()) {
-                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
-                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
-                        const box = parent.getBoundingClientRect();
-                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
-                      }
-                    }
-                  }
-                  return clipped;
-                });
-                expect(cut).toEqual([]);
-                expect(pageErrors).toEqual([]);
-                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
-              } finally { await context.close(); }
-            }
-    } finally {
-      await browser.close();
-      sockets.close();
-      server.stop();
-      fs.rmSync(scratch, { recursive: true, force: true });
-    }
-  }, 180_000);
-});
-
-/* The sidebar's line says memory in use and the processor's load. Its window
-   says the rest once each: swap, the load average, /tmp and, in a memory
-   pressure episode, the warning. The phone's block says all of it itself. */
+/* The sidebar's readings say memory, the processor's load and swap, a line and a bar each; their window repeats none
+   of them and names a memory pressure episode in words. The phone's block says all of it itself. The service's
+   weights and /tmp have no reading on either. */
 describe("memory pressure on the System block", () => {
-  browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, in the sidebar and on the phone in both languages and themes", async () => {
+  browserTest("RAM, the load and swap stand once each and fit, calm and warning, in the sidebar and on the phone in both languages and themes", async () => {
     const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-memory-")));
@@ -38820,11 +38791,11 @@ describe("memory pressure on the System block", () => {
               const frame = `${density}-${state}-${lang}-${scheme}`;
               const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=warning`, size, scheme, lang, "reduce", density === "full");
               try {
-                const line = density === "window" ? (await page.locator("[data-memory-line]").innerText()).replace(/\s+/g, " ") : null;
-                const block = density === "window" ? await openSystemDetails(page) : page.locator("[data-resources-footer]");
-                await page.waitForSelector("[data-memory-pressure]");
+                const block = page.locator(density === "window" ? "[data-system-readings]" : "[data-resources-footer]");
+                await block.waitFor();
+                if (density === "full") await openPhoneReadings(page);
                 const reading = await block.evaluate((footer) => {
                   /* The ink of every text node, held against the window and every box that clips it. */
                   const cut: string[] = [];
@@ -38855,34 +38826,28 @@ describe("memory pressure on the System block", () => {
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
                         bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
                     }),
-                    statuses: footer.querySelectorAll('[role="status"]').length,
                   };
                 });
-                const times = (part: string) => reading.text.split(part).length - 1;
-                const swapUsed = state === "swap" ? "6.0 GiB" : "1.0 GiB";
-                const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
-                const ofTotal = (used: string, total: string) => translate(lang, "resources.usedOfTotalInWords", { used, total });
+                const of = (used: string, total: string) => translate(lang, "resources.usedOfTotal", { used, total });
                 const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
-                const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
-                for (const fact of [loadFact, ...(density === "full" ? [ofTotal("23 GiB", "32 GiB")] : []), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
-                  expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
-                expect({ frame, cpu: times(translate(lang, density === "window" ? "nav.processor" : "resources.cpu")) }).toEqual({ frame, cpu: 1 });
-                /* The sidebar's line carries memory and load, so its window repeats no memory amount. */
-                if (line !== null) {
-                  expect(line).toContain(translate(lang, "nav.memoryOf", { used: "23", total: "32" }));
-                  expect(line).toContain(translate(lang, "nav.percent", { n: { calm: 24, busy: 75, over: 125 }[loadState] }));
-                  expect(reading.text).not.toContain("23 GiB");
-                } else expect(times(translate(lang, "resources.ram"))).toBe(1);
-                expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
+                expect(reading.meters.slice(0, 3).map(({ label, value }) => [label, value]), frame).toEqual([
+                  [translate(lang, "resources.ram"), of("23 GiB", "32 GiB")],
+                  [translate(lang, "resources.cpu"), translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 })],
+                  [translate(lang, "resources.swap"), of(state === "swap" ? "6.0 GiB" : "1.0 GiB", "8.0 GiB")],
+                ]);
+                expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([70, { calm: 25, busy: 75, over: 100 }[loadState], state === "swap" ? 75 : 15]);
+                /* Those three and no other: the fixture's server reports no memory of its own. */
+                expect(reading.meters.length, frame).toBe(3);
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
-                const warning = translate(lang, "resources.memoryHigh");
-                expect({ frame, warned: reading.text.includes(warning), statuses: reading.statuses }).toEqual({ frame, warned: state !== "calm", statuses: state === "calm" ? 0 : 1 });
-                if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
-                if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
-                const tmp = reading.meters.find((meter) => meter.label === "/tmp")!;
-                expect(Math.abs(tmp.bar! - usedShare(tmp.value)!)).toBeLessThanOrEqual(3);
-                expect(pageErrors).toEqual([]);
+                expect({ frame, weights: /1000|100 ·/.test(reading.text), tmp: state !== "tmp" && reading.text.includes("/tmp") }).toEqual({ frame, weights: false, tmp: false });
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });
+                const notice = state === "calm" ? null : density === "window" ? await openSystemWarnings(page) : block.locator("[data-memory-pressure]");
+                if (notice) {
+                  const words = await notice.innerText();
+                  expect(words).toContain(translate(lang, "resources.memoryHigh"));
+                  expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
+                expect(pageErrors).toEqual([]);
                 readings.push({ frame, ...reading });
               } finally { await context.close(); }
             }
@@ -43493,7 +43458,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
    * read 36 in the sidebar. Over the board fixture with `&accountpicker=1&sidebarweekly=1`: Claude «Main» 77 % week
    * and 36 % 5h, «Work» a week only (41 %), «Night» a 5-hour window only (70 %); Codex 78 % and 23 %, weekly only.
    * The desktop's system block at 1440 and 1000, dark and light, one line per account with what is left of its week,
-   * the 5-hour figure in the words of the engine's mark; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
+   * the 5-hour figure in the line's tooltip; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
    *
    *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_WEEKLY_OUT=<dir> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "weekly limit left, Claude as Codex"
@@ -43511,7 +43476,7 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
       for (const lang of ["en", "uk"] as const) {
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
 
-        /* The desktop's block at 1440 and 1000, dark and light: one line per account, the shorter window in its mark's words. */
+        /* The desktop's block at 1440 and 1000, dark and light: one line per account, the shorter window in its tooltip. */
         for (const [width, scheme] of [[1440, "dark"], [1440, "light"], [1000, "dark"], [1000, "light"]] as const) {
           const name = `sidebar-${width}-${scheme}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width, height: VIEWPORT.height }, scheme, lang, "reduce");
@@ -43522,17 +43487,17 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
             const lines = await page.locator("[data-engine-limits] [data-account-line-of]").evaluateAll((rows) => rows.map((row) => ({
               engine: row.closest("[data-engine-limits]")?.getAttribute("data-engine-limits"), id: row.getAttribute("data-account-line-of"),
               value: (row.querySelector("[data-account-left]") ?? row.querySelector("[data-account-note]"))?.textContent ?? null,
-              mark: row.querySelector("[data-hint]")?.getAttribute("aria-label") ?? "",
+              windows: row.querySelector("[data-account-open]")?.getAttribute("title") ?? "",
               overflow: row.scrollWidth > row.clientWidth + 0.5,
             })));
             const line = (engine: string, id: string) => lines.find((row) => row.engine === engine && row.id === id)!;
             const value = (engine: string, id: string) => line(engine, id).value;
-            const left = (n: number) => tr("nav.percent", { n });
-            expect([value("claude", "default"), value("claude", "work"), value("claude", "night")], `${name} Claude lines`).toEqual([left(77), left(41), tr("nav.noData")]);
+            const left = (n: number) => `${n}%`;
+            expect([value("claude", "default"), value("claude", "work"), value("claude", "night")], `${name} Claude lines`).toEqual([left(77), left(41), tr("limits.noWeekly")]);
             expect([value("codex", "default"), value("codex", "review")], `${name} Codex lines`).toEqual([left(78), left(23)]);
             expect(lines.filter((row) => row.overflow).map((row) => row.id), `${name} lines hold their contents`).toEqual([]);
-            const hours = (n: number) => tr("nav.hoursLeft", { window: tr("nav.fiveHours"), left: n }).slice(1);
-            expect([line("claude", "default").mark.includes(hours(36)), line("claude", "night").mark.includes(hours(70))], `${name} the 5-hour figures under their own name`).toEqual([true, true]);
+            const hours = (n: number) => `${tr("limits.5h")} ${tr("limits.left")} ${n}%`;
+            expect([line("claude", "default").windows.includes(hours(36)), line("claude", "night").windows.includes(hours(70))], `${name} the 5-hour figures under their own name`).toEqual([true, true]);
             await page.mouse.move(0, 0);
             const block = (await page.locator("[data-system]").boundingBox())!;
             await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, block.y - 40), width: Math.ceil(block.x + block.width), height: Math.min(VIEWPORT.height, block.y + block.height + 4) - Math.max(0, block.y - 40) } });
@@ -55189,7 +55154,8 @@ describe("background maintenance in the System panel and Settings", () => {
         enabled = true;
         const panel = await openFixture(browser, `${server.base}?disk-density=${phone ? "full" : "window"}&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
         try {
-          await panel.page.locator(phone ? "[data-resources-footer] button[aria-expanded]" : "[data-memory-line]").first().click();
+          if (phone) await openPhoneReadings(panel.page);
+          await panel.page.locator(phone ? "[data-resources-readings] button[aria-expanded]" : "[data-system-readings]").first().click();
           const section = panel.page.getByTestId("resources-background");
           await section.waitFor();
           const text = (await section.innerText()).replace(/\s+/g, " ");

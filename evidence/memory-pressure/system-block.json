@@ -1,331 +1,415 @@
 [
   {
     "frame": "window-calm-en-light",
-    "text": "Swap 1.0 GiB of 8.0 GiB used Processor load 5.8 / 24 captured 33s ago /tmp 1.2 GiB / 16 GiB",
-    "width": 428,
-    "height": 102.875,
+    "text": "RAM 23 GiB / 32 GiB CPU load 5.8 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 5.8 / 24",
+        "bar": 24.140625
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "window-calm-en-dark",
-    "text": "Swap 1.0 GiB of 8.0 GiB used Processor load 5.8 / 24 captured 32s ago /tmp 1.2 GiB / 16 GiB",
-    "width": 428,
-    "height": 102.875,
+    "text": "RAM 23 GiB / 32 GiB CPU load 5.8 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 5.8 / 24",
+        "bar": 24.140625
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "window-calm-uk-light",
-    "text": "Swap зайнято 1.0 GiB з 8.0 GiB Процесор навантаження 5.8 / 24 знято 32 с тому /tmp 1.2 GiB / 16 GiB",
-    "width": 428,
-    "height": 102.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 5.8 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 5.8 / 24",
+        "bar": 24.140625
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "window-calm-uk-dark",
-    "text": "Swap зайнято 1.0 GiB з 8.0 GiB Процесор навантаження 5.8 / 24 знято 32 с тому /tmp 1.2 GiB / 16 GiB",
-    "width": 428,
-    "height": 102.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 5.8 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 5.8 / 24",
+        "bar": 24.140625
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "window-swap-en-light",
-    "text": "Swap 6.0 GiB of 8.0 GiB used Processor load 18.0 / 24 captured 32s ago /tmp 1.2 GiB / 16 GiB Memory pressure Swap is over 50% used Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
-    "width": 428,
-    "height": 167.375,
+    "text": "RAM 23 GiB / 32 GiB CPU load 18.0 / 24 Swap 6.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 18.0 / 24",
+        "bar": 75
+      },
+      {
+        "label": "Swap",
+        "value": "6.0 GiB / 8.0 GiB",
+        "bar": 75
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-swap-en-dark",
-    "text": "Swap 6.0 GiB of 8.0 GiB used Processor load 18.0 / 24 captured 33s ago /tmp 1.2 GiB / 16 GiB Memory pressure Swap is over 50% used Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
-    "width": 428,
-    "height": 167.375,
+    "text": "RAM 23 GiB / 32 GiB CPU load 18.0 / 24 Swap 6.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 18.0 / 24",
+        "bar": 75
+      },
+      {
+        "label": "Swap",
+        "value": "6.0 GiB / 8.0 GiB",
+        "bar": 75
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-swap-uk-light",
-    "text": "Swap зайнято 6.0 GiB з 8.0 GiB Процесор навантаження 18.0 / 24 знято 32 с тому /tmp 1.2 GiB / 16 GiB Тиск на пам'ять Swap зайнятий більше ніж на 50% Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
-    "width": 428,
-    "height": 186.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 18.0 / 24 Swap 6.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 18.0 / 24",
+        "bar": 75
+      },
+      {
+        "label": "Swap",
+        "value": "6.0 GiB / 8.0 GiB",
+        "bar": 75
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-swap-uk-dark",
-    "text": "Swap зайнято 6.0 GiB з 8.0 GiB Процесор навантаження 18.0 / 24 знято 33 с тому /tmp 1.2 GiB / 16 GiB Тиск на пам'ять Swap зайнятий більше ніж на 50% Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
-    "width": 428,
-    "height": 186.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 18.0 / 24 Swap 6.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.499226485148514
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 18.0 / 24",
+        "bar": 75
+      },
+      {
+        "label": "Swap",
+        "value": "6.0 GiB / 8.0 GiB",
+        "bar": 75
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-tmp-en-light",
-    "text": "Swap 1.0 GiB of 8.0 GiB used Processor load 30.0 / 24 captured 32s ago /tmp 5.5 GiB / 16 GiB Memory pressure /tmp holds over 4 GB in memory Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
-    "width": 428,
-    "height": 167.375,
+    "text": "RAM 23 GiB / 32 GiB CPU load 30.0 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 30.0 / 24",
+        "bar": 100
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-tmp-en-dark",
-    "text": "Swap 1.0 GiB of 8.0 GiB used Processor load 30.0 / 24 captured 33s ago /tmp 5.5 GiB / 16 GiB Memory pressure /tmp holds over 4 GB in memory Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
-    "width": 428,
-    "height": 167.375,
+    "text": "RAM 23 GiB / 32 GiB CPU load 30.0 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "load 30.0 / 24",
+        "bar": 100
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-tmp-uk-light",
-    "text": "Swap зайнято 1.0 GiB з 8.0 GiB Процесор навантаження 30.0 / 24 знято 32 с тому /tmp 5.5 GiB / 16 GiB Тиск на пам'ять /tmp займає в пам'яті понад 4 GB Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
-    "width": 428,
-    "height": 186.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 30.0 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 30.0 / 24",
+        "bar": 100
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "window-tmp-uk-dark",
-    "text": "Swap зайнято 1.0 GiB з 8.0 GiB Процесор навантаження 30.0 / 24 знято 32 с тому /tmp 5.5 GiB / 16 GiB Тиск на пам'ять /tmp займає в пам'яті понад 4 GB Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
-    "width": 428,
-    "height": 186.875,
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 30.0 / 24 Swap 1.0 GiB / 8.0 GiB",
+    "width": 224,
+    "height": 66,
     "cut": [],
     "overflows": false,
     "meters": [
       {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
+        "label": "RAM",
+        "value": "23 GiB / 32 GiB",
+        "bar": 71.875
+      },
+      {
+        "label": "CPU",
+        "value": "навантаження 30.0 / 24",
+        "bar": 100
+      },
+      {
+        "label": "Swap",
+        "value": "1.0 GiB / 8.0 GiB",
+        "bar": 12.5
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-calm-en-light",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 5.8 / 24 Swap 1.0 GiB of 8.0 GiB used captured 32s ago /tmp 1.2 GiB / 16 GiB",
+    "text": "RAM 23 GiB / 32 GiB CPU load 5.8 / 24 Swap 1.0 GiB / 8.0 GiB captured 32s ago System RAM 72% CPU 24%",
     "width": 390,
-    "height": 158.625,
+    "height": 134,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
         "label": "CPU",
         "value": "load 5.8 / 24",
-        "bar": 24.162638121546962
+        "bar": 24.140625
       },
       {
         "label": "Swap",
-        "value": "1.0 GiB of 8.0 GiB used",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "full-calm-en-dark",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 5.8 / 24 Swap 1.0 GiB of 8.0 GiB used captured 32s ago /tmp 1.2 GiB / 16 GiB",
+    "text": "RAM 23 GiB / 32 GiB CPU load 5.8 / 24 Swap 1.0 GiB / 8.0 GiB captured 33s ago System RAM 72% CPU 24%",
     "width": 390,
-    "height": 158.625,
+    "height": 134,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
         "label": "CPU",
         "value": "load 5.8 / 24",
-        "bar": 24.162638121546962
+        "bar": 24.140625
       },
       {
         "label": "Swap",
-        "value": "1.0 GiB of 8.0 GiB used",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "full-calm-uk-light",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 5.8 / 24 Swap зайнято 1.0 GiB з 8.0 GiB знято 32 с тому /tmp 1.2 GiB / 16 GiB",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 5.8 / 24 Swap 1.0 GiB / 8.0 GiB знято 32 с тому Система RAM 72% CPU 24%",
     "width": 390,
-    "height": 158.625,
+    "height": 134,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
         "label": "CPU",
         "value": "навантаження 5.8 / 24",
-        "bar": 24.162638121546962
+        "bar": 24.140625
       },
       {
         "label": "Swap",
-        "value": "зайнято 1.0 GiB з 8.0 GiB",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "full-calm-uk-dark",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 5.8 / 24 Swap зайнято 1.0 GiB з 8.0 GiB знято 32 с тому /tmp 1.2 GiB / 16 GiB",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 5.8 / 24 Swap 1.0 GiB / 8.0 GiB знято 32 с тому Система RAM 72% CPU 24%",
     "width": 390,
-    "height": 158.625,
+    "height": 134,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
         "label": "CPU",
         "value": "навантаження 5.8 / 24",
-        "bar": 24.162638121546962
+        "bar": 24.140625
       },
       {
         "label": "Swap",
-        "value": "зайнято 1.0 GiB з 8.0 GiB",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 0
+    ]
   },
   {
     "frame": "full-swap-en-light",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 18.0 / 24 Swap 6.0 GiB of 8.0 GiB used captured 32s ago /tmp 1.2 GiB / 16 GiB Memory pressure Swap is over 50% used Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
+    "text": "RAM 23 GiB / 32 GiB CPU load 18.0 / 24 Swap 6.0 GiB / 8.0 GiB captured 33s ago Memory pressure: Swap is over 50% used System RAM 72% CPU 75%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -335,28 +419,22 @@
       },
       {
         "label": "Swap",
-        "value": "6.0 GiB of 8.0 GiB used",
+        "value": "6.0 GiB / 8.0 GiB",
         "bar": 75
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-swap-en-dark",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 18.0 / 24 Swap 6.0 GiB of 8.0 GiB used captured 32s ago /tmp 1.2 GiB / 16 GiB Memory pressure Swap is over 50% used Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
+    "text": "RAM 23 GiB / 32 GiB CPU load 18.0 / 24 Swap 6.0 GiB / 8.0 GiB captured 32s ago Memory pressure: Swap is over 50% used System RAM 72% CPU 75%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -366,28 +444,22 @@
       },
       {
         "label": "Swap",
-        "value": "6.0 GiB of 8.0 GiB used",
+        "value": "6.0 GiB / 8.0 GiB",
         "bar": 75
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-swap-uk-light",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 18.0 / 24 Swap зайнято 6.0 GiB з 8.0 GiB знято 32 с тому /tmp 1.2 GiB / 16 GiB Тиск на пам'ять Swap зайнятий більше ніж на 50% Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 18.0 / 24 Swap 6.0 GiB / 8.0 GiB знято 32 с тому Тиск на пам'ять: Swap зайнятий більше ніж на 50% Система RAM 72% CPU 75%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -397,28 +469,22 @@
       },
       {
         "label": "Swap",
-        "value": "зайнято 6.0 GiB з 8.0 GiB",
+        "value": "6.0 GiB / 8.0 GiB",
         "bar": 75
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-swap-uk-dark",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 18.0 / 24 Swap зайнято 6.0 GiB з 8.0 GiB знято 32 с тому /tmp 1.2 GiB / 16 GiB Тиск на пам'ять Swap зайнятий більше ніж на 50% Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 18.0 / 24 Swap 6.0 GiB / 8.0 GiB знято 33 с тому Тиск на пам'ять: Swap зайнятий більше ніж на 50% Система RAM 72% CPU 75%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -428,28 +494,22 @@
       },
       {
         "label": "Swap",
-        "value": "зайнято 6.0 GiB з 8.0 GiB",
+        "value": "6.0 GiB / 8.0 GiB",
         "bar": 75
-      },
-      {
-        "label": "/tmp",
-        "value": "1.2 GiB / 16 GiB",
-        "bar": 7.4974102209944755
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-tmp-en-light",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 30.0 / 24 Swap 1.0 GiB of 8.0 GiB used captured 33s ago /tmp 5.5 GiB / 16 GiB Memory pressure /tmp holds over 4 GB in memory Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
+    "text": "RAM 23 GiB / 32 GiB CPU load 30.0 / 24 Swap 1.0 GiB / 8.0 GiB captured 32s ago Memory pressure: /tmp holds over 4 GB in memory System RAM 72% CPU 125%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -459,28 +519,22 @@
       },
       {
         "label": "Swap",
-        "value": "1.0 GiB of 8.0 GiB used",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-tmp-en-dark",
-    "text": "RAM 23 GiB of 32 GiB used CPU load 30.0 / 24 Swap 1.0 GiB of 8.0 GiB used captured 32s ago /tmp 5.5 GiB / 16 GiB Memory pressure /tmp holds over 4 GB in memory Temp cleanup of /tmp and /var/tmp runs now, at most every 15 minutes.",
+    "text": "RAM 23 GiB / 32 GiB CPU load 30.0 / 24 Swap 1.0 GiB / 8.0 GiB captured 33s ago Memory pressure: /tmp holds over 4 GB in memory System RAM 72% CPU 125%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "23 GiB of 32 GiB used",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -490,28 +544,22 @@
       },
       {
         "label": "Swap",
-        "value": "1.0 GiB of 8.0 GiB used",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-tmp-uk-light",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 30.0 / 24 Swap зайнято 1.0 GiB з 8.0 GiB знято 32 с тому /tmp 5.5 GiB / 16 GiB Тиск на пам'ять /tmp займає в пам'яті понад 4 GB Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 30.0 / 24 Swap 1.0 GiB / 8.0 GiB знято 32 с тому Тиск на пам'ять: /tmp займає в пам'яті понад 4 GB Система RAM 72% CPU 125%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -521,28 +569,22 @@
       },
       {
         "label": "Swap",
-        "value": "зайнято 1.0 GiB з 8.0 GiB",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
       }
-    ],
-    "statuses": 1
+    ]
   },
   {
     "frame": "full-tmp-uk-dark",
-    "text": "RAM зайнято 23 GiB з 32 GiB CPU навантаження 30.0 / 24 Swap зайнято 1.0 GiB з 8.0 GiB знято 32 с тому /tmp 5.5 GiB / 16 GiB Тиск на пам'ять /tmp займає в пам'яті понад 4 GB Прибирання /tmp і /var/tmp запускається зараз, не частіше ніж раз на 15 хвилин.",
+    "text": "RAM 23 GiB / 32 GiB CPU навантаження 30.0 / 24 Swap 1.0 GiB / 8.0 GiB знято 32 с тому Тиск на пам'ять: /tmp займає в пам'яті понад 4 GB Система RAM 72% CPU 125%",
     "width": 390,
-    "height": 242.625,
+    "height": 151,
     "cut": [],
     "overflows": false,
     "meters": [
       {
         "label": "RAM",
-        "value": "зайнято 23 GiB з 32 GiB",
+        "value": "23 GiB / 32 GiB",
         "bar": 71.875
       },
       {
@@ -552,15 +594,9 @@
       },
       {
         "label": "Swap",
-        "value": "зайнято 1.0 GiB з 8.0 GiB",
+        "value": "1.0 GiB / 8.0 GiB",
         "bar": 12.5
-      },
-      {
-        "label": "/tmp",
-        "value": "5.5 GiB / 16 GiB",
-        "bar": 34.375
       }
-    ],
-    "statuses": 1
+    ]
   }
 ]

@@ -147,16 +147,24 @@ export interface LimitsSnapshot {
   reload: () => void;
 }
 
+/** The last answer, kept past the block that drew it, so a block that opens again shows it while it reads anew. */
+let lastSnap: { data: LimitsPayload; at: number } | null = null;
+
+export function resetLimitsSnapshotForTests(): void {
+  lastSnap = null;
+}
+
 /** One poll of every engine's limits, once a minute while something draws them. */
 export function useLimitsSnapshot(): LimitsSnapshot {
-  const [snap, setSnap] = useState<{ data: LimitsPayload; at: number } | null>(null);
+  const [snap, setSnap] = useState(() => lastSnap);
   const [now, setNow] = useState(() => Date.now() / 1000);
   const loadRef = useRef<() => Promise<void>>(async () => {});
   const reload = useCallback(() => void loadRef.current(), []);
   useEffect(() => {
     let active = true;
     const loader = createLatestLimitsLoader(fetch, (json) => {
-      setSnap((prev) => ({ data: stickyPayload(prev?.data ?? null, json), at: Date.now() / 1000 }));
+      lastSnap = { data: stickyPayload(lastSnap?.data ?? null, json), at: Date.now() / 1000 };
+      setSnap(lastSnap);
     });
     const load = async () => {
       await loader.load();

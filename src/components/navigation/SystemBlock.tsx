@@ -7,22 +7,24 @@ import { useLocale } from "@/lib/i18n";
 
 import { useLimitsSnapshot } from "../limitsSnapshot";
 import { AntigravityLine } from "./AntigravityLine";
-import { CopilotLines } from "./CopilotLines";
+import { CopilotLine } from "./CopilotLine";
 import { EngineAccountLines } from "./EngineAccountLines";
-import { MemoryLine } from "./MemoryLine";
+import { SystemReadings } from "./SystemReadings";
 import { SYSTEM_FOLDED_STORAGE_KEY, useStoredChoice } from "./storedChoice";
+import { TelegramLine } from "./TelegramLine";
 import { FitRows } from "./WholeRows";
 
-/** The accounts' height: ten lines, or the whole list when it is a line longer. */
-const ACCOUNTS = 232;
+/** The accounts' height: ten lines of 26 px, or the whole list when it is a line longer. */
+const ACCOUNTS = 290;
 
 /**
  * The foot of the sidebar: every account with what is left of its week, then
- * memory and the processor. Folded it is one row with no number, no plan and
- * no account name, because it is put away while somebody else watches the
- * screen; its polls stop with it. In a low window the accounts give way, so
- * that the block is never taller than the project list: the two share a height
- * from which the list's head takes 32 px.
+ * the machine's memory, processor and swap. Folded it is one row with no
+ * number, no plan and no account name, because it is put away while somebody
+ * else watches the screen; its polls stop with it, and what they last read is
+ * on the screen again as soon as it opens. In a low window the accounts give
+ * way, so that the block is never taller than the project list: the two share
+ * a height from which the list's head takes 32 px.
  */
 export function SystemBlock() {
   const { t } = useLocale();
@@ -37,7 +39,6 @@ export function SystemBlock() {
         className="flex h-7 w-full shrink-0 items-center gap-2 rounded-control px-2 text-left text-ui font-medium text-secondary hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
       >
         <span className="flex-1">{t("nav.system")}</span>
-        {folded ? null : <span className="text-label font-normal text-muted">{t("nav.weekLeft")}</span>}
         <ChevronDown className={`h-3.5 w-3.5 text-muted ${folded ? "rotate-180" : ""}`} aria-hidden />
       </button>
       {folded ? null : <SystemLines />}
@@ -56,11 +57,12 @@ function SystemLines() {
         <div>
           <EngineAccountLines engine="claude" label="Claude" limits={limits} host={host} />
           <EngineAccountLines engine="codex" label="Codex" limits={limits} host={host} />
-          <CopilotLines limits={limits} host={host} />
+          <CopilotLine limits={limits} host={host} />
           <AntigravityLine limits={limits} host={host} />
+          <TelegramLine host={host} />
         </div>
       </FitRows>
-      <MemoryLine host={host} />
+      <SystemReadings host={host} />
       <div ref={setHost} data-system-panels="" className="absolute inset-0 pointer-events-none [&>*]:pointer-events-auto" />
     </div>
   );

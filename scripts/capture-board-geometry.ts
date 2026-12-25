@@ -1266,7 +1266,7 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
             small,
             text: (node.textContent ?? "").replace(/\s+/g, " ").trim(),
             /* The sidebar row keeps the engine's name whole. */
-            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-account-open="antigravity"] > span'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
+            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-account-open="antigravity"] [data-meter-name]'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
             /* The row's state text is whole, beside the engine's own mark. */
             rowState: (() => { const el = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-account-note]'); return el ? { cut: el.scrollWidth > el.clientWidth + 1, text: el.textContent ?? "", color: getComputedStyle(el).color } : null; })(),
             rowMark: document.querySelector('[data-engine-limits="antigravity"] [data-engine-mark="antigravity"]') !== null,
@@ -5817,7 +5817,7 @@ function readResources() {
     const r = element.getBoundingClientRect();
     return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
   };
-  const footer = document.querySelector("[data-resources-footer], [data-memory-line]");
+  const footer = document.querySelector("[data-resources-footer], [data-system-readings]");
   const panel = document.querySelector("[data-resources-panel]");
   const section = panel?.querySelector('[data-testid="resources-viewer-section"]') ?? null;
   const scroller = panel?.querySelector(".overflow-y-auto") ?? null;
@@ -5854,7 +5854,6 @@ function readResources() {
     cpuClipped,
     cpuAfterRam: rowOrder.indexOf("RAM") >= 0 && rowOrder.indexOf("RAM") < rowOrder.indexOf("CPU"),
     footerButton: box(footer?.querySelector("button[aria-expanded]") ?? null),
-    detailsText: panel?.querySelector("[data-system-details]")?.textContent ?? null,
     viewerLine: footer?.querySelector('[data-testid="resources-viewer-line"]')?.textContent ?? null,
     staleDot: Boolean(footer?.querySelector('[data-testid="resources-stale-dot"]')),
     panel: box(panel),
@@ -5940,33 +5939,32 @@ async function resourcesMain(): Promise<void> {
         await page.click('[data-mobile2-open="projects"]');
         await page.waitForSelector('[data-mobile2-sheet="projects"]', { timeout: 10_000 });
       }
-      await page.waitForSelector("[data-resources-footer], [data-memory-line]", { timeout: 15_000 }).catch(() => {});
+      await page.waitForSelector("[data-resources-footer], [data-system-readings]", { timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
       must(closed.footer !== null, `${tag}: the machine's memory did not render`);
       const cpuValue = shot.lang === "uk" ? "навантаження 26.4 / 24" : "load 26.4 / 24";
-      /* The phone's sheet draws the full block. The sidebar's one line names memory and load, and its window says the rest. */
+      /* The phone's sheet and the sidebar draw the same readings; the phone adds what Delegatus holds. */
       if (shot.phone) {
         must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
+        must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
+      }
+      if (closed.footer) {
         must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
         must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
         must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
         must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
-        must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
-      }
-      if (closed.footer) {
         const pad = 8;
         const clip = shot.phone
           ? { x: 0, y: 0, width: 390, height: 844 }
           : { x: Math.max(0, closed.footer.x - pad), y: Math.max(0, closed.footer.y - 120), width: closed.footer.w + 2 * pad, height: Math.min(800 - Math.max(0, closed.footer.y - 120), closed.footer.h + 120 + pad) };
         await page.screenshot({ path: path.join(OUT_DIR, `resources-${tag}-footer.png`), clip });
       }
-      await page.click(shot.phone ? "[data-resources-footer] button[aria-expanded]" : "[data-memory-line]");
+      await page.click(shot.phone ? "[data-resources-footer] button[aria-expanded]" : "[data-system-readings]");
       await page.waitForSelector("[data-resources-panel]", { timeout: 10_000 }).catch(() => {});
       await page.waitForTimeout(300);
       const open: ResourcesReading = await page.evaluate(readResources);
       must(open.panel !== null, `${tag}: the panel did not open`);
-      if (!shot.phone) must(Boolean(open.detailsText?.includes(cpuValue)), `${tag}: the panel's head reads «${open.detailsText}»`);
       if (open.panel) {
         must(open.panel.x >= 0 && open.panel.y >= 0 && open.panel.x + open.panel.w <= open.viewport.w && open.panel.y + open.panel.h <= open.viewport.h,
           `${tag}: panel ${JSON.stringify(open.panel)} leaves the ${open.viewport.w}×${open.viewport.h} viewport`);
@@ -6386,12 +6384,11 @@ async function limitsChartMain(): Promise<void> {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
         const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
         const windowed = isLimitsGridAccount(id);
-        /* The account's line opens the engine's accounts on it; its chart opens from there. */
-        const line = page.locator(`[data-account-open="${id}"]`);
+        /* The value of the account's line opens its chart. */
+        const line = page.locator(`[data-account-chart-open="${id}"]`);
         if (!(await line.count())) { must(false, `${tag}: no line for ${account.label}`); continue; }
         await line.scrollIntoViewIfNeeded();
         await line.click();
-        await page.locator(`[data-account-open-chart="${id}"]`).click();
         await page.waitForSelector('[data-burndown-dialog] svg[role="img"]', { timeout: 10_000 }).catch(() => {});
         await page.waitForTimeout(250);
         const open = await page.evaluate(readLimitsChart);

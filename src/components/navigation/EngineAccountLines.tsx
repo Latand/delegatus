@@ -5,23 +5,44 @@ import { createPortal } from "react-dom";
 
 import { type AccountOption, useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { consumePendingAccountPanel, onAccountPanelRequest } from "@/lib/accounts/openPanel";
-import { useLocale } from "@/lib/i18n";
-import { quotaAsEngineLimits, quotaReadingFromAccountLimits, quotaReadingFromEngineLimits, reconcileQuotaReadings, type ReconciledQuota, weeklyQuota } from "@/lib/rateLimit";
+import { claudeTierDisplayName } from "@/lib/agent/models";
+import { type TFunction, useLocale } from "@/lib/i18n";
+import { LIMITS_FRESHNESS_S, quotaAsEngineLimits, quotaReadingFromAccountLimits, quotaReadingFromEngineLimits, reconcileQuotaReadings, type ReconciledQuota, weeklyQuota } from "@/lib/rateLimit";
 import type { EngineLimits, LimitsProvenance } from "@/lib/types";
 
 import { AccountsPanel } from "../AccountsPanel";
 import { BurndownPanel } from "../BurndownPanel";
 import { EngineMark } from "../EngineMark";
 import { fmtLimitsFailureReason, fmtQuotaStaleHint, limitsForActiveAccount, type LimitsSnapshot } from "../limitsSnapshot";
-import { AccountLine, limitWords } from "./AccountLine";
+import { windowLabel } from "../rateLimit";
+import { engineTintOf, fmtAge } from "../utils";
+import { AccountLine } from "./AccountLine";
 import { useOutsidePress } from "./useFlyout";
 
 const NOT_READ: LimitsProvenance = { source: "unavailable", reason: null, staleSince: null };
 
+/** Every window of a reading as the line's tooltip names it: "5h left 60% · Week left 90%". */
+function windowsSummary(t: TFunction, quota: ReconciledQuota, limits: EngineLimits | null): string {
+  if (!limits) return "";
+  const left = (name: string, usedPercent: number) => `${name} ${t("limits.left")} ${Math.round(100 - usedPercent)}%`;
+  return [
+    limits.session ? left(windowLabel(t, "session", limits.session.windowMinutes), limits.session.usedPercent) : null,
+    limits.weekly ? left(windowLabel(t, "weekly", limits.weekly.windowMinutes), limits.weekly.usedPercent) : null,
+    ...quota.tiers.map(({ value }) => left(t("limits.tierWeek", { tier: claudeTierDisplayName(value.tier, value.label) }), value.usedPercent)),
+  ].filter(Boolean).join(" · ");
+}
+
+/** The window beside the sidebar: the engine's accounts on one of them, or that account's chart, opened from its line or from the accounts. */
+interface Beside {
+  account: string;
+  chart: "line" | "accounts" | null;
+}
+
 /**
- * Claude's or Codex's accounts, a line each. A line opens the engine's
- * accounts panel on its account, where accounts are switched, added and
- * removed; the panel opens an account's burndown chart in its own place.
+ * Claude's or Codex's accounts, a line each, in the order the account list
+ * holds them. A line's name opens the engine's accounts panel on its account,
+ * where accounts are switched, added and removed; its value opens the
+ * account's burndown chart, which the panel opens too, in its own place.
  */
 export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
   engine: "claude" | "codex";
@@ -33,19 +54,19 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
   const { locale, t } = useLocale();
   const accounts = useEngineAccounts(engine);
   const { now, reload } = snapshot;
-  const [open, setOpen] = useState<{ account: string; chart: boolean } | null>(null);
+  const [open, setOpen] = useState<Beside | null>(null);
   const lines = useRef<HTMLDivElement>(null);
   const inside = `[data-engine-panel="${engine}"], [data-engine-limits="${engine}"], [data-burndown-dialog]`;
   useOutsidePress(open !== null, inside, () => setOpen(null));
 
-  const focusLine = (account: string) => requestAnimationFrame(() => {
-    const triggers = [...lines.current?.querySelectorAll<HTMLElement>("[data-account-open]") ?? []];
-    (triggers.find((trigger) => trigger.dataset.accountOpen === account) ?? triggers[0])?.focus();
+  const focusLine = (account: string, part: "open" | "chart") => requestAnimationFrame(() => {
+    const line = [...lines.current?.querySelectorAll<HTMLElement>("[data-account-line-of]") ?? []].find((row) => row.dataset.accountLineOf === account) ?? lines.current;
+    (line?.querySelector<HTMLElement>(part === "chart" ? "[data-account-chart-open]" : "[data-account-open]") ?? line?.querySelector<HTMLElement>("[data-account-open]"))?.focus();
   });
 
   /* A press on an account's badge elsewhere asks for this panel on that account. */
   useEffect(() => {
-    const show = (account: string) => setOpen({ account, chart: false });
+    const show = (account: string) => setOpen({ account, chart: null });
     const pending = consumePendingAccountPanel(engine);
     if (pending) show(pending.accountId);
     return onAccountPanelRequest((request) => { if (request.engine === engine) show(request.accountId); });
@@ -60,6 +81,7 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
     reload();
   }, [versions, reload]);
 
+  const tint = engineTintOf(engine);
   const payload = snapshot.data?.[engine] ?? null;
   const payloadAccount = (engine === "claude" ? snapshot.data?.claudeAccountId : snapshot.data?.codexAccountId) ?? null;
   const provenance = snapshot.data?.provenance[engine] ?? NOT_READ;
@@ -76,7 +98,7 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
   const failure = loading ? null : fmtLimitsFailureReason(provenance, locale);
   const rows: { id: string; name: string; account?: AccountOption }[] = accounts.accounts.length
     ? accounts.accounts.map((account) => ({ id: account.id, name: account.label, account }))
-    : [{ id: accounts.active, name: label }];
+    : [{ id: accounts.active, name: t("accounts.trigger") }];
   const activeQuota = read(accounts.accounts.find((account) => account.id === accounts.active), true).quota;
   const shown = open ? accounts.accounts.find((account) => account.id === open.account) : undefined;
   const chart = open?.chart && shown ? read(shown, shown.id === accounts.active).limits : null;
@@ -85,27 +107,36 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
     <div ref={lines} data-engine-limits={engine}>
       {rows.map(({ id, name, account }) => {
         const active = id === accounts.active;
-        const { quota } = read(account, active);
+        const { quota, limits } = read(account, active);
         const weekly = weeklyQuota(quota);
-        /* A plan that reports its week as the only window has no shorter one to name. */
-        const session = quota.session && quota.session.value !== weekly?.value ? quota.session.value : null;
+        const windows = windowsSummary(t, quota, limits);
+        const waiting = active && loading;
         const old = [quota.weekly, quota.session, ...quota.tiers].find((window) => window?.stale) ?? null;
-        const because = [fmtQuotaStaleHint(Boolean(old), old?.observedAt ?? null, locale), active ? failure : null].filter(Boolean).join(", ") || null;
+        const age = limits?.capturedAt && now - limits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(limits.capturedAt) : null;
+        const failed = active ? failure : null;
+        const staleReason = [fmtQuotaStaleHint(Boolean(old), old?.observedAt ?? null, locale), age ? t("limits.stale", { stale: age }) : null, failed].filter(Boolean).join(" · ") || null;
+        const missing = failed ?? (waiting ? "…" : t("limits.noDataYet"));
         return (
           <AccountLine
             key={id}
             account={id}
             name={name}
             mark={<EngineMark engine={engine} size={12} label={label} />}
-            words={limitWords(t, session, weekly?.value ?? null, now, because)}
-            left={weekly ? Math.round(weekly.percent) : null}
-            note={active && loading && !quota.session ? "…" : t("nav.noData")}
-            stale={Boolean(old)}
+            engineColor={tint.color}
+            active={active}
+            several={rows.length > 1}
+            left={weekly?.percent ?? null}
+            reason={windows ? t("limits.noWeekly") : missing}
+            summary={[label, name, account?.plan ?? limits?.plan, windows || (failed ? null : waiting ? t("limits.accountLoading") : t("limits.noDataYet")), staleReason].filter(Boolean).join(" · ")}
+            staleReason={staleReason}
+            faint={Boolean(old)}
             busy={active && accounts.migration?.state === "draining"}
-            current={active && rows.length > 1}
-            open={open?.account === id}
-            openLabel={t("nav.openAccounts", { engine: label, account: name })}
-            onOpen={() => setOpen((current) => (current?.account === id && !current.chart ? null : { account: id, chart: false }))}
+            openLabel={t("accounts.triggerAria", { engine: `${label} · ${name}` })}
+            open={open?.account === id && !open.chart}
+            onOpen={() => setOpen((current) => (current?.account === id && !current.chart ? null : { account: id, chart: null }))}
+            chartLabel={t("burndown.openAria", { engine: `${label} · ${name}` })}
+            chartOpen={open?.account === id && open.chart !== null}
+            onChart={account && (windows || !waiting) ? () => setOpen((current) => (current?.account === id && current.chart ? null : { account: id, chart: "line" })) : undefined}
           />
         );
       })}
@@ -120,7 +151,11 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
               accountId={shown.id}
               accountLabel={shown.label}
               reading={chart}
-              onClose={() => setOpen({ account: shown.id, chart: false })}
+              onClose={() => {
+                /* Back where it was opened from: the accounts, or the line itself. */
+                setOpen(open.chart === "accounts" ? { account: shown.id, chart: null } : null);
+                if (open.chart === "line") focusLine(shown.id, "chart");
+              }}
             />
           ) : (
             <AccountsPanel
@@ -128,8 +163,8 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
               state={accounts}
               focusAccountId={open.account || null}
               quotaOverride={{ accountId: accounts.active, quota: activeQuota, now }}
-              onChart={(account) => setOpen({ account, chart: true })}
-              onClose={() => { const account = open.account; setOpen(null); focusLine(account); }}
+              onChart={(account) => setOpen({ account, chart: "accounts" })}
+              onClose={() => { const account = open.account; setOpen(null); focusLine(account, "open"); }}
             />
           )}
         </div>,

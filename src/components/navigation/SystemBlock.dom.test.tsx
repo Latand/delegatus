@@ -10,8 +10,9 @@ import { installOnboardingDom, jsonResponse, settle } from "@/test-helpers/onboa
 
 /*
  * The sidebar's system block: a line for every account with what is left of
- * its week, then memory and the processor; the panels a line opens; and the
- * fold, under which nothing of an account or a reading stays on the screen.
+ * its week, then memory, the processor and swap; the panels a line opens; and
+ * the fold, under which nothing of an account or a reading stays on the
+ * screen, and after which the last readings are there again at once.
  */
 
 const dom = installOnboardingDom();
@@ -22,6 +23,8 @@ Object.assign(globalThis, {
 });
 const { createRoot } = await import("react-dom/client");
 const { SystemBlock } = await import("./SystemBlock");
+const { resetResourcesForTests } = await import("../ResourcesFooter");
+const { resetLimitsSnapshotForTests } = await import("../limitsSnapshot");
 const { SYSTEM_FOLDED_STORAGE_KEY } = await import("./storedChoice");
 
 const NOW = Math.round(Date.now() / 1000);
@@ -39,6 +42,9 @@ let limits: Record<string, unknown>;
 let copilot: Record<string, unknown>;
 let antigravity: { cli: string; auth: string; plan: string | null } | null;
 let system: Record<string, unknown> | null;
+/** The server takes the next readings' request and does not answer it. */
+let resourcesHeld = false;
+let telegramPhase = "disconnected";
 const route = (url: string, init?: RequestInit) => {
   if (url.startsWith("/api/limits/history")) return jsonResponse({}, 503);
   if (url.startsWith("/api/limits")) return jsonResponse(limits);
@@ -49,7 +55,9 @@ const route = (url: string, init?: RequestInit) => {
     return jsonResponse({ cli: antigravity.cli, active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: antigravity.auth, plan: antigravity.plan, checkedAt: null, authPresent: antigravity.auth === "signed_in" }], probe: { inconclusive: false } });
   }
   if (url.startsWith("/api/accounts")) return jsonResponse(accounts);
-  if (url.startsWith("/api/resources")) return system ? jsonResponse({ sessions: [], ...system }) : jsonResponse({}, 503);
+  if (url.startsWith("/api/resources")) return resourcesHeld ? new Promise<Response>(() => {}) : system ? jsonResponse({ sessions: [], ...system }) : jsonResponse({}, 503);
+  if (url.startsWith("/api/telegram/bot")) return jsonResponse({}, 503);
+  if (url.startsWith("/api/telegram")) return jsonResponse({ telegram: { phase: telegramPhase, login: null, identity: null, error: null, health: null, lastCheckedAt: null } });
   return undefined;
 };
 
@@ -68,6 +76,8 @@ beforeEach(() => {
   copilot = { cli: { present: false, reason: null }, active: "", accounts: [] };
   antigravity = null;
   system = null;
+  resourcesHeld = false;
+  telegramPhase = "disconnected";
 });
 afterEach(async () => {
   if (mounted) {
@@ -77,6 +87,8 @@ afterEach(async () => {
   }
   globalThis.setTimeout = realTimeout;
   resetEngineAccountsStoresForTests();
+  resetResourcesForTests();
+  resetLimitsSnapshotForTests();
   setLocale("en");
 });
 
@@ -97,16 +109,22 @@ const click = async (element: Element | null | undefined) => {
 };
 const line = (host: Element, id: string) => host.querySelector(`[data-account-line-of="${id}"]`)!;
 const left = (host: Element, id: string) => line(host, id)?.querySelector("[data-account-left]")?.textContent ?? null;
-const words = (host: Element, id: string) => line(host, id).querySelector("[data-hint]")!.getAttribute("aria-label")!;
+const words = (host: Element, id: string) => line(host, id).querySelector("[data-account-open]")!.getAttribute("title")!;
+const barColor = (host: Element, id: string) => line(host, id).querySelector<HTMLElement>("[data-meter-bar] > span")!.style.backgroundColor;
 const panel = (engine: string) => document.querySelector(`[data-engine-panel="${engine}"]`);
 const t = (key: string, params?: Record<string, string | number>) => translate("en", key as MessageKey, params as never);
 
-test("a line per account with what is left of its week; the mark's words name the 5-hour window and the reset", async () => {
+test("a line per account: its name and mark, the word for the window, what is left in its colour, and the bar", async () => {
   const host = await mount();
   expect([left(host, "main"), left(host, "work"), left(host, "solo")]).toEqual(["92%", "7%", "79%"]);
-  expect(words(host, "main")).toContain("96%");
-  /* A plan whose only window is the week names no 5-hour one, whatever field it came in. */
-  expect(words(host, "solo")).toContain(t("nav.noHours").slice(1));
+  expect(line(host, "main").textContent).toBe(`Main${t("limits.weekValue")} 92%`);
+  expect([...line(host, "main").querySelectorAll("[data-meter-name], [data-engine-mark], [data-meter-value], [data-meter-bar]")].map((part) => part.getAttributeNames().find((name) => name.startsWith("data-")))).toEqual(["data-meter-name", "data-engine-mark", "data-meter-value", "data-meter-bar"]);
+  expect(barColor(host, "work")).toBe("var(--color-danger)");
+  expect(barColor(host, "main")).not.toBe("var(--color-danger)");
+  /* The tooltip names every window, each under its own length. */
+  expect(words(host, "main")).toContain("5h left 96%");
+  expect(words(host, "main")).toContain("Week left 92%");
+  expect(words(host, "solo")).not.toContain("5h");
   /* The account new agents start on is the current one of its engine. */
   expect([...host.querySelectorAll("[data-account-open][aria-current]")].map((entry) => entry.getAttribute("data-account-open"))).toEqual(["main"]);
 });
@@ -114,18 +132,36 @@ test("a line per account with what is left of its week; the mark's words name th
 test("an account with no weekly amount says so in words and never shows another window's number", async () => {
   accounts.claude.accounts = [account("main", "Main", { session: window5h(30) }), account("work", "Work")];
   const host = await mount();
-  expect([left(host, "main"), line(host, "main").querySelector("[data-account-note]")!.textContent]).toEqual([null, t("nav.noData")]);
-  expect(line(host, "work").querySelector("[data-account-note]")!.textContent).toBe(t("nav.noData"));
+  expect([left(host, "main"), line(host, "main").querySelector("[data-account-note]")!.textContent]).toEqual([null, t("limits.noWeekly")]);
+  expect(line(host, "work").querySelector("[data-account-note]")!.textContent).toBe(t("limits.noDataYet"));
 });
 
 test("an old reading is faint and says when it was taken", async () => {
   accounts.codex.accounts = [account("solo", "Solo", { weekly: week(21), checked: NOW - 4 * 3_600 })];
   const host = await mount();
   expect(left(host, "solo")).toBe("79%");
-  expect(line(host, "solo").querySelector(".opacity-60")).not.toBeNull();
+  expect(line(host, "solo").className).toContain("opacity-60");
+  expect(line(host, "solo").querySelector("[data-limits-stale-dot]")!.getAttribute("title")).toContain("as of");
 });
 
-test("a line opens the engine's accounts on its account; the chart opens from there and returns to them", async () => {
+const escape = async () => {
+  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await rest();
+};
+
+test("the value of a line opens that account's chart; Escape gives the focus back to it", async () => {
+  const host = await mount();
+  const chart = line(host, "work").querySelector("[data-account-chart-open]")!;
+  await click(chart);
+  expect(document.querySelector("[data-burndown-dialog]")!.textContent).toContain("Work");
+  expect(chart.getAttribute("aria-expanded")).toBe("true");
+  await escape();
+  expect(document.querySelector("[data-burndown-dialog]")).toBeNull();
+  expect(panel("claude")).toBeNull();
+  expect(document.activeElement === chart).toBe(true);
+});
+
+test("a line's name opens the engine's accounts on its account; the chart opens from there and returns to them", async () => {
   const host = await mount();
   const work = line(host, "work").querySelector("[data-account-open]")!;
   await click(work);
@@ -133,8 +169,7 @@ test("a line opens the engine's accounts on its account; the chart opens from th
   expect(work.getAttribute("aria-expanded")).toBe("true");
   await click(panel("claude")!.querySelector("[data-account-open-chart]"));
   expect(document.querySelector("[data-burndown-dialog]")).not.toBeNull();
-  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-  await rest();
+  await escape();
   expect(document.querySelector("[data-burndown-dialog]")).toBeNull();
   expect(panel("claude")).not.toBeNull();
   await click(work);
@@ -156,7 +191,7 @@ test("Copilot shows the month it reports, under its own name for the window", as
   expect(row.querySelector("[data-account-left]")!.textContent).toBe("60%");
   /* The neutral engine mark: the engine's own green reads as a working agent here. */
   expect(row.querySelector<HTMLElement>("[data-engine-mark='copilot']")!.style.color).toBe("var(--color-muted)");
-  expect(row.querySelector("[data-hint]")!.getAttribute("aria-label")!.toLowerCase()).toContain("month");
+  expect(row.querySelector("[data-account-open]")!.getAttribute("title")).toContain("Month left 60%");
   await click(row.querySelector("[data-account-open]"));
   expect(panel("copilot")!.textContent).toContain("Octo");
 });
@@ -183,28 +218,80 @@ test("a machine that never answered about Antigravity or Copilot has no line for
   expect(host.querySelector("[data-engine-limits='antigravity'] [data-system-line], [data-engine-limits='copilot'] [data-system-line]")).toBeNull();
 });
 
-test("memory and the processor on one line; short memory and a full disk warn in words; the window has what the line leaves out", async () => {
-  const machine = { ramTotal: 64 * GIB, ramAvailable: 24 * GIB, swapTotal: 8 * GIB, swapUsed: 2 * GIB, loadAverage: 6, cpuCores: 24, capturedAt: new Date().toISOString() };
-  system = { system: machine, viewer: null, servicePriority: { viewer: { cpu: 1000, io: null }, agents: { cpu: 20, io: 100 }, warning: true } };
+test("Telegram stands last among the accounts with its state, and opens its panel beside the sidebar", async () => {
+  telegramPhase = "connected";
   const host = await mount();
-  const memory = () => host.querySelector<HTMLElement>("[data-memory-line]")!;
-  expect(memory().textContent).toContain(t("nav.memoryOf", { used: "40", total: "64" }));
-  expect(memory().textContent).toContain("25%");
-  expect(memory().dataset.memoryWarning).toBeUndefined();
-  await click(memory());
-  const details = document.querySelector("[data-system-details]")!.textContent!;
-  expect(details).toContain("2.0 GiB of 8.0 GiB");
-  /* One word for the processor: the load, two weights and their warning say what the line says. */
-  expect(details.toLowerCase().split(t("nav.processor").toLowerCase()).length - 1).toBe(4);
-  expect(details).not.toContain(t("resources.cpu"));
-  await act(async () => mounted!.root.unmount());
-  mounted!.host.remove();
-  mounted = null;
+  const row = [...host.querySelectorAll("[data-system-line]")].at(-1)!;
+  expect(row.textContent).toBe(`${t("telegram.title")}${t("telegram.status.connected")}`);
+  await click(row);
+  expect(panel("telegram")!.querySelector("[role='dialog']")).not.toBeNull();
+  await escape();
+  expect(panel("telegram")).toBeNull();
+  expect(document.activeElement === row).toBe(true);
+});
 
-  system = { system: { ...machine, ramAvailable: 3 * GIB }, viewer: null, diskPressure: { at: "", episode: "2026-12-01T10:00:00.000Z", warningBytes: 10 * GIB, criticalBytes: 2 * GIB, consumers: [], volumes: [{ roles: ["state"], freeBytes: GIB, totalBytes: 100 * GIB, level: "critical" }] } };
-  const tight = await mount();
-  expect(tight.querySelector<HTMLElement>("[data-memory-line]")!.title).toStartWith(`${t("nav.memoryShort")}. ${t("nav.diskShort")}`);
-  expect(tight.querySelector("[role='status']")!.textContent).toContain(t("nav.diskShort"));
+const machine = { ramTotal: 64 * GIB, ramAvailable: 24 * GIB, swapTotal: 8 * GIB, swapUsed: 2 * GIB, loadAverage: 6, cpuCores: 24, capturedAt: new Date(NOW * 1000).toISOString() };
+const meters = (host: Element) => [...host.querySelectorAll("[data-system-readings] [data-meter-line]")].map((meter) => [
+  meter.querySelector("[data-meter-label]")!.textContent, meter.querySelector("[data-meter-value]")!.textContent, meter.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null,
+]);
+const READ = [[t("resources.ram"), "40 GiB / 64 GiB", "63"], [t("resources.cpu"), "load 6.0 / 24", "25"], [t("resources.swap"), "2.0 GiB / 8.0 GiB", "25"]];
+
+test("memory, the processor and swap stand under the accounts, a line and a bar each, with no weights and no /tmp", async () => {
+  system = { system: machine, viewer: null, servicePriority: { viewer: { cpu: 1000, io: null }, agents: { cpu: 20, io: 100 }, warning: true }, memoryPressure: { tmp: { usedBytes: 2 * GIB, totalBytes: 100 * GIB, tmpfs: false }, at: "", episode: null, reasons: [], swapWarnPercent: 80, tmpWarnBytes: 4e9 } };
+  const host = await mount();
+  expect(meters(host)).toEqual(READ);
+  const accountsEnd = [...host.querySelectorAll("[data-system-line]")].at(-1)!;
+  expect(accountsEnd.compareDocumentPosition(host.querySelector("[data-system-readings]")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(host.textContent).not.toMatch(/1000|\/tmp/);
+  /* The window a line opens is where agents are stopped, the background work reads and the worktrees open. */
+  await click(host.querySelector("[data-system-readings]"));
+  const opened = document.querySelector("[data-resources-panel]")!;
+  expect(opened.querySelector("[data-open-worktrees]")).not.toBeNull();
+  expect(opened.textContent).not.toMatch(/1000|\/tmp/);
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  await rest();
+  expect(document.querySelector("[data-resources-panel]")).toBeNull();
+});
+
+test("a full disk adds its own line, and the window says the shortage in words", async () => {
+  system = { system: machine, viewer: null, diskPressure: { at: "", episode: "2026-12-01T10:00:00.000Z", warningBytes: 10 * GIB, criticalBytes: 2 * GIB, consumers: [{ kind: "worktrees", bytes: 80 * GIB, measuredAt: "" }], volumes: [{ roles: ["state"], freeBytes: GIB, totalBytes: 100 * GIB, level: "critical" }] } };
+  const host = await mount();
+  expect(meters(host)).toEqual([...READ, [t("resources.disk"), "1.0 GiB free", "99"]]);
+  expect(host.querySelector("[role='status']")!.textContent).toBe(t("resources.diskLow"));
+  await click(host.querySelector("[data-system-readings]"));
+  expect(document.querySelector("[data-system-warnings]")!.textContent).toContain(t("resources.diskConsumers"));
+});
+
+test("opened again, the block shows its last readings before the server answers, and then the fresh ones", async () => {
+  system = { system: machine };
+  const host = await mount();
+  expect(meters(host)).toEqual(READ);
+  const toggle = host.querySelector<HTMLElement>("[data-system-toggle]")!;
+  await click(toggle);
+  expect(meters(host)).toEqual([]);
+  dom.calls.length = 0;
+  resourcesHeld = true;
+  await act(async () => { toggle.click(); });
+  expect(meters(host)).toEqual(READ);
+  await rest();
+  expect(dom.calls.filter((call) => call.url.startsWith("/api/resources"))).toHaveLength(1);
+  expect(meters(host)).toEqual(READ);
+
+  await click(toggle);
+  resourcesHeld = false;
+  system = { system: { ...machine, loadAverage: 12 } };
+  await click(toggle);
+  expect(meters(host)[1]).toEqual([t("resources.cpu"), "load 12.0 / 24", "50"]);
+});
+
+test("a failed read after the block opens again keeps the last readings and marks them old", async () => {
+  system = { system: machine };
+  const host = await mount();
+  await click(host.querySelector("[data-system-toggle]"));
+  system = null;
+  await click(host.querySelector("[data-system-toggle]"));
+  expect(meters(host)).toEqual(READ);
+  expect(host.querySelector("[data-testid='resources-stale-dot']")).not.toBeNull();
 });
 
 test("folded, the block is one row with no name and no number, asks for nothing, and stays folded", async () => {

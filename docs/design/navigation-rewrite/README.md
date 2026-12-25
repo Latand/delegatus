@@ -63,11 +63,13 @@ Legatus; the project list with its filter; the system block.
 - **The filter** at the head of the list names the workspace on show. Its menu
   holds All, each workspace, Unassigned and, last and under a rule,
   Archive. An installation with one choice shows the word Projects instead.
-- **System** has a line per account with what is left of its week, and one for
-  memory and processor. The 5-hour amount and the reset time are in the popover
-  of the account's mark. The block folds to one row without numbers. In a low
-  window it shows fewer accounts and says how many are below, so it is never
-  taller than the project list.
+- **System** has a line per account with the engine's mark, the word "week", what
+  is left of it and a bar, then RAM, processor and swap, each with a bar. The
+  line's tooltip has the 5-hour amount too. The accounts window, which the name
+  opens, adds every reset time, and the value opens the chart. The block folds to
+  one row without numbers and opens on the last readings. In a low window it shows
+  fewer accounts and says how many are below, so it is never taller than the
+  project list.
 
 ### The project list
 
@@ -136,10 +138,10 @@ control (`DropMenu.tsx`) and the list that stops at whole rows
 | S12 | the row's menu | stays |
 | S13 | Archive section | the last choice of the list's filter |
 | S14 | loading and failure states | stay |
-| S15 | Windows + priority and the Compact switch | dropped; the block has one form, open or folded |
-| S16 | swap, Delegatus's own memory, service weights, pressure notices | the head of the cleanup window the memory line opens; a pressure warning colours that line |
-| S17, S18 | burndown and the accounts switch | the panel an account's line opens; every account has its line |
-| S19 | Telegram row | `⋯` → Settings → Telegram, which holds the personal account with its reports and the bot |
+| S15 | Windows + priority and the Compact switch | dropped; the block has one form, open or folded. A line's tooltip names every window, the accounts panel shows each with its reset |
+| S16 | memory, the processor and swap | a line and a bar each under the accounts; a press opens the window of agent sessions, with Stop, the background work, the worktrees and Delegatus's own memory. While a disk is almost full it has a line too, and the window says a shortage in words. Service weights and the `/tmp` reading are dropped |
+| S17, S18 | burndown and the accounts switch | stay: the value of an account's line opens its chart, its name opens the accounts |
+| S19 | Telegram row | stays, last among the accounts; the personal account is in `⋯` → Settings → Telegram too |
 | O1, O3 | two stacked bars, long status sentence, task count | dropped; one 48 px bar |
 | O2, O5 | message search button and board search field | one field for projects, tasks and messages |
 | O4 | floating Needs you control and funnel | dropped; questions stand on the Legatus row and in the first column |
@@ -166,10 +168,10 @@ window's list, in words.
 ## What the product cannot show as drawn
 
 - GitHub Copilot reports a monthly allowance, and for the active account alone.
-  Its other accounts have words in place of an amount.
+  Its one line is that account; a press opens the others.
 - Antigravity reports no weekly amount. Its line says how its sign-in stands,
   or what is left of its 5-hour window while one is used up.
-- An account whose week was never read says «no data».
+- An account whose week was never read says so in words.
 - The processor's figure is the load average over the number of cores, so it can
   pass 100 %.
 

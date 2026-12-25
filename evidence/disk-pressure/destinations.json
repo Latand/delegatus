@@ -99,7 +99,7 @@
     "frame": "full-state-en-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -107,7 +107,7 @@
     "frame": "full-state-en-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -115,7 +115,7 @@
     "frame": "full-state-uk-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -123,7 +123,7 @@
     "frame": "full-state-uk-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -131,7 +131,7 @@
     "frame": "full-temp-en-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -139,7 +139,7 @@
     "frame": "full-temp-en-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -147,7 +147,7 @@
     "frame": "full-temp-uk-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -155,7 +155,7 @@
     "frame": "full-temp-uk-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -163,7 +163,7 @@
     "frame": "full-required-temp-en-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -171,7 +171,7 @@
     "frame": "full-required-temp-en-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -179,7 +179,7 @@
     "frame": "full-required-temp-uk-light",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   },
@@ -187,7 +187,7 @@
     "frame": "full-required-temp-uk-dark",
     "width": 390,
     "right": 390,
-    "bottom": 844,
+    "bottom": 800,
     "scrollWidth": 390,
     "clientWidth": 390
   }

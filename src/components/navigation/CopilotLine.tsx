@@ -11,12 +11,13 @@ import { EngineMark } from "../EngineMark";
 import { X } from "../icons";
 import { Z } from "../layers";
 import type { LimitsSnapshot } from "../limitsSnapshot";
-import { formatQuotaAsOf } from "../rateLimit";
-import { AccountLine, limitWords } from "./AccountLine";
+import { formatQuotaAsOf, windowLabel } from "../rateLimit";
+import { engineTintOf } from "../utils";
+import { LeftValue, WHOLE_LINE } from "./AccountLine";
 import { useOutsidePress } from "./useFlyout";
 
 /** A reading older than this names its hour. */
-const OLD_SECONDS = 300;
+export const OLD_SECONDS = 300;
 
 /** A panel beside the sidebar for an engine whose accounts have no dialog of their own, bounded by the room above its foot. */
 export function LinePanel({ title, marker, onClose, children }: { title: string; marker: string; onClose: () => void; children: ReactNode }) {
@@ -67,65 +68,46 @@ export function LinePanel({ title, marker, onClose, children }: { title: string;
   );
 }
 
-/** GitHub Copilot's accounts. Its allowance is a monthly one and is known for the account new agents start on. */
-export function CopilotLines({ limits: snapshot, host }: { limits: LimitsSnapshot; host: HTMLElement | null }) {
+/** GitHub Copilot's line: the account new agents start on and what is left of its monthly allowance. A press opens every account. */
+export function CopilotLine({ limits: snapshot, host }: { limits: LimitsSnapshot; host: HTMLElement | null }) {
   const { t, locale } = useLocale();
   const { now } = snapshot;
-  const [open, setOpen] = useState<string | null>(null);
-  const lines = useRef<HTMLDivElement>(null);
-  const accounts = useCopilotAccounts({ polling: open !== null, onChanged: snapshot.reload });
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const accounts = useCopilotAccounts({ polling: open, onChanged: snapshot.reload });
   const { body, load } = accounts;
-  useOutsidePress(open !== null, "[data-engine-panel=\"copilot\"], [data-engine-limits=\"copilot\"]", () => setOpen(null));
+  useOutsidePress(open, "[data-engine-panel=\"copilot\"], [data-engine-limits=\"copilot\"]", () => setOpen(false));
   /* A launch on a signed-out account asks for this panel, where its Sign in is. */
   useEffect(() => {
-    const show = (account: string) => setOpen(account);
-    const pending = consumePendingAccountPanel("copilot");
-    if (pending) show(pending.accountId);
+    const show = () => setOpen(true);
+    if (consumePendingAccountPanel("copilot")) show();
     return onAccountPanelRequest((request) => {
       if (request.engine !== "copilot") return;
-      show(request.accountId);
+      show();
       void load();
     });
   }, [load]);
   if (!body || (!body.cli.present && body.accounts.length === 0)) return null;
-  const monthly = snapshot.data?.copilot?.weekly ?? null;
-  const rows = body.accounts.length ? body.accounts : [null];
-  const close = () => {
-    const account = open;
-    setOpen(null);
-    requestAnimationFrame(() => {
-      const triggers = [...lines.current?.querySelectorAll<HTMLElement>("[data-account-open]") ?? []];
-      (triggers.find((trigger) => trigger.dataset.accountOpen === account) ?? triggers[0])?.focus();
-    });
-  };
+  const active = body.accounts.find((account) => account.active) ?? null;
+  const monthly = active && active.id === snapshot.data?.copilotAccountId ? snapshot.data.copilot?.weekly ?? null : null;
+  const left = monthly ? Math.max(0, Math.min(100, 100 - monthly.usedPercent)) : null;
+  const old = monthly?.observedAt != null && now - monthly.observedAt > OLD_SECONDS ? formatQuotaAsOf(monthly.observedAt, locale, now * 1000) : null;
+  const summary = ["Copilot", active ? active.label : t("copilot.accounts.none"), left === null ? null : `${windowLabel(t, "weekly", monthly?.windowMinutes)} ${t("limits.left")} ${Math.round(left)}%`, old].filter(Boolean).join(" · ");
   return (
-    <div ref={lines} data-engine-limits="copilot">
-      {rows.map((account) => {
-        const window = account && account.active && account.id === snapshot.data?.copilotAccountId ? monthly : null;
-        const old = window?.observedAt != null && now - window.observedAt > OLD_SECONDS ? formatQuotaAsOf(window.observedAt, locale, now * 1000) : null;
-        const note = !account ? t("copilot.accounts.none")
-          : account.auth === "signed_out" ? t("copilot.accounts.signedOut")
-            : t("limits.noDataYet");
-        const id = account?.id ?? "";
-        return (
-          <AccountLine
-            key={id}
-            account={id}
-            name={account?.label ?? "Copilot"}
-            mark={<EngineMark engine="copilot" size={12} label="Copilot" />}
-            words={window ? limitWords(t, null, window, now, old) : note.charAt(0).toLocaleUpperCase() + note.slice(1)}
-            left={window ? Math.max(0, Math.min(100, Math.round(100 - window.usedPercent))) : null}
-            note={note}
-            stale={Boolean(old)}
-            current={Boolean(account?.active && body.accounts.length > 1)}
-            open={open === id}
-            openLabel={t("nav.openAccounts", { engine: "Copilot", account: account?.label ?? t("copilot.accounts.none") })}
-            onOpen={() => setOpen((current) => (current === id ? null : id))}
-          />
-        );
-      })}
-      {open !== null && host ? createPortal(
-        <LinePanel title={t("copilot.accounts.title")} marker="copilot" onClose={close}><CopilotAccountList accounts={accounts} /></LinePanel>,
+    <div data-engine-limits="copilot">
+      <button ref={trigger} type="button" data-system-line="" data-snap="" data-counted="" data-account-line-of={active?.id ?? ""} data-account-open={active?.id ?? ""} aria-haspopup="dialog" aria-expanded={open} aria-label={t("copilot.accounts.rowAria")} title={summary} onClick={() => setOpen((value) => !value)} className={WHOLE_LINE}>
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span data-meter-name="" className="min-w-0 truncate text-[11.5px] font-semibold text-primary">{active ? active.label : "Copilot"}</span>
+          <EngineMark engine="copilot" size={12} label="Copilot" />
+        </span>
+        {active ? null : <span data-account-note="" className="shrink-0 text-[10px] text-muted">{t("copilot.accounts.none")}</span>}
+        {left === null ? null : <LeftValue word={t("limits.left")} left={left} engineColor={engineTintOf("copilot").color} />}
+      </button>
+      {open && host ? createPortal(
+        <LinePanel title={t("copilot.accounts.title")} marker="copilot" onClose={() => {
+          setOpen(false);
+          requestAnimationFrame(() => trigger.current?.focus());
+        }}><CopilotAccountList accounts={accounts} /></LinePanel>,
         host,
       ) : null}
     </div>

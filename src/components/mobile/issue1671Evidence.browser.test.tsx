@@ -292,7 +292,7 @@ describe("projects sheet system line", () => {
   const gib = 2 ** 30;
   const readings = {
     sessions: [],
-    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 1.5 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
+    system: { ramTotal: 16 * gib, ramAvailable: 6 * gib, swapTotal: 8 * gib, swapUsed: 5.2 * gib, loadAverage: 3.2, cpuCores: 8, capturedAt: "2026-11-30T10:00:00Z" },
     viewer: { rssBytes: 1.4 * gib, swapBytes: 0, procCount: 4, processes: [] },
     servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true },
     memoryPressure: { tmp: { usedBytes: 2 * gib, totalBytes: 8 * gib, tmpfs: true }, at: "2026-11-30T10:00:00Z", episode: null, reasons: [], swapWarnPercent: 80, tmpWarnBytes: 4e9 },
@@ -414,7 +414,7 @@ describe("projects sheet system line", () => {
             if (await line.count() !== 1) { fail("there is no line to tap"); continue; }
             if (await line.getAttribute("aria-expanded") !== "false") fail("the line does not open folded");
             const dot = line.locator("[data-resources-attention]");
-            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for the priority warning");
+            if (await dot.getAttribute("data-resources-attention") !== "warning") fail("no amber dot for swap past its warning line");
 
             /* The end of the list stands whole above the line. */
             await sheet.locator("[data-mobile2-sheet-body]").evaluate((body) => { body.scrollTop = body.scrollHeight; });
@@ -431,9 +431,9 @@ describe("projects sheet system line", () => {
             if (await line.getAttribute("aria-expanded") !== "true") fail("the line does not say it is open");
             await page.screenshot({ path: path.join(out, `${tag}-open.png`) });
             const text = (await open.textContent() ?? "").replace(/\s+/g, " ");
-            for (const word of ["RAM", "CPU", "Swap", "Delegatus", "/tmp", translate(lang, "resources.priorityViewer"), translate(lang, "resources.priorityAgents"), translate(lang, "resources.priorityWarning")]) {
-              if (!text.includes(word)) fail(`the open readings lack ${word}`);
-            }
+            for (const word of ["RAM", "CPU", "Swap", "Delegatus"]) if (!text.includes(word)) fail(`the open readings lack ${word}`);
+            /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
+            for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */
             await open.evaluate((element) => { element.scrollTop = element.scrollHeight; });
             await page.screenshot({ path: path.join(out, `${tag}-open-end.png`) });
@@ -452,7 +452,7 @@ describe("projects sheet system line", () => {
               const off = [...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-line]")].flatMap((meter) => [
                 meter.firstElementChild!.getBoundingClientRect().left - left,
                 meter.lastElementChild!.getBoundingClientRect().right - right,
-              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] :is([data-service-priority], [data-meter-note])")].map((text) => text.getBoundingClientRect().left - left));
+              ]).concat([...sheet.querySelectorAll<HTMLElement>("[data-resources-readings] [data-meter-note]")].map((text) => text.getBoundingClientRect().left - left));
               return {
                 edges: off.length ? Math.max(...off.map(Math.abs)) : null,
                 close: hit(sheet.querySelector("[data-mobile2-close]")),
@@ -486,9 +486,19 @@ describe("projects sheet system line", () => {
             await open.waitFor();
             await sheet.locator("[data-mobile2-close]").tap();
             await sheet.waitFor({ state: "detached" });
+            /* The server is still reading when the sheet comes back: the line and the block show the last readings. */
+            await page.evaluate(() => { const real = window.fetch; window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : real(input, init)) as typeof fetch; });
             await page.locator('[data-mobile2-open="projects"]').first().click();
             await sheet.locator("[data-resources-fold]").waitFor();
             if (await open.count() !== 0) fail("the sheet reopened with the readings open");
+            const again = (await line.textContent() ?? "").replace(/\s+/g, " ");
+            for (const word of ["63%", "40%"]) if (!again.includes(word)) fail(`the reopened line does not say ${word}: ${again}`);
+            await line.tap();
+            const names = await open.locator("[data-meter-line]").allTextContents();
+            for (const word of ["RAM", "CPU", "Swap"]) if (!names.some((name) => name.includes(word))) fail(`the readings opened again lack ${word}`);
+            await page.screenshot({ path: path.join(out, `${tag}-reopened.png`) });
+            await line.tap();
+            await open.waitFor({ state: "detached" });
             /* The folder picker still comes whole into the taller list. Where it rests on
                opening is recorded; scrolling it there on open is the picker's own case. */
             await sheet.locator("[data-mobile2-project-create]").click();
@@ -17589,9 +17599,8 @@ describe("account burndown chart on the phone", () => {
           return route.fulfill({ json: { claude: { session, weekly }, codex: null, claudeAccountId: account, codexAccountId: null, historySince: null } });
         });
         if (week === "recorded") await page.clock.setFixedTime(recorded!.now * 1000);
-        /* On the desktop the account's line opens its engine's accounts, and the chart opens from there. */
-        if (!phone) await page.locator('[data-account-open="backup"]').click({ timeout: 15_000 });
-        const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-account-open-chart="backup"]');
+        /* On the desktop the value of the account's line opens the chart. */
+        const press = page.locator(phone ? '[data-account-chart="backup"]' : '[data-account-chart-open="backup"]');
         await press.waitFor({ timeout: 15_000 });
         await press.scrollIntoViewIfNeeded();
         if (phone) await press.tap(); else await press.click();

@@ -11,9 +11,10 @@ Add as many Claude, Codex and Copilot accounts as you like, each with its own
 login.
 
 - **Where you see limits.** The sidebar's system block shows each account
-  with what is left of its weekly limit. **Windows + priority** lists every window:
-  five-hour and weekly for Claude and Codex, the monthly allowance for
-  Copilot, each with the share left and when it resets. Where you pick an
+  with what is left of its weekly limit. Press the name for the accounts
+  window, which lists every window: five-hour and weekly for Claude and Codex,
+  the monthly allowance for Copilot, each with the share left and when it
+  resets. Press the percentage for the chart. Where you pick an
   account for a launch, each account is a chip with its weekly percent left.
 - **Remove and Show Main again.** **Remove** takes any account out of
   Delegatus. For the engine's own default account it only forgets it, and
