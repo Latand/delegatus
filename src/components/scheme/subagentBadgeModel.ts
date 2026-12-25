@@ -30,15 +30,34 @@ function spawnTime(entry: FileEntry): number {
   return Number.isFinite(started) ? started : entry.mtime * 1_000;
 }
 
-/** Children in the order every list shows them: working first, then a silent
-    host, then the finished, each by when it was started. */
-function badgesOf(children: readonly FileEntry[], now: number): SubagentBadge[] {
+/** When a finished child ended: its turn's own record, else its last write. */
+function endTime(entry: FileEntry): number {
+  const ended = entry.authoritativeTurn?.terminalAt ? Date.parse(entry.authoritativeTurn.terminalAt) : Number.NaN;
+  return Number.isFinite(ended) ? ended : entry.mtime * 1_000;
+}
+
+interface StatedChild { entry: FileEntry; state: SubagentBadgeState }
+
+/** Working first, then a silent host, then the rest, each by when it was started. */
+function bySpawn(left: StatedChild, right: StatedChild): number {
+  return activeRank(left.state) - activeRank(right.state)
+    || spawnTime(left.entry) - spawnTime(right.entry)
+    || conversationIdentity(left.entry).localeCompare(conversationIdentity(right.entry));
+}
+
+/** The same, with the finished newest first and the unavailable after them: a
+    long list opens on what ended last instead of hiding it below its edge. */
+function byRecentEnd(left: StatedChild, right: StatedChild): number {
+  const unavailable = Number(left.state === "dead") - Number(right.state === "dead");
+  if (unavailable) return unavailable;
+  const ended = left.state === "closed" && right.state === "closed" ? endTime(right.entry) - endTime(left.entry) : 0;
+  return ended || bySpawn(left, right);
+}
+
+function badgesOf(children: readonly FileEntry[], now: number, order: typeof bySpawn = bySpawn): SubagentBadge[] {
   return children
     .map((entry) => ({ entry, state: badgeState(entry, now) }))
-    .sort((left, right) =>
-      activeRank(left.state) - activeRank(right.state)
-      || spawnTime(left.entry) - spawnTime(right.entry)
-      || conversationIdentity(left.entry).localeCompare(conversationIdentity(right.entry)))
+    .sort(order)
     .map(({ entry, state }) => {
       const id = conversationIdentity(entry);
       return {
@@ -84,7 +103,7 @@ export interface NativeSubagentFamily {
 /**
  * Every conversation of the scan that has engine-native subagents, by its
  * identity. The rows are {@link subagentsOf}'s, narrowed to what the engine
- * itself started: a worker launched through Delegatus is a conversation with a
+ * itself started and with the finished ones newest first: a worker launched through Delegatus is a conversation with a
  * card of its own and is not one of these.
  */
 export function nativeSubagentFamilies(entries: readonly FileEntry[], now = 0): Map<string, NativeSubagentFamily> {
@@ -98,7 +117,7 @@ export function nativeSubagentFamilies(entries: readonly FileEntry[], now = 0): 
   }
   return new Map([...children].map(([id, list]) => {
     const parent = parents.get(id);
-    const subagents = badgesOf(list, now);
+    const subagents = badgesOf(list, now, byRecentEnd);
     return [id, { id, title: parent?.title ?? null, engine: parent?.engine ?? subagents[0]!.engine, subagents }];
   }));
 }

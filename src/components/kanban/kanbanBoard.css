@@ -2356,8 +2356,15 @@
 .subagents-trigger:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 
 /* Padding and scrolling are the body's, so a press anywhere on the popover stays in it and never reaches the card. */
-.kb .popover.subagents-pop { display: flex; width: 320px; max-height: min(464px, 60vh); padding: 0; overflow: hidden; }
-.subagents-body { flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 6px 6px; }
+.kb .popover.subagents-pop { display: flex; width: 320px; max-height: min(464px, 60vh, var(--subagents-room, 100vh)); padding: 0; overflow: hidden; }
+.subagents-frame { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.subagents-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-padding-top: 40px; padding: 0 6px 6px; }
+/* Under a list that ends on a whole row with more to follow. At the end of the list its room stays, so nothing jumps. */
+.kb .subagents-more { position: relative; display: flex; flex: none; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border-top: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); text-align: left; }
+.kb .subagents-more:hover { color: var(--color-primary); }
+.kb .subagents-more[hidden] { display: none; }
+.kb .subagents-more[data-end] { visibility: hidden; }
+.kb .subagents-more svg { width: 14px; height: 14px; flex: none; }
 .kb .subagents-body .head { position: sticky; top: 0; z-index: 1; gap: 6px; padding: 12px 8px 6px; background: var(--surface-raised); }
 .subagents-parent { display: flex; align-items: center; gap: 6px; padding: 8px 8px 4px; font-size: var(--text-label); font-weight: 600; color: var(--color-muted); }
 .subagents-parent > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2376,7 +2383,7 @@
 /* The numbers the same icon has always given, under the list. */
 .subagents-body > .spend-pop { width: auto; max-width: none; margin: 6px 8px 4px; padding-top: 10px; border-top: 1px solid var(--border-default); font-size: var(--text-label); line-height: 16px; color: var(--color-primary); }
 @media (pointer: coarse) {
-  .subagent-row { min-height: 44px; }
+  .subagent-row, .kb .subagents-more { min-height: 44px; }
   /* Mostly upward: the conversation below a header is painted over anything that reaches into it. */
   .subagents-trigger::after { inset: -17px -4px -9px; }
   /* 44 px downward, into room of its own: the card's menu button ends right above the marks. */

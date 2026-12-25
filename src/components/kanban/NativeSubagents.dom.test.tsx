@@ -28,8 +28,10 @@ const file = (name: string, extra: Partial<FileEntry> = {}): FileEntry => ({
 const parent = file("parent");
 const child = (name: string, extra: Partial<FileEntry> = {}) => file(name, { spawnOrigin: "engine", parent: parent.path, ...extra });
 const working = child("Read the scanner", { activity: "live", authoritativeTurn: { state: "busy", source: "lifecycle", terminalAt: null }, mtime: NOW, model: "gpt-6.3-astra" });
-const finished = child("Check the store", { sessionStartedAt: "2026-12-24T08:00:00Z" });
-const second = child("Compare the layouts", { sessionStartedAt: "2026-12-24T09:00:00Z" });
+const ended = (at: string) => ({ state: "terminal", source: "lifecycle", terminalAt: at }) as const;
+/* Started first and ended first, so only the end order puts the other one above it. */
+const finished = child("Check the store", { sessionStartedAt: "2026-12-24T08:00:00Z", authoritativeTurn: ended("2026-12-24T08:30:00Z") });
+const second = child("Compare the layouts", { sessionStartedAt: "2026-12-24T09:00:00Z", authoritativeTurn: ended("2026-12-24T09:30:00Z") });
 const lost = child("Never answered", { path: "spawn:never-answered", sessionStartedAt: "2026-12-24T07:00:00Z" });
 
 let root: Root;
@@ -73,11 +75,11 @@ test("the engine mark opens the list: working first, then the finished, with the
   click(trigger());
   expect(trigger().getAttribute("aria-expanded")).toBe("true");
   expect(rows().map((row) => [row.querySelector(".subagent-name")!.textContent, row.querySelector(".subagent-state")!.textContent])).toEqual([
-    ["Read the scanner", "working"], ["Never answered", "unavailable"], ["Check the store", "idle"], ["Compare the layouts", "idle"],
+    ["Read the scanner", "working"], ["Compare the layouts", "done"], ["Check the store", "done"], ["Never answered", "unavailable"],
   ]);
   /* A model is named when the transcript names one. */
-  expect(rows().map((row) => row.querySelector("[data-native-subagent-model]") !== null)).toEqual([true, false, false, false]);
-  expect(rows().map((row) => row.disabled)).toEqual([false, true, false, false]);
+  expect(rows().map((row) => row.querySelector("[data-native-subagent-model]")?.textContent)).toEqual([" · GPT-6.3 Astra", undefined, undefined, undefined]);
+  expect(rows().map((row) => row.disabled)).toEqual([false, false, false, true]);
 
   const from = trigger();
   click(rows()[2]!);
@@ -90,10 +92,10 @@ test("the list is worked from the keyboard, and Escape hands focus back to the m
   click(trigger());
   expect(focusedRow()).toBe("Read the scanner");
   key("ArrowDown");
-  /* The unavailable one has nothing to open, so the arrows pass it. */
-  expect(focusedRow()).toBe("Check the store");
-  key("End");
   expect(focusedRow()).toBe("Compare the layouts");
+  /* The unavailable one has nothing to open, so the keys pass it. */
+  key("End");
+  expect(focusedRow()).toBe("Check the store");
   key("ArrowDown");
   expect(focusedRow()).toBe("Read the scanner");
   key("Escape");
@@ -117,5 +119,37 @@ test("Ukrainian says the same in the interface's own words", () => {
   expect(trigger().getAttribute("aria-label")).toBe("Codex. 2 підагенти, 1 працює");
   click(trigger());
   expect(dialog()!.getAttribute("aria-label")).toBe("Підагенти");
-  expect(rows().map((row) => row.querySelector(".subagent-state")!.textContent)).toEqual(["працює", "простій"]);
+  expect(rows().map((row) => row.querySelector(".subagent-state")!.textContent)).toEqual(["працює", "готово"]);
+});
+
+test("a list taller than its popover ends on a whole row and counts the rows below it", () => {
+  /* happy-dom lays nothing out: rows of 45 px under a 40 px heading, in a popover with room for 300 px, 268 of them once the line under the list is there. */
+  const layout = (element: HTMLElement): { top: number; bottom: number } => {
+    if (element.classList.contains("subagents-body")) return { top: 0, bottom: element.clientHeight };
+    const at = rows().indexOf(element as HTMLButtonElement);
+    return { top: 40 + at * 45, bottom: 85 + at * 45 };
+  };
+  const own = (name: string, get: (element: HTMLElement) => number) => {
+    const before = Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, name);
+    Object.defineProperty(dom.HTMLElement.prototype, name, { configurable: true, get() { return get(this as HTMLElement); } });
+    return () => { if (before) Object.defineProperty(dom.HTMLElement.prototype, name, before); else delete (dom.HTMLElement.prototype as unknown as Record<string, unknown>)[name]; };
+  };
+  const more = () => document.querySelector<HTMLButtonElement>(".subagents-more")!;
+  const rect = dom.HTMLElement.prototype.getBoundingClientRect;
+  const restore = [
+    own("scrollHeight", () => 40 + rows().length * 45),
+    own("clientHeight", (element) => Math.min(parseFloat(element.style.maxHeight) || Infinity, more().hidden ? 300 : 268, 40 + rows().length * 45)),
+  ];
+  dom.HTMLElement.prototype.getBoundingClientRect = function (this: unknown) { return layout(this as HTMLElement) as never; };
+  try {
+    const many = Array.from({ length: 12 }, (_, index) => child(`Compare shard ${index + 1}`, { authoritativeTurn: ended(`2026-12-24T09:${10 + index}:00Z`) }));
+    render([parent, ...many]);
+    click(trigger());
+    expect([document.querySelector<HTMLElement>(".subagents-body")!.style.maxHeight, more().hidden, more().textContent]).toEqual(["265px", false, "7 more below"]);
+    render([parent, ...many.slice(0, 3)]);
+    expect([document.querySelector<HTMLElement>(".subagents-body")!.style.maxHeight, more().hidden]).toEqual(["", true]);
+  } finally {
+    dom.HTMLElement.prototype.getBoundingClientRect = rect;
+    restore.forEach((undo) => undo());
+  }
 });

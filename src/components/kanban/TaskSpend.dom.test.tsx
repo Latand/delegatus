@@ -247,7 +247,7 @@ test("a card whose agent started subagents opens their list behind the same mark
   const opened: string[] = [];
   const onOpen = (path: string) => { opened.push(path); };
   const agents = [{ conversationId: lead.conversationId, path: lead.path }];
-  const card = (id: string | null, files: FileEntry[]) => (
+  const card = (id: string, files: FileEntry[]) => (
     <div className="kb"><NativeSubagentsProvider files={files} now={1_800_000_000} onOpen={onOpen}><TaskSpendMarks taskId={id} agents={agents} interactive /></NativeSubagentsProvider></div>
   );
   const host = await mount(card("two", [lead, helper]));
@@ -273,17 +273,21 @@ test("a card whose agent started subagents opens their list behind the same mark
   expect(opened).toEqual([helper.path]);
 });
 
-test("a card with subagents and no counted tokens shows their engine's mark; with neither it shows nothing", async () => {
+test("the closed card gains no mark: subagents of an engine without one there leave the marks as they were", async () => {
   const lead = agentRow("lead");
-  const helper = agentRow("Read the scanner", { spawnOrigin: "engine", parent: lead.path, proc: "done" });
+  const helper = agentRow("Read the scanner", { spawnOrigin: "engine", parent: lead.path, activity: "live", proc: "running" });
   const agents = [{ conversationId: null, path: lead.path }];
-  const card = (files: FileEntry[]) => (
-    <div className="kb"><NativeSubagentsProvider files={files} now={1_800_000_000} onOpen={() => {}}><TaskSpendMarks taskId={null} agents={agents} interactive /></NativeSubagentsProvider></div>
+  const card = (id: string, files: FileEntry[]) => (
+    <div className="kb"><NativeSubagentsProvider files={files} now={1_800_000_000} onOpen={() => {}}><TaskSpendMarks taskId={id} agents={agents} interactive /></NativeSubagentsProvider></div>
   );
-  const withHelper = await mount(card([lead, helper]));
-  expect(marks(withHelper, "")).toEqual([["codex", undefined]]);
+  /* This card counts Claude tokens alone; its Codex agent has a subagent at work. */
+  const plain = marks(await mount(card("tiny", [lead])), "tiny");
+  const withHelper = await mount(card("tiny", [lead, helper]));
+  expect(marks(withHelper, "tiny")).toEqual(plain);
   expect(withHelper.querySelector("[data-working]")).toBeNull();
-  expect((await mount(card([lead]))).querySelector("[data-spend]")).toBeNull();
+  expect(withHelper.querySelector("[data-spend='tiny']")!.hasAttribute("aria-haspopup")).toBe(false);
+  /* No counted tokens, no marks: with or without subagents. */
+  expect((await mount(card("counting", [lead, helper]))).querySelector("[data-spend]")).toBeNull();
 });
 
 test("a single engine keeps its only total in the row and a sub-cent cost stays visible", async () => {

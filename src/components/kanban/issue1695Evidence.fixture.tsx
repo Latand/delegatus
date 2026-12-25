@@ -908,7 +908,8 @@ const orchestrator = add(conversation("orchestrator", "Orchestrator for atlas", 
 /* Subagents the engines started with their own tools (`&subagents=1`, docs/design/native-subagents.md), as
    `/api/files` names them: the engine's provenance and the conversation that started them. On the export card
    the Claude agent and the Codex agent have one at work and one finished each; the search verifier has twelve,
-   one of them gone silent; the seat has two. No other agent has any. */
+   one of them gone silent; the seat has two. The release-notes implementer is a Codex agent whose tokens its card
+   has not counted, so that card draws no Codex mark. No other agent has any. */
 if (new URLSearchParams(location.search).get("subagents") === "1") {
   const start = (parent: FileEntry, id: string, title: string, over: Record<string, unknown> = {}) => add(conversation(`sub-${id}`, title, {
     engine: parent.engine, fmt: parent.fmt, spawnOrigin: "engine", parent: parent.path,
@@ -929,6 +930,7 @@ if (new URLSearchParams(location.search).get("subagents") === "1") {
   for (let index = 0; index < 9; index += 1) {
     start(searchVer2, `shard-${index + 1}`, L(`Compare shard ${index + 1} before and after the rebuild`, `Порівняти шард ${index + 1} до і після перебудови`), ended(80 - index * 6));
   }
+  start(linksImpl, "anchors", L("Collect the anchors of every release note", "Зібрати якорі всіх нотаток до випусків"), atWork);
   start(orchestrator, "stalled", L("Read why the queue lane waits", "Прочитати, чому лейн черги чекає"), atWork);
   start(orchestrator, "digest", L("Collect yesterday's merges", "Зібрати вчорашні злиття"), ended(35));
 }

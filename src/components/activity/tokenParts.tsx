@@ -2,9 +2,10 @@
 
 import { useId, useLayoutEffect, useRef, useState } from "react";
 
-import { modelDisplayName } from "@/lib/agent/models";
+import { ENGINE_MODELS, modelDisplayName } from "@/lib/agent/models";
 import { weekOfDay } from "@/lib/activity/range";
 import type { ActivityTokensResponse, TokenDimension } from "@/lib/activity/tokenReport";
+import { tokenRate } from "@/lib/activity/tokenPrices";
 import type { TokenCounts } from "@/lib/activity/tokenUsage";
 import type { Locale, MessageKey, TFunction } from "@/lib/i18n";
 
@@ -128,6 +129,12 @@ export function modelName(model: string, engine: string | undefined, t: TFunctio
   if (!model) return t("activity.tokens.model.unknown");
   if (engine === "codex" || /^gpt-/i.test(model)) return codexModelName(model);
   return modelDisplayName(engine ?? "claude", model);
+}
+
+/** A model a transcript recorded, under its readable name when the id is a
+    release this product lists or prices; an id nobody published stays as it is. */
+export function recordedModelName(model: string, engine: string, t: TFunction, priced = tokenRate(model, null) !== null): string {
+  return priced || engine === "claude" || ENGINE_MODELS.codex.some((option) => option.id === model) ? modelName(model, engine, t) : model;
 }
 
 /** A stored account is «engine:id»; one the account stores no longer list reads as its engine and id. */

@@ -56403,9 +56403,16 @@ describe("native subagents behind the engine icon", () => {
   /** What the open list shows, and whether every row of it can be read and pressed. */
   const readList = (page: Page, trigger: Locator) => trigger.evaluate((anchor, dialog) => {
     const pop = document.querySelector<HTMLElement>(dialog)!;
-    const body = pop.firstElementChild as HTMLElement;
+    const body = pop.querySelector<HTMLElement>(".subagents-body")!;
+    const more = pop.querySelector<HTMLElement>(".subagents-more")!;
     const box = pop.getBoundingClientRect();
     const own = anchor.getBoundingClientRect();
+    /* As it opened: every line of text the scroller's edge runs through, and what the line under it says follows. */
+    const edge = body.getBoundingClientRect().bottom;
+    const cut = [...body.querySelectorAll<HTMLElement>(".subagents-parent, .subagent-name, .subagent-meta, .pop-title, .pop-row, .pop-sub, .pop-note")]
+      .filter((line) => { const at = line.getBoundingClientRect(); return at.top < edge - 0.5 && at.bottom > edge + 0.5; }).map((line) => line.innerText);
+    const shown = more.getBoundingClientRect();
+    const resting = { cut, scrolls: body.scrollHeight > body.clientHeight + 1, follows: getComputedStyle(more).visibility === "visible" && shown.height > 0 && shown.bottom <= box.bottom + 0.5 ? more.innerText.trim() : null };
     const rows = [...pop.querySelectorAll<HTMLButtonElement>(".subagent-row")].map((row) => {
       row.scrollIntoView({ block: "nearest" });
       const at = row.getBoundingClientRect();
@@ -56415,7 +56422,7 @@ describe("native subagents behind the engine icon", () => {
     });
     body.scrollTop = 0;
     return {
-      rows, parents: pop.querySelectorAll(".subagents-parent").length, spend: pop.querySelectorAll("[data-spend-pop]").length,
+      rows, resting, parents: pop.querySelectorAll(".subagents-parent").length, spend: pop.querySelectorAll("[data-spend-pop]").length,
       sideways: body.scrollWidth > body.clientWidth + 1,
       inWindow: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
       coversTrigger: box.left < own.right - 0.5 && own.left < box.right - 0.5 && box.top < own.bottom - 0.5 && own.top < box.bottom - 0.5,
@@ -56434,11 +56441,11 @@ describe("native subagents behind the engine icon", () => {
     const browser = await chromium.launch(LAUNCH);
     const readings: Record<string, unknown> = {};
     try {
-      await Promise.all([1440, 1024].map(async (width) => {
+      await Promise.all(([[1440, 900], [1024, 900], [1000, 700]] as const).map(async ([width, height]) => {
         for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
           const label = `${width}-${lang}-${theme}`;
-          const word = (state: "running" | "silent" | "closed") => translate(lang, `subagentTray.state.${state}`);
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1&subagents=1&cards=closed`, { width, height: 900 }, theme, lang, "reduce");
+          const word = (state: "running" | "silent" | "closed") => translate(lang, state === "closed" ? "kanban.memberState.done" : `subagentTray.state.${state}`);
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?spend=1&subagents=1&cards=closed`, { width, height }, theme, lang, "reduce");
           const frame = (name: string) => page.screenshot({ path: path.join(out, `${label}-${name}.png`) });
           const marks = (id: string) => page.locator(`${card(id)} [data-spend="${id}"]`);
           const show = async (id: string) => {
@@ -56450,7 +56457,7 @@ describe("native subagents behind the engine icon", () => {
           try {
             await page.locator(card("t-export")).waitFor({ state: "attached", timeout: 30_000 });
             await show("t-export");
-            /* Not one of the sixteen has a card, a row on a card or a share of a card's agents. */
+            /* Not one of them has a card, a row on a card or a share of a card's agents. */
             expect(await page.locator('[data-kanban-card*="/repo/sub-"], [data-kanban-card*="conversation_sub-"], [data-member^="/repo/sub-"]').count()).toBe(0);
             /* Closed, the icon is where it was, with the board's working dot on the engine whose subagent works. */
             for (const engine of ["claude", "codex"]) {
@@ -56465,6 +56472,9 @@ describe("native subagents behind the engine icon", () => {
             const both = await readList(page, marks("t-export"));
             expect(both.rows.map((row) => row.state)).toEqual(["live", "closed", "live", "closed"]);
             expect(both.rows.map((row) => row.text.includes(word("running")))).toEqual([true, false, true, false]);
+            expect(both.rows.map((row) => row.text.includes(word("closed")))).toEqual([false, true, false, true]);
+            /* A model reads the same in a row and in the numbers under it. */
+            expect(both.rows.map((row) => row.text.split(" · ").at(-1))).toEqual(["Haiku 5.5", "Haiku 5.5", "GPT-6.3 Astra", "GPT-6.3 Astra"]);
             expect([both.parents, both.spend]).toEqual([2, 1]);
             await frame("card-both-engines");
             await marks("t-export").click();
@@ -56476,21 +56486,28 @@ describe("native subagents behind the engine icon", () => {
             const many = await readList(page, marks("t-search"));
             expect(many.rows).toHaveLength(12);
             expect(many.rows.slice(0, 3).map((row) => row.text.includes(word("silent")))).toEqual([false, false, true]);
+            /* The one that ended last leads the finished ones, and the line under the list counts what is below it. */
+            expect(many.rows.slice(3).map((row) => /\d+/.exec(row.text)?.[0])).toEqual(["9", "8", "7", "6", "5", "4", "3", "2", "1"]);
+            expect(many.rows.slice(3).every((row) => row.text.includes(word("closed")))).toBe(true);
+            expect(many.resting.follows).toMatch(/[1-9]/);
             await frame("card-twelve");
             await page.keyboard.press("Escape");
             await closed();
 
-            /* None: the icon says what it said, and opens no list. */
+            /* The card draws no mark for the engine whose subagent works there: its one mark says what it said, and opens no list. */
             await show("t-links");
             await marks("t-links").hover();
             await page.locator('[data-spend-pop="t-links"]').waitFor({ timeout: 5_000 });
             await marks("t-links").click();
-            expect([await page.locator(dialog).count(), await marks("t-links").getAttribute("aria-haspopup")]).toEqual([0, null]);
+            expect([await page.locator(dialog).count(), await marks("t-links").getAttribute("aria-haspopup"), await marks("t-links").locator("[data-engine-mark], [data-working]").count()]).toEqual([0, null, 1]);
             await frame("card-none");
             await page.mouse.move(2, 2);
 
             /* The orchestrator's header. */
             const seat = page.locator("[data-orchestrator-incumbent] .subagents-trigger");
+            /* A low window folds the seat to one line. */
+            const folded = page.locator('[data-orchestrator-toggle][aria-pressed="false"]');
+            if (await folded.count()) await folded.click();
             await seat.scrollIntoViewIfNeeded();
             await seat.click();
             const ofSeat = await readList(page, seat);
@@ -56532,6 +56549,7 @@ describe("native subagents behind the engine icon", () => {
 
             for (const [name, list] of Object.entries({ both, many, ofSeat, ofWindow })) {
               readings[`${label}-${name}`] = list;
+              expect([name, list.resting.cut, list.resting.follows !== null]).toEqual([name, [], list.resting.scrolls]);
               expect([name, list.sideways, list.inWindow, list.coversTrigger, list.rows.every((row) => row.reached && row.inside)]).toEqual([name, false, true, false, true]);
             }
             expect(pageErrors).toEqual([]);
@@ -56541,6 +56559,29 @@ describe("native subagents behind the engine icon", () => {
           } finally { await context.close(); }
         }
       }));
+
+      /* The closed cards draw the marks they draw with no subagent anywhere, with counted tokens and without. */
+      for (const spend of ["&spend=1", ""]) {
+        const drawn: unknown[] = [];
+        for (const subagents of ["", "&subagents=1"]) {
+          const { context, page } = await openFixture(browser, `${server.base}?cards=closed${spend}${subagents}`, { width: 1440, height: 900 }, "light", "en", "reduce");
+          await page.locator(card("t-links")).waitFor({ state: "attached", timeout: 30_000 });
+          if (spend) await page.locator(`${card("t-links")} [data-spend]`).waitFor({ state: "attached", timeout: 30_000 });
+          drawn.push(await page.locator("[data-kanban-card]").evaluateAll((cards) => cards.map((element) => [element.getAttribute("data-id"), element.querySelectorAll("[data-engine-mark]").length, Math.round(element.getBoundingClientRect().height)])));
+          if (subagents) {
+            await page.locator(card("t-links")).evaluate((element) => element.scrollIntoView({ block: "center" }));
+            await page.screenshot({ path: path.join(out, `1440-en-light-marks${spend ? "" : "-no-tokens"}.png`) });
+            /* What the card has no mark for is behind the engine icon of that agent's own window. */
+            await page.locator(`${card("t-links")} .pb-pills [data-stage="implement"]`).click();
+            const header = page.locator("[data-agent-window] [data-kanban-reader] .subagents-trigger").first();
+            await header.waitFor({ timeout: 10_000 });
+            await header.click();
+            expect((await readList(page, header)).rows.map((row) => row.state)).toEqual(["live"]);
+          }
+          await context.close();
+        }
+        expect(drawn[1]).toEqual(drawn[0]);
+      }
 
       /* A tablet's finger: every row and every engine mark that opens the list takes 44 px, and the card's menu button keeps its own. */
       const context = await browser.newContext({ viewport: { width: 1180, height: 820 }, hasTouch: true, isMobile: true, colorScheme: "light", reducedMotion: "reduce" });

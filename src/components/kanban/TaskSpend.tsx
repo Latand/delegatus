@@ -1,14 +1,13 @@
 "use client";
 
-import { useEffect, useId, useReducer, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
 
 import { intlLocale } from "@/components/activity/format";
-import { compact, modelName } from "@/components/activity/tokenParts";
+import { compact, recordedModelName } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { PLACEMENT_PENDING, TooltipBubble, type BubblePosition } from "@/components/TooltipBubble";
 import type { TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
-import { ENGINE_MODELS } from "@/lib/agent/models";
 import { dateTimeFormatter } from "@/lib/dateTimeFormatter";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
 
@@ -62,18 +61,13 @@ export function taskSpendAria(t: TFunction, summary: TaskSpendSummary, locale: L
 const NO_ENGINES: ReadonlySet<string> = new Set();
 const NO_AGENTS: readonly AgentRef[] = [];
 
-/** One mark per engine with its tokens. An engine whose subagents are there before any of its tokens are counted shows its mark alone; one with subagents at work wears the working dot. */
-function Marks({ summary, engines = NO_ENGINES, working = NO_ENGINES }: { summary: TaskSpendSummary | null; engines?: ReadonlySet<string>; working?: ReadonlySet<string> }) {
+/** One mark per engine with its tokens; one whose subagents are at work wears the working dot. */
+function Marks({ summary, working = NO_ENGINES }: { summary: TaskSpendSummary; working?: ReadonlySet<string> }) {
   const { locale } = useLocale();
-  const counted = summary?.providers ?? [];
-  const marks: { engine: string; tokens: number | null }[] = [
-    ...counted.map(provider => ({ engine: provider.engine, tokens: provider.tokens })),
-    ...[...engines].filter(engine => !counted.some(provider => provider.engine === engine)).map(engine => ({ engine, tokens: null })),
-  ];
-  return marks.map(mark => (
-    <span key={mark.engine} className="spend-p" data-engine={mark.engine} data-working={working.has(mark.engine) ? "" : undefined}>
-      <EngineMark engine={mark.engine} size={12} />
-      {mark.tokens === null ? null : <span className="spend-n">{compact(mark.tokens, locale)}</span>}
+  return summary.providers.map(provider => (
+    <span key={provider.engine} className="spend-p" data-engine={provider.engine} data-working={working.has(provider.engine) ? "" : undefined}>
+      <EngineMark engine={provider.engine} size={12} />
+      <span className="spend-n">{compact(provider.tokens, locale)}</span>
     </span>
   ));
 }
@@ -87,9 +81,7 @@ function SpendProvider({ provider }: { provider: TaskSpendProvider }) {
     return partial ? t("taskSpend.partialApi", { value }) : value;
   };
   const tokens = (n: number) => t("taskSpend.tokens", { tokens: compact(n, locale) });
-  const label = (id: string, priced = false) =>
-    priced || provider.engine === "claude" || ENGINE_MODELS.codex.some(option => option.id === id)
-      ? modelName(id, provider.engine, t) : id;
+  const label = (id: string, priced = false) => recordedModelName(id, provider.engine, t, priced);
   const models = provider.models ?? [];
   const single = models.length === 1 && models[0].tokens === provider.tokens;
   const missing = provider.tokens - models.reduce((sum, m) => sum + m.tokens, 0);
@@ -156,13 +148,16 @@ function SpendLines({ summary }: { summary: TaskSpendSummary }) {
  *
  * `agents` are the conversations the card holds. When one of them started
  * subagents with its engine's own tool, a press opens their list with the same
- * numbers under it, and the hover bubble says so.
+ * numbers under it, and the hover bubble says so. Only an engine whose mark is
+ * drawn here answers for its subagents: the closed card gains no mark, and the
+ * others are behind the icon in that agent's conversation window.
  */
-export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { taskId: string | null; interactive: boolean; agents?: readonly AgentRef[] }) {
+export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { taskId: string; interactive: boolean; agents?: readonly AgentRef[] }) {
   const { t, locale } = useLocale();
   const counted = useTaskSpend(taskId);
   const summary = counted?.providers.length ? counted : null;
-  const families = useNativeSubagents(agents);
+  const started = useNativeSubagents(agents);
+  const families = useMemo(() => started.filter(family => summary?.providers.some(provider => provider.engine === family.engine)), [started, summary]);
   const [list, setList] = useState<HTMLElement | null>(null);
   /** Set while the closing list hands focus back: the bubble does not answer that focus. */
   const returning = useRef(false);
@@ -220,9 +215,9 @@ export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { ta
       searching.current = false;
     };
   }, [open]);
-  if (!summary && !families.length) return null;
+  if (!summary) return null;
   const subagents = families.length ? nativeSubagentsLabel(t, families) : null;
-  const label = [summary ? taskSpendAria(t, summary, locale) : null, subagents].filter(Boolean).join(". ");
+  const label = [taskSpendAria(t, summary, locale), subagents].filter(Boolean).join(". ");
   const toggle = () => {
     if (!subagents) { setOpen((value) => !value); return; }
     setOpen(false);
@@ -243,7 +238,7 @@ export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { ta
         viewport: { width: window.innerWidth, height: window.innerHeight }, card: card.getBoundingClientRect(), anchor,
         bounds: board, avoid: seat.filter(box => box.bottom <= anchor.top + 1 || box.top >= anchor.bottom - 1),
         /* Two providers can stand side by side; one has nothing to rearrange. */
-        compactable: (summary?.providers.length ?? 0) > 1, gaps: fitted,
+        compactable: summary.providers.length > 1, gaps: fitted,
       };
       const sizeAt = (maxWidth: number, compact = false) => {
         const key = `${compact ? 1 : 0}:${maxWidth}`;
@@ -416,13 +411,12 @@ export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { ta
     return { left: chosen.left, top: chosen.top, maxWidth: Math.max(chosen.maxWidth, chosen.width), width: widened, minHeight: taller };
   };
   if (!interactive) return <span className="spend" data-spend={taskId} aria-hidden><Marks summary={summary} /></span>;
-  const engines = new Set(families.map(family => family.engine));
   return (
     <>
       <span
         ref={ref}
         className="spend"
-        data-spend={taskId ?? ""}
+        data-spend={taskId}
         data-native-subagents={subagents ? families.reduce((sum, family) => sum + family.subagents.length, 0) : undefined}
         role="button"
         tabIndex={0}
@@ -449,12 +443,13 @@ export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { ta
           else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); toggle(); }
         }}
       >
-        <Marks summary={summary} engines={engines} working={workingSubagentEngines(families)} />
+        <Marks summary={summary} working={workingSubagentEngines(families)} />
         {open ? (
           <TooltipBubble id={bubbleId} anchorRef={ref} side="top" align="right" className="card-state-pop spend-pop"
             place={(bubble) => timedPlacement(() => placeOnCard(bubble))}>
-            <span data-spend-pop={taskId ?? ""}>
-              {summary ? <><span className="pop-title"><SpendTitle summary={summary} /></span><SpendLines summary={summary} /></> : null}
+            <span data-spend-pop={taskId}>
+              <span className="pop-title"><SpendTitle summary={summary} /></span>
+              <SpendLines summary={summary} />
               {subagents ? <span className="pop-note" data-native-subagents-hint="">{t("nativeSubagents.hint", { label: subagents })}</span> : null}
             </span>
           </TooltipBubble>
@@ -472,12 +467,10 @@ export function TaskSpendMarks({ taskId, interactive, agents = NO_AGENTS }: { ta
             returning.current = false;
           }}
         >
-          {summary ? (
-            <div className="spend-pop" data-spend-pop={taskId ?? ""}>
-              <span className="pop-title"><SpendTitle summary={summary} /></span>
-              <SpendLines summary={summary} />
-            </div>
-          ) : null}
+          <div className="spend-pop" data-spend-pop={taskId}>
+            <span className="pop-title"><SpendTitle summary={summary} /></span>
+            <SpendLines summary={summary} />
+          </div>
         </NativeSubagentsPopover>
       ) : null}
     </>

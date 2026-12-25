@@ -467,7 +467,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* A pipeline stage's conversation is reached through its stage chip, as in
      the prototype; tiles are the conversations that run outside a pipeline. */
   const tiles = card.members.filter((member) => member.stage === null);
-  /* Every agent the card stands for, a finished stage's included: their native subagents are behind its engine icon. */
+  /* Every agent the card stands for, a finished stage's included: their native subagents are behind its engine marks. */
   const agents = useMemo<AgentRef[]>(() => [
     ...card.members.map((member) => member.file),
     ...card.mirrors.map((mirror) => mirror.file),
@@ -743,7 +743,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
           title={title}
           motion={motionLine(!motionLinks)}
           priority={card.task ? card.priority : undefined}
-          spend={remote ? undefined : <TaskSpendMarks taskId={card.task?.id ?? null} agents={agents} interactive />}
+          spend={card.task && !remote ? <TaskSpendMarks taskId={card.task.id} agents={agents} interactive /> : undefined}
           onToggle={motionLinks ? undefined : () => props.onToggleCollapsed(card.id)}
           expanded={!collapsed}
           progress={card.task?.progress ? { progress: card.task.progress, running: card.workingSinceMs !== null, color: hex } : undefined}

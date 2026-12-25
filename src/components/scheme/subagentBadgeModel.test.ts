@@ -278,6 +278,23 @@ test("nativeSubagentFamilies lists what an engine started under its parent conve
   expect(families.get("parent")!.subagents).toEqual(phone);
 });
 
+test("a family lists the finished newest first and the unavailable last, while the phone keeps the order they were started in", () => {
+  const parent = entry({ path: "/parent", conversationId: "parent" });
+  const child = (name: string, startedAt: string, overrides: Partial<FileEntry> = {}) => entry({ path: `/${name}`, conversationId: name, parent: parent.path, spawnOrigin: "engine", sessionStartedAt: `2026-07-19T${startedAt}:00Z`, ...overrides });
+  const ended = (at: string) => ({ authoritativeTurn: { state: "terminal", source: "lifecycle", terminalAt: `2026-07-19T${at}:00Z` } }) as const;
+  const files = [
+    parent,
+    child("lost", "07:00", { path: "spawn:lost" }),
+    child("long", "08:00", ended("12:00")),
+    child("short", "09:00", ended("09:30")),
+    /* No turn record: its last write is when it ended. */
+    child("untold", "09:10", { proc: "done", mtime: Date.parse("2026-07-19T11:00:00Z") / 1_000 }),
+    child("working", "10:00", { activity: "live", proc: "running" }),
+  ];
+  expect(nativeSubagentFamilies(files).get("parent")!.subagents.map((row) => row.id)).toEqual(["working", "long", "untold", "short", "lost"]);
+  expect(subagentsOf("parent", files).map((row) => row.id)).toEqual(["working", "lost", "long", "short", "untold"]);
+});
+
 test("a family whose parent is outside the scan is still named by its conversation", () => {
   const orphan = entry({ path: "/orphan", conversationId: "orphan", spawnOrigin: "engine",
     durableLineage: { kind: "spawn", role: null, parentConversationId: "elsewhere", reviewsConversationId: null, memberships: [] } });

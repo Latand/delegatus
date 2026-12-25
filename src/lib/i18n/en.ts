@@ -3812,6 +3812,8 @@ export const en = {
   // kanban/NativeSubagents — the list behind an agent's engine icon
   "nativeSubagents.title": "Subagents",
   "nativeSubagents.hint": "{label}. Click to see them.",
+  "nativeSubagents.more": "{count} more below",
+  "nativeSubagents.moreUsage": "Task usage continues below",
 
   // flows/flowModel state labels
   "flowState.waiting_ready": "waiting for READY",

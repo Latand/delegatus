@@ -12,14 +12,20 @@ This note says where the board shows them, and where their parent comes from.
   agent that started none keeps the icon exactly as it was.
 - **On the card the same press used to open the token numbers.** They follow the
   list in the same popover, and hovering still shows them alone, with one line
-  that says the subagents are there. A card with subagents and no counted
-  tokens shows the engine's mark without a number.
+  that says the subagents are there. The closed card draws the marks it drew
+  before: an engine whose tokens are not counted there has no mark, and its
+  agent's subagents are behind the icon in that agent's conversation window.
 - **A row** gives the name, the state and the model when the transcript names
-  one. Working rows come first, then silent, then finished. A press opens the
-  transcript in the board's agent window; closing it returns focus to the icon.
+  one, under the readable name the token numbers use. Working rows come first,
+  then silent, then finished with the newest first, then unavailable. A press
+  opens the transcript in the board's agent window; closing it returns focus to
+  the icon.
+- **A long list** ends on a whole row or line, and the line under it says how
+  many rows are below ("5 more below"). A press on it scrolls the list. In a low
+  window the popover takes the roomier side of the icon and never covers it.
 - **States** use the words of `subagentTray.state.*`. A subagent has no process
   of its own, so one that is writing reads "working" whether or not a host is
-  known. A finished one reads "idle".
+  known. A finished one reads "done", the word its own window's header uses.
 - **The icon at rest** carries the board's green working dot while a subagent of
   that engine works. Nothing else on the closed card changes.
 - **No card, no count.** `buildTaskBands` keeps a native subagent off every
@@ -30,7 +36,8 @@ This note says where the board shows them, and where their parent comes from.
 
 `nativeSubagentFamilies` (`src/components/scheme/subagentBadgeModel.ts`) is the
 projection. The phone's list in the conversation menu reads the same rows
-through `subagentsOf` and stays as it is.
+through `subagentsOf` and stays as it is: its words, and the finished in the
+order they were started.
 
 `NativeSubagentList` knows nothing about where it is drawn. A redesign that
 replaces the token popover with another surface puts the list in that surface.
