@@ -1,4 +1,4 @@
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_UNVERIFIED_AFTER_ACTUATION, DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "./unverifiedDeliveryReasons";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
@@ -658,8 +658,13 @@ async function markInitialMessageTimeout(registry: AgentRegistry, launchId: stri
 }
 
 // A failed journal write can carry the same uncertainty as a lost reply.
-function checkInitialDelivery(reason: string, transportUncertain = false) {
-  if (transportUncertain || reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) {
+function unverifiedInitialDelivery(status?: string, reason?: string | null): boolean {
+  return status === "uncertain" || !!reason && (reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)
+    || reason.startsWith(DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR));
+}
+
+function checkInitialDelivery(reason: string, result?: { transportUncertain?: boolean; receipt?: { status: string; reason?: string | null } } | null) {
+  if (result?.transportUncertain || unverifiedInitialDelivery(result?.receipt?.status, result?.receipt?.reason ?? reason)) {
     throw new StructuredInitialMessageTimeoutError(reason);
   }
 }
@@ -694,8 +699,8 @@ export async function waitForStructuredInitialMessage(
     if (status && INITIAL_MESSAGE_DELIVERED.has(status)) return;
     if (status && INITIAL_MESSAGE_FAILED.has(status)) {
       const reason = operation?.receipt.reason ?? `structured initial message ended as ${status}`;
-      checkInitialDelivery(reason);
-      throw new Error(reason);
+      if (!unverifiedInitialDelivery(status, reason)) throw new Error(reason);
+      if (now() >= deadline) throw new StructuredInitialMessageTimeoutError(reason);
     }
     if (now() >= deadline) {
       if (lastReadError) {
@@ -1111,7 +1116,8 @@ export async function reconcileStructuredSpawnReplay(
      one bounded operation; the 30-second delivery-status poll is not reused as
      a session-creation verdict. */
   const timeoutMs = options.timeoutMs ?? STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS;
-  let terminalReason = failedOperationReason(operation, "structured initial message")
+  const unverified = unverifiedInitialDelivery(messageStatus, operation?.receipt.reason);
+  let terminalReason = (unverified ? null : failedOperationReason(operation, "structured initial message"))
     ?? failedOperationReason(spawnOperation, "structured spawn");
   if (!terminalReason && ageMs >= timeoutMs) {
     if (liveRuntimeSession && messageStatus === "queued") {
@@ -1150,7 +1156,7 @@ export async function reconcileStructuredSpawnReplay(
   const receipt = registry.spawnRecoverySnapshot([launchId]).receipts[launchId] ?? current;
   return {
     ...receipt,
-    initialMessage: reconciledInitialMessage(receipt, messageStatus, runtimeDelivered),
+    initialMessage: reconciledInitialMessage(receipt, unverified ? undefined : messageStatus, runtimeDelivered),
   };
 }
 
@@ -2955,7 +2961,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     const message = delivered?.error ?? "structured spawn first-message delivery was unavailable";
     if (message === ROLE_MEMORY_CHANGED_MESSAGE) throw new RoleMemoryChanged();
     if (delivered?.status === 408) throw stagedLaunchDeadlineError();
-    checkInitialDelivery(message, delivered?.transportUncertain);
+    checkInitialDelivery(message, delivered);
     throw new Error(message);
   }
   if (delivered.outcome === "held") return "held";
@@ -3429,14 +3435,15 @@ export async function recoverStagedStructuredLaunch(
         if (!await persist(recovery)) return read();
       }
       if (launch && FAILED_SPAWN_OPERATION_STATUSES.has(launch.receipt.status)) return stop(launch.receipt.reason ?? `original launch ended as ${launch.receipt.status}`);
-      const messageFailure = failedOperationReason(message, "original first message");
+      const messageFailure = unverifiedInitialDelivery(message?.receipt.status, message?.receipt.reason)
+        ? null : failedOperationReason(message, "original first message");
       if (messageFailure === ROLE_MEMORY_CHANGED_MESSAGE) {
         const failed = await failStagedResume(launchId, registry, client, messageFailure, {
           ...options.reap, assertActive: options.assertActive,
         });
         return failed.receipt ?? read();
       }
-      if (messageFailure && !messageFailure.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) return stop(messageFailure);
+      if (messageFailure) return stop(messageFailure);
       if (!launch) throw new RuntimeHostUnavailableError("original launch operation is not visible", "HOST_BUSY");
       const delivered = recovery.phase === "delivered" || (message && INITIAL_MESSAGE_DELIVERED.has(message.receipt.status));
       if (delivered) {
@@ -3553,7 +3560,7 @@ export async function recoverStagedStructuredLaunch(
           const reason = result?.error ?? "original first-message admission failed";
           if (reason === "Role-memory privacy changed; retrying before dispatch") throw new RoleMemoryChanged();
           if (result?.status === 408) throw stagedLaunchDeadlineError();
-          checkInitialDelivery(reason, result?.transportUncertain);
+          checkInitialDelivery(reason, result);
           if (result?.status === 503) throw Object.assign(new Error(reason), { status: 503 });
           throw new Error(reason);
         }

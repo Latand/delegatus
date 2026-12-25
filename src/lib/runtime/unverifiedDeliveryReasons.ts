@@ -20,3 +20,5 @@ export const DELIVERY_NEVER_HANDED_OVER =
   "delivery was ended before any executor took it; the message was never handed to the recipient and may be sent again";
 export const INJECTION_UNVERIFIED_AFTER_ACTUATION =
   "injection was issued and the structured host did not answer; whether it reached the thread is unverified";
+export const DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR =
+  "delivery was started by an earlier executor; whether it reached the recipient is unverified";
