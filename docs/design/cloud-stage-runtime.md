@@ -204,9 +204,10 @@ exhausted availability retries stop with the original reason. Running locally
 requires an explicit runtime override. Claude Cloud retains its existing visible
 fallback to the same stage locally once.
 A failed read of a task retries with the receipt under a durable limit of three
-failures: after 30 seconds and two minutes for Codex Cloud, two and four seconds
-for Claude Cloud. Exhausted reads and a reached limit park with the original
-receipt; they never authorize local execution.
+consecutive failures, after 30 seconds and then two minutes. Before a receipt, a
+retryable failure waits two and then four seconds under the same limit.
+Exhausted reads and a reached limit park with the original receipt; they never
+authorize local execution.
 A poll confirms failure only for a provider turn marked failed or interrupted,
 with an absent error or an error object containing a nonempty message. An error
 on another status or a malformed error parks with the receipt. A confirmed failed
@@ -274,14 +275,17 @@ provider failure keeps its own reason. A "still running" answer at or after the
 limit parks the lane with the limit's time, the task id and the fact that the
 remote task may still be running.
 
-A failed read of a held task says nothing about the turn. A provider outage
-(including a failed handshake), the job's own read timeout, a session deadline
-and this controller's `controller snapshot changed` are retried on the same
-attempt and task, after 30 seconds and then two minutes; the third consecutive
-failure parks with its reason. A successful read clears the count. None of these
-submits a second task. A snapshot that moves before the submission is dispatched
-retries it under the same three-failure limit, and one that moves while a saved
-diff is applied defers the apply to the next pass.
+A failed read of a held task says nothing about the turn. This holds for Codex
+Cloud and Claude Cloud alike (#5435). A provider or network outage (including a
+failed handshake), the job's own read timeout, a session deadline and a conflict
+in this controller's own store (`controller snapshot changed`, or a busy state
+file) are retried on the same attempt and task, after 30 seconds and then two
+minutes; the third consecutive failure parks with its reason. A successful read
+clears the count. None of these submits a second task. A store conflict before
+the submission is dispatched retries it under the same three-failure limit; an
+interrupted Claude submission with no receipt stays unresolved as before. A
+snapshot that moves while a saved diff is applied defers the apply to the next
+pass.
 
 The stage read reports `remoteTurn` for an unsettled Codex Cloud attempt with a
 task: `state`, the provider's last answer (`pending`, `completed` or `failed`);

@@ -12120,8 +12120,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         }
       }
       // A turn collected in full is not discarded for how long collecting took.
-      // Only consecutive failed reads of a Codex task count against it (#4773).
-      if (runtime === "codex-cloud") delete cloud.failures;
+      // Only consecutive failures count against a task (#4773, #5435).
+      delete cloud.failures;
       if (cloud.phase !== "failed" && cloud.phase !== "completed" && unixMs(ports.now()) >= cloudWaitLimit(cloud)) {
         if (runtime !== "codex-cloud" || !cloud.taskId || cloud.save?.completed) throw new Error(`${label} stage timed out`);
         // The read answered, so this is no failed round: park the record as it stands (#4773).
@@ -12151,16 +12151,19 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       // Counted from the durable record: the success path above clears the count before its own checkpoint.
       cloud.failures = Math.min(3, (original.failures ?? 0) + 1);
       const outage = unavailable && error.category === "unavailable";
-      // A Codex task with a receipt can always be read again. An aborted read, a
-      // session deadline or this controller's own store moving under the job
-      // says nothing about the remote turn (#4773).
-      const held = runtime === "codex-cloud" && !!cloud.taskId;
-      const contended = runtime === "codex-cloud" && (error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError);
+      // A task with a receipt can always be read again. An outage, an aborted
+      // read, a session deadline or this controller's own store moving under the
+      // job says nothing about the remote turn (#4773, #5435). It goes back to
+      // polling, never to a phase that would submit it a second time.
+      const held = !!cloud.taskId;
+      const contended = error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
       const retry = cloud.failures < 3 && (held
         ? outage || contended || abort.signal.aborted || error instanceof HostedSessionTimeout
-        : contended && !submissionDispatched
+        : contended && !submissionDispatched && !recovering
           || outage && (expected.phase !== "submitting" || error instanceof CloudSubmissionNotStartedError) && !abort.signal.aborted);
-      if (recovering && cloud.submissionRecovery) cloud.submissionRecovery.state = "unknown";
+      // A recovery that found the receipt stays found, whatever failed after it.
+      const unreconciled = recovering && !cloud.taskId;
+      if (unreconciled && cloud.submissionRecovery) cloud.submissionRecovery.state = "unknown";
       // A failed round backs the diff watcher off too, so a park is not followed by an immediate replay.
       if (cloud.taskId && !hasCloudDiff(cloud) && !cloud.save?.ended && savesCloudDiff(stage, attempt)) {
         const failures = (cloud.save?.failures ?? 0) + 1;
@@ -12174,7 +12177,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         nextPollAt: exporting ? cloud.save!.nextAt : retry ? new Date(unixMs(ports.now()) + (held ? cloudObserveRetryDelay(cloud.failures) : cloudPollDelay(cloud.failures - 1))).toISOString() : cloud.nextPollAt,
         fallbackEligible: !cloud.taskId && !ambiguousSubmission && cloud.submissionUnresolved === false
           && (unavailable || abort.signal.aborted || detail === `${label} stage timed out`),
-        error: recovering ? "Claude Cloud submission could not be reconciled within its bound; outcome remains unknown. Use resolve-decision with a reason or override-stage runtime=local then retry-stage"
+        error: unreconciled ? "Claude Cloud submission could not be reconciled within its bound; outcome remains unknown. Use resolve-decision with a reason or override-stage runtime=local then retry-stage"
           : abort.signal.aborted ? `${label} operation timed out` : hardenedRedact(detail).slice(0, 2000) });
     } finally { clearTimeout(timer); }
   }, async () => controllerPipelineVersionNow(id));
