@@ -514,7 +514,7 @@ test("a peer completes task list repair before writer admission", () => {
     };
     open();
     expect(builds).toBe(1);
-    expect(versions(observer)).toEqual(peer);
+    expect(peer).toEqual(versions(observer));
   } finally { Database.prototype.exec = exec; fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -529,7 +529,9 @@ test("relay startup repairs the current projection in place before incremental w
   try {
     run("viewer", source + "writeRelayFile(file,{v:1,runs:[record]})");
     const ledger = path.join(directory, "external-relay/runs.json"), file = ledger + ".custody.sqlite";
-    const original = [fs.statSync(ledger).ino, fs.statSync(file).ino, fs.readFileSync(ledger,"utf8"), data(file)];
+    const snapshot = () => ({ ledger: fs.statSync(ledger).ino, projection: fs.statSync(file).ino,
+      content: fs.readFileSync(ledger, "utf8"), rows: data(file) });
+    const original = snapshot();
     const declared = indexes(file);
     expect(declared.map(index => index.name)).toEqual(["by_conversation"]);
     using observer = new Database(file);
@@ -543,10 +545,10 @@ test("relay startup repairs the current projection in place before incremental w
     expect(indexes(file)).toEqual(declared);
     run("viewer", source + "prepareRelayCustodyIndex()");
     expect(versions(observer)).toEqual(repaired);
-    expect([fs.statSync(ledger).ino, fs.statSync(file).ino, fs.readFileSync(ledger,"utf8"), data(file)]).toEqual(original);
+    expect(snapshot()).toEqual(original);
     expect(run("viewer", source + 'writeRelayFile(file,{v:1,runs:[]},{requestId:"fixture"});read()')).toBe("0");
     expect(indexes(file)).toEqual(declared);
-    expect(fs.statSync(file).ino).toBe(original[1]);
+    expect(fs.statSync(file).ino).toBe(original.projection);
   } finally { release(); }
 });
 
@@ -622,7 +624,8 @@ test("journal opens preserve current holds and fence stale holds and restored fi
     const declared = indexes(file);
     db.exec("DROP INDEX native_queue_conversation");
     db.query("VACUUM INTO ?").run(restored);
-    const snapshot = () => [fs.readdirSync(directory).sort(), fs.readFileSync(restored), indexes(restored), data(restored)];
+    const snapshot = () => ({ entries: fs.readdirSync(directory).sort(), bytes: fs.readFileSync(restored),
+      indexes: indexes(restored), rows: data(restored) });
     const original = snapshot();
     const restore = open.replace("journal.sqlite", "restored.sqlite");
     for (const probe of [restore, direct.replace("journal.sqlite", "restored.sqlite")]) {
@@ -631,7 +634,7 @@ test("journal opens preserve current holds and fence stale holds and restored fi
     }
     run("runtime-host", restore);
     expect(indexes(restored)).toEqual(declared);
-    expect(data(restored)).toEqual(original[3]);
+    expect(data(restored)).toEqual(original.rows);
   } finally { release(); }
 });
 
