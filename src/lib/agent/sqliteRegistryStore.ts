@@ -270,6 +270,14 @@ const callerRootsUpdate = `CREATE TRIGGER registry_caller_roots_update AFTER UPD
       WHERE NEW.collection='conversations' AND ${callerRole("NEW.value_json")}='root';
   END`;
 
+function insertTerminationOwners(match: string): string {
+  return `INSERT INTO registry_termination_owners(conversation_id,entry_key)
+      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
+      JOIN registry_termination_entries e ON e.path=p.path
+      WHERE ${match} AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key)`;
+}
+
 function refreshTermination(source: string, key: string): string {
   return `
     DELETE FROM registry_termination_owners WHERE conversation_id=${key};
@@ -289,11 +297,7 @@ function refreshTermination(source: string, key: string): string {
     INSERT INTO registry_termination_paths
       SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
       ON CONFLICT(path,conversation_id) DO NOTHING;
-    INSERT INTO registry_termination_owners(conversation_id,entry_key)
-      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
-      JOIN registry_termination_entries e ON e.path=p.path
-      WHERE p.conversation_id=${key} AND NOT EXISTS (
-        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+    ${insertTerminationOwners(`p.conversation_id=${key}`)};
   `;
 }
 
@@ -312,10 +316,13 @@ function terminationUpdate(source: string): string {
 }
 
 // Every conversation edit invalidates in-flight termination pages, even
-// when their generation, path and owner rows can stay in place.
+// when their generation, path and owner rows can stay in place. Check each
+// matching entry for a missing link so intact owners keep their paging cursors.
 const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_version_update AFTER UPDATE ON registry_rows
   WHEN NEW.collection='conversations' AND NOT (${changedTermination}) BEGIN
     UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id=NEW.row_key;
+    ${insertTerminationOwners(`p.conversation_id=NEW.row_key AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_owners o WHERE o.conversation_id=p.conversation_id AND o.entry_key=e.entry_key)`)};
   END`;
 
 /** Write-maintained host evidence. Readers never expand a conversation's JSON
@@ -378,11 +385,7 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
       SELECT r.row_key,'exits',CAST(p.key AS INTEGER),json_extract(p.value,'$.process')
       FROM ${source} r,json_each(r.value_json,'$.pendingHostExits') p
       WHERE r.collection='entries' AND r.row_key=${key};
-    INSERT INTO registry_termination_owners(conversation_id,entry_key)
-      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
-      JOIN registry_termination_entries e ON e.path=p.path
-      WHERE e.entry_key=${key} AND NOT EXISTS (
-        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+    ${insertTerminationOwners(`e.entry_key=${key}`)};
   `;
   for (const table of ["registry_rows", "registry_cold"]) for (const event of ["INSERT", "UPDATE", "DELETE"]) {
     const row = event === "DELETE" ? "OLD" : "NEW";

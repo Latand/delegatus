@@ -18,14 +18,15 @@ afterEach(() => {
 function fixture() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-projections-"));
   const file = path.join(directory, "registry.sqlite");
-  const open = () => new SqliteAgentRegistryStore(file, {
+  const connect = () => new SqliteAgentRegistryStore(file, {
     normalize: normalizeRegistry,
     initialSnapshot: () => normalizeRegistry({ version: 2, entries: {}, receipts: {} }),
-  }).close();
+  });
+  const open = () => connect().close();
   open();
   const db = new Database(file);
   fixtures.push({ directory, db });
-  return { db, open };
+  return { db, open, connect };
 }
 
 // Run the same projection bodies under the previous unconditional update predicates.
@@ -178,4 +179,35 @@ test("an unchanged writer still fills absent conversation projections", () => {
     db.run("UPDATE registry_rows SET value_json=value_json WHERE collection='conversations'");
     expect(rows()).toHaveLength(1);
   }
+});
+
+test("a title edit restores a missing path owner without moving an intact owner's cursor", () => {
+  const actual = fixture();
+  const reference = fixture();
+  for (const { db, connect } of [reference, actual]) {
+    const store = connect();
+    try {
+      if (db === reference.db) unguard(db);
+      db.query(put).run("conversations", "c", JSON.stringify(conversation), 1);
+      for (const sessionId of ["other", "kept", "s0"]) {
+        db.query(put).run("entries", "codex:" + sessionId, JSON.stringify({
+          key: { engine: "codex", sessionId }, artifactPath: "p0", status: "idle",
+        }), 2);
+      }
+      const cursor = () => db.query(`SELECT ordinal FROM registry_termination_owners
+        WHERE conversation_id='c' AND entry_key='codex:kept'`).get();
+      const before = cursor();
+      expect(before).not.toBeNull();
+      expect(db.query(`DELETE FROM registry_termination_owners
+        WHERE conversation_id='c' AND entry_key='codex:other'`).run().changes).toBe(1);
+      db.query(put).run("conversations", "c", JSON.stringify({ ...conversation, title: "edited" }), 1);
+      const page = store.terminationPage("c", 0, 10);
+      expect(page.complete).toBe(true);
+      expect(Object.keys(page.snapshot.entries).sort()).toEqual(["codex:kept", "codex:other", "codex:s0"]);
+      expect(db.query("SELECT entry_key FROM registry_termination_owners ORDER BY entry_key").all())
+        .toEqual([{ entry_key: "codex:kept" }, { entry_key: "codex:other" }]);
+      if (db === actual.db) expect(cursor()).toEqual(before);
+    } finally { store.close(); }
+  }
+  expect(snapshot(actual.db)).toEqual(snapshot(reference.db));
 });
