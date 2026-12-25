@@ -12,6 +12,7 @@ import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import type { ExecPort, ExecResult } from "@/lib/workflows/provision";
+import { terminalAdvanceHandoff } from "./failEdgeBudget";
 import { pipelinePublicationTextSafe } from "./git";
 import { withoutFrameSection } from "./pullRequestFrames";
 import { pipelineArtifactsDir } from "./store";
@@ -381,6 +382,12 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
       // discovery), and re-read the forge on the next settlement. The attempt
       // keeps the advisory across storage/restart without changing its verdict.
       const number = found.number ?? verifiedNumber ?? delivery.target.pr ?? null;
+      // Completion releases the delivery owner. With no PR to refresh and no
+      // next stage to discover it, retry discovery on the accepted fix. This
+      // also covers a create whose readback failed after the write landed.
+      if (number === null && pipeline.cursor && terminalAdvanceHandoff(pipeline, pipeline.cursor.stageId, attempt)) {
+        return { ok: false, inspection: true, error: "the first pull request lookup for the published final fix was unavailable" };
+      }
       if (refresh && number !== null) {
         const summary = reviewRefresh ? REVIEW_PASSED : publicResult();
         if (summary.length > 60 * 1024) return refused("body", "size", "size");
@@ -396,7 +403,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
   };
   try {
     const found = await findWithGitEvidence();
-    if (!found.ok) return { ok: false, error: found.error, ...(found.privacy ? { privacy: found.privacy } : {}) };
+    if (!found.ok) return found.inspection || found.privacy ? found : { ok: false, error: found.error };
     if (found.gitEvidence) {
       if (found.number !== null) delivery.target.pr = found.number;
       else if (!budgetRefresh && pipeline.cursor?.stageId && attempt.n > 0) {
@@ -520,7 +527,7 @@ export async function ensureStagePullRequest(pipeline: Pipeline, attempt: Pipeli
         // A timeout/status is no proof of whether a write landed. Read the
         // branch and, for a refresh, the body before accepting or retrying.
         const recovered = await findWithGitEvidence(reviewBody !== undefined ? number ?? undefined : undefined);
-        if (!recovered.ok) return { ok: false, error: recovered.error };
+        if (!recovered.ok) return recovered.inspection ? recovered : { ok: false, error: recovered.error };
         if (recovered.gitEvidence && (!writeRefresh || reviewRefresh)) {
           if (recovered.number !== null) delivery.target.pr = recovered.number;
           else if (pipeline.cursor?.stageId && attempt.n > 0) {
