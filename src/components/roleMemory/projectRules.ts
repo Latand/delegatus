@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { PanelLocatedRule, PanelPage, PanelPass, PanelRule, PanelScope, PanelVersion, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import type { PanelChange, PanelChangeEntry } from "@/lib/memory/ruleChanges";
-import type { PanelNumbers, RuleListQuery } from "@/lib/memory/rulePanelLists";
+import type { LevelNumbers, PanelNumbers, RuleListQuery } from "@/lib/memory/rulePanelLists";
 
 /* The learned rules of one project as the window and its menu row read them:
    bounded pages (docs/design/role-memory-panel-reads.md), one request at a
@@ -118,11 +118,13 @@ export function predictedRules(held: Held, press: RulePress): Held {
     }
   }
   const step = gone ? 1 : -1, { numbers } = held.overview;
+  const moved = { added: isNew(target, since) ? step : 0, reworded: isReworded(target, since) ? step : 0, marked: target.mark ? step : 0 };
+  const less = <T extends LevelNumbers>(counted: T): T => ({ ...counted, added: counted.added - moved.added, reworded: counted.reworded - moved.reworded, marked: counted.marked - moved.marked });
   const wasRemoved = gone || !target.removed || target.removed.at >= since;
   return { lists, overview: { ...held.overview,
     scopes: held.overview.scopes.map(scope => scope.scope !== level ? scope : { ...scope, activeCount: Math.max(0, scope.activeCount - step), leftCount: Math.max(0, scope.leftCount + step) }),
-    ...(numbers ? { numbers: { ...numbers, added: numbers.added - (isNew(target, since) ? step : 0), reworded: numbers.reworded - (isReworded(target, since) ? step : 0),
-      marked: numbers.marked - (target.mark ? step : 0), removed: numbers.removed + (wasRemoved ? step : 0), removedInAll: numbers.removedInAll + step } } : {}) } };
+    ...(numbers ? { numbers: { ...less(numbers), levels: { ...numbers.levels, [level]: less(numbers.levels[level] ?? { added: 0, reworded: 0, marked: 0 }) },
+      removed: numbers.removed + (wasRemoved ? step : 0), removedInAll: numbers.removedInAll + step } } : {}) } };
 }
 
 interface Snapshot { reading: RulesReading | null; served: RulesReading | null; failed: ReadonlySet<ReadKey>; saveFailed: boolean; lists: Lists }

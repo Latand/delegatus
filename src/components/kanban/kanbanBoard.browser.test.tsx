@@ -5294,6 +5294,7 @@ describe("learned rules window", () => {
     { id: "removed-undo", act: presses(row("b-new") + " > button", '[data-learned-rule-delete="b-new"]'), define: ['[data-rules-undo="b-new"]', "[data-rules-undo-button]"], quick: true },
     { id: "whose-menu", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]", '[data-rules-reader-choice="builder"]'], quick: true },
     { id: "one-role", act: presses("[data-rules-whose]", '[data-rules-reader-choice="reviewer"]'), define: ['[data-rules-reader="reviewer"] h3', row("r-1"), link("also-everyone")] },
+    { id: "one-role-builder", act: presses("[data-rules-whose]", '[data-rules-reader-choice="builder"]'), define: ['[data-rules-reader="builder"] h3', row("b-new"), '[data-rules-state="new"]', '[data-rules-state="reworded"]'] },
     { id: "only-reworded", act: presses('[data-rules-state="reworded"]'), define: [row("b-worded")] },
     { id: "oldest", act: async page => { await page.locator("[data-rules-order]").selectOption("oldest"); await page.locator(row("b-long")).waitFor(); }, define: [row("b-long")] },
     { id: "search", act: async page => { await page.locator("[data-rules-search]").fill("page"); await page.locator('[data-left-rule="x-merged"]').waitFor(); }, define: ["[data-rules-found]", row("b-7")], quick: true },

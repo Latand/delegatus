@@ -134,6 +134,12 @@
         "textRight": 1251,
         "right": 1279
       },
+      "notice": {
+        "lines": 1,
+        "width": 588,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -272,6 +278,12 @@
         "overflow": 0,
         "textRight": 1251,
         "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 588,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -412,6 +424,12 @@
         "textRight": 947,
         "right": 975
       },
+      "notice": {
+        "lines": 1,
+        "width": 420,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -550,6 +568,12 @@
         "overflow": 0,
         "textRight": 947,
         "right": 975
+      },
+      "notice": {
+        "lines": 1,
+        "width": 420,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -692,6 +716,12 @@
         "textRight": 424,
         "right": 440
       },
+      "notice": {
+        "lines": 2,
+        "width": 255,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -832,6 +862,12 @@
         "overflow": 0,
         "textRight": 424,
         "right": 440
+      },
+      "notice": {
+        "lines": 2,
+        "width": 255,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -974,6 +1010,12 @@
         "textRight": 374,
         "right": 390
       },
+      "notice": {
+        "lines": 2,
+        "width": 205,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -1114,6 +1156,12 @@
         "overflow": 0,
         "textRight": 374,
         "right": 390
+      },
+      "notice": {
+        "lines": 2,
+        "width": 205,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1262,6 +1310,12 @@
         "textRight": 304,
         "right": 320
       },
+      "notice": {
+        "lines": 3,
+        "width": 135,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -1409,6 +1463,12 @@
         "textRight": 304,
         "right": 320
       },
+      "notice": {
+        "lines": 3,
+        "width": 135,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -1547,6 +1607,12 @@
         "overflow": 0,
         "textRight": 1251,
         "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 540,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1687,6 +1753,12 @@
         "textRight": 1251,
         "right": 1279
       },
+      "notice": {
+        "lines": 1,
+        "width": 540,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -1826,6 +1898,12 @@
         "textRight": 947,
         "right": 975
       },
+      "notice": {
+        "lines": 2,
+        "width": 372,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -1964,6 +2042,12 @@
         "overflow": 0,
         "textRight": 947,
         "right": 975
+      },
+      "notice": {
+        "lines": 2,
+        "width": 372,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -2106,6 +2190,12 @@
         "textRight": 424,
         "right": 440
       },
+      "notice": {
+        "lines": 3,
+        "width": 202,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -2246,6 +2336,12 @@
         "overflow": 0,
         "textRight": 424,
         "right": 440
+      },
+      "notice": {
+        "lines": 3,
+        "width": 202,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -2388,6 +2484,12 @@
         "textRight": 374,
         "right": 390
       },
+      "notice": {
+        "lines": 4,
+        "width": 152,
+        "under": false,
+        "whole": false
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -2528,6 +2630,12 @@
         "overflow": 0,
         "textRight": 374,
         "right": 390
+      },
+      "notice": {
+        "lines": 4,
+        "width": 152,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -2676,6 +2784,12 @@
         "textRight": 304,
         "right": 320
       },
+      "notice": {
+        "lines": 2,
+        "width": 268,
+        "under": true,
+        "whole": true
+      },
       "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
@@ -2822,6 +2936,12 @@
         "overflow": 0,
         "textRight": 304,
         "right": 320
+      },
+      "notice": {
+        "lines": 2,
+        "width": 268,
+        "under": true,
+        "whole": true
       },
       "cards": [],
       "recurringTasks": 3,

@@ -1,6 +1,6 @@
 import type { PanelLocatedRule, PanelRule, PanelScope, RoleMemoryPanelView } from "@/lib/memory/rolePanel";
 import type { PanelChange, PanelChangeEntry, PanelRun } from "@/lib/memory/ruleChanges";
-import type { PanelNumbers, PanelRuleFacts } from "@/lib/memory/rulePanelLists";
+import type { LevelNumbers, PanelNumbers, PanelRuleFacts } from "@/lib/memory/rulePanelLists";
 import type { CuratorPassView, RoleMemoryProjectView, RuleView } from "@/lib/memory/roleTypes";
 import { isNew, isReworded, type Rows, type RulesReading } from "./projectRules";
 
@@ -35,8 +35,10 @@ const leftAt = (rule: PanelRule) => rule.removed?.at ?? rule.changedAt;
 
 function numbersOf(view: SampleView): PanelNumbers {
   const since = weekOf(view), active = located(view, "active").map(entry => entry.rule), left = located(view, "left").map(entry => entry.rule);
-  return { since, added: active.filter(rule => isNew(rule, since)).length, reworded: active.filter(rule => isReworded(rule, since)).length,
-    removed: left.filter(rule => leftAt(rule) >= since).length, removedInAll: left.length, marked: active.filter(rule => rule.mark).length };
+  const count = (rules: PanelRule[]): LevelNumbers => ({ added: rules.filter(rule => isNew(rule, since)).length, reworded: rules.filter(rule => isReworded(rule, since)).length, marked: rules.filter(rule => rule.mark).length });
+  const levels = view.scopes.map(({ scope }) => [scope, count(located(view, "active").filter(entry => entry.scope === scope).map(entry => entry.rule))] as const);
+  return { since, ...count(active), removed: left.filter(rule => leftAt(rule) >= since).length, removedInAll: left.length,
+    levels: Object.fromEntries(levels.filter(([, own]) => own.added || own.reworded || own.marked)) };
 }
 const panelScopes = (view: RoleMemoryProjectView): PanelScope[] => view.scopes.map(({ scope, kind, roleId, revision, bound, active, left }) => ({ scope, kind, roleId, revision, bound, activeCount: active.length, leftCount: left.length }));
 const panelPass = ({ skipped, ...pass }: CuratorPassView) => ({ ...pass, skippedCount: skipped?.length ?? 0 });

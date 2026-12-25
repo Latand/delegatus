@@ -59,12 +59,13 @@ export function ruleWords(t: TFunction, locale: Locale) {
     : t(reach === "here" ? "rulesWindow.for.role" : reach === "everywhere" ? "rulesWindow.for.roleEverywhere" : "rulesWindow.for.public", { role: ofRole(reader) });
   /** Said after a verb: "changed by the curator", "changed by you". */
   const by = (key: "added" | "changed", who: Who) => who === "you" || who === "curator" ? t(`rulesWindow.${key}.${who}`) : t(`rulesWindow.${key}.role`, { role: whoName(who) });
+  /** An older rule never reads as a younger one: a longer unit starts where it can say two. */
   const age = (iso: string) => {
     const days = daysAgo(iso);
     if (days <= 0) return t("rulesWindow.today");
     if (days < 7) return t("rulesWindow.age.days", { count: days });
-    if (days < 45) return t("rulesWindow.age.weeks", { count: Math.round(days / 7) });
-    if (days < 540) return t("rulesWindow.age.months", { count: Math.round(days / 30.4) });
+    if (days < 46) return t("rulesWindow.age.weeks", { count: Math.round(days / 7) });
+    if (days < 548) return t("rulesWindow.age.months", { count: Math.round(days / 30.4) });
     return t("rulesWindow.age.years", { count: Math.round(days / 365) });
   };
   const reason = (rule: { state: string; reason?: string | null }) => t(rule.state === "merged" || rule.reason === "duplicate" ? "rulesWindow.reason.merged" : `rulesWindow.reason.${rule.reason ?? "stale"}` as MessageKey);

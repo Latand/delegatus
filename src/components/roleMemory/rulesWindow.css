@@ -106,6 +106,9 @@
 .rw-undo p span { color: var(--color-muted); }
 /* Why a rule left is said whole. */
 .rw-undo[data-rule-gone] p { display: block; }
+/* A narrow window puts the button under the text once the text would have less than a readable line. */
+.rw-undo[data-rule-gone] { flex-wrap: wrap; row-gap: 6px; }
+.rw-undo[data-rule-gone] p { flex: 1 1 128px; }
 .rw-undo button { flex: none; }
 
 /* ── The rules ──────────────────────────────────────────────────────────── */
@@ -318,6 +321,8 @@
 .rw[data-phone] .rw-states { flex: 0 0 100%; flex-wrap: wrap; justify-content: space-between; gap: 0; margin: 0; }
 .rw[data-phone] .rw-states > div { flex: 0 0 100%; justify-content: space-between; font-size: var(--text-ui); }
 .rw[data-phone] .rw-states > div > span { margin: 0; }
+/* Fewer than three numbers stand together after their name; three fill the row. */
+.rw[data-phone] .rw-states > div:not(:has(> .rw-state:nth-child(4))) { justify-content: flex-start; gap: 8px; }
 .rw[data-phone] .rw-states > .rw-link { width: auto; margin-left: auto; }
 .rw[data-phone] .rw-states > div > .rw-state:last-child { margin-right: -4px; }
 .rw[data-phone] .rw-states > .rw-state { margin-left: -7px; }

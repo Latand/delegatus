@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FOCUS } from "@/components/settings/settingsRows";
 import type { PanelLocatedRule, PanelScope } from "@/lib/memory/rolePanel";
-import type { RuleListQuery } from "@/lib/memory/rulePanelLists";
+import type { LevelNumbers, RuleListQuery } from "@/lib/memory/rulePanelLists";
 import { RULE_MAX_CHARS } from "@/lib/memory/roleTypes";
 import { isNew, isReworded, readKey, rowsOf, rulesKey, RULES_PER_LOOKUP, type RuleWant } from "./projectRules";
 import { ProfileEntry } from "./ProfilePages";
@@ -213,7 +213,7 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   };
 
   const chip = (which: State, count: number, key: "new" | "reworded" | "marked") => count || only === which ? <button key={which} type="button" data-rules-state={which} aria-pressed={only === which} onClick={() => { forget(); setOnly(only === which ? null : which); }} className={`rw-state ${FOCUS}`}>
-    <span><Status tone={which === "marked" ? "doubt" : which}>{whose ? t(`rulesWindow.chip.${key}.some`) : t(`rulesWindow.chip.${key}`, { count })}</Status></span></button> : null;
+    <span><Status tone={which === "marked" ? "doubt" : which}>{t(`rulesWindow.chip.${key}`, { count })}</Status></span></button> : null;
   const find = <SearchField value={typed} onChange={value => { forget(); setTyped(value); }} label={t("rulesWindow.search")} />;
   const about = <LinkLine id="about" onOpen={() => go({ at: "about" })}>{t("rulesWindow.link.about")}</LinkLine>;
   const foot = <nav className="rw-foot" aria-label={t("rulesWindow.more")}>
@@ -223,7 +223,11 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
   </nav>;
   const orders: (readonly [Order, string])[] = [...(query ? [] : [["role", t("rulesWindow.order.role")] as const]), ["oldest", t("rulesWindow.order.oldest")], ["newest", t("rulesWindow.order.newest")]];
 
-  const week = numbers ? [chip("new", numbers.added, "new"), chip("reworded", numbers.reworded, "reworded"), numbers.removed ? <button key="removed" type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{whose ? t("rulesWindow.chip.removed.some") : t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button> : null].filter(Boolean) : [];
+  /* For one role its own changes are counted. What was removed is told for the whole project, on a page that names no role, so it is offered only beside the whole list. */
+  const own = (which: keyof LevelNumbers, held: Leveled | null | undefined = chosen) => !numbers ? 0 : !held ? numbers[which] : REACHES.reduce((sum, reach) => sum + (numbers.levels[held.scopes[reach]?.scope ?? ""]?.[which] ?? 0), 0);
+  /* A state the next role has none of is let go, so choosing a role never opens an empty list. */
+  const choose = (value: Reader | null) => { forget(); setWhose(value); if (only && !own(only === "new" ? "added" : only, readers.find(held => held.reader === value) ?? null)) setOnly(null); };
+  const week = numbers ? [chip("new", own("added"), "new"), chip("reworded", own("reworded"), "reworded"), numbers.removed && !chosen ? <button key="removed" type="button" data-rules-week-removed="" onClick={() => go({ at: "feed", kind: "removed" })} className={`rw-state ${FOCUS}`}><span>{t("rulesWindow.chip.removed", { count: numbers.removed })}<ChevronRight aria-hidden /></span></button> : null].filter(Boolean) : [];
 
   const body = () => {
     if (flat) {
@@ -260,10 +264,10 @@ export function RuleList({ profile, onProfile }: { profile: LocalProfileState; o
     {phone && !bare ? <div className="rw-pinned">{find}</div> : null}
     {bare ? null : <div className="rw-bar">
       {phone ? null : find}
-      <WhoseChoice readers={readers.filter(held => held.reader === EVERYONE || holds(held))} value={whose} onChange={value => { forget(); setWhose(value); }} />
+      <WhoseChoice readers={readers.filter(held => held.reader === EVERYONE || holds(held))} value={whose} onChange={choose} />
       <Choice<Order> id="order" label={t("rulesWindow.order")} value={flat ?? "role"} onChange={value => { forget(); setOrder(value); }} options={orders} />
-      {week.length || numbers?.marked || only || phone ? <div className="rw-states">{week.length ? <div data-rules-week=""><span>{t("rulesWindow.week")}</span>{week}</div> : null}
-        {numbers ? chip("marked", numbers.marked, "marked") : null}{phone ? about : null}</div> : null}
+      {week.length || own("marked") || only || phone ? <div className="rw-states">{week.length ? <div data-rules-week=""><span>{t("rulesWindow.week")}</span>{week}</div> : null}
+        {numbers ? chip("marked", own("marked"), "marked") : null}{phone ? about : null}</div> : null}
     </div>}
     <Scroller name="rules" className="rw-list" start={`${query}|${whose}|${only}|${order}`}>
       {body()}

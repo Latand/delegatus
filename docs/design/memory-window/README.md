@@ -40,7 +40,9 @@ it while another stands over it. The reads behind it are in
 - Search, one choice of whom the rules are for, the order (by role, oldest
   first, newest first), the week in numbers, and apart from them the rules worth
   a check. New, reworded and worth a check narrow the list. Removed leads to the
-  feed.
+  feed. For one role the row counts that role's own rules and leaves out what it
+  has none of; Removed, which tells of the whole project, stands beside the whole
+  list only.
 - Two rules per level for this project and one for every project, until the
   level's name is pressed. What is new, reworded or doubtful stands first. A
   whole level comes in parts: what stands out, then the rest by the month each

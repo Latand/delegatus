@@ -11506,6 +11506,15 @@ describe("role memory curation: reversible window", () => {
           const archiveGeometry = await archived.evaluate(node => ({ overflow: node.scrollWidth - node.clientWidth, textRight: Math.max(...(() => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].map(rect => rect.right); })()), right: node.getBoundingClientRect().right }));
           expect(archiveGeometry.overflow).toBeLessThanOrEqual(1);
           expect(archiveGeometry.textRight).toBeLessThanOrEqual(archiveGeometry.right + 1);
+          /* Why it left is said in lines, never in a column of single words: the button goes under it first. */
+          const notice = await archived.locator("[data-rule-gone]").evaluate(node => {
+            const text = node.querySelector("p")!, box = text.getBoundingClientRect(), button = node.querySelector("button")!.getBoundingClientRect();
+            const own = getComputedStyle(node), room = node.clientWidth - parseFloat(own.paddingLeft) - parseFloat(own.paddingRight);
+            return { lines: Math.round(box.height / parseFloat(getComputedStyle(text).lineHeight)), width: Math.round(box.width), under: button.top >= box.bottom, whole: Math.abs(room - box.width) <= 1 };
+          });
+          const at = `${width} ${lang}`;
+          expect({ at, ...notice, legible: notice.under ? notice.whole && notice.lines <= 3 : notice.width >= 128 }).toEqual({ at, ...notice, legible: true });
+          if (width >= 390) expect(notice.under).toBe(false);
           const archiveFrame = `variant-1-${width}-${lang}-${scheme}-archive.png`; await page.screenshot({ path: path.join(out, archiveFrame) });
           await back();
           await page.locator(`${shown} [data-curation-undo="${pass.id}"]`).waitFor();
@@ -11544,7 +11553,7 @@ describe("role memory curation: reversible window", () => {
           expect(cards).toEqual([]);
           const undoneFrame = `variant-1-${width}-${lang}-${scheme}-undone.png`; await page.screenshot({ path: path.join(out, undoneFrame) });
           expect(pageErrors).toEqual([]);
-          cases.push({ lang, width, scheme, frame, archiveFrame, undoneFrame, geometry, provenance, archiveGeometry, cards, recurringTasks: 3, revertedVersion: true, returnedRule: true, undoSkippedLaterWrites: true });
+          cases.push({ lang, width, scheme, frame, archiveFrame, undoneFrame, geometry, provenance, archiveGeometry, notice, cards, recurringTasks: 3, revertedVersion: true, returnedRule: true, undoSkippedLaterWrites: true });
         } finally { await context.close(); }
       }
       fs.mkdirSync("evidence/role-memory-curation", { recursive: true });

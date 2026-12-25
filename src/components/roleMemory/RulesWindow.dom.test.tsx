@@ -145,6 +145,33 @@ test("a role narrows the list to its own levels, read whole, and leads on to the
   expect(screen.all("[data-rules-reader]").map(row => row.dataset.rulesReader)).toEqual(["everyone"]);
 }));
 
+test("for one role the row above the list counts that role's own changes and offers no empty one", () => withRules(sample("own-week"), async screen => {
+  await show(screen, "own-week"); await screen.scroll();
+  const chips = () => screen.all("[data-rules-state], [data-rules-week-removed]").map(chip => chip.textContent);
+  const choose = async (reader: string) => { await screen.press("[data-rules-whose]"); await screen.press(`[data-rules-reader-choice="${reader}"]`); await screen.scroll(); };
+  const one = (key: "new" | "reworded" | "removed" | "marked") => en(`rulesWindow.chip.${key}`, { count: 1 });
+  expect(chips()).toEqual([one("new"), one("reworded"), one("removed"), one("marked")]);
+  await choose("reviewer");
+  expect(chips()).toEqual([]);
+  expect(screen.$("[data-rules-week]")).toBeNull();
+  await choose("everyone");
+  expect(chips()).toEqual([one("marked")]);
+  await choose("builder");
+  expect(chips()).toEqual([one("new"), one("reworded")]);
+  await screen.press('[data-rules-state="reworded"]');
+  expect(screen.ids()).toEqual(["b_worded"]);
+  /* The next role has no reworded rule: its whole list opens. */
+  await choose("reviewer");
+  expect(chips()).toEqual([]);
+  expect(screen.ids().length).toBeGreaterThan(0);
+  await choose("builder");
+  /* A rule removed under a chosen role leaves that role's number at once. */
+  await screen.press(line("b_new") + PRESS);
+  screen.server.hold = () => true;
+  await screen.press('[data-learned-rule-delete="b_new"]');
+  expect(chips()).toEqual([one("reworded")]);
+}));
+
 test("a state narrows the list, and pressed again gives the whole list back", () => withRules(sample("states"), async screen => {
   await show(screen, "states");
   await screen.press('[data-rules-state="reworded"]');

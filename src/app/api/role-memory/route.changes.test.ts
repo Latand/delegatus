@@ -136,6 +136,7 @@ test("a rule says how often it was applied and misled and when, and the first pa
   curationCollection(true)!.boundedPatch(1, tx => tx.put({ kind: "project", project: PROJECT, current: null, lastClaimAt: ago(0, -60_000), lastAt: null, passes: [] }));
   const overview = await read<RoleMemoryPanelView>("overview");
   expect(overview.numbers).toMatchObject({ added: 1, reworded: 0, removed: 1, removedInAll: 2, marked: 2 });
+  expect(overview.numbers!.levels).toEqual({ [SCOPE]: { added: 1, reworded: 0, marked: 2 } });
   expect(Date.parse(overview.numbers!.since)).toBeGreaterThanOrEqual(START - 7 * DAY);
   expect(overview.curation).toMatchObject({ running: false, nextAt: new Date(START - 60_000 + 6 * 60 * 60_000).toISOString() });
   const [first, second] = (await read<PanelRuleList>("rules")).items.map(item => item.rule);

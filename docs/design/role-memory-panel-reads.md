@@ -26,7 +26,7 @@ Every rule the reads return, except those of the release's own pack, also has th
 - `check`, `{ at, decision, why }`: the curator's last decision on a mark, `keep`, `reword` or `remove`, with its reason in one line.
 - `removed`, `{ at, by }`, for a rule that left: `operator`, `curator`, or `server` when its level ran out of room.
 
-The first `overview` page also has `numbers`: `since` (seven days before the read), `added`, `reworded` and `removed` in that time, `removedInAll` and `marked`. `added` follows the day a rule was created and `reworded` the day of its last wording, without the rules added that week. Its `curation` has `running` and `nextAt`, one interval after the last run. That is the latest time: a level over its size limit, an import or a sweep can bring the run forward. `schedule` answers for those too, more slowly.
+The first `overview` page also has `numbers`: `since` (seven days before the read), `added`, `reworded` and `removed` in that time, `removedInAll` and `marked`. `levels` gives `added`, `reworded` and `marked` for each level that has any. `added` follows the day a rule was created and `reworded` the day of its last wording, without the rules added that week. Its `curation` has `running` and `nextAt`, one interval after the last run. That is the latest time: a level over its size limit, an import or a sweep can bring the run forward. `schedule` answers for those too, more slowly.
 
 ## Rules by date and search
 

@@ -45,7 +45,10 @@ export type PanelRuleList = PanelPage<PanelLocatedRule> & {
 /** How the rules of a project moved in the last seven days, and what stands to be checked. */
 export type PanelNumbers = {
   since: string; added: number; reworded: number; removed: number; removedInAll: number; marked: number;
+  /** The same for each level that has any of them, by its shown scope. */
+  levels: Record<string, LevelNumbers>;
 };
+export type LevelNumbers = { added: number; reworded: number; marked: number };
 export type PanelNextRun = { nextAt: string | null; running: boolean };
 export type PanelRuleFacts = {
   /** How often agents said that they used the rule, or that it misled them, and when last. */
@@ -89,13 +92,15 @@ export function leftCounts(context: PanelContext): Map<string, { removed: number
 
 export function panelNumbers(context: PanelContext, left: ReturnType<typeof leftCounts>): { active: number; numbers: PanelNumbers } {
   const since = weekStart(context.now), named = JSON.stringify(ownScopes(context));
-  const numbers: PanelNumbers = { since, added: 0, reworded: 0, removed: 0, removedInAll: 0, marked: 0 };
-  const used = context.db.query<Parameters<typeof ruleMark>[0] & { created_at: string }, [string]>(`SELECT f.created_at, ${markColumns}
+  const numbers: PanelNumbers = { since, added: 0, reworded: 0, removed: 0, removedInAll: 0, marked: 0, levels: {} };
+  const used = context.db.query<Parameters<typeof ruleMark>[0] & { scope: string; created_at: string }, [string]>(`SELECT f.scope, f.created_at, ${markColumns}
     FROM json_each(?) level CROSS JOIN role_memory_rule_facts f INDEXED BY role_memory_rule_facts_scope WHERE f.scope=level.value AND f.gone=${IN_USE}`).all(named);
   for (const row of used) {
-    if (row.created_at >= since) numbers.added++;
-    else if (row.worded_at >= since) numbers.reworded++;
-    if (ruleMark(row)) numbers.marked++;
+    const moved = row.created_at >= since ? "added" : row.worded_at >= since ? "reworded" : null, marked = ruleMark(row);
+    if (!moved && !marked) continue;
+    const level = numbers.levels[context.scope(row.scope)!] ??= { added: 0, reworded: 0, marked: 0 };
+    if (moved) { numbers[moved]++; level[moved]++; }
+    if (marked) { numbers.marked++; level.marked++; }
   }
   numbers.removed = context.db.query<{ count: number }, [string, string]>(`SELECT count(*) AS count FROM json_each(?) level
     CROSS JOIN role_memory_rule_facts f INDEXED BY role_memory_rule_facts_left WHERE f.scope=level.value AND f.gone=${REMOVED} AND f.left_at>=?`).get(named, since)!.count;
