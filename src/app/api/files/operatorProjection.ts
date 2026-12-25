@@ -19,6 +19,8 @@ import { diffFilesBodies, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER } f
 import { BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER } from "@/lib/boardDelta";
 import { BoardEncoder, boardCursorScope } from "@/lib/boardEncoding";
 import { BoardHistory } from "@/lib/boardHistory";
+import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
+import { byteStream, gzipResponse } from "@/lib/http/gzipResponse";
 import { readStateCollectionRevision, readStateCollectionRevisions, stateRevisionsOutside } from "@/lib/state/sqliteStateStore";
 import { ensureEmptyTaskBoardVisibilityMigration } from "@/lib/tasks/boardVisibilityMigration";
 import { markBoardViewed } from "@/lib/links/boardPresence";
@@ -46,6 +48,9 @@ type CachedScan = Awaited<ReturnType<typeof cachedFileScan>>;
 type ProjectionRepresentation = {
   body: string;
   bytes?: number;
+  /** The body as gzip, made once by the worker that built it and sent to every
+      reader. A body made here compresses on the zlib pool at its first use. */
+  gzip?: Uint8Array | Promise<Uint8Array>;
   contentType: string;
   etag: string;
   timing: string;
@@ -91,6 +96,8 @@ const PROJECTION_CACHE_MAX = 32;
     so a second open scope does not evict the first on every request. */
 export const PROJECTION_CACHE_BYTES = 192 * 1024 * 1024;
 const PROJECTION_STALE_WAIT_MS = 100;
+/** How long a board read waits to learn whether a transcript appeared or left. */
+const MEMBERSHIP_WAIT_MS = 100;
 const PERSISTED_PROJECTION_META_FILE = "files-response-cache.json";
 const PERSISTED_PROJECTION_BODY_PREFIX = "files-response-cache-";
 const PERSISTED_PROJECTION_KEY_PREFIX = "persisted:";
@@ -188,8 +195,24 @@ function nextProjectionSequence(): number {
 
 function projectionCache(): Map<string, CachedProjection> {
   projectionCacheStore.__llvFilesProjectionCache ??= new MeasuredCache("projections", "files/operatorProjection",
-    value => value.representation.bytes ?? Buffer.byteLength(value.representation.body), "encoded-json");
+    value => heldBytes(value.representation), "encoded-json-and-gzip");
   return projectionCacheStore.__llvFilesProjectionCache;
+}
+
+/** What a held representation retains: its body and its gzip bytes. */
+function heldBytes(representation: ProjectionRepresentation): number {
+  const { gzip } = representation;
+  return (representation.bytes ??= Buffer.byteLength(representation.body)) + (gzip instanceof Uint8Array ? gzip.byteLength : 0);
+}
+
+const encoder = new TextEncoder();
+
+function gzipOf(representation: ProjectionRepresentation): Uint8Array | Promise<Uint8Array> {
+  if (representation.gzip) return representation.gzip;
+  const made = gzipBody(representation.body);
+  representation.gzip = made;
+  made.then(bytes => { representation.gzip = bytes; }, () => { representation.gzip = undefined; });
+  return made;
 }
 
 function boardHistory(): BoardHistory {
@@ -451,16 +474,15 @@ export function rememberProjection(scopeKey: string, key: string, representation
   // The newest body is always kept, whatever its size: coalesced registry
   // advances answer from it, and a full board can exceed the whole budget.
   // Older scopes and their delta history leave first.
-  const bytes = Buffer.byteLength(representation.body);
-  representation.bytes = bytes;
-  let retained = bytes;
-  for (const { representation: held } of cache.values()) retained += (held.bytes ??= Buffer.byteLength(held.body));
+  representation.bytes = Buffer.byteLength(representation.body);
+  let retained = heldBytes(representation);
+  for (const { representation: held } of cache.values()) retained += heldBytes(held);
   const settledAt = inputs === undefined ? undefined : (projectionCoalescing() ?? productionCoalescing).now();
   cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, reads, settledAt }) });
   while (cache.size > PROJECTION_CACHE_MAX || (retained > PROJECTION_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
-    retained -= cache.get(oldest)!.representation.bytes!;
+    retained -= heldBytes(cache.get(oldest)!.representation);
     cache.delete(oldest);
     boardHistory().forget(oldest);
   }
@@ -665,6 +687,8 @@ async function projectionFor(
     } else {
       representation = await inlineProjection();
     }
+    // An unchanged body comes back without a second compression.
+    if (!representation.gzip && previous?.etag === representation.etag) representation.gzip = previous.gzip;
     representation = withCurrentWriteHealth(representation);
     if (summary && !board && previous && previous.etag !== representation.etag
       && representation.delta?.base !== previous.etag) representation.delta = {
@@ -723,7 +747,7 @@ function withCurrentWriteHealth(representation: ProjectionRepresentation): Proje
   const system = parsed!.systemHealth as { storage?: { incidents?: unknown[] } } | undefined;
   parsed!.systemHealth = { ...system, storage: { incidents: [], ...system?.storage, writes } };
   const body = performanceSpans.sync("files.encode", () => JSON.stringify(parsed));
-  return { ...representation, body, bytes: Buffer.byteLength(body), stateWrites: writes,
+  return { ...representation, body, bytes: Buffer.byteLength(body), gzip: undefined, stateWrites: writes,
     etag: `"${createHash("sha1").update(body).digest("hex")}"`, delta: undefined };
 }
 
@@ -832,21 +856,6 @@ export async function prepareBoardSummary(buildIfMissing = false): Promise<void>
   await response.body?.cancel();
 }
 
-/** Bound each network write and yield between chunks. A single multi-MB
- * Response buffer otherwise keeps copying and flushing in one Viewer turn. */
-function bootstrapBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  let offset = 0;
-  return new ReadableStream({
-    async pull(controller) {
-      const end = Math.min(offset + 256 * 1024, bytes.length);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-      if (offset === bytes.length) controller.close();
-      else await new Promise<void>(resolve => { setImmediate(resolve); });
-    },
-  });
-}
-
 async function bootstrapResponse(request: Request, afterResponse: AfterFilesResponse): Promise<Response | null> {
   const scope = projectionScopeKey(undefined, true, false);
   if (projectionCache().has(scope)) return null;
@@ -868,7 +877,7 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
       }
     });
   }
-  return new Response(bootstrapBody(saved.body), { headers: {
+  const headers = {
     "content-type": "application/json",
     "cache-control": "no-store",
     etag: saved.etag,
@@ -880,7 +889,8 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
     "x-llv-files-target-generation": "1",
     [FILES_BUILT_HEADER]: formatFilesBuilt({ epoch: fileScanBootstrapEpoch(), generation: 0, sequence: 0 }),
     "server-timing": 'files-bootstrap;dur=0;desc="persisted summary; refinement pending"',
-  } });
+  };
+  return acceptsGzip(request) ? gzipResponse(saved.gzip, () => saved.body, headers) : new Response(byteStream(() => saved.body), { headers });
 }
 
 async function getFiles(request: Request, skipBootstrap = false, afterResponse: AfterFilesResponse = nextTurn): Promise<Response> {
@@ -911,7 +921,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     Date.now(),
     requiredRevision,
     requiredGeneration,
-    { copySnapshot: false },
+    { copySnapshot: false, membershipWaitMs: MEMBERSHIP_WAIT_MS },
   ));
 
   /* One-time, in the long-lived server process rather than in the per-request
@@ -981,6 +991,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     ...(projected.representation.built ? { [FILES_BUILT_HEADER]: formatFilesBuilt(projected.representation.built) } : {}),
   };
   let body: string | null = null;
+  let gzip: Uint8Array | undefined;
   const fullBytes = projected.representation.bytes ??= Buffer.byteLength(projected.representation.body);
   if (!notModified) {
     /* A client that certified an earlier representation of this scope, and
@@ -1002,11 +1013,16 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
           ? cursorScope.split(".")[0] !== currentScope.split(".")[0] ? "epoch" : "scope"
           : result?.reason ?? (base ? "unsupported" : "cold");
       }
+      if (acceptsGzip(request) && fullBytes >= 1024) {
+        gzip = await gzipOf(projected.representation);
+        const refusal = hasNotices ? keysOwnerGate(browser) : null;
+        if (refusal) return refusal;
+      }
     }
     headers["cache-control"] = "no-store";
   }
-  headers["x-llv-files-bytes"] = String(body === null ? 0 : Buffer.byteLength(body));
-  const response = new Response(body as BodyInit | null, {
+  headers["x-llv-files-bytes"] = String(body === null ? 0 : body === projected.representation.body ? fullBytes : Buffer.byteLength(body));
+  const response = gzip ? gzipResponse(gzip, () => encoder.encode(projected.representation.body), headers) : new Response(body as BodyInit | null, {
     status: notModified ? 304 : 200,
     headers,
   });
