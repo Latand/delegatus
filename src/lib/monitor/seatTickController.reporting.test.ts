@@ -51,9 +51,9 @@ describe("seat auto-rotation through production seams", () => {
     let clock = TS;
     let busy = false;
     const profile = emptyLaunchProfile({ cwd: dir, model: "opus", title: "Rotation fixture seat" });
-    function turn(value: boolean | "unknown") {
+    function turn(value: boolean | "unknown", target = transcript) {
       busy = value === true;
-      registry.reconcileConversations([{ engine: "claude", path: transcript, accountId: account.id, launchProfile: profile,
+      registry.reconcileConversations([{ engine: "claude", path: target, accountId: account.id, launchProfile: profile,
         turn: { state: value === "unknown" ? "unknown" : value ? "busy" : "idle", source: value ? "tool" : "assistant", terminalAt: value ? null : new Date(clock).toISOString() }, observedAt: new Date(clock).toISOString() }]);
     }
     turn(false); setAgentRegistryForTests(registry);
@@ -111,7 +111,9 @@ describe("seat auto-rotation through production seams", () => {
     expect(successor.seatEpoch).toBe(f.original.seatEpoch + 1);
     expect(successor.predecessorConversationId).toBe(f.original.conversationId);
     expect(successor.intent.clientRequestId).toStartWith("seat-autorotate-");
-    expect(successor.mandate).toContain("Own the board and report results.");
+    const { ORCHESTRATOR_PROMPT_VERSION } = await import("@/lib/orchestrator/prompt");
+    expect(f.original.promptVersion).toBeNull();
+    expect(successor.promptVersion).toBe(ORCHESTRATOR_PROMPT_VERSION);
     expect(successor.mandate).toContain(f.original.conversationId!);
     expect(JSON.stringify(f.settings())).toBe(f.settingsBefore);
     expect(f.cards()).toHaveLength(1); expect(f.cards()[0]!.status).toBe("done");
@@ -495,7 +497,7 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.active().conversationId).toBe(f.original.conversationId);
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed");
-    expect(f.state().autoRotation?.lastAttempt?.error).toContain("busy or unknown");
+    expect(f.state().autoRotation?.lastAttempt?.error).toContain("waiting for the incumbent turn");
     expect(f.reports()).toHaveLength(1);
     await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
   }));
@@ -540,7 +542,25 @@ describe("seat auto-rotation through production seams", () => {
     } finally { resume(); await checking; }
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
     expect(f.spawns).toHaveLength(1);
-    expect(f.state().autoRotation?.lastAttempt?.state).toBe(state === "idle" ? "rotated" : "failed");
+    if (state !== "idle") {
+      const { orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
+      const { reconcileOrchestratorSeatLaunch } = await import("@/lib/orchestrator/seatCommand");
+      expect(loseOutcome).toBe(false);
+      expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
+      expect(f.reports()).toHaveLength(0);
+      expect(f.active().conversationId).toBe(f.original.conversationId);
+      const key = orchestratorSeatFor(PROJECT).pending!.intent.clientRequestId;
+      f.advance(1);
+      f.turn(false);
+      await reconcileOrchestratorSeatLaunch(PROJECT, { ...f.command, launchSettlement: () => ({
+        kind: "settled", conversationId: String(settled.conversationId), path: String(settled.path), launchId: null,
+      }) });
+      expect(f.active().intent.clientRequestId).toBe(key);
+      expect(f.active().conversationId).toBe(String(settled.conversationId));
+      await f.check();
+      expect(f.spawns).toHaveLength(1);
+    }
+    expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
     expect(f.reports()).toHaveLength(1);
     await f.check(); expect(f.reports()).toHaveLength(1);
   }));
@@ -561,7 +581,11 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.spawns).toHaveLength(1);
     expect(f.state().autoRotation?.lastAttempt).toMatchObject({ id: attemptId, state: outcome, startedAt: new Date(TS + 65 * MINUTE).toISOString() });
-    if (outcome === "rotated") f.appendUsage(720_000, f.active().path!);
+    if (outcome === "rotated") {
+      const successor = f.active().path!;
+      f.appendUsage(720_000, successor);
+      f.turn(false, successor);
+    }
     f.advance(5);
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
     expect(f.spawns).toHaveLength(1);
@@ -738,7 +762,7 @@ test("a deploy admitted before a lost reply still wakes its idle seat exactly on
   clock += MINUTE;
   rig.deps.sources!.seatDeployments = seatDeploymentsFor;
   rig.deps.sources!.deployment = () => ({ state: "ok", value: status }) as never;
-  // The seat check, not the call that lost its reply, recovers the admission by its key.
+  // The seat check recovers the admission by its original key.
   rig.deps.sources!.deploymentByKey = async originalKey => {
     expect(originalKey).toBe(key);
     return status as never;

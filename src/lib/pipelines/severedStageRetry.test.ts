@@ -632,11 +632,11 @@ async function streamedStage(directory: string, agent: { pid: number }, claimOwn
 test("a descendant's transient scope ending leaves the stage alone, and a lost stream stops the live agent before its replacement (#2790)", async () => {
   const directory = fs.mkdtempSync(path.join(isolated, "scope-descendant-"));
   const descendantFile = path.join(directory, "descendant.pid");
-  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+  const scoped = Bun.which("systemd-run") && Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
     { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
   const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
   const agent = Bun.spawn(["bash", "-c",
-    `${wrapper} sleep 1 & d=$!; echo "$d" > "$1"; wait "$d"; echo ended > "$1.ended"; exec sleep 300`,
+    `${wrapper} sleep 1 & d=$!; echo "$d" > "$1"; wait "$d" || exit 1; echo ended > "$1.ended"; exec sleep 300`,
     "agent", descendantFile], { stdout: "ignore", stderr: "ignore" });
   const cgroupOf = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, "utf8"); } catch { return null; } };
   try {
@@ -693,18 +693,29 @@ test("an engine that outlived its Viewer keeps its grace, is stopped after it, a
     const s = await streamedStage(directory, agent, { pid: 2_000_000_119, startIdentity: "gone-viewer" });
     const cutAt = new Date(Date.now()).toISOString();
     const agentAliveAtResume: boolean[] = [];
+    const stop = s.ports.stopOrphanedStageHost!;
+    const observations: Awaited<ReturnType<typeof stop>>[] = [];
+    s.ports.stopOrphanedStageHost = async id => {
+      const result = await stop(id);
+      observations.push(result);
+      return result;
+    };
     s.ports.conversationRestartCut = async () => ({ recordedAt: cutAt }) as never;
     s.ports.resumeSeveredTurn = async () => { agentAliveAtResume.push(s.agentAlive()); return true; };
     await s.loseStream();
 
     await tickPipelines([], s.ports);
-    const held = loadPipelines()[0]!;
-    const until = Date.parse(/is stopped at (\S+) and the conversation continues/.exec(held.stateDetail ?? "")?.[1] ?? "");
+    const first = observations[0];
+    if (first?.state !== "grace") throw new Error("the first orphan observation must hold the engine");
+    const { until } = first;
     expect(until - Date.parse(cutAt)).toBeGreaterThanOrEqual(ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
-    /* The grace runs from the first sight of the orphan; later ticks do not move it. */
+    expect(until).toBeLessThanOrEqual(Date.now() + ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
+    expect(loadPipelines()[0]!.stateDetail).toContain(new Date(until).toISOString());
+    // Later ticks must keep the original deadline.
+    observations.length = 0;
     offsetMs = until - realNow() - 30_000;
     await tickPipelines([], s.ports);
-    expect(loadPipelines()[0]!.stateDetail).toBe(held.stateDetail);
+    expect(observations.at(-1)).toMatchObject({ state: "grace", until });
     expect(s.agentAlive()).toBe(true);
     expect(loadPipelines()[0]).toMatchObject({ state: "running", runs: [{ attempts: [{ state: "running" }] }] });
     expect(agentAliveAtResume).toEqual([]);
@@ -712,8 +723,8 @@ test("an engine that outlived its Viewer keeps its grace, is stopped after it, a
     offsetMs = until - realNow() + 1_000;
     for (let tick = 0; tick < 3; tick += 1) await tickPipelines([], s.ports);
     expect(s.agentAlive()).toBe(false);
-    expect(agentAliveAtResume.length).toBeGreaterThan(0);
-    expect(agentAliveAtResume).not.toContain(true);
+    expect(observations).toContainEqual({ state: "stopped" });
+    expect(agentAliveAtResume).toEqual([false]);
     expect(s.spawns).toHaveLength(1);
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: s.stage.conversationId });

@@ -709,6 +709,18 @@ test("finished attempts are swept as the pipeline advances and later rounds reop
   h.active.set("conversation_running", false);
   savePipelines([parked]);
 
+  // A decision still belongs to the current attempt even while its host is idle.
+  await tickPipelines([], h.ports);
+  expect(h.stops).toEqual(["implement:1:conversation_finished"]);
+  expect(loadPipelines()[0]!.terminalReap!.settledAttempts).toEqual(["implement:1"]);
+
+  const resolved = loadPipelines()[0]!;
+  const finished = resolved.runs[0]!.attempts[1]!;
+  finished.state = "passed";
+  finished.verdict = { status: "pass" };
+  resolved.cursor = null;
+  resolved.state = "completed";
+  savePipelines([resolved]);
   await tickPipelines([], h.ports);
 
   expect(h.stops).toEqual([
