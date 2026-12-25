@@ -1525,7 +1525,9 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
       throw new AttemptTempBudgetDeferred(`attempt protection inventory invalidated: ${attemptTempFailureDetail(error)}`);
     }
     if (error instanceof AttemptTempBudgetDeferred) {
-      if (!inventory) {
+      // A discarded inventory failed validation. Never seed it again
+      // from the rows we just invalidated.
+      if (!inventory && !checkpointed) {
         if (active) pending.push(active);
         checkpoint();
       }
