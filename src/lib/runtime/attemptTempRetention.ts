@@ -1069,7 +1069,8 @@ export async function sweepAttemptTemps(store: AttemptTempStore, options: Attemp
   // journal through every await; the existing async lock recovers dead owners.
   return withFileTransactionAsync(store.filename + ".sweep", "attempt-temp sweep admission", async () => {
     if (remaining() > 0) await options.prepare?.(remaining);
-    if (options.checkoutFeed !== undefined) return sweepOwnedAttemptTemps(store, options, budgetNow, deadline, remaining);
+    if (options.checkoutFeed !== undefined || !(options.scheduledOnly || options.cleaner?.overCap))
+      return sweepOwnedAttemptTemps(store, options, budgetNow, deadline, remaining);
     const checkoutFeed = CheckoutChangeFeed.open();
     try { return await sweepOwnedAttemptTemps(store, { ...options, checkoutFeed }, budgetNow, deadline, remaining); }
     finally { checkoutFeed?.close(); }
@@ -1198,7 +1199,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     }
   }
   const visit = async (row: Row, deadlineCode: "tick_budget" | "root_budget" = "tick_budget") => {
-    inventory.beginProof();
+    if (routinePage || options.cleaner?.overCap) inventory.beginProof();
     // A tick with no large walk still accumulates each root's proofs.
     checkoutMemoryCheckpoint(ROOT_MEMORY_STEPS);
     report.checked++;
@@ -1212,6 +1213,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     const retirement: { release?: () => void } = {};
     let recoveredTrash = false;
     let currentDirectory = owner.directory;
+    let saveProtection: (() => void) | undefined;
     let requiredExpiry: number | null = null;
     const finished = (state: AttemptTempState) => (!!options.cleaner || owner.pipelineId !== null) && (state === "closed" || state === "expired");
     // Confirmed ordinary expiry still needs the bounded permission walk for
@@ -1610,6 +1612,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         treeProof = undefined;
         const at = now();
         const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory);
+        saveProtection = snapshot.checkpoint;
         const protection: AttemptProtection = { ...snapshot, current: () => now() >= at
           && now() - at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS && snapshot.current() };
         const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
@@ -1954,6 +1957,15 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const detail = attemptTempFailureDetail(error);
         options.cleaner?.onError?.(owner.directory, `release retirement claim: ${detail}`);
         if (noteFailure(detail)) console.error("[attempt temp] retirement claim retained", detail);
+      }
+      const decision = report.outcomes.at(-1);
+      if ((routinePage || options.cleaner?.overCap) && decision?.directory === owner.directory && decision.disposition === "deferred"
+        && extendedWindowReasons.has(decision.reasonCode) && options.mode !== "dry-run") {
+        try { saveProtection?.(); }
+        catch (error) {
+          // A lost checkpoint costs traversal work. It grants no authority.
+          decision.reason += `; checkpoint unavailable: ${attemptTempFailureDetail(error)}`;
+        }
       }
       // A root no longer held for the operator leaves the blocked listing.
       try { if (!(report.outcomes.at(-1)?.directory === owner.directory && report.outcomes.at(-1)?.disposition === "operator"))

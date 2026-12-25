@@ -733,3 +733,34 @@ test("a ledger entry outside both creation namespaces cannot extend the sweep", 
     expect(fs.existsSync(safe)).toBeFalse();
   } finally { store.close(); }
 });
+
+test("a completed snapshot survives a later fence timeout and a helper restart, then sees a late pin", async () => {
+  savePipelines([finishedLane(root, new Date(NOW - 3 * DAY).toISOString())]);
+  const store = new AttemptTempStore();
+  const [directory] = register(store, ["5"]) as [string];
+  const nested = path.join(directory, "nested");
+  fs.mkdirSync(nested);
+  const tick = async (mode: string) => {
+    const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
+      "--production-report", String(now), "--fixture-container-inventory", "--fixture-mutation-fence=" + mode],
+    { stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, err).toBe(0);
+    return JSON.parse(out.trim().split("\n").at(-1)!);
+  };
+  try {
+    expect((await tick("timeout")).outcomes[0]?.reasonCode).toBe("mutation_fence_budget");
+    const { AttemptProtectionInventory } = await import("./attemptProtectionInventory");
+    expect(AttemptProtectionInventory.exists(directory)).toBeTrue();
+    plantKeepMarker(path.join(nested, ".delegatus-keep"));
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).outcomes[0]?.reasonCode).toBe("protection_changed");
+    expect(fs.existsSync(nested)).toBeTrue();
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).outcomes[0]?.reasonCode).toBe("keep_marker");
+    removeKeepMarkers();
+    now = store.owner(directory)!.checkedAt;
+    expect((await tick("observe")).removed).toBe(1);
+    expect(fs.existsSync(directory)).toBeFalse();
+  } finally { store.close(); }
+}, 60_000);

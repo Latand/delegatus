@@ -1,3 +1,4 @@
+import { CheckoutChangeFeed } from "./checkoutChangeFeed";
 import { attemptTempRemaining, sweepMonotonicNow } from "./attemptTempDeadline";
 import { reclaimOverCapScratch, type OverCapReport } from "./attemptTempOverCap";
 import { FileTransactionBusyError, sweepAdmissionDecisions, sweepClaimRefusal, sweepLegacyRefusal } from "@/lib/state/fileTransaction";
@@ -354,6 +355,9 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     if (!stateDatabaseBusy(error)) { interrupt("failed"); throw error; }
     return interrupt("busy");
   }
+  // One queue covers every registered page of this tick. Each page still
+  // checks its own consumers, resolves each alias and reads fresh authority.
+  const checkoutFeed = CheckoutChangeFeed.open();
   try {
     let backfill: Awaited<ReturnType<typeof backfillAttemptTempRetention>> = { checked: 0, updated: 0 };
     let cleanupChildCpuSeconds = 0;
@@ -382,7 +386,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const options: AttemptTempSweepOptions = {
       runBudgetMs: attemptTempRemaining(ROOT_BUDGET_MS),
       state: recordingAttemptTempState(store), authority: attemptScratchAuthority, evidenceAuthority: attemptTempAuthority,
-      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutReads, checkoutProgress: store,
+      requireExpired: true, scheduledOnly: true, mode, ...ports, checkoutFeed, checkoutReads, checkoutProgress: store,
       rootInUse: scratchRootUseCheck(),
       accountCpuSeconds,
       prepare: async rootRemaining => {
@@ -454,7 +458,7 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
     const rootTimeLeft = () => attemptTempRemaining(Math.max(0, ROOT_BUDGET_MS - (sweepMonotonicNow() - rootsStarted)));
     const reclaim = async (capBytes: number, leads: boolean): Promise<OverCapReport | null> => {
       try {
-        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutReads, checkoutProgress: store,
+        return await reclaimOverCapScratch(store, { mode, scan: ports.scan, references: ports.references, checkoutFeed, checkoutReads, checkoutProgress: store,
           availableBytes: ports.availableBytes, totalBytes: ports.totalBytes, capBytes, configuredCapBytes,
           runBudgetMs: Math.min(rootTimeLeft(), leads ? ROOT_BUDGET_MS - EXPIRY_RESERVE_MS : ROOT_BUDGET_MS), leads,
           scratchAuthority: attemptScratchAuthority,
@@ -631,5 +635,5 @@ export async function runAttemptTempSweep(ports: Pick<AttemptTempSweepOptions, "
       return interrupt(attemptTempRemaining() <= 0 ? "budget" : "busy");
     interrupt("failed");
     throw error;
-  } finally { store.close(); }
+  } finally { checkoutFeed?.close(); store.close(); }
 }

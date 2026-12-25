@@ -1336,6 +1336,8 @@ export async function attemptTreeHold(directory: string, original = directory, s
  * This limits preparation per visit, never the size of a removable tree. */
 export const ATTEMPT_PROTECTION_DIRECTORY_LIMIT = 16_384;
 export type AttemptProtection = {
+  /** Save traversal work if a later proof runs out of time. */
+  checkpoint?: () => void;
   permissionsReady?: boolean;
   current: () => boolean;
   mutationDirectories?: readonly AttemptMutationWatch[];
@@ -1400,7 +1402,7 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
   const checkpoint = () => {
     if (!inventory) {
       checkpointed = true;
-        inventory = new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget);
+      inventory = new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget);
       inventory.seed(directories, readableDirectories, markerFiles, pending);
     }
   };
@@ -1515,7 +1517,16 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
   for (const version of directories.values()) {
     if ((Number(version.split(":")[2]) & 0o700) !== 0o700) { permissionsReady = false; break; }
   }
-  return { namespace, current, permissionsReady, mutationDirectories: [...readableDirectories, ...[...markerFiles.keys()].map(file => ({ file }))], permissionChange: (file, mode, apply) => {
+  // A later reference scan, permission repair or mutation fence can spend
+  // the rest of the window after the walk has finished. Retain the same
+  // bounded slice we would have saved on a cut inside the walk. The reader
+  // checks every directory and marker again, including across a rename.
+  const save = () => {
+    if (checkpointed || !fs.existsSync(directory)) return;
+    try { checkpoint(); }
+    finally { inventory?.close(); }
+  };
+  return { namespace, current, permissionsReady, checkpoint: save, mutationDirectories: [...readableDirectories, ...[...markerFiles.keys()].map(file => ({ file }))], permissionChange: (file, mode, apply) => {
     if (namespace || !current()) throw new AttemptTempBudgetDeferred("protection changed before permission repair");
     const before = fs.lstatSync(file, { bigint: true });
     apply();
