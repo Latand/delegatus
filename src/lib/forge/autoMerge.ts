@@ -36,7 +36,7 @@ import { loadTasksByIds, loadTasksForList, mutateTasks, taskSelectionSource } fr
 
 import { forgeCacheView, readForgeCache } from "./cache";
 import { checkFailedReason, draftDetail, MERGE_READINESS_CHANGED, MERGE_REASONS, pendingCheckNames } from "./mergeReasons";
-import { lanePullRequest, pipelineRepository } from "./resolve";
+import { indexMergeHolds, lanePullRequest, pipelineRepository } from "./resolve";
 import { type PullRequestState } from "./workLinks";
 import { readBatchLanding, readCarriedBranchLanding } from "./batchLanding";
 import { engineForgeWriteEnv, isForgeAppRepository } from "@/lib/git/agentForgeCredentials";
@@ -816,9 +816,9 @@ async function reconcileDraftStop(pipeline: Pipeline, expected: string | null | 
   });
 }
 
-function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>): boolean {
+function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>): boolean {
   const delivery = pipeline.delivery;
-  return Boolean(delivery?.target.pr && delivery.disposition === "owner"
+  return Boolean(delivery?.target.pr && !heldBy(pipeline) && delivery.disposition === "owner"
     && (delivery.active && delivery.publish === "enabled" || pipeline.state === "completed" && pipeline.publishedCommit)
     && !mergeWithdrawalReason(pipeline, owners));
 }
@@ -843,7 +843,7 @@ const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
  * required-check policy is read once per repository and base in a pass, and
  * a lane whose read failed is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
-  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, ports: AutoMergePorts,
+  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>, ports: AutoMergePorts,
 ): Promise<void> {
   // A failed read is not shared: one transient error must not reach the
   // other lanes of the repository in this pass.
@@ -851,7 +851,7 @@ async function reconcileDraftReadiness(
   const backoff = draftReadBackoff();
   const visited = new Set<string>();
   for (const observed of pipelines) {
-    if (!canReconcileDraft(observed, owners)) continue;
+    if (!canReconcileDraft(observed, owners, heldBy)) continue;
     const linked = ports.pullRequestOf(observed);
     if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
     const { number, repository } = linked;
@@ -867,9 +867,9 @@ async function reconcileDraftReadiness(
     const currentOwner = () => {
       const rows = ports.loadPipelines();
       const live = rows.find(pipeline => pipeline.id === observed.id);
-      if (!live || live.delivery?.epoch !== observed.delivery?.epoch
+      if (!live || live.mergeReleasedAt !== observed.mergeReleasedAt || live.delivery?.epoch !== observed.delivery?.epoch
         || live.delivery?.target.pr !== number || live.baseBranch !== observed.baseBranch
-        || live.publishedCommit !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true))) return null;
+        || live.publishedCommit !== expected || !canReconcileDraft(live, indexMergeSuccessors(rows, true), indexMergeHolds(rows, ports.pullRequestOf))) return null;
       const livePr = ports.pullRequestOf(live);
       return livePr?.number === number && livePr.repository === repository ? live : null;
     };
@@ -1137,7 +1137,9 @@ async function commit(ports: AutoMergePorts, read: Pipeline, change: (merge: Pip
     if ((live.state !== "completed" && !read.merge!.effectUncertain && !(reconcileOwner && live.state === read.state && live.merge?.state === "merging"))
       || !live.merge || live.merge.updatedAt !== readAt || live.merge.state !== read.merge!.state || live.merge.attempts !== read.merge!.attempts) return false;
     if (!live.merge.effectUncertain && live.merge.state !== "merging") {
-      const refusal = mergeWithdrawalReason(live, indexMergeSuccessors(ports.loadPipelines(), true));
+      const rows = ports.loadPipelines();
+      if (indexMergeHolds(rows, ports.pullRequestOf)(live)) return false;
+      const refusal = mergeWithdrawalReason(live, indexMergeSuccessors(rows, true));
       if (refusal) return withdrawPipelineMerge(live, refusal, iso(ports.now()));
     }
     change(live.merge, live);
@@ -1364,13 +1366,14 @@ function baseUpdatePushOwned(read: Pipeline, ports: AutoMergePorts, commitId: st
     && current.lastPassedCommit === read.lastPassedCommit && current.merge?.attempts === read.merge?.attempts
     && current.merge?.state === "updating" && current.merge.updates.at(-1)?.commit === commitId
     && !baseUpdateAuthorityError(read, current, ports)
+    && !indexMergeHolds(rows, ports.pullRequestOf)(current)
     && !mergeWithdrawalReason(current, indexMergeSuccessors(rows, true))
     && deliveryOwnership(current, rows, ports.setting(current.project)));
 }
 
 function holdsBaseUpdate(pipeline: Pipeline, now: number): boolean {
   const merge = pipeline.merge;
-  return Boolean(pipeline.state === "completed" && merge && !merge.effectUncertain
+  return Boolean(pipeline.state === "completed" && !pipeline.mergeHeldBy && merge && !merge.effectUncertain
     && PIPELINE_MERGE_LIVE_STATES.has(merge.state)
     && !(readinessWaitExpired(merge, now) && !merge.updates.some(update => update.head === null)));
 }
@@ -1379,8 +1382,10 @@ function holdsBaseUpdate(pipeline: Pipeline, now: number): boolean {
     An unresolved final merge keeps its reservation across lifecycle changes. */
 function baseUpdateHolder(ports: AutoMergePorts, read: Pipeline, base: string): string | null {
   const repository = read.merge!.repository;
-  const owner = ports.loadPipelines().find(pipeline => pipeline.id !== read.id && pipeline.merge?.repository === repository
-    && holdsBaseUpdate(pipeline, ports.now()) && pipeline.merge.updates.at(-1)?.base === base);
+  const rows = ports.loadPipelines();
+  const heldBy = indexMergeHolds(rows, ports.pullRequestOf);
+  const owner = rows.find(pipeline => pipeline.id !== read.id && pipeline.merge?.repository === repository
+    && !heldBy(pipeline) && holdsBaseUpdate(pipeline, ports.now()) && pipeline.merge.updates.at(-1)?.base === base);
   if (owner) return `waiting for the update of PR #${owner.merge!.prNumber} (pipeline ${owner.id})`;
   const merging = repositoryMergeOwner(ports, read.id, repository, read.merge?.targetBranch);
   return merging ? ownerReason(merging) : null;
@@ -2113,6 +2118,7 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
   let dispatched = false;
   let refreshReviewRefused = false;
   let dispatchHeld: string | null = null;
+  let holdAtDispatch = false;
   let authorityRefused: string | null = null;
   let remoteRefusal: MergePolicyRefusal | undefined;
   let remoteReadFailure: { error: unknown } | undefined;
@@ -2125,8 +2131,11 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         dispatchHeld = ownerReason(owner);
         throw new Error(dispatchHeld);
       }
-      const current = ports.loadPipelines().find(lane => lane.id === read.id);
-      authorityRefused = !current ? "Lane is unavailable" : mergeWithdrawalReason(current, indexMergeSuccessors(ports.loadPipelines(), true))
+      const rows = ports.loadPipelines();
+      const current = rows.find(lane => lane.id === read.id);
+      holdAtDispatch = Boolean(current && indexMergeHolds(rows, ports.pullRequestOf)(current));
+      authorityRefused = !current ? "Lane is unavailable" : mergeWithdrawalReason(current, indexMergeSuccessors(rows, true))
+        ?? (holdAtDispatch ? "Merge held before dispatch" : null)
         ?? (hasExplicitReviewHeadMismatch(current) ? "review evidence does not bind the published commit" : null)
         ?? (current.state !== "completed" || !mergeEligible(current) || current.hiddenAt
           || deliveryProof(current) !== deliveryProof(read) || current.merge?.state !== recorded.state
@@ -2228,8 +2237,9 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
         || live.merge.repository !== merge.repository || live.merge.prNumber !== merge.prNumber) return false;
       // This invocation proved that its reserved write never dispatched.
       delete live.merge.effectUncertain;
-      live.merge.state = "cancelled";
-      live.merge.reason = authorityRefused;
+      live.merge.state = holdAtDispatch ? "queued" : "cancelled";
+      live.merge.reason = holdAtDispatch ? null : authorityRefused;
+      if (holdAtDispatch) live.merge.headSeenAt = null;
       live.merge.nextReadAt = null;
       live.merge.updatedAt = iso(Math.max(ports.now(), Date.parse(live.merge.updatedAt) + 1));
       return true;
@@ -2326,9 +2336,10 @@ async function startRefresh(read: Pipeline, ports: AutoMergePorts): Promise<void
         }
       }
     }
-    const current = ports.loadPipelines().find((lane) => lane.id === read.id);
-    if (!current || deliveryProof(current) !== deliveryProof(read)
-      || mergeWithdrawalReason(current, indexMergeSuccessors(ports.loadPipelines(), true))
+    const rows = ports.loadPipelines();
+    const current = rows.find((lane) => lane.id === read.id);
+    if (!current || deliveryProof(current) !== deliveryProof(read) || indexMergeHolds(rows, ports.pullRequestOf)(current)
+      || mergeWithdrawalReason(current, indexMergeSuccessors(rows, true))
       || !ports.setting(read.project).enabled || current.merge?.state !== "refreshing"
       || current.merge.refresh?.key !== reservation.key || current.merge.refresh.pipelineId) return;
     const held = !ports.loadRefreshByKey?.(reservation.key)
@@ -2447,7 +2458,7 @@ function mergerHoldReason(ports: AutoMergePorts, lane: Pipeline): string | null 
 /** Bind dispatch to the exact delivery read before any awaited work. */
 function deliveryProof(lane: Pipeline): string {
   const delivery = lane.delivery;
-  return JSON.stringify([lane.controlGeneration, delivery && [delivery.target, delivery.ownerId, delivery.epoch,
+  return JSON.stringify([lane.controlGeneration, lane.mergeHeldBy, delivery && [delivery.target, delivery.ownerId, delivery.epoch,
     delivery.disposition, delivery.active, delivery.publish]]);
 }
 
@@ -2480,6 +2491,7 @@ export function mergeAdmission(pipeline: Pipeline, now: number, ports: MergeAdmi
   const proactiveError = proactivePipelineExecutionError(pipeline);
   if (proactiveError) return { reason: proactiveError };
   if (pipeline.state !== "completed") return { reason: "only a completed pipeline can queue its merge" };
+  if (pipeline.mergeHeldBy) return { reason: `merge held by ${pipeline.mergeHeldBy}` };
   if (pipeline.hiddenAt) return { reason: "lane is hidden" };
   if (pipeline.merge) return { reason: "lane already has a merge record" };
   const setting = ports.setting(pipeline.project);
@@ -2588,7 +2600,8 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   const pipelines = ports.selectPipelines ? await ports.selectPipelines("admission")
     : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
-  await reconcileDraftReadiness(pipelines, deliveryOwners, ports);
+  const heldBy = indexMergeHolds(pipelines, ports.pullRequestOf);
+  await reconcileDraftReadiness(pipelines, deliveryOwners, heldBy, ports);
   await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
   const pending = new Set<string>();
   const retained = new Set<string>();
@@ -2627,7 +2640,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   for (const { pipeline } of receipts) await stepLane(pipeline, ports, false);
   for await (const pipeline of mergeRows(pipelines)) {
     // Custody survives lane closure and visibility changes; this path only reads.
-    if (pipeline.merge?.effectUncertain) continue;
+    if (pipeline.merge?.effectUncertain || heldBy(pipeline)) continue;
     const { completed, hidden } = performanceSpans.sync("forge.auto-merge.admit", () => ({
       completed: pipeline.state === "completed", hidden: Boolean(pipeline.hiddenAt),
     }), 1);
@@ -2818,9 +2831,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     return row;
   };
   type QueueEntry = { pipeline: Pipeline; refreshLane: boolean };
+  const queuedHold = indexMergeHolds(rows, ports.pullRequestOf);
   const queues = new Map<string, Map<string, QueueEntry>>();
   for await (const pipeline of mergeRows(rows)) {
-    if (await retainRefreshReviewStop(pipeline, ports)) continue;
+    if ((pipeline.merge?.state !== "merging" && queuedHold(pipeline)) || await retainRefreshReviewStop(pipeline, ports)) continue;
     performanceSpans.sync("forge.auto-merge.queue", () => {
       const merge = pipeline.merge;
       if (merge?.effectUncertain) return;

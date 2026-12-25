@@ -160,8 +160,8 @@ function RolesSection({ phone, project, sub, go }: { phone: boolean; project: st
   );
 }
 
-function SectionBody({ section, sub, go, back, phone, project, keysFocus }: {
-  section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; phone: boolean; project: string | null; keysFocus: KeysFocus;
+function SectionBody({ section, sub, go, back, close, phone, project, keysFocus }: {
+  section: SettingsSection; sub: SettingsSub | null; go: (sub: SettingsSub) => void; back: () => void; close: () => void; phone: boolean; project: string | null; keysFocus: KeysFocus;
 }) {
   const { t } = useLocale();
   const size = phone ? "sheet" as const : "menu" as const;
@@ -197,7 +197,7 @@ function SectionBody({ section, sub, go, back, phone, project, keysFocus }: {
       </div>
     );
     case "privacy": return <PrivacySection />;
-    case "telegram": return <TelegramSection sub={sub} go={go} back={back} />;
+    case "telegram": return <TelegramSection sub={sub} go={go} back={back} close={phone ? undefined : close} />;
     case "voice": return <VoiceSection sub={sub} go={go} back={back} />;
     default: return null;
   }
@@ -273,7 +273,7 @@ function DesktopWindow({ sections, section, sub, go, back, choose, close, projec
             <div data-settings-scroller="" className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
               <div className="flex min-h-full flex-col">
                 <Fitted page={pageKey(section, sub)} restoreRef={restoreRef}>
-                  <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone={false} project={project} keysFocus={keysFocus} />
+                  <SectionBody key={section} section={section} sub={sub} go={go} back={back} close={close} phone={false} project={project} keysFocus={keysFocus} />
                 </Fitted>
               </div>
             </div>
@@ -305,7 +305,7 @@ function PhoneWindow({ sections, section, sub, go, back, choose, close, project,
     <MobileSheet name="settings" title={t("headerMenu.settings")} onClose={close} onEscape={returning(sub) ? back : undefined} full pinned={pinned}>
       <div className="flex min-h-full flex-col">
         <Fitted page={pageKey(section, sub)} restoreRef={restoreRef}>
-          {section ? <SectionBody key={section} section={section} sub={sub} go={go} back={back} phone project={project} keysFocus={keysFocus} /> : (
+          {section ? <SectionBody key={section} section={section} sub={sub} go={go} back={back} close={close} phone project={project} keysFocus={keysFocus} /> : (
             <Rows data-header-menu-page="settings-sections">
               {sections.map((id) => {
                 const { icon: Glyph, title: name, phone } = SECTION[id];

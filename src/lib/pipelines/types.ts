@@ -769,6 +769,8 @@ export type PipelineStageAttempt = {
   backgroundWait?: BackgroundWait;
   /** A controller commit interruption keeps the passed attempt retrying itself. */
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
+  /** Retrying a failed controller reset may only settle this reported commit. */
+  artifactUnstageRetry?: { head: string; reportSeq: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
   settlementAdmissionRetry?: { retryAt: string; failures: number };
   /** A refused call stays counted until its original receipt is reconciled. */
@@ -1525,6 +1527,10 @@ export type Pipeline = {
       was queued to merge under its project's "merge when the review passes"
       setting, or once its PR was seen merged by anyone. */
   merge?: PipelineMerge;
+  /** Present while automatic readiness and merge are held, even before a PR exists. */
+  mergeHeldBy?: "creator" | "project seat" | "operator";
+  /** A completed lane gets its normal archive window again on release. */
+  mergeReleasedAt?: string;
   /** The linked tasks this pipeline finishes (#2187 §5.1), a subset of
       `taskIds`. When the lane is finished (§5.2) each moves to Done, once no
       other started pipeline on it is still open. Absent reads as none. */
@@ -1687,6 +1693,14 @@ export type PipelineMerge = {
   updatedAt: string;
 };
 
+/** Project a hold alongside the current stage detail without changing controller state. */
+export function withMergeHoldDetail(pipeline: Pipeline): Pipeline {
+  if (!pipeline.mergeHeldBy) return pipeline;
+  const hold = `Merge held by ${pipeline.mergeHeldBy}`;
+  if (pipeline.stateDetail?.startsWith(hold)) return pipeline;
+  return { ...pipeline, stateDetail: [hold, pipeline.stateDetail].filter(Boolean).join(" · ") };
+}
+
 export type CreatePipelineRequest = {
   taskClass?: import("./accounting").DeclaredClass;
   /** `prRepository`: see {@link PipelineDeliveryTarget}; it must be the checkout's origin. */
@@ -1694,6 +1708,7 @@ export type CreatePipelineRequest = {
   task: string;
   /** Public PR title, independent of the board title. Defaults to derived English prose. */
   prTitle?: string;
+  mergeHold?: boolean;
   taskIds?: string[];
   /** #2187 §5.1: `true` marks every linked task as one this pipeline
       finishes, a list marks those ids; an id outside `taskIds` is dropped
@@ -1751,6 +1766,7 @@ export const PIPELINE_ACTIONS = [
   "attach-link",
   "detach-link",
   "retry-merge",
+  "set-merge-hold",
 ] as const;
 
 export type PipelineAction = (typeof PIPELINE_ACTIONS)[number];
@@ -1781,6 +1797,7 @@ export type PatchPipelineRequest = {
   /** pause only: a date or a cached account usage window below a percentage. */
   resumeCondition?: import("./pauseMetadata").PipelineResumeCondition;
   action: PipelineAction;
+  mergeHold?: boolean;
   applyNow?: boolean;
   /** override-stage applyNow of a tier-only change: `none` lets the running turn finish (Turbo's revert). */
   applyNowCut?: "boundary" | "none";

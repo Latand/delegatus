@@ -1,5 +1,4 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
-import { LimitsFooter } from "@/components/LimitsFooter";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
@@ -17,6 +16,7 @@ import { AttentionCard } from "@/components/runtime/AttentionCard";
 import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runtime/codexAttentionActions";
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
+import { SystemBlock } from "@/components/navigation/SystemBlock";
 import { useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -49,11 +49,14 @@ import { SETTINGS_SCENE, settingsEvidenceRoute } from "@/components/settings/set
 import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { LearnedRulesRow, LearnedRulesWindowHost, RulesWindow } from "@/components/roleMemory/LearnedRules";
 import type { AttentionDismissalMark, DismissalTarget } from "@/lib/attention/dismissalTypes";
+import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
+import type { AttentionOrigin, AttentionRequestV1 } from "@/lib/attention/types";
 import { COMPANION_HEAD, COMPANION_KEEP_OFF, COMPANION_OVER, COMPANION_PROTECT, COMPANION_ROWS, companionReserved, companionShellReady } from "@/components/voiceCompanion/hostSurfaces";
 import { VoiceConversationPanel } from "@/components/VoiceConversation";
 import { VoiceCompanion } from "@/components/voiceCompanion/VoiceCompanion";
 import { sampleCallHistory, sampleTranscript, sampleOrchestratorMessage } from "@/components/voiceCompanion/transcriptSample.fixture";
 import type { CompanionEvent, CompanionPlan } from "@/lib/voiceCompanion/contract";
+import { fleetMessages, overviewFleet } from "./overviewFleet.fixture";
 import { buildStageShapes } from "./stageShapes.fixture";
 import { DEMO_IDS, SCENARIO_PLAYBACK_PAUSE, demoAnswer, demoInstruction, isScenario, scenarioScript } from "@/lib/voiceCompanion/scenarios";
 import { attachVoiceOutput, openVoiceMicrophone, type VoiceMicrophone } from "@/lib/audio/voiceDevices";
@@ -98,6 +101,7 @@ import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
 import { WORKSPACE_STORAGE_KEY } from "@/components/team/workspacesClient";
 import { pushSoundCaption } from "@/lib/audio/captions";
+import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { secretTarget } from "@/lib/secretRequests/view";
 import { readObstacles } from "@/components/soundCaptionPlacement";
 
@@ -1035,7 +1039,8 @@ const ledgerBuild = OVERVIEW_SCOPE ? add(conversation("ledger-build", "Reconcili
 const ledgerQuiet = OVERVIEW_SCOPE ? add(conversation("ledger-quiet", "Archived last quarter", { project: LEDGER, mtime: now - 4 * 60 * MIN, lastTurn: { startedAt: (now - 5 * 60 * MIN) * 1_000, endedAt: (now - 4 * 60 * MIN) * 1_000 } })) : null;
 const meshAsk = OVERVIEW_SCOPE ? add(conversation("mesh-ask", "Which of the two meshes keeps the old ids?", { project: MESH, engine: "codex", model: "gpt-5.6", mtime: now - 11 * MIN, waitingInput: { since: now - 11 * MIN } })) : null;
 const meshQuiet = OVERVIEW_SCOPE ? add(conversation("mesh-quiet", "Wrote the migration notes", { project: MESH, mtime: now - 6 * 60 * MIN })) : null;
-/* The left sidebar (docs/design/sidebar-redesign.md): `?rail=few|many` fills the project list with invented
+/* The left sidebar (docs/design/navigation-rewrite/README.md): `?rail=fleet` is the approved prototype's own fleet
+   (`overviewFleet.fixture.ts`), and `?rail=few|many` fills the project list with invented
    projects in every state a row has (waiting on the operator, working, quiet, known to the catalog only, crowned,
    archived, a name longer than the row). */
 const RAIL = new URLSearchParams(location.search).get("rail");
@@ -1044,7 +1049,8 @@ const RAIL = new URLSearchParams(location.search).get("rail");
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
 const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
-if (RAIL) {
+const FLEET = RAIL === "fleet";
+if (RAIL && !FLEET) {
   const named = (project: string, displayName: string, conversations: number, age: number) => railCatalog.push({ project, displayName, conversations, smt: now - age });
   const talk = (id: string, project: string, title: string, over: Record<string, unknown> = {}) => add(conversation(`rail-${id}`, title, { project, projectName: railCatalog.find((entry) => entry.project === project)?.displayName, ...over }));
   named(MESH, "River Mesh", 9, 11 * MIN);
@@ -1071,7 +1077,7 @@ if (RAIL) {
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
   } else if (new URLSearchParams(location.search).has("railarchive")) {
-    /* `&railarchive`: the short list with two archived projects under it, so the archive fold is inside the frame. */
+    /* `&railarchive`: the short list with two archived projects under it, so the filter offers the archive. */
     named("quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN);
     named("birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN);
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -1558,6 +1564,12 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
       merge("blocked", 30 * MIN, { reason: `${MERGE_REASONS.draft}: ${detail}`, blockedAt: iso(20 * MIN) }))),
   ];
 })() : [];
+
+if (MERGE_STATES && new URLSearchParams(location.search).has("hold")) {
+  const held = mergeStatePipelines[0]!;
+  held.mergeHeldBy = "project seat";
+  delete held.merge;
+}
 
 if (AUTO_REFRESH) {
   const parent = mergeStatePipelines[0]!;
@@ -2250,7 +2262,7 @@ const accountsBody = {
     mutationLocked: false, migration: null, autoBalance: null,
   },
 };
-/* `?railaccounts=N` (the compact footer, one line per account): each engine knows N accounts, the active one
+/* `?railaccounts=N` (the system block, one line per account): each engine knows N accounts, the active one
    first. From the third on the readings are the states a line has to draw: an aged reading, and no reading at all. */
 const RAIL_ACCOUNTS = Number(new URLSearchParams(location.search).get("railaccounts")) || 0;
 if (RAIL_ACCOUNTS) {
@@ -3019,6 +3031,11 @@ function roleAvatarSeat(): string {
 function transcriptOf(pathname: string): string {
   const file = files.find((entry) => entry.path === pathname);
   if (!file || file === pendingWorker) return "";
+  if (FLEET) return `${[
+    asked(16 * MIN, file.title),
+    said(12 * MIN, L("I read the current code and the task's notes. The change touches one module and its tests.", "Прочитав поточний код і нотатки задачі. Зміна стосується одного модуля і його тестів.")),
+    said(4 * MIN, L("The first half is done and its tests pass. I am starting on the second half.", "Перша половина готова, її тести проходять. Беруся за другу.")),
+  ].join("\n")}\n`;
   if (ROLE_MEMORY && (file as { conversationId?: string }).conversationId === "conversation_md-impl") return roleMemoryStageTranscript();
   /* A launch the transcript has not appeared for reads nothing. */
   if ((LAUNCH_CLS || SEAT_CLS || NEW_AGENT) && file.path.startsWith("spawn:")) return "";
@@ -3647,6 +3664,22 @@ const evidence = {
   admitted: null as { pipeline: Pipeline; task: BoardTask } | null,
   /* Every `/api/attention` call, as the page made it. */
   attentionCalls: [] as Array<{ url: string; method: string }>,
+  /* `request_attention` as the server keeps it: an agent's request waits as a
+     notice, the operator's own command moves this screen. Events answer
+     through the real state machine. */
+  ask: null as AttentionRequestV1 | null,
+  askEvents: [] as string[],
+  raiseAsk(path: string, reason: string, origin: AttentionOrigin = "root-agent") {
+    const at = new Date();
+    const file = files.find((entry) => entry.path === path)!;
+    evidence.ask = {
+      id: `attention_${at.getTime()}`, createdAt: at.toISOString(), requestedBy: { rootId: "root-fixture" }, origin,
+      target: { kind: "conversation", path }, frameAtCreation: { project: file.project!, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason, state: "pending", stateChangedAt: at.toISOString(),
+      expiresAt: new Date(at.getTime() + 600_000).toISOString(), offeredTo: [], ...(origin === "root-agent" ? { delivery: "notice" as const } : {}), returnPoints: [], revision: 1,
+    };
+    document.dispatchEvent(new Event("visibilitychange"));
+  },
   admitLane(title: string, stateDetail: string | null = null) {
     evidence.admitted = {
       pipeline: pipeline("p-admitted", title, "t-admitted", "provisioning",
@@ -3785,15 +3818,17 @@ function pollResponse(body: string, init?: RequestInit): Response {
 /* A production-shaped, invented catalog for the landing board's poll cost.
    Keep inactive history: the Overview still projects it before filtering. */
 if (OVERVIEW_PERFORMANCE) {
+  /* `&size=40x300`: another number of projects and of tasks, a conversation for each task. */
+  const [projectCount, taskCount] = (params.get("size") ?? "194x1331").split("x").map(Number) as [number, number];
   files.length = 0; tasks.length = 0; pipelines.length = 0; flows.length = 0;
-  for (let i = 0; i < 1071; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < Math.min(1071, taskCount); i++) {
+    const project = `catalog-${i % projectCount}`;
     files.push(conversation(`catalog-${i}`, `Catalog worker ${i}`, {
       project, ...(i < 12 ? working() : {}),
     }));
   }
-  for (let i = 0; i < 1331; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < taskCount; i++) {
+    const project = `catalog-${i % projectCount}`;
     const member = files[i];
     tasks.push(task(`catalog-${i}`, i < 12 ? "assigned" : "done", `Catalog task ${i}`, "", 60 + i, member ? [member] : [], { project }));
     if (member) pipelines.push(pipeline(`catalog-${i}`, `Catalog task ${i}`, `catalog-${i}`, i < 12 ? "running" : "completed",
@@ -3806,6 +3841,16 @@ if (OVERVIEW_PERFORMANCE) {
     performance.mark("overview-poll");
     fireTasksChanged();
   } });
+}
+
+const fleetForms: PrototypeReviewNotice[] = [];
+const fleetRoots: Record<string, string> = {};
+if (FLEET) {
+  const fleet = overviewFleet({ now, uk: UK, scene: params.get("fleet"), conversation, working, task, stage, attempt, pipeline });
+  files.length = 0; tasks.length = 0; pipelines.length = 0; flows.length = 0;
+  files.push(...fleet.files); tasks.push(...fleet.tasks); pipelines.push(...fleet.pipelines); fleetForms.push(...fleet.forms);
+  for (const { projectRoot, ...entry } of fleet.catalog) { railCatalog.push(entry); fleetRoots[entry.project] = projectRoot; }
+  localStorage.removeItem("llvArchivedProjects");
 }
 
 /* The task album (`&album=1`): the search task's pictures across its stages
@@ -4548,7 +4593,7 @@ if (LAUNCH_CLS) for (const file of files) Object.assign(file, { waitingInput: nu
 Object.assign(window, { launchRun });
 
 /* The account picker's driver block (kanbanBoard.browser.test.tsx, "account chips with the weekly limit left"):
-   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar footer's line and the
+   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar's account line and the
    chip both name the weekly window. */
 const ACCOUNT_PICKER = new URLSearchParams(location.search).has("accountpicker");
 const pickerReading = (weeklyUsed: number | null, sessionUsed: number | null) => ({
@@ -5304,13 +5349,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
         }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
-        ...(RAIL ? { crownedProjects: [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
+        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,
         tasks,
         /* The Telegram step is chosen per project, so the guide needs one with a folder; the seat's first message keeps the
            folder it had before Confirm, since a seat read keyed on another folder answers from its own older cache. */
-        ...(TELEGRAM_STEP || FM_SEAT ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
+        ...(FLEET ? { projectCwds: fleetRoots } : TELEGRAM_STEP || FM_SEAT || RAIL ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
       };
     const retiredBoard = SCENARIO === "retired-review" && params.get("surface") === "direct-board"
       ? { files: [orchestrator, ...directFiles], flows: [], pipelines: [], tasks: [], conversationAliases: { "old-direct-subject": "direct-subject" },
@@ -5319,6 +5364,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.stringify({ ...scoped, ...retiredBoard,
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
+      ...(fleetForms.length ? { seatDecisions: fleetForms } : {}),
+      /* `&railforms`: a form waits for the operator in River Mesh and in Lantern API. */
+      ...(RAIL && params.has("railforms") ? { secretRequestNotices: [MESH, "lantern-api"].map((project, index) => ({ id: `sr_${String(index + 5).repeat(32)}`, project, createdAt: Date.parse(iso((index + 2) * MIN)), expiresAt: Date.parse(iso(-55 * MIN)), target: secretTarget("/workspace/report-token.txt", undefined) })) } : {}),
       ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
@@ -5347,9 +5395,23 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (pollTransport) return pollResponse(body, init);
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
   }
+  if (evidence.ask && method === "POST" && url.pathname === `/api/attention/${evidence.ask.id}`) {
+    const event = JSON.parse(String(init?.body)) as AttentionEvent;
+    const outcome = applyAttentionEvent(evidence.ask, event, { now: new Date() });
+    evidence.askEvents.push(event.kind);
+    if (!outcome.ok) return json({ error: outcome.reason, state: evidence.ask.state }, 409);
+    evidence.ask = outcome.request;
+    return json({ ok: true, request: evidence.ask });
+  }
   if (url.pathname === "/api/attention") {
     evidence.attentionCalls.push({ url: url.pathname + url.search, method });
     if (method !== "GET") return json({ error: "unsupported in the evidence fixture" }, 400);
+    const ask = evidence.ask, device = url.searchParams.get("deviceId");
+    if (ask && device) {
+      const entry = { request: ask, status: offerStatusForDevice(ask, device), returnAvailable: returnControlIsLive(ask, device, new Date()) };
+      return json({ ok: true, rootId: "root-fixture", offer: entry.status === "actionable" || entry.status === "following" ? entry : null, live: [entry], expired: [], records: null });
+    }
+    if (ask) return json({ ok: true, records: null, notices: [{ id: ask.id, reason: ask.reason, target: ask.target, contextLabel: null, raisedBy: null, createdAt: ask.createdAt }] });
     const echoed = (url.searchParams.get("echoes") ?? "").split(",").filter(Boolean);
     const admitted = evidence.admitted;
     const withdrawn = echoed.filter((id) => id !== admitted?.pipeline.id).map((id) => ({ id, reason: "never-materialized" }));
@@ -5386,7 +5448,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.presence.push({ mode: body.mode, visiblePaths: body.visiblePaths, focusedPath: body.focusedPath ?? null });
     return json({ ok: true, ...(SELF_UPDATE_RELOAD ? { serving: ++presenceAnswers === 1 ? "aaaaaaa" : "bbbbbbb" } : {}) });
   }
-  if (TELEGRAM_STEP && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if ((TELEGRAM_STEP || RAIL) && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if (RAIL && url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {
     return json({ marker: { schemaVersion: 1, completedAt: iso(2 * MIN), dismissedAt: null, reason: null, steps: { engines: "done", project: "done" }, lastHealth: null, walk: "done" }, seatTickCheckMinutes: 5 });
   }
@@ -5934,6 +5997,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     fmApply();
     return json({ ok: true, launched: true, transport: "structured", launchId: FM_LAUNCH_ID, conversationId: FM_CONVERSATION_ID, state: "path-pending", initialMessage: "queued", path: null });
   }
+  if (FLEET && url.pathname === "/api/search/transcripts") {
+    if (params.get("found") === "error") return json({ error: "the index is unreachable in the evidence fixture" }, 503);
+    const items = fleetMessages(url.searchParams.get("q") ?? "", now, UK);
+    return json({ items, nextCursor: null, total: items.length ? 38 : 0, stats: null });
+  }
+  /* The fleet had an orchestrator before, so nothing offers the first one. */
+  if (url.pathname === "/api/orchestrator/seat" && FLEET) {
+    const all = { conversationIds: [], paths: [], previous: { conversationIds: ["conversation_retired"], paths: [] } };
+    return json(url.searchParams.get("scope") === "all" ? { all } : { seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: false, previous: [], currentTask: null, all });
+  }
   if (url.pathname === "/api/orchestrator/seat" && NO_SEAT && !(FM_SEAT && fm.confirmed)) {
     evidence.seatReads += 1;
     evidence.seatReadsByScope[url.searchParams.get("scope") === "all" ? "all" : "project"] += 1;
@@ -6102,6 +6175,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(RAIL_STATE === "stale" ? { sessionsStale: true, sessionsCapturedAt: iso(40 * MIN) } : {}),
     });
   }
+  if ((RAIL_STATE === "antigravity" || RAIL_STATE === "connected") && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_in", plan: "Pro" }] });
+  }
+  if (RAIL && SIDEBAR_WEEKLY && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_out", plan: null }] });
+  }
   if (RAIL_STATE === "copilot" && url.pathname === "/api/accounts/copilot") {
     return json({ cli: { present: true, reason: null }, active: "copilot-main", accounts: [{ id: "copilot-main", label: "Account H", kind: "managed", active: true, auth: "signed_in", user: null, loginCommand: null, login: null }] });
   }
@@ -6134,6 +6213,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       codex: { session: { usedPercent: 40, resetsAt: now + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 10, resetsAt: now + 172_800, windowMinutes: 10_080 }, plan: "pro", capturedAt: now },
       claudeAccountId: TIER_LIMITS ? "default" : null,
       codexAccountId: null,
+      ...(RAIL_STATE === "antigravity" ? { antigravity: { session: { usedPercent: 100, resetsAt: now + 7_200, windowMinutes: 300 }, plan: "Pro", capturedAt: now }, antigravityAccountId: "default" } : {}),
       ...(RAIL_STATE === "copilot" ? { copilot: { session: null, weekly: { usedPercent: 35, resetsAt: now + 12 * 86_400, windowMinutes: 43_200 }, plan: "pro", capturedAt: now }, copilotAccountId: "copilot-main" } : {}),
       provenance: { claude: { source: TIER_LIMITS ? "live" : "unavailable", reason: null, staleSince: null }, codex: { source: "live", reason: null, staleSince: null }, ...(RAIL_STATE === "copilot" ? { copilot: { source: "live", reason: null, staleSince: null } } : {}) },
       staleSince: null,
@@ -6157,13 +6237,13 @@ if (REPLY_DELAY > 0) {
    selected; every other scenario opens on `atlas`'s own board. */
 const OVERVIEW_VIEW = OVERVIEW_SCOPE || OVERVIEW_EMPTY || OVERVIEW_PERFORMANCE || new URLSearchParams(location.search).get("railview") === "overview";
 if (OVERVIEW_VIEW) localStorage.removeItem("llvProject");
-else localStorage.setItem("llvProject", PROJECT);
+else localStorage.setItem("llvProject", FLEET ? "parts" : PROJECT);
 /* The harness may seed a language before this module runs (`openFixture`), so
    English is only the DEFAULT here — writing it unconditionally turned every
    requested Ukrainian frame back into an English render (#1743). */
 if (!localStorage.getItem("llv_lang")) localStorage.setItem("llv_lang", "en");
 /* The welcome belongs to a guide that opens by itself, which a page opened on a project never does: it keeps the bare address a first run lands on. */
-if (!location.hash && !OVERVIEW_VIEW && !FIRST_RUN_WELCOME) location.hash = `#p=${PROJECT}`;
+if (!location.hash && !OVERVIEW_VIEW && !FIRST_RUN_WELCOME) location.hash = `#p=${FLEET ? "parts" : PROJECT}`;
 const queueTask = { id: "task_native", title: "Fix __init__.py (#42)" };
 const queueTaskText = taskReferencePrelude([queueTask]) + "\nstart this one";
 const taskDeputy: SeatDeputyView = { askId: "deputy_task", seatConversationId: "conversation_seat_task", deputyConversationId: "conversation_parallel_task",
@@ -6453,7 +6533,7 @@ function AccountRowScene() {
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
   if (params.get("surface") === "footer") {
-    return <main className="flex min-h-screen items-end bg-canvas text-primary"><aside className="w-72 bg-card"><LimitsFooter density="line" /></aside></main>;
+    return <main className="h-dvh bg-canvas text-primary"><aside className="flex h-full w-[240px] flex-col justify-end border-r border-border bg-card"><SystemBlock /></aside></main>;
   }
   if (params.get("surface") === "phone") {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
@@ -6486,9 +6566,10 @@ createRoot(document.getElementById("root")!).render(location.pathname === "/year
     <div className="min-w-0 flex-1"><Viewer /></div>
   </div>
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
-  <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
-    <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
-  </div>
+  /* `full`: the phone's block; anything else: the sidebar's, alone at the foot of a column as high as the window, because the block takes a share of that height. */
+  diskDensity === "full"
+    ? <div className="bg-panel" style={{ marginTop: "auto" }}><ResourcesFooter /></div>
+    : <div className="flex flex-col justify-end bg-card" style={{ width: 240, height: "100vh" }}><SystemBlock /></div>
 ) : SPEND === "pair" && params.has("narrowPair") ? (
   /* A narrow pointer preview exercises both interactive badges together.
      Touch devices use the Viewer's passive faces and task screen below. */
