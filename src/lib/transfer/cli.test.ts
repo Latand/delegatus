@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -8,7 +8,12 @@ import { NextRequest } from "next/server";
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { PUT as putMemorySource } from "@/app/api/memory/source/route";
+import { chooseSource } from "@/lib/memory/fixtures/source";
+import * as importController from "@/lib/memory/importController";
 import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
+import { memorySource } from "@/lib/memory/source";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { ensureLegacyCollectionsImported } from "@/lib/state/legacyCollections";
 
 import { runTransferCommand } from "../../../bin/transfer.mjs";
@@ -214,6 +219,38 @@ describe("delegatus export / import", () => {
     const imported = await cli(second, "import", ["-", "--yes"], { readStdin: async () => Buffer.concat(piped) });
     expect(imported.code).toBe(0);
     expect(imported.out).toContain("Folders not mapped");
+  }, 180_000);
+
+  for (const lang of ["en", "uk"]) test(`the requests an export on a whole-install Delegatus memory names import what it left out (${lang})`, async () => {
+    const install = makeInstall(parent, `legacy-memory-${lang}`);
+    const memories = path.join(install.home, ".codex", "memories");
+    fs.mkdirSync(memories, { recursive: true });
+    fs.writeFileSync(path.join(memories, "MEMORY.md"), "A note an engine wrote after the install switched.\n");
+    const at = "2026-10-22T11:00:00.000Z";
+    await within(install, async () => {
+      await ensureLegacyCollectionsImported(() => {}); ensureOperatorSpawnCapability();
+      chooseSource("active");
+      beginOrchestratorSeatIntent({ project: "atlas", mandate: "Run work", clientRequestId: "seat-atlas", mode: "existing", conversationId: "conversation_atlas", now: at });
+      completeOrchestratorSeatIntent({ project: "atlas", clientRequestId: "seat-atlas", conversationId: "conversation_atlas", path: "atlas.jsonl", now: at });
+    });
+    const exported = await cli(install, "export", ["--plain", "-"], { writeStdout: () => {}, env: { LLV_VIEWER_CONTROL_URL: `http://127.0.0.1:${server.port}`, LLV_LANG: lang } });
+    expect(exported.code).toBe(0);
+    // Send exactly what the notice prints, in its order, to the real route.
+    const bodies = [...exported.err.matchAll(/PUT \/api\/memory\/source \S+ (\{[^}]*\})/g)]
+      .map(match => JSON.parse(match[1]!.replace(/<[^>]+>/, "atlas")) as Record<string, string>);
+    const schedule = spyOn(importController, "scheduleProjectMemoryImport").mockResolvedValue(undefined);
+    try {
+      const put = (body: Record<string, string>) => within(install, () => putMemorySource(new NextRequest("http://localhost/api/memory/source", { method: "PUT", body: JSON.stringify(body),
+        headers: { cookie: `llv_operator=${soloBrowserSession()}`, "Content-Type": "application/json", Origin: "http://localhost", host: "localhost" } })));
+      // The project's import alone is refused while the whole install uses Delegatus memory.
+      expect((await put({ project: "atlas", source: "delegatus" })).status).toBe(409);
+      expect(bodies.length).toBeGreaterThan(0);
+      for (const body of bodies) expect({ body, status: (await put(body)).status }).toEqual({ body, status: 200 });
+      expect(schedule.mock.calls).toEqual([["atlas"]]);
+      expect(await within(install, () => memorySource("atlas"))).toEqual({ choice: "delegatus", phase: "importing" });
+      // The reversal reaches a project that has no switch of its own.
+      expect(await within(install, () => memorySource("boreal").choice)).toBe("engines");
+    } finally { schedule.mockRestore(); }
   }, 180_000);
 });
 

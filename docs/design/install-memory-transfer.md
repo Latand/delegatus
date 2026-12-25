@@ -122,9 +122,12 @@ slice 3 is dropped. What the build settled differently from the text below:
 - The engine memory notice compares, on an install that already switched to
   Delegatus memory, each engine memory file's content with the manifest of
   the import that switch ran: a file added or changed since is named, with
-  the action that imports it (switch to the engines' memory and back). An
-  install that never switched names every engine memory file. Engine memory
-  is never read into the bundle.
+  the steps that import it. A project cannot start its own import while the
+  whole install uses Delegatus memory, so the notice first names the reversal
+  to engine memory and its effect on every project that uses the install's
+  setting, then the switch of each project with an orchestrator. An install
+  that never switched names every engine memory file. Engine memory is never
+  read into the bundle.
 - `delegatus export` needs the running Viewer, like `import`; an export of an
   install whose Viewer does not start is deferred.
 - File revisions in the dry run are content hashes, so a file restored by a
