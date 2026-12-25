@@ -779,6 +779,28 @@ describe("workspace authority", () => {
     expect(await denied.json()).toEqual(routeTargetDenied);
   });
 
+  test("an open pipeline list stops at a workspace change and the owner keeps reading", async () => {
+    savePipelines(["alpha", "beta"].map(name => buildPipeline({
+      id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds: [],
+      srcPath: null, srcConversationId: null, now: "2026-11-02T00:00:00.000Z", stages: [], state: "draft",
+    })));
+    const open = async (actor: Member) => {
+      const response = await pipelinesGET(request("/api/pipelines", actor));
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe('{"pipelines":[');
+      return reader;
+    };
+    const limited = await open(member);
+    const whole = await open(owner);
+    try {
+      store.removeWorkspaceMember(W1, member.id);
+      expect(new TextDecoder().decode((await limited.read()).value)).toBe("]}");
+      expect((await limited.read()).done).toBe(true);
+      expect(new TextDecoder().decode((await whole.read()).value)).toContain("lane-");
+      expect((await (await tasksGET(request("/api/tasks?id=task-alpha&limit=1", member))).json()).tasks).toEqual([]);
+    } finally { await limited.cancel(); await whole.cancel(); }
+  });
+
   test("conversation ids and transcript paths cannot be authorized by a different project's hint", async () => {
     const registry = agentRegistry();
     const receipt = registry.beginSpawn("codex", root, { project: "repo-beta", title: "Workspace foreign conversation" });

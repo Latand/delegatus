@@ -439,7 +439,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
   return Object.assign(wrapped, handler) as unknown as F;
 }
 
-function scopeSignature(scope: Scope | null): string {
+export function scopeSignature(scope: Scope | null): string {
   return JSON.stringify(scope ? [scope.memberId, scope.owner, scope.workspaces.map(workspace => workspace.id), scope.projectFilter] : null);
 }
 
