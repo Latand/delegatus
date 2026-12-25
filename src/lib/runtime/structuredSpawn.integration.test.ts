@@ -7091,7 +7091,7 @@ test("issue 1071: a stage retry supersedes its queued predecessor even though it
 });
 
 
-test.each(["healthy", "uncertain acknowledgement", "payload timeout"] as const)("a recreated controller recovers durable identity without its continuation closure (%s)", async (fault) => {
+test.each(["healthy", "uncertain acknowledgement", "payload timeout", "failed", "uncertain", "refused"] as const)("a recreated controller recovers durable identity without its continuation closure (%s)", async (fault) => {
   const id = crypto.randomUUID();
   const cwd = path.join(sandbox, `durable-staged-${id}`);
   fs.mkdirSync(cwd, { recursive: true });
@@ -7156,6 +7156,27 @@ test.each(["healthy", "uncertain acknowledgement", "payload timeout"] as const)(
   await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client, { now: () => firstRecovery.nextTryAt });
   await kickStructuredDeliveryQueue();
   await waitFor(() => host.sent.length === 1);
+  if (fault === "failed" || fault === "uncertain" || fault === "refused") {
+    const { DELIVERY_UNVERIFIED_AFTER_ACTUATION } = await import("./unverifiedDeliveryReasons");
+    const lookup = client.operationStatus.bind(client);
+    client.operationStatus = async id => {
+      const result = await lookup(id);
+      if (!result || id !== `spawn_message_${begun.receipt.launchId}`) return result;
+      return { ...result, receipt: { ...result.receipt, status: fault === "uncertain" ? "uncertain" : "failed",
+        reason: fault === "refused" ? "delivery refused" : DELIVERY_UNVERIFIED_AFTER_ACTUATION } };
+    };
+    const pending = stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])!;
+    await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client, { now: () => pending.nextTryAt });
+    const checked = stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])!;
+    expect(Boolean(checked.stopped)).toBe(fault === "refused");
+    client.operationStatus = lookup;
+    if (fault === "refused") {
+      expect(checked.reason).toBe("delivery refused");
+      await bindStructuredDeliveryQueue([]);
+      journal.close();
+      return;
+    }
+  }
   const recovery = stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])!;
   await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client, { now: () => recovery.nextTryAt });
   expect(reopened.snapshot().receipts[begun.receipt.launchId]).toMatchObject({ state: "completed", key });

@@ -3436,7 +3436,7 @@ export async function recoverStagedStructuredLaunch(
         });
         return failed.receipt ?? read();
       }
-      if (messageFailure) return stop(messageFailure);
+      if (messageFailure && !messageFailure.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) return stop(messageFailure);
       if (!launch) throw new RuntimeHostUnavailableError("original launch operation is not visible", "HOST_BUSY");
       const delivered = recovery.phase === "delivered" || (message && INITIAL_MESSAGE_DELIVERED.has(message.receipt.status));
       if (delivered) {
