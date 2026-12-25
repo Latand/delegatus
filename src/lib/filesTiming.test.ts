@@ -47,6 +47,16 @@ test("fresh build marks exclude totals and overlap only the late portion of a mo
         queueMs: 3, storesMs: 2, assembleMs: 4, jsonMs: 6, gzipMs: 5, restMs: late ? 585 : 5,
         pauseOverlapMs: late ? 600 : 0, bodyMs: 3, bodyPauseMs: 0 });
     }
+    const { sink, row } = capture();
+    const crossing = await timedFiles(async () => {
+      at += 400;
+      return new Response(byteStream(() => new Uint8Array(1)));
+    }, sink, now, monitor)(request());
+    at += 200;
+    monitor.tick();
+    await crossing.arrayBuffer();
+    expect(row()).toMatchObject({ readyMs: 400, pauseOverlapMs: 398, bodyMs: 200, bodyPauseMs: 200 });
+    at += 8;
     const beforeTick = monitor.pauseReader();
     at += 602;
     expect(beforeTick()).toBe(600);

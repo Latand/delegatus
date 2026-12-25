@@ -44,7 +44,7 @@ export function timedFiles(handler: Handler, sink = createLoopLogSink(), now = (
     if (request.method !== "GET" || view === "storage-health") return handler(request);
     const start = now(), pauses = loop.pauseReader();
     const row: FilesTiming = { caller: null, saved: false };
-    let ready: number | undefined, pause: number | null = null, finished = false;
+    let ready: number | undefined, bodyPauses: typeof pauses | undefined, finished = false;
     const finish = (status: number | "aborted", bytes?: number, handover = false) => {
       if (finished) return;
       finished = true;
@@ -58,15 +58,18 @@ export function timedFiles(handler: Handler, sink = createLoopLogSink(), now = (
       const total = (ready ?? end) - start;
       // Pause overlaps the phases. Body handover follows response preparation.
       const rest = total - (queueMs ?? 0) - (storesMs ?? 0) - (assembleMs ?? 0) - (jsonMs ?? 0) - (gzipMs ?? 0);
+      // A late tick may only cross the reporting threshold during handover.
+      // Clip that same poll at both boundaries before dividing its overlap.
+      const overlap = pauses(), bodyPause = bodyPauses?.();
       const dropped = sink.dropped();
       sink.enqueue(`[files timing] ${JSON.stringify({
         summary: view === "summary", caller, status, saved, bytes: bytes ?? null,
         readyMs: ready === undefined ? null : round(total), elapsedMs: round(elapsed),
         queueMs: round(queueMs), storesMs: round(storesMs), assembleMs: round(assembleMs),
         jsonMs: round(jsonMs), gzipMs: round(gzipMs), restMs: round(rest),
-        pauseOverlapMs: round(ready === undefined ? pauses() : pause),
+        pauseOverlapMs: overlap === null ? null : round(Math.max(0, overlap - (bodyPause ?? 0))),
         bodyMs: handover && ready !== undefined ? round(end - ready) : null,
-        bodyPauseMs: handover && pause !== null ? round((pauses() ?? pause) - pause) : null,
+        bodyPauseMs: round(bodyPause),
         omitted,
       })}`);
       omitted = sink.dropped() === dropped ? 0 : omitted + 1;
@@ -77,10 +80,10 @@ export function timedFiles(handler: Handler, sink = createLoopLogSink(), now = (
     try {
       const response = await handler(request, row);
       ready = now();
-      pause = pauses();
-      if (!finished && !observeByteStream(response.body, (bytes, left) => finish(left ? "aborted" : response.status, bytes, true))) {
-        finish(response.status, response.status === 304 ? 0 : row.bytes);
-      }
+      if (finished) return response;
+      if (observeByteStream(response.body, (bytes, left) => finish(left ? "aborted" : response.status, bytes, true))) {
+        bodyPauses = loop.pauseReader();
+      } else finish(response.status, response.status === 304 ? 0 : row.bytes);
       return response;
     } catch (error) {
       finish(request.signal.aborted ? "aborted" : 500);
