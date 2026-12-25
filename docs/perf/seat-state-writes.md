@@ -28,9 +28,10 @@ Counted on production by reading the change log of each collection (its last
 1. **One check commits its child queue once.** The moves of a check are held in
    memory and written in one transaction before the check decides anything from
    them (`openPass` and `commitPass` in
-   `src/lib/monitor/seatTickAccounting.ts`). A move waits at most about one
-   second, so a check cut by its deadline or a stopped process repeats only
-   that much reading.
+   `src/lib/monitor/seatTickAccounting.ts`). A check commits earlier once a
+   move has waited a second or the pass holds 1,024 rows. So a check cut by its
+   deadline, or a stopped process, repeats only that much reading, and a long
+   catch-up still fits the store's 4,096 operations per transaction.
 2. **Another writer is never overwritten.** The commit compares the queue's
    sequence number and every row it replaces with what the check first read. If
    either moved, nothing of the pass is written and the check reports that its
@@ -43,3 +44,61 @@ Counted on production by reading the change log of each collection (its last
 No collection's durability was lowered. The commits that remain in these
 writers carry wakes, outcomes or messages, and `synchronous = FULL` stays on
 all of them.
+
+## Before and after
+
+Measured on 2026-12-25 on a test machine, on generated data only: a 3.3 GB
+state database, 60 children, a 395 KB project row and one stuck seat-channel
+message. Base and change ran in the same job in the order base, change, change,
+base, base, change. Each run made 10 checks, with 3, 5, 5, 5 and 24 ledgers
+moved in turn (production: 5 at the median, 37 at the 90th percentile), and 20
+channel passes. Both sides recorded the same 76 outcomes.
+
+| | Base, three runs | Change, three runs | Medians |
+|---|---|---|---|
+| Commits per seat check | 14.6, 14.6, 14.6 | 5, 5, 5 | −66 % |
+| Time in seat accounting per check, ms | 115, 179, 174 | 116, 98, 118 | 174 → 116 |
+| Written per seat check, KB | 302, 366, 346 | 146, 149, 183 | 346 → 149 |
+| Commits per channel pass | 2, 2, 2 | 0, 0, 0 | none left |
+| One channel pass, ms | 62, 84, 79 | 75, 44, 65 | 79 → 65 |
+| Written per channel pass, KB | 137, 137, 137 | 0, 0, 0 | none left |
+
+The machine was shared, so the times are noisy: the first pair shows no gain.
+The commit counts do not vary. A second job with a smaller database (1.7 GB)
+split the time by call: recording one poll fell from 4.83 ms to 0.21 ms, and
+the one commit that replaces them took 21 ms. What remains is mostly the wake
+writes and reads of the large project row, which this change does not touch.
+
+At the production rates above these figures give the following. This is
+arithmetic, not a measurement on production. It assumes 0.096 checks a second
+(1.4 commits at 14.6 a check) and 0.33 channel passes a second.
+
+| Seat tick, seat channel and run journal | Before | After |
+|---|---|---|
+| Commits a second | 2.15 | 0.58 |
+| Main thread, seat accounting | 1.7 % | 1.1 % |
+| Main thread, channel passes | 2.6 % | 2.1 % |
+| Written an hour, without the run journal | 274 MB | 50 MB |
+
+A channel pass is timed from start to end, so its share is an upper bound.
+Production waits longer for its disk than the test machine did, and each of the
+1.6 commits a second that are gone was one such wait. The written bytes are
+what the kernel counted for the process during the calls; checkpoints that ran
+elsewhere are not in them. At about 7 GB a day before the change, these writers
+are not what writes hundreds of gigabytes a day.
+
+## Left for later
+
+- **The size of a project row.** A check still rewrites the whole row, up to
+  400 KB, about twice. Two lists make most of it: the items already shown
+  (250 KB) and the retired wakes (140 KB). Moving them to rows of their own is
+  a format change.
+- **Pipelines, the largest writer left.** 0.76 commits a second in a 90-second
+  sample of 2026-12-25. They keep full durability; whether some of those writes
+  change nothing was not checked.
+- **Agent registry and event ledgers.** Both hold receipts, turns and items
+  that must survive. Fewer commits there need their own audit.
+- **Conversation search.** It already skips the sync on each commit. Its cost
+  is refilling an index that is at its size limit, which is a different defect.
+- **Moving these commits off the main thread.** The seat tick decides from what
+  it has just written, so this means moving the whole check.

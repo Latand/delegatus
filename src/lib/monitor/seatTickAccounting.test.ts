@@ -756,6 +756,23 @@ test("a pass writes many polls in one commit and leaves the rows separate commit
   } finally { for (const f of [passed, single]) fs.rmSync(f.dir, { recursive: true, force: true }); }
 }, 15_000);
 
+test("a queue page reads through a pass that holds more tickets than one page may ask for", () => {
+  const f = passFixture("seat-pass-page", 2);
+  try {
+    f.accounting.openPass();
+    for (const id of f.keys) {
+      const child = f.accounting.get(id) as Child;
+      const source = f.accounting.source(child, "claude", `generation-of-${child.rowKey}`);
+      f.accounting.ingest(child, source, Array.from({ length: 256 }, (_, index) => ({ turnId: `turn-${index}`, status: "completed" as const, seq: index + 1, endOffset: index + 1 })));
+    }
+    expect(f.accounting.passDue()).toBe(true);
+    const held = f.accounting.page("ready", 20).map(row => row.key);
+    f.accounting.commitPass();
+    expect(held).toHaveLength(20);
+    expect(f.accounting.page("ready", 20).map(row => row.key)).toEqual(held);
+  } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("a process killed between two commits of a pass leaves whole queues and the lost polls are read again", async () => {
   const f = passFixture("seat-pass-killed", 6);
   const env: NodeJS.ProcessEnv = { ...process.env, LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1" };

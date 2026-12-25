@@ -308,7 +308,9 @@ export class SeatTickAccounting {
   private range(after: string, through: string, limit: number): AccountingRow[] {
     const held = [...this.pass?.rows ?? []].filter(([id]) => id > after && id <= through);
     if (!held.length) return this.collection.keyRange(after, through, limit);
-    const rows = new Map(this.collection.keyRange(after, through, limit + held.length).map(row => [row.key, row]));
+    // Only a held deletion can shorten the stored page; the store refuses one over 512 rows.
+    const removed = held.filter(([, { value }]) => value === null).length;
+    const rows = new Map(this.collection.keyRange(after, through, limit + removed).map(row => [row.key, row]));
     for (const [id, { value }] of held) if (value) rows.set(id, structuredClone(value)); else rows.delete(id);
     return [...rows.values()].sort((a, b) => a.key < b.key ? -1 : 1).slice(0, limit);
   }
