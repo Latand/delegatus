@@ -247,6 +247,8 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
   seatRecovery?: boolean;
+  /** Only the seat intent can attest that a file carries the complete role. */
+  seatRulesInFile?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
@@ -551,7 +553,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let launchTier = tierResolution.tier;
 
   const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  let prompt = roleSpawnPrompt(role.value, userPrompt);
+  let prompt = roleSpawnPrompt(role.value, userPrompt, dependencies.seatRulesInFile);
   const { images, error: imageError } = collectImagePayloads(body);
   if (imageError) {
     return NextResponse.json({ error: imageError.error }, { status: imageError.status });
