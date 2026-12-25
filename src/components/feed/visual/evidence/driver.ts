@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright-core";
 
-import { DIAGRAM_LIMITS } from "@/diagram-frame/protocol";
+import { DIAGRAM_FRAME_BASE, DIAGRAM_LIMITS } from "@/diagram-frame/protocol";
 import { translate } from "@/lib/i18n";
 import { openFixture, serveEvidenceFixture } from "@/components/kanban/issue1695BrowserHarness";
 
@@ -86,7 +86,7 @@ export async function serveVisualEvidence(out: string): Promise<VisualEvidenceSe
   /* Public build files: anonymous CORS, no credentials header. */
   const headers = { "content-type": "text/javascript", "access-control-allow-origin": "*" };
   for (const file of manifest.files) {
-    responses[`/diagram-frame/${file.name}`] = (request: Request) => {
+    responses[`${DIAGRAM_FRAME_BASE}${file.name}`] = (request: Request) => {
       assets.push(seen(request, file.name));
       if (broken && file.name === "renderer.js") {
         const source = fs.readFileSync(path.join(frameDir, file.name), "utf8");
@@ -1096,7 +1096,7 @@ export async function measureSafety(browser: Browser, server: VisualEvidenceServ
     if (request.at < since) return false;
     if (/^(blob|data|about):/.test(request.url)) return false;
     const url = new URL(request.url);
-    return !(url.origin === origin && url.pathname.startsWith("/diagram-frame/") && manifestNames.has(url.pathname.slice("/diagram-frame/".length)));
+    return !(url.origin === origin && url.pathname.startsWith(DIAGRAM_FRAME_BASE) && manifestNames.has(url.pathname.slice(DIAGRAM_FRAME_BASE.length)));
   }).map((request) => request.url.replace(origin, ""));
   const assetCheck = (list: AssetRequest[]) => ({
     requests: list.length,
@@ -1794,7 +1794,7 @@ export async function measureLoading(browser: Browser, server: VisualEvidenceSer
     const ask = "How is the work going?";
     const plain = Array.from({ length: 60 }, (_, i) => ({ ask, answer: paragraphs(i * 10 + 100, 4, "en") }));
     const library = () => {
-      const files = requests.map((request) => new URL(request.url)).filter((url) => url.pathname.startsWith("/diagram-frame/")).map((url) => url.pathname.slice("/diagram-frame/".length));
+      const files = requests.map((request) => new URL(request.url)).filter((url) => url.pathname.startsWith(DIAGRAM_FRAME_BASE)).map((url) => url.pathname.slice(DIAGRAM_FRAME_BASE.length));
       const sent = server.manifest.files.filter((file) => files.includes(file.name));
       return { files: sent.length, bytes: sent.reduce((sum, file) => sum + file.bytes, 0), gzip: sent.reduce((sum, file) => sum + file.gzip, 0) };
     };

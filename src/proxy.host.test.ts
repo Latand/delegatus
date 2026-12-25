@@ -95,7 +95,7 @@ test("static assets check Host while retaining their keyless loading behavior", 
 
 test("the diagram render frame's renderer loads without credentials, answers any origin, and still checks Host", () => {
   process.env.LLV_TOKEN = ACCESS_KEY;
-  for (const pathname of ["/diagram-frame/renderer.js", "/diagram-frame/chunk-abc123.js"]) {
+  for (const pathname of ["/diagram-frame/dist/renderer.js", "/diagram-frame/dist/chunk-abc123.js"]) {
     const refused = proxy(new NextRequest(`http://localhost:8898${pathname}`, { headers: { host: "foreign.example.test" } }));
     expect(refused.status).toBe(403);
     expect(refused.headers.get("access-control-allow-origin")).toBeNull();
@@ -106,7 +106,7 @@ test("the diagram render frame's renderer loads without credentials, answers any
     expect(admitted.headers.get("access-control-allow-credentials")).toBeNull();
   }
   /* Only that prefix: a neighbouring page still needs the key. */
-  for (const pathname of ["/diagram-frames", "/diagram-frame"]) {
+  for (const pathname of ["/diagram-frames", "/diagram-frame", "/diagram-frame/dist"]) {
     expect(proxy(new NextRequest(`http://localhost:8898${pathname}`, { headers: { host: "localhost:8898" } })).status).toBe(403);
   }
 });
