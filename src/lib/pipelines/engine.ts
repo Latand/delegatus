@@ -7722,15 +7722,42 @@ function afterCommitRepair(attempt: PipelineStageAttempt, reason: string): strin
     && !reason.includes(action) ? `${reason}\n${action}` : reason;
 }
 
+// Both the private handoff guard and the final pathspec reset can hit index.lock.
+// Older parks have only the Git diagnostic, without a separate retry record.
+const artifactUnstageFailure = /^(?:unstaging controller pipeline artifacts:|protecting controller pipeline artifacts: cannot unstage private controller artifacts before launch:)/;
+
+function artifactRetryRefusal(pipeline: Pipeline, attempt: PipelineStageAttempt): string | null {
+  const { report, artifactUnstageRetry: retry } = attempt;
+  if (attempt.verdict?.status !== "pass" || report?.verdict.status !== "pass"
+    || report.actor.kind !== "agent" || !attempt.conversationId || report.actor.conversationId !== attempt.conversationId
+    || (retry && retry.reportSeq !== report.seq)) return "the saved pass report does not match the stage attempt";
+  if (!/^[0-9a-f]{40}$/.test(report.provenance.head ?? "") || (retry && retry.head !== report.provenance.head))
+    return "the saved pass report has no verifiable commit head";
+  if (report.provenance.uncommitted?.length !== 0) return "the saved pass report does not establish a clean worktree";
+  const delivery = pipeline.delivery;
+  if (delivery?.operation && delivery.operation.state !== "settled") return "publication is still pending or running";
+  if (publishesRemoteBranch(pipeline))
+    return deliveryOwnerError(pipeline, delivery ? pipelineDeliveryLookup({ ...delivery.target, active: true }) : null);
+  return null;
+}
+
 /** A passed turn parked at its commit boundary still owns its produced work.
     An operator retry settles that work; it must not reset or launch the stage.
     Recognize older parks too, before the retry instruction was in the error. */
 async function retryPassedStageCommit(pipeline: Pipeline, ports: PipelinePorts): Promise<PipelinePatchResult | null> {
   const stage = currentStage(pipeline);
   const attempt = stage && currentAttempt(pipeline, stage.id);
+  const unstage = !!attempt?.artifactUnstageRetry || artifactUnstageFailure.test(attempt?.error ?? "")
+    || artifactUnstageFailure.test(pipeline.stateDetail ?? "");
+  if (unstage) {
+    if (pipeline.cursor?.state !== "committing" || attempt?.state !== "needs_decision" || attempt.error !== pipeline.stateDetail)
+      return { error: "the saved controller reset failure does not match the parked attempt", status: 409 };
+    const error = artifactRetryRefusal(pipeline, attempt);
+    if (error) return { error, status: 409 };
+  }
   if (pipeline.state !== "needs_decision" || pipeline.cursor?.state !== "committing"
     || !attempt || attempt.verdict?.status !== "pass"
-    || (attempt.commitRepair?.outcome?.status !== "rejected"
+    || (!unstage && attempt.commitRepair?.outcome?.status !== "rejected"
       && !/^(?:staging|committing) the passed stage:/.test(attempt.error ?? "")
       && !passedStageCustodyPark(pipeline, attempt))) return null;
   if (pipeline.delivery?.operation?.state === "running") return { error: "publisher is still in flight; reconcile before retrying settlement", status: 409 };
@@ -7756,6 +7783,7 @@ async function retryPassedStageCommit(pipeline: Pipeline, ports: PipelinePorts):
     attempt.commitRepair.settledAt = ports.now();
     delete attempt.commitRepair.recommit;
   }
+  if (unstage) attempt.artifactUnstageRetry = { head: attempt.report!.provenance.head!, reportSeq: attempt.report!.seq };
   attempt.state = "committing";
   attempt.error = null;
   // Discard any legacy capacity timer when retrying the preserved pass.
@@ -7957,6 +7985,16 @@ async function commitPassedStage(
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
+  const retry = attempt.artifactUnstageRetry;
+  if (retry) {
+    const refusal = artifactRetryRefusal(pipeline, attempt);
+    if (refusal) { await parkStage(refusal); return; }
+    const current = await currentPipelineBranchHead(pipeline, ports.exec);
+    if (!current.ok || current.sha !== retry.head) {
+      await parkStage(current.ok ? "the worktree head moved since the saved pass report" : current.error);
+      return;
+    }
+  }
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
@@ -7971,8 +8009,9 @@ async function commitPassedStage(
       attempt.branchAdoption = intent;
       await persist();
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
-    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
+    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, retry ? [] : attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
+    if (retry) { await parkStage(result.error); return; }
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
       if (failures > 4) {
@@ -8007,6 +8046,13 @@ async function commitPassedStage(
     await parkStage(result.error);
     return;
   }
+  if (retry) {
+    const current = await currentPipelineBranchHead(pipeline, ports.exec);
+    if (!current.ok || current.sha !== retry.head || result.sha !== retry.head) {
+      await parkStage(current.ok ? "the worktree head changed during controller artifact reset" : current.error);
+      return;
+    }
+  }
   if (attempt.stageCommitWait) {
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
     delete attempt.stageCommitWait;
@@ -8017,7 +8063,7 @@ async function commitPassedStage(
   }
   if (pipeline.lastPassedCommit && result.sha !== pipeline.lastPassedCommit) {
     const ancestor = (await ports.exec("git", ["merge-base", "--is-ancestor", pipeline.lastPassedCommit, result.sha], pipeline.worktreeDir));
-    if (ancestor.code !== 0 && (ancestor.code !== 1 || !allowCommit)) {
+    if (ancestor.code !== 0 && (ancestor.code !== 1 || !allowCommit || retry)) {
       await parkStage(`stage head ${shortId(result.sha)} does not descend from accepted head ${shortId(pipeline.lastPassedCommit)}; ${ancestor.stderr.trim() || "reconciliation requires a writable builder stage"}`);
       return;
     }
@@ -8060,6 +8106,7 @@ async function commitPassedStage(
     return;
   }
   await retireAttemptGitBinding(pipeline, attempt.launchId);
+  delete attempt.artifactUnstageRetry;
   pipeline.lastPassedCommit = result.sha;
   if (!publishesRemoteBranch(pipeline) || terminalLocalOutput) {
     attempt.state = "passed";
