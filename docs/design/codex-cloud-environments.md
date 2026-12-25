@@ -277,6 +277,14 @@ new one. `setup.createDispatched` stays on the receipt and says who created the
 configuration. A configuration Delegatus created on which nothing is proven yet
 has no version to go back to, so its failed or expired approval publishes nothing.
 
+The receipt belongs to one configuration. When a selection, or its removal, moves
+the row to another one, the receipt of a configuration Delegatus created is kept
+whole in `setup.setAside` and taken up again when the row returns, with its proof
+and its running approval. It proves nothing about the other configuration. A
+selection of the created configuration itself leaves its approval running too, and
+the approval is waited for once the selection is cleared. A creation whose reply
+was lost is recognised by its saved name.
+
 A window opens with the row, with a changed sign-in or choice, when the
 configuration is retired, after a cooldown, when a published row stops being
 ready, and once for the root setup alone when it takes the place of a full
@@ -312,8 +320,8 @@ ordinary budget and cooldown, and goes on to the approval once the script can
 be read.
 
 The row schema is strict, so a release from before `setup.approval`,
-`setup.approvalRequired`, `setup.provenScriptHash`, `setup.leftOut` and
-`setup_unverified` refuses, after a rollback, to read any row that carries one of
+`setup.approvalRequired`, `setup.provenScriptHash`, `setup.leftOut`,
+`setup.setAside` and `setup_unverified` refuses, after a rollback, to read any row that carries one of
 them.
 
 Not observable through the provider interface: the setup log, the filesystem a

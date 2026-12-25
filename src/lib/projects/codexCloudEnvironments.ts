@@ -20,7 +20,7 @@ export type CloudEnvironmentDependencies = HostedCloudDependencies & {
 
 const id = z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/);
 const instant = z.number().finite().nonnegative();
-const receiptSchema = z.object({ intent: id, configId: id.optional(), draftId: id.optional(), environmentId: id.optional(), operationId: id.optional(),
+const receiptFields = { intent: id, configId: id.optional(), draftId: id.optional(), environmentId: id.optional(), operationId: id.optional(),
   scriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /** The approval request this release sent: the script, on that draft at that revision. Written before the request
    * leaves; `operationId` is what the provider answered, `succeeded` that it was seen SUCCEEDED and the script read
@@ -42,7 +42,11 @@ const receiptSchema = z.object({ intent: id, configId: id.optional(), draftId: i
   leftOut: z.object({ script: z.string().max(65536), postponed: z.object({ cause: z.string().max(500), resumeAt: instant }).strict().optional() }).strict().optional(),
   approvalAttempt: z.number().int().nonnegative().optional(), failedOperationId: id.optional(),
   draftRevision: z.number().int().nonnegative().optional(), configurationRevision: z.number().int().nonnegative().optional(),
-  createDispatched: z.boolean().optional(), draftDispatched: z.boolean().optional() }).strict();
+  createDispatched: z.boolean().optional(), draftDispatched: z.boolean().optional() };
+const receiptSchema = z.object({ ...receiptFields,
+  /** Receipts of configurations Delegatus created, while the row is on another one. Each is taken up again whole
+   * when the row returns, and says nothing about any other configuration. */
+  setAside: z.array(z.object(receiptFields).strict()).max(16).optional() }).strict();
 const templateSchema = z.object({ installScript: z.string().max(65536).optional(), startSkill: z.string().max(65536).optional(),
   networkPolicy: z.object({ type: z.enum(["disabled", "unrestricted", "restricted"]), presets: z.array(z.literal("package_managers")).optional(),
     egress_rules: z.array(z.object({ host: z.string().max(253) })).max(256).optional() }).optional() }).strict();
@@ -335,6 +339,18 @@ export async function prepareCloudEnvironment(input: PrepareCloudEnvironmentInpu
   return result;
 }
 
+/** The receipt to go on with when the row is on `config`. That of another
+ * configuration is set aside if Delegatus created it and forgotten if not. A
+ * creation whose reply was lost has no id yet: an operator's selection is that
+ * one only by its name, a discovery takes it up as before. */
+function receiptOn(setup: CloudEnvironmentBinding["setup"], config: Pick<EnvironmentConfiguration, "id" | "name">, selected: boolean): CloudEnvironmentBinding["setup"] {
+  const { setAside = [], ...current } = setup;
+  const named = (receipt: typeof current) => receipt.configId === undefined && receipt.createDispatched === true && config.name === `delegatus-${receipt.intent}`;
+  const known = setAside.find(receipt => receipt.configId === config.id || named(receipt));
+  if (current.configId === config.id || current.configId === undefined && !known && (!selected || !current.createDispatched || named(current))) return { ...setup, configId: config.id };
+  const others = [...setAside.filter(receipt => receipt !== known), ...(current.createDispatched ? [current] : [])].slice(-16);
+  return { ...(known ?? { intent: current.intent }), configId: config.id, ...(others.length ? { setAside: others } : {}) };
+}
 /** The script whose own approval was last seen to succeed on the receipt's configuration. */
 const provenScriptHash = (setup: CloudEnvironmentBinding["setup"]) => setup.approval?.succeeded ? setup.approval.scriptHash : setup.provenScriptHash;
 /** Delegatus created this configuration and no approval on it has succeeded, so
@@ -401,7 +417,8 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
   const retireAutomatic = async (code: NonNullable<CloudEnvironmentBinding["code"]>) => {
     const retiredKey = `retired!${digest(JSON.stringify([saved.key, saved.principal, saved.setup]))}`;
     if (!read(retiredKey)) await update({ ...saved, key: retiredKey, state: "unavailable", code }, 0, guard);
-    await checkpoint({ environmentId: null, setup: { intent: digest(JSON.stringify([saved.setup.intent, saved.revision, code])) }, state: "discovering",
+    await checkpoint({ environmentId: null, setup: { intent: digest(JSON.stringify([saved.setup.intent, saved.revision, code])),
+      ...(saved.setup.setAside && code !== "preparation_superseded" ? { setAside: saved.setup.setAside } : {}) }, state: "discovering",
       template: undefined, code: null, validatedAt: null, retryAt: 0, deadlineAt: now() + 10 * 60_000, retries: 0 });
   };
   if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupReasonOf(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})${unreadableDetail(saved)}` };
@@ -465,13 +482,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     // exact script is the only evidence that the setup ran; an explicit
     // selection or an adopted configuration has only the provider's word.
     const ownConfiguration = () => !choice.environmentId && saved.setup.createDispatched === true;
+    const receiptFor = (config: EnvironmentConfiguration) => receiptOn(saved.setup, config, choice.environmentId !== "");
     // The script that counts is the one the version carries, which can be older
     // than the one to approve.
-    const evidenced = (config: EnvironmentConfiguration) => saved.setup.configId === config.id && provenScriptHash(saved.setup) === digest(config.installScript ?? "");
-    const proven = (config: EnvironmentConfiguration) => !ownConfiguration() || evidenced(config);
+    const evidenced = (config: EnvironmentConfiguration) => provenScriptHash(receiptFor(config)) === digest(config.installScript ?? "");
+    const proven = (config: EnvironmentConfiguration) => !!choice.environmentId || !ownConfiguration() && !receiptFor(config).createDispatched || evidenced(config);
     /** What a receipt keeps when a new approval, or none, takes the place of its request. */
-    const provenance = () => { const script = provenScriptHash(saved.setup);
-      return { ...(saved.setup.createDispatched ? { createDispatched: true } : {}), ...(script ? { provenScriptHash: script } : {}) }; };
+    const provenance = ({ createDispatched, setAside, ...receipt }: CloudEnvironmentBinding["setup"]) => { const script = provenScriptHash(receipt);
+      return { ...(createDispatched ? { createDispatched } : {}), ...(script ? { provenScriptHash: script } : {}), ...(setAside ? { setAside } : {}) }; };
     /** The recorded operation answers the recorded request; an older release's operation answers none. */
     const requested = () => saved.setup.operationId !== undefined && saved.setup.approval?.operationId === saved.setup.operationId ? saved.setup.approval : null;
     const obsoleteOperation = () => { const request = requested(); return request !== null && request.scriptHash !== scriptHash; };
@@ -510,11 +528,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       note("Skipped setup", derived.skipped);
       const kept = left && { script: left.script, ...(left.postponed ? { postponed: left.postponed } : {}) };
       const completed = { configId: config.id, configurationRevision: config.revision, scriptHash: digest(config.installScript ?? ""), leftOut: kept };
-      // A postponed approval keeps its receipt. That of a failed one, or of one
-      // the operator's selection ended, belongs to no later approval. Who made
-      // the configuration and what is proven on it outlive both.
+      // A postponed approval keeps its receipt, and so does one a selection
+      // interrupts on a configuration Delegatus created. That of a failed one,
+      // or of one a selection ended elsewhere, belongs to no later approval.
+      // Who made the configuration and what is proven on it outlive both.
+      const receipt = receiptFor(config), interrupted = choice.environmentId !== "" && receipt.scriptHash !== undefined && receipt.configurationRevision === undefined;
       const setup = left?.postponed && approving() && saved.setup.configId === config.id ? { ...saved.setup, leftOut: kept }
-        : { ...(due || choice.environmentId && saved.setup.scriptHash && saved.setup.configurationRevision === undefined ? { intent: saved.setup.intent, ...(saved.setup.configId === config.id ? provenance() : {}) } : saved.setup), ...completed };
+        : interrupted && receipt.createDispatched ? { ...receipt, leftOut: undefined }
+        : { ...(due || interrupted ? { intent: receipt.intent, ...provenance(receipt) } : receipt), ...completed };
       await checkpoint({ environmentId: config.id, state: "ready", setupReason: notes.join("; ") || undefined, code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
         template: templateSchema.parse({ ...(config.installScript ? { installScript: config.installScript } : {}), ...(config.startSkill ? { startSkill: config.startSkill } : {}),
           ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }), setup });
@@ -585,7 +606,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
             : { ...windowForUnpublished(), ...(postponed && saved.state === "ready" ? { retries: 2 } : {}) };
           await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0, code: null, ...window, template: pendingTemplate(),
             setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, derived.installScript])), configId: config.id,
-              scriptHash, leftOut: left ? saved.setup.leftOut : undefined, ...(saved.setup.configId === config.id ? provenance() : saved.setup.createDispatched ? { createDispatched: true } : {}) } });
+              scriptHash, leftOut: left ? saved.setup.leftOut : undefined, ...provenance(receiptFor(config)) } });
         }
         return null;
       }
@@ -598,7 +619,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       // is recorded. An operation already running, its key and the window stay.
       if (saved.state === "ready" || !saved.setup.approvalRequired) {
         await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0, code: null, ...windowForUnpublished(),
-          setup: { ...saved.setup, configId: config.id, configurationRevision: undefined, approvalRequired: true } });
+          setup: { ...receiptFor(config), configurationRevision: undefined, approvalRequired: true } });
       }
       return null;
     };
@@ -640,12 +661,12 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       }
       if (!await matches(config)) continue;
       const result = await consider(config); if (result) return result;
-      if (!saved.setup.configId && saved.setup.createDispatched && entry.name === `delegatus-${saved.setup.intent}`) {
-        await checkpoint({ setup: { ...saved.setup, configId: config.id }, environmentId: config.id }, true); guard();
+      if (!saved.setup.configId && (saved.setup.createDispatched && entry.name === `delegatus-${saved.setup.intent}` || saved.setup.setAside?.some(receipt => receipt.configId === config.id || receipt.configId === undefined && entry.name === `delegatus-${receipt.intent}`))) {
+        await checkpoint({ setup: receiptFor(config), environmentId: config.id }, true); guard();
       }
       if (!saved.setup.configId && entry.is_owner === true && config.private) {
         const imported = await readCloudRunSetup(config.id, saved.setup.intent); guard();
-        if (imported) await checkpoint({ setup: imported, environmentId: config.id });
+        if (imported) await checkpoint({ setup: { ...imported, setAside: saved.setup.setAside }, environmentId: config.id });
       }
     }
     if (!saved.setup.configId) {
@@ -685,6 +706,8 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     }
     const result = await consider(config); if (result) return result;
     if (saved.state === "ready") await checkpoint({ state: "approving", validatedAt: null, retryAt: 0, code: null, ...windowForUnpublished() });
+    // A selection showed the script it found in place; the one under approval counts again.
+    if (saved.setup.operationId && saved.setup.scriptHash === scriptHash && saved.template?.installScript !== derived.installScript) await checkpoint({ template: pendingTemplate() });
     if (ownConfiguration() && saved.setup.operationId && !requested()) {
       // An older release began this operation. Neither its receipt nor the
       // provider says for which script, so it can never become evidence. It may
