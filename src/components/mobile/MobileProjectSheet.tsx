@@ -123,15 +123,23 @@ function ProjectRows({ children }: { children: ReactNode }) {
       body.style.maxHeight = "";
       const bounds = body.getBoundingClientRect();
       if (body.scrollHeight <= body.clientHeight) return;
-      for (const row of list.querySelectorAll("[data-mobile2-project-row], [data-mobile2-project-archive], [data-mobile2-project-create]")) {
+      const heading = "[data-mobile2-workspace-section] > :first-child";
+      for (const row of list.querySelectorAll(`:scope > button, [data-mobile2-project-row], ${heading}`)) {
         const box = row.getBoundingClientRect();
-        if (box.bottom <= bounds.bottom + 0.5) continue;
-        if (box.top < bounds.bottom && box.top > bounds.top) {
+        if (box.top <= bounds.top) continue;
+        // Keep a workspace heading with its first project, including when
+        // translation changes which workspace reaches the bottom edge.
+        const first = row.matches(heading) ? row.nextElementSibling : null;
+        const end = first?.getBoundingClientRect().bottom ?? box.bottom;
+        if (end <= bounds.bottom + 0.5) continue;
+        if (box.top < bounds.bottom) {
           body.style.maxHeight = `${box.top - bounds.top}px`;
         }
         break;
       }
     };
+    // A cached footer is already there on remount. Size it before first paint.
+    fit();
     const observer = new ResizeObserver(fit);
     observer.observe(footer);
     observer.observe(list);
