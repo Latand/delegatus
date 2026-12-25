@@ -3091,7 +3091,7 @@ describe("merge queue stall recovery", () => {
     expect(h.merges()).toEqual([]);
   });
 
-  test.each([1, 2])("a returning draft yields the merge after refreshes end with %s slots", async slots => {
+  for (const slots of [1, 2]) test(`a returning draft yields the merge after refreshes end with ${slots} slots`, async () => {
     const snapshot = process.env.MERGE_AFTER_REFRESH;
     const draft = lane("draft");
     draft.delivery = completedDelivery(draft);
