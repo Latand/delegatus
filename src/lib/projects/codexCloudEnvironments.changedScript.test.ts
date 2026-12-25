@@ -87,6 +87,31 @@ test("an operation still running for an earlier script is waited for, and its su
   expect(started()).toBe(2); expect(script(f)).toBe(deriveRepositorySetup(files).installScript);
 });
 
+/** A declaration that is made, withdrawn and made again. */
+const changes: Record<string, [made: (files: RepositorySetupFiles) => void, withdrawn: (files: RepositorySetupFiles) => void]> = {
+  "a nested lockfile": [files => { files["web/bun.lock"] = ""; }, files => { delete files["web/bun.lock"]; }],
+  "another root pin": [files => { files[".bun-version"] = "1.4.1"; }, files => { files[".bun-version"] = "1.4.0"; }],
+};
+for (const create of [false, true]) for (const [name, [make, withdraw]] of Object.entries(changes)) {
+  test(`${create ? "created" : "adopted"}: ${name} withdrawn and made again during its approval keeps that one approval`, async () => {
+    const { f, files, options, started } = await readyOnRoot(create); options.pending = true;
+    for (const change of [make, withdraw, make]) { change(files); expect(await f.prepare()).toMatchObject({ state: "pending" }); expect(started()).toBe(1); f.advance(2000); }
+    options.pending = false;
+    expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+    expect(started()).toBe(1); expect(script(f)).toBe(deriveRepositorySetup(files).installScript); expect(binding(f).reason).toBeNull();
+  });
+  test(`${create ? "created" : "adopted"}: ${name} withdrawn during its approval leaves the version in use once that approval ends`, async () => {
+    const { f, files, options, started } = await readyOnRoot(create); options.pending = true;
+    for (const change of [make, withdraw]) { change(files); expect(await f.prepare()).toMatchObject({ state: "pending" }); f.advance(2000); }
+    // Whether the setup fails or the window ends, nothing more is approved.
+    if (create) options.operationPhaseFailed = true; else f.advance(10 * minute);
+    for (let visit = 0; visit < 2; visit++) {
+      expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+      expect(binding(f)).toMatchObject({ code: null, reason: null }); expect(started()).toBe(1); expect(script(f)).toBe(rootScript);
+    }
+  });
+}
+
 test("a root pin that changes during a failing approval is approved on the next attempt", async () => {
   const { f, files, options, started } = await changedWhileRunning();
   files[".bun-version"] = "1.4.1"; options.operationPhaseFailed = true;

@@ -493,6 +493,10 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     /** The recorded operation answers the recorded request; an older release's operation answers none. */
     const requested = () => saved.setup.operationId !== undefined && saved.setup.approval?.operationId === saved.setup.operationId ? saved.setup.approval : null;
     const obsoleteOperation = () => { const request = requested(); return request !== null && request.scriptHash !== scriptHash; };
+    /** The approval of another script still runs on this configuration. One
+     * that a published row postponed has ended and is not waited for. */
+    const runningForAnother = (config: EnvironmentConfiguration) => approving() && saved.state !== "ready" && saved.setup.configId === config.id
+      && obsoleteOperation() && !requested()!.succeeded;
     // The retry count and the deadline are one window, and it belongs to the
     // row. Publication closes it, so only a row that leaves `ready` opens a
     // new one here. No draft, script or readiness change may move it; only the
@@ -610,7 +614,10 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
         }
         return null;
       }
-      if (!config.ready) return null;
+      // The declarations went back to the script in place while the approval of
+      // another one runs. It is still settled first: publishing here would drop
+      // its receipt, and the same change made again would start it twice.
+      if (!config.ready || runningForAnother(config)) return null;
       if (proven(config)) return ready(config);
       // The receipt belongs to one configuration; another one cannot take it over.
       if (saved.setup.configId && saved.setup.configId !== config.id) return null;

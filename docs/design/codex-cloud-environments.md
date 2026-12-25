@@ -110,7 +110,10 @@ ends (a failed setup, an operation that cannot be found, a missing GitHub
 connection, the end of its window), its receipt is dropped at once and nothing is
 remembered against the new script. The ready version is published if it carries
 the current root setup, its reason names the steps that wait for their approval,
-and the next preparation starts one approval for the new script. The receipt of a
+and the next preparation starts one approval for the new script. The same holds
+when the declarations go back to the script already in place: the environment stays
+pending until the running approval ends, so making the change again finds that
+approval and starts no second one. The receipt of a
 completed approval never serves a later one either, also when a renewed sign-in or
 a failed read has withdrawn the version it made.
 
