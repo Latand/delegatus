@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +19,8 @@ import { FORGE_APP_REPOSITORIES_FILE } from "@/lib/git/agentForgeCredentials";
 import { FORGE_PUSH_BASE } from "../../../bin/forge-app-token.mjs";
 
 const NOW = "2026-10-20T10:00:00.000Z";
+
+afterAll(async () => { await (await import("@/lib/links/taskPageWorker")).shutdownTaskPageWorker(); });
 
 async function nativeGitBinary(searchPath = process.env.PATH ?? "") {
   for (const directory of searchPath.split(path.delimiter).filter(Boolean)) {
@@ -268,11 +270,11 @@ test.each(["approved stage", "approved stage with expired outer deadline", "merg
     let mainTip = scenario === "merged tree" || scenario === "bootstrapped merged tree" ? target : f.head;
     if (scenario === "bootstrapped merged tree") {
       // Model an old cut retaining incompatible tools, with compatible tools
-      // available on current main. Bootstrap must replace both actual copies.
+      // available on current main. Bootstrap must replace all three tools.
       const env = { ...f.source, GIT_INDEX_FILE: path.join(f.root, "tool-index") };
       const objectGit = async (...args: string[]) => { const result = await f.run(f.lane, args, env); expect(result.code, result.stderr).toBe(0); return result.stdout.trim(); };
       await objectGit("read-tree", target);
-      const tools = ["scripts/release-verify.ts", "scripts/local-gate.ts"];
+      const tools = ["scripts/capture-readme-media.ts", "scripts/release-verify.ts", "scripts/local-gate.ts"];
       for (const file of tools) {
         const blob = await objectGit("hash-object", "-w", path.join(f.lane, file));
         await objectGit("update-index", "--add", "--cacheinfo", "100644", blob, file);
@@ -534,7 +536,18 @@ test.each(["deployer", "builder", "read-only"])("the production spawn adapter bi
     return { path: null } as never;
   });
   setAgentRegistryForTests(registry);
+  const codex = process.env.LLV_CODEX_BINARY;
   try {
+    // The isolated account has no configured MCP servers. Keep an explicitly
+    // supplied CLI for native checks and model only discovery on bare runners.
+    if (codex === undefined) {
+      const binary = path.join(f.root, "codex");
+      await fs.writeFile(binary, `#!${process.execPath}
+if (process.argv.slice(-3).join(" ") !== "mcp list --json") process.exit(64);
+console.log("[]");
+`, { mode: 0o700 });
+      process.env.LLV_CODEX_BINARY = binary;
+    }
     await f.tag();
     savePipelines([f.pipeline]);
     await defaultPipelinePorts().spawnAgent({
@@ -547,6 +560,7 @@ test.each(["deployer", "builder", "read-only"])("the production spawn adapter bi
     if (kind === "deployer") expect((await f.run(f.remote, ["rev-parse", "refs/tags/v1.2.3^{}"])).stdout.trim()).toBe(f.head);
     else expect((await f.run(f.remote, ["show-ref", "--tags"])).stdout).toBe("");
   } finally {
+    if (codex === undefined) delete process.env.LLV_CODEX_BINARY;
     resolve.mockRestore(); client.mockRestore(); spawn.mockRestore(); setAgentRegistryForTests(null); registry.close();
     savePipelines([]);
     if (receipt) await fs.rm(receipt, { recursive: true, force: true });
