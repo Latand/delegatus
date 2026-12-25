@@ -629,6 +629,8 @@ const META_FIELDS = [
 
 export type RowCollection = (typeof ROW_COLLECTIONS)[number];
 const ROW_COLLECTION_KEYS: ReadonlySet<string> = new Set(ROW_COLLECTIONS);
+/** Normalized rows one collection of the file scan view keeps at once. */
+const SCAN_VIEW_ROW_CACHE = 1024;
 /** The rows whose MCP grant lists a complete load decides from other rows. */
 const READER_GRANT_COLLECTIONS: ReadonlySet<RowCollection> = new Set(["entries", "receipts", "conversations"]);
 type LookupValue = string | readonly string[];
@@ -3014,6 +3016,161 @@ export class SqliteAgentRegistryStore {
     this.finishSliceReplay();
     if (this.preparedReader && !this.writerHeld) return this.preparedReader.readOnlySnapshot();
     return measureRegistryRead("registry.snapshot", () => this.readOnlySnapshotMeasured(), true);
+  }
+
+  private scanViewCache: { stamp: string; snapshot: SqliteRegistrySnapshot } | null = null;
+
+  /** A read-only view for a process that reads a few rows and some
+      projections of the registry once, and then exits: the file scan worker.
+      The complete snapshot materializes every hot row of every collection; on
+      a registry with retained delivery history that was 304 MB of row JSON,
+      and the worker passed its 3 GiB cap before the scan began, so no
+      generation finished (15.12). Here a row is read and normalized when it is
+      asked for, a projection streams one stored row at a time, enumeration
+      reads keys only, and at most `SCAN_VIEW_ROW_CACHE` normalized rows per
+      collection stay in memory. Rows are read from the database as it is
+      when they are asked for, so two reads of one view can straddle a peer
+      commit; the view is replaced when this connection sees one. */
+  scanViewSnapshot(): SqliteRegistrySnapshot {
+    const stamp = this.storeStamp();
+    if (this.scanViewCache?.stamp === stamp) return this.scanViewCache.snapshot;
+    const shellInput: Record<string, unknown> = { version: 2, entries: {}, receipts: {} };
+    for (const field of META_FIELDS) {
+      const value = this.meta(field);
+      if (value !== null) shellInput[field] = parseSqliteJson(value, this.db);
+    }
+    const shell = this.normalizePartial(shellInput) as unknown as Record<string, unknown>;
+    const view: Record<string, unknown> = {};
+    for (const key of Object.keys(shell)) {
+      if (!ROW_COLLECTION_KEYS.has(key)) view[key] = deepFreeze(shell[key]);
+    }
+    for (const collection of ROW_COLLECTIONS) view[collection] = this.scanViewCollection(collection);
+    const file = Object.freeze(view) as unknown as RegistryFile;
+    projectionReaders.set(file, (collection, projector) => this.scanViewProjection(collection, projector));
+    keyedReaders.set(file, (collection, field, value) => {
+      const values = typeof value === "string" ? [value] : value;
+      return values.length ? this.matchingRowKeys(collection, field, values) : [];
+    });
+    pageReaders.set(file, (collection, after, limit, filter) => this.rowKeyPage(collection, after, limit, filter));
+    if (this.changesReady) {
+      pathReaders.set(file, path => this.db.query<{ conversation_id: string }, [string]>(conversationPathSql(this.recordsSource))
+        .all(path).map(row => row.conversation_id));
+      if (this.generationIdentitiesReady) entryKeyReaders.set(file, entryKey => this.db.query<{ conversation_id: string }, [string]>(
+        conversationEntryKeySql(this.recordsSource)).all(entryKey).map(row => row.conversation_id));
+    }
+    const snapshot = { file, revision: Number(this.meta("revision") ?? 0) };
+    this.scanViewCache = { stamp, snapshot };
+    return snapshot;
+  }
+
+  /** One stored row as the view's reader sees it, or undefined. */
+  private scanViewRow(collection: RowCollection, key: string): unknown {
+    if (collection === "deliveryOperationOwners") {
+      // An owner can be synthesized from its held delivery and normalizes
+      // against it; a lazy view cannot say which owners exist without
+      // reading every delivery. The scan never asks.
+      throw new Error("the file scan registry view does not read delivery operation owners");
+    }
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    try {
+      const stored = this.db.query<{ value_json: string }, [string, string]>(
+        `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get(collection, key);
+      this.onRowPayloadRead?.(collection, stored ? 1 : 0);
+      const row = stored ? this.normalizeScanViewRow(collection, key, parseSqliteJson(stored.value_json, this.db)) : undefined;
+      if (ownsTransaction) this.db.exec("COMMIT");
+      return row;
+    } catch (error) {
+      if (ownsTransaction) { try { this.db.exec("ROLLBACK"); } catch { /* already closed */ } }
+      throw error;
+    }
+  }
+
+  /** Normalizes one stored row alone, as the hot loader's batches do: a
+      receipt carries the aliases and conversations its conversation id
+      reaches, and a row claiming more than the baseline MCP grant is decided
+      over its own attestors. */
+  private normalizeScanViewRow(collection: RowCollection, key: string, raw: unknown): unknown {
+    const input: Record<string, unknown> = { version: 2, entries: {}, receipts: {}, [collection]: { [key]: raw } };
+    if (collection === "receipts") {
+      const read = (kind: RowCollection, id: string) => {
+        const stored = this.db.query<{ value_json: string }, [string, string]>(
+          `SELECT value_json FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get(kind, id);
+        return stored ? parseSqliteJson(stored.value_json, this.db) : undefined;
+      };
+      const aliases: Record<string, unknown> = {};
+      const conversations: Record<string, unknown> = {};
+      let current = (raw as { conversationId?: unknown } | null)?.conversationId;
+      const seen = new Set<string>();
+      while (typeof current === "string" && !seen.has(current)) {
+        seen.add(current);
+        const conversation = read("conversations", current);
+        if (conversation !== undefined) conversations[current] = conversation;
+        const next = read("conversationAliases", current);
+        if (next === undefined) break;
+        aliases[current] = next;
+        current = next;
+      }
+      input.conversationAliases = aliases;
+      input.conversations = conversations;
+    }
+    let row = (this.normalizePartial(input)[collection] as Record<string, unknown>)[key];
+    if (row !== undefined && READER_GRANT_COLLECTIONS.has(collection) && rowClaimsBeyondBaselineGrant(row)) {
+      row = this.decideStoredRow(collection, key, row);
+    }
+    return row === undefined ? undefined : deepFreeze(row);
+  }
+
+  private scanViewCollection(collection: RowCollection): Record<string, unknown> {
+    const cache = new Map<string, unknown>();
+    const load = (key: string) => {
+      if (cache.has(key)) return cache.get(key);
+      const row = this.scanViewRow(collection, key);
+      if (cache.size >= SCAN_VIEW_ROW_CACHE) cache.clear();
+      cache.set(key, row);
+      return row;
+    };
+    const exists = (key: string) => {
+      if (cache.has(key)) return cache.get(key) !== undefined;
+      if (collection === "deliveryOperationOwners") this.scanViewRow(collection, key);
+      return this.db.query(`SELECT 1 FROM ${this.recordsSource} WHERE collection=? AND row_key=?`).get(collection, key) !== null;
+    };
+    const refuse = () => { throw new TypeError(`the file scan registry view of ${collection} is read-only`); };
+    return new Proxy({}, {
+      get: (_target, property) => typeof property === "string" ? load(property) : undefined,
+      has: (_target, property) => typeof property === "string" && exists(property),
+      ownKeys: () => {
+        if (collection === "deliveryOperationOwners") this.scanViewRow(collection, "");
+        return this.db.query<{ row_key: string }, [string]>(
+          `SELECT row_key FROM ${this.recordsSource} WHERE collection=? ORDER BY row_order`).all(collection).map(row => row.row_key);
+      },
+      getOwnPropertyDescriptor: (_target, property) => typeof property === "string" && exists(property)
+        ? { configurable: true, enumerable: true, get: () => load(property) }
+        : undefined,
+      set: refuse, defineProperty: refuse, deleteProperty: refuse, setPrototypeOf: refuse, preventExtensions: refuse,
+    });
+  }
+
+  /** Every stored row of one collection, projected one row at a time. */
+  private scanViewProjection(collection: RowCollection, projector: RegistryRowProjector<RowCollection, unknown>): Array<[string, unknown]> {
+    if (collection === "deliveryOperationOwners") throw new Error("operation owners normalize against their deliveries; project them from the rows");
+    const ownsTransaction = !this.db.inTransaction;
+    if (ownsTransaction) beginRegistryTransaction(this.db);
+    const statement = this.db.prepare<{ row_key: string; value_json: string }, [string]>(
+      `SELECT row_key,value_json FROM ${this.recordsSource} WHERE collection=? ORDER BY row_order`);
+    try {
+      const projected: Array<[string, unknown]> = [];
+      for (const stored of statement.iterate(collection)) {
+        this.onRowPayloadRead?.(collection, 1);
+        const row = this.normalizeScanViewRow(collection, stored.row_key, parseSqliteJson(stored.value_json, this.db));
+        if (row !== undefined) projected.push([stored.row_key, deepFreeze(projector.project(row as never))]);
+      }
+      if (ownsTransaction) this.db.exec("COMMIT");
+      return projected;
+    } catch (error) {
+      if (ownsTransaction) { try { this.db.exec("ROLLBACK"); } catch { /* already closed */ } }
+      throw error;
+    } finally { statement.finalize(); }
   }
 
   /** Equal stamps mean that nothing was committed between the two reads, so a
