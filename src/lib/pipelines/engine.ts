@@ -7936,7 +7936,9 @@ async function settlePublicationRepairWithCustody(
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
   // A separate publication can satisfy this repair while the producer is
   // winding down. Never infer that from the cached published SHA alone.
-  if (!repair.outcome && !repair.committedSha && evidence?.confirmedIdle && evidence.active === false
+  // A command can outlive its producer. Check the ledger after verifying
+  // the checkout even when the host has exited since the previous tick.
+  if (!repair.outcome && !repair.committedSha && evidence?.active === false && (evidence.confirmedIdle || evidence.dead)
     && repair.sha === pipeline.lastPassedCommit
     && !repair.rollback && !repair.commitStartedHead && !repair.retainedHead && !declined
     && runningPassWithPublishedHead(pipeline)) {
@@ -7955,7 +7957,7 @@ async function settlePublicationRepairWithCustody(
         }
         return false;
       }
-      const ended = latest.active === false && latest.confirmedIdle;
+      const ended = latest.active === false && (latest.confirmedIdle || producerGone(latest));
       if (ended && latest.conversationId && latest.conversationId === worker?.attempt.conversationId
         && latest.repairIdentity === publicationRepairIdentity(pipeline, attempt)
         && latest.delivery?.state !== "in-flight" && latest.delivery?.state !== "unavailable"
@@ -7966,6 +7968,8 @@ async function settlePublicationRepairWithCustody(
         if (pipeline.stateDetail === PUBLICATION_REPAIR_DETAIL) pipeline.stateDetail = null;
         return true;
       }
+      // Never use the earlier absence proof after a failed recheck.
+      if (deadProducer) return false;
     }
   }
   // Uncommitted output of a dead producer has to be read by a review stage.
@@ -10004,6 +10008,9 @@ async function continueRestoredClaudeStage(
     try { return await ports.conversationOperatorStopped(conversationId, since, ignored); }
     catch { return true; }
   };
+  // The queue repeats admission inside its delivery lock. Persist a newly
+  // observed wait only once control returns to this tick.
+  let lateWork: { evidence: StageTurnEvidence; tasks: RunningBackgroundTask[] } | undefined;
   const continuationAllowed = async () => {
     if (!current() || await operatorStopped()) return false;
     const latest = await read();
@@ -10017,6 +10024,11 @@ async function continueRestoredClaudeStage(
     if (latestFinal && "verdict" in latestFinal) return false;
     const latestProvider = latest.turn === "terminal" && latest.terminalProviderMessage;
     if (latestProvider && classifyProviderCondition("claude", latestProvider.errorClass, latestProvider.text).kind !== "turn_cut") return false;
+    const { awaited } = await stageBackgroundWork(attempt, latest.backgroundTasks, ports);
+    if (awaited.length) {
+      if (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true) lateWork = { evidence: latest, tasks: awaited };
+      return false;
+    }
     const latestInterrupted = await ports.conversationTurnInterrupted?.(conversationId);
     if (!current()) return false;
     const latestActive = await ports.conversationAgentActive(conversationId);
@@ -10035,20 +10047,25 @@ async function continueRestoredClaudeStage(
       && !stageAccountBlocked(pipeline, attempt, ports);
   };
   let refusal = "continuation was refused";
+  let accepted = false;
   try {
-    if (!await continuationAllowed()) return true;
-    const accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
-      clientMessageId: recovery.clientMessageId, text: restoreContinuationText(pipeline, attempt, recovery), policy: "queue", continuationAllowed,
-      onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
-      ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
-    if (!current()) return true;
-    if (accepted) recovery.acceptedAt = ports.now();
-    pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
-      : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
+    if (await continuationAllowed()) {
+      accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
+        clientMessageId: recovery.clientMessageId, text: restoreContinuationText(pipeline, attempt, recovery), policy: "queue", continuationAllowed,
+        onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
+        ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
+    } else if (!lateWork) return true;
   } catch (error) {
-    if (!current()) return true;
-    pipeline.stateDetail = `Claude restart continuation is pending: ${redactBounded(String(error), 300)}`;
+    refusal = String(error);
   }
+  if (!current()) return true;
+  if (lateWork) {
+    await holdForBackgroundTasks(pipeline, attempt, lateWork.evidence, ports, persist, lateWork.tasks);
+    return true;
+  }
+  if (accepted) recovery.acceptedAt = ports.now();
+  pipeline.stateDetail = accepted ? `continuing Claude stage ${stage.id} after a restart (${recovery.count} of ${RESTORE_CONTINUATION_LIMIT})`
+    : `Claude restart continuation is pending: ${redactBounded(refusal, 300)}`;
   await persist();
   return true;
 }

@@ -10,7 +10,7 @@ import { createTask } from "@/lib/tasks/commands";
 import { loadTasksByIds, mutateTasksFile } from "@/lib/tasks/store";
 import { pipelineDeliveryLookup } from "@/lib/pipelines/store";
 import { indexMergeSuccessors, mergeSuccessor } from "@/lib/pipelines/mergeSuccessor";
-import { isReleasePublishStage } from "@/lib/pipelines/releaseTagPolicy";
+import { isReleasePublishStage } from "@/lib/pipelines/releasePublishStage";
 import { createPipelineFromRequest } from "@/lib/pipelines/engine";
 import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { statePath } from "@/lib/configDir";

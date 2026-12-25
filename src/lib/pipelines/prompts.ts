@@ -4,7 +4,7 @@ import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defau
 import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryState";
 import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage, PipelineStageAttempt } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
-import { isReleasePublishStage } from "./releaseTagPolicy";
+import { isReleasePublishStage } from "./releasePublishStage";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
 
 export function isMergerBatchStage(stage: PipelineStage, role: EffectivePipelineRole = stage.effectiveRole): boolean {

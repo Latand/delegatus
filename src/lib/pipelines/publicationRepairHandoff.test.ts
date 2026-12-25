@@ -1051,7 +1051,8 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
     } finally { f.close(); }
   });
 
-test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read", "partial", "expired partial"] as const)(
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable", "expired read", "partial", "expired partial",
+  "idle then gone", "gone partial", "expired gone partial", "gone running"] as const)(
   "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
     const f = await fixture();
     try {
@@ -1072,34 +1073,37 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
       expect(receipt).toMatchObject({ remote: "published", sha });
       if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
       let reads = 0;
-      ports.conversationTurnInterrupted = async () => "idle";
-      const partial = mode === "partial" || mode === "expired partial";
+      let gone = mode.includes("gone") && mode !== "idle then gone";
+      ports.conversationTurnInterrupted = async () => gone ? "dead" : "idle";
+      const partial = mode.endsWith("partial") || mode === "idle then gone";
       const unreadable = partial || mode === "unreadable" || mode === "expired read";
       if (mode.startsWith("expired")) f.h.advanceWallClock(21 * 60_000);
       let transcriptReads = 0;
+      let cleared = false;
       ports.durableTurnEvidence = async () => {
-        if (unreadable && ++transcriptReads === 2) {
+        if (!cleared && unreadable && (++transcriptReads === 2 || gone)) {
           if (partial) return { turn: "terminal", message: null };
           throw new Error("transcript busy");
         }
-        return { turn: "terminal", message: null, backgroundTasks: transcriptReads === 1
+        return { turn: "terminal", message: null, backgroundTasks: !cleared && (transcriptReads === 1 || mode === "gone running")
           ? [{ id: "repair-command", kind: "command", startedAt: Date.parse(ports.now()), expiresAt: null }] : [] };
       };
-      if (unreadable) {
-        ports.conversationHostProcess = async () => ({ state: "alive", pid: process.pid });
+      if (unreadable || mode === "gone running") {
+        ports.conversationHostProcess = async () => gone ? { state: "gone", pid: null } : { state: "alive", pid: process.pid };
+        ports.conversationBackgroundCommands = () => new Map([["repair-command", process.pid]]);
         ports.stageRepairDelivery = async () => ({ state: "delivered", safeToReplace: false, operationId: "repair" });
       }
       if (mode === "in-flight") ports.stageRepairDelivery = async () =>
         ({ state: "in-flight", safeToReplace: false, operationId: "pending" });
       ports.publicationRepairProducerState = async () => {
         if (mode === "revived") return reads++ ? "active" : "idle";
-        if (mode === "queued" || mode === "dirty" || mode === "in-flight" || unreadable) return "idle";
-        return mode;
+        if (mode === "active" || mode === "blocked" || mode === "unknown") return mode;
+        return gone ? "gone" : "idle";
       };
       ports.conversationDeliveryOutstanding = () => mode === "queued";
       await tickPipelines([], ports);
       const updated = current();
-      if (unreadable) {
+      if (unreadable || mode === "gone running") {
         expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
         if (mode.startsWith("expired")) {
           expect(updated.state).toBe("needs_decision");
@@ -1107,6 +1111,19 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
           return;
         }
         expect(updated.cursor?.stageId).toBe("build");
+        if (mode === "idle then gone") {
+          gone = true;
+          f.h.advanceWallClock(19 * 60_000);
+          await tickPipelines([], ports);
+          expect(current().cursor?.stageId).toBe("build");
+          expect(current().runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
+          f.h.advanceWallClock(60_000);
+          await tickPipelines([], ports);
+          expect(current().state).toBe("needs_decision");
+          expect(current().stateDetail).toContain("background ledger is unavailable");
+          return;
+        }
+        cleared = true;
         await tickPipelines([], ports);
         expect(current().cursor?.stageId).toBe("review");
         return;

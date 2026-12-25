@@ -1385,7 +1385,20 @@ test.each(["grace", "refused"] as const)("a quiet restart survivor schedules the
 
 test.each([[true, false, true], [false, false, true], [true, true, true], [false, true, true],
   [false, false, false], [false, true, false]])(
-  "ordinary background work across restart (queued %s, finishes %s, end turn %s)", async (queued, finishes, ended) => {
+  "ordinary background work across restart (queued %s, finishes %s, end turn %s)", async (queued, finishes, ended) =>
+    checkBackgroundWait(queued ? "queued" : "initial", finishes, ended));
+
+for (const ended of [false, true]) {
+  for (const finishes of [false, true]) {
+    test(`late background command at queue admission (end turn ${ended}, finishes ${finishes})`, async () =>
+      checkBackgroundWait("admission", finishes, ended));
+  }
+}
+
+test("late background command at continuation preflight", async () => checkBackgroundWait("preflight", true, false));
+
+async function checkBackgroundWait(timing: "initial" | "queued" | "preflight" | "admission", finishes: boolean, ended: boolean) {
+  const queued = timing === "queued";
   const r = await restoredStage();
   try {
     if (queued) {
@@ -1394,17 +1407,39 @@ test.each([[true, false, true], [false, false, true], [true, true, true], [false
     }
     r.ports.conversationHostProcess = async () => ({ state: "alive", pid: r.f.hostPid });
     const timestamp = new Date(Date.parse(r.cutAt) - 1000).toISOString();
-    r.records.splice(2, r.records.length,
-      { type: "user", timestamp, toolUseResult: { backgroundTaskId: "background-command" },
-        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "background-command", content: "Command running in background" }] } },
-      { type: "assistant", timestamp, message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
+    r.records.splice(2);
+    const startCommand = () => {
+      r.records.push({ type: "user", timestamp, toolUseResult: { backgroundTaskId: "background-command" },
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "background-command", content: "Command running in background" }] } });
+      if (ended) r.records.push({ type: "assistant", timestamp, message: { role: "assistant", model: "claude-test", stop_reason: "end_turn",
         content: [{ type: "text", text: "Waiting for results." }] } });
-    if (!ended) r.records.pop();
-    r.write();
+      r.write();
+    };
+    let admissions = 0;
+    if (timing === "preflight") {
+      r.write();
+      let reads = 0;
+      r.ports.durableTurnEvidence = async (...args) => {
+        if (++reads === 2) startCommand();
+        return durableStageTurnEvidence(...args);
+      };
+      const deliver = r.ports.resumeSeveredTurn!;
+      r.ports.resumeSeveredTurn = async input => { admissions++; return deliver(input); };
+    } else if (timing === "admission") {
+      r.write();
+      const deliver = r.ports.resumeSeveredTurn!;
+      r.ports.resumeSeveredTurn = async input => {
+        r.ports.resumeSeveredTurn = deliver;
+        startCommand();
+        return deliver(input);
+      };
+    } else startCommand();
     await tickPipelines([], r.ports);
     const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
     const key = attempt.restoreContinuation!.clientMessageId;
     const until = new Date(Date.parse(r.cutAt) + 3600000).toISOString();
+    expect(r.sends).toHaveLength(queued ? 1 : 0);
+    if (timing === "preflight") expect(admissions).toBe(0);
     expect(attempt.backgroundWait?.until).toBe(until);
     r.advance(3 * WAIT);
     expect((await tickFromFreshController(r, r.cutAt, false, queued)).result).toMatchObject({
@@ -1425,4 +1460,4 @@ test.each([[true, false, true], [false, false, true], [true, true, true], [false
     expect((await tickFromFreshController(r, r.cutAt, false, queued)).result.state).toBe("needs_decision");
     expect(r.sends).toHaveLength(queued ? 1 : 0);
   } finally { await r.f.end(); }
-});
+}

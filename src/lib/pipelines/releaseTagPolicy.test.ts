@@ -174,6 +174,11 @@ async function fixture(standalone = false) {
   return { verify, root, lane, remote, source, nativeGit, pipeline, stage, reviewedAttempt, acceptFix, ancestor, head, bind, git, run, tag, push, close, environment: () => env };
 }
 
+test("pipeline prompts bundle for the browser without the server release store", async () => {
+  const bundle = await Bun.build({ entrypoints: [path.join(import.meta.dir, "prompts.ts")], target: "browser" });
+  expect(bundle.success).toBe(true);
+});
+
 test("tag admission requires controller capture verification of the same head", async () => {
   const f = await fixture(true);
   try {
