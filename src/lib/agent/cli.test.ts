@@ -109,6 +109,12 @@ test("a granted terminal launch names its account's reviewer whenever it may ask
   const sessionId = randomUUID();
   const project = path.join(SANDBOX, "reviewer-project");
   fs.mkdirSync(path.join(project, ".codex"), { recursive: true });
+  const binary = path.join(SANDBOX, "codex-reviewer-stub");
+  fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]'\n");
+  fs.chmodSync(binary, 0o755);
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  try {
   for (const [name, account, other] of [["reviewer-none", null, "auto_review"], ["reviewer-user", "user", "auto_review"], ["reviewer-auto", "auto_review", "user"]] as const) {
     const home = path.join(SANDBOX, name);
     fs.mkdirSync(home, { recursive: true });
@@ -130,6 +136,10 @@ test("a granted terminal launch names its account's reviewer whenever it may ask
       expect(reviewers(resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: false, permissionMode })))
         .toEqual(['approvals_reviewer="user"']);
     }
+  }
+  } finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
   }
 });
 
