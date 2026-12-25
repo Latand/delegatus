@@ -11658,6 +11658,18 @@ function heldForCpuPressure(pipeline: Pipeline): boolean {
   return CPU_PRESSURE_DETAIL_PREFIXES.some((prefix) => pipeline.stateDetail?.startsWith(prefix));
 }
 
+function switchAccountAvailability(pipeline: Pipeline, attempt: PipelineStageAttempt, engine: FlowEngine,
+  model: string, serviceTier: string | null, ports: PipelinePorts) {
+  const tierAccounts = engine === "codex" && serviceTier ? listCodexAccounts() : [];
+  const offers = engine === "codex" && serviceTier ? tierOffers(tierAccounts, model, serviceTier) : null;
+  // A pool offering the tier does not prove the preferred account offers it.
+  const unavailableIds = [
+    ...usageLimitsOn(attempt, engine).filter(item => !providerAccountRecovered(pipeline, { ...attempt, effectiveRole: { ...attempt.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
+    ...(offers?.lacking ?? []),
+  ];
+  return { tierAccounts, offers, unavailableIds };
+}
+
 /** Runtime controls and handoff setup run without the shared collection lease.
  * A kernel lock owns one switch executor; each dispatch and checkpoint checks
  * the live attempt and control fence, so pause/close can withdraw its permit. */
@@ -11820,7 +11832,22 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
         }
         continue;
       }
-      const dispatchCheckpoint = async (account = record.rollback ? record.from : record.to) => {
+      const refreshHandoff = () => {
+        if (record.mode !== "handoff" || record.rollback || record.launch?.launchId) return;
+        const { engine, model, serviceTier } = record.to;
+        const requestedId = stage.account ?? null;
+        if (!model) throw new Error("runtime switch requires a target model");
+        const { offers, unavailableIds } = switchAccountAvailability(pipeline, attempt, engine, model, serviceTier, ports);
+        const selection = ports.resolveProjectSpawn?.(engine, { project: pipeline.project, model, requestedId, unavailableIds });
+        const id = selection ? selection.kind === "available" ? selection.account.accountId : null : requestedId ?? record.to.accountId;
+        if (!id || requestedId && id !== requestedId || unavailableIds.includes(id) || offers && !offers.offering.includes(id))
+          throw new Error("no allowed target account is available");
+        record.to.accountId = id;
+        record.to.accountPinned = !!requestedId;
+        if (isFallbackAccount(ports, pipeline.project, engine, id)) record.to.accountFallback = true;
+        else delete record.to.accountFallback;
+      };
+      const dispatchCheckpoint = async (account = record.rollback ? record.from : record.to, dispatch = false) => {
         assertProactivePipelineExecution(findPipelineRecord(pipeline.id) ?? pipeline);
         const ignored = record.mode === "handoff" ? [switchOperationKey(record, "stop"), switchOperationKey(record, "stop-launch")] : [];
         for (const conversationId of new Set([record.from.conversationId, attempt.conversationId].filter((id): id is string => !!id))) {
@@ -11837,6 +11864,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           parkRuntimeSwitch(pipeline, attempt, record, reason, ports.now());
           await checkpoint(); throw new RuntimeSwitchSuperseded();
         }
+        if (account === record.to && (dispatch || pool && !pool.includes(account.accountId!))) refreshHandoff();
         if (pool && (!account.accountId || !pool.includes(account.accountId))) {
           const subject = record.rollback || account === record.from ? "source account" : "target account";
           let reason = `runtime switch ${subject} is no longer allowed; stage continuation is fenced`;
@@ -11856,9 +11884,13 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
       };
       const outside: PipelinePorts = { ...ports,
         exec: async (...args) => { await dispatchCheckpoint(); return await ports.exec(...args); },
-        stopStageAgent: async (...args) => { await dispatchCheckpoint(); return await ports.stopStageAgent(...args); },
+        stopStageAgent: async (...args) => { await dispatchCheckpoint(undefined, true); return await ports.stopStageAgent(...args); },
         spawnAgent: async (input, onReserved, preparePrompt, admissionPhase) => {
-          await dispatchCheckpoint();
+          await dispatchCheckpoint(undefined, true);
+          if (!record.launch?.launchId) {
+            input.requestedAccountId = record.to.accountId;
+            input.accountChosenAutomatically = !record.to.accountPinned;
+          }
           return await ports.spawnAgent(input, async reservation => { await onReserved?.(reservation); await dispatchCheckpoint(); }, preparePrompt, admissionPhase);
         },
         ...(ports.recoverStagedLaunch ? { recoverStagedLaunch: async (launchId: string, eligible: () => boolean) => {
@@ -11941,6 +11973,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           record.phase = "superseded"; record.settledAt = ports.now(); record.outcome = "stage reported before the cut";
           await checkpoint(); continue;
         }
+        refreshHandoff();
       }
       await withPrivacyWorkerOwner(pipeline.id, stage.id, attempt.n, () => driveRuntimeSwitch(pipeline, stage, attempt, outside, checkpoint, async role => {
         const bound = attemptStage(stage, attempt);
@@ -22711,13 +22744,7 @@ async function applyPipelinePatch(
         if (!model || !effort) return { error: "apply now requires a resolved model and effort; select them explicitly", status: 400 };
         const preferredId = generation?.accountId ?? null;
         const serviceTier = turboTierOnly && req.serviceTier === null ? null : target.effectiveRole.serviceTier ?? null;
-        const tierAccounts = engine === "codex" && serviceTier ? listCodexAccounts() : [];
-        const offers = engine === "codex" && serviceTier ? tierOffers(tierAccounts, model, serviceTier) : null;
-        // A pool offering the tier does not prove the preferred account offers it.
-        const unavailableIds = [
-          ...usageLimitsOn(live, engine).filter(item => !providerAccountRecovered(pipeline, { ...live, effectiveRole: { ...live.effectiveRole, engine, model } }, item.accountId, item.limitedAt ?? null, item.resetsAt, ports)).map(item => item.accountId),
-          ...(offers?.lacking ?? []),
-        ];
+        const { tierAccounts, offers, unavailableIds } = switchAccountAvailability(pipeline, live, engine, model, serviceTier, ports);
         let migrationTarget: AccountContext | undefined;
         let accountId = turboTierOnly && req.applyNowCut === "none"
           ? preferredId

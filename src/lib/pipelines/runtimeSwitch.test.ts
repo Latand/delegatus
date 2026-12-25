@@ -3423,3 +3423,32 @@ test.each(["current", "older", "open"] as const)("empty Codex turn at a tier bou
   expect(attempt.verdictRequest?.messageTs).toBe(mode === "current" ? start + completed : undefined);
   expect(h.continuations).toHaveLength(mode === "current" ? 1 : 0);
 });
+
+test.each(["before cut", "during stop", "pin"])("pending handoff refreshes the account (%s)", async edit => {
+  const h = switchHarness();
+  const lane = await runningStage(h);
+  let primary = "exhausted";
+  h.ports.allowedAccountIds = (_, engine) => engine === "codex" ? [primary, "fallback"] : ["default"];
+  h.ports.fallbackAccountIds = () => ["fallback"];
+  h.ports.resolveProjectSpawn = (_, request) => ({ kind: "available",
+    account: switchAccount("codex", request.requestedId ?? (primary === "exhausted" ? "fallback" : primary)) });
+  const result = await patchPipeline(lane.id, { action: "override-stage", stageId: "plan", engine: "codex",
+    model: "gpt-6.1-sol", effort: "high", account: null, applyNow: true }, h.ports, { kind: "operator" });
+  expect(result.runtimeSwitch?.to).toMatchObject({ accountId: "fallback", accountFallback: true });
+  if (edit === "during stop") {
+    h.ports.stopStageAgent = async () => {
+      primary = "replacement";
+      return { outcome: "not-running" };
+    };
+  } else {
+    primary = "replacement";
+    if (edit === "pin") expect((await patchPipeline(lane.id, { action: "override-stage", stageId: "plan",
+      account: primary }, h.ports, { kind: "operator" })).error).toBeUndefined();
+  }
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  expect(h.spawnInputs[1]?.requestedAccountId).toBe(primary);
+  const record = loadPipelines()[0]!.runs[0]!.attempts[0]!.runtimeSwitches![0]!;
+  expect(record).toMatchObject({ phase: "committed", to: { accountId: primary, accountPinned: edit === "pin" } });
+  expect(record.to.accountFallback).toBeUndefined();
+});
