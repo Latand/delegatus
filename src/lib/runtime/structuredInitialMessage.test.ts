@@ -13,15 +13,20 @@ test.each(["failed", "uncertain", "rejected", "delivered"])("initial message dis
   expect(result instanceof StructuredInitialMessageTimeoutError).toBe(ambiguous);
 });
 
-test.each(["uncertain", "failed"])("an earlier executor can confirm late (%s)", async status => {
+test.each(["uncertain", "failed", "settlement"])("an earlier executor can confirm late (%s)", async variant => {
+  const { SEND_UNVERIFIED_REASON } = await import("./sendSettlement");
+  const status = variant === "settlement" ? "failed" : variant;
   const { DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } = await import("./unverifiedDeliveryReasons");
   const ids: string[] = [];
   let now = 0;
   await waitForStructuredInitialMessage({
     operationStatus: async (id: string) => {
       ids.push(id);
-      return { receipt: ids.length === 1 ? { status, reason: DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } : { status: "delivered" } };
+      if (ids.length === 2) throw new Error("status read unavailable");
+      if (ids.length === 3) return null;
+      return { receipt: ids.length === 1 ? { status,
+        reason: variant === "settlement" ? SEND_UNVERIFIED_REASON : DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } : { status: "delivered" } };
     },
   } as unknown as Parameters<typeof waitForStructuredInitialMessage>[0], "initial", { now: () => now, sleep: async ms => { now += ms; } });
-  expect(ids).toEqual(["initial", "initial"]);
+  expect(ids).toEqual(["initial", "initial", "initial", "initial"]);
 });

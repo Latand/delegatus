@@ -1,4 +1,4 @@
-import { DELIVERY_UNVERIFIED_AFTER_ACTUATION, DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "./unverifiedDeliveryReasons";
+import { unverifiedSendReason } from "./sendSettlement";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
@@ -659,8 +659,7 @@ async function markInitialMessageTimeout(registry: AgentRegistry, launchId: stri
 
 // A failed journal write can carry the same uncertainty as a lost reply.
 function unverifiedInitialDelivery(status?: string, reason?: string | null): boolean {
-  return status === "uncertain" || !!reason && (reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)
-    || reason.startsWith(DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR));
+  return status === "uncertain" || unverifiedSendReason(reason) !== null;
 }
 
 function checkInitialDelivery(reason: string, result?: { transportUncertain?: boolean; receipt?: { status: string; reason?: string | null } } | null) {
@@ -697,7 +696,7 @@ export async function waitForStructuredInitialMessage(
     }
     const status = operation?.receipt.status ?? lastStatus;
     if (status && INITIAL_MESSAGE_DELIVERED.has(status)) return;
-    if (status && INITIAL_MESSAGE_FAILED.has(status)) {
+    if (operation && status && INITIAL_MESSAGE_FAILED.has(status)) {
       const reason = operation?.receipt.reason ?? `structured initial message ended as ${status}`;
       if (!unverifiedInitialDelivery(status, reason)) throw new Error(reason);
       if (now() >= deadline) throw new StructuredInitialMessageTimeoutError(reason);

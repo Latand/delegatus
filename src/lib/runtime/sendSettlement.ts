@@ -47,7 +47,7 @@ import {
 } from "./contracts";
 import { readDeliveryProgress, deliveryProgressPath, ownedDeliveryProgressStore, type DeliveryProgressRecord, type DeliveryProgressSink } from "./deliveryProgress";
 import { readEvidence, readEvidenceSync, readEvidenceWithin, unreadableEvidence, type Evidence } from "./evidence";
-import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
+import { DELIVERY_NEVER_HANDED_OVER, DELIVERY_UNVERIFIED_AFTER_ACTUATION, DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR } from "./unverifiedDeliveryReasons";
 
 /**
  * Settlement of accepted sends (#1131).
@@ -145,6 +145,13 @@ export const SEND_UNRECORDED_REASON =
     queue reads it before it actuates anything. */
 export const SEND_UNSETTLEABLE_REASON =
   "delivery was accepted and the runtime host could not give it a terminal answer; it is fenced from being delivered later, but whether it already reached the recipient is unknown";
+
+/** Legacy journals store uncertainty as a failed operation with a fixed reason. */
+export function unverifiedSendReason(reason?: string | null): string | null {
+  if (reason?.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)
+    || reason?.startsWith(DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR)) return SEND_UNVERIFIED_REASON;
+  return reason === SEND_UNVERIFIED_REASON || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON ? reason : null;
+}
 
 /**
  * How long an accepted send may rest unsettled before a receipt query ends it.
@@ -548,13 +555,9 @@ export function journalVerdict(
      (2026-11-09). It is the same fact: actuation began, so the send keeps its
      duplicate risk and stays open to a late canonical acknowledgement, never
      reported as fenced and safe to send again. */
-  if ((status === "failed" || status === "rejected") && typeof reason === "string"
-    && (reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) || reason === SEND_UNVERIFIED_REASON
-      || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON)) {
-    return { state: "failed", disposition: "unverified",
-      reason: reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION) ? SEND_UNVERIFIED_REASON : reason };
-  }
   if (status === "failed" || status === "rejected") {
+    const unverified = unverifiedSendReason(reason);
+    if (unverified) return { state: "failed", disposition: "unverified", reason: unverified };
     const primary = normalizeRuntimeDeliveryFailure(primaryFailure)
       ?? (reason !== SEND_LOST_REASON && reason !== DELIVERY_NEVER_HANDED_OVER && reason !== SEND_DISCARDED_REASON && reason !== SEND_SEAT_REVOKED_REASON
         ? normalizeRuntimeDeliveryFailure({ status, reason: reason ?? null }) : undefined);
