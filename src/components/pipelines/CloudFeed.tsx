@@ -77,9 +77,15 @@ export function CloudFeed({ file, pane, stepsMount }: {
     observer.observe(element);
     return () => observer.disconnect();
   }, [pane, look]);
-  /* Nothing newer than the last read is known while reads are late, or once they are refused. */
-  const stale = tail.late !== null || tail.refused !== null;
-  useEffect(() => { publishCloudRead(file.path, { lastStepAt: tail.lastStepAt, stale }); }, [file.path, tail.lastStepAt, stale]);
+  /* Nothing newer than the steps held is known while reads are late, once they are
+     refused, or after the newest were let go for a reader far back. */
+  const stale = tail.late !== null || tail.refused !== null || tail.detached;
+  /* The header keeps the newest step's time when the window no longer holds it. */
+  const newestStepAt = useRef<number | null>(null);
+  useEffect(() => {
+    if (!tail.detached) newestStepAt.current = tail.lastStepAt;
+    publishCloudRead(file.path, { lastStepAt: newestStepAt.current, stale });
+  }, [file.path, tail.lastStepAt, tail.detached, stale]);
   useEffect(() => () => publishCloudRead(file.path, null), [file.path]);
   const notice = useMemo(() => cloudNotice(t, locale, source.runtime, tail),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the fields the line reads

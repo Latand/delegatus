@@ -9281,6 +9281,7 @@ export const en = {
   "conversation.live.returned": "Result handed over",
   "conversation.live.thisTurn": "Working for {d} on this message",
   "conversation.live.where": "{account}, this computer",
+  "conversation.live.whereCloud": "{account}, in the cloud",
   "conversation.live.tookTurn": "The turn took {d}",
   "conversation.live.waited": "Waiting for {d}",
   "conversation.figures.tokens": "{n} tokens",

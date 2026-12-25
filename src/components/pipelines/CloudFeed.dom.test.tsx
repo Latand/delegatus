@@ -47,6 +47,9 @@ const { cloudConversationFiles } = await import("./cloudConversation");
 const { cloudAttemptRef } = await import("./pipelineModel");
 const { releaseFeedSession, takeFeedSession, pooledFeedSessionCountForTests, resetFeedSessionPoolForTests } = await import("@/components/feed/sessionPool");
 const { createFeedSession } = await import("@/components/feed/parse");
+const { gapLine } = await import("@/hooks/useCloudTail");
+const { useCloudRead } = await import("@/hooks/cloudReadStatus");
+const { claudeTranscriptStep, codexTranscriptStep } = await import("@/lib/pipelines/cloudTranscript");
 
 const AT = "2026-11-01T17:20:00.000Z";
 const claude = (id: string, record: Record<string, unknown>, kind: CloudTranscriptStep["kind"] = "step"): CloudTranscriptStep => ({ id, kind, lines: [JSON.stringify({ timestamp: AT, uuid: `event-${id}`, ...record })] });
@@ -440,4 +443,62 @@ test("what the record says of an attempt is what the header's facts are filled f
   const died = conversation(lane("claude-cloud", "failed", [{ cloud: { phase: "failed", failureConfirmed: true, taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null } }]));
   expect([died.proc, died.lastTurn?.endedAt]).toEqual(["killed", null]);
   expect(running.path).toBe("cloud:lane-1:build:1");
+});
+
+for (const lang of ["en", "uk"] as Locale[]) for (const runtime of ["claude-cloud", "codex-cloud"] as const) test(`the opened live point names the attempt's recorded account in the cloud (${runtime}, ${lang})`, async () => {
+  setLocale(lang);
+  await mount(<Placed pipeline={lane(runtime, "running", [{ cloud: { phase: "polling", accountId: "acct-b", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null } }])} />);
+  click(q("[data-live-point] button"));
+  expect(q("[data-status-where]")!.textContent).toBe(translate(lang, "conversation.live.whereCloud", { account: "acct-b" }));
+});
+
+test("the opened live point names no place when the attempt records no account", async () => {
+  await mount(<Placed pipeline={lane()} />);
+  click(q("[data-live-point] button"));
+  expect(q("[data-status-more]")).not.toBeNull();
+  expect(q("[data-status-where]")).toBeNull();
+});
+
+for (const lang of ["en", "uk"] as Locale[]) for (const runtime of ["claude-cloud", "codex-cloud"] as const) test(`every gap and the stage's input say their own words in the row (${runtime}, ${lang})`, async () => {
+  setLocale(lang);
+  const clean = (value: string) => value;
+  const sent = "Input part 1/1: build the window";
+  /* The stage's input exactly as the route writes it for this runtime. */
+  const entry = runtime === "claude-cloud"
+    ? claudeTranscriptStep({ id: "1", at: AT, endedAt: null, payload: { type: "user", message: { role: "user", content: sent } } }, clean)
+    : codexTranscriptStep({ id: "1", at: AT, endedAt: null, payload: { type: "userMessage", content: [{ type: "text", text: sent }] } }, clean);
+  const whats = ["missed", "newer", "older", "large", "unsettled"] as const;
+  answer = reply([entry, ...whats.flatMap((what, index): CloudTranscriptStep[] => [
+    { id: `gap-${what}`, kind: "step", lines: [gapLine(runtime, lang, what)] }, said(runtime, `a${index}`, `Answer ${index}.`)])], false);
+  await mount(<Placed pipeline={lane(runtime, "passed")} />);
+  const rows = all("[data-notice='system']").map((row) => row.textContent ?? "");
+  expect(rows).toHaveLength(whats.length + 1);
+  for (const [index, words] of [sent, ...whats.map((what) => translate(lang, `cloudConversation.gap.${what}`))].entries()) expect(rows[index]).toContain(words);
+});
+
+test("a window that let the newest steps go claims nothing about now, though the call's result was cut off", async () => {
+  /* Heavy records the feed draws small: two older pages push the newest result out of the window. */
+  const pad = "x".repeat(3 * 1024 * 1024);
+  const heavy = (id: string, text: string) => claude(id, { type: "assistant", pad, message: { role: "assistant", content: [{ type: "text", text }] } });
+  const later = "2026-11-01T17:25:00.000Z";
+  const result = claude("4", { timestamp: later, type: "user", pad, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "ok" }] } });
+  answer = (url) => {
+    const before = new URL(url, "http://localhost").searchParams.get("before");
+    return before === null ? reply([command, result], true, "b2")() : before === "b2" ? reply([heavy("2", "Second.")], true, "b1")() : reply([heavy("1", "First.")])();
+  };
+  const path = "cloud:lane-1:build:1";
+  /* What the pane's header is told, beside the pane. */
+  function Told() { const read = useCloudRead(path); return <output data-told="">{JSON.stringify(read)}</output>; }
+  const told = () => JSON.parse(q("[data-told]")!.textContent!) as { lastStepAt: number; stale: boolean };
+  await mount(<><Placed pipeline={lane()} /><Told /></>);
+  expect(all("[data-turn-status]")).toHaveLength(1);
+  const newestStepAt = told().lastStepAt;
+  await act(async () => { feed().dispatchEvent(new dom.WheelEvent("wheel", { deltaY: -100, bubbles: true }) as unknown as Event); });
+  for (let page = 0; page < 2; page++) { click(earlier()!); await settle(); }
+  expect(feed().textContent).toContain(translate("en", "cloudConversation.gap.newer"));
+  expect(all("[data-tool-row]")).toHaveLength(1);
+  expect(q("[data-tool-row]")!.textContent).toContain(translate("en", "feed.wasRunning"));
+  expect(all("[data-turn-status]")).toHaveLength(0);
+  expect(all("[data-log-feed-scroller] [data-tone='live'], [data-log-feed-scroller] [data-tone='running']")).toHaveLength(0);
+  expect(told()).toEqual({ lastStepAt: newestStepAt, stale: true });
 });

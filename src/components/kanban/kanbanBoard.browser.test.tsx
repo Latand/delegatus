@@ -3962,7 +3962,7 @@ describe("a cloud agent beside a local one", () => {
         labelWhole: whole(label),
         composer: reader.querySelector("textarea") !== null,
         notice: reader.querySelector<HTMLElement>("[data-feed-notice]")?.innerText ?? null,
-        running: reader.querySelectorAll("[data-live-tail-pill], [data-turn-status]").length,
+        running: reader.querySelectorAll("[data-turn-status]").length,
         feed: (reader.querySelector<HTMLElement>("[data-log-feed-scroller]")?.innerText ?? "").replace(/\s+/g, " ").trim(),
       };
     }, surface);

@@ -9200,6 +9200,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "conversation.live.returned": "Результат передано",
   "conversation.live.thisTurn": "Працює над цим {d}",
   "conversation.live.where": "{account}, цей комп’ютер",
+  "conversation.live.whereCloud": "{account}, у хмарі",
   "conversation.live.tookTurn": "Хід тривав {d}",
   "conversation.live.waited": "Чекає {d}",
   "conversation.figures.tokens": "{n} токенів",

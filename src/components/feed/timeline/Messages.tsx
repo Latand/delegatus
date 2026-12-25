@@ -243,8 +243,9 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
     compact.trigger ? t(compact.trigger === "auto" ? "render.compactAuto" : "render.compactManual") : "",
     compact.preTokens ? t("render.compactPre", { n: Math.round(compact.preTokens / 1000) }) : "",
   ].filter(Boolean).join(", ") : item.event !== "system" ? ""
-    /* A record with no name of its own says how it begins. */
-    : item.label === t("render.system") ? item.text.trim().split("\n", 1)[0]!.slice(0, 160) : item.label;
+    /* A record with no name of its own says how it begins. A Codex record of the
+       `system` role carries that word as its name, in every language. */
+    : item.label === "system" || item.label === t("render.system") ? item.text.trim().split("\n", 1)[0]!.slice(0, 160) : item.label;
   if (item.event === "note") return <Point tone="small" data-notice="note"><div className="tl-line"><span className="tl-whole">{md(item.text)}</span></div></Point>;
   return <EventRow title={detail ? `${title}: ${detail}` : title} body={item.event === "earlier" ? "" : item.text} tone={item.event === "retry" ? "warning" : "small"} data-notice={item.event} />;
 }

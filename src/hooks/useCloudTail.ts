@@ -38,6 +38,8 @@ export interface CloudTailState extends LogTailState {
   olderLate: Late | null;
   /** A refusal that ends the reading for as long as the conversation stays open. */
   refused: CloudTranscriptRefusalCode | null;
+  /** The window let the newest steps go for a reader far back, and reads none until they return. */
+  detached: boolean;
   /** When the provider last answered (epoch ms). */
   readAt: number | null;
   /** The provider listed something besides the stage's own input. */
@@ -513,6 +515,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     late: view.late,
     olderLate: view.olderLate,
     refused: view.refused,
+    detached: view.detached,
     readAt: view.readAt,
     hasSteps: view.steps.some((step) => step.kind === "step" && step.lines.length > 0),
     lastStepAt,

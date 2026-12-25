@@ -97,7 +97,12 @@ The pane takes no composer, Stop host, rename, delete, link or handoff. Its
   refused, the timeline draws no point at its end for what the agent does now,
   the header's and the list's dots stop pulsing, and a step that had not ended
   stands with a still dot and says that it was running. The line gives the time
-  of the last read and of the next try.
+  of the last read and of the next try. A window that let the newest steps go
+  (below) is read the same way, and the headers keep the time of the newest step
+  they were told of.
+- **The live point names the attempt's account.** Opened, it says the account
+  the record holds and that the agent is in the cloud; with none recorded it
+  says neither.
 - **One line, in the feed.** It says why there are no newer steps at the end of
   the feed, or why earlier ones did not come at its start, and the feed adds no
   sentence of its own.
