@@ -1,4 +1,5 @@
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
+import { launchedWorker, type LaunchedWorker } from "./launchedWorker";
 import { sessionOriginFor } from "./pluginAllowlist";
 /**
  * Composition of the "attach in your terminal" command (issue #247 item 2).
@@ -96,6 +97,9 @@ export interface AttachResolverDeps {
   launchProfileForPath?: (path: string) => AttachLaunchProfile | null | undefined;
   allowSubagentsForPath?: (path: string) => boolean | undefined;
   mcpServersForPath?: (path: string) => readonly string[] | undefined;
+  /** The registry's answer to who launched the conversation: the scan entry
+      records no launcher. */
+  launchedWorkerForPath?: (path: string) => LaunchedWorker | null;
 }
 
 /**
@@ -139,6 +143,7 @@ export function resolveAttachCommand(path: string, deps: AttachResolverDeps): At
     permissionMode: profile?.permissionMode,
     sandbox: profile?.sandbox,
     allowSubagents: profile?.allowSubagents ?? deps.allowSubagentsForPath?.(target.entry.path),
+    launchedWorker: deps.launchedWorkerForPath?.(target.entry.path),
     mcpServers: profile?.mcpServers ?? deps.mcpServersForPath?.(target.entry.path),
     cwd: effectiveCwd,
     /* Recorded ownership decides which account home the pasted command runs
@@ -167,6 +172,9 @@ export interface LaunchAttachReceipt {
   cwd: string;
   accountId: string | null;
   agentRole?: string | null;
+  delegationDepth?: number | null;
+  launcher?: { conversationId: string } | null;
+  parentConversationId?: string | null;
   key: { engine: AgentEngine; sessionId: string } | null;
   launchProfile: { omitSkillsInstructions?: boolean; readOnly?: boolean | null; permissionMode?: string | null; sandbox?: "full" | "restricted" | null; model: string | null; effort: string | null; fast: boolean | null; serviceTier?: string | null; allowSubagents?: boolean; mcpServers?: readonly string[] };
   transport: SpawnReceipt["transport"];
@@ -227,6 +235,7 @@ export function resolveLaunchAttachCommand(deps: LaunchAttachDeps): AttachResolu
     serviceTier: receipt.launchProfile.serviceTier,
     allowSubagents: receipt.launchProfile.allowSubagents,
     operatorDecisionForms: operatorDecisionFormsRequired(receipt.agentRole, receipt.artifactPath),
+    launchedWorker: launchedWorker(receipt, receipt.artifactPath),
     /* Re-apply the launch's recorded MCP allowlist (PR #610) so the resumed
        command enforces the same server scope the launch ran under. */
     mcpServers: receipt.launchProfile.mcpServers,
