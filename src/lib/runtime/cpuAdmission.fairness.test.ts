@@ -170,13 +170,21 @@ test("V2 and current connections preserve legacy rows and spacing while each cla
   let clock = 0;
   const old = new V2CpuAdmissionQueue(f.file, () => clock, GAP, T, Infinity);
   cleanup.push(() => old.close());
-  const schema = () => f.db.query<{ type: string; name: string; tbl_name: string; sql: string }, []>("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type != 'table' ORDER BY type, name").all();
+  const schema = () => f.db.query<{ type: string; name: string; tbl_name: string; sql: string | null }, []>("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type != 'table' ORDER BY type, name").all();
   const original = schema();
   const columns = f.db.query("PRAGMA table_info(tickets)").all();
   f.open();
   const installed = schema();
   const addedTriggers = ["legacy_gate_retired", "tickets_linux_poll_reset"];
-  expect(installed.filter(row => !addedTriggers.includes(row.name))).toEqual(original);
+  // Deferred publication positions live in a separate table added after V2.
+  expect(installed.filter(row => row.tbl_name === "deferred_publications")).toEqual([
+    { type: "index", name: "deferred_publications_expiry", tbl_name: "deferred_publications",
+      sql: "CREATE INDEX deferred_publications_expiry ON deferred_publications(deferred)" },
+    { type: "index", name: "deferred_publications_fifo", tbl_name: "deferred_publications",
+      sql: "CREATE INDEX deferred_publications_fifo ON deferred_publications(fifo_seq)" },
+    { type: "index", name: "sqlite_autoindex_deferred_publications_1", tbl_name: "deferred_publications", sql: null },
+  ]);
+  expect(installed.filter(row => row.tbl_name !== "deferred_publications" && !addedTriggers.includes(row.name))).toEqual(original);
   expect(installed.filter(row => addedTriggers.includes(row.name))).toMatchObject(
     addedTriggers.map(name => ({ name, type: "trigger", tbl_name: "tickets" })));
   const upgraded = f.db.query("PRAGMA table_info(tickets)").all();
