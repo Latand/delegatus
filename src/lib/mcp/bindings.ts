@@ -10015,12 +10015,10 @@ async function recoverSend(
 
 async function recoverSpawn(
   binding: McpRequestBinding,
-  legacy: boolean,
   dependencies: ViewerMcpDomainDependencies,
-  args?: McpToolArgs,
-  context?: McpToolCallContext,
-  fenceAdmission = true,
+  options: Parameters<McpRecoverableTool["recover"]>[1],
 ): Promise<McpRecoveryEvidence> {
+  const { legacy, args, context, fenceAdmission = true, inheritedSpawn } = options;
   const key = legacy ? spawnAttemptId(binding.clientRequestId) : binding.downstreamKey;
   const unknown = (reason = RECOVERY_ABSENT_REASON): McpRecoveryEvidence => ({
     outcome: "unknown",
@@ -10066,7 +10064,7 @@ async function recoverSpawn(
     if (legacy || !args) return unknown();
     // A successor cannot reconstruct the predecessor's launcher attribution.
     // Only the original dispatch may probe role validation before expiry.
-    if (dependencies.attentionAuthority && binding.caller.conversationId !== recoveryCaller(dependencies).conversationId) return unknown();
+    if (inheritedSpawn || !fenceAdmission) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -10279,7 +10277,7 @@ export function viewerMcpRecoverableTools(
         requireMcpDeployerCaller(args, binding.target.project, domainDependencies);
         requireMcpDeployerConfirmation(args);
       },
-      recover: (binding, options) => recoverSpawn(binding, options.legacy, domainDependencies, options.args, options.context, options.fenceAdmission),
+      recover: (binding, options) => recoverSpawn(binding, domainDependencies, options),
     },
     send_message_to_orchestrator: {
       currentCaller: () => recoveryCaller(domainDependencies, true),

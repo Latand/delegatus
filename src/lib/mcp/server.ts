@@ -3005,7 +3005,7 @@ export interface McpRecoverableTool {
   mayRecoverSpawn?(recorded: McpRequestBinding, caller: McpRequestCaller): boolean;
   /** Read downstream evidence, optionally fencing an unadmitted attempt.
       Must never dispatch, enqueue, retry, withdraw or spawn. */
-  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean }): Promise<McpRecoveryEvidence>;
+  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean }): Promise<McpRecoveryEvidence>;
 }
 
 /**
@@ -3574,7 +3574,13 @@ export function createMcpToolService(
         /* Downstream evidence that has failed to be read is unknown too, with
            the cause on the answer, and never a thrown error. */
         const readEvidence = (bound: McpRequestBinding, legacy: boolean, fenceAdmission = true): Promise<McpRecoveryEvidence> =>
-          tool.recover(bound, { legacy, context: typedTool === "spawn_agent" ? { ...context, assertCaller: assertSession } : context, args: digestArgs, ...(fenceAdmission ? {} : { fenceAdmission: false }) }).catch((cause: unknown): McpRecoveryEvidence => ({
+          tool.recover(bound, {
+            legacy,
+            context: typedTool === "spawn_agent" ? { ...context, assertCaller: assertSession } : context,
+            args: digestArgs,
+            ...(inherited ? { inheritedSpawn: true } : {}),
+            ...(fenceAdmission ? {} : { fenceAdmission: false }),
+          }).catch((cause: unknown): McpRecoveryEvidence => ({
             outcome: "unknown",
             evidence: "none",
             reason: cause instanceof Error ? cause.message : String(cause),
