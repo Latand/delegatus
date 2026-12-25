@@ -30,7 +30,7 @@
   "scripts": {
     "dev": "bun run build:diagram-frame && LLV_STATE_OWNER=viewer NODE_ENV=development bun --bun node_modules/.bin/next dev --webpack --hostname 127.0.0.1",
     "build": "bun run build:diagram-frame && next build --webpack && bun run build:mcp && bun run build:gate",
-    "build:diagram-frame": "bun scripts/build-diagram-frame.ts public/diagram-frame",
+    "build:diagram-frame": "bun scripts/build-diagram-frame.ts public/diagram-frame/dist",
     "build:mcp": "bun scripts/build-mcp.ts",
     "build:gate": "bun scripts/build-gate.ts",
     "demo:capture": "bun scripts/demo-capture.ts",

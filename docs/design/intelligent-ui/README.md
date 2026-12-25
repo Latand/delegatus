@@ -57,7 +57,7 @@ about figures too.
 
 The set of components is fixed and first-party. Nothing from a transcript becomes HTML or a script: a chart is SVG
 built from checked numbers, and a diagram is drawn only inside a sandboxed frame with no credentials and comes back
-as an image. The frame's renderer is served from `/diagram-frame/`, which the proxy admits without credentials after
+as an image. The frame's renderer is served from `/diagram-frame/dist/`, which the proxy admits without credentials after
 the Host check. `src/components/feed/visual/evidence/driver.ts` holds the hostile cases.
 
 The frame shares the page's thread, so the 2 s limit cannot stop a renderer that is busy. Mermaid reads a diagram's
@@ -103,7 +103,7 @@ On a phone a diagram has two seconds. After two that ran out, the rest wait for 
 | `src/components/feed/markdown.tsx` | Draws blocks and tables, settled and streamed; `VisualFigure` draws a call |
 | `src/components/feed/items/` | The adapter: a `visual` item for either engine |
 | `src/components/feed/timeline/timeline.css` | `tl-fig-*`: colours and type from the conversation's own tokens |
-| `src/diagram-frame/`, `scripts/build-diagram-frame.ts` | The renderer inside the frame, built into `public/diagram-frame/` by `dev`, `build` and `prepack` |
+| `src/diagram-frame/`, `scripts/build-diagram-frame.ts` | The renderer inside the frame, built into `public/diagram-frame/dist/` by `dev`, `build` and `prepack` |
 
 A diagram opens in the conversation's own picture viewer, at the size the feed showed it: pinch or double tap on a
 phone, `+`, `-` and `0` on a keyboard.
