@@ -112,6 +112,35 @@ export function lastReportedContextTokens(path: string, totalBytes: number): num
   return lastContextUsage(path, totalBytes)?.tokens ?? null;
 }
 
+/** The provider-reported context size of a transcript's first turn: what the
+    conversation started with. Reads forward, stops at the first reported usage
+    and gives up after a fixed cap. */
+export function firstReportedContextTokens(path: string): number | null {
+  try {
+    const descriptor = fs.openSync(path, "r");
+    try {
+      const buffer = Buffer.alloc(USAGE_SCAN_CHUNK_BYTES);
+      let carried = Buffer.alloc(0);
+      for (let cursor = 0; cursor < USAGE_SCAN_MAX_BYTES;) {
+        const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, cursor);
+        if (bytesRead <= 0) return null;
+        cursor += bytesRead;
+        const combined = Buffer.concat([carried, buffer.subarray(0, bytesRead)]);
+        let start = 0;
+        for (let newline = combined.indexOf(0x0a); newline >= 0; newline = combined.indexOf(0x0a, start)) {
+          const tokens = lastContextUsageInRows(combined.subarray(start, newline))?.tokens ?? null;
+          if (tokens !== null) return tokens;
+          start = newline + 1;
+        }
+        carried = combined.subarray(start);
+      }
+    } finally {
+      fs.closeSync(descriptor);
+    }
+  } catch { /* An unreadable transcript names no start. */ }
+  return null;
+}
+
 interface FreshUsage {
   tokens: number | null;
   hints?: ContextCapacityHints;

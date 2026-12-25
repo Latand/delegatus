@@ -1756,7 +1756,8 @@ for (const identity of ["valid", "superseded", "revoked", "conflicting-project",
         const body = await response.json();
         expect(response.status).toBe(valid ? 200 : 403);
         if (!valid) {
-          expect(body).toMatchObject({ code: "workspace_forbidden", check: "route-target" });
+          // A replaced seat's write is refused before its target is looked at (#5490).
+          expect(body).toMatchObject(identity === "revoked" && route.path === "/api/prototype-reviews" ? { code: "orchestrator_seat_revoked" } : { code: "workspace_forbidden", check: "route-target" });
           expect(JSON.stringify(body)).not.toContain("Private seat decision");
           // The handler also fences solo/owner fast paths without a workspace gate.
           const target = await route.handler(request(route, `handler-${index}`));

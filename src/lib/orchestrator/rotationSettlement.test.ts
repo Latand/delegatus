@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,13 +19,16 @@ import {
   type LaunchSettlement,
   type SeatCommandDependencies,
 } from "./seatCommand";
+import { HANDOFF_HEADING } from "./handoffDigest";
 import {
   beginOrchestratorSeatIntent,
   completeOrchestratorSeatIntent,
+  designationStanding,
   orchestratorSeatFor,
   readOrchestratorSeatFile,
   revokedOrchestratorSeatConversationsOrUnknown,
 } from "./seats";
+import { resetOrchestratorSeatStoreForTests } from "./seatStore";
 import { writeStoredSeatRecord } from "./seatStoreFixture";
 
 /**
@@ -457,6 +460,178 @@ test("REGRESSION (#1757): a THROW out of the seat transition is recorded and ans
   const retried = await rotate({ clientRequestId: "req_rotation_0002" });
   expect(retried.status).toBe(202);
   expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(SUCCESSOR_ID);
+});
+
+/** The answer to the confirmation call the handover itself names, asked of the
+    real binding. Only the call is taken from the text; what it means is the
+    answer's own `designation`. */
+async function confirmedBy(prompt: string): Promise<Record<string, unknown> & { state: string }> {
+  const named = /get_orchestrator\((\{[^)]*\})\)/.exec(prompt)?.[1];
+  if (!named) throw new Error("the handover names no way to confirm its designation");
+  return confirmation(JSON.parse(named));
+}
+async function confirmation(args: Record<string, unknown>): Promise<Record<string, unknown> & { state: string }> {
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const refuse = async () => { throw new Error("a confirmation must stay a read"); };
+  const bindings = viewerMcpBindings(undefined, { post: refuse }, { operatorLocale: () => "en", livenessSources: () => { throw new Error("no liveness here"); },
+    attentionAuthority: () => ({ kind: "unidentified" }) } as never);
+  return (await bindings.get_orchestrator(args) as { designation: Record<string, unknown> & { state: string } }).designation;
+}
+
+/* Long notes select the short handover. Both have to say when to stop. */
+test.each([["a compact", "Lane notes for the successor. ".repeat(1_200)], ["a full", "Lane 7 waits for review."]] as const)(
+  "%s handoff distinguishes pending, committed and abandoned after rollback", async (_name, handoffNotes) => {
+    const start = Date.parse(AT);
+    try {
+      setSystemTime(new Date(start));
+      seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+      turnsByConversation.set(INCUMBENT_ID, 120);
+      const whileLaunching: unknown[] = [];
+      /* The successor already holds its prompt here, and the commit waits for the launch. */
+      spawnAnswer = async () => {
+        for (const minutes of [0, 14, 15, 600]) { setSystemTime(new Date(start + minutes * 60_000)); whileLaunching.push(await confirmedBy(lastSpawnPrompt())); }
+        setSystemTime(new Date(start + 60_000));
+        return { status: 202, body: { ok: true, conversationId: SUCCESSOR_ID, launchId: "launch_successor" } };
+      };
+      expect((await rotate({ clientRequestId: "req_rotation_0001", handoffNotes })).status).toBe(202);
+      const prompt = lastSpawnPrompt();
+      const pending = { state: "pending", recheckAfterSeconds: 60, giveUpAt: new Date(start + 15 * 60_000).toISOString() };
+      expect(whileLaunching).toEqual([pending, pending, { state: "late" }, { state: "late" }]);
+      expect(await confirmedBy(prompt)).toEqual({ state: "committed" });
+      // The seat it replaced asks about its own, older key, and learns that key is over.
+      expect(await confirmation({ project: PROJECT, designation: "req_seed_00000001" })).toMatchObject({ state: "abandoned" });
+      expect(await confirmation({ project: PROJECT, designation: "req_never_existed" })).toEqual({ state: "abandoned", reason: "missing", error: null });
+
+      settlement = { kind: "failed", error: "structured spawn transport failed: runtime host timed out" };
+      spawnAnswer = async () => ({ status: 409, body: { ok: false, error: "the next attempt is refused too" } });
+      await rotate({ clientRequestId: "req_rotation_0002" });
+      expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(INCUMBENT_ID);
+      expect(await confirmedBy(prompt)).toMatchObject({ state: "abandoned", reason: "failed" });
+      expect(await confirmation({ project: PROJECT, designation: "req_rotation_0002" })).toMatchObject({ state: "abandoned", reason: "failed", error: "the next attempt is refused too" });
+    } finally { setSystemTime(); }
+  });
+
+test("a designation nobody can read is worth asking about again, and one overtaken by another is not", async () => {
+  seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+  beginOrchestratorSeatIntent({ project: PROJECT, mandate: "own the board", clientRequestId: "req_overtaken_01", mode: "spawn", now: AT });
+  const record = readOrchestratorSeatFile();
+  record.seats[PROJECT] = { ...record.seats[PROJECT]!, seatEpoch: 9, intent: { ...record.seats[PROJECT]!.intent, clientRequestId: "req_newer_000001" } };
+  writeStoredSeatRecord(record);
+  expect(await confirmation({ project: PROJECT, designation: "req_overtaken_01" })).toEqual({ state: "abandoned", reason: "superseded", error: null });
+  writeStoredSeatRecord({ schemaVersion: 99 });
+  expect(designationStanding(PROJECT, "req_overtaken_01", Date.parse(AT))).toEqual({ state: "unknown", recheckAfterSeconds: 60 });
+});
+
+/* #5490: the previous release recorded this intent and stopped before any launch
+   was admitted. Its text says the predecessor is already revoked. */
+describe("a pre-upgrade pending rotation", () => {
+  const OLD = "Its manager authority is revoked; the context reached the threshold of 50%.";
+  const KEY = "req_rotation_0001";
+  function recorded(): void {
+    seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+    turnsByConversation.set(INCUMBENT_ID, 120);
+    beginOrchestratorSeatIntent({ project: PROJECT, mandate: OLD, engine: "claude", model: "opus", telegramGrant: false, clientRequestId: KEY, mode: "spawn", now: AT });
+    expect(orchestratorSeatFor(PROJECT).pending?.confirmsDesignation).toBeUndefined();
+  }
+  /** What a restarted Viewer holds: the stored record and nothing else. */
+  const restart = () => { resetOrchestratorSeatStoreForTests(); };
+  const NOTES = "Automatic rotation because the context had reached 520000 tokens; the trigger in force then was not recorded.";
+
+  test("a pre-upgrade pending rotation resumes with safe confirmation and historical context", async () => {
+    recorded(); restart();
+    settlement = { kind: "unreserved" };
+    let during: unknown;
+    let release!: () => void;
+    const admitted = new Promise<void>(resolve => { release = resolve; });
+    spawnAnswer = async () => {
+      // The intent is hours old and its launch is new: the wait is counted from the launch.
+      registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId: KEY, explicitProject: PROJECT, launchProfile: { cwd: sandbox, title: "Successor fixture seat", role: "worker" } });
+      during = await confirmedBy(lastSpawnPrompt()).catch(error => ({ state: String(error) }));
+      settlement = { kind: "unknown", admitting: true };
+      await admitted;
+      return { status: 202, body: { ok: true, conversationId: SUCCESSOR_ID, launchId: "launch_successor" } };
+    };
+    const resumed = rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    while (during === undefined) await Bun.sleep(5);
+    const prompt = lastSpawnPrompt();
+    expect(prompt).not.toContain(OLD); expect(prompt).toContain(NOTES);
+    expect(during).toMatchObject({ state: "pending" });
+    // The launch is admitted now. A repeat after another restart owns its exact text, whatever notes it brings.
+    restart();
+    release();
+    expect((await resumed).status).toBe(202);
+    expect(await confirmedBy(prompt)).toEqual({ state: "committed" });
+    expect((await rotate({ clientRequestId: KEY, handoffNotes: "Different notes." })).status).toBe(200);
+    expect(spawns).toHaveLength(1);
+    expect(orchestratorSeatFor(PROJECT)).toMatchObject({ pending: null, active: { conversationId: SUCCESSOR_ID, seatEpoch: 2, predecessorConversationId: INCUMBENT_ID } });
+  });
+
+  test("the corrected text is recorded once and repeated byte for byte", async () => {
+    recorded(); restart();
+    settlement = { kind: "unreserved" };
+    spawnAnswer = async () => ({ status: 409, body: { code: "AUTO_UPDATE_DRAIN", error: "held for the update" } });
+    await rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    const first = lastSpawnPrompt();
+    restart();
+    await rotate({ clientRequestId: KEY, handoffNotes: "Different notes." });
+    expect(spawns).toHaveLength(2);
+    expect(lastSpawnPrompt()).toBe(first);
+  });
+
+  test("a launch already admitted keeps the text its digest was taken from", async () => {
+    recorded(); restart();
+    settlement = { kind: "settled", conversationId: SUCCESSOR_ID, path: null, launchId: "launch_successor", stranded: true };
+    await rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    expect(spawns).toHaveLength(1);
+    expect(lastSpawnPrompt()).toContain(OLD); expect(lastSpawnPrompt()).not.toContain(NOTES);
+  });
+
+  /* The previous release could already store a rotation that only links to its text. */
+  const LINK = "Read the complete mandate, rules and handoff before acting.\nfull text: earlier-rotation.txt";
+  function recordedLinked(): void {
+    seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+    turnsByConversation.set(INCUMBENT_ID, 120);
+    beginOrchestratorSeatIntent({ project: PROJECT, mandate: `own the board\n\n${HANDOFF_HEADING}\n\n${LINK}`, linkedRotation: "link-only",
+      engine: "claude", model: "opus", telegramGrant: false, clientRequestId: KEY, mode: "spawn", now: AT });
+    expect(orchestratorSeatFor(PROJECT).pending).toMatchObject({ linkedRotation: "link-only" });
+  }
+
+  test("a linked one no launch was admitted for is recomposed without its old link format", async () => {
+    recordedLinked(); restart();
+    settlement = { kind: "unreserved" };
+    spawnAnswer = async () => ({ status: 409, body: { code: "AUTO_UPDATE_DRAIN", error: "held for the update" } });
+    await rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    const pending = orchestratorSeatFor(PROJECT).pending!;
+    expect(pending.linkedRotation).toBeUndefined();
+    expect(pending.roleTable).toBeString();
+    expect(lastSpawnPrompt()).not.toContain(LINK); expect(lastSpawnPrompt()).toContain(NOTES);
+    expect(lastSpawnPrompt()).toEndWith(pending.roleTable!);
+    expect(await confirmedBy(lastSpawnPrompt())).toMatchObject({ state: expect.stringMatching(/^(pending|late)$/) });
+  });
+
+  test("a linked one already admitted replays its exact bytes", async () => {
+    recordedLinked(); restart();
+    settlement = { kind: "settled", conversationId: SUCCESSOR_ID, path: null, launchId: "launch_successor", stranded: true };
+    await rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    expect(spawns).toHaveLength(1);
+    expect(lastSpawnPrompt()).toBe(`${HANDOFF_HEADING}\n\n${LINK}`);
+  });
+
+  test("one that already confirms its designation, stored before links existed, replays its text and its table", async () => {
+    seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+    turnsByConversation.set(INCUMBENT_ID, 120);
+    const stored = `own the board\n\n${HANDOFF_HEADING}\n\nThis is pending; it keeps the seat until yours commits.`;
+    const roleTable = "the table as it was recorded";
+    beginOrchestratorSeatIntent({ project: PROJECT, mandate: stored, roleTable, confirmsDesignation: true,
+      engine: "claude", model: "opus", telegramGrant: false, clientRequestId: KEY, mode: "spawn", now: AT });
+    restart();
+    settlement = { kind: "unreserved" };
+    await rotate({ clientRequestId: KEY, handoffNotes: NOTES });
+    expect(spawns).toHaveLength(1);
+    expect(lastSpawnPrompt()).toStartWith(stored); expect(lastSpawnPrompt()).toEndWith(roleTable);
+    expect(lastSpawnPrompt()).not.toContain(NOTES);
+    expect(orchestratorSeatFor(PROJECT)).toMatchObject({ pending: null, active: { conversationId: SUCCESSOR_ID, mandate: stored } });
+  });
 });
 
 test("REGRESSION (#1757): the handover names the last predecessor that HOLDS TURNS, skipping a stillborn link", async () => {

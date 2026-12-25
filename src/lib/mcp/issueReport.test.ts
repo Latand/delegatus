@@ -707,7 +707,9 @@ test.each(["unreadable", "ambiguous"] as const)("%s seat lineage cannot transfer
   await h.call(OTHER_SEAT_CALLER, { action: "show", digest });
   if (kind === "unreadable") writeStoredSeatRecord("{broken");
   else designate("repo-foreign", OTHER_SEAT);
-  expect(await h.call(OTHER_SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, details: { reason: "no_form" } });
+  // Unreadable, the record cannot say who holds the seat either: the write waits before any form is looked for (#5490).
+  expect(await h.call(OTHER_SEAT_CALLER, { action: "publish", digest })).toMatchObject(kind === "unreadable"
+    ? { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true } : { ok: false, details: { reason: "no_form" } });
   expect(h.published).toEqual([]);
 });
 

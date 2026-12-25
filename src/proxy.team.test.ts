@@ -6,6 +6,7 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 
 import { installSpawnCapabilityResolver, internalServiceHeaders, spawnCapabilityDigest } from "@/lib/agent/callerClaims";
+import { installSeatWriteJudge } from "@/lib/orchestrator/seatMutationGate";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { productionViewerControlDependencies, viewerMcpBindings } from "@/lib/mcp/bindings";
 import { requestRemotePipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -219,8 +220,10 @@ describe("team install: first-party callers name themselves and are checked", ()
   beforeEach(() => {
     claimInstall(teamStore(), "Mira", DESKTOP);
     installSpawnCapabilityResolver((digest) => (digest === spawnCapabilityDigest(REAL_CAPABILITY) ? "conversation_agent" : null));
+    // Installed at startup beside the resolver; this agent holds no revoked seat.
+    installSeatWriteJudge(() => null);
   });
-  afterEach(() => installSpawnCapabilityResolver(null));
+  afterEach(() => { installSpawnCapabilityResolver(null); installSeatWriteJudge(null); });
 
   /* The routes a revoked member would reach as the unnamed operator: none of
      them asks who is acting, so the gate is the only thing in the way. */

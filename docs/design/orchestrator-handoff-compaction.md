@@ -66,6 +66,15 @@ the note preview down to zero characters, then tries file links for the
 task list, predecessor instructions and role table, in that order. After
 the first overflow, the full predecessor instructions stay inline until
 their turn. A compact replacement links the complete instructions.
+
+The handoff opens with the state of the designation (#5490): it is pending,
+which `get_orchestrator` call tells when it commits, and that nothing may be
+changed before. This paragraph counts in the budget and is never shortened,
+linked or left to a file. A link is served only to the seat in charge, so a
+successor confined to the working tree could not read it while it waits. It
+takes about 300 bytes. With the default mandate a history of 900 bytes, which
+used to fit inline, therefore travels as a link.
+
 Delivery replaces only the generated table or link lines. It preserves
 quoted headings and orders on the very next line. The seat intent records
 the exact table or link so a registry edit cannot change a pending delivery.
@@ -79,6 +88,7 @@ would overflow even with the link alone, the file also holds both of
 them. The trusted seat intent selects this format on launch and replay.
 Safety fences stay in the launch message. A `mandate_too_large` refusal
 reports only the bytes by which the core itself exceeds the full envelope.
+In both linked formats the pending designation stays in the launch message.
 Movable rules and the launch reserve do not reduce that limit.
 
 Legatus messages use the same file delivery above 1,200 UTF-16 code units or

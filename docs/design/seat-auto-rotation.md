@@ -84,6 +84,43 @@ recorded, as does a repeat after an interrupted or unknown outcome. The
 rotation route refuses a key that already names another project's seat
 change. Refusals and finished rotations stay cached.
 
+## After a replacement (#5490)
+
+**The replaced seat writes nothing.** `src/lib/orchestrator/seatAuthority.ts`
+decides it once for MCP and HTTP: the MCP tool policy asks per call, the proxy
+and `workspaceRoute` ask per HTTP mutation. A pending designation gives a
+replaced conversation nothing back until it commits. A record that cannot be
+read, or that holds a seat or revocation row nobody can read, establishes no
+agent's authority: the write is refused as retryable
+(`orchestrator_seat_authority_unavailable`) and the row is kept until somebody
+repairs it. The log and the refusal name the rows. The operator's own session
+is not asked about. What a replaced seat keeps: reads, lessons, its stage
+report, the handoff to the seat that holds its own project now, and the answer
+to the rotation that replaced it, read from the seat record or from its own
+MCP receipt without entering the rotation command again.
+
+**The successor asks before it acts.** Its first prompt arrives before the
+designation commits. `get_orchestrator` with `designation: <request key>`
+answers `committed`, `pending` (with `recheckAfterSeconds` and `giveUpAt`),
+`late`, `abandoned` with a reason, or `unknown`. A successor asks at most 15
+times, a minute apart, and ends its turn on any other answer. A designation
+that commits later wakes it through the tick.
+A pending rotation recorded before this text existed is composed again when no
+launch was ever admitted under its key, with a role table and link format of
+its own. An admitted launch keeps the text its request digest was taken from.
+
+**Bounds of automatic rotation.** The hour of cooldown follows a failed
+attempt only. After three automatic replacements in a row of seats that did no
+work, context pressure and compaction stop asking for the next one and the
+operator gets one card; the age limit still applies. A launch that outlives its
+request leaves the attempt `pending` until its intent commits or ends. The
+wrap-up message to a busy seat is reconciled with its delivery record: only a
+send proven lost goes out again, under the same key and with the same bytes.
+When that send starts a fresh host for the seat, the check goes on from the
+stored row, so the host recovery record it wrote stays.
+An attempt records the trigger that was in force. One without it was recorded
+by an earlier release and is described by its measured size alone.
+
 ## The requirement
 
 Operator, 2026-10-09 about 02:00 Kyiv, in the orchestrator seat's chat, as the

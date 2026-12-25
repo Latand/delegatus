@@ -179,6 +179,10 @@ export const HANDOFF_BOARD_REPORT_POINTER = "The board maintenance report, a sep
 /** The fresh handoff, in pieces, so compose can trim the caller's notes
     without re-deriving the rest. */
 export interface HandoffParts {
+  /** What a successor may do before its designation commits (#5490). It counts
+      in the budget and always travels inline: a reader that cannot open a link
+      still has to know that it must wait. */
+  designation?: string;
   header: string[];
   /** Shorter predecessor instructions when the link needs the room. */
   compactHeader?: string[];
@@ -234,10 +238,12 @@ export function rotationPreflight(text: string, role: SeatRole | null, mode?: Li
 }
 
 /** First try the unchanged rendering. Only overflow spends the reserve and
- * moves sections to files. A successful candidate owns exactly its links. */
+ * moves sections to files. A successful candidate owns exactly its links. The
+ * pending designation is no such section: every candidate carries it. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const core = normalizeLineEndings(input.core);
   const { header, compactHeader, tasks, notes } = input.handoff;
+  const designation = input.handoff.designation && normalizeMarkers(input.handoff.designation);
   const fullHeader = header.join("\n\n");
   const history = input.history && normalizeMarkers(input.history);
   const spawnRole = input.spawnRole ?? null;
@@ -257,7 +263,7 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   let note = notes;
   let noteRewritten = false;
   function measure(limit = budget): ComposedMandate | null {
-    const block = [HANDOFF_HEADING, instructions, board, note && notesBlock(note), historyLink]
+    const block = [HANDOFF_HEADING, designation, instructions, board, note && notesBlock(note), historyLink]
       .filter(Boolean).join("\n\n");
     const mandate = [core, ...(historyBody ? [historyBody] : []), block].join("\n\n");
     const delivered = input.deliver(mandate, roleTable);
@@ -340,9 +346,9 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const bytes = byteLength(linkedCore);
   if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
   const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
-    fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
+    designation, fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
   function linked(body: string, mode: LinkedRotation): ComposedMandate | null {
-    const mandate = [linkedCore, HANDOFF_HEADING,
+    const mandate = [linkedCore, HANDOFF_HEADING, ...(designation ? [designation] : []),
       "Read the complete mandate, rules and handoff before acting." + link(body)].join("\n\n");
     const text = linkedRotationText(mandate, mode);
     const size = rotationPreflight(text, spawnRole, mode);

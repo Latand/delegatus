@@ -86,6 +86,8 @@ import {
   confirmOrchestratorSeatMaterialization,
   failOrchestratorSeatIntent,
   canonicalOrchestratorProject,
+  DESIGNATION_RECHECK_SECONDS,
+  DESIGNATION_WAIT_MS,
   orchestratorRevocations,
   orchestratorSeatFor,
   orchestratorSeatProjectForKey,
@@ -579,6 +581,18 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
       seat,
     },
   };
+}
+
+/** The recorded answer of a finished rotation, for the seat it replaced asking
+    again (#5490). It reads the record and nothing else: no summarizer, no
+    publication, no launch, and no settling of anybody else's. */
+export function recordedRotationAnswer(seat: OrchestratorSeat): SeatCommandResult {
+  const { status, body } = replayedSeatResponse(seat);
+  const from = orchestratorRevocations().filter(row => row.project === seat.project && row.conversationId === seat.predecessorConversationId)
+    .sort((left, right) => right.seatEpoch - left.seatEpoch)[0];
+  return { status, body: { ...body, project: seat.project,
+    rotatedFrom: { conversationId: seat.predecessorConversationId, path: from?.path ?? null, seatEpoch: from?.seatEpoch ?? null },
+    triggeredBy: seat.triggeredBy ?? null, mandateDisposition: "replaced" } };
 }
 
 export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatTransitionBlocker {
@@ -1242,7 +1256,7 @@ function agentSeatSizingRefusal(
   return refusal ? { status: 400, body: { error: refusal, code: "sizing_refused", admission: "refused" } } : null;
 }
 
-type RotationDelivery = Pick<OrchestratorSeat, "roleTable" | "linkedRotation">;
+type RotationDelivery = Pick<OrchestratorSeat, "roleTable" | "linkedRotation" | "confirmsDesignation">;
 
 function seatDelivery(seat: RotationDelivery & { mandate: string }): string {
   return seat.linkedRotation
@@ -1567,10 +1581,16 @@ async function runOrchestratorSeatRequest(
      fit the delivery bound with the instruction on it. */
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
+  const confirmsDesignation = rotation?.confirmsDesignation === true;
+  /* Read again here: composing may have waited, and a launch admitted since
+     then owns the text it was admitted with. */
+  const ownPending = confirmsDesignation ? orchestratorSeatFor(project).pending : null;
   const begun = beginOrchestratorSeatIntent({
     assertOwner: admission?.assertOwner,
     project,
     mandate,
+    confirmsDesignation,
+    refreshMandate: ownPending?.intent.clientRequestId === clientRequestId && unadmittedBeforeConfirmation(ownPending, dependencies),
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
     roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     linkedRotation: rotation?.linkedRotation,
@@ -2090,11 +2110,17 @@ async function runOrchestratorRotation(
      successor's one instruction was to read a transcript that does not exist. */
   const readable = readablePredecessor(project, incumbent, dependencies);
   const notes = typeof rawBody.handoffNotes === "string" ? rawBody.handoffNotes : "";
+  /* This prompt reaches the successor before the designation commits, and a
+     failed launch leaves the incumbent in charge (#5490). The request's own key
+     asks the seat record which of the two happened (`designationStanding`). */
+  const confirmCall = `get_orchestrator(${JSON.stringify({ project, designation: clientRequestId })})`;
+  const rechecks = `every ${DESIGNATION_RECHECK_SECONDS} s, ${DESIGNATION_WAIT_MS / 1000 / DESIGNATION_RECHECK_SECONDS} times at most`;
   const handoff: HandoffParts = {
+    designation: `Your designation is pending: ${incumbent.conversationId} keeps the seat until yours commits. Change nothing until ${confirmCall} answers designation.state committed; on pending or unknown ask again ${rechecks}; otherwise end your turn. A later commit wakes you.`,
     header: [
       isLegatusProject(project)
         ? `You are taking over the Legatus seat from ${incumbent.conversationId}.`
-        : `You are replacing orchestrator conversation ${incumbent.conversationId} for project ${project}. Its manager authority is revoked; its session and card remain on the board, linked to yours.`,
+        : `You are replacing orchestrator conversation ${incumbent.conversationId} for project ${project}. Its session and card remain on the board, linked to yours.`,
       ...(readable
         ? [
           readable.conversationId === incumbent.conversationId
@@ -2106,7 +2132,7 @@ async function runOrchestratorRotation(
         ]),
     ],
     compactHeader: [
-      `You replace ${incumbent.conversationId} for ${project}. Its manager authority is revoked.`,
+      `You replace ${incumbent.conversationId} for ${project}.`,
       readable
         ? `Read the last available predecessor before acting via ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
         : "No predecessor has readable turns. Reconstruct state from the board and these notes.",
@@ -2279,6 +2305,16 @@ interface RotationComposition {
   predecessor: { path: string; engine: "claude" | "codex" } | null;
 }
 
+/** A pending rotation an earlier release recorded, whose text says the
+    predecessor has already lost its authority, and which no launch was ever
+    admitted for: a restart came between the two (#5490). Nothing holds its
+    digest, so it can still be told the truth. An admitted launch keeps the
+    exact text it was admitted with. */
+function unadmittedBeforeConfirmation(pending: OrchestratorSeat, dependencies: SeatCommandDependencies): boolean {
+  return pending.intent.mode === "spawn" && !pending.confirmsDesignation
+    && dependencies.launchSettlement({ launchId: pending.intent.launchId, clientRequestId: pending.intent.clientRequestId }).kind === "unreserved";
+}
+
 function composeRotationMandate(
   input: RotationComposition,
   dependencies: SeatCommandDependencies,
@@ -2287,9 +2323,10 @@ function composeRotationMandate(
      (`executeOrchestratorSeatRequest` replays it), so recomposing here would
      only spend another summarizer run on text nobody reads. */
   const pending = orchestratorSeatFor(input.project).pending;
-  if (pending && pending.intent.clientRequestId === input.clientRequestId && pending.intent.error === null) {
+  if (pending && pending.intent.clientRequestId === input.clientRequestId && pending.intent.error === null
+    && !unadmittedBeforeConfirmation(pending, dependencies)) {
     return { kind: "composed", mandate: pending.mandate, handoff: null, files: [],
-      delivery: { roleTable: pending.roleTable, linkedRotation: pending.linkedRotation } };
+      delivery: { roleTable: pending.roleTable, linkedRotation: pending.linkedRotation, confirmsDesignation: pending.confirmsDesignation } };
   }
   const split = splitMandate(input.base);
   /* First rotation: no prior handoffs to compact, so no summarizer run — the
@@ -2356,7 +2393,7 @@ function renderRotationMandate(
   return {
     kind: "composed",
     mandate: composed.mandate,
-    delivery: { roleTable: composed.roleTable, linkedRotation: composed.linkedRotation },
+    delivery: { roleTable: composed.roleTable, linkedRotation: composed.linkedRotation, confirmsDesignation: true },
     files: composed.files,
     handoff: {
       history: source,
