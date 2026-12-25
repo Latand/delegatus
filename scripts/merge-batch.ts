@@ -12,7 +12,7 @@ import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenanc
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
 import { redactBounded } from "../src/lib/monitor/redact";
 import { recordStageBatchGate, stageBatchGateRecorded } from "../src/lib/git/stageAttemptGuard";
-import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
+import { compareTests, parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 import { batchTests, gatePlan, isBrowserTest, reviewedTestReader, selectTreeTests, type GatePlan, type TreeTestFile } from "./gate-plan";
 import { isDeclaredRepository } from "../bin/forge-app-token.mjs";
@@ -31,24 +31,47 @@ const suiteIdentity = (site: TestSite) => site.suitePath ?? site.suite;
 const testIdentity = (site: TestSite) => site.kind === "error" ? JSON.stringify([site.file, "<file fault>"])
   : JSON.stringify([site.file, suiteIdentity(site), site.name, site.occurrence ?? 0]);
 const namesakeIdentity = (site: TestSite) => JSON.stringify([site.file, suiteIdentity(site), site.name]);
+// A reordered registration keeps its source location. Identical callback
+// text alone cannot tell two separate calls apart. A repeated call from
+// the same line supplies no evidence about which instance ran.
+function observationKey(site: TestSite): string | undefined {
+  if (!site.ambiguous) return testIdentity(site);
+  return site.registrationFingerprint && site.sourceLine
+    ? JSON.stringify([namesakeIdentity(site), site.sourceLine, site.registrationFingerprint]) : undefined;
+}
+function uniqueRegistration(run: TestRun, site: TestSite): boolean {
+  const key = observationKey(site);
+  return !!key && (!site.ambiguous || [...run.failures, ...run.passed, ...run.skipped ?? []]
+    .filter(other => observationKey(other) === key).length === 1);
+}
 export const INCOMPLETE_FILE = "<incomplete file: no usable report>";
 export const fileFault = (file: string, name: string): TestSite => ({ file, suite: "", name, kind: "error" });
 /** A complete focused report without the requested case proves absence, even
  * when the full file aborts. Skipped and unreported cases prove nothing. */
 type BatchTestRun = TestRun & { absent?: TestSite[]; registered?: TestSite[] };
 
-/** Native main's failures and file faults are pre-existing. A file main could
- * not complete is compared on completed cases and cases proven absent from
- * main's registered inventory by a focused rerun (see `mainCases`). */
+/** Failures matched on native main and its file faults are pre-existing.
+ * When main cannot complete a file, use completed cases and cases proven
+ * absent from main's registered inventory by a focused rerun (see `mainCases`). */
 export function compareBatchTests(base: BatchTestRun, candidate: TestRun) {
-  const failed = new Set(base.failures.map(testIdentity));
-  const passed = new Set(base.passed.map(testIdentity));
+  const baseCompleted = new Set(base.completed), candidateCompleted = new Set(candidate.completed);
+  const hasCompletePair = (site: TestSite) => site.kind === "test" && baseCompleted.has(site.file) && candidateCompleted.has(site.file);
+  const matched = new Set<TestSite>();
+  compareTests(base, candidate, (after, before) => {
+    if (hasCompletePair(after) && uniqueRegistration(base, before) && uniqueRegistration(candidate, after)
+      && observationKey(before) === observationKey(after)) matched.add(after);
+  });
+  const failed = new Set(base.failures.filter(site => !site.ambiguous).map(testIdentity));
   const absent = new Set(base.absent?.map(testIdentity));
   const incomplete = new Set(base.failures.filter(site => site.name === INCOMPLETE_FILE).map(site => site.file));
   const result = { preExisting: [] as TestSite[], introduced: [] as TestSite[], uncompared: [] as TestSite[] };
   for (const site of candidate.failures) {
-    if (failed.has(testIdentity(site))) result.preExisting.push(site);
-    else if (site.kind === "test" && incomplete.has(site.file) && !passed.has(testIdentity(site)) && !absent.has(testIdentity(site))) result.uncompared.push(site);
+    if (hasCompletePair(site)) {
+      if (matched.has(site)) result.preExisting.push(site); else result.introduced.push(site);
+      continue;
+    }
+    if (!site.ambiguous && failed.has(testIdentity(site))) result.preExisting.push(site);
+    else if (site.kind === "test" && incomplete.has(site.file) && observed(base, site) !== "pass" && !absent.has(testIdentity(site))) result.uncompared.push(site);
     else result.introduced.push(site);
   }
   return result;
@@ -73,9 +96,11 @@ export const UNATTRIBUTABLE_RULE = "rule: no removal clears it, so nothing narro
 /** Missing, skipped and unreported assertions are no observation at all:
  * they provide neither passing nor failing evidence. */
 function observed(run: TestRun, test: TestSite): "pass" | "fail" | "unreported" {
-  if (run.failures.some(site => testIdentity(site) === testIdentity(test))) return "fail";
+  if (!uniqueRegistration(run, test)) return "unreported";
+  const key = observationKey(test);
+  if (run.failures.some(site => observationKey(site) === key)) return "fail";
   if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "unreported";
-  return run.passed.some(site => testIdentity(site) === testIdentity(test)) ? "pass" : "unreported";
+  return run.passed.some(site => observationKey(site) === key) ? "pass" : "unreported";
 }
 /** A removal that does not report the case did not clear it. */
 const removalOutcome = (run: TestRun, test: TestSite): "pass" | "fail" => observed(run, test) === "pass" ? "pass" : "fail";
@@ -167,13 +192,11 @@ export async function halveMembers(prs: number[], probe: (kept: number[]) => Pro
 }
 
 function caseOutcome(run: TestRun, test: TestSite) {
-  if (test.kind !== "test" || test.ambiguous || run.failures.some(site => site.file === test.file && site.kind === "error")) {
+  if (test.kind !== "test" || run.failures.some(site => site.file === test.file && site.kind === "error")) {
     throw new Error("Incomplete local test evidence for " + test.file);
   }
-  const matches = (site: TestSite) => !site.ambiguous && testIdentity(site) === testIdentity(test)
-    && JSON.stringify(site.suitePath) === JSON.stringify(test.suitePath);
-  if (run.failures.some(matches)) return "fail";
-  if (run.passed.some(matches)) return "pass";
+  const outcome = observed(run, test);
+  if (outcome !== "unreported") return outcome;
   throw new Error("Probe did not report " + test.file + " > " + test.name);
 }
 
@@ -1261,6 +1284,7 @@ export class MergeBatch {
           addUnique(sample.registered ??= [], registeredTests(parsed));
           if ((result.code === 0) !== (parsed.failures.length === 0)) parsed.failures.push(fileFault(file, `<runner exit ${result.code} disagrees with report>`));
           sample.failures.push(...parsed.failures); sample.passed.push(...parsed.passed); sample.completed.push(file);
+          if (parsed.skipped?.length) (sample.skipped ??= []).push(...parsed.skipped);
           continue;
         }
       }
@@ -1523,7 +1547,8 @@ export class MergeBatch {
     // another main file must never suppress a regression that removal clears.
     await this.movedTests(state, baseline, tests);
     addUnique(result.preExisting, compareBatchTests(baseline, { failures: tests, passed: [], completed: [], elapsedMs: 0 }).preExisting);
-    addUnique(result.preExisting, tests.filter(site => !baseline.passed.some(other => testIdentity(other) === testIdentity(site))
+    addUnique(result.preExisting, tests.filter(site => !site.ambiguous && !baseline.registered?.some(other => namesakeIdentity(other) === namesakeIdentity(site))
+      && !baseline.passed.some(other => testIdentity(other) === testIdentity(site))
       && baseline.failures.some(other => other.kind === "test" && other.file !== site.file && other.name === site.name)));
     const pending = tests.filter(site => !result.preExisting.includes(site));
     if (!pending.length) return result;
@@ -1564,7 +1589,7 @@ export class MergeBatch {
     // observations. This sample has no lifetime beyond this candidate tuple.
     const baseline = await this.testSubject(state, files);
     const ensureUsable = (sample: BatchTestRun) => {
-      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || site.ambiguous
+      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || !uniqueRegistration(sample, site)
         || site.name.startsWith("<runner exit "))) throw new Error("Incomplete or ambiguous batch test evidence");
       return sample;
     };
