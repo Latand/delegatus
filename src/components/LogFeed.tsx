@@ -43,7 +43,7 @@ import { orderedConversationTail } from "./conversation/tailOrder";
 import { DeputyBlock, SeatSpeakerLine } from "./conversation/DeputyBlock";
 import { interleaveDeputyBlocks, placeDeputyBlocks, resumedSeatRows } from "./conversation/deputyPlacement";
 import { useSeatDeputies } from "./orchestrator/seatDeputies";
-import { transcriptInstant } from "./feed/transcriptOrder";
+import { messageInstant, transcriptInstant } from "./feed/transcriptOrder";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import {
   publishTranscriptEchoes,
@@ -139,6 +139,7 @@ function timelineSource(row: ConversationRow): FeedSource {
       kind: "message", key: row.key, anchorKey: row.anchorKey ?? null, at: recorded ?? row.entry?.at ?? null,
       from: "person", name: "", conversationId: null, text: row.entry?.text || row.canonical?.text || "", pictures: [], files: [],
       entry: null, sent: row, ...(row.waiting ? { waiting: true as const } : {}), ...(recorded === null ? { browserTime: true as const } : {}),
+      sentAt: row.canonical?.sentAt ?? null,
     };
     return { item, src: row.src, row };
   }
@@ -1563,6 +1564,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
       const at = "ts" in item ? timestampMilliseconds(item.ts) : null;
+      const sentAt = messageInstant(record);
       if (holdsMandate && heldCard && item === firstMandateRecord) return [{ kind: "item", key, anchorKey, record, item: heldCard } as ConversationRow];
       if (item.kind === "sysmsg" && item.deliveredMessage?.engineMessageId
         && withheldNativeRecords.has(item.deliveredMessage.engineMessageId)) return [];
@@ -1620,6 +1622,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             entry: boundEntry,
             canonical: {
               at,
+              sentAt,
               text: canonicalText,
               selectedContext: provenanceLookup.forItem(item)?.selectedContext
                 ?? boundEntry.selectedContext
@@ -1639,7 +1642,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             anchorKey: null,
             src,
             entry: boundEntry,
-            canonical: { at, text: canonicalText },
+            canonical: { at, sentAt, text: canonicalText },
           } as ConversationRow,
           { kind: "item", key: rowKey, anchorKey, record, item, speakText, speechIndex, speakOffset, speechId } as ConversationRow,
         ];
@@ -1672,6 +1675,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
           entry: bound ?? null,
           canonical: {
             at,
+            sentAt,
             text: item.text,
             selectedContext: (item.kind === "user" ? item.selectedContext : undefined)
               ?? provenanceLookup.forItem(item)?.selectedContext
@@ -2217,7 +2221,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                       menuScope={memoryKey ?? undefined}
                       entry={from.entry}
                       canonical={from.canonical}
-                      at={item.at}
+                      at={item.sentAt ?? item.at}
                       pictures={item.pictures.length || item.files.length ? [...item.pictures, ...item.files] : undefined}
                       switchHold={outboxSwitchHold}
                       session={outboxSession}

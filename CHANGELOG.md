@@ -18,6 +18,9 @@ compatibility raises the major version.
   0.180.0 lets its own automatic reviewer answer. Delegatus now names you as
   the reviewer, unless the account's Codex config names another one. A
   project's own Codex config no longer changes who answers.
+- **A person's message shows who wrote it and when again.** The name and the
+  time stand above every message, on the desktop and the phone, and a picture
+  sent without words has them too ([#5565]).
 
 ## [2.9.0] — 2026-12-25
 
@@ -8991,4 +8994,5 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#5535]: https://github.com/Latand/delegatus/pull/5535
 [#5547]: https://github.com/Latand/delegatus/pull/5547
 [#5561]: https://github.com/Latand/delegatus/pull/5561
+[#5565]: https://github.com/Latand/delegatus/pull/5565
 [#5567]: https://github.com/Latand/delegatus/pull/5567
