@@ -1,7 +1,7 @@
 "use client";
 
 import { Folders, X } from "lucide-react";
-import { startTransition, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { startTransition, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { catalogPositions, firstFileAtPath, formatConversationHash, isArchivedPredecessor, parseConversationHash, resolveConversationTarget, withoutArchivedPredecessors, type ConversationHash } from "@/lib/accounts/identity";
 import { navigateToFragment, NOTIFICATION_OPEN_MESSAGE, setFragmentNavigator } from "@/lib/navigation/fragmentNavigation";
@@ -40,7 +40,8 @@ import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/d
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
 import { openConversationView } from "./onDemand/conversation";
-import { FirstCardsContext } from "./skeletons";
+import { readPlace } from "./mobile/phoneKanbanPlace";
+import { parseTimelinePreference, timelineStorageKey } from "./kanban/boardTimelineStore";
 import { openingColumn } from "./mobile/openingColumn";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
@@ -333,8 +334,6 @@ function ViewerApp() {
      (docs/design/needs-attention.md §5). */
   const { files: allFiles, pipelines } = useDismissalOverlay(polledFiles, polledPipelines);
   const tasks = usePrototypeDismissalOverlay(polledTasks);
-  /* Which task holds each conversation: a feed reads its files for it. */
-  const conversationTasks = useConversationTaskIndex(tasks, pipelines);
   /* Whether the server answers (#2071 D7): one reading for every surface, from
      the files streak above and the runtime stream; no request of its own. */
   const reach = useDerivedServerReach({ catalogFailures, failingSince, lastSuccessAt });
@@ -495,15 +494,20 @@ function ViewerApp() {
     const selected = selectDashboard(files);
     return selected;
   }, [files, dashboardProject, selectDashboard]);
-  // Only the first saved render may take this shortcut. A late set of links
-  // must never shrink an already drawn board or replace a task someone opened.
-  const first = useContext(FirstCardsContext);
+  // The saved board can open before the early links arrive, or offline.
+  // Never wait for those links or apply a later answer to a drawn column.
   const [whole, setWhole] = useState(!isMobile);
-  const opening = useMemo(() => !whole && isMobile && restored && cached && !loaded && phoneTopKey === "board" && first?.project === dashboardProject
-    && dashboardProject !== OVERVIEW ? openingColumn(first, tasks, pipelines, dashboardFiles) : null,
-  [whole, isMobile, restored, cached, loaded, phoneTopKey, first, dashboardProject, tasks, pipelines, dashboardFiles]);
+  const opening = useMemo(() => {
+    if (whole || !isMobile || !restored || !cached || loaded || phoneTopKey !== "board" || dashboardProject === OVERVIEW) return null;
+    if (location.hash && !/^#p=[^&]+$/.test(location.hash)) return null;
+    if (parseTimelinePreference(readStored(timelineStorageKey(dashboardProject))).view === "timeline") return null;
+    return openingColumn(dashboardProject, readPlace(dashboardProject), tasks, pipelines, dashboardFiles);
+  }, [whole, isMobile, restored, cached, loaded, phoneTopKey, dashboardProject, tasks, pipelines, dashboardFiles]);
   if (!whole && restored && cached && !opening) setWhole(true);
   const finishOpening = useCallback(() => startTransition(() => setWhole(true)), []);
+  // No conversation is on screen yet. Build the feed's file grants with
+  // the full board, or immediately if a tap opens a conversation.
+  const conversationTasks = useConversationTaskIndex(opening ? [] : tasks, opening ? [] : pipelines);
   /* Every certified answer refreshes the names this browser remembers, so
      the next cold start names the project before its first answer (#2071). */
   useEffect(() => {

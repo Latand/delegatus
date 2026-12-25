@@ -9,7 +9,6 @@ import type { SchemeLayout } from "@/components/scheme/layout";
 import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
 
-import { firstPhoneCards } from "./firstPhoneCards";
 import { openingColumn } from "./openingColumn";
 import { attentionKey, buildPhoneKanban, columnEmpty, DONE_WINDOW, nearestWithWork, shownPipeline, type PhoneRow } from "./phoneKanbanModel";
 
@@ -89,15 +88,13 @@ test("the opening column takes only matching saved tasks and their conversations
   const saved = task("focus", "assigned", [files[0]!.path]);
   const tasks = [saved, task("other", "blocked")];
   const pipelines = [lane("linked", "running", [saved.id], { agentPath: files[1]!.path }), lane("other", "running", ["other"])];
-  const first = firstPhoneCards({ files: [], tasks: [saved], pipelines: [], flows: [] }, "fixture", "assigned", null, NOW);
-  expect(first.cards.map(card => card.key)).toEqual(["task:focus"]);
-  first.cards[0]!.title = "A later title";
-  expect(openingColumn(first, tasks, pipelines, files)).toEqual({ tasks: [saved], pipelines: [pipelines[0]], files: files.slice(0, 2) });
-  expect(openingColumn(first, [], pipelines, files)).toBeNull();
-  expect(openingColumn(first, [task("focus", "blocked")], pipelines, files)).toBeNull();
-  expect(openingColumn({ ...first, project: "elsewhere" }, tasks, pipelines, files)).toBeNull();
-  expect(openingColumn({ ...first, cards: [...first.cards, ...first.cards] }, tasks, pipelines, files)).toBeNull();
-  expect(openingColumn({ ...first, cards: [{ ...first.cards[0]!, key: "pipeline:linked" }] }, tasks, pipelines, files)).toBeNull();
+  const place = { column: "assigned" as const, offsets: {}, doneShown: 20 };
+  const elsewhere = task("separate", "assigned", [], { project: "elsewhere" });
+  expect(openingColumn("fixture", place, [...tasks, elsewhere], pipelines, files)).toEqual({ tasks: [saved], pipelines: [pipelines[0]], files: files.slice(0, 2) });
+  expect(openingColumn("fixture", place, [], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", place, [saved], pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, column: "inbox" }, tasks, pipelines, files)).toBeNull();
+  expect(openingColumn("fixture", { ...place, offsets: { assigned: 400 } }, tasks, pipelines, files)).toBeNull();
 });
 
 function layout(files: readonly FileEntry[]): SchemeLayout {

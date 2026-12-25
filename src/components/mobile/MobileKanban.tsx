@@ -1065,7 +1065,10 @@ export function MobileKanban(props: MobileKanbanProps) {
     if (element) pages.current.set(status, element);
     else pages.current.delete(status);
   }])));
-  const [firstCards] = useState(() => firstScreenCards(typeof window === "undefined" ? 0 : window.innerHeight));
+  // The saved project board has a header, tabs and a dock above and below
+  // its cards. Leave the seat out of the estimate because it can be folded.
+  const [firstCards] = useState(() => firstScreenCards(typeof window === "undefined" ? 0
+    : Math.max(0, window.innerHeight - (props.onFirstScreen ? 144 : 0))));
   const boardCards = Object.values(phone.columns).reduce((sum, column) => sum + column.pinned.length + column.cards.length + column.unlinked.length, 0);
   const { onFirstScreen } = props;
   const columnFill = usePhoneColumnFill(project, active, pages, !onFirstScreen && boardCards <= firstCards, onFirstScreen);

@@ -13,6 +13,10 @@ import { FailureToast, onDemand } from "./onDemand/onDemand";
 const Dashboard = onDemand(() => import("./Viewer").then(module => module.Viewer),
   ({ failure }) => <><BootShell /><FailureToast failure={failure} /></>);
 
+// Only the shell and its links consume the short answer. Keep its arrival
+// from restarting a dashboard render in progress.
+const dashboard = <Dashboard />;
+
 // Start the phone's saved read independently of dashboard evaluation. The
 // cache still checks the reader before accepting anything from storage.
 if (typeof window !== "undefined" && window.matchMedia?.(MOBILE_LAYOUT_QUERY).matches) {
@@ -57,5 +61,5 @@ export function ViewerStart() {
       for (const event of events) window.removeEventListener(event, clear);
     };
   }, [signedOut]);
-  return <FirstCardsContext.Provider value={signedOut ? null : first}><Dashboard /></FirstCardsContext.Provider>;
+  return <FirstCardsContext.Provider value={signedOut ? null : first}>{dashboard}</FirstCardsContext.Provider>;
 }
