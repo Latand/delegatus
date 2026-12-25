@@ -493,10 +493,13 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     /** The recorded operation answers the recorded request; an older release's operation answers none. */
     const requested = () => saved.setup.operationId !== undefined && saved.setup.approval?.operationId === saved.setup.operationId ? saved.setup.approval : null;
     const obsoleteOperation = () => { const request = requested(); return request !== null && request.scriptHash !== scriptHash; };
+    /** The request whose reply never arrived, while its draft is still the one in use. */
+    const unanswered = () => { const sent = saved.setup.approval;
+      return approving() && !saved.setup.operationId && sent && !sent.succeeded && sent.operationId === undefined && sent.draftId === saved.setup.draftId ? sent : null; };
     /** The approval of another script still runs on this configuration. One
      * that a published row postponed has ended and is not waited for. */
     const runningForAnother = (config: EnvironmentConfiguration) => approving() && saved.state !== "ready" && saved.setup.configId === config.id
-      && obsoleteOperation() && !requested()!.succeeded;
+      && (obsoleteOperation() && !requested()!.succeeded || unanswered() !== null && unanswered()!.scriptHash !== scriptHash && carriesRequired(config));
     // The retry count and the deadline are one window, and it belongs to the
     // row. Publication closes it, so only a row that leaves `ready` opens a
     // new one here. No draft, script or readiness change may move it; only the
@@ -605,7 +608,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
         }
         // A completed receipt cannot approve the new setup, whether or not the
         // version it made is published. A running operation is waited for.
-        if (config.ready && (saved.state === "ready" || saved.setup.configurationRevision !== undefined || !saved.setup.operationId && saved.setup.scriptHash !== scriptHash)) {
+        if (config.ready && (saved.state === "ready" || saved.setup.configurationRevision !== undefined || !saved.setup.operationId && saved.setup.scriptHash !== scriptHash && !runningForAnother(config))) {
           // A postponed approval has one try.
           const window = left && !postponed ? { retries: 0, deadlineAt: now() + 10 * 60_000 }
             : { ...windowForUnpublished(), ...(postponed && saved.state === "ready" ? { retries: 2 } : {}) };
@@ -752,6 +755,16 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       await checkpoint({ state: "approving", setup: { ...saved.setup, ...draft } }, true); guard();
     }
     const draftId = saved.setup.draftId!;
+    const approvalKey = () => saved.setup.approvalAttempt ? digest(JSON.stringify([saved.setup.intent, saved.setup.approvalAttempt])) : saved.setup.intent;
+    const begin = async (sent: NonNullable<CloudEnvironmentBinding["setup"]["approval"]>) => {
+      const operationId = await backend!.begin(configId, draftId, sent.draftRevision, approvalKey());
+      await checkpoint({ setup: { ...saved.setup, operationId, approval: { ...sent, operationId, succeeded: false } } }, true); guard();
+    };
+    // While the ready version can stay in use, a request for an earlier script that
+    // went unanswered (its reply is lost, or another preparation still waits
+    // for it) is sent again under its own key before the draft changes. The
+    // provider names the operation it already runs, and that one is waited for.
+    if (runningForAnother(config) && unanswered()) await begin(unanswered()!);
     if (!saved.setup.operationId) {
       const revision = await backend.configureDraft(configId, draftId, derived.installScript); guard();
       // A lost reply finds its unanswered request and reuses the key. Another
@@ -762,9 +775,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
         && sent.scriptHash === scriptHash && sent.draftId === draftId && sent.draftRevision === revision;
       await checkpoint({ template: pendingTemplate(), setup: { ...saved.setup, draftRevision: revision, scriptHash, leftOut: leftOut() ? saved.setup.leftOut : undefined,
         ...(same ? {} : { provenScriptHash: provenScriptHash(saved.setup), intent: nextIntent("approve", draftId, revision, scriptHash), approval: { scriptHash, draftId, draftRevision: revision, succeeded: false } }) } });
-      const approvalKey = saved.setup.approvalAttempt ? digest(JSON.stringify([saved.setup.intent, saved.setup.approvalAttempt])) : saved.setup.intent;
-      const operationId = await backend.begin(configId, draftId, revision, approvalKey);
-      await checkpoint({ setup: { ...saved.setup, operationId, approval: { ...saved.setup.approval!, operationId, succeeded: false } } }, true); guard();
+      await begin(saved.setup.approval!);
     }
     operationRead = true;
     if (await backend.operation(saved.setup.operationId!, saved.setup.environmentId!)) {

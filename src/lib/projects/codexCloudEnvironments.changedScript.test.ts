@@ -6,7 +6,7 @@ import { deriveRepositorySetup, type RepositorySetupFiles } from "./cloudEnviron
 
 // The declarations change while an approval runs, or after one completed: the
 // earlier receipt neither withdraws the ready version nor blocks the next approval.
-const { fixture, cleanup } = declarationTestContext();
+const { fixture, restart, cleanup } = declarationTestContext();
 afterEach(cleanup);
 
 const minute = 60_000, rootScript = deriveRepositorySetup(bunRoot).installScript;
@@ -111,6 +111,43 @@ for (const create of [false, true]) for (const [name, [make, withdraw]] of Objec
     }
   });
 }
+
+const keys = (f: Running["f"]) => new Set(f.backend.calls.filter(call => call.path.endsWith("/approve/begin")).map(call => call.body.idempotency_key)).size;
+for (const create of [false, true]) test(`${create ? "created" : "adopted"}: a script changed while the request for another one waits for its reply starts no second approval`, async () => {
+  const { f, files, options } = await readyOnRoot(create), before = keys(f), fetch = f.backend.dependencies.fetch;
+  const accepted = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(); let held = false;
+  f.backend.dependencies.fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (!held && url.endsWith("/approve/begin")) { held = true; accepted.resolve(); await release.promise; }
+    return response;
+  };
+  files["web/bun.lock"] = ""; options.pending = true; const first = f.prepare(); await accepted.promise;
+  try { files[".python-version"] = "3.12\n"; expect(await f.prepare()).toMatchObject({ state: "pending" }); } finally { release.resolve(); }
+  expect(await first).toMatchObject({ state: "pending" }); expect(keys(f)).toBe(before + 1);
+  options.pending = false; f.advance(2000); expect(await f.prepare()).toMatchObject({ state: "pending" }); f.advance(2000);
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(keys(f)).toBe(before + 2); expect(script(f)).toBe(deriveRepositorySetup(files).installScript);
+});
+
+const begin = `/v1/environment-configs/${environmentId}/drafts/draft-fixture/approve/begin`;
+test("a request whose reply was lost with the process is asked for again before a changed or withdrawn script", async () => {
+  const { f, files, options, started } = await readyOnRoot(false);
+  files["web/bun.lock"] = ""; options.pending = true; await restart(f, begin);
+  delete files["web/bun.lock"]; expect(await restart(f)).toMatchObject({ state: "pending" }); f.advance(2000);
+  files["web/bun.lock"] = ""; expect(await restart(f)).toMatchObject({ state: "pending" });
+  expect(started()).toBe(2); expect(keys(f)).toBe(1);
+  options.pending = false; f.advance(2000);
+  expect(await restart(f)).toMatchObject({ state: "ready", environmentId }); expect(keys(f)).toBe(1);
+}, 30_000);
+
+test("a lost request that cannot be asked for again keeps the ready version and gives way to the new script", async () => {
+  const { f, files } = await readyOnRoot(false), fetch = f.backend.dependencies.fetch;
+  files["web/bun.lock"] = ""; await restart(f, begin); files[".python-version"] = "3.12\n";
+  f.backend.dependencies.fetch = async (url, init) => url.endsWith("/approve/begin") ? Response.json({}, { status: 409 }) : fetch(url, init);
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId }); expect(script(f)).toBe(rootScript);
+  f.backend.dependencies.fetch = fetch;
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId }); expect(script(f)).toBe(deriveRepositorySetup(files).installScript);
+}, 30_000);
 
 test("a root pin that changes during a failing approval is approved on the next attempt", async () => {
   const { f, files, options, started } = await changedWhileRunning();

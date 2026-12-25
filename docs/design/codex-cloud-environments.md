@@ -299,7 +299,11 @@ version that turns ready all continue the open window.
 One rule identifies an approval: the generated script, the draft that carries
 it and that draft's revision. `setup.approval` records all three before
 `approve/begin` leaves. A request without an answer is sent again with the same
-idempotency key, also across a restart. The key changes when one of the three
+idempotency key, also across a restart. While the ready version can stay in use,
+that happens even when another script is due by then: the provider names the
+operation it already runs, and the new script waits for it. When the provider
+refuses, the ready version is published and the new script gets the next approval.
+The key changes when one of the three
 changes or when the earlier request was answered. A script changed back to an
 earlier one gets its own key too, because its draft has a new revision. An
 operation begun for one script is never evidence for another. A draft that
