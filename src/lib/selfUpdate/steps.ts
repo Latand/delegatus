@@ -219,6 +219,14 @@ export function releaseBuilt(dir: string, sha: string): boolean {
   return builtRevision(dir) === sha && existsSync(join(dir, ".next", "BUILD_ID"));
 }
 
+/** Whether a deploy from `checkout` made this release: the directory is named by
+ * the commit it holds, and the checkout's own registration and the release's
+ * pointer name each other. */
+export async function releaseRegisteredBy(dir: string, sha: string, checkout: string, git: typeof runGit = runGit): Promise<boolean> {
+  try { return basename(dir) === sha.slice(0, 12) && (await releaseIdentity(dir, checkout, git)).sha === sha; }
+  catch { return false; }
+}
+
 /** Restore only missing tracked paths left by an interrupted removal. */
 export async function prepareExistingRelease(dir: string, checkout?: string, git: typeof runGit = runGit, signal?: AbortSignal): Promise<string | null> {
   signal?.throwIfAborted();
@@ -518,13 +526,12 @@ export class UpdateRunner {
         const code = await command(["git", "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`], checkout);
         const fetched = (await this.ports.revParse(TIP_REF, checkout)).trim();
         if (fetched !== target) {
-          // Automatic admission freezes a green revision while its original
-          // cohort finishes. Later merges may advance main without invalidating
-          // that revision. Verify it is still on main before building it;
-          // manual updates retain the exact-tip check and rewrites fail closed.
+          // Every update installs a checked green revision, which can precede
+          // a red or unfinished tip, and automatic admission freezes its
+          // target while the cohort finishes. Later merges do not invalidate
+          // it: verify it is still on the branch; rewrites fail closed.
           const ancestry = ["git", "merge-base", "--is-ancestor", target, fetched];
-          const ancestor = (this.state.trigger === "auto" || this.state.trigger === "seat")
-            && await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
+          const ancestor = await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
           if (!ancestor) {
             throw new StepError({ kind: "remote-moved", expected: shortSha(target), fetched: shortSha(fetched) }, `The remote moved since the last check (${shortSha(target)} → ${shortSha(fetched)}). Check again.`);
           }
@@ -536,7 +543,9 @@ export class UpdateRunner {
         /* A directory an earlier attempt at this target left is reused. */
         if (this.ports.exists(release)) {
           const refusal = await (this.ports.prepareExistingRelease ?? prepareExistingRelease)(release, checkout);
-          if (refusal) { push(refusal, false); throw new CommandFailure(1); }
+          // A refusal is no command exit: it reaches the panel and the
+          // automatic-update reason in its own words.
+          if (refusal) throw new StepError({ kind: "error", text: refusal }, refusal);
           return command(["git", "checkout", "--detach", target], release);
         }
         return command(["git", "worktree", "add", "--detach", release, target], checkout);

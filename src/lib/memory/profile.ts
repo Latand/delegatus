@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { Locale } from "@/lib/i18n/core";
 import { proseLanguage } from "@/lib/i18n/proseLanguage";
 import { isCrossProjectRoleScope } from "./roleScopes";
-import type { RoleMemoryProjectView, RuleView, ScopeView } from "./roleTypes";
+import type { RoleMemoryProjectView, ScopeView } from "./roleTypes";
+import type { ProfileRule } from "./roleViewSource";
 import type { MemoryProfileView, ProfileAnswer, ProfileBasis, ProfileError, ProfilePart, ProfileRow } from "./profileTypes";
 
 export const PROFILE_PROMPT_VERSION = 1;
@@ -12,15 +13,15 @@ export const OVERALL_SCOPE = "overall";
 export class MemoryProfileError extends Error {
   constructor(public readonly code: ProfileError) { super(code); this.name = "MemoryProfileError"; }
 }
-export type ProfileInput = { scope: string; label: string; rules: RuleView[]; basis: ProfileBasis; hash: string; compact: string; withWhy: boolean };
+export type ProfileInput = { scope: string; label: string; rules: ProfileRule[]; basis: ProfileBasis; hash: string; compact: string; withWhy: boolean };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /** The project's active launch scopes, including each cross-project role separately. */
-export function profileInputs(view: RoleMemoryProjectView): ProfileInput[] {
+export function profileInputs(view: ProfileRulesView): ProfileInput[] {
   const scopes = view.scopes.filter(scope => scope.active.length);
   const withWhy = scopes.reduce((n, scope) => n + scope.active.reduce((m, rule) => m + [...rule.rule].length + [...rule.why].length, 0), 0) <= PROFILE_INPUT_LIMIT;
   if (scopes.reduce((n, scope) => n + scope.active.reduce((m, rule) => m + [...rule.rule].length, 0), 0) > PROFILE_INPUT_LIMIT) throw new MemoryProfileError("size");
-  const input = (scope: string, label: string, rules: RuleView[]): ProfileInput => ({
+  const input = (scope: string, label: string, rules: ProfileRule[]): ProfileInput => ({
     scope, label, rules, withWhy, basis: rules.map(({ id, changedAt }) => ({ id, changedAt })),
     hash: hash([scope, withWhy, rules.map(({ id, rule, why }) => [id, rule, why])]),
     compact: rules.map((rule, index) => `${index + 1}. ${rule.rule}${withWhy && rule.why ? ` | why: ${rule.why}` : ""}`).join("\n"),
@@ -79,7 +80,7 @@ export function basisChanges(before: ProfileBasis, after: ProfileBasis) {
   return { added: after.filter(rule => !prior.has(rule.id)).length, rewritten: after.filter(rule => prior.has(rule.id) && prior.get(rule.id) !== rule.changedAt).length, removed: before.filter(rule => !current.has(rule.id)).length };
 }
 export type ProfileRulesView = Pick<RoleMemoryProjectView, "project" | "enabled"> & {
-  scopes: Array<Pick<ScopeView, "scope" | "kind" | "roleId"> & { active: Array<Pick<RuleView, "id" | "changedAt">> }>;
+  scopes: Array<Pick<ScopeView, "scope" | "kind" | "roleId"> & { active: ProfileRule[] }>;
 };
 export function profileView(view: ProfileRulesView, locale: Locale, model: string, row: ProfileRow | null): MemoryProfileView {
   const active = new Set(view.scopes.flatMap(scope => scope.active.map(rule => rule.id)));

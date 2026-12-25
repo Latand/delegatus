@@ -215,6 +215,28 @@ test("a plain conversation folder previews without writes and creates a baseline
   expect(f.spawnInputs).toHaveLength(0);
 });
 
+test("a conversation in a folder with an unfinished .git drafts a pipeline on its first commit", async () => {
+  const f = await fixture(true);
+  fs.mkdirSync(path.join(f.repo, ".git", "refs", "heads"), { recursive: true });
+  f.ports.pipeline.preflightRepo = (await import("./engine")).defaultPipelinePorts().preflightRepo;
+  const input = await f.createInput();
+  expect(fs.readdirSync(path.join(f.repo, ".git"))).toEqual(["refs"]);
+  const result = await createConversationDraft(f.request, input, f.ports);
+  expect(result.status).toBe(201);
+  expect(await f.git(f.repo, "rev-list", "--count", "HEAD")).toBe("1");
+});
+
+test("history that lands in an unfinished .git after the preview keeps it untouched and names the repair", async () => {
+  const f = await fixture(true);
+  const ref = path.join(f.repo, ".git", "refs", "heads", "main");
+  fs.mkdirSync(path.dirname(ref), { recursive: true });
+  const input = await f.createInput();
+  fs.writeFileSync(ref, "a".repeat(40));
+  await expect(createConversationDraft(f.request, input, f.ports)).rejects.toMatchObject({ message: expect.stringContaining(`mv '${path.join(f.repo, ".git")}'`) });
+  expect(fs.readFileSync(ref, "utf8")).toBe("a".repeat(40));
+  expect(loadPipelines()).toEqual([]);
+});
+
 test("plain conversation admission preserves the initialiser refusal in preview and create", async () => {
   const f = await fixture(true);
   for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(f.repo, String(i).padStart(26, "d") + ".txt"), "document\n");

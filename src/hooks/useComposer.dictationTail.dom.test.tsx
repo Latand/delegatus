@@ -8,14 +8,18 @@ import { ComposerBar } from "@/components/ComposerBar";
 import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
 import { invalidateLiveToken } from "@/hooks/useDictation";
 import { en } from "@/lib/i18n/en";
-import { DICTATION_DRAIN_MS } from "@/lib/transcribe/dictationSession";
+import { DICTATION_BUFFER_SAMPLES, DICTATION_DRAIN_MS } from "@/lib/transcribe/dictationSession";
+import { dictationAudioStore } from "@/lib/transcribe/dictationAudioStore";
+import { installComposerStorageForTests, type ComposerStorageForTests } from "@/test-helpers/composerStorage";
 
 /*
- * An incomplete stop always leaves a visible missing-tail warning.
+ * An incomplete stop never erases what was on screen and always says exactly
+ * what is kept: the words in the field, the audio in this browser or not.
  *
  * Every case drives the real `useComposer` over fake sockets (OpenAI's
- * transcription socket and Soniox's) and reads the composer's
- * own `status` after the received text has been inserted: inserting text clears
+ * transcription socket and Soniox's), a fake microphone and, where a composer
+ * keeps its audio, a process-local IndexedDB. It reads the composer's own
+ * `status` after the received text has been inserted: inserting text clears
  * the status, so a warning raised before the insert is lost.
  */
 
@@ -73,12 +77,13 @@ let provider = "openai";
 /* A lost connection after Stop recovers through the batch route; by default that recovery fails too. */
 let batchAnswer = () => new Response(null, { status: 503 });
 const uploads: number[] = [];
-const fakeFetch = (async (url: unknown) => {
+const uploadSizes: number[] = [];
+const fakeFetch = (async (url: unknown, init?: RequestInit) => {
   const target = String(url);
   if (target.endsWith("/diagnostics")) return new Response(null, { status: 204 });
   if (target.endsWith("/token")) return Response.json({ provider, token: "fixture" });
   if (target.endsWith("/backend")) return Response.json({ backend: provider });
-  if (target.endsWith("/api/transcribe")) { uploads.push(1); return batchAnswer(); }
+  if (target.endsWith("/api/transcribe")) { uploads.push(1); uploadSizes.push(((init!.body as FormData).get("file") as File).size); return batchAnswer(); }
   throw new Error(`Unexpected fixture request ${target}`);
 }) as typeof fetch;
 for (const [key, value] of Object.entries({
@@ -98,17 +103,20 @@ function Harness() {
   useLayoutEffect(() => { composer = result; });
   return null;
 }
-/* The real composer bar, so an edit goes through the field the operator types in. */
+/* The real composer bar, so an edit goes through the field the operator types in. With a
+   scope, the composer keeps its dictation audio in IndexedDB under that draft key. */
+let scope: string | undefined;
 function BarHarness() {
-  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: (text?: string) => { submitted.push(text); } });
+  const result = useComposer({ initialText: () => "", persistText: () => {}, submit: (text?: string) => { submitted.push(text); }, dictationScope: scope });
   useLayoutEffect(() => { composer = result; });
   return (
     <ComposerBar composer={result} placeholder="Prompt" textareaAriaLabel="Prompt" imageAriaLabel="Add images"
-      leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" sendIdleClassName="bg-accent" />
+      leftSlot={null} sendLabelIdle="Send" sendLabelRecording="Stop" />
   );
 }
-function mount(which: string, bar = false) {
-  provider = which; batchAnswer = () => new Response(null, { status: 503 }); uploads.length = 0;
+function mount(which: string, bar = false, keepScope = false) {
+  if (!keepScope) scope = undefined;
+  provider = which; batchAnswer = () => new Response(null, { status: 503 }); uploads.length = 0; uploadSizes.length = 0;
   invalidateLiveToken(); AudioFixture.processors = []; Socket.latest = undefined; submitted.length = 0;
   const host = dom.document.createElement("div"); dom.document.body.append(host);
   root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(bar ? <BarHarness /> : <Harness />));
@@ -135,10 +143,22 @@ function turn(ws: Socket, item: string, text: string) {
   ws.emit({ type: "conversation.item.input_audio_transcription.completed", item_id: item, transcript: text });
 }
 const draft = () => composer.textRef.current;
-/* The existing message in the active language; no new copy. */
-const missingTail = () => ({ kind: "err" as const, text: en["dictation.tailMissing"] });
+/* What a lost transcription says, exactly, in the active language. */
+const lost = (seconds: number, shown: boolean, saved: boolean) => [en["dictation.notRecognized"].replace("{seconds}", String(seconds)),
+  en[shown ? "dictation.shownKept" : "dictation.nothingShown"], en[saved ? "dictation.audioSaved" : "dictation.audioNotSaved"]].join(" ");
+const lostStatus = (seconds: number, shown: boolean) => ({ kind: "err" as const, text: lost(seconds, shown, false) });
+const notice = () => dom.document.querySelector("[data-testid='dictation-stored']") as unknown as HTMLElement | null;
+const retryButton = () => dom.document.querySelector("[data-dictation-retry]") as unknown as HTMLButtonElement | null;
+const soniox = (ws: Socket, text: string) => ws.emit({ tokens: [{ text, is_final: false }] });
+const final = (ws: Socket, text: string, end: number) => ws.emit({ tokens: [{ text, start_ms: 0, end_ms: end, is_final: true }, { text: "<end>", is_final: true }] });
+let storage: ComposerStorageForTests | null = null;
+/* The fake IndexedDB settles on microtasks and React on its scheduler; a few real turns drain both. */
+const settleAll = async () => { for (let i = 0; i < 5; i++) { await tick(); await settleReact(); } };
 
-afterEach(() => { flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren(); });
+afterEach(() => {
+  flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren();
+  storage?.uninstall(); storage = null;
+});
 afterAll(async () => {
   await new Promise((resolve) => realSetTimeout(resolve, 20));
   Date.now = originalNow; dom.setTimeout = originalWindowTimeout; dom.clearTimeout = originalWindowClear;
@@ -216,7 +236,7 @@ test("OpenAI: Stop with the socket held open past the drain deadline uploads the
   expect(submitted).toEqual([]); expect(composer.status).toBeNull();
 });
 
-test("OpenAI: Stop, then the drain deadline and a failed batch recovery, keeps the draft and says the tail is missing", async () => {
+test("OpenAI: Stop, then the drain deadline and a failed batch recovery, keeps the draft and says what was not transcribed", async () => {
   mount("openai");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
   phrase(); turn(ws, "item-1", "received words"); audio();
@@ -224,10 +244,10 @@ test("OpenAI: Stop, then the drain deadline and a failed batch recovery, keeps t
   await advance(8000);
   expect(await stopped).toBeNull();
   expect(draft()).toBe("received words");
-  expect(composer.status).toEqual(missingTail());
+  expect(composer.status).toEqual(lostStatus(1, false));
 });
 
-test("OpenAI: a close after Stop and before the final keeps the draft and says the tail is missing", async () => {
+test("OpenAI: a close after Stop and before the final keeps the draft and says what was not transcribed", async () => {
   mount("openai");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
   phrase(); turn(ws, "item-1", "received words"); audio();
@@ -236,10 +256,10 @@ test("OpenAI: a close after Stop and before the final keeps the draft and says t
   expect(await stopped).toBeNull();
   await settleReact();
   expect(draft()).toBe("received words");
-  expect(composer.status).toEqual(missingTail());
+  expect(composer.status).toEqual(lostStatus(1, false));
 });
 
-test("OpenAI: a close after Stop with nothing received still says the tail is missing", async () => {
+test("OpenAI: a close after Stop with nothing received still says what was not transcribed", async () => {
   mount("openai");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
   const stopped = composer.dictation.stop(); await tick();
@@ -247,17 +267,171 @@ test("OpenAI: a close after Stop with nothing received still says the tail is mi
   expect(await stopped).toBeNull();
   await settleReact();
   expect(draft()).toBe("");
-  expect(composer.status).toEqual(missingTail());
+  expect(composer.status).toEqual(lostStatus(1, false));
 });
 
-test("Soniox control: the Stop deadline keeps the committed draft and says the tail is missing", async () => {
+test("Soniox: the Stop deadline recovers the unconfirmed audio through batch; when that fails too the shown words stay in the field", async () => {
   mount("soniox");
   await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
-  ws.emit({ tokens: [{ text: "kept", start_ms: 0, end_ms: 100, is_final: true }, { text: "<end>", is_final: true }] });
-  ws.emit({ tokens: [{ text: "unconfirmed", is_final: false }] });
+  final(ws, "kept", 100);
+  audio(); soniox(ws, "unconfirmed"); await settleReact();
   const stopped = composer.dictation.stop(); await tick();
-  await advance(8000);
+  await advance(8000); await settleAll();
+  expect(uploads).toHaveLength(1);
   expect(await stopped).toBeNull();
-  expect(draft()).toBe("kept");
-  expect(composer.status).toEqual(missingTail());
+  expect(draft()).toBe("kept unconfirmed");
+  // Without a storage scope the audio was not kept, and the notice says so.
+  expect(composer.status).toEqual(lostStatus(1, true));
+});
+
+test("Soniox: a recovery that transcribes no words keeps the words that were on screen", async () => {
+  mount("soniox");
+  batchAnswer = () => Response.json({ text: "" });
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open(); audio();
+  final(ws, "kept", 100);
+  audio(); soniox(ws, "still shown"); await settleReact();
+  ws.drop(); await settleReact();
+  const stopped = composer.dictation.stop(); await settleAll();
+  expect(uploads).toHaveLength(1);
+  const text = await stopped; flushSync(() => { if (text) composer.insertSpoken(text); }); await settleReact();
+  expect(draft()).toBe("kept still shown"); expect(composer.status).toBeNull();
+});
+
+/*
+ * The P0 of 2026-12-19, step by step: Soniox live text on screen, the connection drops, the
+ * operator presses Stop while the chip says it is reconnecting, and the final transcription
+ * fails. On main the field went empty, no audio was kept and the notice claimed the text was in
+ * the draft. Now the words stay in the field, the audio stays in IndexedDB, the notice says both,
+ * and «Retry transcription» transcribes the stored audio and puts its text where the kept words were.
+ */
+test("incident: a drop, Stop while reconnecting and a failed final transcription keep the shown words and the audio; retry replaces them", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  flushSync(() => composer.setText("Typed first."));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 20; i++) audio();
+  final(ws, "Confirmed words.", 100);
+  for (let i = 0; i < 20; i++) audio();
+  soniox(ws, "and these were on screen"); await settleReact();
+  expect(field().value).toBe("Typed first. Confirmed words. and these were on screen");
+  ws.drop(); await settleReact();
+  expect(composer.dictation.reconnecting).toBe(true); expect(composer.dictation.phase).toBe("rec");
+  // The words stay on screen through the drop.
+  expect(field().value).toBe("Typed first. Confirmed words. and these were on screen");
+  for (let i = 0; i < 10; i++) audio();
+  const stopped = composer.dictation.stop(); await settleAll();
+  expect(await stopped).toBeNull(); await settleAll();
+  expect(uploads).toHaveLength(1);
+  // Nothing on screen was erased: the words are in the field, and nothing was sent.
+  expect(draft()).toBe("Typed first. Confirmed words. and these were on screen");
+  expect(field().value).toBe(draft()); expect(submitted).toEqual([]);
+  // The notice says what is kept and offers the retry; the audio is in the store.
+  expect(notice()!.textContent).toContain(lost(5, true, true));
+  expect(retryButton()!.textContent).toBe(en["dictation.retry"]);
+  expect(composer.status).toBeNull();
+  const kept = await dictationAudioStore()!.pending(scope);
+  expect(kept.map(row => [row.end - row.base, row.shownText])).toEqual([[1600 * 49, "and these were on screen"]]);
+  // The retry fails while the network is still down: the audio stays and the notice says so.
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(uploads).toHaveLength(2);
+  expect(notice()!.textContent).toContain(`${en["dictation.retryFailed"]} ${en["dictation.audioSaved"]}`);
+  expect(draft()).toBe("Typed first. Confirmed words. and these were on screen");
+  // The network is back: the stored audio is transcribed and replaces the kept words in place.
+  batchAnswer = () => Response.json({ text: "and these words came back." });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(uploads).toHaveLength(3); expect(uploadSizes.at(-1)).toBe(44 + 1600 * 49 * 2);
+  expect(draft()).toBe("Typed first. Confirmed words. and these words came back.");
+  expect(notice()).toBeNull();
+  // A transcribed recording leaves the store.
+  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+  expect(submitted).toEqual([]);
+});
+
+test("after a reload the stored recording is offered again, and its retry still works", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 10; i++) audio();
+  soniox(ws, "words before the reload"); await settleReact();
+  ws.drop(); await settleReact();
+  expect(await composer.dictation.stop()).toBeNull(); await settleAll();
+  expect(notice()).not.toBeNull();
+  // The page reloads: a new composer over the same draft key (the draft itself came back from storage).
+  flushSync(() => root!.unmount()); dom.document.body.replaceChildren();
+  const host = dom.document.createElement("div"); dom.document.body.append(host);
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<BarHarness />));
+  flushSync(() => composer.setText("words before the reload"));
+  await settleAll();
+  expect(notice()!.textContent).toContain(lost(1, true, true));
+  batchAnswer = () => Response.json({ text: "words recovered after the reload." });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(draft()).toBe("words recovered after the reload.");
+  expect(notice()).toBeNull();
+});
+
+test("a page closed mid-recording leaves its audio and shown words; the next composer of that draft restores both", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  flushSync(() => composer.setText("Typed first."));
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 10; i++) audio();
+  soniox(ws, "half a sentence"); await settleReact();
+  // The composer goes away mid-recording (a closed card, a reload): that is not the operator's discard.
+  flushSync(() => root!.unmount()); dom.document.body.replaceChildren(); await settleAll();
+  const host = dom.document.createElement("div"); dom.document.body.append(host);
+  root = createRoot(host as unknown as HTMLElement); flushSync(() => root!.render(<BarHarness />));
+  await settleAll();
+  // The words that were on screen come back into the field, and the audio is offered for a retry.
+  expect(draft()).toBe("half a sentence");
+  expect(notice()!.textContent).toContain(lost(1, true, true));
+  batchAnswer = () => Response.json({ text: "half a sentence, finished." });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(draft()).toBe("half a sentence, finished.");
+  expect(notice()).toBeNull();
+});
+
+test("the operator's own discard deletes the stored audio and offers no retry", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 20; i++) audio();
+  soniox(ws, "never mind"); await settleReact();
+  flushSync(() => composer.dictation.discard()); await settleAll();
+  expect(notice()).toBeNull();
+  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+  expect(draft()).toBe("");
+});
+
+test("a long outage fills the buffer: recording continues into IndexedDB, and Stop transcribes everything from there", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  const second = () => AudioFixture.processors.at(-1)!.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(16000).fill(0.25) } });
+  second(); ws.drop(); await settleReact();
+  // No connection comes back: well past the 190-second buffer, the recording goes on.
+  for (let i = 1; i < DICTATION_BUFFER_SAMPLES / 16000 + 20; i++) { second(); if (i % 20 === 0) await settleAll(); }
+  await settleAll();
+  expect(composer.dictation.phase).toBe("rec"); expect(composer.dictation.offline).toBe(true);
+  expect(composer.dictation.reconnecting).toBe(false);
+  expect(dom.document.querySelector("[data-mic-offline]")?.textContent).toContain(en["mic.offline"]);
+  expect(uploads).toHaveLength(0); expect(composer.status).toBeNull();
+  batchAnswer = () => Response.json({ text: "every word of the outage" });
+  expect(await composer.dictation.stop()).toBeNull(); await settleAll(); await settleAll();
+  // Stop transcribed the stored audio at once: all of it, in one route-sized upload, and nothing waits any more.
+  expect(uploads).toHaveLength(1); expect(uploadSizes[0]).toBe(44 + (DICTATION_BUFFER_SAMPLES + 20 * 16000) * 2);
+  expect(draft()).toBe("every word of the outage");
+  expect(notice()).toBeNull(); expect(composer.dictation.offline).toBe(false);
+  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+});
+
+test("a recording transcribed in full leaves nothing in the store", async () => {
+  storage = installComposerStorageForTests(); scope = "llvDraft:seat-telegram-posts";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  for (let i = 0; i < 20; i++) audio();
+  const stopped = composer.dictation.stop(); await tick();
+  final(ws, "all of it", 2000); ws.emit({ finished: true });
+  expect(await stopped).toBe(""); await settleAll();
+  expect(draft()).toBe("all of it"); expect(notice()).toBeNull();
+  expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
 });

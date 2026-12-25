@@ -184,12 +184,14 @@ function isRuntimeSwitches(value: unknown): boolean {
     && seat(item.from) && seat(item.to)
     && typeof item.from.conversationId === "string" && textOrNull(item.from.launchId) && textOrNull(item.from.sessionId) && textOrNull(item.from.agentPath)
     && typeof item.to.accountId === "string" && typeof item.to.accountPinned === "boolean"
+    && (item.to.accountFallback === undefined || item.to.accountFallback === true)
     && ["cutAt", "continuedAt", "settledAt", "stopDispatchedAt"].every(key => item[key] === undefined || typeof item[key] === "string" && Number.isFinite(Date.parse(item[key])))
     && (item.reconfigureNoop === undefined || typeof item.reconfigureNoop === "boolean")
     && (item.retry === undefined || item.retry && typeof item.retry.reason === "string" && item.retry.reason.length <= 2000
       && typeof item.retry.requestedAt === "string" && Number.isFinite(Date.parse(item.retry.requestedAt))
       && (item.retry.completedAt === undefined || typeof item.retry.completedAt === "string" && Number.isFinite(Date.parse(item.retry.completedAt)))
       && (item.retry.operatorStoppedAt === undefined || typeof item.retry.operatorStoppedAt === "string" && Number.isFinite(Date.parse(item.retry.operatorStoppedAt)))
+      && (item.retry.blockedAt === undefined || typeof item.retry.blockedAt === "string" && Number.isFinite(Date.parse(item.retry.blockedAt)))
       && (item.retry.pendingReason === undefined || typeof item.retry.pendingReason === "string" && item.retry.pendingReason.length <= 2000))
     && (item.rollback === undefined || typeof item.rollback === "boolean")
     && (item.continuationKey === undefined || typeof item.continuationKey === "string")
@@ -211,6 +213,7 @@ function isStageSuspension(value: unknown): boolean {
     && (suspension.stoppedAt === undefined || dated(suspension.stoppedAt))
     && (suspension.stopRevision === undefined || Number.isSafeInteger(suspension.stopRevision) && (suspension.stopRevision as number) >= 0)
     && (suspension.operatorStoppedAt === undefined || dated(suspension.operatorStoppedAt))
+    && (suspension.hostResident === undefined || suspension.hostResident === true)
     && (suspension.retryRequestedAt === undefined || dated(suspension.retryRequestedAt))
     && (suspension.hold === undefined || isSuspensionHold(suspension.hold));
 }
@@ -223,6 +226,20 @@ function isSuspensionHold(value: unknown): boolean {
     && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
 }
 
+/** The continuation custody a failed attempt records when its head is published,
+    with the head published before it when there was one. */
+function isHeadContinuation(value: unknown, nested = false): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return ["sha", "parentSha"].every(key => typeof row[key] === "string" && /^[0-9a-f]{40}$/i.test(row[key] as string))
+    && typeof row.at === "string" && Number.isFinite(Date.parse(row.at))
+    && (row.by === "operator" || row.by === "agent")
+    && (row.conversationId === undefined || typeof row.conversationId === "string")
+    && (row.parkedReason === undefined || typeof row.parkedReason === "string")
+    && (row.published === undefined || !nested && isHeadContinuation(row.published, true));
+}
+
 /** New optional cleanup checkpoints keep legacy repair rows readable. */
 function isPublicationRepairCheckpoint(value: unknown): boolean {
   if (value === undefined) return true;
@@ -231,7 +248,8 @@ function isPublicationRepairCheckpoint(value: unknown): boolean {
   const sha = (item: unknown) => typeof item === "string" && /^[0-9a-f]{40}$/.test(item);
   const paths = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string"
     && item.length > 0 && !item.includes("\0") && !path.isAbsolute(item) && !item.split("/").includes(".."));
-  return (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
+  return (repair.retainedHead === undefined || sha(repair.retainedHead))
+    && (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
       && typeof repair.cleanHead.branch === "string" && !!repair.cleanHead.branch
       && (repair.cleanHead.ignoredPaths === undefined || paths(repair.cleanHead.ignoredPaths)))
     && (repair.rollback === undefined || !!repair.rollback && [repair.rollback.index, repair.rollback.tree, repair.rollback.afterTree].every(sha)
@@ -280,6 +298,12 @@ function isSetupResult(value: unknown): boolean {
     && typeof setup.stderr === "string" && setup.stderr.length <= 16_000;
 }
 
+function isCloudTaskSync(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const sync = value as Record<string, unknown>;
+  return (sync.state === "started" || sync.state === "returned") && Array.isArray(sync.taskIds) && sync.taskIds.every(id => typeof id === "string");
+}
+
 function isAttempt(value: unknown, index: number): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const attempt = value as Record<string, unknown>;
@@ -288,6 +312,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && (attempt.n === 1 || (attempt.accounting as import("./accounting").AttemptAccounting).repeatReason !== null)) &&
     attempt.n === index + 1 && isSetupResult(attempt.setup) &&
     (attempt.cloud === undefined || isCloudStageAttempt(attempt.cloud)) &&
+    (attempt.cloudTaskSync === undefined || isCloudTaskSync(attempt.cloudTaskSync)) &&
     (attempt.executionRuntime === undefined || ["local", "cloud", "cloud-then-local"].includes(String(attempt.executionRuntime))) &&
     (attempt.decisionAnswerId === undefined || (typeof attempt.decisionAnswerId === "string" && attempt.decisionAnswerId.length > 0 && attempt.decisionAnswerId.length <= 200)) &&
     (attempt.historical === undefined || typeof attempt.historical === "boolean") &&
@@ -334,6 +359,8 @@ function isAttempt(value: unknown, index: number): boolean {
     )) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
+    isRefusedStageReport(attempt.refusedReport) &&
+    isLostWorkContinuations(attempt.lostWorkContinuations) &&
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
@@ -344,6 +371,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && ["passedSha", "acceptedSha", "mainSha"].every((key) => typeof (attempt.publicationIntegration as Record<string, unknown>)[key] === "string"
         && /^[0-9a-f]{40}$/i.test((attempt.publicationIntegration as Record<string, string>)[key]))
     )) &&
+    isHeadContinuation(attempt.headContinuation) &&
     isPublicationRepairCheckpoint(attempt.publicationRepair) &&
     isPublicationTextRepair(attempt.publicationTextRepair) &&
     isTerminalOutputPublication(attempt.terminalOutputPublication) &&
@@ -386,7 +414,9 @@ function isAttempt(value: unknown, index: number): boolean {
     isStageSuspension(attempt.suspension) &&
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&
+    (attempt.fallbackAccountId === undefined || typeof attempt.fallbackAccountId === "string") &&
     (attempt.runtimeAccountPin === undefined || isNullableString(attempt.runtimeAccountPin)) &&
+    (attempt.claudeAccountKept === undefined || typeof attempt.claudeAccountKept === "string") &&
     (attempt.memoryCap === undefined || normalizeAgentMemoryCap(attempt.memoryCap) !== null) &&
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&
@@ -417,6 +447,8 @@ function isRestoreContinuation(value: unknown): boolean {
     && ["conversationId", "transcriptPath"].every(key => typeof record[key] === "string" && record[key].length > 0)
     && (record.acceptedAt === undefined || timestamp(record.acceptedAt))
     && (record.promptBoundary === null || Number.isSafeInteger(record.promptBoundary) && Number(record.promptBoundary) >= 0)
+    && (record.lostTasks === undefined || typeof record.lostTasks === "string")
+    && (record.decisionAnswerId === undefined || typeof record.decisionAnswerId === "string" && record.decisionAnswerId.length > 0)
     && Number.isSafeInteger(record.count) && Number(record.count) >= 1 && Number(record.count) <= 3
     && typeof record.clientMessageId === "string" && record.clientMessageId.length > 0 && record.clientMessageId.length <= 300;
 }
@@ -558,6 +590,28 @@ function isStageReport(value: unknown): boolean {
     && isStageProvenance(report.provenance)
     && (report.provenanceFence === undefined || (typeof report.provenanceFence === "string" && /^[0-9a-f]{64}$/.test(report.provenanceFence)))
     && Number.isSafeInteger(report.calls) && (report.calls as number) >= 1;
+}
+
+function isRefusedStageReport(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const report = value as Record<string, unknown>;
+  return typeof report.at === "string" && Number.isFinite(Date.parse(report.at))
+    && (report.turnStartedAt === undefined || report.turnStartedAt === null || Number.isFinite(report.turnStartedAt))
+    && isActor(report.actor)
+    && stageVerdictFrom(report.verdict, { allowLegacySeverityOnly: true }) !== null
+    && isNullableString(report.summary)
+    && (report.result === undefined || typeof report.result === "string")
+    && (report.taskSummary === undefined || isTaskSummaryContent(report.taskSummary))
+    && (report.worktree === undefined || isNullableString(report.worktree));
+}
+
+function isLostWorkContinuations(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const spent = value as Record<string, unknown>;
+  return Number.isSafeInteger(spent.count) && Number(spent.count) >= 1
+    && typeof spent.at === "string" && Number.isFinite(Date.parse(spent.at));
 }
 
 function isStageReportEntry(value: unknown): boolean {
@@ -833,10 +887,21 @@ function isPublicationCommand(value: unknown): boolean {
     && typeof command.waitRoot === "string" && command.waitRoot.length > 0;
 }
 
+function isPublicationOrigin(origin: import("./types").PublicationOrigin | undefined): boolean {
+  if (origin === undefined) return true;
+  if (!origin || typeof origin !== "object") return false;
+  if (origin.source === "automatic-recovery") return origin.decisionId === null;
+  return origin.source === "owner-action" && isActor(origin.actor)
+    && typeof origin.decisionId === "string" && !!origin.decisionId
+    && (origin.memberId === undefined || typeof origin.memberId === "string" && !!origin.memberId)
+    && (origin.retry === undefined || Boolean(origin.retry && typeof origin.retry.after === "string"
+      && origin.retry.after && typeof origin.retry.challenge === "string" && /^[0-9a-f]{64}$/.test(origin.retry.challenge)));
+}
+
 function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> {
   if (!value || typeof value !== "object") return false;
   const delivery = value as NonNullable<Pipeline["delivery"]>;
-  if (!isPublicationCommand(delivery.operation?.executor?.command)) return false;
+  if (!isPublicationOrigin(delivery.operation?.origin) || !isPublicationCommand(delivery.operation?.executor?.command)) return false;
   const runLock = delivery.operation?.executor?.runLock;
   if (runLock !== undefined && (!runLock || typeof runLock.path !== "string" || !runLock.path
     || typeof runLock.identity !== "string" || !/^\d+:\d+$/.test(runLock.identity))) return false;
@@ -868,6 +933,8 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && /^[0-9a-f]{40}$/i.test(delivery.pendingPullRequestRefresh.sha)
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
+      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass"
+        || delivery.pendingPullRequestRefresh.kind === "fix-review")
       && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
     && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
       && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
@@ -952,6 +1019,7 @@ function isDecisionAnswer(value: unknown): boolean {
     && Number.isSafeInteger(answer.nextAttempt) && (answer.nextAttempt as number) > (answer.attempt as number)
     && typeof answer.question === "string"
     && typeof answer.answer === "string" && answer.answer.trim().length > 0 && answer.answer.length <= MAX_DECISION_ANSWER_CHARS
+    && (answer.sameConversation === undefined || answer.sameConversation === true)
     && isActor(answer.actor) && typeof answer.at === "string";
 }
 
@@ -1002,7 +1070,9 @@ export function isPipelineMerge(value: unknown): boolean {
     && Array.isArray(merge.updates) && merge.updates.every((update) => Boolean(update) && typeof update === "object"
       && typeof (update as Record<string, unknown>).requestedAt === "string" && isNullableString((update as Record<string, unknown>).head)
       && [(update as Record<string, unknown>).commit, (update as Record<string, unknown>).base]
-        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha))))
+        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha)))
+      && ((update as Record<string, unknown>).attempt === undefined
+        || (Number.isSafeInteger((update as Record<string, unknown>).attempt) && ((update as Record<string, unknown>).attempt as number) >= 0)))
     && isStringList(merge.seenChecks)
     && (merge.optionalFailedChecks === undefined || isStringList(merge.optionalFailedChecks))
     && isNullableString(merge.head) && isNullableString(merge.headSeenAt)
@@ -1079,6 +1149,9 @@ function isPipelineShape(value: unknown): value is Pipeline {
     isCloseCustody(pipeline) &&
     (pipeline.activationCloseRequested === undefined || typeof pipeline.activationCloseRequested === "boolean") &&
     (pipeline.delivery === undefined || (isDelivery(pipeline.delivery) && (!pipeline.delivery.active || pipeline.delivery.ownerId === pipeline.id))) &&
+    (pipeline.publicationRetryGate === undefined || (pipeline.publicationRetryGate !== null
+      && typeof pipeline.publicationRetryGate === "object" && !Array.isArray(pipeline.publicationRetryGate)
+      && (pipeline.publicationRetryGate.after === undefined || typeof pipeline.publicationRetryGate.after === "string" && !!pipeline.publicationRetryGate.after))) &&
     isPublicationRecovery(pipeline.publicationRecovery) &&
     (pipeline.creationRequest === undefined || (typeof pipeline.creationRequest.key === "string" && !!pipeline.creationRequest.key && typeof pipeline.creationRequest.digest === "string")) &&
     (pipeline.refreshOf === undefined || isRefreshOf(pipeline.refreshOf)) &&
@@ -1141,6 +1214,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
       && pipeline.legacyReviewConversions.length <= MAX_LEGACY_REVIEW_CONVERSIONS && pipeline.legacyReviewConversions.every(isLegacyReviewConversion))) &&
     (pipeline.graphEdits === undefined || (Array.isArray(pipeline.graphEdits) && pipeline.graphEdits.length <= MAX_PIPELINE_GRAPH_EDITS && pipeline.graphEdits.every(isGraphEdit))) &&
     (pipeline.publicationAdmission === undefined || (Boolean(pipeline.publicationAdmission && typeof pipeline.publicationAdmission === "object")
+      && isPublicationOrigin(pipeline.publicationAdmission.origin)
       && typeof pipeline.publicationAdmission.id === "string" && /^[0-9a-f]{40}$/i.test(pipeline.publicationAdmission.sha)
       && /^[0-9a-f]{64}$/.test(pipeline.publicationAdmission.fence) && ["pending", "settled"].includes(pipeline.publicationAdmission.state)
       && (pipeline.publicationAdmission.error === undefined || typeof pipeline.publicationAdmission.error === "string"))) &&

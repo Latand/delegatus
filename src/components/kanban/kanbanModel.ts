@@ -20,7 +20,7 @@ import { sameFileExceptSizeAndMtime, taskWorkflowMembershipKey, type TaskWorkflo
 import { workingSince } from "@/components/workingSince";
 import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
 import { turnIsRunning } from "@/components/turnDuration";
-import { DONE_TASK_BOARD_RETENTION_MS, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
+import { DONE_TASK_BOARD_RETENTION_MS, finishedPastRetention, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
 
@@ -29,6 +29,7 @@ import { pastAttempts, type PastAttempt, type WorkingConversations } from "./pip
 import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanStageChip } from "./pipelineSummary";
 import { awaitsName, placeholderTitle } from "./placeholderTitle";
 import { reuseKanbanModel, structurallyEqual } from "./reuseKanbanModel";
+import { cloudStageRunning } from "./stageIdentity";
 
 export { summarizePipeline };
 export type { KanbanLoop, KanbanPipeline, KanbanStageChip };
@@ -124,6 +125,8 @@ export interface KanbanCard {
   stepSummary: TaskStepsSummary | null;
   /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`, less a paused lane's hostless stages). */
   working: number;
+  /** A lane's current stage is running in a provider's cloud (`cloudStageRunning`). */
+  cloud: boolean;
   /** Something on the card needs the operator: `reasons` is not empty. */
   needsYou: boolean;
   /** Why, oldest first: every member's flagged reason and every lane parked
@@ -303,6 +306,14 @@ export interface KanbanModelInput {
       reader open on another card in Assigned, the launched card stands under
       that card, where the draft stood, and does not push it out of the window. */
   launched?: (file: FileEntry) => boolean;
+  /** Older finished tasks the operator opened from the hidden tray in this
+      document. Each stands in its column whatever its completion age and
+      whatever narrows the board, because the operator asked for that card;
+      nothing about the task is written, so its completion date stays. A map
+      also says, per task, which group hide that Show found (`groupHidden.at`,
+      null for none): the card stands over that one hide, and a hide recorded
+      after it hides the group again. */
+  opened?: ReadonlySet<string> | ReadonlyMap<string, string | null>;
   /** Epoch seconds. */
   now: number;
 }
@@ -462,14 +473,14 @@ export type TimelineGroup = "working" | "needs-you" | "still" | "still-long";
 
 /**
  * The chart's one grouping (docs/design/board-timeline-manager-view.md §4), first
- * match wins. «Working» is the kanban's own count (`card.working`, by
- * `isWorkingAgent`), so the chart's top and the green numbers agree. A task that
+ * match wins. «Working» is an agent at work on this machine (`card.working`, by
+ * `isWorkingAgent`) or a stage running in the cloud (`card.cloud`). A task that
  * needs the operator stays in his own group however long it is quiet. The rest
  * stand; those quiet for longer than the board's «recent» span (the one that
  * keeps a card above the Without-motion divider) are the tail of «Stopped».
  */
 export function timelineGroup(card: KanbanCard, nowMs: number): TimelineGroup {
-  if (card.working > 0) return "working";
+  if (card.working > 0 || card.cloud) return "working";
   if (card.motion.key === "needs-you") return "needs-you";
   return workedRecently(card, nowMs) ? "still" : "still-long";
 }
@@ -755,13 +766,13 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       // taskShowsOnBoard reads the clock only at completion + retention; its
       // resurfacing checks read the immutable membership/seat/lane inputs.
       // Optimistically completing a task starts its window at this tick.
-      const expired = status === "done" && task.status === "done"
-        && now * 1000 > Date.parse(task.doneAt ?? task.updatedAt) + DONE_TASK_BOARD_RETENTION_MS;
-      const dependencies = [band, task, status, input.seat, pipelines, holdsSeat, laneWorkedRecently, expired];
+      const expired = status === "done" && finishedPastRetention(task, now * 1000);
+      const opened = input.opened?.has(task.id) ?? false;
+      const dependencies = [band, task, status, input.seat, pipelines, holdsSeat, laneWorkedRecently, expired, opened];
       const previous = cache?.visibility.get(band.id);
       const visibility = previous && sameValues(previous.dependencies, dependencies) ? previous : {
         dependencies,
-        visible: taskShowsOnBoard(status === task.status ? task : { ...task, status, ...(status === "done" ? { doneAt: new Date(now * 1000).toISOString() } : {}) }, bandHoldsMembers(band) || (laneWorkedRecently && !task.boardChoice), {
+        visible: opened || taskShowsOnBoard(status === task.status ? task : { ...task, status, ...(status === "done" ? { doneAt: new Date(now * 1000).toISOString() } : {}) }, bandHoldsMembers(band) || (laneWorkedRecently && !task.boardChoice), {
           now: now * 1000, holdsSeat, seat: input.seat,
           members: memberNodes.map(member => member.file!), pipelines,
         }),
@@ -777,7 +788,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     const previousClock = cache?.previous.get(band.id)?.dependencies[2];
     if (memberClock && structurallyEqual(previousClock, clockKey)) clockKey = previousClock;
     const cacheable = Boolean(task) || memberClock;
-    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget];
+    /* The group hide the operator's Show of this older task stands over. */
+    const shownOverHide = task?.groupHidden && input.opened instanceof Map && input.opened.get(task.id) === task.groupHidden.at;
+    const dependencies: unknown[] = [task, workflow, clockKey, status, input.seat, task ? statusOverrides?.get(task.id) : undefined, holdTarget, shownOverHide];
     if (cache && cacheable) {
       // Resolve the external facts the card reads, including work by historical
       // reviewers outside its visible members and a competing stage owner.
@@ -975,7 +988,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     /* A stuck delivery or a failed launch stays among the reasons, named on
        the state line, and makes no card wait on the operator. */
     const needsYou = reasons.some(needOwesAnswer) || prototypeWaitsOnOperator(task?.prototypeReview, task);
-    const hide: GroupHideState = task
+    const hide: GroupHideState = task && !shownOverHide
       ? groupHideState(task, { members: members.map((member) => member.file), pipelines: summaries.map((summary) => summary.pipeline), seat: input.seat })
       : { hidden: false, resurfaced: null };
     const stepProjection = deriveTaskSteps(task?.steps, summaries.map(summary => summary.pipeline), now * 1000);
@@ -1025,8 +1038,11 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       details: task?.details ?? "",
       members,
       mirrors,
-      conversations: identities.size,
-      notLoaded,
+      /* A board summary row left out assignment rows that resolve to nothing
+         here; it says how many conversations they add
+         (docs/design/board-cold-load-summary.md). */
+      conversations: identities.size + (task?.omitted?.recorded ?? 0),
+      notLoaded: notLoaded + (task?.omitted?.recorded ?? 0),
       notLoadedRefs,
       unstarted,
       otherSurfaces,
@@ -1040,6 +1056,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
         steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,
+      cloud: summaries.some((summary) => cloudStageRunning(summary.pipeline)),
       needsYou,
       reasons,
       cleared,
@@ -1076,7 +1093,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
   /* Search and the Overview's predicate narrow the same way and in the same
      place: what they reject leaves `shown`, and every count above is already
      taken over the whole inventory. */
-  const keeps = (card: KanbanCard) => cardMatches(card, query) && matchesReasonFilter(card, reasonFilter) && (!cardFilter || cardFilter(card));
+  const openedCard = (card: KanbanCard) => Boolean(card.task && input.opened?.has(card.task.id));
+  const keeps = (card: KanbanCard) => cardMatches(card, query)
+    && (openedCard(card) || (matchesReasonFilter(card, reasonFilter) && (!cardFilter || cardFilter(card))));
   const hiddenGroups = cards
     .filter((card) => card.task && card.hide.hidden)
     .sort((a, b) => (b.hide.hidden ? Date.parse(b.hide.since) || 0 : 0) - (a.hide.hidden ? Date.parse(a.hide.since) || 0 : 0));

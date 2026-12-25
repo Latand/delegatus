@@ -20,7 +20,7 @@ import { readLivenessTranscriptEvidence } from "@/lib/lifecycle/transcript";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
 import { messageTextDigest } from "@/lib/team/events";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { createFeedSession } from "@/components/feed/parse";
 import { setLocale } from "@/lib/i18n";
@@ -28,6 +28,8 @@ import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/l
 import { applyBoardCommand } from "@/lib/board/command";
 import { boardFor, mutateBoard, patchBoard } from "@/lib/board/store";
 import { DeadlineExceededError } from "@/lib/deadline";
+import { THERMAL_POLICY_FILE_NAME } from "@/lib/runtime/thermalPolicy";
+import { intelMachine, thermalFixture } from "@/lib/runtime/thermalPolicy.fixture";
 import { CORPUS_BODY_MARKERS, pipelineCorpus } from "@/lib/pipelines/fixtures/corpus";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -1171,21 +1173,21 @@ test("Codex MCP authors keep admitted identity and historical inline provenance"
     payload: { type: "user_message", message: "Actual builder delivery" } });
   fs.writeFileSync(transcriptPath, transcriptRows.map((row) => JSON.stringify(row)).join("\n") + "\n");
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   for (const locale of ["uk", "en"] as const) {
     setLocale(locale);
     const html = items.map((item) => renderToStaticMarkup(createElement(
-      MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item }),
+      MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item }),
     )));
-    expect(html[1]).toContain("bg-user");
+    expect(html[1]).toContain("data-user-bubble");
     expect(html[1]).not.toContain("data-agent-author");
     for (const agentHtml of html.slice(2)) {
       expect(agentHtml).toContain("data-agent-author");
       expect(agentHtml).toContain("data-agent-role=\"builder\"");
       expect(agentHtml).toContain("wardrobe-agent");
       expect(agentHtml).toContain("#c=conversation_builder");
-      expect(agentHtml).not.toContain("bg-user");
+      expect(agentHtml).not.toContain("data-user-bubble");
     }
   }
 }, 30_000);
@@ -1216,15 +1218,15 @@ test("a legacy Codex delivery treats a compact marker in its content as literal 
   const page = await bindings.conversation_messages({ clientRequestId: "literal-codex-marker-author", transcriptPath });
   expect(messageRecords(page)[0]?.author).toEqual(sender);
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0, false).items.map((entry) => entry.item);
+  const items = session.feed(fs.readFileSync(transcriptPath, "utf8").trimEnd().split("\n"), 0).items.map((entry) => entry.item);
   const lookup = provenanceLookupFor({ occurrences: heldDeliveryOccurrences(transcriptPath, registry.readOnlySnapshot()) }, items);
   const html = renderToStaticMarkup(createElement(
-    MessageProvenanceProvider, { value: lookup }, createElement(FeedItem, { item: items[0]! }),
+    MessageProvenanceProvider, { value: lookup }, createElement(TimelineItem, { item: items[0]! }),
   ));
   expect(html).toContain("data-agent-role=\"builder\"");
   expect(html).toContain("wardrobe-agent");
   expect(html).toContain("#c=conversation_builder");
-  expect(html).not.toContain("bg-user");
+  expect(html).not.toContain("data-user-bubble");
 }, 30_000);
 
 test("a member's identical turn keeps its name beside a real agent delivery on every MCP page", async () => {
@@ -1865,6 +1867,36 @@ test("deployment_status uses Viewer HTTP while resources keeps its resource read
     "/api/runtime/deployments?limit=25",
     "resources:true",
   ]);
+});
+
+test("resources quotes this machine's thermal policy from its own critical temperature and override", async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-thermal-"));
+  sandboxes.push(sandbox);
+  process.env.LLV_STATE_DIR = sandbox;
+  const previousRoot = process.env.LLV_THERMAL_ROOT;
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    readResources: async () => ({ system: null, sessions: [] }),
+  } as never);
+  const read = async (root: string) => {
+    process.env.LLV_THERMAL_ROOT = root;
+    return (await bindings.resources({ clientRequestId: `thermal-${path.basename(root)}`, fresh: false })).thermal as {
+      policy: { critC: number; sampleStopC: number; rollingStopC: number; source: string; override: { status: string } };
+      reading: { packageC: number | null };
+    };
+  };
+  try {
+    const hot = thermalFixture(intelMachine({ critC: 100, packageC: 61 }), sandbox);
+    const cool = thermalFixture(intelMachine({ critC: 90, packageC: 55, machineId: "fedcba9876543210fedcba9876543210" }), sandbox);
+    expect(await read(hot)).toMatchObject({ policy: { critC: 100, sampleStopC: 99, rollingStopC: 92, source: "derived", override: { status: "absent" } }, reading: { packageC: 61 } });
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 82, source: "derived" }, reading: { packageC: 55 } });
+
+    fs.writeFileSync(path.join(sandbox, THERMAL_POLICY_FILE_NAME), JSON.stringify({ version: 1, machines: { fedcba9876543210fedcba9876543210: { rollingStopC: 80 } } }));
+    expect(await read(cool)).toMatchObject({ policy: { critC: 90, sampleStopC: 89, rollingStopC: 80, source: "override", override: { status: "applied" } } });
+    expect(await read(hot)).toMatchObject({ policy: { rollingStopC: 92, source: "derived", override: { status: "none-for-machine" } } });
+  } finally {
+    if (previousRoot === undefined) delete process.env.LLV_THERMAL_ROOT;
+    else process.env.LLV_THERMAL_ROOT = previousRoot;
+  }
 });
 
 test.each(["kill", "interrupt", "resume", "compact"])("conversation_action dispatches %s through Viewer controls with a stable receipt", async (action) => {
@@ -5034,9 +5066,14 @@ test("seat_tick_settings acknowledges auto-rotation and records the server-deriv
   expect(changed.changedFields).toEqual(["autoRotate"]);
   expect((store.get("viewer") as import("@/lib/monitor/seatTickSettings").SeatTickSettings)?.autoRotate).toMatchObject({ enabled: true, thresholdPercent: 60, setBy: { kind: "manager", conversationId: TICK_SEAT, seatEpoch: 1 }, why: "operator requested in chat" });
   const read = await bindings.seat_tick_settings({ clientRequestId: "tick-auto-read" });
-  expect(read.autoRotate).toEqual({ enabled: true, thresholdPercent: 60 });
+  expect(read.autoRotate).toEqual({ enabled: true, thresholdPercent: 60, maxAgeHours: 6 });
   const verbose = await bindings.seat_tick_settings({ clientRequestId: "tick-auto-verbose", verbose: true });
   expect(verbose.autoRotate).toMatchObject({ setBy: { kind: "manager", conversationId: TICK_SEAT }, why: "operator requested in chat" });
+  await bindings.seat_tick_settings({ clientRequestId: "tick-auto-age", autoRotate: { maxAgeHours: "12", why: "operator asked for rotation twice a day" } });
+  expect((store.get("viewer") as import("@/lib/monitor/seatTickSettings").SeatTickSettings)?.autoRotate).toMatchObject({ enabled: true, thresholdPercent: 60, maxAgeHours: 12 });
+  expect((await bindings.seat_tick_settings({ clientRequestId: "tick-auto-age-read" })).autoRotate).toEqual({ enabled: true, thresholdPercent: 60, maxAgeHours: 12 });
+  await bindings.seat_tick_settings({ clientRequestId: "tick-auto-off", autoRotate: { enabled: false, why: "operator turned it off" } });
+  expect((await bindings.seat_tick_settings({ clientRequestId: "tick-auto-off-read" })).autoRotate).toEqual({ enabled: false, thresholdPercent: 60 });
 });
 
 

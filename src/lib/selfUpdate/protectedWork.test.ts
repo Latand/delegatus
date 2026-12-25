@@ -14,7 +14,7 @@ import type { LauncherRecord } from "./launcher";
 import { CheckoutWorkObserver, deploymentHandoff, type WorkEvidence } from "./protectedWork";
 import { PROTECTED_WORK_BUDGET_MS, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 import { compactFile, pendingDirectory, pendingFile } from "./protectedWorkStore";
-import { checkoutWorkEvidence } from "./protectedWorkEvidence";
+import { checkoutWorkEvidence, hostTurnCompleted } from "./protectedWorkEvidence";
 
 const start = Date.parse("2026-12-01T10:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -105,6 +105,67 @@ test("a native switch with no interrupted turns carries an empty inventory throu
     protectedWork: { state: "recovered", owed: 0, recovered: 0, givenUp: 0, items: [] } });
   expect(f.inventory(receipt.deploymentId).rows).toEqual([]);
   expect(compactDeployment(receipt).protectedWork).toEqual(viewerDeploymentSummary(receipt).protectedWork);
+});
+
+function stageHost(n: number, pipelineId: string, stageId: string, attempt: number | null): CutIdentity {
+  return { ...host(n), stage: { pipelineId, stageId, attempt }, owner: "pipeline controller", watching: true };
+}
+
+test("the inventory drops completed and closed lanes, including archived stage hosts", () => {
+  const hosts = [stageHost(1, "done", "build", 1), stageHost(2, "closed", "fix", 2)];
+  const archived = { id: "done", state: "completed", runs: [{ stageId: "build", attempts: [
+    { n: 1, state: "failed", conversationId: hosts[0].conversationId }, { n: 3, state: "passed", verdict: { status: "pass" } },
+  ] }] } as unknown as Pipeline;
+  const closed = { id: "closed", state: "closed", runs: [{ stageId: "fix", attempts: [
+    { n: 2, state: "running", conversationId: hosts[1].conversationId },
+  ] }] } as Pipeline;
+  const evidence = checkoutWorkEvidence({
+    hosts: () => hosts, pipelines: () => [closed], pipeline: id => id === archived.id ? archived : null,
+    cuts: () => [], delivered: () => false, recognitionComplete: () => true,
+  });
+  expect(evidence.capture()).toEqual({ identities: [] });
+});
+
+test("a running lane protects its live host once and skips superseded and settled review hosts", () => {
+  const old = stageHost(1, "lane", "build", 1);
+  const review = stageHost(2, "lane", "review", 2);
+  const live = stageHost(3, "lane", "build", 3);
+  const f = fixture([old, review, live]);
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
+    { stageId: "review", attempts: [{ n: 2, conversationId: review.conversationId, state: "failed", verdict: { status: "fail" } }] },
+    { stageId: "build", attempts: [
+      { n: 1, conversationId: old.conversationId, state: "failed" },
+      { n: 3, conversationId: live.conversationId, state: "running", verdict: null },
+      { n: 4, historical: true, state: "passed", verdict: { status: "pass" } },
+    ] },
+  ] } as Pipeline);
+  f.deploy("checkout-active");
+  expect(f.inventory("checkout-active").rows).toMatchObject([{ ...live, watching: false, state: "owed" }]);
+});
+
+test("a missing round uses conversation evidence and an unknown lane stays protected", () => {
+  const review = stageHost(1, "lane", "review", null);
+  const unknown = stageHost(2, "unknown", "build", 1);
+  const f = fixture([review, unknown]);
+  f.stages.push({ id: "lane", state: "running", cursor: { stageId: "review", state: "running" }, runs: [
+    { stageId: "review", attempts: [{ n: 1, conversationId: review.conversationId, state: "reviewing", verdict: { status: "fail" } }] },
+  ] } as Pipeline);
+  expect(f.evidence.capture()).toEqual({ identities: [unknown] });
+});
+
+test("an unreadable archive retains the host and still inventories unregistered live stages", () => {
+  const unknown = stageHost(1, "unknown", "build", 1);
+  const lane = { id: "active", state: "running", cursor: { stageId: "build", state: "running" }, runs: [
+    { stageId: "build", attempts: [{ n: 1, conversationId: host(2).conversationId, state: "running" }] },
+  ] } as Pipeline;
+  const evidence = checkoutWorkEvidence({
+    hosts: () => [unknown], pipelines: () => [lane], pipeline: () => { throw Error("unreadable"); },
+    cuts: () => [], delivered: () => false, recognitionComplete: () => true,
+  });
+  expect(evidence.capture()).toMatchObject({
+    identities: [unknown, { hostKey: null, stage: { pipelineId: "active", stageId: "build", attempt: 1 } }],
+    inventoryError: "Stage cut inventory is unreadable",
+  });
 });
 
 test("the cut reads a live registry generation and retains a separate stage with no registered host", () => {
@@ -463,4 +524,111 @@ test("slow unavailable evidence cannot spend the serving deadline", () => {
   expect(apply.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } }, true, f.clock.now + 1)).toBe("done");
   f.clock.now += PROTECTED_WORK_BUDGET_MS;
   expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { state: "needs_decision", inventoryError: expect.any(String) } });
+});
+
+/** A Viewer successor's reads: startup there decides the predecessor's rows. */
+const successorReads = (evidence: WorkEvidence): WorkEvidence => ({ ...evidence, read: (row, cutAt, next) => evidence.read(row, cutAt, next, true) });
+
+test.each(["withdrawn", "recognition pending"] as const)("a release cut startup withdrew as an ended turn is not interrupted (%s)", async outcome => {
+  const f = fixture([host(1)]);
+  const id = "checkout-withdrawn";
+  const { apply, launcher } = f.dispatch(id);
+  const handoff = deploymentHandoff(f.dir)!;
+  const proposal = f.record(1);
+  handoff.onCut(proposal);
+  handoff.close(true);
+  // Startup read the predecessor's turn as already ended before the cut and withdrew the proposal.
+  expect(interruptionObligationStore(f.cuts).withdraw(proposal.id)).toBe(true);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  apply.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } }, true, start);
+  const evidence = outcome === "withdrawn" ? f.evidence : checkoutWorkEvidence({
+    hosts: () => [], pipelines: () => [], pipeline: () => null, delivered: () => false, recognitionComplete: () => false,
+    cuts: conversation => recipientInterruptionEvidence(f.cuts, [conversation]).records,
+  });
+  const reader = f.reader(successorReads(evidence));
+  reader.start();
+  await reader.sample();
+  expect(f.inventory(id).rows).toMatchObject([outcome === "withdrawn"
+    ? { obligationId: proposal.id, state: "not_interrupted", reason: "Startup found the captured turn ended before the cut" }
+    : { obligationId: proposal.id, state: "owed", reason: "The bound interruption record is unavailable" }]);
+  expect(f.status(id).protectedWork).toMatchObject(outcome === "withdrawn"
+    ? { state: "recovered", recovered: 0, owed: 0, givenUp: 0, items: [] } : { state: "observing", owed: 1 });
+});
+
+test("a Codex turn the host ledger closed as completed before release is not interrupted", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-codex-completed";
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  // The Codex host's own ledger, as its host writes it: the captured turn ended completed.
+  const ledgers = join(f.root, "structured-host-events");
+  mkdirSync(ledgers);
+  writeFileSync(join(ledgers, "host-1.jsonl"), [{ kind: "turn-started", turnId: host(1).turnRef, seq: 1 },
+    { kind: "turn-ended", turnId: host(1).turnRef, status: "completed", seq: 2 }].map(event => JSON.stringify(event) + "\n").join(""));
+  expect(hostTurnCompleted({ hostKey: host(1).hostKey, turnRef: "turn-other" }, ledgers)).toBe(false);
+  expect(hostTurnCompleted({ hostKey: "copilot:host-1", turnRef: host(1).turnRef }, ledgers)).toBe(false);
+  const ledger: string[] = [];
+  const evidence = checkoutWorkEvidence({
+    hosts: () => [], pipelines: () => [], pipeline: () => null, delivered: () => false, recognitionComplete: () => true,
+    cuts: conversation => recipientInterruptionEvidence(f.cuts, [conversation]).records,
+    completed: row => { ledger.push(`${row.hostKey}:${row.turnRef}`); return hostTurnCompleted(row, ledgers); },
+  });
+  const reader = f.reader(successorReads(evidence));
+  reader.start();
+  await reader.sample();
+  expect(ledger).toEqual([`${host(1).hostKey}:${host(1).turnRef}`]);
+  expect(f.inventory(id).rows).toMatchObject([{ state: "not_interrupted", reason: "The captured turn completed before release" }]);
+  expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", owed: 0 });
+});
+
+test.each(["fresh attempt", "verdict", "withdrawn record and restart replacement", "late"] as const)
+("a stage that recovered on its own settles recovered from live pipeline state (%s)", async shape => {
+  const f = fixture([]);
+  const stage = { pipelineId: "lane", stageId: "build", attempt: 1 };
+  const conversationId = "conversation_stage_1";
+  const attempt = { n: 1, state: "running", conversationId, launchId: "first" } as PipelineStageAttempt;
+  const run = { stageId: "build", attempts: [attempt] };
+  const lane = { id: "lane", state: "running", cursor: { stageId: "build", state: "running" }, runs: [run] } as Pipeline;
+  f.stages.push(lane);
+  const id = `checkout-stage-${shape.split(" ")[0]}`;
+  const { apply, launcher } = f.dispatch(id);
+  const handoff = deploymentHandoff(f.dir)!;
+  const cut = interruptionObligationStore(f.cuts).record({
+    engine: "codex", conversationId, path: join(f.root, "stage-1.jsonl"), hostKey: "codex:stage-1", claimEpoch: 3,
+    turnRef: "stage-turn", owner: null, seat: null, checkpoint: { lastEventAt: f.clock.now, lastEventKind: "item" },
+    boundary: "release", reason: "viewer-restart", recordedAt: iso(f.clock.now), stage, answeredBy: STAGE_CUT_RESOLUTION,
+  }).obligation;
+  handoff.onCut(cut);
+  handoff.close(true);
+  if (shape === "withdrawn record and restart replacement") expect(interruptionObligationStore(f.cuts).withdraw(cut.id)).toBe(true);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  apply.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } }, true, start);
+  const reader = f.reader(successorReads(f.evidence));
+  reader.start();
+  await reader.sample();
+  expect(f.inventory(id).rows).toMatchObject([{ obligationId: cut.id, stage, state: "owed",
+    reason: shape === "withdrawn record and restart replacement" ? "The bound interruption record is unavailable" : "Awaiting the stage controller's replacement" }]);
+  f.clock.now = shape === "late" ? start + PROTECTED_WORK_BUDGET_MS : start + 60_000;
+  if (shape === "verdict") {
+    // The attempt finished and the lane moved on to its next stage.
+    Object.assign(attempt, { state: "passed", verdict: { status: "pass" }, completedAt: iso(f.clock.now) });
+    lane.cursor = { stageId: "merge", state: "running" } as Pipeline["cursor"];
+  } else {
+    const replacement = { n: 2, state: "running", conversationId: "conversation_stage_2", launchId: "second" } as PipelineStageAttempt;
+    if (shape === "withdrawn record and restart replacement") {
+      const link = { bootId: "boot", requestedAt: iso(f.clock.now), lastRecordAt: null };
+      Object.assign(attempt, { state: "failed", completedAt: iso(f.clock.now), restartRecovery: { ...link, replacementAttempt: 2 } });
+      replacement.restartRecovery = { ...link, replacedAttempt: 1 };
+    } else Object.assign(attempt, { state: "failed", completedAt: iso(f.clock.now) });
+    run.attempts.push(replacement);
+    await reader.sample();
+    if (shape !== "late") expect(f.inventory(id).rows[0]).toMatchObject({ state: "owed" });
+    f.deliver("conversation_stage_2", "spawn_second");
+  }
+  await reader.sample();
+  expect(f.status(id).protectedWork).toMatchObject(shape === "late" ? { state: "needs_decision", owed: 1 } : { state: "recovered", recovered: 1, owed: 0 });
+  if (shape !== "late") {
+    expect(f.inventory(id).rows[0]!.reason).toBe(shape === "verdict" ? "The interrupted attempt settled its verdict"
+      : shape === "fresh attempt" ? "Fresh attempt 2 received its turn" : "Replacement attempt 2 received its turn");
+  }
 });

@@ -1,4 +1,4 @@
-// The mascot in three poses, drawn on the emblem's own 64 grid
+// The mascot in two poses, drawn on the emblem's own 64 grid
 // (public/brand/delegatus-mark.svg): the same body, belly, hair and glasses,
 // with wings, feet and eyes added per pose. Each <span data-mascot="pose">
 // in the page is replaced by its inline SVG, so parts can move on their own.
@@ -32,10 +32,6 @@
   }
 
   function wings(pose) {
-    if (pose === "catching") {
-      return `<path class="m-wing m-wing-l" fill="${RED_DEEP}" d="M14 34C7 29 2 21-1 13C-5 21-4 32 2 39C6 43 10 44 14 43Z"/>
-        <path class="m-wing m-wing-r" fill="${RED_DEEP}" d="M50 34C57 29 62 21 65 13C69 21 68 32 62 39C58 43 54 44 50 43Z"/>`;
-    }
     if (pose === "perched") {
       return `<path fill="${RED_DEEP}" d="M11.5 37C7.5 42 7.5 49 12.5 54C13 48 13 42 11.5 37Z"/>
         <path fill="${RED_DEEP}" d="M52.5 37C56.5 42 56.5 49 51.5 54C51 48 51 42 52.5 37Z"/>`;
@@ -59,7 +55,7 @@
 
   function svg(pose) {
     const id = `dlg-m${++serial}`;
-    const viewBox = pose === "perched" ? "-6 -2 76 76" : pose === "catching" ? "-8 -2 80 68" : "0 -2 64 66";
+    const viewBox = pose === "perched" ? "-6 -2 76 76" : "0 -2 64 66";
     return `<svg class="mascot-svg mascot-${pose}" viewBox="${viewBox}" aria-hidden="true" focusable="false">
   <defs>
     <clipPath id="${id}-b"><path d="${BODY}"/></clipPath>

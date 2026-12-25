@@ -24,6 +24,7 @@ const {
 const { ForgeAppTokenSource, ForgeAppWriteRefused, forgeAppWriter, forgeWriter } = await import("./appWrite");
 const { DELEGATUS_COAUTHOR } = await import("@/lib/git/repositoryCommitIdentity");
 const { branchRequirementsFile } = await import("./branchRequirements");
+const { statePath } = await import("@/lib/configDir");
 const { pipelineGraphError } = await import("../pipelines/store");
 
 afterAll(() => {
@@ -1396,7 +1397,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS * 2, () => h.merges().length > 0);
       expect(h.merges()).toEqual([["pr", "merge", "11", "--repo", REPO, "--squash", "--author-email", fixtureNoreply, "--match-head-commit", HEAD_B]]);
     expect(h.merge("L1")).toMatchObject({ state: "merged", chain: [HEAD_A, HEAD_B], mergedHead: HEAD_B });
-    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B }]);
+    expect(h.merge("L1")!.updates).toEqual([{ requestedAt: iso(T0), head: HEAD_B, attempt: 0 }]);
     expect(h.updates()).toHaveLength(0);
   });
 
@@ -2033,6 +2034,71 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     expect(h.merge("draft-no-auto-merge")).toBeUndefined();
   });
 
+  test("the published head of a stage that did not pass keeps the PR a draft", async () => {
+    const record = lane("parked-failed");
+    record.baseBranch = "main";
+    record.state = "needs_decision";
+    record.delivery = { ...completedDelivery(record), active: true, publish: "enabled" };
+    record.lastPassedCommit = HEAD_A;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+    expect(h.writes).toEqual([]);
+    // The lane accepts the head with a later pass: the same evidence readies it.
+    h.pipeline(record.id).lastPassedCommit = HEAD_X;
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test("a completed lane whose last output commit stayed local gets its PR readied", async () => {
+    // The record a privacy rewrite of the PR text leaves: the final read-only
+    // stage committed its report locally and has no completion time.
+    const record = lane("local-output");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    record.stages[1]!.outputs = ["review.md"];
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_A;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(false);
+  });
+
+  test.each([
+    ["nothing accepted it", null, true, false],
+    ["a passed review judged it", HEAD_X, false, false],
+    ["the remote refused a later one", null, true, true],
+  ] as const)("a completed lane still on a failed attempt's published head: %s", async (_name, reviewed, draft, superseded) => {
+    const record = lane("completed-failed-head");
+    record.baseBranch = "main";
+    record.delivery = completedDelivery(record);
+    const published = { sha: HEAD_X, parentSha: HEAD_A, at: iso(T0), by: "operator" as const };
+    record.runs[0]!.attempts[0]!.headContinuation = superseded ? { ...published, sha: "9".repeat(40), published } : published;
+    if (reviewed) record.runs[1]!.attempts[0]!.reviewHeadSha = reviewed;
+    // A later stage moved the accepted head, so the parent no longer matches.
+    record.lastPassedCommit = HEAD_B;
+    record.publishedCommit = HEAD_X;
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record],
+      prs: [openPr(11, { head: HEAD_X, isDraft: true, checks: [green("ci")] })] });
+    await h.sweep();
+    expect(h.prs.get(11)?.isDraft).toBe(draft);
+  });
+
+  test("a head that stops being accepted before the ready write keeps the PR a draft", async () => {
+    const [record] = draftLanes([11]);
+    const h = harness({ setting: { enabled: false }, required: ["ci"], lanes: [record!], prs: [openPr(11, { isDraft: true })] });
+    const write = h.ports.write;
+    await sweepAutoMerge({ ...h.ports, write: (args, repository, guard) => {
+      h.pipeline("draft-11").lastPassedCommit = HEAD_B;
+      return write(args, repository, guard);
+    } });
+    expect(h.prs.get(11)?.isDraft).toBe(true);
+  });
+
   /** Completed lanes with their own PR, one per number, on one repository and base. */
   const draftLanes = (numbers: number[]) => numbers.map(number => {
     const record = lane(`draft-${number}`);
@@ -2133,7 +2199,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     await sweepAutoMerge(ports);
     expect(attempts).toBe(1);
     failing = false;
-    h.pipeline("draft-11").publishedCommit = HEAD_X;
+    h.pipeline("draft-11").lastPassedCommit = h.pipeline("draft-11").publishedCommit = HEAD_X;
     h.prs.get(11)!.head = HEAD_X;
     await sweepAutoMerge(ports);
     // The read, then the confirmation read after marking the PR ready.
@@ -3134,6 +3200,43 @@ test.each(["UNKNOWN", "", "UNRECOGNIZED"])("uncertain merge receipt retains pace
   expect(h.writes).toHaveLength(0);
 });
 
+test("a held screenshot sweep leaves merges and task finishes free and keeps one slot", async () => {
+  const completed = lane("frames-owner"); completed.taskIds = ["task-1"]; completed.finishesTaskIds = ["task-1"];
+  const h = harness({ lanes: [completed], prs: [openPr(11)], tasks: ["task-1"] });
+  const critic = lane("frames-critic");
+  critic.delivery = completedDelivery(critic); critic.delivery.target = { ...critic.delivery.target, remote: `https://github.com/${REPO}.git`, pr: 12 };
+  critic.state = "needs_decision";
+  critic.stages[0]!.effectiveRole = { ...critic.stages[0]!.effectiveRole, roleId: "visual-critic" };
+  critic.runs = [{ stageId: critic.stages[0]!.id, attempts: [{ ...critic.runs[0]!.attempts[0]!, state: "passed", completedAt: iso(T0 + 1),
+    effectiveRole: critic.stages[0]!.effectiveRole, verdict: { status: "pass" } }] }];
+  const store = statePath("pull-request-frames.json");
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  fs.writeFileSync(store, JSON.stringify({ version: 1, since: iso(T0), lanes: {} }));
+  let release!: () => void, entered!: () => void, reads = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const host = globalThis as typeof globalThis & { __llvAutoMergeRunning?: Promise<unknown> | null; __llvPostMergeRunning?: Promise<unknown> | null; __llvIssueDeliveryRunning?: Promise<unknown> | null; __llvPullRequestFramesRunning?: Promise<unknown> | null };
+  const ports = { ...h.ports, prepareRead: async () => {}, loadPipelines: () => [...h.ports.loadPipelines(), critic],
+    exec: async () => { throw new Error("unexpected screenshot write"); },
+    run: async (args: string[]) => {
+      if (args.at(-1) !== "number,state,body,autoMergeRequest") return h.ports.run(args);
+      reads++; entered(); await held; throw new Error("screenshot read unavailable");
+    } };
+  try {
+    scheduleAutoMerge(ports); const owner = host.__llvPullRequestFramesRunning;
+    await started; await host.__llvAutoMergeRunning;
+    for (let cycle = 0; cycle < 8 && h.taskStatus("task-1") !== "done"; cycle++) {
+      h.advance(MERGE_SETTLE_MS + MERGE_POLL_MS); scheduleAutoMerge(ports); await host.__llvAutoMergeRunning;
+    }
+    expect(h.merges()).toHaveLength(1);
+    expect(h.taskStatus("task-1")).toBe("done");
+    expect(host.__llvPullRequestFramesRunning).toBe(owner); expect(reads).toBe(1);
+  } finally {
+    release(); await host.__llvPullRequestFramesRunning; await host.__llvIssueDeliveryRunning; await host.__llvAutoMergeRunning; await host.__llvPostMergeRunning;
+    fs.rmSync(store, { force: true });
+  }
+});
+
 test("held issue delivery owns one slot while later merge and task finish cycles complete", async () => {
   const completed = lane("issue-owner"); completed.taskIds = ["task-1", "task-2"];
   const h = harness({ lanes: [completed], prs: [openPr(11)], tasks: ["task-1", "task-2"] });
@@ -3259,4 +3362,17 @@ describe("merge withdrawal", () => {
       if (change === "cleared-receipt") expect(h.merge("withdrawn")).toBeUndefined();
       if (change === "replaced-receipt") expect(h.merge("withdrawn")).toMatchObject({ state: "merging", updatedAt: iso(h.now() + 1_000) });
     });
+});
+
+test("idle discovery reads phase indexes without asking for the full board", async () => {
+  const h = harness({ lanes: [], prs: [] });
+  const selected: string[] = [];
+  const ports = {
+    ...h.ports,
+    selectPipelines: async (kind: string) => { selected.push(kind); return []; },
+    loadPipelines: () => { throw new Error("unexpected full list"); },
+  };
+  await sweepAutoMerge(ports);
+  await sweepTaskFinishes(ports);
+  expect(selected).toEqual(["admission", "queue", "finishes"]);
 });

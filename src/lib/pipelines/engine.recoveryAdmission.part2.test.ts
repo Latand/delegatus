@@ -1,6 +1,8 @@
 import { expect, spyOn, test, crypto, spawn, path, ProjectAccountRefusedError, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines, patchPipeline, LIMITED_ACCOUNT, SPARE_ACCOUNT, recoveryReport, parkedAccountCases, parkedAccountHarness } from "./engine.fixture";
 
-test.each(parkedAccountCases.flatMap(item => (["binding", "login"] as const).map(event => ({ ...item, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(parkedAccountCases.filter(item => item.engine === "codex").flatMap(item => (["binding", "login"] as const).map(event => ({ ...item, event }))))
 ("a fresh allowed $engine account replaces a $kind target signed out before launch after $event", async ({ engine, kind, event }) => {
   const f = await parkedAccountHarness(engine, kind);
   await tickPipelines([], f.h.ports);
@@ -36,7 +38,9 @@ test.each(parkedAccountCases.flatMap(item => (["binding", "login"] as const).map
 });
 
 
-test.each((["claude", "codex"] as const).flatMap(engine => (["binding", "capacity", "reset"] as const).map(event => ({ engine, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each((["codex"] as const).flatMap(engine => (["binding", "capacity", "reset"] as const).map(event => ({ engine, event }))))
 ("a $engine authentication target's exhausted preflight keeps its quota fence until $event", async ({ engine, event }) => {
   const f = await parkedAccountHarness(engine, "auth_required");
   await tickPipelines([], f.h.ports);
@@ -124,6 +128,8 @@ test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...i
     const resumed = loadPipelines()[0]!;
     expect(f.h.spawnInputs).toHaveLength(2);
     expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(LIMITED_ACCOUNT);
+    // Only a named account may pin the relaunched stage.
+    expect(f.h.spawnInputs[1]!.accountChosenAutomatically ?? false).toBe(!pinned);
     expect(f.h.spawnInputs[1]!.unavailableAccountIds).not.toContain(LIMITED_ACCOUNT);
     expect(resumed.runs[0]!.attempts[0]!.launchId).toBe(receipt);
     expect(resumed.worktreeDir).toBe(parked.worktreeDir);
@@ -135,7 +141,9 @@ test.each(parkedAccountCases.flatMap(item => [false, true].map(pinned => ({ ...i
 });
 
 
-test.each((["claude", "codex"] as const).flatMap(engine => [null, -60_000].map(resetDelay => ({ engine, resetDelay }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each((["codex"] as const).flatMap(engine => [null, -60_000].map(resetDelay => ({ engine, resetDelay }))))
 ("a fresh allowed $engine account resumes after its bounded fallback is exhausted (reset=$resetDelay)", async ({ engine, resetDelay }) => {
   const f = await parkedAccountHarness(engine, "usage_limit", false, resetDelay);
   const lane = loadPipelines()[0]!;

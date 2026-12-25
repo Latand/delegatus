@@ -118,10 +118,10 @@ test("a failed delivery keeps its own failure and its retry through a switch", a
     />,
   );
   /* Tidying a real failure into a hold would strand the operator's message with
-     nothing to act on. The reason reads in the interface language and keeps the
-     runtime's own sentence behind it. */
+     nothing to act on. The reason reads in the interface language; the runtime's
+     own sentence is in the message's menu, under Details. */
   expect(statusText(host)).toEqual([translate("en", "outbox.failure.generic")]);
-  expect(host.querySelector("[data-outbox-reason]")?.getAttribute("title")).toBe("pane is gone");
+  expect(host.innerHTML).not.toContain("pane is gone");
   expect(host.querySelector("[data-outbox-retry='key-failed']")).toBeTruthy();
   document.body.replaceChildren();
 });

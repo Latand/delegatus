@@ -60,7 +60,7 @@ test("the reader still accepts the old manifest without a separate body hash", a
   const saved = summary();
   const body = Buffer.from(saved.body);
   const gzip = gzipSync(body);
-  const metadata = Buffer.from(JSON.stringify({ version: 1, scope: "operator-global-summary", etag: saved.etag,
+  const metadata = Buffer.from(JSON.stringify({ version: 3, scope: "operator-global-summary", etag: saved.etag,
     bodyBytes: body.length, gzipBytes: gzip.length, gzipHash: createHash("sha256").update(gzip).digest("hex") }));
   const prefix = Buffer.alloc(4);
   prefix.writeUInt32BE(metadata.length);
@@ -101,7 +101,7 @@ test("missing, truncated, incompatible and corrupted artifacts explicitly fall b
   const corruptGzip = Buffer.from(original);
   corruptGzip[corruptGzip.length - 1] ^= 1;
   const incompatible = Buffer.from(original);
-  const metadata = incompatible.subarray(4, 4 + metaSize).toString().replace('"version":1', '"version":9');
+  const metadata = incompatible.subarray(4, 4 + metaSize).toString().replace('"version":3', '"version":9');
   incompatible.write(metadata, 4);
   for (const bytes of [original.subarray(0, 2), original.subarray(0, original.length - 1), corruptBody, corruptGzip, incompatible]) {
     await fs.writeFile(file, bytes);
@@ -127,4 +127,18 @@ test("an owner board cannot replace the shared bootstrap with secret request not
   const etag = `"${createHash("sha1").update(body).digest("hex")}"`;
   await expect(writeSummaryBootstrap(root, body, etag)).rejects.toThrow();
   expect((await readSummaryBootstrap(root))?.etag).toBe(saved.etag);
+});
+
+test("a version 1 artifact, the full-catalog summary, is never served by the board-sized build", async () => {
+  const root = await directory();
+  const saved = summary();
+  const body = Buffer.from(saved.body);
+  const gzip = gzipSync(body);
+  const metadata = Buffer.from(JSON.stringify({ version: 1, scope: "operator-global-summary", etag: saved.etag,
+    bodyHash: createHash("sha1").update(body).digest("hex"),
+    bodyBytes: body.length, gzipBytes: gzip.length, gzipHash: createHash("sha256").update(gzip).digest("hex") }));
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(metadata.length);
+  await fs.writeFile(path.join(root, SUMMARY_BOOTSTRAP_FILE), Buffer.concat([prefix, metadata, body, gzip]));
+  expect(await readSummaryBootstrap(root)).toBeNull();
 });

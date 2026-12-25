@@ -227,6 +227,21 @@ function validEvent(value: unknown): value is RuntimeEvent {
   }
 }
 
+/**
+ * Streamed text and usage snapshots are not worth a disk sync each. The write
+ * reaches the kernel either way, so a process crash loses nothing. A power loss
+ * can drop such records only from the end of the file, after the last synced
+ * record, because the next synced record carries every earlier byte of the file
+ * with it. The completed item repeats the streamed text and is synced, a usage
+ * snapshot is superseded by the next one, and a registry cursor ahead of the
+ * shortened ledger resumes from the ledger ({@link reconcileRuntimeEventCursor}).
+ * A delta that carries a silence receipt is evidence of its own and stays synced,
+ * as does every turn, item, attention, status, voice and queue record.
+ */
+function requiresDiskSync(event: RuntimeEvent): boolean {
+  return event.kind === "delta" ? event.codexSilence !== undefined : event.kind !== "limits";
+}
+
 /** Bytes per backwards step while looking for a record boundary. This bounds
     the read, never the record: the scan keeps stepping until it finds the
     newline, so a record larger than one step is found rather than missed. */
@@ -1132,8 +1147,9 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     }
   }
 
-  append(threadId: string, event: RuntimeEvent): void {
-    this.appendRecords(threadId, [event]);
+  /** A recovery writer can reuse a validated scan under the session operation lock. */
+  append(threadId: string, event: RuntimeEvent, verifiedTail?: { identity: string; lastSeq: number }): void {
+    this.appendRecords(threadId, [event], verifiedTail);
   }
 
   appendPinnedBatch(threadId: string, events: readonly RuntimeEvent[]): void {
@@ -1141,12 +1157,12 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     if (events.length) this.appendRecords(threadId, events);
   }
 
-  private appendRecords(threadId: string, events: readonly RuntimeEvent[]): void {
+  private appendRecords(threadId: string, events: readonly RuntimeEvent[], verifiedTail?: { identity: string; lastSeq: number }): void {
     for (const event of events) if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
     const pin = this.pins.get(threadId);
     const filename = this.filename(threadId);
-    // A ledger pinned with records must still exist at open time.
-    const required = pin && pin.prefixBytes + pin.appendedBytes > 0;
+    // A ledger pinned with records, or one a recovery writer scanned, must still exist at open time.
+    const required = verifiedTail !== undefined || pin && pin.prefixBytes + pin.appendedBytes > 0;
     if (!required) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     let fd: number;
     try { fd = fs.openSync(filename, required ? fs.constants.O_RDWR | fs.constants.O_APPEND : "a+", 0o600); }
@@ -1158,6 +1174,14 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       const beforeStat = fs.fstatSync(fd);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
+      if (verifiedTail) {
+        if (ledgerIdentityStamp(beforeIdentity) !== verifiedTail.identity) throw new Error("runtime event ledger changed before recovery append");
+        const trailingByte = Buffer.alloc(1);
+        if (!beforeStat.size || fs.readSync(fd, trailingByte, 0, 1, beforeStat.size - 1) !== 1 || trailingByte[0] !== 0x0a) {
+          throw new Error("runtime event ledger has a partial recovery tail");
+        }
+        tail = { lastSeq: verifiedTail.lastSeq, bytes: beforeStat.size, identity: beforeIdentity };
+      }
       if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity) || pin && tail.racy && !this.ownTailHolds(fd, pin, tail, beforeStat)) {
         tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
@@ -1172,11 +1196,11 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
       const written = fs.writeSync(fd, lines);
       if (written !== Buffer.byteLength(lines)) throw new Error("runtime event ledger short write");
-      fs.fsyncSync(fd);
+      if (events.some(requiresDiskSync)) fs.fsyncSync(fd);
       if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
       for (const event of events) {
         if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
-        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${fs.fstatSync(fd).dev}:${fs.fstatSync(fd).ino}`); this.timingGaps.delete(threadId); }
+        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${beforeStat.dev}:${beforeStat.ino}`); this.timingGaps.delete(threadId); }
         catch {
           if (this.timingGaps.size < 128) this.timingGaps.add(threadId); else this.timingOverflow = true;
           console.warn("[accounting] native timing observation unavailable");

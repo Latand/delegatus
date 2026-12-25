@@ -1,5 +1,10 @@
 # Mobile v2 — the phone experience, prototype-first (issue #1439)
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](../conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 > **Originating requirement.** Operator directive, 2026-09-02, given from a phone screenshot of the production board and recorded in the #1439 pipeline specification: *"UI/UX on mobile has to be fixed, almost redone from scratch, but agree the picture / prototype with me first."*
 >
 > Issue #1439 (opened by the operator the same day; read in full on 2026-09-02) carries the observations and the acceptance list. Quoted verbatim:
@@ -172,7 +177,7 @@ At 390 px: `[‹ 44] [title ≥ 190] [⚠ ~56] [search 44] [⋯ 44]` with 4 px g
 
 ### 3.3 The navigation contract
 
-Screens: Board, Conversation, Pipelines, Pipeline, Accounts & limits. Sheets: Projects, Needs you, board `⋯`, Host, Search, Seat, Rotate draft (fullscreen), conversation `⋯`, Switcher, Next message, Stage configuration (from a never-run stage's row on the pipeline screen). Sheets take at most 88% of the height, keep the screen behind visible and dimmed, and are modal in the sense `useModalLayer` already implements. The Needs-you sheet (`expandable`) has a second detent: its handle or header pulls it up, or a flick, to the full height less the top bar and the safe area, where the body is the one scroller; a drag down folds it to the first detent and only from there closes it, and a tap on the handle switches between the two.
+Screens: Board, Conversation, Pipelines, Pipeline, Accounts & limits. Sheets: Projects, Needs you, board `⋯`, Host, Search, Seat, Rotate draft (fullscreen), conversation `⋯`, Switcher, Next message, Stage configuration (from a never-run stage's row on the pipeline screen). Sheets take at most 88% of the height, keep the screen behind visible and dimmed, and are modal in the sense `useModalLayer` already implements. The Projects sheet (`tall`) may take the full height less the top bar and the safe area, so its list has the room; its header, dividers and workspace headings are set close, and its system block rests as one line, on the rows' 16 px edges, that opens the readings on a tap. The Needs-you sheet (`expandable`) has a second detent: its handle or header pulls it up, or a flick, to the full height less the top bar and the safe area, where the body is the one scroller; a drag down folds it to the first detent and only from there closes it, and a tap on the handle switches between the two.
 
 | Gesture | What it does |
 | --- | --- |
@@ -292,7 +297,7 @@ The prototype's 29 key screens, by their `screens.js` id. Both frames and both s
 
 ### 4.4 Next message (`chat-model`)
 
-The chip inside the box opens one sheet: "Applies to your next message: Opus · high", then Model rows, Reasoning rows (`low · medium · high · xhigh · max`), and for Codex a Speed group (standard / fast — priority tier). When the account is at its limit, an Account group comes first: the blocked account with `limit · resets 16:40`, the other authenticated accounts as `ready` rows; choosing one launches the next message there. An account that is not signed in shows `sign in →` and opens the device sign-in, exactly as on the Accounts screen; it never becomes the launch target until it returns, and the limit stays until an authenticated account is chosen. Selection closes the sheet and the chip updates. One vocabulary, the operator's (Q5).
+The chip inside the box opens one sheet: "Applies to your next message: Opus · High", then Model rows, Reasoning rows in the desktop list's words and in the interface's language, and for Codex a Speed group (standard / fast — priority tier). When the account is at its limit, an Account group comes first: the blocked account with `limit · resets 16:40`, the other authenticated accounts as `ready` rows; choosing one launches the next message there. An account that is not signed in shows `sign in →` and opens the device sign-in, exactly as on the Accounts screen; it never becomes the launch target until it returns, and the limit stays until an authenticated account is chosen. Selection closes the sheet and the chip updates. One vocabulary, the operator's (Q5).
 
 ### 4.5 Orchestrator seat (`seat`, `seat-rotate`)
 
@@ -363,7 +368,7 @@ Each was recommended in the first pass and the round-1 critic agreed, with two a
 2. **Keep the board footer "Tell the orchestrator…".** Yes, as a launcher into the orchestrator conversation with the keyboard open. It never sends from the board (the reply lands in the conversation). With no seat it launches the create draft.
 3. **Hide the badge at zero; the banner collapses after ~6 s.** Yes to both, amended: no arrival banner on the board at all, and the collapse is prototyped (a timer in `app.js`) before lane 8 inherits it.
 4. **Kill and Close act on the tap.** Yes, no arm step anywhere. The safety net is the receipt with its inverse action (Kill → Respawn, Close → Reopen), which the prototype now carries and the capture's flow exercises.
-5. **One reasoning vocabulary, the tier ids.** Yes. `low · medium · high · xhigh · max` are the operator's own words. This is a deliberate departure from the 2026-08 audit's friendly names.
+5. **One reasoning vocabulary, the tier ids.** Yes. `low · medium · high · xhigh · max` are the operator's own words. This is a deliberate departure from the 2026-08 audit's friendly names. (Superseded on 2026-12-22: the phone's sheet uses the desktop list's words, in the interface's language.)
 
 ---
 

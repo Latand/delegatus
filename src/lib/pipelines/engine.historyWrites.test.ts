@@ -96,6 +96,72 @@ test.each(["settled", "withdrawal-failed", "delivery-pending"])(
     } finally { observation.db.close(); }
   });
 
+test("a paused lane stops a revived host and repeats a failed withdrawal in its next passes", async () => {
+  const f = await pausedLane();
+  let withdrawals = 0, failing = false;
+  f.h.ports.invalidateProviderContinuation = async () => {
+    withdrawals++;
+    if (failing) throw new Error("fixture continuation unavailable");
+  };
+  f.h.ports.conversationDeliveryOutstanding = () => false;
+  const pass = async () => { f.advance(); await tickPipelinesController([], f.h.ports); };
+  const stops = () => f.h.calls.filter(call => call.startsWith("stop-host:")).length;
+  for (let tick = 0; tick < 3; tick++) await pass();
+  const quiet = stops();
+  // The stop ends the host, so the probe after the withdrawal finds it gone.
+  const stopAgent = f.h.ports.stopStageAgent;
+  f.h.ports.stopStageAgent = async (...args) => {
+    const stopped = await stopAgent(...args);
+    f.h.setHostsResident(false);
+    return stopped;
+  };
+  // Nothing writes the lane's row when a queued continuation revives its host.
+  f.h.setHostsResident(true);
+  await pass();
+  expect(stops()).toBe(quiet + 1);
+  await pass();
+  // The repeated failure leaves the row unchanged after its first record.
+  failing = true;
+  withdrawals = 0;
+  for (let tick = 0; tick < 4; tick++) await pass();
+  expect(withdrawals).toBe(4);
+  expect(loadPipelines()[0]!.stateDetail).toContain("waiting to withdraw queued continuation");
+});
+
+test("a parked lane whose pass asked for a retry is observed again in the next pass", async () => {
+  const h = harness();
+  let now = Date.parse("2026-11-01T12:00:00.000Z");
+  h.ports.now = () => new Date(now).toISOString();
+  await create(h.ports, BUILD_ONLY as never, { publication: "internal" });
+  await tickPipelines([], h.ports);
+  await tickPipelines([], h.ports);
+  const lane = loadPipelines()[0]!, attempt = lane.runs[0]!.attempts[0]!;
+  const detail = "provider recovery cancelled after newer stage activity; waiting for operator decision";
+  const at = h.ports.now();
+  Object.assign(lane, { state: "needs_decision", stateDetail: detail });
+  Object.assign(attempt, { state: "needs_decision", error: detail, completedAt: at, agentPath: "/codex/parked.jsonl",
+    providerWait: { condition: { kind: "transient", scope: null, resetLabel: null, label: "provider error" }, text: "cut",
+      accountId: null, turnTs: now, tries: 0, startedAt: at, resumeAt: at, resetsAt: null, retryCancelled: true } });
+  savePipelines([lane]);
+  h.ports.conversationOperatorStopped = async () => false;
+  const retries: number[] = [];
+  h.ports.scheduleTick = delay => { retries.push(delay); };
+  // Unreadable evidence asks for another look without changing the row.
+  let reads = 0;
+  h.ports.durableTurnEvidence = async () => { reads++; return null; };
+  const perPass: boolean[] = [];
+  for (let tick = 0; tick < 5; tick++) {
+    now += 31_000;
+    const before = reads;
+    await tickPipelinesController([], h.ports);
+    perPass.push(reads > before);
+  }
+  expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: detail });
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension).toBeUndefined();
+  expect(retries).toContain(1_000);
+  expect(perPass).toEqual([true, true, true, true, true]);
+});
+
 test("a completed lane has no repeated row write and still records a real change", async () => {
   const f = await pausedLane();
   const lane = loadPipelines()[0]!;
@@ -184,23 +250,26 @@ test("a failed fresh stop keeps its operation key for recovery", async () => {
 test.each(["host", "pane"])("a reappearing %s invalidates the retained stop before stopping it", async kind => {
   const f = await pausedLane();
   const before = loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!;
-  if (kind === "host") f.h.ports.stageHostResident = async () => true;
+  // The controller snapshots its ports at tick start. Change the observed
+  // residency so the post-withdrawal probe sees the completed stop too.
+  if (kind === "host") f.h.setHostsResident(true);
   else f.h.setPaneAlive(true);
-  let stops = 0;
+  const stops: Array<{ stoppedAt?: string; revision?: number; operationId?: string; pause?: boolean }> = [];
   f.h.ports.stopStageAgent = async (_target, options) => {
-    stops++;
     const durable = loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!;
-    expect(durable.stoppedAt).toBeUndefined();
-    expect(durable.stopRevision).toBe((before.stopRevision ?? 0) + 1);
-    expect(options?.operationId).toEndWith(`-${durable.stopRevision}`);
-    f.h.ports.stageHostResident = async () => false;
+    stops.push({ stoppedAt: durable.stoppedAt, revision: durable.stopRevision,
+      operationId: options?.operationId, pause: options?.pause });
+    f.h.setHostsResident(false);
     f.h.setPaneAlive(false);
     return { outcome: "stopped" };
   };
   f.advance();
   await tickPipelines([], f.h.ports);
-  expect(stops).toBe(1);
-  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!.stoppedAt).not.toBe(before.stoppedAt);
+  expect(stops).toHaveLength(1);
+  const revision = (before.stopRevision ?? 0) + 1;
+  expect(stops[0]).toMatchObject({ stoppedAt: undefined, revision, pause: true });
+  expect(stops[0]!.operationId).toEndWith(`-${revision}`);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.suspension!.stoppedAt).toBe(f.h.ports.now());
   await tickPipelines([], f.h.ports);
-  expect(stops).toBe(1);
+  expect(stops).toHaveLength(1);
 });

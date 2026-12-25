@@ -709,7 +709,7 @@ function exhaustedTranscript(accountId: string, resetsAt: number): void {
   const session = path.join(account.sessionsDir, "2026", "09", "27", "exhausted.jsonl");
   fs.mkdirSync(path.dirname(session), { recursive: true });
   fs.writeFileSync(session, JSON.stringify({
-    timestamp: new Date(NOW - 3_600_000).toISOString(),
+    timestamp: new Date(NOW - 2 * 60_000).toISOString(),
     payload: { type: "token_count", rate_limits: { limit_id: "codex", primary: { used_percent: 100, window_minutes: 10_080, resets_at: resetsAt }, secondary: null, plan_type: "prolite" } },
   }) + "\n");
 }
@@ -723,7 +723,7 @@ function transcriptExhaustion(accountId: string, resetsAt: number) {
       session: null,
       weekly: { usedPercent: 100, resetsAt, windowMinutes: 10_080 },
       plan: "prolite",
-      capturedAt: Math.floor((NOW - 3_600_000) / 1_000),
+      capturedAt: Math.floor((NOW - 2 * 60_000) / 1_000),
     },
     provenance: { source: "transcript" as const, reason: "transcript-reconciled", staleSince: null },
   };
@@ -913,3 +913,18 @@ for (const removal of ["hidden Main", "retired account"] as const) {
     if (project.kind === "available") expect(listed).toContain(project.account.accountId);
   });
 }
+
+test("an aged live reading permits a project launch while the paid guard still requires confirmation", async () => {
+  const at = new Date(NOW - 6 * 60_000).toISOString();
+  const expired = { ...observation(reserved, 100), observedAt: at, authCheckedAt: at };
+  registryWith(reserved, [expired]);
+  bind(reserved);
+  const request = { project: ATLAS, requestedId: reserved, requireCapacity: true };
+  const failed = providerStub(() => new Error("offline"));
+  expect((await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port })).kind).toBe("available");
+  expect(failed.reads).toBe(0);
+  const guarded = { ...expired, limits: { ...expired.limits, credits: { hasCredits: true, balance: "1", unlimited: false } } };
+  registryWith(reserved, [guarded]);
+  expect((await resolveProjectSpawnAfterLiveRead("codex", request, { probe: failed.port })).kind).toBe("exhausted");
+  expect(failed.reads).toBe(1);
+});

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { Pipeline } from "@/lib/pipelines/types";
+import type { ExecPort } from "@/lib/workflows/provision";
 import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { batchLandingFixture } from "./batchLanding.fixture";
 
@@ -22,7 +23,7 @@ const { MERGE_POLL_MS, MERGE_SETTLE_MS, MERGE_WAIT_LIMIT_MS, MERGE_REASONS, merg
 const { refreshRequest, refreshReservation } = await import("./autoRefresh");
 const { defaultPipelinePorts, normalizeStages, patchPipeline } = await import("@/lib/pipelines/engine");
 const { pipelineRoleLookup } = await import("@/lib/pipelines/roles");
-const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
+const { takeoverPipelineDelivery, assignPipelineDelivery, buildPipeline, archiveSettledPipelines, loadArchivedPipelinesForOwnership, loadPipelines, loadPipelinesForList, pipelineArtifactsDir, pipelineIdentity, savePipelines } = await import("@/lib/pipelines/store");
 const { mergeOnReviewSetting, resetProjectSettingsForTests, setMergeOnReview } = await import("@/lib/projects/settings");
 const { laneNeed } = await import("@/components/attention/needReason");
 const { pipelineAnswers } = await import("@/components/pipelines/pipelineBlockModel");
@@ -133,6 +134,114 @@ function completedLane(id: string): Pipeline {
     closedAt: iso(T0 - 1_000),
   } as unknown as Pipeline;
 }
+
+test.each(["released", "replaced", "advanced", "rescheduled", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
+  resetAutoMergeForTests();
+  const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
+  const lane = missingPrLane("deferred-review-pass");
+  lane.repoDir = path.join(sandbox, "repo");
+  Object.assign(lane, pipelineIdentity(lane.id, lane.task, lane.repoDir));
+  const target = { ...lane.delivery!.target, pr: 7 };
+  const epoch = 2;
+  lane.delivery = { ...lane.delivery!, target, epoch, active: true, publish: "enabled",
+    operation: { id: "review-publication", epoch, sha: HEAD, passedStage: true, state: "settled",
+      result: { ok: true, sha: HEAD, remote: "published" } } };
+  lane.publishedCommit = HEAD;
+  lane.state = "running";
+  lane.closedAt = null;
+  lane.cursor = { stageId: "review", state: "committing", input: null, activatedBy: null };
+  const review = lane.runs[1]!.attempts[0]!;
+  review.reviewHeadSha = HEAD;
+  review.verdict = { status: "pass", confidence: 1 };
+  const prefix = "Operator notes.\r\n<!-- delegatus:latest-pipeline-result -->";
+  const suffix = "<!-- /delegatus:latest-pipeline-result -->\n\n\nProducer notes.\n";
+  const resultBody = (head: string, outcome: string) => `${prefix}\n## Latest pipeline result\n\nHead: \`${head}\`\n\n**${outcome}**\n${suffix}`;
+  const original = resultBody(lane.baseRef, "Last fix re-checked with 1 findings left (P1: 1).");
+  const refreshed = resultBody(HEAD, "Review passed with no findings on this head.");
+  let body = original;
+  let available = scenario === "lost-reply";
+  let takeoverStarted = false;
+  const calls: string[] = [];
+  const exec: ExecPort = async (command, args) => {
+    if (command === "git" && args[0] === "ls-remote")
+      return { code: 0, stdout: `${HEAD}\t${target.branch}\n`, stderr: "" };
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      if (!available) return { code: 1, stdout: "", stderr: "forge unavailable" };
+      calls.push("view");
+      if (scenario === "rescheduled") {
+        const current = loadPipelines();
+        current.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh!.nextAttemptAt = iso(T0 + 300_000);
+        savePipelines(current);
+      }
+      if (scenario === "replaced" && !takeoverStarted) {
+        takeoverStarted = true;
+        const takeover = await takeoverPipelineDelivery("new-review-owner", lane.id, epoch, "continue delivery", null);
+        expect(takeover.error).toBeUndefined();
+      }
+      return { code: 0, stdout: JSON.stringify({ number: target.pr, headRefName: lane.branch, baseRefName: lane.baseBranch,
+        state: "OPEN", isCrossRepository: false, headRefOid: HEAD, title: lane.task, body }), stderr: "" };
+    }
+    if (command === "gh" && args[0] === "api" && args[2] === "PATCH") {
+      calls.push("patch");
+      const field = args.find(arg => arg.startsWith("body=@"))!;
+      body = fs.readFileSync(field.slice("body=@".length), "utf8");
+      if (scenario === "lost-reply") {
+        available = false;
+        return { code: null, stdout: "", stderr: "response lost" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    throw new Error("unexpected PR refresh command");
+  };
+  try {
+    fs.mkdirSync(pipelineArtifactsDir(lane.id), { recursive: true, mode: 0o700 });
+    expect(await ensureStagePullRequest(lane, review, exec)).toEqual({ ok: true });
+    expect(body).toBe(scenario === "lost-reply" ? refreshed : original);
+    lane.state = "completed";
+    lane.cursor = null;
+    lane.closedAt = iso(T0);
+    savePipelines([lane]);
+    const released = loadPipelines().find(row => row.id === lane.id)!;
+    expect(released.delivery).toMatchObject({ active: false, publish: "disabled", pendingPullRequestRefresh: {
+      epoch, sha: HEAD, number: target.pr, kind: "review-pass",
+    } });
+    if (scenario === "replaced") {
+      const comparison = buildPipeline({ id: "new-review-owner", task: released.task, project: released.project,
+        repoDir: released.repoDir, stages: released.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(comparison, target, true);
+      savePipelines([released, comparison]);
+    } else if (scenario === "advanced") {
+      released.lastPassedCommit = "c".repeat(40);
+      savePipelines([released]);
+    }
+    available = true;
+    let now = T0;
+    const ports = productionAutoMergePorts({ now: () => now, loadPipelines, exec, cachedState: () => null,
+      pullRequestOf: () => ({ repository: REPO, number: target.pr }),
+      setting: () => ({ enabled: false, changedAt: null, changedBy: null }), log: () => undefined,
+      run: async () => { throw new Error("unexpected merge read"); } });
+    await sweepAutoMerge(ports);
+    const rows = loadPipelines();
+    const pending = rows.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh;
+    now += 60_000;
+    await sweepAutoMerge(ports);
+    if (scenario === "rescheduled") {
+      expect(pending).toEqual({ ...released.delivery!.pendingPullRequestRefresh!, nextAttemptAt: iso(T0 + 300_000) });
+    } else {
+      expect(pending).toBeUndefined();
+    }
+    if (scenario === "replaced") {
+      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
+    }
+    if (scenario === "replaced" || scenario === "advanced" || scenario === "rescheduled") {
+      expect(calls).toEqual(scenario === "advanced" ? [] : ["view"]);
+      expect(body).toBe(original);
+    } else {
+      expect(calls).toEqual(["view", "patch", "view"]);
+      expect(body).toBe(refreshed);
+    }
+  } finally { savePipelines([]); }
+});
 
 function gitOnlyFixture(id: string) {
   const directory = fs.mkdtempSync(path.join(sandbox, "git-only-"));

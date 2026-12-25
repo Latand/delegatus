@@ -9,6 +9,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { classifyProviderCondition } from "./providerConditions";
 import { providerRecoveryAttempt } from "./hostRetirement";
+import { parseRuntimeProviderRecoveryRef } from "@/lib/runtime/commands";
 import { claimIdleStop, readIdleStop, terminalIdleStopKey } from "./stageControlCustody";
 
 type RefusalHarness = Awaited<ReturnType<typeof providerRecoveryHarness>>;
@@ -307,6 +308,7 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
       import { defaultPipelinePorts, retirePipelineStageAgent } from "@/lib/pipelines/engine";
       import { readIdleStop, terminalIdleStopKey } from "@/lib/pipelines/stageControlCustody";
       import { tickPipelinesController } from "@/lib/pipelines/controllerPass";
+      import { settlePipelineStopReadLanes } from "@/lib/pipelines/controllerStopRead";
       import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
       import { loadPipelines } from "@/lib/pipelines/store";
       const { registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed } = JSON.parse(process.env.LLV_PARKED_REFUSAL_RESTART_FIXTURE);
@@ -326,7 +328,18 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         : { status: "queued", originAuthenticated: true };
       let freshOperation, ownerChanged = false, active = false, delivery = false, injectedOutput = false;
       let now = Date.parse("2030-01-02T00:00:00Z");
-      const tickController = async () => { now += 31_000; await tickPipelinesController([], ports); };
+      let schedulerReturned;
+      const tickController = async () => {
+        now += 31_000;
+        schedulerReturned = Promise.withResolvers();
+        try { await tickPipelinesController([], ports); }
+        finally {
+          // A slow stop continues after the scheduler returns. Finish that
+          // lane before reading its receipt or changing the next observation.
+          schedulerReturned.resolve();
+          await settlePipelineStopReadLanes();
+        }
+      };
       const readReceipt = operationId => {
         receiptReads++;
         assert.ok(operationId === dispatched || operationId === freshOperation);
@@ -368,6 +381,8 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
               assert.equal(request.providerRecovery.launchId, target.launchId);
               assert.deepEqual(request.onlyIfIdle, { revision: idle.revision, writerClaim: idle.writerClaim });
               freshOperation = request.operationId;
+              // Exercise the detached path even on an unloaded runner.
+              if (changed === "late no-effect receipt") await schedulerReturned.promise;
               stopNow = 10;
               return { status: 202, body: { ok: true, operationId: freshOperation, receipt: { status: "queued" } } };
             } });
@@ -490,7 +505,9 @@ test.each([
     f.h.durableTurns.clear();
     f.h.setConversationActive(true);
     f.advance(1_000);
-    expect((await patchPipeline(initial.id, { action: "pause", reason: "Maintenance" }, f.h.ports)).pipeline?.state).toBe("paused");
+    const paused = (await patchPipeline(initial.id, { action: "pause", reason: "Maintenance" }, f.h.ports)).pipeline!;
+    expect(paused).toMatchObject({ state: "paused", stateDetail: "paused by operator; host stopped" });
+    expect(latest().suspension).toMatchObject({ reason: "pause", detail: "pipeline paused", stoppedAt: f.h.ports.now() });
     f.h.setConversationActive(false);
     f.advance(1_000);
     expect((await patchPipeline(initial.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("running");
@@ -547,64 +564,69 @@ test.each([
 
 /** The stop the runtime would perform: it signals the refused host only when
     the running lane's own recovery admission names this launch. */
-function runtimeAdmittedRefusalStops(f: RefusalHarness, hosts: ReturnType<typeof refusalHosts>, exitAfterStops: number) {
-  const calls: { operationId?: string; admitted: boolean; guard: boolean; options: unknown; expected: unknown }[] = [];
+function runtimeAdmittedRefusalStops(f: RefusalHarness, hosts: ReturnType<typeof refusalHosts>, exitAfterChecks: number) {
+  const calls: string[] = [];
   f.h.ports.conversationDeliveryOutstanding = () => false;
   f.h.ports.stopStageAgent = async (target, options) => {
     const saved = loadPipelines()[0]!;
-    const attempt = saved.runs[0]!.attempts.find(item => item.n === target.attempt)!;
-    const expected = { onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: attempt.sessionId,
-      providerRecovery: { pipelineId: saved.id, stageId: target.stageId, attempt: target.attempt, launchId: attempt.launchId } };
-    const admitted = Boolean(options?.providerRecovery && providerRecoveryAttempt([saved], options.providerRecovery, { engine: "codex",
-      launchId: target.launchId!, conversationId: target.conversationId!, agentPath: target.agentPath, sessionId: attempt.sessionId! }));
-    const guard = admitted && await options!.admissionGuard!();
-    calls.push({ operationId: options?.operationId, admitted, guard, options, expected });
-    if (!admitted || !guard) return { outcome: "deferred", detail: "provider recovery admission refused" };
-    hosts.stops.push(target.attempt);
-    // Termination is slow: the admitted operation is still unconfirmed for
-    // the first passes, and the same owned operation is reconciled after.
-    if (calls.filter(call => call.admitted).length < exitAfterStops) {
+    const attempt = saved.runs[0]!.attempts.at(-1)!;
+    expect(attempt.n).toBe(target.attempt);
+    expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true, expectedSessionId: attempt.sessionId,
+      operationId: terminalIdleStopKey(target), providerRecovery: { pipelineId: saved.id, stageId: target.stageId,
+        attempt: target.attempt, launchId: attempt.launchId, sessionId: attempt.sessionId, transcriptPath: attempt.agentPath } });
+    const recovery = parseRuntimeProviderRecoveryRef(options!.providerRecovery);
+    const admitted = providerRecoveryAttempt([saved], recovery, { engine: "codex", launchId: target.launchId!,
+      conversationId: target.conversationId!, agentPath: target.agentPath, sessionId: attempt.sessionId! });
+    if (!admitted || !await options!.admissionGuard!()) return { outcome: "deferred", detail: "provider recovery admission refused" };
+    calls.push(options!.operationId!);
+    if (calls.length === 1) hosts.stops.push(target.attempt);
+    if (calls.length < exitAfterChecks) {
       return { outcome: "unconfirmed", operationId: options!.operationId!, detail: "kill accepted as queued but termination was not confirmed" };
     }
-    hosts.resident.delete(target.conversationId ?? "");
-    return { outcome: "stopped" };
+    hosts.resident.delete(target.conversationId!);
+    return { outcome: exitAfterChecks === 2 ? "not-running" : "stopped" };
   };
   return calls;
 }
 
-test("a running Codex refusal stops its host through the runtime's launch-bound admission, waits out a slow exit, and relaunches without parking", async () => {
+test.each([2, 3])("a slow refusal host confirmed on check %i reaches Opus without overlapping attempts", async checks => {
   const f = await providerRecoveryHarness("codex", "other", REFUSAL_NOTICE);
   const hosts = refusalHosts(f);
-  const calls = runtimeAdmittedRefusalStops(f, hosts, 3);
-  const id = loadPipelines()[0]!.id;
-  const stageId = loadPipelines()[0]!.cursor!.stageId;
-  const refused = latest();
-  expect(refused).toMatchObject({ state: "running", launchId: expect.any(String), sessionId: expect.any(String) });
-  hosts.refuse(refused, "other", REFUSAL_NOTICE);
-  await engineModule.recoverPipelineProviderTurn(id, f.h.ports);
-  for (let pass = 0; pass < 6 && latest().n === refused.n; pass++) {
-    await tickPipelines([], f.h.ports);
+  const { id, cursor } = loadPipelines()[0]!;
+  const operations = new Set<string>();
+  for (const n of [1, 2]) {
+    const refused = latest();
+    expect(refused).toMatchObject({ n, state: "running", effectiveRole: { engine: "codex" } });
+    const calls = runtimeAdmittedRefusalStops(f, hosts, checks);
+    hosts.refuse(refused, "other", REFUSAL_NOTICE);
+    await engineModule.recoverPipelineProviderTurn(id, f.h.ports);
+    for (let pass = 0; pass < 6 && latest().n === n; pass++) {
+      await tickPipelines([], f.h.ports);
+      const lane = loadPipelines()[0]!;
+      expect(lane.state).toBe("running");
+      if (hosts.resident.size) {
+        expect(latest().n).toBe(n);
+        expect(f.h.spawnInputs).toHaveLength(n);
+        expect(lane.stateDetail).toContain("unconfirmed (kill accepted as queued but termination was not confirmed)");
+      }
+      f.advance(61_000);
+    }
+    expect(hosts.resident.size).toBe(0);
+    expect(calls).toHaveLength(checks);
+    expect(new Set(calls).size).toBe(1);
+    operations.add(calls[0]!);
+    for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
     const lane = loadPipelines()[0]!;
     expect(lane.state).toBe("running");
-    if (latest().n === refused.n) expect(lane.stateDetail).toContain("unconfirmed (kill accepted as queued but termination was not confirmed)");
-    f.advance(61_000);
+    const read = pipelineStageRead(lane, cursor!.stageId, n).attempt!;
+    expect(read).toMatchObject({ state: "failed", error: "stage cut by Codex cybersecurity refusal" });
+    expect(read.providerRecoveries!.map(item => item.action)).toEqual(n === 1 ? ["wait", "relaunch"] : ["wait", "switch", "relaunch"]);
+    expect(f.h.spawnInputs).toHaveLength(n + 1);
   }
-  // The relaunch reserved a fresh attempt; the next passes spawn it.
-  for (let tick = 0; tick < 3; tick++) await tickPipelines([], f.h.ports);
-  const lane = loadPipelines()[0]!;
-  expect(lane.state).toBe("running");
-  const read = pipelineStageRead(lane, stageId, refused.n).attempt!;
-  expect(read).toMatchObject({ state: "failed", error: "stage cut by Codex cybersecurity refusal" });
-  expect(read.providerRecoveries!.map(item => item.action)).toEqual(["wait", "relaunch"]);
-  expect(calls.length).toBe(3);
-  for (const call of calls) expect(call.options).toMatchObject(call.expected as object);
-  expect(calls.every(call => call.admitted && call.guard)).toBe(true);
-  // One owned operation per host carries the slow exit across passes.
-  expect(new Set(calls.map(call => call.operationId)).size).toBe(1);
-  const stored = lane.runs[0]!.attempts.find(item => item.n === refused.n)!;
-  expect(calls[0]!.operationId).toBe(terminalIdleStopKey({ stageId, attempt: stored.n, launchId: stored.launchId,
-    conversationId: stored.conversationId, agentPath: stored.agentPath, paneId: null }));
-  expect(latest()).toMatchObject({ n: refused.n + 1, state: "running", effectiveRole: { engine: "codex" } });
+  expect(operations.size).toBe(2);
+  expect(hosts.stops).toEqual([1, 2]);
+  expect(latest()).toMatchObject({ n: 3, state: "running", effectiveRole: { engine: "claude", model: "opus" } });
+  expect(f.h.spawnInputs.at(-1)!.role).toMatchObject({ engine: "claude", model: "opus" });
   expect(f.sends).toEqual([]);
 });
 
@@ -620,13 +642,12 @@ test("a refused host that never exits parks at the host-wait deadline with the s
     await tickPipelines([], f.h.ports);
     f.advance(61_000);
   }
-  const detail = "stage recovery after Codex cybersecurity refusal could not terminate its recorded host: "
+  const detail = `stage recovery after Codex cybersecurity refusal could not terminate its recorded host for stage ${loadPipelines()[0]!.cursor!.stageId} attempt ${refused.n}: `
     + "unconfirmed (kill accepted as queued but termination was not confirmed)";
   expect(loadPipelines()[0]).toMatchObject({ state: "needs_decision", stateDetail: detail });
   expect(latest()).toMatchObject({ n: refused.n, state: "needs_decision", error: detail });
-  for (const call of calls) expect(call.options).toMatchObject(call.expected as object);
-  expect(calls.every(call => call.admitted)).toBe(true);
-  expect(new Set(calls.map(call => call.operationId)).size).toBe(1);
+  expect(calls.length).toBeGreaterThan(1);
+  expect(new Set(calls).size).toBe(1);
   expect(f.h.spawnInputs).toHaveLength(1);
 });
 

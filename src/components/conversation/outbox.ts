@@ -12,9 +12,8 @@ import type { MessageTextAttachment } from "@/lib/messageTextAttachment";
  * the composer clears and stays typable, and the operator can inspect the queue
  * and cancel anything that has not left for the wire yet.
  *
- * The queue is serial: exactly one entry is `delivering` at a time, so the
- * existing idempotent delivery/receipt machinery in `ConversationComposer` keeps its
- * one-attempt-at-a-time contract and never double-sends.
+ * Browser admission is serial. Several admitted messages can await the same
+ * turn boundary, each with its own operation and receipt.
  *
  * Pure module state + sessionStorage, keyed on the stable conversation identity
  * (never the transcript path), so a launch placeholder, its materialized
@@ -86,7 +85,7 @@ export interface OutboxEntry {
    * slice 3). The row exists from the instant the operator pressed Send — in
    * its final form, in its final position — while `retain`/`seal`/`beginAttempt`
    * run for an attachment-bearing or recovery-fenced send. The serial
-   * dispatcher SKIPS a preparing entry, so nothing reaches the wire before its
+   * dispatcher waits at a preparing entry, so nothing reaches the wire before its
    * envelope is durable and the one-wire-claim fence is untouched. Cleared when
    * the preparation commits; the whole row is withdrawn if it cannot.
    */
@@ -130,6 +129,9 @@ export interface OutboxEntry {
   intent?: "context";
   /** The turn axis when it was submitted, for the row's wording before a receipt. */
   contextTurn?: "running" | "idle";
+  /** The start of the turn that ran when it was submitted, by the transcript's
+      clock; null when none ran. Absent when the browser could not tell. */
+  intoTurn?: number | null;
   /** The canonical text this bubble's transcript echo will carry (issue #615),
       when it differs from the displayed {@link text}. A role launch DISPLAYS the
       operator's raw draft but the transcript echoes the delivered scaffold-plus-
@@ -2235,39 +2237,28 @@ export function outboxHistory(queue: readonly OutboxEntry[]): string[] {
   return ordered.filter((text, index) => text !== ordered[index - 1]);
 }
 
-/** Whether this entry still owns the local in-flight fence — one of the
-    operator's OWN messages that this browser is actively delivering.
-
-    A `launchOwned` entry is delivered by the spawn, not the composer. An
-    UNCERTAIN entry is excluded for a different reason: the local attempt that
-    owned it is over. Its fate is genuinely unknown and a late admission is
-    still possible, so it is never replayed, never cancelled and never presented
-    as failed — but the browser is no longer waiting on a request for it, and
-    the live window in which it might still resolve locally is bounded by the
-    composer's own `busy` / reconciliation gate (see `OutboxDispatcher.ready`).
-    Keeping the fence here on top of that gate bounds nothing: a request that
-    died BEFORE admission has no operation, so no receipt can ever arrive to
-    settle it, and the entry would hold the wire for the rest of the
-    conversation's life (#1538 left this unbounded). */
+/** Serialize browser requests through admission. The journal orders admitted
+    sends while the engine finishes its turn. Waiting for the final echo here
+    would keep every following message out of that same turn boundary.
+    Unknown outcomes remain protected from replay by their own row. */
 function holdsLocalWireFence(entry: OutboxEntry): boolean {
-  return entry.state === "delivering" && !entry.launchOwned && entry.intent !== "context" && !entry.deliveryUncertain;
+  if (entry.state !== "delivering" || entry.launchOwned || entry.intent === "context" || entry.deliveryUncertain) return false;
+  if (entry.heldForSwitch || entry.acceptedHeld) return true;
+  const receipt = entry.deliveryReceipt;
+  return !receipt || !receiptIsAdmitted(receipt.status);
 }
 
-/** The next entry the serial dispatcher may send: nothing while one of the
-    operator's OWN messages is already on the wire, otherwise the oldest queued
-    submission. A `launchOwned` entry is delivered by the spawn, not the
-    composer, so it neither dispatches nor blocks the drain (round-1 P1#2/#4). */
 export function nextDispatch(queue: readonly OutboxEntry[]): OutboxEntry | null {
   if (queue.some(holdsLocalWireFence)) return null;
-  return queue.find((entry) => entry.state === "queued" && entry.intent !== "context" && !entry.originalOperationOnly && !entry.preparing) ?? null;
+  const first = queue.find(entry => entry.state === "queued" && entry.intent !== "context" && !entry.originalOperationOnly);
+  return first && !first.preparing ? first : null;
 }
 
-/** Atomically claim one queued entry before any asynchronous wire work starts. */
+/** Recheck the head when a dispatcher acts on a possibly stale render. */
 export function claimOutboxDispatch(cardId: string, id: string): OutboxEntry | null {
   const queue = readOutbox(cardId);
-  if (queue.some(holdsLocalWireFence)) return null;
-  const entry = queue.find((candidate) => candidate.id === id);
-  if (!entry || entry.state !== "queued" || entry.intent === "context" || entry.originalOperationOnly || entry.preparing) return null;
+  const entry = nextDispatch(queue);
+  if (!entry || entry.id !== id) return null;
   /* The wire fence belongs to one attempt. A replay starts unfenced so that a
      refresh between this claim and the request still replays it. */
   const claimed: OutboxEntry = { ...entry, state: "delivering" };

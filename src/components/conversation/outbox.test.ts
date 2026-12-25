@@ -133,6 +133,49 @@ test("the dispatcher is serial: one delivering entry at a time, oldest first", (
   expect(nextDispatch(readOutbox("conv"))?.id).toBe("k2");
 });
 
+test("three mid-turn sends reach the journal in order before any turn ends", () => {
+  const at = Date.parse("2026-12-20T12:04:00Z");
+  const keys = ["first", "second", "third"];
+  for (const [index, id] of keys.entries()) {
+    enqueueOutbox("conv", { id, text: id, images: 1, at: at + index });
+  }
+  for (const id of keys) {
+    expect(nextDispatch(readOutbox("conv"))?.id).toBe(id);
+    const claimed = claimOutboxDispatch("conv", id)!;
+    expect(claimed.id).toBe(id);
+    updateOutbox("conv", id, { dispatchedAt: at + 10 });
+    const receipt: RuntimeReceipt = {
+      operationId: "operation-" + id, conversationId: "conv", idempotencyKey: id,
+      kind: "send", status: "pending", revision: 1, at: new Date(at + 20).toISOString(),
+    };
+    updateOutbox("conv", id, outboxReceiptPatch(claimed, "pending", receipt)!);
+    expect(nextDispatch(readOutbox("conv"))).toBeNull();
+    const pending = readOutbox("conv").find(entry => entry.id === id)!;
+    const status = id === "second" ? "delivering" : "queued";
+    updateOutbox("conv", id, outboxReceiptPatch(pending, status, { ...receipt, status, revision: 2 })!);
+  }
+  expect(readOutbox("conv").map(entry => entry.state)).toEqual(["delivering", "delivering", "delivering"]);
+  resetOutboxForTests();
+  expect(nextDispatch(readOutbox("conv"))).toBeNull();
+  for (const entry of [...readOutbox("conv")].reverse()) {
+    const status = entry.id === "second" ? "failed" : "delivered";
+    const receipt = { ...entry.deliveryReceipt!, status, revision: 3 } as RuntimeReceipt;
+    updateOutbox("conv", entry.id, outboxReceiptPatch(entry, status, receipt)!);
+  }
+  expect(readOutbox("conv").map(entry => entry.state)).toEqual(["delivered", "failed", "delivered"]);
+});
+
+test("a stale dispatch callback cannot pass an earlier picture still being saved", () => {
+  enqueueOutbox("conv", { id: "picture", text: "one", images: 1, at: 1, preparing: true });
+  enqueueOutbox("conv", { id: "words", text: "two", images: 0, at: 2 });
+  expect(nextDispatch(readOutbox("conv"))).toBeNull();
+  expect(claimOutboxDispatch("conv", "words")).toBeNull();
+  updateOutbox("conv", "picture", { preparing: undefined });
+  expect(claimOutboxDispatch("conv", "words")).toBeNull();
+  cancelOutbox("conv", "picture");
+  expect(claimOutboxDispatch("conv", "words")?.id).toBe("words");
+});
+
 test("a queued id can be claimed once per durable requeue", () => {
   submit("conv", "k1", "one");
   submit("conv", "k2", "two");

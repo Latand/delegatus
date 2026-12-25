@@ -69,6 +69,33 @@ const successfulRun = { id: 31, run_attempt: 2, head_branch: "main", head_sha: b
 
 const failedRun = { ...successfulRun, conclusion: "failure" };
 
+test("a fully populated partial final load refuses on fetch and replay", async () => {
+  const evidence = passingArtifact();
+  const partial = { ...clean, partial: true };
+  evidence.final = { report: passingReport(partial), load: partial };
+  evidence.attempts[0]!.load = partial;
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("final load summary") });
+  expect(await readCandidateArtifactEvidence("example/repo", binding, api(evidence, successfulRun)))
+    .toMatchObject({ state: "refused", detail: expect.stringContaining("malformed candidate artifact evidence at attempts") });
+});
+
+test.each(["base", "candidate"] as const)("a partial %s load cannot support a confirmed pass", async member => {
+  const evidence = publishedBoardRegression(33_772, 19_103, 3);
+  evidence.verdict = "pass";
+  evidence.detail = "passed";
+  evidence.comparison.regressions = [];
+  expect(await readCandidateArtifactEvidence("example/repo", binding, api(evidence, successfulRun))).toMatchObject({ state: "pass" });
+
+  const partial = { ...clean, partial: true };
+  const attempt = evidence.attempts.find(({ phase }) => phase === `confirmation-${member}`)!;
+  attempt.load = partial;
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("lack three clean paired measurements") });
+  evidence.confirmation![member].load = partial;
+  expect(candidateArtifactVerdict(evidence, binding)).toMatchObject({ state: "refused", detail: expect.stringContaining("confirmation load or timings") });
+  expect(await readCandidateArtifactEvidence("example/repo", binding, api(evidence, successfulRun)))
+    .toMatchObject({ state: "refused", detail: expect.stringContaining("malformed candidate artifact evidence at attempts") });
+});
+
 test("a published timing-only refusal with a 9% overrun passes with a note on fetch and replay", async () => {
   const evidence = publishedBoardRegression();
   const fetched = await readCandidateArtifactEvidence("example/repo", binding, api(evidence, failedRun, "failure"));

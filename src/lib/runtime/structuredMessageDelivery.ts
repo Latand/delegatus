@@ -358,6 +358,9 @@ export interface HeldForRetry {
   cause: string;
   /** What the send waits on meanwhile, for its progress record. */
   waitReason?: DeliveryWaitReason;
+  /** The wait is an orphaned host's grace or held stop, which carries its own
+      deadline: the drain gives the attempt back instead of spending it. */
+  orphanStop?: true;
 }
 
 /** A payload the host the drain reached cannot take (Note 2): never
@@ -596,6 +599,7 @@ type PersistedMessageOwner = {
 async function persistedCurrentOwner(
   request: Pick<StructuredMessageRequest, "conversationId" | "path">,
   registry: AgentRegistry,
+  options: { exitedHost?: boolean } = {},
 ): Promise<PersistedMessageOwner | null> {
   const conversation = request.conversationId?.startsWith("conversation_")
     ? registry.conversation(request.conversationId as ViewerConversationId)
@@ -606,6 +610,12 @@ async function persistedCurrentOwner(
   const entry = snapshot.entries[`${conversation.engine}:${generation.id}`];
   if (!entry || entry.artifactPath !== generation.path) return null;
   if (entry.structuredHost !== null && entry.structuredHost !== undefined) {
+    return { kind: "structured", conversation };
+  }
+  /* Startup clears a dead host's claim and keeps the exit of its process on
+     the row. That row still names the conversation's owner, and recovery
+     itself refuses one whose old agent process may still run. */
+  if (options.exitedHost && (entry.status === "dead" || entry.status === "unhosted") && entry.hostExitProcess) {
     return { kind: "structured", conversation };
   }
   return null;
@@ -652,6 +662,9 @@ interface HeldAdmissionWait {
     spawn admission refuses that account, so reseating onto it would fail the
     message. An unreadable accounts registry keeps the routing as it is. */
 function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
+  // The delivery-only drain has no successor provider. A lazy switch
+  // would hold this send indefinitely, even on an idle structured host.
+  if (process.env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return null;
   const routed = registry.engineRouting(engine).activeAccountId;
   if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
   const retired = readRetiredAccountIds(engine);
@@ -908,7 +921,7 @@ function requestMigrationProgress(
 }
 
 function deliveredReservationReplay(
-  reservation: HeldDelivery,
+  reservation: Pick<HeldDelivery, "command" | "runtimeConversationId" | "createdAt"> & { deliveredAt?: string | null },
   idempotencyKey: string,
   target: ViewerConversationId | null,
   spawned: boolean,
@@ -1342,7 +1355,14 @@ async function deliverHeldAttempt(
         if (authority !== undefined) return authority;
         return journal ? "delivery-uncertain" : { outcome: "rejected", cause: error.refusal };
       }
-      return heldForRetry(`${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`);
+      const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`;
+      /* An orphan with work in flight is stopped when its grace ends, and a
+         refused stop holds the send to its own bound. Nothing was dispatched;
+         the send waits for that stop instead of spending its attempts. */
+      if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
+        return { ...heldForRetry(failure, "recovering-host"), orphanStop: true };
+      }
+      return heldForRetry(failure);
     }
   }
   try {
@@ -1617,7 +1637,7 @@ export async function enqueueStructuredMessage(
        forever on an unhosted session. Recover only the durable current owner,
        without reserving a send that the drain could deliver past this guard. */
     if (!session || session.host === "dead" || session.host === "unhosted") {
-      const owner = await persistedCurrentOwner(request, registry);
+      const owner = await persistedCurrentOwner(request, registry, { exitedHost: true });
       if (owner?.kind !== "structured") return continuationRefused("no durable structured owner is available for recovery");
       const retired = supersededRejection(registry, owner.conversation);
       if (retired) return retired;
@@ -1964,6 +1984,33 @@ export async function enqueueStructuredMessage(
    * simply inject again once the switch has landed.
    */
   if (request.kind === "inject" && deliveryFence(conversation) === "held") {
+    /* A resend of a key whose injection was already admitted. While that
+       reservation is unsettled a rolled-back switch returns it to this thread,
+       and a "nothing was reserved" answer would invite a second insertion
+       under a new key, so the resend names the original operation. A settled
+       one answers its recorded ending. Changed text under a settled key was
+       never reserved and gets the refusal below. */
+    const admitted = registry.deliveryAdmissionForKey(conversation.id, idempotencyKey);
+    if (admitted.outcome === "admitted") {
+      if (admitted.state !== "failed" && admitted.state !== "delivered") {
+        return injectionAckUnavailable(admitted.operationId, "this context injection was already admitted and its account switch is still pending");
+      }
+      const rows = registry.conversationDeliverySnapshot({ conversationId: conversation.id });
+      const reserved = rows.heldDeliveries[admitted.deliveryId];
+      const owner = rows.deliveryOperationOwners[admitted.operationId];
+      const settled = reserved ?? owner;
+      if (settled?.command.kind === "inject" && settled.contentDigest === content.contentDigest) {
+        if (admitted.state === "delivered") return deliveredReservationReplay(settled, idempotencyKey, conversation.id, false);
+        return {
+          ok: false,
+          structured: true,
+          outcome: "failed",
+          error: reserved?.error || owner?.terminalReason || "context injection failed",
+          status: 409,
+          operationId: admitted.operationId,
+        };
+      }
+    }
     return refusedBeforeReservation({
       ok: false,
       structured: true,

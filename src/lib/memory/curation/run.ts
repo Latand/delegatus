@@ -98,7 +98,7 @@ async function launch(pass: CuratorPass, ports: CurationPorts, sweepIsCurrent: (
     const readiness = ports.engineReadiness ?? engineReadiness;
     const connected = (["claude", "codex"] as const).filter(engine => readiness(engine, pass.project) === "connected");
     const engine: EngineName | undefined = connected.length === 1 ? connected[0] : undefined;
-    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions().find(role => role.id === "curator")?.config.engine !== engine
+    const runtime: Partial<RoleConfig> = engine && loadRoleDefinitions(pass.project).find(role => role.id === "curator")?.config.engine !== engine
       ? { engine, model: defaultModelFor(engine), effort: "high" } : {};
     // Freeze the fallback with the attempt so recovery keeps its launch identity.
     pass = patchPass(pass.id, { state: "launching", admittedHost: host.custody, launchBody: {
@@ -145,15 +145,16 @@ export async function reconcileCuration(project: string, ports: CurationPorts, s
   const host = await hostAdmission(pass.project, ports, pass);
   if (!sweepIsCurrent()) return null;
   if (host.held !== null) return settle(pass, ports, `abandoned: ${host.held}`);
+  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "claimed" || !pass.launchedAt) return launch(pass, ports, sweepIsCurrent);
   const observed = await (ports.observe ?? (p => observeSpawnedTurn(p, ports.sources, undefined, LAUNCH_GRACE_MS)))(pass);
   if (!sweepIsCurrent()) return null;
   const ineligibleAfterObserve = host.guard();
   if (ineligibleAfterObserve) return settle(pass, ports, `abandoned: ${ineligibleAfterObserve}`);
   if (observed.conversationId) pass = patchPass(pass.id, { conversationId: observed.conversationId, launchId: observed.launchId ?? pass.launchId, transcriptPath: observed.path ?? pass.transcriptPath })!;
+  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (observed.state === "failed") return settle(pass, ports, observed.failure?.kind ?? "launch-failed");
   if (observed.state === "ended") return settle(pass, ports, observed.turnError ? "turn-error" : null, observed.finalText);
-  if (curationTimedOut(pass, ports.sources.now())) return settle(pass, ports, "timed-out");
   if (pass.state === "launching" && !pass.conversationId) return launch(pass, ports, sweepIsCurrent);
   return null;
 }

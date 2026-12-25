@@ -168,6 +168,29 @@ test("a receipt the previous release wrote (format 1) still lets the same commit
   expect(JSON.parse(readFileSync(marker, "utf8")).version).toBe(2);
 }, 20_000);
 
+// The release that installs an update is the one already running, so a build may
+// only write where every earlier updater looks: a directory it can name.
+test("the diagram frame's build output is a path an installed updater accepts", async () => {
+  const repository = join(import.meta.dir, "..", "..", "..");
+  const command = JSON.parse(readFileSync(join(repository, "package.json"), "utf8")).scripts["build:diagram-frame"] as string;
+  const output = command.split(" ").at(-1)!;
+  const root = mkdtempSync(join(tmpdir(), "llv-release-output-")); roots.push(root);
+  const git = (...args: string[]) => expect(childProcess.spawnSync("git", args, { cwd: root }).status).toBe(0);
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(root, ".gitignore"), readFileSync(join(repository, ".gitignore")));
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qm", "fixture");
+  mkdirSync(join(root, output), { recursive: true });
+  for (const name of ["renderer.js", "chunk-1nzq374x.js", "manifest.json"]) writeFileSync(join(root, output, name), "{}");
+  const listed = childProcess.spawnSync("git", ["status", "--porcelain", "--ignored=matching", "--untracked-files=all"], { cwd: root, encoding: "utf8" });
+  expect(listed.stdout.trim()).toBe(`!! ${output}/`);
+  expect(await prepareExistingRelease(root)).toBeNull();
+  // The same files one level up are what stopped the first deploy.
+  writeFileSync(join(root, ".gitignore"), "/public/diagram-frame/\n");
+  git("-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", "commit", "-qam", "fixture");
+  expect(await prepareExistingRelease(root)).toContain("cannot be proven generated");
+});
+
 test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record", "wrong-sha", "damaged-record", "unknown-format"])("retry preserves and refuses unproven ignored contents: %s", async change => {
   const h = await retryReleaseFixture();
   expect(h.start().state).toBe("done");
@@ -184,7 +207,9 @@ test.each(["foreign-root", "foreign-nested", "changed-output", "missing-record",
   if (change === "unknown-format") writeFileSync(marker, JSON.stringify({ ...JSON.parse(readFileSync(marker, "utf8")), version: 3 }));
   const refused = h.start();
   expect(refused.state).toBe("failed");
-  expect(refused.steps.find(step => step.name === "checkout")?.state).toBe("failed");
+  // The refusal names itself; it used to read as "checkout exited with code 1".
+  expect(refused.steps.find(step => step.name === "checkout")).toMatchObject({ state: "failed", exitCode: null,
+    failure: { kind: "error", text: "Existing release has ignored contents that cannot be proven generated; checkout was refused" } });
   expect(refused.calls).toEqual([]);
   expect(readFileSync(join(h.root, "logs", "checkout.log"), "utf8")).toContain("cannot be proven generated");
   expect(readFileSync(h.pointerFile, "utf8")).toBe(h.rollback);
@@ -1140,14 +1165,30 @@ describe("UpdateRunner", () => {
     expect(work.filter(([, label]) => label)).toHaveLength(2);
   });
 
-  test("fetch fails when the fetched tip is not the target the check saw", async () => {
-    const { runner, calls } = harness({}, { revParse: async () => "f".repeat(40) });
+  test("fetch fails when the fetched tip no longer contains the target the check saw", async () => {
+    const { runner, published } = harness({}, { revParse: async () => "f".repeat(40),
+      run: async (command) => command.includes("merge-base") ? 1 : 0 });
     await runner.start(TARGET);
     const fetch = runner.state.steps.find((step) => step.name === "fetch")!;
     expect(fetch.state).toBe("failed");
     expect(fetch.failure).toEqual({ kind: "remote-moved", expected: TARGET.slice(0, 7), fetched: "fffffff" });
-    expect(fetch.tail).toEqual(["fetch ok"]);
-    expect(calls).toHaveLength(1);
+    expect(runner.state.steps.find((step) => step.name === "checkout")?.state).toBe("pending");
+    expect(published).toEqual([]);
+  });
+
+  // A manual Update installs the newest green revision, which a red or
+  // unfinished tip can follow, so every trigger builds a checked ancestor.
+  test.each(["operator", "auto", "seat"] as const)("a %s update builds a green ancestor of the fetched tip", async (trigger) => {
+    const fetched = "f".repeat(40);
+    const ancestry: string[][] = [];
+    const { runner, published } = harness({}, {
+      revParse: async (ref) => ref === "HEAD" ? TARGET : fetched,
+      run: async (command) => { if (command.includes("merge-base")) ancestry.push(command); return 0; },
+    });
+    await runner.start(TARGET, { trigger });
+    expect(ancestry).toEqual([["git", "merge-base", "--is-ancestor", TARGET, fetched]]);
+    expect(runner.state.state).toBe("done");
+    expect(published).toEqual([{ sha: TARGET, dir: RELEASE }]);
   });
 
   test.each([0, 1, 128])("an automatic frozen target requires a successful ancestry check (exit %s)", async (ancestryExit) => {

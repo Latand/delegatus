@@ -608,8 +608,11 @@ it remains the operator's action.
   from the web or an authenticated Telegram reply can amend Legatus's choice.
   Local reads include the author kind. The decision delivery worker presents
   the saved Legatus author and message key when it sends or recovers the answer.
-  A successor Legatus seat receives unresolved forms even if its predecessor
-  already received them in a wake.
+  A successor Legatus seat inherits pending form notifications and delivery
+  acknowledgements. Each wake checks the current form and project access when
+  it is composed and again at delivery. A taskless question that a Legatus
+  seat, current or former, put to the operator stays in the operator's column
+  and wakes no Legatus; only its own answer timer can settle it.
 - `GET /api/legatus/decisions?limit=50&before=` is an operator-only log of
   Legatus's own decisions. It returns newest entries first, with a cursor
   in `nextBefore`, each answer's selected labels and its attributed author.

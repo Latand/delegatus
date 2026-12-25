@@ -52,7 +52,7 @@ import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskCloudStart, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
 
 export const TASKS_FILE = statePath("tasks.json");
 
@@ -162,6 +162,12 @@ function isTaskStatusBy(value: unknown): value is TaskStatusBy {
 
 function isAssignmentState(value: unknown): value is AssignmentState {
   return value === "delivered" || value === "failed" || value === "spawning" || value === "handoff" || value === "linked";
+}
+
+function isTaskCloudStart(value: unknown): value is TaskCloudStart {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const start = value as Partial<TaskCloudStart>;
+  return typeof start.key === "string" && start.key.length > 0 && isTaskStatus(start.from);
 }
 
 function isTaskOrigin(value: unknown): value is TaskOrigin {
@@ -310,6 +316,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   if (task.summary !== undefined && !isTaskSummary(task.summary)) delete task.summary;
   if (task.progress !== undefined && !isTaskProgress(task.progress)) delete task.progress;
   if (task.statusBy !== undefined && !isTaskStatusBy(task.statusBy)) delete task.statusBy;
+  if (task.cloudStarts !== undefined && !(Array.isArray(task.cloudStarts) && task.cloudStarts.every(isTaskCloudStart))) delete task.cloudStarts;
   // A rejected checklist must not survive the raw extension spread above.
   if (!steps) delete task.steps;
   const dueHistory = task.dueAt ? storedDueHistory(raw.dueHistory) : undefined;

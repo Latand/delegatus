@@ -377,7 +377,7 @@ test.each(["idle", "missing launch", "changed attempt launch", "answered wait", 
     if (state === "newer output") f.append(output);
     if (state === "changed attempt launch") f.attempt.launchId = "replacement-launch";
     if (state === "answered wait") f.attempt.providerWait!.actionAt = new Date(cut + 1).toISOString();
-    if (state === "stage retry") f.attempt.providerWait!.stageRetry = { controlGeneration: ref.controlGeneration, detail: "retry" } as never;
+    if (state === "stage retry") f.attempt.providerWait!.stageRetry = { controlGeneration: ref.controlGeneration, detail: "retry" };
     if (state === "other engine") f.attempt.effectiveRole = { ...f.attempt.effectiveRole, engine: "claude" };
     if (state === "completed") f.attempt.completedAt = new Date(cut + 1).toISOString();
     const status = f.deps.client.operationStatus;
