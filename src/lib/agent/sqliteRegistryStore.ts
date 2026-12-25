@@ -226,6 +226,98 @@ const registryGenerationIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_generation_identities_owner ON registry_generation_identities(conversation_id)",
 ]);
 
+// Compare JSON values as JSON. A missing array and an explicit null feed
+// different rows to json_each. A key or collection move always needs refresh.
+const changedConversationOrGenerations = `OLD.collection IS NOT NEW.collection OR OLD.row_key IS NOT NEW.row_key
+    OR OLD.value_json -> '$.generations' IS NOT NEW.value_json -> '$.generations'`;
+const changedContinuity = "OLD.value_json -> '$.continuityPaths' IS NOT NEW.value_json -> '$.continuityPaths'";
+const changedEngine = "OLD.value_json -> '$.engine' IS NOT NEW.value_json -> '$.engine'";
+
+const callerRole = (value: string) => `(SELECT CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
+      ELSE json_extract(g.value,'$.launchProfile.role') END
+      FROM json_each(${value},'$.generations') g
+      WHERE COALESCE(CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
+        ELSE json_extract(g.value,'$.launchProfile.role') END,'')!=''
+      ORDER BY CAST(g.key AS INTEGER) DESC LIMIT 1)`;
+
+const pathsUpdate = `CREATE TRIGGER registry_paths_update AFTER UPDATE ON registry_rows
+  WHEN NEW.collection='conversations' AND (
+    ${changedConversationOrGenerations} OR ${changedContinuity}
+    OR NOT EXISTS (SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key)) BEGIN
+    DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
+    INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
+    INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
+  END`;
+
+const identitiesUpdate = `CREATE TRIGGER registry_generation_identities_update AFTER UPDATE ON registry_rows
+  WHEN (NEW.collection='conversations' OR OLD.collection='conversations') AND (
+    ${changedConversationOrGenerations} OR ${changedEngine}
+    OR NOT EXISTS (SELECT 1 FROM registry_generation_identities WHERE conversation_id=NEW.row_key)) BEGIN
+    DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key AND OLD.collection = 'conversations';
+    INSERT INTO registry_generation_identities(conversation_id, entry_key, path)
+      SELECT NEW.row_key, json_extract(NEW.value_json, '$.engine') || ':' || json_extract(g.value, '$.id'), json_extract(g.value, '$.path')
+      FROM json_each(NEW.value_json, '$.generations') g WHERE NEW.collection = 'conversations';
+  END`;
+
+const callerRootsUpdate = `CREATE TRIGGER registry_caller_roots_update AFTER UPDATE ON registry_rows
+  WHEN (NEW.collection='conversations' OR OLD.collection='conversations') AND (
+    ${changedConversationOrGenerations} OR OLD.row_order IS NOT NEW.row_order
+    OR OLD.value_json -> '$.updatedAt' IS NOT NEW.value_json -> '$.updatedAt'
+    OR (NOT EXISTS (SELECT 1 FROM registry_caller_roots WHERE conversation_id=NEW.row_key)
+        AND ${callerRole("NEW.value_json")}='root')) BEGIN
+    DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key AND OLD.collection='conversations';
+    INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order
+      WHERE NEW.collection='conversations' AND ${callerRole("NEW.value_json")}='root';
+  END`;
+
+function refreshTermination(source: string, key: string): string {
+  return `
+    DELETE FROM registry_termination_owners WHERE conversation_id=${key};
+    DELETE FROM registry_termination_generations WHERE conversation_id=${key};
+    DELETE FROM registry_termination_paths WHERE conversation_id=${key};
+    DELETE FROM registry_termination_versions WHERE id=${key};
+    INSERT INTO registry_termination_versions
+      SELECT row_key,json_extract(value_json,'$.engine'),json_array_length(value_json,'$.generations'),hex(randomblob(16))
+      FROM ${source} WHERE collection='conversations' AND row_key=${key};
+    INSERT INTO registry_termination_generations
+      SELECT r.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
+        json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
+      FROM ${source} r,json_each(r.value_json,'$.generations') g WHERE r.collection='conversations' AND r.row_key=${key};
+    INSERT INTO registry_termination_paths
+      SELECT r.row_key,p.value FROM ${source} r,json_each(r.value_json,'$.continuityPaths') p
+      WHERE r.collection='conversations' AND r.row_key=${key} ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_paths
+      SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_owners(conversation_id,entry_key)
+      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
+      JOIN registry_termination_entries e ON e.path=p.path
+      WHERE p.conversation_id=${key} AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+  `;
+}
+
+const changedTermination = `${changedConversationOrGenerations} OR ${changedEngine} OR ${changedContinuity}`;
+
+function terminationUpdate(source: string): string {
+  return `CREATE TRIGGER registry_rows_termination_update AFTER UPDATE ON registry_rows
+    WHEN NEW.collection='conversations' AND (
+      ${changedTermination}
+      OR NOT EXISTS (SELECT 1 FROM registry_termination_versions WHERE id=NEW.row_key)
+      OR (NOT EXISTS (SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key)
+          AND (json_array_length(NEW.value_json,'$.generations') > 0 OR json_array_length(NEW.value_json,'$.continuityPaths') > 0))
+      OR (json_array_length(NEW.value_json,'$.generations') > 0 AND
+          NOT EXISTS (SELECT 1 FROM registry_termination_generations WHERE conversation_id=NEW.row_key)))
+    BEGIN ${refreshTermination(source, "NEW.row_key")} END`;
+}
+
+// Every conversation edit invalidates in-flight termination pages, even
+// when their generation, path and owner rows can stay in place.
+const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_version_update AFTER UPDATE ON registry_rows
+  WHEN NEW.collection='conversations' AND NOT (${changedTermination}) BEGIN
+    UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id=NEW.row_key;
+  END`;
+
 /** Write-maintained host evidence. Readers never expand a conversation's JSON
  * generations to discover either its version or its next bounded window.
  * Triggers also cover predecessor writers and hot/archive moves. */
@@ -260,30 +352,6 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
       PRIMARY KEY(entry_key,source,ordinal)
     );
   `);
-  const refresh = (key: string) => `
-    DELETE FROM registry_termination_owners WHERE conversation_id=${key};
-    DELETE FROM registry_termination_generations WHERE conversation_id=${key};
-    DELETE FROM registry_termination_paths WHERE conversation_id=${key};
-    DELETE FROM registry_termination_versions WHERE id=${key};
-    INSERT INTO registry_termination_versions
-      SELECT row_key,json_extract(value_json,'$.engine'),json_array_length(value_json,'$.generations'),hex(randomblob(16))
-      FROM ${source} WHERE collection='conversations' AND row_key=${key};
-    INSERT INTO registry_termination_generations
-      SELECT r.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
-        json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
-      FROM ${source} r,json_each(r.value_json,'$.generations') g WHERE r.collection='conversations' AND r.row_key=${key};
-    INSERT INTO registry_termination_paths
-      SELECT r.row_key,p.value FROM ${source} r,json_each(r.value_json,'$.continuityPaths') p
-      WHERE r.collection='conversations' AND r.row_key=${key} ON CONFLICT(path,conversation_id) DO NOTHING;
-    INSERT INTO registry_termination_paths
-      SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
-      ON CONFLICT(path,conversation_id) DO NOTHING;
-    INSERT INTO registry_termination_owners(conversation_id,entry_key)
-      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
-      JOIN registry_termination_entries e ON e.path=p.path
-      WHERE p.conversation_id=${key} AND NOT EXISTS (
-        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
-  `;
   const refreshEntry = (key: string) => `
     DELETE FROM registry_termination_owners WHERE entry_key=${key};
     DELETE FROM registry_termination_entries WHERE entry_key=${key};
@@ -322,8 +390,14 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
     db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
     // Separate collection admission keeps a conversation write from executing
     // entry/capture maintenance with a null key, and vice versa.
-    db.exec(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${table}
-      WHEN ${row}.collection='conversations' BEGIN ${refresh(`${row}.row_key`)} END`);
+    if (table === "registry_rows" && event === "UPDATE") {
+      db.run(terminationUpdate(source));
+      db.run("DROP TRIGGER IF EXISTS registry_rows_termination_version_update");
+      db.run(terminationVersionUpdate);
+    } else {
+      db.run(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${table}
+        WHEN ${row}.collection='conversations' BEGIN ${refreshTermination(source, `${row}.row_key`)} END`);
+    }
     const entryTrigger = `${trigger}_entry`;
     db.exec(`DROP TRIGGER IF EXISTS ${entryTrigger}`);
     db.exec(`CREATE TRIGGER ${entryTrigger} AFTER ${event} ON ${table}
@@ -341,7 +415,7 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
   // indexed metadata and generation ordinals.
   for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='conversations'`).all()) {
     const quoted = `'${row_key.replaceAll("'", "''")}'`;
-    db.exec(refresh(quoted));
+    db.exec(refreshTermination(source, quoted));
   }
   for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='entries'`).all()) {
     db.exec(refreshEntry(`'${row_key.replaceAll("'", "''")}'`));
@@ -2373,11 +2447,7 @@ export class SqliteAgentRegistryStore {
           INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
           INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
         END`,
-        `CREATE TRIGGER registry_paths_update AFTER UPDATE ON registry_rows WHEN NEW.collection = 'conversations' BEGIN
-          DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
-          INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
-          INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
-        END`,
+        pathsUpdate,
         `CREATE TRIGGER registry_paths_delete AFTER DELETE ON registry_rows WHEN OLD.collection = 'conversations' BEGIN
           DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
         END`,
@@ -2412,12 +2482,7 @@ export class SqliteAgentRegistryStore {
         `CREATE TRIGGER registry_generation_identities_insert AFTER INSERT ON registry_rows WHEN NEW.collection = 'conversations' BEGIN
           ${identities("NEW")};
         END`,
-        `CREATE TRIGGER registry_generation_identities_update AFTER UPDATE ON registry_rows WHEN NEW.collection = 'conversations' OR OLD.collection = 'conversations' BEGIN
-          DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key AND OLD.collection = 'conversations';
-          INSERT INTO registry_generation_identities(conversation_id, entry_key, path)
-            SELECT NEW.row_key, json_extract(NEW.value_json, '$.engine') || ':' || json_extract(g.value, '$.id'), json_extract(g.value, '$.path')
-            FROM json_each(NEW.value_json, '$.generations') g WHERE NEW.collection = 'conversations';
-        END`,
+        identitiesUpdate,
         `CREATE TRIGGER registry_generation_identities_delete AFTER DELETE ON registry_rows WHEN OLD.collection = 'conversations' BEGIN
           DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key;
         END`,
@@ -2444,6 +2509,20 @@ export class SqliteAgentRegistryStore {
     if (options.allowArchiveMigration !== false) this.migrateLegacyAntigravityAccountIds();
     if (options.allowArchiveMigration !== false) {
       this.prepareCallerIndexes();
+      // Keep the existing backfill markers readable across rollback. Only the
+      // update triggers changed, so upgrade their definitions without scanning rows.
+      const definition = this.db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?");
+      const replacements = Object.entries({
+        registry_paths_update: pathsUpdate,
+        registry_generation_identities_update: identitiesUpdate,
+        registry_rows_termination_update: terminationUpdate(this.recordsSource),
+        registry_rows_termination_version_update: terminationVersionUpdate,
+        registry_caller_roots_update: callerRootsUpdate,
+      }).flatMap(([name, sql]) => definition.get(name)?.sql === sql ? [] : [`DROP TRIGGER IF EXISTS ${name}`, sql]);
+      if (replacements.length) {
+        assertStateStartupMutation(path.dirname(filename), "agent registry conversation update triggers");
+        this.runAtomically(replacements);
+      }
       if (this.meta("native_caller_artifacts_version") !== NATIVE_CALLER_ARTIFACTS_V1_VERSION
         || this.meta("native_caller_artifacts_revision") !== NATIVE_CALLER_ARTIFACTS_REVISION) {
         assertStateStartupMutation(path.dirname(filename), "native MCP caller artifacts");
@@ -2523,12 +2602,6 @@ export class SqliteAgentRegistryStore {
       return;
     }
     assertStateStartupMutation(path.dirname(this.filename), "MCP caller indexes");
-    const role = (value: string) => `(SELECT CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
-      ELSE json_extract(g.value,'$.launchProfile.role') END
-      FROM json_each(${value},'$.generations') g
-      WHERE COALESCE(CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
-        ELSE json_extract(g.value,'$.launchProfile.role') END,'')!=''
-      ORDER BY CAST(g.key AS INTEGER) DESC LIMIT 1)`;
     this.runAtomically([
       `CREATE TABLE IF NOT EXISTS registry_caller_roots (conversation_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, row_order INTEGER NOT NULL)`,
       ...registryCallerIndexes.statements,
@@ -2536,14 +2609,12 @@ export class SqliteAgentRegistryStore {
       "DROP TRIGGER IF EXISTS registry_caller_roots_update",
       "DROP TRIGGER IF EXISTS registry_caller_roots_delete",
       `CREATE TRIGGER registry_caller_roots_insert AFTER INSERT ON registry_rows WHEN NEW.collection='conversations' BEGIN
-        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE ${role("NEW.value_json")}='root'; END`,
-      `CREATE TRIGGER registry_caller_roots_update AFTER UPDATE ON registry_rows WHEN NEW.collection='conversations' OR OLD.collection='conversations' BEGIN
-        DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key AND OLD.collection='conversations';
-        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE NEW.collection='conversations' AND ${role("NEW.value_json")}='root'; END`,
+        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE ${callerRole("NEW.value_json")}='root'; END`,
+      callerRootsUpdate,
       `CREATE TRIGGER registry_caller_roots_delete AFTER DELETE ON registry_rows WHEN OLD.collection='conversations' BEGIN
         DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key; END`,
       "DELETE FROM registry_caller_roots",
-      `INSERT INTO registry_caller_roots SELECT row_key,json_extract(value_json,'$.updatedAt'),row_order FROM registry_rows WHERE collection='conversations' AND ${role("value_json")}='root'`,
+      `INSERT INTO registry_caller_roots SELECT row_key,json_extract(value_json,'$.updatedAt'),row_order FROM registry_rows WHERE collection='conversations' AND ${callerRole("value_json")}='root'`,
       `INSERT INTO registry_meta(key,value) VALUES ('caller_indexes_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
     ]);
     registryCallerIndexes.install(this.db, path.dirname(this.filename));
