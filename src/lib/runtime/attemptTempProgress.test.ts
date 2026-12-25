@@ -785,18 +785,18 @@ test.each(["original", "quarantine"])("a separate internal gitdir protects local
     const commit = git("rev-parse", "HEAD");
     fs.writeFileSync(path.join(repo, "tracked"), "edit");
     if (phase === "quarantine") fs.renameSync(path.join(repo, ".git"), path.join(repo, "pointer"));
-    let revealed = false;
-    const run = await sweepAttemptTemps(store, { ...expiry(), references: async (original, current) => {
-      if (phase === "quarantine" && current !== original && !revealed) {
-        revealed = true;
-        fs.renameSync(path.join(current, "work/pointer"), path.join(current, "work/.git"));
-        expect(await filesystem.attemptTreeHold(current, original)).toBe("git_boundary");
-      }
-      return true;
-    } });
-    expect(revealed).toBe(phase === "quarantine");
-    expect(run.removed).toBe(0);
-    if (!revealed) expect(run.outcomes[0]?.reasonCode).toBe("git_boundary");
+    const rename = fs.renameSync;
+    const move = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      rename(from, to);
+      if (phase === "quarantine" && from === directory && typeof to === "string")
+        rename(path.join(to, "work/pointer"), path.join(to, "work/.git"));
+    });
+    try {
+      const run = await sweepAttemptTemps(store, expiry());
+      expect(run).toMatchObject({ removed: 0, errors: 0 });
+      expect(run.outcomes[0]?.reasonCode).toBe("git_boundary");
+      expect(move.mock.calls.some(([from]) => from === directory)).toBe(phase === "quarantine");
+    } finally { move.mockRestore(); }
     expect(git("rev-parse", "HEAD")).toBe(commit);
     expect(git("show", "HEAD:tracked")).toBe("committed");
     expect(fs.readFileSync(path.join(repo, "tracked"), "utf8")).toBe("edit");

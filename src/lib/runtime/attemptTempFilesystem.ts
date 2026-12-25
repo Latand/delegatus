@@ -1094,7 +1094,7 @@ function markerHolds(file: string, directory: string, original: string): boolean
     // A separate gitdir can contain the only copy of a commit. Only an
     // empty metadata directory proves an internal pointer is a stub.
     if (path.basename(file) !== ".git") return false;
-    if (maybeLossy(content) || pointer.split(path.sep).includes("..")
+    if (maybeLossy(content) || content.replace(/\r?\n$/, "") !== "gitdir: " + pointer || pointer.split(path.sep).includes("..")
       || !fs.lstatSync(target).isDirectory()) return true;
     const entries = fs.opendirSync(target);
     try { return entries.readSync() !== null; }
