@@ -1,17 +1,19 @@
 import { repositoryPublicationSource } from "@/lib/git/repositoryCommitIdentity";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
+import { stageGitReceiptDirectory, stageTransportSettings } from "@/lib/git/stageAttemptGuard";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { BRANCH_RULES_PER_PAGE, readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
 import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
-import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
+import { DEFAULT_PIPELINE_BASE_BRANCH, literalRemoteUrls, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
 class StagePushRemoteUnavailable extends Error {}
+class StagePushRemoteRedirected extends Error {}
+class StagePushTransportChanged extends Error {}
 class StageIntegrationChecksPending extends Error {}
 
 /** A missing creation receipt is excused only for a published, tested clean
@@ -131,13 +133,29 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
   return true;
 }
 
-async function smallFile(file: string): Promise<string | null> {
+/** How many remote branch tips one merge parent may make settlement fetch. */
+const SIDE_TIP_FETCH_LIMIT = 32;
+
+/** The URL Git reads when a command names `remote`: a configured remote's
+ * fetch URL, or the literal with this checkout's insteadOf rewrites applied.
+ * Null when Git cannot answer, or when a configuration section named after
+ * the remote puts a program of its own choosing in front of the read. */
+async function effectiveFetchUrl(remote: string, cwd: string, exec: ExecPort): Promise<string | null> {
+  const programs = await exec("git", ["config", "--name-only", "--get-regexp", "^remote\\..*\\.(uploadpack|vcs)$"], cwd);
+  if (programs.code !== 0 && programs.code !== 1) return null;
+  if (programs.stdout.split("\n").some(key => key === `remote.${remote}.uploadpack` || key === `remote.${remote}.vcs`)) return null;
+  const configured = await exec("git", ["remote", "get-url", remote], cwd);
+  if (configured.code === 0) return configured.stdout.trim() || null;
+  return (await literalRemoteUrls(cwd, remote, exec))?.fetch[0] ?? null;
+}
+
+async function smallFile(file: string, bound = 8192): Promise<string | null> {
   try {
     const fd = await fs.open(file, "r");
     try {
-      const buffer = Buffer.alloc(8193);
+      const buffer = Buffer.alloc(bound + 1);
       const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
-      if (bytesRead > 8192) throw new Error("stage Git receipt exceeds its bound");
+      if (bytesRead > bound) throw new Error("stage Git receipt exceeds its bound");
       return buffer.toString("utf8", 0, bytesRead);
     } finally { await fd.close(); }
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
@@ -157,6 +175,25 @@ async function recordedPushesForRef(directory: string, ref: string): Promise<str
     if (recordedRef === ref) candidates.push(entry.name);
   }
   return candidates;
+}
+
+/** What the lane itself made: every commit its launches created, and every
+ * `<sha> <ref>` they pushed. Launches of the whole pipeline count, refused
+ * ones included, because this record only ever withdraws evidence. */
+async function laneOutput(directories: Iterable<string>): Promise<{ created: Set<string>; pushed: Set<string> }> {
+  const created = new Set<string>(), pushed = new Set<string>();
+  const names = async (directory: string): Promise<string[]> => {
+    try { return (await fs.readdir(directory)).filter(name => /^[0-9a-f]{40}$/.test(name)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  };
+  for (const directory of directories) {
+    for (const sha of await names(path.join(directory, "commits"))) created.add(sha);
+    for (const row of (await smallFile(path.join(directory, "pushed"), 1024 * 1024))?.split("\n") ?? []) if (row) pushed.add(row);
+    // Launches older than the `pushed` list left only the last ref per commit.
+    for (const sha of await names(path.join(directory, "pushes")))
+      pushed.add(`${sha} ${(await smallFile(path.join(directory, "pushes", sha)))?.split("\n")[0]}`);
+  }
+  return { created, pushed };
 }
 
 async function hasCreatedCommits(directory: string | null): Promise<boolean> {
@@ -208,7 +245,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const delivery = pipeline.delivery;
     if (!delivery || !delivery.active || delivery.disposition !== "owner" || delivery.ownerId !== pipeline.id
       || delivery.publish !== "enabled") return null;
-    // Only durable same-stage replacement/decision edges carry creation proof.
+    // Earlier launches in this stage can prove individual commits with their own receipts.
     // A later start is a boundary to verify, never evidence of who made its prefix.
     const directories = directory ? [directory] : [];
     let anchor = start.head;
@@ -298,11 +335,56 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const remote = delivery.target.remote;
     if (!remote) return null;
     const ref = delivery.target.branch;
+    const pipelineDirectories = new Set([...directories, ...(pipeline.runs ?? []).flatMap(item => item.attempts)
+      .flatMap(item => item.launchId ? [stageGitReceiptDirectory(item.launchId)] : [])]);
+    // An interrupted configuration read says nothing about the configuration.
+    const readConfig: ExecPort = async (command, args, cwd, env, options) => {
+      const read = await exec(command, args, cwd, env, options);
+      if (read.code === null) throw new StagePushRemoteUnavailable();
+      return read;
+    };
+    // A setting is the operator's when this launch and every launch of the
+    // pipeline that recorded its settings already had it. Taking one away
+    // leaves the operator's remaining choice, so only additions matter.
+    const transportChange = async (name: string): Promise<string | null> => {
+      const current = (await stageTransportSettings(pipeline.worktreeDir, readConfig))
+        .filter(setting => !setting.key.startsWith("remote.") || setting.key === `remote.${name}.proxy`);
+      if (!current.length) return null;
+      const records: unknown[] = [start.transport ?? []];
+      for (const launch of pipelineDirectories) {
+        const receipt = await smallFile(path.join(launch, "start.json"));
+        const transport = receipt === null ? undefined : JSON.parse(receipt).transport;
+        if (transport !== undefined) records.push(transport);
+      }
+      return current.find(setting => !records.every(record => Array.isArray(record) && record.includes(setting.digest)))?.key ?? null;
+    };
+    // The lane can write its checkout's Git configuration, where a remote
+    // alias, an insteadOf rewrite or a transport setting redirects a read to a
+    // repository of its own. Every read proves who will answer just before it runs.
+    const provedRemote = async (name: string): Promise<string> => {
+      const effective = await effectiveFetchUrl(name, pipeline.worktreeDir, readConfig);
+      if (!effective || projectIdentityFromRemote(effective, pipeline.worktreeDir)?.project !== delivery.target.repository)
+        throw new StagePushRemoteRedirected();
+      const changed = await transportChange(name);
+      // The middle of a key can hold a URL with a credential in it.
+      if (changed) throw new StagePushTransportChanged(changed.replace(/\..*\./, ".*."));
+      return effective;
+    };
+    const readRemote = async (name: string, ...refs: string[]): Promise<string> => {
+      await provedRemote(name);
+      const read = await exec("git", ["ls-remote", "--refs", name, ...refs], pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
+      if (read.code !== 0) throw new StagePushRemoteUnavailable();
+      return read.stdout;
+    };
+    const fetchRemote = async (name: string, ...wanted: string[]): Promise<void> => {
+      await provedRemote(name);
+      const fetched = await exec("git", ["fetch", "--no-tags", name, ...wanted], pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
+      if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
+    };
     const remoteHead = async (): Promise<string | null> => {
-      const r = await exec("git", ["ls-remote", "--refs", remote, ref], pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
-      if (r.code !== 0) throw new StagePushRemoteUnavailable();
-      if (!r.stdout.trim()) return null;
-      const lines = r.stdout.trim().split("\n");
+      const found = (await readRemote(remote, ref)).trim();
+      if (!found) return null;
+      const lines = found.split("\n");
       const [sha, name] = lines[0].split(/\s+/);
       if (lines.length !== 1 || name !== ref || !/^[0-9a-f]{40}$/.test(sha)) throw new Error("the delivery branch has no exact tip");
       return sha;
@@ -319,25 +401,20 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       // A scratch push can leave a clean checkout at the original head. Read
       // its remote before deciding that this stage produced nothing.
     }
-    const tip = repair ? null : await remoteHead();
     // A remote's pushurl may deliberately point at a mirror and is editable
     // independently from the repository that owns the delivery branch. Main
     // ancestry must be proved against the remote's fetch URL.
-    const fetchUrl = await exec("git", ["remote", "get-url", remote], pipeline.worktreeDir);
-    const deliveryUrl = fetchUrl.code === 0 ? fetchUrl.stdout.trim() : remote;
-    const fetchRepository = projectIdentityFromRemote(deliveryUrl, pipeline.worktreeDir)?.project;
-    if (!fetchRepository || fetchRepository !== delivery.target.repository) {
-      return refuse("the delivery fetch URL does not match the persisted repository");
-    }
+    const deliveryUrl = await provedRemote(remote);
+    const tip = repair ? null : await remoteHead();
     const url = await exec("git", ["remote", "get-url", "--push", remote], pipeline.worktreeDir);
-    const expectedPushUrl = url.code === 0 ? url.stdout.trim() : remote;
-    if (tip && tip !== start.head) {
-      const fetched = await exec("git", ["fetch", "--no-tags", remote, ref], pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
-      if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
-    }
+    // Git hands pre-push the rewritten URL, so a literal remote has two names.
+    const pushUrls = url.code === 0 ? [url.stdout.trim()]
+      : [remote, ...(await literalRemoteUrls(pipeline.worktreeDir, remote, exec))?.push ?? []];
+    const namesDelivery = (receipt: string | null) => pushUrls.some(pushUrl => receipt === `${ref}\n${pushUrl}\n`);
+    if (tip && tip !== start.head) await fetchRemote(remote, ref);
     for (const candidate of repair ? [] : candidates) {
       const receipt = await smallFile(path.join(directory!, "pushes", candidate));
-      if (receipt !== `${ref}\n${expectedPushUrl}\n`) return refuse("the push receipt names another delivery target");
+      if (!namesDelivery(receipt)) return refuse("the push receipt names another delivery target");
       if (!tip || (await exec("git", ["merge-base", "--is-ancestor", candidate, tip], pipeline.worktreeDir)).code !== 0) {
         return refuse("the recorded push candidate was not confirmed on the delivery remote");
       }
@@ -404,14 +481,88 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       // fetch URL; an independently configured push URL cannot authorize
       // commits from another repository.
       const baseRef = `refs/heads/${DEFAULT_PIPELINE_BASE_BRANCH}`;
-      const found = await exec("git", ["ls-remote", "--refs", deliveryUrl, baseRef], pipeline.worktreeDir, undefined, { timeoutMs: 5000 });
-      if (found.code !== 0) throw new StagePushRemoteUnavailable();
-      const [sha, name] = found.stdout.trim().split(/\s+/);
-      if (!found.stdout.trim()) return baseTip = null;
-      if (name !== baseRef || !/^[0-9a-f]{40}$/.test(sha) || found.stdout.trim().split("\n").length !== 1) throw new Error("base branch has no exact tip");
-      const fetched = await exec("git", ["fetch", "--no-tags", deliveryUrl, sha], pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
-      if (fetched.code !== 0) throw new StagePushRemoteUnavailable();
+      const found = (await readRemote(deliveryUrl, baseRef)).trim();
+      const [sha, name] = found.split(/\s+/);
+      if (!found) return baseTip = null;
+      if (name !== baseRef || !/^[0-9a-f]{40}$/.test(sha) || found.split("\n").length !== 1) throw new Error("base branch has no exact tip");
+      await fetchRemote(deliveryUrl, sha);
       return baseTip = sha;
+    };
+    const contains = async (parent: string, tip: string): Promise<boolean> => tip === parent
+      || (await exec("git", ["merge-base", "--is-ancestor", parent, tip], pipeline.worktreeDir)).code === 0;
+    let output: Awaited<ReturnType<typeof laneOutput>> | undefined;
+    /** Whether a tip reaches the parent along a path free of the lane's own
+     * commits. The lane's merge of a foreign commit reaches it too, and pushing
+     * that merge to a second branch must not turn it into evidence. */
+    const reaches = async (parent: string, tips: string[]): Promise<boolean> => {
+      const reached = new Set(tips);
+      if (reached.has(parent)) return true;
+      if (!tips.length) return false;
+      const between = await exec("git", ["rev-list", "--ignore-missing", "--topo-order", "--parents", "--ancestry-path", ...tips, `^${parent}`], pipeline.worktreeDir);
+      if (between.code !== 0) return false;
+      for (const row of between.stdout.split("\n")) {
+        const [sha, ...parents] = row.split(" ");
+        if (!reached.has(sha) || output!.created.has(sha)) continue;
+        if (parents.includes(parent)) return true;
+        for (const next of parents) reached.add(next);
+      }
+      return false;
+    };
+    /** Brings the tips this repository lacks; false when they exceed the bound. */
+    const bringTips = async (tips: string[]): Promise<boolean> => {
+      if (!tips.length) return true;
+      const present = await exec("git", ["rev-list", "--no-walk", "--ignore-missing", ...tips], pipeline.worktreeDir);
+      if (present.code !== 0) return false;
+      const local = new Set(present.stdout.split("\n"));
+      const missing = [...new Set(tips)].filter(sha => !local.has(sha));
+      if (missing.length > SIDE_TIP_FETCH_LIMIT) return false;
+      if (missing.length) await fetchRemote(deliveryUrl, ...missing);
+      return true;
+    };
+    let remoteHeads: Map<string, string> | undefined;
+    const publishedSide = async (parent: string): Promise<boolean> => {
+      if (!remoteHeads) {
+        // Only an independent branch on the verified fetch repository can
+        // attest a merge parent. Local tracking refs can be written by the lane.
+        const found = new Map<string, string>();
+        for (const row of (await readRemote(deliveryUrl, "refs/heads/*")).split("\n")) {
+          if (!row) continue;
+          // A name is whatever Git returned after the tab. A row without a
+          // tip vouches for nothing and leaves the other rows standing.
+          const tab = row.indexOf("\t"), sha = row.slice(0, tab), name = row.slice(tab + 1);
+          if (/^[0-9a-f]{40}$/.test(sha) && name.startsWith("refs/heads/")) found.set(name, sha);
+        }
+        remoteHeads = found;
+      }
+      const main = `refs/heads/${DEFAULT_PIPELINE_BASE_BRANCH}`;
+      const recorded = new Set<string>();
+      for (const receipts of directories) {
+        // An unreadable or oversized list withdraws acceptance.
+        const names = await smallFile(path.join(receipts, "merged", parent)).catch(() => undefined);
+        if (names === undefined) return false;
+        for (const name of names?.split("\n") ?? []) {
+          if (name && name !== "refs/remotes/origin/HEAD") recorded.add(name.replace("refs/remotes/origin/", "refs/heads/"));
+        }
+      }
+      // A parent merged as origin/main is no side branch while remote main
+      // disagrees. Any other name can go stale beside the branch the lane
+      // really merged, so a disagreement there says nothing.
+      if (recorded.has(main) && remoteHeads.has(main) && remoteHeads.get(main) !== parent) {
+        const base = await verifiedBase();
+        if (!base || !await contains(parent, base)) return false;
+      }
+      output ??= await laneOutput(pipelineDirectories);
+      if (output.created.has(parent)) return false;
+      const independent = new Map([...remoteHeads].filter(([name, sha]) => name !== ref && name !== main
+        && !output!.created.has(sha) && !output!.pushed.has(`${sha} ${name}`)));
+      // A branch that holds the lane's own output now cannot speak for the
+      // name either; the remaining names, or every branch, still can.
+      for (const name of recorded) if (name !== ref && name !== main && remoteHeads.has(name) && !independent.has(name)) recorded.delete(name);
+      // One live branch the parent was merged under is enough. A parent merged
+      // by hash carries no name, and any branch may publish it. Try the tips
+      // this repository already holds before fetching the rest.
+      const tips = [...independent].filter(([name]) => !recorded.size || recorded.has(name)).map(([, sha]) => sha);
+      return await reaches(parent, tips) || (await bringTips(tips) && await reaches(parent, tips));
     };
     const verifiedSuffix = async (target: string, from = repair?.acceptedHead ?? anchor): Promise<string | null> => {
       if (target === from) return null;
@@ -434,9 +585,12 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
         if ((await exec("git", ["merge-base", "--is-ancestor", suffixAnchor, target], pipeline.worktreeDir)).code !== 0)
           return `commit ${target} does not descend from the pipeline base`;
       }
+      // Topological order visits every child before its parents, even across
+      // pages. A single ordinary path overrides every published side path.
+      const needsProof = new Map<string, boolean>();
       // Bound each read, not the number of commits a real stage may create.
       for (let offset = 0; ; offset += 128) {
-        const log = await exec("git", ["rev-list", "--topo-order", "--max-count=128", `--skip=${offset}`, `${suffixAnchor}..${target}`,
+        const log = await exec("git", ["rev-list", "--topo-order", "--parents", "--max-count=128", `--skip=${offset}`, `${suffixAnchor}..${target}`,
           ...[...historyPrefixes].map(sha => `^${sha}`)], pipeline.worktreeDir);
         if (log.code !== 0) return `commit ${target} has unreadable ancestry`;
         const commits = log.stdout.trim().split("\n").filter(Boolean);
@@ -446,13 +600,23 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
           }
           return `commit ${target} has no readable suffix evidence`;
         }
-        for (const sha of commits) {
-          if (!/^[0-9a-f]{40}$/.test(sha)) return `commit ${target} has malformed ancestry evidence`;
+        for (const row of commits) {
+          const [sha, ...parents] = row.split(" ");
+          if (!sha || ![sha, ...parents].every(id => /^[0-9a-f]{40}$/.test(id))) return `commit ${target} has malformed ancestry evidence`;
+          const required = needsProof.get(sha) ?? true;
+          needsProof.delete(sha);
           let created = false;
-          for (const receipts of directories) {
-            if (await smallFile(path.join(receipts, "commits", sha)) === "") { created = true; break; }
+          if (required) {
+            for (const receipts of directories) {
+              if (await smallFile(path.join(receipts, "commits", sha)) === "") { created = true; break; }
+            }
           }
-          if (created) continue;
+          for (const [index, parent] of parents.entries()) {
+            if (needsProof.get(parent)) continue;
+            const side = created && index > 0 && await publishedSide(parent);
+            needsProof.set(parent, required && !side);
+          }
+          if (!required || created) continue;
           if (await nativeCreation(sha)) continue;
           // A stage merges current main to keep up. Its already published
           // ancestors belong to the base, so they need no stage receipt.
@@ -523,7 +687,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       const error = await verifiedSuffix(tip);
       if (error) return refuse(error);
     }
-    if (pushed !== null && pushed !== `${ref}\n${expectedPushUrl}\n`) return refuse("the push receipt names another delivery target");
+    if (pushed !== null && !namesDelivery(pushed)) return refuse("the push receipt names another delivery target");
     if (publishedPrefix) {
       const error = await verifiedSuffix(head);
       if (error) return refuse(error);
@@ -572,6 +736,11 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     return { ok: true, sha: tip, ...(metadataRewrite ? { metadataRewrite: true as const } : {}) };
   } catch (error) {
     if (error instanceof StageIntegrationChecksPending) return { ok: false, deferred: true, error: error.message };
+    if (error instanceof StagePushRemoteRedirected) return refuse("the delivery fetch URL does not match the persisted repository; "
+      + "check this checkout's Git remote and url insteadOf settings");
+    if (error instanceof StagePushTransportChanged) return refuse(`this checkout's Git configuration sets ${error.message}, which was not `
+      + "recorded when the pipeline's stages launched and can choose who answers for the delivery remote; "
+      + "unset it, or keep it in the operator's global Git configuration");
     if (error instanceof StagePushRemoteUnavailable) return { ok: false, deferred: true,
       error: "stage push verification is waiting for the delivery remote" };
     return refuse("the attempt's Git evidence could not be verified");
