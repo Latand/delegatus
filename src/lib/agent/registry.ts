@@ -1730,6 +1730,25 @@ function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryCon
   return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
+/** Before per-conversation ownership, routing wrote a manual engine intent.
+    An explicit engine switch enrolled every participant at the same instant.
+    A foreign key alone therefore never proves a later routing enrollment. */
+function legacyAutomaticEnrollment(file: RegistryFile, conversation: RegistryConversation,
+  migration: ConversationMigration, intent: MigrationIntent): boolean {
+  if (intent.origin === "auto") return true;
+  if (engineSwitchAwaitsMessage(file, conversation) || intent.requestIds.length !== 1
+    || migration.revision !== intent.revision || migration.targetId !== intent.targetId) return false;
+  // Reopening a completed intent for a new conversation incremented the
+  // revision without adding a request. Explicit switches appended a key.
+  if (intent.revision > 1 && conversation.createdAt > intent.createdAt) return true;
+  const first = /^lazy:\d+:(conversation_[\w-]+)$/.exec(intent.requestIds[0]!)?.[1];
+  if (!first) return false;
+  if (first === conversation.id) return true;
+  const owner = file.conversations[first]?.migration;
+  return owner?.intentId === intent.id && owner.startedAt === intent.createdAt
+    && !!migration.startedAt && migration.startedAt > intent.createdAt;
+}
+
 export interface MigrationOptOut {
   targetId: string | null;
   updatedAt: string;
@@ -2246,6 +2265,7 @@ function conversationMigrationForIntent(
   intent: MigrationIntent,
   phase: ConversationMigration["phase"],
   changedAt: string,
+  enrollmentOrigin: MigrationOrigin = intent.origin,
 ): ConversationMigration {
   const boardProject = conversation.migration?.boardProject ?? null;
   const pendingContinuityPaths = conversation.migration && conversation.migration.phase !== "committed"
@@ -2253,6 +2273,7 @@ function conversationMigrationForIntent(
     : [];
   return {
     intentId: intent.id,
+    enrollmentOrigin,
     startedAt: changedAt,
     phase,
     targetId: intent.targetId,
@@ -3019,14 +3040,16 @@ function refenceHeldDeliveries(
   operationId: string,
   from: { migration?: Pick<ConversationMigration, "operationId" | "intentId"> | null; keptFrom?: string | null },
 ): void {
-  for (const delivery of Object.values(file.heldDeliveries)) {
-    if (delivery.fencedBy === operationId) continue;
-    const held = (from.migration && migrationHeldDelivery(file, conversation, delivery, from.migration))
-      || (Boolean(from.keptFrom) && delivery.state === "held" && delivery.fencedBy === from.keptFrom
-        && resolveConversationAlias(file, delivery.conversationId) === conversation.id);
-    if (!held) continue;
-    delivery.fencedBy = operationId;
-    if (delivery.state === "held") delivery.waitReason = "switching-accounts";
+  for (const identity of conversationIdentities(file, conversation.id)) {
+    for (const key of registryOpenDeliveryKeys(file, identity, ["held"], "", 100)) {
+      const delivery = file.heldDeliveries[key]!;
+      if (delivery.fencedBy === operationId) continue;
+      const held = (from.migration && migrationHeldDelivery(file, conversation, delivery, from.migration))
+        || (from.keptFrom && delivery.fencedBy === from.keptFrom);
+      if (!held) continue;
+      delivery.fencedBy = operationId;
+      delivery.waitReason = "switching-accounts";
+    }
   }
 }
 
@@ -13787,6 +13810,7 @@ export class AgentRegistry {
           continue;
         }
         scoped += 1;
+        const replaced = inFlightMigration(conversation);
         queueAbandonedMigrationCleanup(file, conversation, changedAt);
         conversation.migration = conversationMigrationForIntent(
           conversation,
@@ -13795,6 +13819,7 @@ export class AgentRegistry {
           readiness === "busy" ? "waiting-turn" : "requested",
           changedAt,
         );
+        if (replaced) adoptFencedDeliveries(file, conversation, replaced);
         conversation.updatedAt = changedAt;
       }
       for (const stopped of withdrawn) stopped.stopSweep = { ...stopped.stopSweep!, optOut: false };
@@ -13880,7 +13905,8 @@ export class AgentRegistry {
        a bound project and in an unbound one, and while that account is still
        allowed and still has room a send keeps it there. Only the operator's
        own engine-wide switch, by its record, moves it from there. */
-    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
+    const operatorSwitch = engineSwitchAwaitsMessage(file, conversation);
+    if (!operatorSwitch && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
@@ -13941,7 +13967,8 @@ export class AgentRegistry {
     const phase = migrationReadiness(file, conversation) === "busy" ? "waiting-turn" : "requested";
     const replaced = inFlightMigration(conversation);
     queueAbandonedMigrationCleanup(file, conversation, changedAt);
-    conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt);
+    conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt,
+      operatorSwitch ? "manual" : "auto");
     adoptFencedDeliveries(file, conversation, replaced);
     conversation.updatedAt = changedAt;
     file.conversationRevision[conversation.engine] += 1;
@@ -15216,7 +15243,8 @@ export class AgentRegistry {
   }
 
   beginDeliveryAttempt(id: string, generationId: string,
-    orphanGuard?: { expected: HeldDelivery; reason: string }): HeldDelivery | null {
+    orphanGuard?: { expected: HeldDelivery; reason: string },
+    admitted?: ReadonlySet<string>): HeldDelivery | null {
     return this.mutate((file) => {
       const claimed = file.heldDeliveries[id];
       if (claimed) settleStoppedMigrationOf(file, claimed.conversationId);
@@ -15250,7 +15278,20 @@ export class AgentRegistry {
          switch commits cannot overtake what the switch carried. Every actuator claims here, and its claim and
          journal admission run inside `withConversationActuation`, so an earlier claim is admitted first. */
       const canonicalId = resolveConversationAlias(file, delivery.conversationId);
-      if (registryHasDeliveryPredecessor(file, conversationIdentities(file, canonicalId), delivery)) return null;
+      const identities = conversationIdentities(file, canonicalId);
+      if (registryHasDeliveryPredecessor(file, identities, delivery)) return null;
+      // A restart can lose the actuation section between a released claim
+      // and its journal admission. Recovery may spend a pass resuming the
+      // host. Keep the claim in order until the journal or settlement speaks.
+      if (conversation.migration?.phase === "rolled-back") {
+        for (const identity of identities) {
+          for (const key of registryOpenDeliveryKeys(file, identity, ["delivery-uncertain"], "", 100)) {
+            const earlier = file.heldDeliveries[key]!;
+            if (earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
+              && !admitted?.has(earlier.command.operationId)) return null;
+          }
+        }
+      }
       delivery.state = "delivery-uncertain";
       delivery.attempts += 1;
       /* Keep the last proved pre-dispatch cause across another read attempt;
@@ -16031,11 +16072,8 @@ export class AgentRegistry {
       const held = registryOpenDeliveryKeys(file, current.id, ["held"], "", 100)
         .map(key => file.heldDeliveries[key]!).filter(row => row.fencedBy === pending.operationId);
       if (!held.length) return false;
-      // Lazy routing shares one engine intent across conversations. Its only
-      // key names the first conversation. An explicit switch appends its own
-      // key when it takes over that intent, so the old key no longer suffices.
-      const automatic = engineScopedIntent(intent) && (intent.origin === "auto"
-        || (intent.requestIds.length === 1 && /^lazy:\d+:conversation_[\w-]+$/.test(intent.requestIds[0]!)));
+      const automatic = engineScopedIntent(intent) && (pending.enrollmentOrigin === "auto"
+        || (pending.enrollmentOrigin === undefined && legacyAutomaticEnrollment(file, current, pending, intent)));
       if (current.reconfigure?.status === "applying") return false;
       if (automatic && !pending.creditGuard) {
         this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
