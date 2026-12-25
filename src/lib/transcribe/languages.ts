@@ -20,7 +20,7 @@ export function transcriptionLanguage(value?: unknown): TranscriptionLanguage {
 
 /** Check before normalization. A successful HTTP status can still carry a
  * provider error, whose text may contain private diagnostics. */
-export function hasTranscript(body: unknown): body is { text: string } {
+export function hasTranscript<T>(body: T): body is T & { text: string } {
   return typeof body === "object" && body !== null && !("error" in body)
     && "text" in body && typeof body.text === "string";
 }
