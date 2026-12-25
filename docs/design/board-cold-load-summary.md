@@ -282,29 +282,27 @@ On every visible open of `/` the page head now asks `/api/team` and reads the re
 
 ### Measured
 
-Opens measured on 25 December 2026: Chromium at a phone's size, 4x CPU slowdown, 20 ms, 5 MB/s, a synthetic board of 9.9 MB, a signed-in owner. Each pair starts from an empty browser profile, opens once, closes the browser fully and opens again. Both sides carry the board sent as ready gzip. Nine pairs, load 3.8 to 8.9 on 16 cores. Seconds to the first card, median (range):
+Opens measured on 25 December 2026: Chromium at a phone's size, 4x CPU slowdown, 20 ms, 5 MB/s, a synthetic board of 9.9 MB, a signed-in owner. Each pair starts from an empty browser profile, opens once, closes the browser fully and opens again. "Before" is the same tree without this change. Nine pairs, load 1.9 to 4.6 on 16 cores. Seconds to the first card, median (range):
 
-| | Before | After | Paired difference |
+| | Before | After | Median paired difference |
 |---|---|---|---|
-| Reopen with a saved board | 1.70 (1.47-2.25) | 1.43 (1.26-2.44) | -0.21, faster in 8 of 9 |
-| First open | 3.12 (2.90-4.09) | 3.08 (2.77-3.63) | -0.07, no change |
+| Reopen with a saved board | 1.47 (1.38-1.55) | 1.18 (1.14-1.23) | -0.28, faster in 9 of 9 |
+| First open | 2.95 (2.81-3.21) | 2.79 (2.67-2.99) | -0.24, faster in 8 of 9 |
 
-With a server that stops for 400 ms of every 600 ms, a model of a busy main process, a reopen went from 1.93 (1.85-2.12) to 1.56 (1.49-1.75) in 8 pairs, load 3.9 to 7.2: 0.36 less, faster in 8 of 8. The reader is confirmed about 0.6 s earlier there. That is a model; the gain on a real installation shows in `phone-opens.jsonl` below.
-
-The two requests alone, without the early record, gave nothing on a calm server (8 pairs, 1.55 before and 1.72 after): the answers take a few milliseconds there, and the disk read and the drawing decide.
+With a server that stops for 400 ms of every 600 ms, a model of a busy main process, a reopen went from 1.92 (1.86-1.96) to 1.76 (1.69-1.93) in 8 pairs: 0.15 less, faster in 8 of 8. The gain is smaller there because a saved board waits for the workspaces answer, which the application asks for once its modules have loaded. An earlier version drew the board on the document's answers alone and gained 0.36, but it could show one reader's board to the next. That is a model; the gain on a real installation shows in `phone-opens.jsonl` below.
 
 ### What is left of a reopen
 
-Medians of the same reopens on a calm server, at the 4x slowdown:
+Medians of the same nine reopens on a calm server, at the 4x slowdown. The time of the parse comes from the opens on the busy server:
 
 | Until | s | What happens |
 |---|---|---|
 | 0.03 | 0.03 | the document |
-| 0.55 | 0.52 | the scripts start, and the record arrives from the disk; the reader is confirmed at 0.10 |
-| 0.63 | 0.08 | the record is parsed |
-| 1.43 | 0.80 | the board is worked out and drawn in one piece |
+| 0.48 | 0.45 | the scripts start, the reader is confirmed at 0.30, and the record arrives from the disk |
+| 0.55 | 0.07 | the record is parsed |
+| 1.18 | 0.63 | the board is worked out and drawn in one piece |
 
-A CPU profile of the last row (two opens, 1.04 and 1.07 s with the profiler on): 0.41 s goes into the board's derivations in `useMemo` (bands, membership, lane states, for every task and lane of the project), 0.13 s into the first layout, and most of the rest into React and the 55 cards of all four columns, 17 of them in the column on the screen.
+A CPU profile of the last row, taken on the earlier version (two opens, 1.04 and 1.07 s with the profiler on; the drawing itself has not changed since): 0.41 s goes into the board's derivations in `useMemo` (bands, membership, lane states, for every task and lane of the project), 0.13 s into the first layout, and most of the rest into React and the 55 cards of all four columns, 17 of them in the column on the screen.
 
 The next single change is to take those derivations out of the first draw, by saving their result beside the record or computing them in a worker. At most 0.4 s of a reopen on this scale (an upper bound from the profile, not a measurement).
 
