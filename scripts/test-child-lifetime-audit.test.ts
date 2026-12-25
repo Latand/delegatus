@@ -186,6 +186,16 @@ test("the launch audit discovers JavaScript helpers rather than relying on exist
   // on a two-CPU runner slot it took 16.7 s against the former 10 s.
 }, 30_000);
 
+test("the launch audit distinguishes the owned journal vacuum fixture from its production launcher", () => {
+  const [census, companions] = audit.split("| File | Exclusion / test ownership |");
+  const asyncTable = census.split("| File | Async launch sites |")[1].split("| File | Synchronous launch sites |")[0];
+  const fixture = asyncTable.split("\n").find(line => line.startsWith("| `src/runtime-host/journalVacuum.test.ts` |"));
+  expect(fixture?.split("|")[3].trim()).toMatch(/^owned\b/);
+  const launcher = "| `src/runtime-host/journalVacuum.ts` |";
+  expect(census).not.toContain(launcher);
+  expect(companions).toContain(launcher);
+});
+
 test("the child audit includes dynamically imported synchronous Git launches", () => {
   const source = read("src/lib/boardMaintenance/run.test.ts");
   expect(source).toContain('const { execFileSync } = await import("node:child_process")');
