@@ -74,7 +74,7 @@ import { runtimeHostClient, isRuntimeHostTransportFailure } from "@/lib/runtime/
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { publishFilesRevision } from "@/lib/runtime/filesRevision";
 import { runtimeImageCapability, runtimeImageStore, type RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
-import { assertStructuredTextEnvelope, type StructuredImageRef } from "@/lib/runtime/structuredContent";
+import { assertStructuredTextEnvelope, StructuredEnvelopeTooLargeError, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { composeStructuredFirstMessage } from "@/lib/runtime/structuredFirstMessage";
 import { withRuntimeAdmissionRetry, queuedPinnedSpawnTitle, reconcileStructuredSpawnReplay, resolvePinnedSpawnAdmission, spawnStructuredConversation, structuredClaudePermissionMode } from "@/lib/runtime/structuredSpawn";
 import { structuredSpawnGap, spawnTransport, type SpawnTransport } from "@/lib/runtime/spawnTransport";
@@ -736,7 +736,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     prompt = await composeStructuredFirstMessage(prompt, cwd);
     assertStructuredTextEnvelope(prompt);
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 413 });
+    const message = error instanceof Error ? error.message : String(error);
+    const status = error instanceof StructuredEnvelopeTooLargeError ? 413 : 422;
+    /* Nothing is reserved yet, which 409 would not say: the draft card reads it
+       as a conflict that may have left a worker alive. As for the account refusals below, only an MCP
+       dispatch needs a fence to read as not started; others replay this key. */
+    if (mcpDispatchId && clientAttemptId && !existingAttempt) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, status,
+        `${message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
+    return NextResponse.json({ error: message }, { status });
   }
 
   let launchId: string | null = null;

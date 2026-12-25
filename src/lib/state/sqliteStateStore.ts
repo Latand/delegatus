@@ -8,6 +8,7 @@ import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskList
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { roleViewIndexes } from "@/lib/memory/roleViewQueries";
 import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
@@ -1004,6 +1005,20 @@ function openRawDatabase(filename: string): Database {
           && db.query("SELECT 1 FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') AND schema_version = 6 LIMIT 1").get()) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
+        // Each expression index has its own atomic publication. If startup
+        // stops between builds, the next inventory resumes at the missing one.
+        const installRoleViews = () => {
+          for (const [name, definition] of Object.entries(roleViewIndexes)) {
+            if (names.has(name) || !mayRunStateStartupMutation(path.dirname(filename))) continue;
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            db.exec("BEGIN IMMEDIATE");
+            db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON state_rows${definition}`);
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            db.exec("COMMIT");
+          }
+        };
         if ([...stateSchemaNames,
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
@@ -1024,7 +1039,7 @@ function openRawDatabase(filename: string): Database {
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return;
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
@@ -1069,6 +1084,7 @@ function openRawDatabase(filename: string): Database {
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
         db.exec("COMMIT");
         secureDatabaseFiles(filename);
+        installRoleViews();
       } catch (error) {
         rollbackQuietly(db);
         throw classifyStateError(error, "state schema");

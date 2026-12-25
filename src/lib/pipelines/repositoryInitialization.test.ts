@@ -12,6 +12,7 @@ import { projectForCwd } from "@/lib/scanner/describe";
 import { globalCache } from "@/lib/scanner/caches";
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { resetBlockingWaitsForTests } from "@/lib/blockingWaits";
+import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
 import { clearPipelinePreflightCache } from "./preflight";
 import { realProvisionExec } from "./git";
 import { realExec } from "@/lib/workflows/provision";
@@ -614,4 +615,113 @@ test.each(["secret", "large", "ignored"])("B: an unmergeable nested gitignore re
   expect(result).toMatchObject({ ok: false, code: "initialization_refused", detail: expect.stringContaining("gitignore") });
   expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
   expect(fs.readFileSync(path.join(dir, "nested", ".gitignore"), "utf8")).toBe(contents);
+});
+
+/** What an init that was refused or killed leaves behind. */
+function abortedInit(dir: string) {
+  for (const name of ["info", "hooks", "refs/heads", "refs/tags"]) fs.mkdirSync(path.join(dir, ".git", name), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+  fs.writeFileSync(path.join(dir, ".git", "info", "exclude"), "# local excludes\n");
+}
+const unfinished: Record<string, (dir: string) => void> = {
+  empty: dir => fs.mkdirSync(path.join(dir, ".git")),
+  "aborted init": abortedInit,
+  "killed init": dir => {
+    abortedInit(dir);
+    fs.mkdirSync(path.join(dir, ".git", "objects", "pack"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".git", "HEAD.lock"), "ref: refs/heads/main\n");
+  },
+};
+const files = (dir: string) => fs.readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
+
+test.each(Object.keys(unfinished))("a pipeline finishes the repository of an unfinished .git (%s) with the same safe first commit", async state => {
+  const dir = folder();
+  fs.writeFileSync(path.join(dir, ".env"), "private fixture\n");
+  unfinished[state]!(dir);
+  // The seat that launched here already left its handoff in the folder.
+  const handoffs = await prepareControllerArtifactDirectory(dir);
+  fs.writeFileSync(path.join(handoffs, "brief.md"), "PRIVATE_HANDOFF_SENTINEL\n");
+  const before = files(dir), metadata = files(path.join(dir, ".git"));
+  const response = await preflight(new NextRequest("http://localhost/api/pipelines/preflight", { method: "POST", headers: { host: "localhost" }, body: JSON.stringify({ repoDir: dir }) }));
+  expect(response.status).toBe(200);
+  expect(files(dir)).toEqual(before);
+
+  const result = await createPipelineFromRequest({ task: "Initialize project", repoDir: dir, stages: RUN_STAGES as never }, ports().ports);
+  expect(result.error).toBeUndefined();
+  expect(result.pipeline?.state).toBe("provisioning");
+  expect(git(dir, "rev-list", "--count", "HEAD")).toBe("1");
+  expect(git(dir, "branch", "--show-current")).toBe("main");
+  expect(git(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n")).toEqual([".gitignore", "readme.txt"]);
+  expect(git(dir, "status", "--porcelain")).toBe("");
+  expect(files(path.join(dir, ".git", "delegatus-unfinished-git"))).toEqual(metadata);
+  expect(fs.readFileSync(path.join(handoffs, "brief.md"), "utf8")).toBe("PRIVATE_HANDOFF_SENTINEL\n");
+  expect(JSON.stringify(result)).not.toContain("PRIVATE_HANDOFF_SENTINEL");
+});
+
+test("a plain folder that already holds a controller handoff is initialized without it", async () => {
+  const dir = folder();
+  fs.writeFileSync(path.join(await prepareControllerArtifactDirectory(dir), "brief.md"), "PRIVATE_HANDOFF_SENTINEL\n");
+  expect(await admit(dir)).toMatchObject({ ok: true });
+  expect(git(dir, "ls-tree", "-r", "--name-only", "HEAD").split("\n")).toEqual([".gitignore", "readme.txt"]);
+});
+
+test.each(["object", "ref", "gitdir file"])("a .git that may hold history (%s) stays untouched and the refusal names one repair command", async kind => {
+  const dir = folder();
+  if (kind === "gitdir file") fs.writeFileSync(path.join(dir, ".git"), "gitdir: /nonexistent/repository/.git/worktrees/gone\n");
+  else {
+    abortedInit(dir);
+    const target = path.join(dir, ".git", kind === "ref" ? "refs/heads/main" : "objects/ab/" + "c".repeat(38));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, "a".repeat(40));
+  }
+  const before = files(dir);
+  const result = await admit(dir);
+  const command = `mv '${dir}/.git' '${dir}.git-backup'`;
+  expect(result).toMatchObject({ ok: false, code: "initialization_refused", detail: expect.stringContaining(command) });
+  expect(files(dir)).toEqual(before);
+  execFileSync("sh", ["-c", command]);
+  expect(await admit(dir)).toMatchObject({ ok: true });
+  expect(git(dir, "rev-list", "--count", "HEAD")).toBe("1");
+});
+
+test("an init completed by somebody else while the folder is being prepared is kept", async () => {
+  const dir = folder();
+  abortedInit(dir);
+  const original = fsAsync.mkdtemp.bind(fsAsync);
+  let object = "";
+  const hook = spyOn(fsAsync, "mkdtemp").mockImplementation((async (...args: Parameters<typeof original>) => {
+    if (!object && String(args[0]).includes(".delegatus-initial-repository-")) {
+      git(dir, "init", "-q", "-b", "theirs");
+      object = execFileSync("git", ["-C", dir, "hash-object", "-w", "readme.txt"], { encoding: "utf8" }).trim();
+    }
+    return original(...args);
+  }) as typeof fsAsync.mkdtemp);
+  try {
+    const result = await admit(dir);
+    expect(result).not.toHaveProperty("repositoryInitialization");
+    expect(git(dir, "symbolic-ref", "HEAD")).toBe("refs/heads/theirs");
+    expect(git(dir, "cat-file", "-t", object)).toBe("blob");
+    expect(fs.existsSync(path.join(dir, ".gitignore"))).toBe(false);
+  } finally { hook.mockRestore(); }
+});
+
+test("history that lands while the unfinished .git is moved aside puts it back and refuses", async () => {
+  const dir = folder();
+  abortedInit(dir);
+  const original = fsAsync.rename.bind(fsAsync);
+  let landed = false;
+  const hook = spyOn(fsAsync, "rename").mockImplementation(async (from, to) => {
+    if (!landed && String(to).endsWith("delegatus-unfinished-git")) {
+      landed = true;
+      fs.writeFileSync(path.join(dir, ".git", "refs", "heads", "main"), "a".repeat(40));
+    }
+    return original(from, to);
+  });
+  try {
+    const result = await admit(dir);
+    expect(landed).toBe(true);
+    expect(result).toMatchObject({ ok: false, code: "initialization_refused", detail: expect.stringContaining("changed") });
+    expect(fs.readFileSync(path.join(dir, ".git", "refs", "heads", "main"), "utf8")).toBe("a".repeat(40));
+    expect(fs.existsSync(path.join(dir, ".git", "HEAD"))).toBe(false);
+  } finally { hook.mockRestore(); }
 });
