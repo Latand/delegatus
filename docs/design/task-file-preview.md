@@ -509,7 +509,9 @@ keyboard back after a press inside it, unless the page has a use for keys
 (`readsKeyboard`) or the person walked in with Tab; on a phone the page stands
 in a row that scrolls sideways, so a swipe over it still goes to the next file.
 The page number and the size of a document float over it only while the person
-moves through it. Opened from a conversation, and without a width the person
+moves through it. A search reads the first 2 MiB by itself; with no match by then
+it says how far it looked, and «not found» only once the whole file is read.
+Opened from a conversation, and without a width the person
 chose, a picture takes the window and a document stands beside the conversation,
 at every step between them.
 

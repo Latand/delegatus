@@ -32,24 +32,29 @@ export function LaneOverview({ t, story, pages, summary, phone, onOpen, onStep }
   /* A list the server cut has no total to give. */
   const lines = files.length === total ? files.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }) : null;
   const nothing = t(uncommitted ? "laneReview.emptyYet" : "laneReview.empty", { count: uncommitted });
+  /* What was compared, in words of its own: a finger has no hover. */
+  const pair = <p className="font-mono text-ui text-secondary" data-lane-review-pair="">{shortSha(summary.base)} → {shortSha(summary.head)}</p>;
   const told = words !== null || pictures.length > 0;
   return (
     <div ref={scrollRef} data-preview-scroll="" data-lane-review-overview="" className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden">
-      {!total && !told ? <Notice phone={phone} say={nothing} mark="empty" /> : (
+      {!total && !told ? <Notice phone={phone} say={nothing} mark="empty">{pair}</Notice> : (
         <div className={`mx-auto flex w-full max-w-[1000px] flex-col ${phone ? "gap-5 px-4 pb-[calc(2rem+var(--sheet-foot,0px))] pt-2" : "gap-7 px-8 pb-10 pt-8"}`}>
           {words ? <Words t={t} words={words} phone={phone} /> : story.settled ? <p className="text-title text-secondary" data-lane-review-no-words="">{t("laneReview.noWords")}</p> : null}
           {pictures.length ? <LanePictures t={t} pictures={pictures} phone={phone} onOpen={(picture) => onOpen(picture.key, true)} /> : null}
           {total ? (
             <section className={`flex flex-col ${phone ? "gap-2" : "gap-3"}`}>
-              <h3 className="flex items-baseline gap-3 text-title font-semibold text-primary" title={`${shortSha(summary.base)} → ${shortSha(summary.head)}`} data-lane-review-pair="">
-                {t("laneReview.files", { count: total })}
-                {lines ? <LineCounts {...lines} className="text-body font-normal" /> : null}
-              </h3>
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <h3 className="flex items-baseline gap-3 text-title font-semibold text-primary" data-lane-review-count="">
+                  {t("laneReview.files", { count: total })}
+                  {lines ? <LineCounts {...lines} className="text-body font-normal" /> : null}
+                </h3>
+                {pair}
+              </div>
               <LaneFileList t={t} pages={pages} phone={phone} onOpen={(key) => onOpen(key)} />
               {total > files.length ? <p className="text-body text-secondary">{t("laneReview.moreFiles", { count: total - files.length })}</p> : null}
               {uncommitted ? <p className="text-body text-secondary" data-lane-review-uncommitted="">{t("laneReview.uncommitted", { count: uncommitted })}</p> : null}
             </section>
-          ) : <p className="text-title text-primary" data-lane-review-empty="">{nothing}</p>}
+          ) : <div className="flex flex-col gap-2"><p className="text-title text-primary" data-lane-review-empty="">{nothing}</p>{pair}</div>}
         </div>
       )}
     </div>

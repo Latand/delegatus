@@ -63,7 +63,8 @@ phone's. Both draw `LaneReviewBody.tsx` over `useLaneReview.ts`.
   the last tile. A tile has its picture's own shape and starts at its top left
   corner. Several fill the column from edge to edge while half of each is seen;
   a lone one, and those too narrow for that, stay whole on the left edge. Then
-  the files, under Changed, New and Deleted, each with its line counts. A
+  the files, under Changed, New and Deleted, each with its line counts. Beside
+  their number stand the two commits compared, and an empty page names them too. A
   changed file without lines says «changed».
 - **A page** (`useLanePages.ts`) is a file, or a picture of this work that the
   branch does not hold. A picture, a PDF and a new document open as themselves,

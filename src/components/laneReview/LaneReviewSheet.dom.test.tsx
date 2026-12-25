@@ -128,6 +128,10 @@ const openFile = () => $("[data-lane-review-file-view]")?.getAttribute("data-lan
 const state = () => $("[data-lane-review]")?.getAttribute("data-lane-review-state");
 const rows = () => $("[data-lane-review-rows]")?.textContent ?? "";
 
+/** The two commits the page says it compares. */
+const compared = () => $("[data-lane-review-pair]")?.textContent ?? null;
+const pairOf = (base: string, head: string) => [base, head].map((name) => lane.git("rev-parse", name).slice(0, 10)).join(" → ");
+
 async function ready() {
   mount();
   await until(() => Boolean($("[data-lane-review-file]")), "the file list");
@@ -154,8 +158,8 @@ describe("on a computer", () => {
     /* A file without lines says that it is not the one it was. */
     expect($('[data-lane-review-file="assets/logo.bin"]')!.textContent).toBe("logo.binassetschanged");
     expect($('[data-lane-review-file="src/app.ts"]')!.textContent).toBe("app.tssrc+2−1");
-    expect($("[data-lane-review-pair]")!.textContent).toBe("4 files+3−2");
-    expect($("[data-lane-review-pair]")!.title).toBe(`${lane.git("rev-parse", "main").slice(0, 10)} → ${lane.git("rev-parse", LANE_BRANCH).slice(0, 10)}`);
+    expect($("[data-lane-review-count]")!.textContent).toBe("4 files+3−2");
+    expect(compared()).toBe(pairOf("main", LANE_BRANCH));
   });
 
   test("the review is only read: nothing in it takes words or sends them", async () => {
@@ -278,7 +282,7 @@ describe("on a computer", () => {
     mount();
     await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
     expect(state()).toBe("empty");
-    expect($("[data-lane-review-empty]")!.textContent).toBe("This work has not changed any files yet.");
+    expect([...$("[data-lane-review-empty]")!.children].map((line) => line.textContent)).toEqual(["This work has not changed any files yet.", pairOf("main", "main")]);
     expect($("[data-lane-review-files]")).toBeNull();
     unmount();
 
@@ -293,13 +297,37 @@ describe("on a computer", () => {
 });
 
 describe("on a phone", () => {
+  const mountPhone = () => {
+    root = createRoot(host);
+    flushSync(() => root!.render(<LaneReviewPhoneSheet pipelineId={pipeline.id} onClose={() => { closed += 1; }} fetchPort={serve} />));
+  };
+
+  test("the two compared commits are words on the page, with files, without any, and with the agent's words alone", async () => {
+    mountPhone();
+    await until(() => Boolean($("[data-lane-review-file]")), "the phone list");
+    expect(compared()).toBe(pairOf("main", LANE_BRANCH));
+    expect($("[data-lane-review-pair]")!.closest("button, a, [title]")).toBeNull();
+    unmount();
+
+    lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, lane.git("rev-parse", "main"));
+    mountPhone();
+    await until(() => Boolean($("[data-lane-review-empty]")), "the empty page");
+    expect(compared()).toBe(pairOf("main", "main"));
+    unmount();
+
+    pipeline = { ...pipeline, runs: reported({ result: "Looked, and changed nothing." }) };
+    mountPhone();
+    await until(() => Boolean($("[data-lane-review-words]")), "the words");
+    expect($("[data-lane-review-empty]")).not.toBeNull();
+    expect(compared()).toBe(pairOf("main", "main"));
+  });
+
   test("the same files one at a time, each with its folder in the header", async () => {
     lane.git("checkout", "-q", LANE_BRANCH);
     for (const area of ["accounts", "agents"]) lane.write(`src/${area}/index.ts`, `export const ${area} = 1;\n`);
     lane.commit("two files of one name");
     lane.git("checkout", "-q", "--detach");
-    root = createRoot(host);
-    flushSync(() => root!.render(<LaneReviewPhoneSheet pipelineId={pipeline.id} onClose={() => { closed += 1; }} fetchPort={serve} />));
+    mountPhone();
     await until(() => Boolean($("[data-lane-review-file]")), "the phone list");
     click('[data-lane-review-file="src/accounts/index.ts"]');
     await until(() => rows().includes("export const accounts"), "the phone's lines");

@@ -227,6 +227,9 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
   const reviewDeps = { pipeline: (id: string) => (id === MADE_LANE ? pipeline() : null), exec: realExec };
   const fileDeps = () => ({ task: (id: string) => (id === MADE_TASK ? { id } : null), pipeline: reviewDeps.pipeline, scope: () => null, exec: realExec, caches });
 
+  /* Longer than a search reads by itself, with one word past that. */
+  const log = () => Array.from({ length: 3 * 1024 }, (_, index) => `${String(index + 1).padStart(6, "0")} ${index === 2_600 ? "rebuilt-index" : "answered"} `.padEnd(1023, "invoice export ")).join("\n") + "\n";
+
   /* The files the feed message links to, as `/api/artifact` answers them. */
   const linked = (name: string): { kind: string; mime: string; body: Uint8Array | string; frame?: string } | null => {
     if (/^empty-search.*\.md$/.test(name)) return { kind: "text", mime: "text/markdown; charset=utf-8", body: guide(phase.lang) };
@@ -236,6 +239,7 @@ export async function serveMadeFiles(out: string): Promise<Scene> {
     if (/390.*\.png$/.test(name)) return { kind: "image", mime: "image/png", body: picture.phone[phase.lang] };
     if (name.endsWith(".pdf")) return { kind: "pdf", mime: "application/pdf", body: pdf };
     if (name.endsWith(".tsx")) return { kind: "text", mime: "text/plain; charset=utf-8", body: component(true) };
+    if (name.endsWith(".log")) return { kind: "text", mime: "text/plain; charset=utf-8", body: log() };
     if (name.endsWith(".html")) return { kind: "text", mime: "text/html; charset=utf-8", body: REPORT_HTML, frame: "/api/artifact/frame/scope/timings.html" };
     return null;
   };
@@ -391,7 +395,7 @@ const preview: Visit = async (page, shot, _scene, phone) => {
   await page.waitForSelector("[data-file-link]", { timeout: 30_000 });
   await page.waitForTimeout(600);
   const links = page.locator("[data-file-link]");
-  const names = ["markdown", "picture", "picture-phone", "picture-tall", "picture-wide", "pdf", "code", "html", "missing", "denied", "too-large"];
+  const names = ["markdown", "picture", "picture-phone", "picture-tall", "picture-wide", "pdf", "code", "html", "missing", "denied", "too-large", "log"];
   const place = (name: string) => `${names.indexOf(name) + 1} / ${names.length}`;
   /* The first link opens the message's files, and the rest are stepped to. */
   await links.first().scrollIntoViewIfNeeded();
@@ -466,6 +470,17 @@ const preview: Visit = async (page, shot, _scene, phone) => {
       await page.waitForTimeout(150);
       if (await page.locator("[data-preview-find]").count()) throw new Error("Escape did not close the search");
       if (!(await page.locator("[data-artifact-preview]").count())) throw new Error("Escape closed the file with the search");
+    }
+    if (name === "log") {
+      await page.locator("[data-preview-find-open]").click();
+      await page.locator("[data-preview-find] input").fill("rebuilt-index");
+      const says = page.locator("[data-preview-matches]", { hasText: "2.0 MiB" });
+      await says.waitFor({ timeout: 40_000 });
+      const field = (await page.locator("[data-preview-find] input").boundingBox())!;
+      const last = (await page.locator("[data-preview-find] button").last().boundingBox())!;
+      if (field.width < 100 || last.x + last.width > page.viewportSize()!.width) throw new Error(`the search has a field of ${field.width} px and ends at ${last.x + last.width}`);
+      await shot("log-find-partial");
+      await page.keyboard.press("Escape");
     }
     if (name === "html") {
       if (phone) {
@@ -562,6 +577,11 @@ const reviewHands = async (page: Page, shot: (name: string) => Promise<void>, sc
     }), line);
     if (wrong.length) throw new Error(wrong.join("; "));
   };
+  /** The two compared commits are read without a pointer: whole, on one line, inside the page. */
+  const expectPair = async (what: string) => {
+    const seen = await page.locator("[data-lane-review-pair]").evaluate((element) => { const box = element.getBoundingClientRect(); return { text: element.textContent ?? "", left: box.left, right: box.right, height: box.height, room: innerWidth }; });
+    if (!/^[0-9a-f]{10} → [0-9a-f]{10}$/.test(seen.text) || seen.left < 0 || seen.right > seen.room || seen.height > 24) throw new Error(`${what}: the compared commits read ${JSON.stringify(seen)}`);
+  };
   const openWhole = async (selector = "[data-lane-review-whole]") => {
     const here = await page.locator("[data-lane-review-place]").textContent();
     await page.locator(selector).click();
@@ -602,11 +622,11 @@ const reviewHands = async (page: Page, shot: (name: string) => Promise<void>, sc
     await page.waitForTimeout(500);
     await shot(name);
   };
-  return { file, opened, reopen, height, lang, CODE, expectRows, expectInColumn, expectNames, openWhole, closeWhole, expectEdge };
+  return { file, opened, reopen, height, lang, CODE, expectRows, expectPair, expectInColumn, expectNames, openWhole, closeWhole, expectEdge };
 };
 
 const review: Visit = async (page, shot, scene, phone) => {
-  const { file, opened, reopen, lang, CODE, expectRows, expectInColumn, openWhole, closeWhole, expectEdge } = await reviewHands(page, shot, scene, phone);
+  const { file, opened, reopen, lang, CODE, expectRows, expectPair, expectInColumn, openWhole, closeWhole, expectEdge } = await reviewHands(page, shot, scene, phone);
   const release = scene.hold();
   await openReview(page, phone);
   await page.waitForTimeout(500);
@@ -616,6 +636,7 @@ const review: Visit = async (page, shot, scene, phone) => {
   await page.waitForTimeout(500);
   await expectRows("overview");
   await shot("overview");
+  await expectPair("overview");
   await page.locator("[data-lane-review-picture]").first().click();
   await page.locator("[data-lane-review-file-view] [data-preview-picture]").waitFor();
   await page.waitForTimeout(400);
@@ -664,7 +685,7 @@ const review: Visit = async (page, shot, scene, phone) => {
   /* The other lanes a person can open: many files, said in one line, said nothing, none, refused. */
   await reopen("sixty", { branch: "many", words: "summary" }, "[data-lane-review-words]");
   await expectRows("sixty");
-  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.querySelector("[data-lane-review-pair]")!.getBoundingClientRect().top - element.getBoundingClientRect().top - 12; });
+  await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.querySelector("[data-lane-review-count]")!.getBoundingClientRect().top - element.getBoundingClientRect().top - 12; });
   await shot("sixty-files");
   await page.locator("[data-lane-review-overview]").evaluate((element) => { element.scrollTop = element.scrollHeight; });
   await shot("sixty-end");
@@ -708,6 +729,9 @@ const review: Visit = async (page, shot, scene, phone) => {
   await reopen("result-only", { branch: "many", words: "result" }, "[data-lane-review-words]");
   await reopen("no-words", { branch: "work", words: "none" }, "[data-lane-review-no-words]");
   await reopen("empty", { branch: "empty", words: "none" }, "[data-lane-review-empty]");
+  await expectPair("empty");
+  await reopen("empty-words", { branch: "empty", words: "result" }, "[data-lane-review-empty]");
+  await expectPair("empty-words");
   await reopen("error-git", { branch: "work", words: "summary", refuse: "git" }, "[data-lane-review-error]");
   await reopen("error-access", { refuse: "agent" }, "[data-lane-review-error]");
   scene.set({ refuse: null });

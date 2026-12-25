@@ -7,7 +7,7 @@ import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { useLocale } from "@/lib/i18n";
 
 import { useHighlighted } from "../feed/highlight";
-import { artifactContentUrl, failureOf, type ArtifactFailure, type ArtifactMeta } from "./artifactResource";
+import { artifactContentUrl, failureOf, formatBytes, type ArtifactFailure, type ArtifactMeta } from "./artifactResource";
 import { splitHighlightedLines } from "./highlightLines";
 import { FOCUS, QuietButton, useAwake, ViewPill, Waiting, type PaneZoom } from "./previewControls";
 import { useDocumentHand } from "./useDocumentHand";
@@ -98,6 +98,8 @@ export function TextPane({
   useOverlayEscape(onFindClose, finding);
   const query = finding ? typed : "";
   const complete = loadedBytes >= meta.size;
+  /* A search reads this far without being asked. */
+  const searching = !complete && loadedBytes < SEEK_BYTES;
 
   useEffect(() => {
     onZoom(zoom);
@@ -183,6 +185,7 @@ export function TextPane({
   const seeking = (targetIndex !== null && !reachedTarget) || query !== "";
   useEffect(() => {
     if (!seeking || complete || loading || loadedBytes === 0 || loadedBytes >= SEEK_BYTES) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the next ranged read of the same external file.
     void loadMore();
   }, [seeking, complete, loading, loadedBytes, loadMore]);
   const scrolledToTarget = useRef(false);
@@ -228,8 +231,9 @@ export function TextPane({
             className={`${mobile ? "h-11" : "h-8"} min-w-0 max-w-[420px] flex-1 rounded-control bg-sunken px-2.5 text-body text-primary placeholder:text-muted ${FOCUS} [&::-webkit-search-cancel-button]:hidden`}
           />
           {query ? (
-            <span className="shrink-0 px-1 text-ui tabular-nums text-secondary" data-preview-matches role="status">
-              {matches.length ? `${Math.min(cursor + 1, matches.length)} / ${matches.length}${complete ? "" : "+"}` : loading ? "…" : t("preview.noMatches")}
+            <span className={`shrink-0 px-1 text-ui leading-tight tabular-nums text-secondary ${mobile ? "max-w-28" : ""}`} data-preview-matches role="status">
+              {matches.length ? `${Math.min(cursor + 1, matches.length)} / ${matches.length}${complete ? "" : "+"}`
+                : loading || searching ? "…" : complete ? t("preview.noMatches") : t("preview.noMatchesYet", { size: formatBytes(loadedBytes).replace(" ", "\u00a0") })}
             </span>
           ) : null}
           <QuietButton label={t("preview.prevMatch")} mobile={mobile} disabled={!matches.length} onClick={() => jump(-1)}><ChevronUp aria-hidden /></QuietButton>

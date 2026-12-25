@@ -3007,6 +3007,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "preview.closeFind": "Закрити пошук",
   "preview.searchPlaceholder": "Знайти в тексті",
   "preview.noMatches": "не знайдено",
+  "preview.noMatchesYet": "немає в перших {size}",
   "preview.prevMatch": "Попередній збіг",
   "preview.nextMatch": "Наступний збіг",
   "preview.wrapLines": "Переносити рядки",

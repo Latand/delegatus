@@ -3037,6 +3037,7 @@ export const en = {
   "preview.closeFind": "Close the search",
   "preview.searchPlaceholder": "Find in the text",
   "preview.noMatches": "not found",
+  "preview.noMatchesYet": "not in the first {size}",
   "preview.prevMatch": "Previous match",
   "preview.nextMatch": "Next match",
   "preview.wrapLines": "Wrap lines",
