@@ -578,7 +578,11 @@ test("read-only structured hosts receive one writable isolated scratch root", ()
 });
 
 test("fresh and adopted app-server hosts enforce native delegation with Telegram connected or left out", async () => {
-  for (const connected of [false, true]) for (const allowed of [false, true]) for (const resumed of [false, true]) {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "codex-reviewer-host-"));
+  try { for (const connected of [false, true]) for (const allowed of [false, true]) for (const resumed of [false, true]) for (const configured of [null, "user", "auto_review"])
+    for (const approvalPolicy of ["on-request", "never", undefined]) {
+    fs.writeFileSync(path.join(codexHome, "config.toml"), configured ? `approvals_reviewer="${configured}"\n` : "");
+    const reviewer = !allowed ? "user" : approvalPolicy === "on-request" ? configured ?? "user" : null;
     clearTelegramConnection();
     const session = connected ? saveTelegramSession("placeholder-session-for-policy-grant-test") : null;
     if (session) writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef,
@@ -587,7 +591,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
     server.features = { memory_tool: true, telepathy: true, connectors: true, unlisted_worker: true };
     server.mcpServers.telegram = { url: "http://127.0.0.1:8809/mcp", enabled: true };
     const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
-    const options = { cwd: "/repo", allowSubagents: allowed, mcpServers: ["viewer", "telegram"],
+    const options = { cwd: "/repo", codexHome, cleanMemory: true, sandbox: "workspace-write", approvalPolicy, allowSubagents: allowed, mcpServers: ["viewer", "telegram"],
       env: { NODE_ENV: "test" as const, [TELEGRAM_CONNECTOR_TOKEN_ENV]: "B".repeat(43) },
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server, captured) };
     const host = resumed ? await CodexAppServerHost.adopt("policy-thread", options) : await CodexAppServerHost.start(options);
@@ -595,7 +599,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
       expect(captured.args).toContain(`agents.enabled=${allowed}`);
       expect(captured.args).toContain("features.hooks=true");
       expect(captured.args?.some(arg => arg.startsWith("hooks.PreToolUse=["))).toBe(true);
-      expect(captured.args?.includes('approvals_reviewer="user"')).toBe(!allowed);
+      expect(captured.args?.filter((arg) => arg.startsWith("approvals_reviewer="))).toEqual(reviewer ? [`approvals_reviewer="${reviewer}"`] : []);
       const params = server.requests.find((request) => request.method === (resumed ? "thread/resume" : "thread/start"))?.params as Record<string, unknown> | undefined;
       const config = params?.config;
       const cleanup = config as { features: { hooks: boolean }; hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> } };
@@ -609,9 +613,12 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
         else expect(params?.developerInstructions).toBe(TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE);
       }
       if (!allowed) {
-        expect(config).toMatchObject({ approvals_reviewer: "user" });
         expect(config).toMatchObject({ features: { memory_tool: false, telepathy: false, connectors: false, unlisted_worker: false } });
-        expect(params).toMatchObject({ approvalsReviewer: "user" });
+      }
+      expect(params?.approvalPolicy).toBe(approvalPolicy ?? "never");
+      if (reviewer) {
+        expect(config).toMatchObject({ approvals_reviewer: reviewer });
+        expect(params).toMatchObject({ approvalsReviewer: reviewer });
       } else {
         expect(config).not.toHaveProperty("approvals_reviewer");
         expect(params).not.toHaveProperty("approvalsReviewer");
@@ -625,7 +632,7 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
         if (!allowed) expect(config).toMatchObject({ features: { [feature]: false } });
       }
     } finally { await host.release(); }
-  }
+  } } finally { fs.rmSync(codexHome, { recursive: true, force: true }); }
 });
 
 test("failed app-server feature discovery releases scratch and never starts a host", async () => {

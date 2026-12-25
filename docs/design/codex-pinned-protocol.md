@@ -494,7 +494,7 @@ or narrowed.
 
 | Change | Delegatus handling |
 | --- | --- |
-| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | See below. No launch code changed. |
+| **Codex now picks the approval reviewer itself when none is configured.** With the OpenAI provider, `on-request` approval and `workspace-write`, `thread/start` resolves to `auto_review`; 0.179.0 resolved to `user`. | Delegatus names the reviewer itself. See below. |
 | New `account/organizationMessages/dismiss`; `GetWorkspaceMessagesResponse.gateway`. | Not sent and not read. |
 | `experimentalFeature/list` gains `names` and `compact`, with compact rows in `states`; `config/read` gains `excludeOrigins`. | Not sent. The launch policy reads `codex features list`, whose format is unchanged. |
 | `agentMessage` items gain `fileEnvironment`; `functionCallOutput` items and `TurnToolOutput` gain a display `kind`, and the items gain `isSteer`. | Not read. |
@@ -517,13 +517,26 @@ policies:
   0.180.0 honours it.
 - Delegatus app-server hosts send `never` unless the conversation's profile
   names another policy. With `never` the reviewer stays `user` on both versions.
-- The one case that changes is a launch that **allows** sub-agents, runs
+- The one case that changed was a launch that **allows** sub-agents, runs
   `workspace-write` with `on-request`, and belongs to an account whose Codex
-  config names no reviewer. A grant keeps the account's reviewer
-  (`codex-subagent-permission.md`), so Codex's new default applies there and
-  its automatic reviewer answers instead of a person. To keep asking a person,
-  set `approvals_reviewer = "user"` in that account's `config.toml`; both
-  versions honour it.
+  config names no reviewer. Codex's automatic reviewer answered there instead
+  of a person.
+
+A launch that allows sub-agents and may ask for approval now names its reviewer
+too: the one in the account's own `config.toml`, or `user` when that file names
+none or cannot be read (`codexApprovalReviewer` in
+`src/lib/agent/codexSpawnPolicy.ts`). The value is sent even when the account
+names one, because a trusted project's `.codex/config.toml` otherwise replaces
+it on `thread/start` and `thread/resume`, in either direction. The app-server
+host sends it as a process option, in the thread config and as
+`approvalsReviewer` on both calls. A terminal launch or resume sends the option.
+An app-server host whose policy is `never`, named or by default, and a terminal
+resume with `never` send no reviewer. A terminal command without an approval
+policy still names one, because Codex then decides from configuration and may
+ask.
+Codex 0.178.0, 0.179.0 and 0.180.0 accept the key and resolve a started and a
+resumed thread to `user`, so it is sent to every version. All three refuse an
+unknown value at startup, which shows that they read the key.
 
 **Updating a host.** Follow the 0.179.0 steps above with version 0.180.0. It
 passes the additive check under the 0.178.0 and 0.179.0 pins, so the daily
@@ -551,6 +564,30 @@ contained stream-json loopback cases on 2.1.337 and retains the native
 membership and restart cases on the admitted 2.1.334 binary. The macOS
 provider identity job uses 2.1.337.
 [Claude Code 2.1.335–2.1.337 changelog](https://github.com/anthropics/claude-code/blob/v2.1.337/CHANGELOG.md#21337) · [Claude Code 2.1.337 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.337)
+
+## Claude Code 2.1.358 compatibility review
+
+The Linux x64 2.1.358 npm archive matched its published SHA-512 integrity, and
+the binary in a scratch directory reported `2.1.358 (Claude Code)`. The
+published changelog says almost nothing about 2.1.355 to 2.1.358, so this
+review compares the binaries of 2.1.354 and 2.1.358.
+
+| Compared | Result |
+| --- | --- |
+| `sdk-tools.d.ts` and `--help` | Byte-identical. |
+| Stream-json start with the broker's own flags, with and without `--restricted` | Accepted. The init record has the same fields and values apart from the version, paths, ids and times. The initialize reply and the result record have the same keys. |
+| Flags of a one-shot answer (`--safe-mode`, `--json-schema`, `--autocompact` and the rest) | Accepted, with the same init record. |
+| Resolved models, for 4 aliases and 8 pinned ids | The same in the init record and in the API request: `opus` is `claude-opus-5-6`, `sonnet` is `claude-sonnet-5-6`, `haiku` is `claude-haiku-5-5`, `fable` is `claude-fable-5-2`, and each pinned id is itself. |
+| Effort `low` to `max` on Opus 5.6, offered tools and beta headers | The same in the API request. |
+
+The comparison used a loopback Messages API and synthetic authentication. An
+alias that the provider remaps for a signed-in account would not show in it.
+
+`scripts/verify-claude-native-delivery.ts` proves every condition of native
+queued delivery on 2.1.358, so the release is admitted
+([evidence](../verification/claude-native-delivery-evidence.md#claude-code-21358-checked-2026-12-25)).
+Linux CI runs both its contained and its native stream-json cases on 2.1.358,
+and the macOS provider identity job uses it too, in place of 2.1.337.
 
 ## Fallback generation in the Docker install
 

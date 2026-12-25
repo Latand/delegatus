@@ -340,7 +340,7 @@ jobs:
             [[ "$("$LLV_CLAUDE_BINARY" --version)" == "$version (Claude Code)" ]]
             bun scripts/ci-test.ts src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts -- -t "$selection"
           )
-          verify_claude_delivery 2.1.337 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
+          verify_claude_delivery 2.1.358 'loopback API: (combined-replay|guarded-delivery|serialized-delivery|restart|interruption)$'
           # Native membership, ambiguity and restart coverage follows the newest admitted version.
           admitted=$(bun -e 'import { CLAUDE_NATIVE_DELIVERY_VERSIONS } from "./src/lib/runtime/claudeNativeDelivery.ts"; console.log(CLAUDE_NATIVE_DELIVERY_VERSIONS.at(-1))')
           verify_claude_delivery "$admitted" 'combined B/C boundary|loopback API: native-enabled|native-ambiguous|native Viewer delivery-controller process restart'

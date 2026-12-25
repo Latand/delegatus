@@ -8,6 +8,17 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+- **Claude Code 2.1.358 is supported.** It takes your messages in the middle of
+  a turn, like 2.1.354.
+
+### Fixed
+- **You answer Codex's approval requests again on 0.180.0.** For a launch that
+  allows sub-agents, works in `workspace-write` and asks on request, Codex
+  0.180.0 lets its own automatic reviewer answer. Delegatus now names you as
+  the reviewer, unless the account's Codex config names another one. A
+  project's own Codex config no longer changes who answers.
+
 ## [2.9.0] — 2026-12-25
 
 ### Added
