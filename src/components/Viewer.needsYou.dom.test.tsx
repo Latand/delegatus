@@ -880,7 +880,7 @@ for (const mobile of [false, true]) for (const scenario of ["loading", "pinned",
           deadlines.push(() => fn(...args));
           return 0;
         }
-        return schedule.call(window, fn, delay, ...args);
+        return Reflect.apply(schedule, window, [fn, delay, ...args]);
       }) as typeof window.setTimeout;
       const reason = "The export is ready";
       if (mobile) {
@@ -895,7 +895,7 @@ for (const mobile of [false, true]) for (const scenario of ["loading", "pinned",
       const destination = () => host.querySelector(mobile
         ? `[data-mobile2-screen=chat][data-mobile2-conversation="${id}"]`
         : `[data-agent-window] [data-reader-path="${target.path}"]`);
-      if (scenario !== "loading") await until(() => pins > 0, 1500);
+      if (scenario !== "loading") await until(() => pins > 0);
       if (scenario === "cancel") {
         if (mobile) {
           await click(host.querySelector("[data-mobile2-open=projects]"));
@@ -917,7 +917,7 @@ for (const mobile of [false, true]) for (const scenario of ["loading", "pinned",
         await click(host.querySelector("[data-stale-focus-retry]"));
       }
       await act(async () => { gate.resolve(); });
-      await until(() => !!destination(), 2500);
+      await until(() => !!destination());
       expect(host.querySelector("[data-stale-focus-notice]")).toBeNull();
     } finally {
       gate.resolve();
@@ -928,18 +928,23 @@ for (const mobile of [false, true]) for (const scenario of ["loading", "pinned",
   });
 }
 
-test("a board point on the phone selects its project only on tap", async () => {
+for (const target of [
+  { kind: "point", project: LEDGER, x: 30, y: 40 },
+  { kind: "region", project: LEDGER, rect: { x: 30, y: 40, w: 200, h: 150 } },
+  { kind: "draft", draftId: "draft-1" },
+  { kind: "flowRound", flowId: "flow-1", round: 1 },
+] as const) test(`a board ${target.kind} on the phone selects its project only on tap`, async () => {
   phone = true;
   const { publishNotices, resetPhoneNoticesForTests } = await import("./attention/phoneNotices");
   const host = await mountOn(ATLAS);
   try {
     await act(async () => publishNotices([{
       id: "point", reason: "Look at this group", createdAt: iso(0), raisedBy: null, contextLabel: null,
-      target: { kind: "point", project: LEDGER, x: 30, y: 40 },
+      target, ...("project" in target ? {} : { project: LEDGER }),
     }]));
     await click(host.querySelector("[data-mobile2-open=notices]"));
     expect(localStorage.getItem("llvProject")).toBe(ATLAS);
-    await click(document.querySelector("[data-mobile2-notice-open=point]"));
+    await click(document.querySelector(`[data-mobile2-notice-open=${target.kind}]`));
     expect(localStorage.getItem("llvProject")).toBe(LEDGER);
     await until(() => !!host.querySelector(`[data-phone-card="${LEDGER_CARD}"]`));
   } finally { await act(async () => resetPhoneNoticesForTests()); }
