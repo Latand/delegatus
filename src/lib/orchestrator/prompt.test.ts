@@ -7,6 +7,7 @@ import os from "node:os";
 import { expect, test } from "bun:test";
 
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
+import { seatTextLink } from "./seatText";
 import { launchOverheadBytes } from "./handoffDigest";
 import { loadRoleDefinitionsOrDefaults, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -657,6 +658,29 @@ test("delivery replaces a role table the mandate already carries, so it is alway
   expect(fresh).not.toContain("| max |");
   expect(fresh).toBe(orchestratorMandateForDelivery("Bespoke mandate"));
   expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+});
+
+test("delivery preserves quoted and standalone headings while replacing generated tables and links", () => {
+  const order = `Quote "${ORCHESTRATOR_ROLE_TABLE_HEADING}" verbatim.\n\n${ORCHESTRATOR_ROLE_TABLE_HEADING}\nKeep these instructions.`;
+  const stale = orchestratorRoleTable([]);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const fresh = orchestratorMandateForDelivery([order, stale, linked, "Continue."].join("\n\n"));
+  expect(fresh).toStartWith(order);
+  expect(fresh).toBe(orchestratorMandateForDelivery(order + "\n\nContinue."));
+});
+
+test("delivery preserves orders adjacent to table rows, override notes and table links", () => {
+  const overridden = ROLE_DEFAULTS.map(role => ({ ...role, promptScaffold: "custom" }));
+  const stale = orchestratorRoleTable(overridden);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const before = "Check the queue.";
+  const after = "- Hold the release.";
+  const expected = orchestratorMandateForDelivery(before + "\n" + after);
+  for (const section of [stale, linked, stale + "\n" + linked]) {
+    const fresh = orchestratorMandateForDelivery([before, section, after].join("\n"));
+    expect(fresh).toBe(expected);
+    expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+  }
 });
 
 test("the role table keeps the delivered default inside the structured envelope", () => {

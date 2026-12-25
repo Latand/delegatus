@@ -9,12 +9,12 @@ const REMOTE = "https://github.com/example/widgets.git";
 const isBodyPatch = (args: string[]) => args[0] === "api" && args[1] === "-X" && args[2] === "PATCH";
 
 
-async function fixture(task?: string, reviewBudget = false) {
+async function fixture(task?: string, reviewBudget = false, mergeHold?: boolean) {
   const f = await realWorktreeLane("stage-pr", [
     { id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", prompt: "Build", next: "review" },
     { id: "review", kind: "run", role: { roleId: "reviewer" }, access: "read-only", prompt: "Review", next: null,
       ...(reviewBudget ? { onFail: { to: "build", maxRounds: 1 } } : {}) },
-  ], "remote-branch", false, false, { task: task ?? "stage-pr" });
+  ], "remote-branch", false, false, { task: task ?? "stage-pr", mergeHold });
   const p = loadPipelines().find(p => p.id === f.id)!;
   p.delivery!.target.remote = REMOTE; savePipelines([p]);
   const calls: string[][] = [];

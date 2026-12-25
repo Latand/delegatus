@@ -558,15 +558,17 @@ function sameBand(a: TaskBand, b: TaskBand): boolean {
 }
 
 /** One mounted board's task cards. Only the last answer is retained; removing
- * a task, or a task leaving the board, removes its cached derivation too. */
-export function createKanbanModel(): (input: KanbanModelInput) => KanbanModel {
+ * a task, or a task leaving the board, removes its cached derivation too.
+ * `hold` keeps the last answer whatever changed since. */
+export function createKanbanModel(): (input: KanbanModelInput, hold?: boolean) => KanbanModel {
   let previous = new Map<string, CachedCard>();
   let visibility = new Map<string, CachedVisibility>();
   let membership = new Map<string, CachedMembership>();
   let summaries = new Map<Pipeline, CachedPipelineSummary>();
   let last: { input: KanbanModelInput; model: KanbanModel } | undefined;
   let indexed: { inputs: unknown[]; files: KanbanModelInput["files"]; value: ReturnType<typeof modelIndexes> } | undefined;
-  return function projectKanbanModel(input) {
+  return function projectKanbanModel(input, hold = false) {
+    if (hold && last) return last.model;
     if (last) {
       const { files: beforeFiles, projection: beforeProjection, ...before } = last.input;
       const { files, projection, ...current } = input;
