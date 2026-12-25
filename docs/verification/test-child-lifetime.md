@@ -310,8 +310,8 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 921 files: 650 with asynchronous primitives and
-271 with only synchronous primitives. These dispositions describe the verified
+The recorded census contains 923 files: 650 with asynchronous primitives and
+273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
 Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
@@ -1026,6 +1026,8 @@ repeated for this inventory correction.
 | `scripts/setup-whisper.test.ts` | 18, 62 | synchronous; original Python probe and setup-command results are consumed before afterEach removes the private fixture root; the setup command has a 30-second deadline, and the runner service contains interrupted installer and transcription descendants |
 | `scripts/supply-chain-check.test.ts` | 14 | synchronous |
 | `scripts/verify-bun-runtime-controls.ts` | 14 | synchronous; negative-control launches remain contained, synthetic build links verifier dependencies |
+| `scripts/verify-installed-updater.test.ts` | 21, 28 | synchronous Git fixture and verifier, runner contains the test |
+| `scripts/verify-installed-updater.ts` | 16 | synchronous Git commands, release inventory workers awaited by the released updater |
 | `scripts/verify-native-codex-delivery.mjs` | 132 | synchronous; installed Codex version probe has a five-second timeout. The separately imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-injection-races.mjs` | 96 | synchronous; installed Codex version probe has a five-second timeout. Imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-runtime.test.ts` | 33 | synchronous |
