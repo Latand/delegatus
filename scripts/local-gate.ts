@@ -620,7 +620,10 @@ async function prepared(prepare: RunOptions["prepare"], step: Step, until: numbe
   }
 }
 const isOutcome = (value: Prepared | Outcome): value is Outcome => "stopped" in value;
-interface PassRecord { at: string }
+interface PassRecord {
+  at: string;
+  recording?: { runId: string; exit: 0; cleanup: "confirmed"; command: string; tree: string; base: string };
+}
 export interface StepPasses { reused(step: Step, until?: number): boolean; passed(step: Step): void }
 /** The bytes and configuration every local check actually consumes. */
 export function gateInputSnapshot(root: string, base: string, steps: readonly Step[], env: NodeJS.ProcessEnv = process.env) {
@@ -630,7 +633,7 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
   delete checkEnv.LLV_GATE_RUNNER;
   const toolRoot = path.resolve(import.meta.dir, "..");
   const toolFiles = gateToolFiles(toolRoot);
-  const ciPlan = steps.some(step => step.name === "publication whitespace");
+  const ciPlan = steps.some(step => step.name === "publication whitespace") || steps.every(step => step.name === "privacy");
   const moduleRoots = [path.join(root, "node_modules"), ...(env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean)];
   let unavailableReason = "dirty worktree";
   const snapshot = () => {
@@ -684,22 +687,39 @@ export function gateInputSnapshot(root: string, base: string, steps: readonly St
   return { snapshot, changed, reason: () => unavailableReason };
 }
 
-/** Independent passes keep their existing exact fingerprints. Privacy,
- * install and supply-chain observations are never cached across operations. */
+/** Privacy is reusable only with a closed recording and matching scanner inputs. */
 /** Every lane of the repository records its passed steps here, about five per
  * push. The default 256 records covered one day of pushes on the work server,
  * while a pass stays valid for seven: hold the week for all lanes together. A
  * record is under 200 bytes. */
 const PASS_LIMITS = { entries: 8192 };
 export const passStore = (root: string) => new GateCache<PassRecord>(cacheDirectory(root, "passes"), (value): value is PassRecord =>
-  !!value && typeof value === "object" && "at" in value && typeof value.at === "string" && Number.isFinite(Date.parse(value.at)), undefined, PASS_LIMITS);
-export function stepPasses(root: string, base: string, steps: readonly Step[], say: (line: string) => void, env: NodeJS.ProcessEnv = process.env): StepPasses & { allReused(steps: readonly Step[], until?: number): boolean } {
+  !!value && typeof value === "object" && "at" in value && typeof value.at === "string" && Number.isFinite(Date.parse(value.at))
+    && (!("recording" in value) || validRecording(value.recording)), undefined, PASS_LIMITS);
+function validRecording(value: unknown): value is NonNullable<PassRecord["recording"]> {
+  const receipt = value as PassRecord["recording"];
+  return Boolean(receipt && receipt.exit === 0 && receipt.cleanup === "confirmed"
+    && [receipt.runId, receipt.command].every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))
+    && [receipt.tree, receipt.base].every(id => typeof id === "string" && /^[a-f0-9]{40}$/.test(id)));
+}
+
+function privacyScope(root: string, env: NodeJS.ProcessEnv) {
+  const files = publicationPrivacyFiles({ ...env,
+    LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: env.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE ?? path.join(root, "scripts/privacy-known-value-fingerprints.json") });
+  if (Object.values(files).includes("missing")) return null;
+  return fingerprint([files, env.LLV_PRIVACY_KNOWN_VALUES, env.LLV_PRIVACY_KNOWN_VALUES_FORMAT, env.NODE_PATH]);
+}
+
+export function stepPasses(root: string, base: string, steps: readonly Step[], say: (line: string) => void, env: NodeJS.ProcessEnv = process.env): StepPasses & { allReused(steps: readonly Step[], until?: number): boolean; recorded?(step: Step, runId: string): void } {
   const store = passStore(root);
-  const reusable = (step: Step) => !["privacy", "frozen install", "supply chain", "staged whitespace"].includes(step.name);
+  const reusable = (step: Step) => !["frozen install", "supply chain", "staged whitespace"].includes(step.name);
   if (!steps.some(reusable)) return { reused: () => false, passed: () => {}, allReused: requested => requested.length === 0 };
   const { snapshot, reason } = gateInputSnapshot(root, base, steps, env);
   const initial = snapshot();
-  const key = (step: Step) => fingerprint([initial?.key, step]);
+  const privacy = steps.some(step => step.name === "privacy") && (!env.LLV_GATE_PUSH_HEAD || env.LLV_GATE_PUSH_HEAD === initial?.head)
+    ? privacyScope(root, env) : null;
+  const key = (step: Step) => step.name === "privacy"
+    ? fingerprint([initial?.key, step, privacy]) : fingerprint([initial?.key, step]);
   const runtime = steps.filter(step => step.lane === "runtime");
   // Hold the complete runtime verdict for this invocation: eviction must not
   // make a consumer run after its private build was skipped.
@@ -716,18 +736,27 @@ export function stepPasses(root: string, base: string, steps: readonly Step[], s
     for (const step of requested) {
       if (!reusable(step) || (step.lane === "runtime" && !runtimeComplete)) return false;
       const record = step.lane === "runtime" ? runtimeRecords.get(key(step)) : store.read(key(step));
-      if (!record) return false;
+      if (!record || (step.name === "privacy" && (!record.recording || !privacy || privacyScope(root, env) !== privacy))) return false;
+      const proof = record.recording;
+      if (proof && (proof.command !== fingerprint(step.command) || proof.tree !== initial.tree || proof.base !== base)) return false;
       hits.push({ step, record });
     }
     if (!current() || Date.now() >= until) return false;
-    for (const { step, record } of hits) say(`pre-push: ${step.name}: reused pass from ${record.at} for tree ${initial.tree.slice(0, 12)} against base ${base.slice(0, 12)}; identical inputs, skipped`);
+    for (const { step, record } of hits) say(`pre-push: ${step.name}: reused pass from ${record.at}${record.recording ? ` runId=${record.recording.runId}` : ""} for tree ${initial.tree.slice(0, 12)} against base ${base.slice(0, 12)}; identical inputs, skipped`);
     return true;
   };
   return {
     allReused,
     reused: (step, until) => allReused([step], until),
     passed(step) {
-      if (initial && reusable(step) && current()) store.write(key(step), { at: new Date().toISOString() });
+      if (initial && reusable(step) && step.name !== "privacy" && current()) store.write(key(step), { at: new Date().toISOString() });
+    },
+    recorded(step, runId) {
+      if (!initial || !reusable(step) || !current() || !/^[a-f0-9]{64}$/.test(runId)
+        || (step.name === "privacy" && (!privacy || privacyScope(root, env) !== privacy))) return;
+      store.write(key(step), { at: new Date().toISOString(), recording: {
+        runId, tree: initial.tree, base, command: fingerprint(step.command), exit: 0, cleanup: "confirmed",
+      } });
     },
   };
 }
@@ -1057,6 +1086,57 @@ function publicationWorkerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   return worker;
 }
 
+function clearHookGitOverrides() {
+  for (const name of ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]) delete process.env[name];
+  for (const name of Object.keys(process.env)) if (/^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) delete process.env[name];
+}
+
+/** Capture the actual publication selection before dispatch. The caller owns
+ * the close proof. A raw file run cannot replace a comparator invocation. */
+export function recordedPublicationStep(root: string, command: readonly string[], env: NodeJS.ProcessEnv) {
+  if (env.LLV_SKIP_HOOKS === "1" || env.LLV_GATE_PUBLICATION_RECEIPT || env.LLV_GATE_CANONICAL_COMPARATOR
+    || env.LLV_GATE_PUSH_HEAD || env.LLV_GATE_PLAN_HANDOFF || env.LLV_GATE_CANONICAL_TOOLS) return;
+  const selected = command[1] === "scripts/local-gate.ts" && command[2] === "check-step" && command.length === 4;
+  if (selected && env === process.env && realpathSync(path.join(root, command[1]!)) === realpathSync(import.meta.path)
+    && realpathSync(Bun.which(command[0]!, { PATH: env.PATH }) ?? "") === realpathSync(process.execPath)) {
+    // The named entry already discards these before reading Git. Do so in
+    // its dedicated recorder too, including the final observation.
+    clearHookGitOverrides();
+  }
+  if (env.GIT_DIR || env.GIT_INDEX_FILE || env.GIT_WORK_TREE || env.GIT_CONFIG_COUNT && env.GIT_CONFIG_COUNT !== "0"
+    || env.GIT_CONFIG || env.GIT_CONFIG_PARAMETERS || env.GIT_COMMON_DIR || env.GIT_OBJECT_DIRECTORY
+    || env.GIT_ALTERNATE_OBJECT_DIRECTORIES || env.GIT_REPLACE_REF_BASE || env.GIT_GRAFT_FILE || env.GIT_SHALLOW_FILE) return;
+  const prefix = git(root, ["--exec-path"]) + path.delimiter;
+  const worker = publicationWorkerEnvironment({ ...env, PATH: env.PATH?.startsWith(prefix) ? env.PATH : prefix + (env.PATH ?? "") });
+  const graph = gatePlan(root, { profile: "pre-push" }, worker);
+  const steps = graph.checks.map(check => check.step);
+  const sameExecutable = (name: string) => {
+    // A multicall executable can dispatch different commands by argv[0].
+    if (path.basename(command[0]!) !== path.basename(name)) return false;
+    const actual = Bun.which(command[0]!, { PATH: env.PATH ?? "" });
+    const planned = Bun.which(name, { PATH: checkEnvironment(worker).PATH ?? "" });
+    return actual && planned && realpathSync(actual) === realpathSync(planned);
+  };
+  const match = steps.find(step => {
+    if (selected) return step.name === command[3] && independentSteps.includes(step.name) && sameExecutable(process.execPath)
+      && realpathSync(path.join(root, command[1]!)) === realpathSync(import.meta.path);
+    if (!["privacy", "types", "touched tests"].includes(step.name) || !sameExecutable(step.command[0]!)) return false;
+    if (step.name === "privacy") {
+      const flags = command.slice(2);
+      const base = flags.indexOf("--base");
+      if (command[1] !== step.command[1] || base < 0 || ![graph.base, "origin/main"].includes(flags[base + 1]!)) return false;
+      flags.splice(base, 2);
+      return JSON.stringify(flags.sort()) === JSON.stringify(step.command.slice(4).sort());
+    }
+    return JSON.stringify(command.slice(1)) === JSON.stringify(step.command.slice(1));
+  });
+  if (!match) return;
+  const passes = stepPasses(root, graph.base, steps, () => {}, worker);
+  return (runId: string) => {
+    if (sameExecutable(selected ? process.execPath : match.command[0]!)) passes.recorded?.(match, runId);
+  };
+}
+
 async function main(mode: Mode, admitted = false, publicationPrepare = false, requestedStep?: string): Promise<void> {
   if (requestedStep && (!independentSteps.includes(requestedStep) || publicationPrepare || process.env.LLV_GATE_PUBLICATION_RECEIPT || process.env.LLV_SKIP_HOOKS === "1"))
     throw new Error("check-step requires an independent publication step and cannot authorize transport");
@@ -1068,8 +1148,7 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   if (publicationPrepare || requestedStep) {
     // Match the native hook's Git isolation before discovery, planning or
     // fingerprinting. The transport's App rewrites never reach a check.
-    for (const name of ["GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"]) delete process.env[name];
-    for (const name of Object.keys(process.env)) if (/^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) delete process.env[name];
+    clearHookGitOverrides();
   }
   const receiptFile = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const transport = mode === "pre-push" && !admitted && !!receiptFile && !publicationPrepare;
@@ -1114,9 +1193,10 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
   const handoff = admitted || process.env.LLV_GATE_SANDBOX_RECORD
     ? readGatePlanHandoff(process.env.LLV_GATE_PLAN_HANDOFF) : undefined;
   const workerEnv = mode === "pre-push" ? publicationWorkerEnvironment(planningEnv) : planningEnv;
-  const ciDecides = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
+  const interim = (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "light";
+  const ciDecides = interim || (publicationPrepare || transport) && process.env.LLV_GATE_PUBLICATION_POLICY === "github-ci";
   const runnerCap = testRunnerCap(mode === "pre-push" && !ciDecides ? workerEnv[TEST_RUNNER_CAP_ENV] : undefined);
-  const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv)
+  const graph = ciDecides ? ciPublicationPlan(root, publishedTree, workerEnv, interim)
     : gatePlan(root, { profile: mode, publishedTree, commitIndex }, workerEnv, process.execPath, handoff?.planId);
   const { base, changedPaths: files } = graph;
   const steps = graph.checks.map(check => check.step);
@@ -1371,13 +1451,15 @@ async function main(mode: Mode, admitted = false, publicationPrepare = false, re
       for (const file of receipt.incompleteTestFiles ?? []) console.error(`touched-tests: warning: ${file} remained incomplete after the longer whole-file retry; any unjudged tests were omitted`);
     }
     const branch = spawnSync("git", ["symbolic-ref", "--short", "-q", "HEAD"], { cwd: root, encoding: "utf8" }).stdout?.trim();
-    const passes = mode === "pre-push" && !transport && !ciDecides ? stepPasses(root, base, steps, console.error, workerEnv) : undefined;
+    const passes = mode === "pre-push" && !ciDecides
+      ? stepPasses(root, base, steps, console.error, { ...workerEnv, LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE: privacyEnv.LLV_PRIVACY_KNOWN_VALUE_FINGERPRINTS_FILE })
+      : undefined;
     const options = { root, deadline, logDir: sandbox, prepare, passes, runnerCap, routed: (step: Step) => routesHere && remoteStep(step), ...(branch ? { ref: branch } : {}) };
     const checksStarted = performance.now();
     if (selected) {
       // The normal runner owns cleanup and records exactly this step's pass.
-      // A later push still runs privacy and validates every step in the plan.
-      await runSteps(mode, [selected], options);
+      // The recorder owns the pass until its runner proves cleanup.
+      await runSteps(mode, [selected], process.env.LLV_GATE_RECORD_STEP ? { ...options, passes: undefined } : options);
       return;
     }
     if (transport) {

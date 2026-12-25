@@ -563,10 +563,10 @@ function gateChanges(root: string, operation: Operation) {
 
 /** Prepared GitHub CI publications share Git subject selection with the full
  * gate. Only these two commands participate in the preparation handoff. */
-export function ciPublicationPlan(root: string, publishedTree: string | undefined, env: NodeJS.ProcessEnv) {
+export function ciPublicationPlan(root: string, publishedTree: string | undefined, env: NodeJS.ProcessEnv, interim = false) {
   const { base, subject, tree, changedPaths } = gateChanges(root, { profile: "pre-push", publishedTree });
-  const steps: Step[] = [effectiveStep(pushPrivacy(base), process.execPath, env),
-    { name: "publication whitespace", command: ["git", "diff", "--check", base, "HEAD", "--"] }];
+  const steps: Step[] = [effectiveStep(pushPrivacy(base), process.execPath, env)];
+  if (!interim) steps.push({ name: "publication whitespace", command: ["git", "diff", "--check", base, "HEAD", "--"] });
   return { version: VERSION, planId: fingerprint([VERSION, base, subject, tree, changedPaths, steps]),
     base, changedPaths, checks: steps.map(step => ({ step })) };
 }

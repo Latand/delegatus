@@ -5414,7 +5414,7 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
     accountId: null,
     usageLimitedAccounts: [],
     flowId: null,
-    expectedReviewHeadSha: null,
+    expectedReviewHeadSha: pipeline.publishAfterReview && stage.kind === "run" && stage.effectiveRole.access === "read-only" ? pipeline.lastPassedCommit : null,
     reviewHeadSha: null,
     startedAt: null,
     completedAt: null,
@@ -5797,6 +5797,27 @@ function publishesRemoteBranch(pipeline: Pick<Pipeline, "publication" | "deliver
   return pipelinePublishesRemoteBranch(pipeline);
 }
 
+function awaitsHeadAcceptance(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  handoff: ReturnType<typeof passSuccessor>["handoff"]) {
+  return handoff?.source.onFail && failEdgeExhaustion(handoff.source.onFail) === "stop-after-fix"
+    && handoff.attempt?.reviewedHead !== pipeline.lastPassedCommit
+    && !pipeline.reviewAcceptances?.some(row => row.stageId === handoff.source.id && row.attempt === handoff.attempt?.n
+      && row.fixStageId === stage.id && row.fixAttempt === attempt.n && row.currentHead === pipeline.lastPassedCommit);
+}
+
+/** Follow the same spent-budget and outstanding-critic edges as advancePipeline.
+ * A local pass leaves the delivery journal untouched. */
+function passPublicationPolicy(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt): "light" | "full" | null {
+  if (!publishesRemoteBranch(pipeline)) return null;
+  if (!pipeline.publishAfterReview) return "full";
+  const successor = passSuccessor(pipeline, stage, attempt);
+  if (awaitsHeadAcceptance(pipeline, stage, attempt, successor.handoff)) return null;
+  const next = outstandingCriticBefore(pipeline, successor.next)?.id ?? successor.next;
+  if (next === null) return "full";
+  const target = pipeline.stages.find(candidate => candidate.id === next);
+  return target && isCloudRuntime(target.runtime) ? "light" : null;
+}
+
 /** Advance along the pass edge, persisting the relay record: the completed
     attempt's output is the next activation's `{{prev.output}}`, written in the
     same mutation as the verdict/commit that produced it (exactly-once, #353). */
@@ -5818,9 +5839,7 @@ async function advancePipeline(
     !accepted
     && successor.handoff
     && attempt
-    && successor.handoff.source.onFail
-    && failEdgeExhaustion(successor.handoff.source.onFail) === "stop-after-fix"
-    && successor.handoff.attempt?.reviewedHead !== pipeline.lastPassedCommit
+    && awaitsHeadAcceptance(pipeline, stage, attempt, successor.handoff)
   ) {
     await parkForReview(pipeline, stage, attempt, successor.handoff, ports);
     return;
@@ -5878,6 +5897,7 @@ function passSuccessor(
   stage: PipelineStage,
   attempt?: PipelineStageAttempt | null,
 ): { next: string | null; handoff: { source: PipelineStage; attempt: PipelineStageAttempt | null } | null; recheck?: boolean } {
+  if (pipeline.publishAfterReview && attempt?.publicationRepairFrom?.finalHead) return { next: null, handoff: null };
   const activation = attempt?.activatedBy;
   const source = activation?.edge === "fail" && activation.budgetSpent
     ? pipeline.stages.find((candidate) => candidate.id === activation.stageId) ?? null
@@ -6155,11 +6175,12 @@ async function keepPassedStageUnpublished(
     committing cursor becomes a publication retry seam, so later ticks never
     rerun or reset stage work. An internal pipeline has nothing to wait for:
     a pass an older build left waiting here closes on its own record. */
-function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
+function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: { acceptedSha: string; publishedSha?: string | null; unchangedHead?: boolean; policy?: "light" | "full"; app403Deadline?: string }, recheckSettled = false): import("./git").PipelinePublishResult {
   if (!pipeline.delivery) {
     return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "awaiting durable delivery admission" };
   }
   const delivery = pipeline.delivery!;
+  const policy = request.policy ?? "full";
   const requestKey = `${request.publishedSha === undefined ? "review" : "pass"}:${pipeline.cursor?.stageId ?? "manual"}:${pipeline.cursor ? currentAttempt(pipeline, pipeline.cursor.stageId)?.n ?? 0 : 0}`;
   const error = deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...delivery.target, active: true }) ?? pipeline);
   if (error) return { ok: false, error };
@@ -6175,14 +6196,15 @@ function queuePipelinePublication(pipeline: Pipeline, _exec: ExecPort, request: 
   }
   if (operation?.state === "running") return pipelinePublicationInFlight(pipeline);
   if (request.unchangedHead && !recheckSettled) {
-    const published = settledPublicationForHead(pipeline, request.acceptedSha);
+    const published = settledPublicationForHead(pipeline, request.acceptedSha, policy);
     if (published) return published;
   }
-  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && operation.epoch === delivery.epoch) {
+  if (operation?.sha === request.acceptedSha && operation.requestKey === requestKey && (operation.policy ?? (pipeline.publishAfterReview ? undefined : "full")) === policy && operation.epoch === delivery.epoch) {
     if (operation.state === "pending" && (operation.fence || !recheckSettled)) return { ok: true, sha: request.acceptedSha, remote: "unreachable", detail: "Viewer publication reserved for execution outside the mutation lease" };
     if (!recheckSettled && operation.state === "settled" && operation.result) return operation.result as import("./git").PipelinePublishResult;
   }
   delivery.operation = { id: crypto.randomUUID(), epoch: delivery.epoch, sha: request.acceptedSha, requestKey, state: "pending",
+    ...(pipeline.publishAfterReview ? { policy } : {}),
     ...(request.app403Deadline ? { app403Deadline: request.app403Deadline } : {}) };
   if (request.publishedSha !== undefined && awaitingPassedPublication(pipeline) && pipeline.state === "running") delivery.operation.passedStage = true;
   delivery.operation.fence = pipelinePublicationFence(pipeline);
@@ -6410,7 +6432,7 @@ async function retryRefusedPublication(
   if (wait <= 0) {
     delete pipeline.delivery!.operation;
     pipeline.publishedCommit = null;
-    const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: pipeline.lastPassedCommit, publishedSha: null,
+    const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: pipeline.lastPassedCommit, publishedSha: null, policy: operation.policy,
       ...(appDeadline !== null ? { app403Deadline: new Date(appDeadline).toISOString() } : {}) });
     if (!reserved.ok) return false;
     await keepPassedStageUnpublished(pipeline, attempt, reserved.remote === "unreachable" ? reserved.detail : "publication retry reserved");
@@ -6646,13 +6668,14 @@ async function retryTerminalStagePublication(
     await park(pipeline, detail);
     return;
   }
-  if (!publishesRemoteBranch(pipeline)) {
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (!policy) {
     attempt.error = null;
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
   }
   const published = queuePipelinePublication(pipeline, ports.exec, {
-    acceptedSha: pipeline.lastPassedCommit,
+    acceptedSha: pipeline.lastPassedCommit, policy,
     publishedSha: pipeline.publishedCommit ?? null,
     unchangedHead: true,
   });
@@ -6682,15 +6705,20 @@ async function retryTerminalStagePublication(
   delete attempt.publicationRetry;
   pipeline.publishedCommit = published.sha;
   attempt.error = null;
-  if (attempt.publicationRepair?.reviewRequired) {
+  if (!pipeline.publishAfterReview && attempt.publicationRepair?.reviewRequired) {
     // Keep the original exact-head approval as history. The new gate attempt
     // carries the same activation, including a terminal budget re-check.
     pipeline.cursor = { stageId: stage.id, state: "pending", input: attempt.input, activatedBy: attempt.activatedBy };
     pipeline.stateDetail = "publication repair changed the reviewed content; review of the repaired head pending";
     return;
   }
+  if (policy === "light") {
+    await advancePipeline(pipeline, stage, ports, attempt);
+    return;
+  }
   const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () => ensureStagePullRequest(pipeline, attempt, ports.exec)));
   if (!pr.ok) { await handlePullRequestRefusal(pipeline, attempt, pr, ports, persist); return; }
+  delete pipeline.delivery?.untestedSha;
   await advancePipeline(pipeline, stage, ports, attempt);
 }
 
@@ -6985,6 +7013,13 @@ async function stageRepairEvidence(attempt: PipelineStageAttempt, ports: Pipelin
 
 function publicationRepairWorker(pipeline: Pipeline, attempt: PipelineStageAttempt) {
   const repair = attempt.publicationRepair;
+  if (!repair && pipeline.publishAfterReview && attempt.effectiveRole.access === "read-only") {
+    const source = pipeline.runs.find(run => run.attempts.includes(attempt));
+    if (source) for (const step of activationLineage(pipeline, source.stageId)) {
+      if (step.stage.kind === "run" && step.attempt.state === "passed" && step.attempt.effectiveRole.access === "read-write")
+        return { stage: step.stage, attempt: step.attempt };
+    }
+  }
   const stage = pipeline.stages.find((candidate) => candidate.id === repair?.stageId);
   const worker = stage && runFor(pipeline, stage.id)?.attempts.find((candidate) => candidate.n === repair?.attempt && !candidate.historical);
   return stage && worker ? { stage, attempt: worker } : null;
@@ -7217,8 +7252,10 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   const refusal = await publicationRefusalHandoff(pipeline, attempt, detail);
   if (pipeline.delivery) delete pipeline.delivery.operation;
   if (!metadataRewrite) pipeline.publishedCommit = null;
-  // A repair of reviewed content re-enters the producer's normal pass edge,
-  // carrying its activation so the existing review budgets remain authoritative.
+  // Keep the original activation for custody. A final code repair has
+  // already spent the lane's reviews and returns directly to publication.
+  const finalHead = pipeline.publishAfterReview && !metadataRewrite && passPublicationPolicy(pipeline, stage, attempt) === "full"
+    ? pipeline.lastPassedCommit : undefined;
   setCursorState(pipeline, worker.stage.id, "pending");
   pipeline.cursor!.activatedBy = worker.attempt.activatedBy ? { ...worker.attempt.activatedBy } : null;
   pipeline.cursor!.input = publicationRepairInput(worker.attempt.input, [
@@ -7227,7 +7264,7 @@ async function startPublicationProducerRepair(pipeline: Pipeline, stage: Pipelin
   recordHandLaunch(pipeline, actor, ports.now());
   const replacement = await newAttempt(pipeline, worker.stage, ports.now(), "unknown");
   if (!replacement) return "the publication repair producer run is missing";
-  replacement.publicationRepairFrom = { stageId: stage.id, attempt: attempt.n, round };
+  replacement.publicationRepairFrom = { stageId: stage.id, attempt: attempt.n, round, ...(finalHead ? { finalHead } : {}) };
   if (metadataRewrite && metadataPublishedSha)
     replacement.publicationMetadataRewrite = { stageId: stage.id, attempt: attempt.n, round, publishedSha: metadataPublishedSha };
   pipeline.publicationProducerRepairs = round;
@@ -7288,6 +7325,9 @@ async function requestStagePublicationRepair(
 ): Promise<boolean> {
   const failure = published.failure;
   const operation = pipeline.delivery?.operation;
+  // Use only the bounded fresh-writer path for a decisive final failure.
+  // It verifies the original producer has no live work before relaunch.
+  if (pipeline.publishAfterReview && operation?.policy === "full" && publicationCodeRepairDetail(pipeline, attempt)) return false;
   // The producer judges the refusal. Custom hooks and bounded log tails can
   // omit the phase marker, so it cannot gate this repair. A head that changes
   // no files cannot have caused a refusal other than privacy's. An explicit
@@ -7582,7 +7622,7 @@ async function settlePublicationRepairWithCustody(
       return fail("The publication repair producer changed before its repaired head was accepted; preserve its work.");
     }
     repair.committedSha = result.sha;
-    repair.reviewRequired = diff.code === 1 && (worker.attempt !== attempt || attempt.effectiveRole.roleId === "reviewer");
+    repair.reviewRequired = !pipeline.publishAfterReview && diff.code === 1 && (worker.attempt !== attempt || attempt.effectiveRole.roleId === "reviewer");
     // This checkpoint consumes the commit before the accepted head is moved.
     // A restart re-adopts it instead of making another commit or repair turn.
     await persist();
@@ -7860,7 +7900,11 @@ async function commitPassedStage(
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
   if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
-  const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
+  const protectedHead = stage.kind === "run" && !allowCommit ? attempt.expectedReviewHeadSha ?? pipeline.lastPassedCommit : null;
+  if (protectedHead && protectedHead !== pipeline.lastPassedCommit) {
+    await parkStage(`review head changed since launch: expected ${protectedHead}, accepted ${pipeline.lastPassedCommit}`);
+    return;
+  }
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
     recoveryHead: repair.recommit?.head,
@@ -7876,6 +7920,11 @@ async function commitPassedStage(
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
     : await commitPipelineStage(pipeline, stage.id, false, ports.exec, attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
+    if (protectedHead && result.error === `read-only stage ${stage.id} created a commit`) {
+      const observed = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+      await parkStage(`${result.error}: expected ${protectedHead}, current ${observed.stdout.trim() || "unavailable"}`);
+      return;
+    }
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
       if (failures > 4) {
@@ -7914,6 +7963,19 @@ async function commitPassedStage(
     if (pipeline.stateDetail === attempt.stageCommitWait.detail) pipeline.stateDetail = null;
     delete attempt.stageCommitWait;
   }
+  if (protectedHead && attempt.expectedReviewHeadSha) {
+    // Declared files may produce a separate, receipt-backed output commit.
+    // Review evidence always names the input. Re-read HEAD after staging.
+    const tree = await ports.exec("git", ["rev-parse", "--verify", `${protectedHead}^{tree}`], pipeline.worktreeDir, pipelineLiteralGitEnv());
+    const head = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+    if (tree.code !== 0 || !/^[a-f0-9]{40}$/.test(tree.stdout.trim()) || head.code !== 0
+      || head.stdout.trim() !== result.sha || (result.sha !== protectedHead && !attemptStage(stage, attempt).outputs?.length)) {
+      await parkStage(`cannot verify review tree: expected ${protectedHead}, current ${head.stdout.trim() || "unavailable"}`);
+      return;
+    }
+    attempt.reviewHeadSha = protectedHead;
+    attempt.reviewTreeSha = tree.stdout.trim();
+  }
   if (stage.kind === "review-loop" && result.sha !== attempt.reviewHeadSha) {
     await parkStage(`approved review flow head mismatch during settlement: reviewed ${shortId(attempt.reviewHeadSha ?? "no exact head")}, settled ${shortId(result.sha)}`);
     return;
@@ -7941,7 +8003,7 @@ async function commitPassedStage(
     && result.sha !== pipeline.lastPassedCommit) {
     attempt.outputBaseHead = pipeline.lastPassedCommit;
   }
-  const terminalLocalOutput = pipeline.publication === undefined && stage.kind === "run" && !allowCommit
+  const terminalLocalOutput = !pipeline.publishAfterReview && pipeline.publication === undefined && stage.kind === "run" && !allowCommit
     && stage.next === null && !!attemptStage(stage, attempt).outputs?.length;
   if (terminalLocalOutput && publishesRemoteBranch(pipeline)) {
     const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () =>
@@ -7956,6 +8018,14 @@ async function commitPassedStage(
     }
   }
   const unchangedHead = result.sha === pipeline.lastPassedCommit;
+  const refusedHead = attempt.publicationRepairFrom?.finalHead;
+  if (refusedHead) {
+    if (pipeline.lastPassedCommit !== refusedHead || !allowCommit) {
+      await parkStage("final repair lost its accepted publication head");
+      return;
+    }
+    attempt.repairedHeadSha = result.sha;
+  }
   try {
     await recordProactiveScopeReview(pipeline, stage.id, attempt.n, attempt.conversationId, "pass");
   } catch (error) {
@@ -7964,24 +8034,15 @@ async function commitPassedStage(
   }
   await retireAttemptGitBinding(pipeline, attempt.launchId);
   pipeline.lastPassedCommit = result.sha;
-  if (!publishesRemoteBranch(pipeline) || terminalLocalOutput) {
-    attempt.state = "passed";
-    attempt.completedAt = ports.now();
+  attempt.state = "passed";
+  attempt.completedAt = ports.now();
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (!policy || terminalLocalOutput) {
     await advancePipeline(pipeline, stage, ports, attempt);
     return;
   }
-  /* Under `remote-branch`, publish before the next stage can gate on the
-     publication (#729). A review stage then fences every round on
-     `origin/<branch>` through captureReviewHead, so a builder that produced a
-     usable head strands the whole handoff unless the orchestrator itself
-     pushes it — waiting for a stage to have run `git push` is what left
-     pipeline 2ae14391 parked for over seven hours. Publication failure is its
-     own recoverable class: the commit is already durable in
-     `lastPassedCommit`, so nothing is lost while the operator resolves it. */
-  attempt.state = "passed";
-  attempt.completedAt = ports.now();
   const published = queuePipelinePublication(pipeline, ports.exec, {
-    acceptedSha: result.sha,
+    acceptedSha: result.sha, policy,
     publishedSha: pipeline.publishedCommit ?? null,
     unchangedHead,
   });
@@ -7998,8 +8059,13 @@ async function commitPassedStage(
     await keepPassedStageUnpublished(pipeline, attempt, published.detail);
     return;
   }
+  if (policy === "light") {
+    await advancePipeline(pipeline, stage, ports, attempt);
+    return;
+  }
   const pr = await withViewerOperation("pipelines.controller-job", () => performanceSpans.wait("pipeline.pull-request", () => ensureStagePullRequest(pipeline, attempt, ports.exec)));
   if (!pr.ok) { await handlePullRequestRefusal(pipeline, attempt, pr, ports, persist); return; }
+  delete pipeline.delivery?.untestedSha;
   await advancePipeline(pipeline, stage, ports, attempt);
 }
 
@@ -11965,9 +12031,10 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // base through the normal custody journal before the remote checkout.
         const missing = !remote.ok ? await execute("git", ["ls-remote", "--heads", pipeline.delivery!.target.remote,
           pipeline.delivery!.target.branch], pipeline.worktreeDir) : null;
-        if (head.ok && head.sha === cloud.headSha && missing?.code === 0 && !missing.stdout.trim()) {
+        if (head.ok && head.sha === cloud.headSha && ((missing?.code === 0 && !missing.stdout.trim())
+          || (pipeline.publishAfterReview && remote.ok && remote.sha !== cloud.headSha))) {
           assertCurrent();
-          const published = await publishPipelineBranch(pipeline, execute, { acceptedSha: cloud.headSha, now: ports.now });
+          const published = await publishPipelineBranch(pipeline, execute, { acceptedSha: cloud.headSha, policy: pipeline.publishAfterReview ? "light" : "full", now: ports.now });
           if (!published.ok) throw new Error(`${label} lane publication failed: ${published.error}`);
           assertCurrent();
           remote = await currentPipelineRemoteBranchHead(pipeline, execute);
@@ -12458,6 +12525,9 @@ async function tickRunStage(
   if (needsAttempt) {
     if (prior && owesLostHostRerun(prior)) keepClaudeAccount(prior, attempt);
     else attempt.readsRoleTable = true;
+  }
+  if (pipeline.publishAfterReview && attempt.state === "pending" && !attempt.expectedReviewHeadSha && attempt.effectiveRole.access === "read-only") {
+    attempt.expectedReviewHeadSha = pipeline.lastPassedCommit;
   }
   if (attempt.activation || unstartedPendingAttempt(attempt) && pipelineHasActivation(pipeline)) {
     if (!attempt.launchId && !attempt.conversationId && !attempt.report && !attempt.verdict) {
@@ -15741,12 +15811,13 @@ async function applySkippedStage(pipeline: Pipeline, stage: PipelineStage, attem
   attempt.output = attempt.acceptedSkipSha ? `Skipped by ${attribution}; accepted commit ${sha}.` : sha !== previousHead
     ? `Skipped by ${attribution}; current head ${shortId(sha)} was accepted as its result.`
     : `Skipped by ${attribution}.`;
-  if (publishesRemoteBranch(pipeline) && pipeline.publishedCommit !== sha) {
+  const policy = passPublicationPolicy(pipeline, stage, attempt);
+  if (policy && (pipeline.publishedCommit !== sha || (pipeline.publishAfterReview && !settledPublicationForHead(pipeline, sha, policy)))) {
     pipeline.state = "running";
     pipeline.pausedState = null;
     setCursorState(pipeline, stage.id, "committing");
     const published = queuePipelinePublication(pipeline, ports.exec, {
-      acceptedSha: sha, publishedSha: pipeline.publishedCommit ?? null,
+      acceptedSha: sha, policy, publishedSha: pipeline.publishedCommit ?? null,
     }, true);
     if (!published.ok) {
       await park(pipeline, `publishing the skipped stage: ${published.error}`, attempt);
@@ -15926,7 +15997,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
           pipeline.pausedState = null;
           setCursorState(pipeline, stage.id, "pending");
           recordHandLaunch(pipeline, action.actor, ports.now());
-          if (publishesRemoteBranch(pipeline)) {
+          if (!pipeline.publishAfterReview && publishesRemoteBranch(pipeline)) {
             const reserved = queuePipelinePublication(pipeline, ports.exec, { acceptedSha: result.sha, publishedSha: pipeline.publishedCommit ?? null });
             if (!reserved.ok) { pipeline.stateDetail = reserved.error; await persist(); return; }
             pipeline.publishedCommit = reserved.remote === "published" ? reserved.sha : null;
@@ -16868,7 +16939,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         const deliveryRefusalCleared = pipeline.delivery
           && pipeline.stateDetail?.startsWith("publishing the passed stage: Viewer publication denied:")
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
-        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit
+        const publicationSucceeded = operation?.sha === pipeline.lastPassedCommit && operation.policy !== "light"
           && operation.state === "settled" && operation.result?.ok && operation.result.remote === "published"
           && operation.epoch === pipeline.delivery?.epoch
           && !deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery!.target, active: true }))
@@ -19380,7 +19451,15 @@ async function acceptHead(
   };
   pipeline.reviewAcceptances = [...(pipeline.reviewAcceptances ?? []), acceptance];
   pipeline.reviewPending = pending;
-  await advancePipeline(pipeline, fixStage, ports, fix, true);
+  const policy = pipeline.publishAfterReview && !pending.terminalRecheck && passPublicationPolicy(pipeline, fixStage, fix);
+  if (policy) {
+    // Defer execution to the same committing cursor as an ordinary pass.
+    // The exact acceptance above prevents the replay from parking again.
+    pipeline.cursor = { stageId: fixStage.id, state: "committing", activatedBy: fix.activatedBy, input: fix.input };
+    pipeline.state = "running";
+    pipeline.stateDetail = "accepted head awaiting publication";
+    ports.scheduleTick?.(0);
+  } else await advancePipeline(pipeline, fixStage, ports, fix, true);
   delete pipeline.reviewPending;
   recordHandLaunch(pipeline, actor, acceptance.at);
   return { pipeline, reviewAcceptance: acceptance, replayed: false };
@@ -19718,12 +19797,37 @@ async function applyPipelinePatch(
     return result;
   }
 
-  if (req.action === "publish") {
+  if (req.action === "publish" || req.action === "publish-early") {
     const pipeline = findPipelineRecord(id);
     if (!pipeline) return { error: "pipeline not found", status: 404 };
     if (pipeline.delivery && !pipeline.delivery.target.remote) return { error: LOCAL_DELIVERY_PUBLISH_REFUSAL, status: 409 };
     const deliveryError = pipeline.delivery && deliveryOwnerError(pipeline, pipelineDeliveryLookup({ ...pipeline.delivery.target, active: true }));
     if (deliveryError) return { error: deliveryError, status: 409 };
+    const early = req.action === "publish-early" || (pipeline.publishAfterReview && pipeline.state !== "completed"
+      && !resumablePassedPublication(pipeline) && !passedStageCustodyPark(pipeline, currentStage(pipeline) ? currentAttempt(pipeline, currentStage(pipeline)!.id) : null));
+    if (early) {
+      return scopedMutation(async (pipelines, persist) => {
+        const current = pipelines.find(lane => lane.id === id);
+        if (!current) return { error: "pipeline not found", status: 404 };
+        if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: "early publication requires the creator, project seat or operator", status: 403 };
+        if (!current.publishAfterReview || !publishesRemoteBranch(current) || !current.delivery?.target.remote
+          || current.delivery.epoch !== pipeline.delivery?.epoch || !current.delivery.active
+          || !["running", "paused", "needs_decision"].includes(current.state) || current.closedAt || current.hiddenAt
+          || !current.cursor || current.cursor.state === "committing" || current.lastPassedCommit === current.baseRef
+          || current.lastPassedCommit !== pipeline.lastPassedCommit || !/^[a-f0-9]{40}$/.test(current.lastPassedCommit)
+          || req.acceptedSha !== undefined && req.acceptedSha !== current.lastPassedCommit) {
+          return { error: "early publication requires a current accepted commit before final checks", status: 409 };
+        }
+        const op = current.delivery.operation;
+        if (op && op.state !== "settled") return { error: "another publication is still settling", status: 409 };
+        const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha: current.lastPassedCommit, policy: "light",
+          unchangedHead: true }, !!op && op.state === "settled" && !op.result?.ok);
+        if (!reserved.ok) return { error: reserved.error, status: 409 };
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      });
+    }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
       if (!/^[0-9a-f]{7,40}$/i.test(req.acceptedSha)) return { error: "publication requires an accepted SHA from get_pipeline or git", status: 400 };
@@ -19878,7 +19982,15 @@ async function applyPipelinePatch(
         retirePendingStageReservation(current);
       }
       recordSettledPublicationFailure(current, current.cursor ? currentAttempt(current, current.cursor.stageId) : null, ports);
-      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha,
+      const policy = current.publishAfterReview && resumesPass && attempt && currentStage(current)
+        ? passPublicationPolicy(current, currentStage(current)!, attempt) : "full";
+      if (!policy && attempt && currentStage(current)) {
+        await advancePipeline(current, currentStage(current)!, ports, attempt);
+        await persist();
+        requestPipelineTick();
+        return { pipeline: current };
+      }
+      const reserved = queuePipelinePublication(current, ports.exec, { acceptedSha, policy: policy ?? "full",
         ...(resumesPass ? { publishedSha: current.publishedCommit ?? null } : {}) }, true);
       if (!reserved.ok) return { error: reserved.error, status: 409 };
       if (current.stateDetail === null && reserved.remote !== "published") current.stateDetail = "publication accepted; remote verification pending";

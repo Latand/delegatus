@@ -145,7 +145,7 @@ async function workspacePATCH(
     }
     const actor = body.action === "skip-stage" ? skipActor
       : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
-      || body.action === "publish"
+      || body.action === "publish" || body.action === "publish-early"
       ? admission.actor
       : undefined;
     const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined);

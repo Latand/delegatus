@@ -149,6 +149,26 @@ export type TaskFinishOutcome = "moved" | "already-done" | "missing" | "refused"
 
 /* ── Eligibility (§4.2) ─────────────────────────────────────────────────── */
 
+/** Follow at most the two authorized repairs back to the exact review.
+ * A light delivery or an unrelated later writer cannot supply coverage. */
+function checkedRepairOf(pipeline: Pipeline, review: PipelineStageAttempt): boolean {
+  const operation = pipeline.delivery?.operation;
+  if (!pipeline.publishAfterReview || operation?.policy !== "full" || operation.state !== "settled"
+    || !operation.result?.ok || operation.result.remote !== "published" || operation.epoch !== pipeline.delivery?.epoch
+    || operation.sha !== pipeline.lastPassedCommit || pipeline.publishedCommit !== operation.sha || operation.result.sha !== operation.sha) return false;
+  let head = operation.sha;
+  let worker: PipelineStageAttempt | undefined = pipeline.runs.flatMap(run => run.attempts).findLast(attempt =>
+    !attempt.historical && attempt.state === "passed" && attempt.repairedHeadSha === head);
+  for (let n = 0; n < 2; n++) {
+    const from: PipelineStageAttempt["publicationRepairFrom"] = worker?.publicationRepairFrom;
+    if (!worker || worker.state !== "passed" || worker.historical || worker.repairedHeadSha !== head || !from?.finalHead) return false;
+    head = from.finalHead;
+    worker = pipeline.runs.find(run => run.stageId === from.stageId)?.attempts.find(attempt => attempt.n === from.attempt);
+    if (worker === review) return review.reviewHeadSha === head;
+  }
+  return false;
+}
+
 /** Review loops, reviewer-role runs, read-only checks, and legacy named gates. */
 export function isReviewStage(pipeline: Pipeline, stage: PipelineStage): boolean {
   if (pipeline.proactiveTaskIds?.length) return pipeline.stages[0]?.id !== stage.id && proactiveResultReview(stage);
@@ -163,7 +183,7 @@ function ordinaryReviewStage(stage: PipelineStage, attempt?: PipelineStageAttemp
   // An architect can produce declared files under read-only access. Its
   // outputBaseHead identifies the input to the controller's output commit.
   const outputs = attempt?.definition ? attempt.definition.outputs : stage.outputs;
-  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && !attempt?.reviewHeadSha) return false;
+  if (role?.roleId === "architect" && outputs?.length && !stage.onFail && (!attempt?.reviewHeadSha || !!attempt.reviewTreeSha)) return false;
   /* Older creator plans used a writable `review` run stage with a fail edge.
      Its passed verdict is still the review gate; excluding it stranded
      completed lanes before they could acquire a merge record. */
@@ -197,6 +217,8 @@ function reviewHasReadOnlySuffix(pipeline: Pipeline, stage: PipelineStage): bool
  */
 export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipeline.merge?.prNumber)): boolean {
   if (pipeline.state !== "completed") return false;
+  if (pipeline.publishAfterReview && (pipeline.delivery?.operation?.policy === "light"
+    || pipeline.delivery?.untestedSha || hasExplicitReviewHeadMismatch(pipeline))) return false;
   let reviewed = false;
   let implementedHeadCovered = !pipeline.proactiveTaskIds?.length;
   for (const stage of pipeline.stages) {
@@ -208,7 +230,7 @@ export function mergeEligible(pipeline: Pipeline, hasPullRequest = Boolean(pipel
       // Proactive grants never infer head coverage from completion timestamps.
       const head = latest.reviewHeadSha ?? latest.outputBaseHead ?? latest.report?.provenance.head;
       const integration = latest.publicationIntegration;
-      if (head && (head === pipeline.lastPassedCommit || head === headBeforeLocalOutput(pipeline)
+      if (head && (head === pipeline.lastPassedCommit || checkedRepairOf(pipeline, latest) || head === headBeforeLocalOutput(pipeline)
         || integration?.passedSha === head && integration.acceptedSha === pipeline.lastPassedCommit)) implementedHeadCovered = true;
       continue;
     }
@@ -264,7 +286,7 @@ function gitOnlyReviewBindsHead(pipeline: Pipeline): boolean {
     if (latest.state === "passed" && captured) {
       const integration = latest.publicationIntegration;
       if (captured !== head && !(integration?.passedSha === captured && integration.acceptedSha === head)
-        && !terminalFixCoversHead) return false;
+        && !terminalFixCoversHead && !checkedRepairOf(pipeline, latest)) return false;
       evidence = true;
       continue;
     }
@@ -306,7 +328,8 @@ function hasExplicitReviewHeadMismatch(pipeline: Pipeline): boolean {
   const latest = latestPassedReview(pipeline);
   if (!latest) return false;
   const captured = latest.attempt.reviewHeadSha ?? latest.attempt.outputBaseHead ?? latest.attempt.report?.provenance.head;
-  if (!captured || captured === pipeline.lastPassedCommit || captured === headBeforeLocalOutput(pipeline)) return false;
+  if (!captured || captured === pipeline.lastPassedCommit || captured === headBeforeLocalOutput(pipeline)
+    || checkedRepairOf(pipeline, latest.attempt)) return false;
   const integration = latest.attempt.publicationIntegration;
   if (integration?.passedSha === captured && integration.acceptedSha === pipeline.lastPassedCommit) return false;
   if (pipeline.reviewAcceptances?.some(row => row.stageId === latest.stageId && row.attempt === latest.attempt.n
@@ -642,7 +665,7 @@ function gitOnlyDeliveryReady(pipeline: Pipeline): boolean {
   return Boolean(delivery && publicationSettled && delivery.disposition === "owner"
     && delivery.ownerId === pipeline.id && delivery.target.remote && delivery.target.branch
     && pipeline.publication !== "internal" && pipeline.publishedCommit === head && /^[0-9a-f]{40}$/i.test(head)
-    && operation?.state === "settled" && operation.passedStage === true && operation.epoch === delivery.epoch
+    && operation?.state === "settled" && operation.policy !== "light" && operation.passedStage === true && operation.epoch === delivery.epoch
     && operation.sha === head && operation.result?.ok === true && operation.result.remote === "published"
     && gitOnlyReviewBindsHead(pipeline));
 }

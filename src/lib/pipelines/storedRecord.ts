@@ -339,6 +339,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
+    (attempt.reviewTreeSha === undefined || typeof attempt.reviewTreeSha === "string" && /^[a-f0-9]{40}$/.test(attempt.reviewTreeSha)) &&
     (attempt.reviewHeadSha === undefined || isNullableString(attempt.reviewHeadSha)) &&
     (attempt.publicationIntegration === undefined || (
       attempt.publicationIntegration !== null && typeof attempt.publicationIntegration === "object"
@@ -349,10 +350,13 @@ function isAttempt(value: unknown, index: number): boolean {
     isPublicationRepairCheckpoint(attempt.publicationRepair) &&
     isPublicationTextRepair(attempt.publicationTextRepair) &&
     isTerminalOutputPublication(attempt.terminalOutputPublication) &&
+    (attempt.repairedHeadSha === undefined || typeof attempt.repairedHeadSha === "string" && /^[0-9a-f]{40}$/.test(attempt.repairedHeadSha)) &&
     (attempt.publicationRepairFrom === undefined || (
       attempt.publicationRepairFrom !== null && typeof attempt.publicationRepairFrom === "object"
       && !Array.isArray(attempt.publicationRepairFrom)
       && typeof (attempt.publicationRepairFrom as Record<string, unknown>).stageId === "string"
+      && (!("finalHead" in attempt.publicationRepairFrom) || typeof attempt.publicationRepairFrom.finalHead === "string"
+        && /^[0-9a-f]{40}$/.test(attempt.publicationRepairFrom.finalHead))
       && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationRepairFrom as Record<string, unknown>)[key])
         && Number((attempt.publicationRepairFrom as Record<string, unknown>)[key]) > 0)
     )) &&
@@ -877,6 +881,9 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
   if (delivery.active && delivery.publish !== "enabled") return false;
   const operation = delivery.operation;
   const operationValid = !operation || (typeof operation.id === "string" && typeof operation.sha === "string"
+    && (operation.policy === undefined || operation.policy === "light" || operation.policy === "full")
+    && (operation.executor?.draftNumber === undefined || operation.policy === "light"
+      && Number.isSafeInteger(operation.executor.draftNumber) && operation.executor.draftNumber > 0)
     && Number.isSafeInteger(operation.epoch) && operation.epoch === delivery.epoch
     && (operation.fence === undefined || (typeof operation.fence === "string" && /^[0-9a-f]{64}$/.test(operation.fence)))
     && (operation.app403Deadline === undefined || typeof operation.app403Deadline === "string" && Number.isFinite(Date.parse(operation.app403Deadline)))
@@ -884,6 +891,7 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       .every(at => at === undefined || typeof at === "string" && Number.isFinite(Date.parse(at)))
     && ["pending", "running", "settled"].includes(operation.state));
   return operationValid
+    && (delivery.untestedSha === undefined || typeof delivery.untestedSha === "string" && /^[a-f0-9]{40}$/.test(delivery.untestedSha))
     && (delivery.pullRequestRefusal === undefined || Boolean(delivery.pullRequestRefusal
       && Number.isSafeInteger(delivery.pullRequestRefusal.epoch) && delivery.pullRequestRefusal.epoch === delivery.epoch
       && /^[0-9a-f]{40}$/i.test(delivery.pullRequestRefusal.sha)
@@ -1130,6 +1138,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
     typeof pipeline.baseRef === "string" &&
     (pipeline.baseRefPinned === undefined || typeof pipeline.baseRefPinned === "boolean") &&
     typeof pipeline.lastPassedCommit === "string" &&
+    (pipeline.publishAfterReview === undefined || pipeline.publishAfterReview === true) &&
     (pipeline.publication === undefined || pipeline.publication === "internal" || pipeline.publication === "remote-branch") &&
     (pipeline.publishedCommit === undefined || isNullableString(pipeline.publishedCommit)) &&
     (pipeline.publicationProducerRepairs === undefined

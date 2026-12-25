@@ -345,8 +345,15 @@ function harness() {
   };
 }
 
-/** Publication is opt-in (#1692): the tests of the remote-branch contract ask for it. */
+/** The original remote settlement tests start with a per-pass publisher.
+ * Preserve that persisted contract for their crash and recovery cases.
+ * Fresh delivery tests use createPipelineFromRequest directly. */
 const REMOTE_BRANCH = { publication: "remote-branch" } as const;
+
+function retainPerPassPublication(lane: Pipeline) {
+  delete lane.publishAfterReview;
+  savePipelines([lane]);
+}
 
 /** A reported completion settles after the canonical turn has finished. */
 function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict: "pass" | "fail", text: string) {
@@ -420,6 +427,7 @@ async function realWorktreeLane(name: string, stages: unknown[], publication?: "
     ...(publication ? { publication } : defaultOwner ? {} : { publication: "internal" as const }) }, h.ports);
   if (!created.pipeline) throw new Error(created.error);
   if (legacyReview) savePipelines([asStoredLegacyReviewLane(created.pipeline, created.convertedStages)]);
+  else if ((publication || defaultOwner) && stages.length > 1) retainPerPassPublication(created.pipeline);
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
   return { root, origin, repo, base, h, git, agentGit, id: created.pipeline.id, worktree: created.pipeline.worktreeDir };
@@ -473,6 +481,7 @@ async function create(ports: PipelinePorts, stages = RUN_STAGES as never, reques
     ? { inputContext: { handoffDigest: "Preserve the accepted scope and validation plan." } } : {};
   const result = await createPipelineFromRequest({ task: "Ship pipelines", spec: "AC1", ...cloudContext, repoDir: request.repoDir ?? "/repo", stages, src: "/codex/creator.jsonl", publication: "internal", ...request }, ports);
   if (!result.pipeline) throw new Error(result.error);
+  if (request === REMOTE_BRANCH) retainPerPassPublication(result.pipeline);
   if (!result.convertedStages?.length) return result.pipeline;
   const lane = asStoredLegacyReviewLane(result.pipeline, result.convertedStages);
   savePipelines([lane]);

@@ -1,3 +1,4 @@
+import { ownedTestCleanupRefusal } from "./touched-test-output";
 import { isolated, recorderEnvironment } from "./isolated-environment";
 import { retainForegroundCheckTiming } from "../src/lib/recordedChecks/timing";
 // One background recorder, any number of resumable foreground waits. Admission
@@ -90,6 +91,17 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
   let code = 127;
   let wrapperSignal: string | null = null;
   let cancellation: Terminal["cancellation"] = null;
+  // Only an exact publication command is eligible. Keep recorder metadata
+  // outside the submitted argv and demand the owned runner's close token.
+  let recordPass: ((id: string) => void) | undefined;
+  const receipt = path.join(dir, "owned-complete");
+  const token = randomBytes(32).toString("hex");
+  if (["tsc", "scripts/local-gate-tests.ts", "scripts/privacy-publication-gate.ts", "scripts/local-gate.ts"].includes(command[1]!)) {
+    try {
+      const gate = await import("./local-gate");
+      recordPass = gate.recordedPublicationStep(process.cwd(), command, process.env);
+    } catch { /* Missing inputs or a different project require fresh checks. */ }
+  }
   const originalRemaining = Math.max(0, deadlineUptimeMs - custodyClock());
   const monotonicDeadline = performance.now() + originalRemaining;
   const inheritedAllowance = Number(process.env.LLV_OWNED_RUN_TIMEOUT_MS ?? 900_000);
@@ -104,6 +116,8 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
       ...(isolated ? ["--isolated-wrapper"] : []), ...command], {
       stdio: ["ignore", fd, "pipe"],
       env: recorderEnvironment(dir, { LLV_GATE_WAIT_STARTED: path.join(dir, "running"),
+        ...(recordPass ? { LLV_GATE_RECORD_STEP: runId,
+          LLV_OWNED_RUN_COMPLETION_RECEIPT: receipt, LLV_OWNED_RUN_COMPLETION_TOKEN: token } : {}),
         // Custody requires local supervisor receipts. Test fixtures also stay
         // local, but a lane can set NODE_ENV=test before recording a real run.
         LLV_GATE_RUNNER: isolated || descriptor || process.env.LLV_TEST_STARTUP_HOME ? "off" : process.env.LLV_GATE_RUNNER,
@@ -171,6 +185,7 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     fs.closeSync(fd);
   }
   // Publish only after the owned gate has finished cleanup and closed output.
+  let confirmed = !descriptor;
   if (descriptor) {
     let report = null;
     const reports: Terminal["reports"] = [];
@@ -191,12 +206,25 @@ export async function recordGate(log: string, command: string[], manifestFile?: 
     cancellation ??= reports.map(entry => entry.cancellation).filter((entry): entry is NonNullable<typeof entry> => entry !== null)
       .sort((left, right) => left.atUptimeMs - right.atUptimeMs)[0] ?? null;
     const queueSpans = closedQueueSpans(queueTiming);
+    confirmed = report?.phase === "close" && report.cleanup === "confirmed" && report.commandExit === 0
+      && report.commandSignal === null && report.descriptorDigest === descriptor.descriptorDigest && report.runId === runId;
     writeEnvelope(path.join(dir, "result.json"), { version: 1, runId: descriptor.runId, descriptorDigest: descriptor.descriptorDigest,
       wrapperExit: code, wrapperSignal, cancellation, queueSpans, closedAt: Date.now(), closedUptimeMs: custodyClock(), report, reports,
       dispatch: fs.existsSync(path.join(dir, "running")) || report || reports.length ? "started" : "not-started" } satisfies Terminal);
   }
   retainForegroundCheckTiming(dir, closedQueueSpans(queueTiming));
+  // Never publish a reusable pass before the terminal exit is durable.
   publishGateExit(dir, code);
+  if (recordPass && confirmed && code === 0 && !wrapperSignal && !cancellation && custodyClock() < deadlineUptimeMs) {
+    try {
+      // The comparator can return zero with a partial verdict. A missing,
+      // oversized or ambiguous log never supplies a reusable result.
+      if (fs.readFileSync(receipt, "utf8") === token && fs.statSync(log).size <= 8 * 1024 * 1024) {
+        const output = fs.readFileSync(log, "utf8");
+        if (!ownedTestCleanupRefusal(output) && !/touched-tests: warning:|deferred to|no verdict/i.test(output)) recordPass(runId);
+      }
+    } catch { /* Optional evidence. A failed write must leave the check usable. */ }
+  }
   return code;
 }
 
