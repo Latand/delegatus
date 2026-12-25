@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import mediaTypes from "mime-db/db.json";
 import { NextRequest, NextResponse } from "next/server";
 
 import { resolveService } from "@/lib/openaiServices/policy";
@@ -11,7 +12,7 @@ import { readCodexAuth } from "@/lib/codexAuth";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { callTranscribe } from "@/lib/transcribe/chatgpt";
 import { elevenLabsTranscribe } from "@/lib/transcribe/elevenlabs";
-import { transcriptionLanguage, transcriptionResult } from "@/lib/transcribe/languages";
+import { hasTranscript, transcriptionLanguage, transcriptionResult } from "@/lib/transcribe/languages";
 import { localTranscribe } from "@/lib/transcribe/local";
 import { sonioxTranscribe } from "@/lib/transcribe/soniox";
 import type { TranscribeResponse } from "@/lib/transcribe/types";
@@ -22,10 +23,8 @@ export const dynamic = "force-dynamic";
 
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 
+// Prefer the recording format over the database's first alias (e.g. .weba for WebM).
 const AUDIO_SUFFIXES = new Map([
-  ["audio/wav", ".wav"],
-  ["audio/wave", ".wav"],
-  ["audio/x-wav", ".wav"],
   ["audio/x-pn-wav", ".wav"],
   ["audio/vnd.wave", ".wav"],
   ["audio/webm", ".webm"],
@@ -34,20 +33,24 @@ const AUDIO_SUFFIXES = new Map([
   ["audio/mp4", ".mp4"],
   ["audio/x-mp4", ".mp4"],
   ["audio/m4a", ".m4a"],
-  ["audio/x-m4a", ".m4a"],
   ["audio/mpeg", ".mp3"],
-  ["audio/mp3", ".mp3"],
   ["audio/x-mp3", ".mp3"],
   ["audio/aac", ".aac"],
-  ["audio/x-aac", ".aac"],
   ["audio/flac", ".flac"],
-  ["audio/x-flac", ".flac"],
   ["audio/aiff", ".aiff"],
   ["audio/x-aiff", ".aiff"],
-  ["audio/amr", ".amr"],
   ["audio/3gpp", ".3gp"],
   ["audio/3gpp2", ".3g2"],
 ]);
+
+const formats = mediaTypes as Record<string, { extensions?: string[] }>;
+
+function audioSuffix(mime: string): string {
+  const preferred = AUDIO_SUFFIXES.get(mime);
+  if (preferred) return preferred;
+  const extension = formats[mime]?.extensions?.[0];
+  return extension && /^[a-z0-9]+$/.test(extension) ? `.${extension}` : ".bin";
+}
 
 export async function POST(req: NextRequest): Promise<NextResponse<TranscribeResponse | ApiError>> {
   const rejection = rejectCrossOrigin(req);
@@ -97,7 +100,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<TranscribeRes
   }
 
   // Never interpolate a client filename or an unknown subtype into the path.
-  const suffix = AUDIO_SUFFIXES.get(mime) ?? ".bin";
+  const suffix = audioSuffix(mime);
   const tmpPath = path.join(os.tmpdir(), `viewer-dictation-${randomUUID()}${suffix}`);
   try {
     await fs.writeFile(tmpPath, Buffer.from(await file.arrayBuffer()), { mode: 0o600 });
@@ -122,6 +125,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<TranscribeRes
       return NextResponse.json({ error: `transcription backend: HTTP ${upstream.status || "0 (network)"}` }, { status: 502 });
     }
     const json = JSON.parse(upstream.body) as { text?: unknown; language?: unknown; language_code?: unknown; languages?: Array<{ code?: unknown }> };
+    if (!hasTranscript(json)) return NextResponse.json({ error: "invalid transcription response" }, { status: 502 });
     return NextResponse.json(transcriptionResult(json.text, [json.language, json.language_code, ...(Array.isArray(json.languages) ? json.languages.map(item => item?.code) : [])], language));
   } catch {
     return NextResponse.json({ error: "transcription unavailable" }, { status: 502 });

@@ -90,6 +90,12 @@ describe("Soniox async transcription", () => {
     await expect(sonioxTranscribe("bad-key", dictation(), "en")).rejects.toThrow("upload: HTTP 402 — upstream said no");
   });
 
+  test("rejects diagnostics even if the response includes text and tokens", async () => {
+    const calls = stubSoniox({ transcript: { error: "failure", text: "private diagnostic", tokens: [{ text: "detail" }] } });
+    await expect(sonioxTranscribe("fixture", dictation(), "uk")).rejects.toThrow("Invalid transcript");
+    expect(calls.filter(call => call.method === "DELETE")).toHaveLength(2);
+  });
+
   test("falls back to joining tokens when the transcript carries no text field", async () => {
     stubSoniox({ transcript: { id: "tr-1", tokens: [{ text: "Hel" }, { text: "lo" }, { text: " there" }] } });
     expect(await sonioxTranscribe("real-key", dictation(), "en")).toEqual({ text: "Hello there" });

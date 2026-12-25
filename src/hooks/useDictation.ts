@@ -189,8 +189,9 @@ export interface UseDictationOptions {
   onError: (message: string) => void;
   /** Receives a transcript no stop() call was waiting for. The cap auto-stop
       fires with no pending resolver; without this handler that recording's
-      text would be silently dropped. */
-  onUnclaimedText: (text: string) => void;
+      text would be silently dropped. Composers return the insertion offset
+      so a retry can verify the exact span it owns. */
+  onUnclaimedText: (text: string) => number | void;
   /** Realtime mode delivers each finished segment here the moment it arrives
       (an ElevenLabs VAD commit, a Soniox endpoint, an OpenAI turn ended by a
       pause) — the composer appends it
@@ -202,12 +203,13 @@ export interface UseDictationOptions {
   scope?: string;
   /** A retried transcription of stored audio. `shown` is the text the failure kept in the field
       for that audio; the composer replaces it with `text` where it still stands, else appends. */
-  onRecoveredText?: (text: string, shown: string) => void;
+  onRecoveredText?: (text: string, shown: string, shownStart?: number) => void;
 }
 
 /** A recording whose audio is kept in this browser because no transcription of it succeeded. */
 export interface StoredDictation {
   id: string;
+  shownStart?: number;
   /** What is kept and what is not, in the operator's language. */
   message: string;
 }
@@ -226,7 +228,7 @@ export interface UseDictationResult {
   /** True once a long outage filled the memory buffer: recording continues into
       this browser's storage, and its text is transcribed after Stop. */
   offline: boolean;
-  /** The oldest recording of this scope still waiting for a transcription, or null. */
+  /** The newest recording of this scope still waiting for a transcription, or null. */
   stored: StoredDictation | null;
   /** True while a stored recording is being transcribed again. */
   retrying: boolean;
@@ -282,13 +284,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   const [recognizing, setRecognizing] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [offline, setOffline] = useState(false);
-  const [storedList, setStoredListState] = useState<StoredDictation[]>([]);
-  /* The list as the async retry reads it, never a render's stale copy. */
-  const storedRef = useRef<StoredDictation[]>([]);
-  const setStoredList = (update: (list: StoredDictation[]) => StoredDictation[]) => {
-    storedRef.current = update(storedRef.current);
-    setStoredListState(storedRef.current);
-  };
+  const [storedList, setStoredList] = useState<Array<StoredDictation & { scope?: string }>>([]);
+  const stored = storedList.find(item => item.scope === scope);
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
   /* The recording whose audio this hook keeps in the store, until its end decides keep or delete. */
@@ -299,8 +296,8 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
      new connection has recognised at least as much again. */
   const shownRef = useRef("");
   const holdRef = useRef<string | null>(null);
-  const callbacksRef = useRef({ onError, onUnclaimedText, onRecoveredText });
-  useEffect(() => { callbacksRef.current = { onError, onUnclaimedText, onRecoveredText }; });
+  const callbacksRef = useRef({ onError, onUnclaimedText, onRecoveredText, scope });
+  useEffect(() => { callbacksRef.current = { onError, onUnclaimedText, onRecoveredText, scope }; });
   /* The interval owns elapsed through this ref rather than a functional
      setState updater: the cap chimes and stop must fire exactly once, and a
      reducer body can be re-invoked (StrictMode) which would double them. */
@@ -336,10 +333,6 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     t(shown ? "dictation.shownKept" : "dictation.nothingShown"),
     t(saved ? "dictation.audioSaved" : "dictation.audioNotSaved"),
   ].join(" ");
-
-  const storedNotice = (meta: Pick<StoredRecordingMeta, "id" | "base" | "end" | "sampleRate" | "shownText">, failure?: BatchFailure): StoredDictation => ({
-    id: meta.id, message: lostMessage((meta.end - meta.base) / meta.sampleRate, Boolean(meta.shownText.trim()), true, failure),
-  });
 
   const stopStream = (stream: MediaStream | null) => {
     stream?.getTracks().forEach((track) => track.stop());
@@ -484,15 +477,19 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       return await store.pending(scope!);
     } catch { return []; /* Storage unavailable: nothing to offer. */ }
   };
-  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>, failed?: { id: string; reason: BatchFailure }) => {
+  const showStored = (rows: Array<StoredRecordingMeta & { adopted: boolean }>) => {
     if (!mountedRef.current) return;
-    for (const row of rows) if (row.adopted && row.shownText.trim()) {
-      const keep = callbacksRef.current.onRecoveredText;
-      if (keep) keep(row.shownText, row.shownText); else callbacksRef.current.onUnclaimedText(row.shownText);
-    }
-    setStoredList(previous => rows.map(row => row.id === failed?.id
-      ? storedNotice(row, failed.reason)
-      : previous.find(item => item.id === row.id) ?? storedNotice(row)));
+    const notices = rows.map(row => {
+      const shown = Boolean(row.shownText.trim());
+      const shownStart = row.adopted && shown ? callbacksRef.current.onUnclaimedText(row.shownText) : row.shownStart;
+      return { id: row.id, scope, shownStart: shownStart ?? undefined, message: lostMessage((row.end - row.base) / row.sampleRate, shown, true) };
+    });
+    notices.reverse();
+    // The initial read can finish after a new failure. Keep that failure first.
+    setStoredList(previous => {
+      const current = previous.filter(item => item.scope === scope);
+      return [...current, ...notices.filter(row => !current.some(item => item.id === row.id))];
+    });
   };
   useEffect(() => {
     let current = true;
@@ -501,38 +498,38 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope]);
 
-  const retry = async (id: string | undefined) => {
-    const notice = storedRef.current.find(item => item.id === id);
+  const retry = async (notice: StoredDictation | undefined) => {
     const store = dictationAudioStore();
     if (!notice || !store || retryingRef.current) return;
     retryingRef.current = true;
     setRetrying(true);
     try {
-      const loaded = await store.load(notice.id);
+      const loaded = await store.load(notice.id).catch(() => undefined);
+      if (!mountedRef.current || callbacksRef.current.scope !== scope || loaded === undefined) return;
       if (!loaded) { setStoredList(list => list.filter(item => item.id !== notice.id)); return; }
       const text = await transcribeStoredAudio(loaded.pcm, loaded.meta.sampleRate, loaded.meta.language);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || callbacksRef.current.scope !== scope) return;
       if (typeof text !== "string") {
-        const failed = { id: notice.id, message: `${batchReason(text.failure, true)} ${t("dictation.audioSaved")}` };
+        const failed = { ...notice, scope, message: `${batchReason(text.failure, true)} ${t("dictation.audioSaved")}` };
         setStoredList(list => list.map(item => item.id === notice.id ? failed : item));
         return;
       }
-      await store.remove(notice.id);
-      setStoredList(list => list.filter(item => item.id !== notice.id));
       const recovered = callbacksRef.current.onRecoveredText;
-      if (recovered) recovered(text, loaded.meta.shownText);
-      else if (text) callbacksRef.current.onUnclaimedText(text);
+      if (recovered) recovered(text, loaded.meta.shownText, notice.shownStart);
+      else callbacksRef.current.onUnclaimedText(text);
+      setStoredList(list => list.filter(item => item.id !== notice.id));
+      await store.remove(notice.id);
     } finally {
       retryingRef.current = false;
       if (mountedRef.current) setRetrying(false);
     }
   };
 
-  const retryStored = () => retry(storedRef.current[0]?.id);
+  const retryStored = () => retry(stored);
 
   const dismissStored = () => {
-    const notice = storedRef.current[0];
-    if (!notice) return;
+    const notice = stored;
+    if (!notice || retryingRef.current) return;
     setStoredList(list => list.filter(item => item.id !== notice.id));
     void dictationAudioStore()?.remove(notice.id);
   };
@@ -710,6 +707,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
       }
       const capture = new DictationSession(stream, trace, {
         language: transcriptionLanguage(locale),
+        hasPartial: () => Boolean(shownRef.current.trim()),
         partial: text => {
           let shown = text;
           const hold = holdRef.current;
@@ -771,8 +769,6 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           }
           if (text !== null) {
             if (owned) void store.remove(recording);
-            /* A transcription that found no words never takes away words that were on screen. */
-            if (!text.trim() && shown) text = shown;
             if (issue === "buffer") {
               if (text) onUnclaimedText(text);
               onError(t("dictation.bufferLimit"));
@@ -783,17 +779,20 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
           }
           /* No transcription for the retained audio: the words already on screen stay in
              the field, the audio stays in this browser for a retry, and the notice says so. */
-          if (shown) onUnclaimedText(shown);
+          const shownStart = shown ? onUnclaimedText(shown) ?? undefined : undefined;
           waiters.forEach(resolve => resolve(null));
-          if (!owned) { onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
-          void store.fail(recording, shown).then(saved => {
-            if (!mountedRef.current) return;
+          if (!owned || !unrecognized) {
+            if (owned) void store.remove(recording);
+            onError(lostMessage(unrecognized, Boolean(shown), false, failure));
+            return;
+          }
+          void store.fail(recording, shown, "failed", shownStart).then(saved => {
+            if (!mountedRef.current || callbacksRef.current.scope !== scope) return;
             if (!saved) { void store.remove(recording); callbacksRef.current.onError(lostMessage(unrecognized, Boolean(shown), false, failure)); return; }
-            /* A recording that continued offline into storage is transcribed from there right after Stop. */
-            void readStored().then(rows => {
-              showStored(rows, failure === undefined ? undefined : { id: recording, reason: failure });
-              if (issue === "stored") void retry(recording);
-            });
+            // The write receipt is enough to offer this recording, even if a list read would fail.
+            const notice = { id: recording, scope, shownStart, message: lostMessage(unrecognized, Boolean(shown), true, failure) };
+            setStoredList(list => [notice, ...list.filter(item => item.id !== recording)]);
+            if (issue === "stored") void retry(notice);
           });
         },
       }, prepared.ctx, worklet);
@@ -902,7 +901,7 @@ export function useDictation({ onError, onUnclaimedText, onLiveCommit, scope, on
     reconnecting,
     recognizing,
     offline,
-    stored: storedList[0] ?? null,
+    stored: stored ?? null,
     retrying,
     retryStored,
     dismissStored,

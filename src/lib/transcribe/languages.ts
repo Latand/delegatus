@@ -18,6 +18,13 @@ export function transcriptionLanguage(value?: unknown): TranscriptionLanguage {
   return allowedLanguage(value) ?? TRANSCRIPTION_LANGUAGES[0];
 }
 
+/** Check before normalization. A successful HTTP status can still carry a
+ * provider error, whose text may contain private diagnostics. */
+export function hasTranscript(body: unknown): body is { text: string } {
+  return typeof body === "object" && body !== null && !("error" in body)
+    && "text" in body && typeof body.text === "string";
+}
+
 /** Retain provider text, tagging an unexpected code with the preferred allowed
  * language. This is metadata normalization, with no claim to repair spelling.
  * Providers that return no language keep the existing text-only response. */

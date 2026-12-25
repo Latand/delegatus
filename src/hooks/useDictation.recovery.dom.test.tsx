@@ -688,9 +688,9 @@ test("batch: a long recording transcribes in segments ending in a pause and neve
   expect(traces.at(-1)).toMatchObject({ outcome: "complete", path: "batch", capturedSamples: seconds * 16000 });
 });
 
-test("batch: a failed segment retries on the budget and a Stop during its upload sends that audio once", async () => {
+test.each(["http", "mixed"])("batch: a failed segment (%s) retries and Stop sends the retained audio once", async kind => {
   mount(); tokenAnswer = async () => new Response(null, { status: 409 });
-  batchAnswer = () => new Response(null, { status: 503 });
+  batchAnswer = () => kind === "http" ? new Response(null, { status: 503 }) : Response.json({ error: "failure", text: "private diagnostic" });
   await current.start(); await tick();
   for (let second = 0; second < 60; second++) { audio(16000, 0.25); await tick(); }
   await settle();

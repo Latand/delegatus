@@ -45,6 +45,8 @@ export interface StoredRecordingMeta {
   end: number;
   /** The unconfirmed words that were on screen for this audio, which the composer kept in the field. */
   shownText: string;
+  /** UTF-16 offset where the composer inserted shownText. Older rows have no verified position. */
+  shownStart?: number;
 }
 
 interface ChunkRow {
@@ -207,10 +209,11 @@ export class DictationAudioStore {
 
   /** The recording ended without a transcription for its retained audio: keep it for a retry.
    * Resolves whether every sample of it reached the store. */
-  async fail(id: string, shownText: string, status: "failed" | "unclaimed" = "failed"): Promise<boolean> {
+  async fail(id: string, shownText: string, status: "failed" | "unclaimed" = "failed", shownStart?: number): Promise<boolean> {
     const active = this.active.get(id);
     if (!active) return false;
     active.meta.shownText = shownText;
+    active.meta.shownStart = shownStart;
     active.meta.status = status;
     const saving = this.flush(id);
     this.active.delete(id);
@@ -327,5 +330,5 @@ export async function transcribeStoredAudio(pcm: Int16Array, sampleRate: number,
       if (result.text) texts.push(result.text);
     } catch { return { failure: signal.aborted ? "deadline" : "network" }; }
   }
-  return texts.join(" ");
+  return texts.length ? texts.join(" ") : { failure: "noSpeech" };
 }

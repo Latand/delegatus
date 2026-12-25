@@ -245,7 +245,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     const editing = field && field.ownerDocument.activeElement === field
       && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
       ? [field.selectionStart, field.selectionEnd] as const : null;
-    setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
+    const prefix = draft.current ? draft.current.trimEnd() + " " : "";
+    setText(prefix + spoken);
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
        scroll the newest words into view — an insert always follows the text,
@@ -269,17 +270,20 @@ export function useComposer({ initialText, persistText, submit, disabled = false
       el.setSelectionRange(end, end);
       el.scrollTop = el.scrollHeight;
     });
+    return prefix.length;
   };
   /* onUnclaimedText catches the cap auto-stop, whose transcript no stop()
      promise waits for — it goes into the input for review, never auto-sent.
      onLiveCommit lands realtime segments in the draft while still talking. */
   /* A retried transcription replaces the words a failure kept in the field for the
      same audio, where they still stand unedited; otherwise it is appended. */
-  const replaceSpoken = (text: string, shown: string) => {
+  const replaceSpoken = (text: string, shown: string, at?: number) => {
     const current = draft.current;
-    const at = shown ? current.lastIndexOf(shown) : -1;
-    if (at < 0) { if (text) insertSpoken(text); return; }
-    if (text && text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
+    if (!shown || at === undefined || !Number.isSafeInteger(at) || at < 0 || !current.startsWith(shown, at)) {
+      insertSpoken(text);
+      return;
+    }
+    if (text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
     setStatus(null);
   };
   const dictation = useDictation({

@@ -1,4 +1,4 @@
-import { transcriptionLanguage, transcriptionResult } from "./languages";
+import { transcriptionLanguage, hasTranscript, transcriptionResult } from "./languages";
 import type { TranscribeResponse } from "./types";
 
 /* ElevenLabs Scribe batch STT. The realtime scribe_v2 model is WebSocket-only;
@@ -23,5 +23,6 @@ export async function elevenLabsTranscribe(apiKey: string, file: File, language:
     throw new Error(`HTTP ${res.status}${body ? ` — ${body.slice(0, 200)}` : ""}`);
   }
   const json = (await res.json()) as { text?: unknown; language_code?: unknown };
+  if (!hasTranscript(json)) throw new Error("Invalid transcript");
   return transcriptionResult(json.text, [json.language_code], language);
 }

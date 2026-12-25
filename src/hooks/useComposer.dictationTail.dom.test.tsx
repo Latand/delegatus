@@ -340,8 +340,9 @@ test("Soniox: a recovery that transcribes no words keeps the words that were on 
   ws.drop(); await settleReact();
   const stopped = composer.dictation.stop(); await settleAll();
   expect(uploads).toHaveLength(1);
-  const text = await stopped; flushSync(() => { if (text) composer.insertSpoken(text); }); await settleReact();
-  expect(draft()).toBe("kept still shown"); expect(composer.status).toBeNull();
+  expect(await stopped).toBeNull();
+  expect(draft()).toBe("kept still shown");
+  expect(composer.status?.text).toBe(`${en["dictation.batch.noSpeech"]} ${lost(1, true, false)}`);
 });
 
 /*
@@ -483,4 +484,138 @@ test("a recording transcribed in full leaves nothing in the store", async () => 
   expect(await stopped).toBe(""); await settleAll();
   expect(draft()).toBe("all of it"); expect(notice()).toBeNull();
   expect(await dictationAudioStore()!.pending(scope)).toEqual([]);
+});
+
+test.each([{ error: "failure", text: "private diagnostic" }, { error: "private diagnostic" }, {}, { text: 17 }])(
+  "a malformed batch success %j cannot reach the draft or voice send", async body => {
+    mount("chatgpt", true);
+    type("Typed words");
+    batchAnswer = () => Response.json(body);
+    await composer.dictation.start(); await tick(); audio();
+    await composer.stopAndSend(); await settleAll();
+    expect(submitted).toEqual([]);
+    expect(field().value).toBe("Typed words");
+    expect(composer.status?.text).toBe(`${en["dictation.batch.invalid"]} ${lost(1, false, false)}`);
+  },
+);
+
+test("voice send keeps a partial in the draft when the retained audio returns no words", async () => {
+  mount("soniox", true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); audio();
+  final(ws, "Confirmed words.", 100);
+  soniox(ws, "tentative"); await settleReact();
+  batchAnswer = () => Response.json({ text: " " });
+  const sending = composer.stopAndSend(); await tick(); ws.drop();
+  await sending; await settleAll();
+  expect(submitted).toEqual([]);
+  expect(field().value).toBe("Confirmed words. tentative");
+  expect(composer.status?.text).toContain(en["dictation.batch.noSpeech"]);
+});
+
+test.each([
+  ["Bob", "Call Alice tomorrow. Bob Robert"],
+  ["Alice later Alice", "Call Alice tomorrow. Robert later Alice"],
+] as const)("retry owns only the original partial when the tail becomes %s", async (edit, expected) => {
+  storage = installComposerStorageForTests(); scope = "draft-repeated";
+  mount("soniox", true, true);
+  await composer.dictation.start(); await tick(); const ws = Socket.latest!; ws.open();
+  audio(); audio();
+  final(ws, "Call Alice tomorrow.", 100);
+  soniox(ws, "Alice"); await settleReact();
+  ws.drop(); await settleReact();
+  expect(await composer.dictation.stop()).toBeNull(); await settleAll();
+  expect(draft()).toBe("Call Alice tomorrow. Alice");
+  type(`Call Alice tomorrow. ${edit}`);
+  batchAnswer = () => Response.json({ text: "Robert" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(field().value).toBe(expected);
+  expect(notice()).toBeNull();
+  expect(submitted).toEqual([]);
+});
+
+test.each(["retry", "delete"])("the latest failure owns the notice and its %s action", async action => {
+  storage = installComposerStorageForTests(); scope = "draft-queue";
+  mount("chatgpt", true, true);
+  for (const status of [500, 429]) {
+    batchAnswer = () => Response.json({ error: `transcription backend: HTTP ${status}` }, { status: 502 });
+    await composer.dictation.start(); await tick(); audio();
+    if (status === 429) audio();
+    await composer.stopAndSend(); await settleAll(); await advance(1000);
+  }
+  const store = dictationAudioStore()!;
+  const rows = await store.pending(scope);
+  expect(rows).toHaveLength(2);
+  expect(notice()?.textContent).toContain("HTTP 429");
+  expect(composer.dictation.stored?.id).toBe(rows[1].id);
+  if (action === "retry") {
+    batchAnswer = () => Response.json({ text: "newer" });
+    flushSync(() => retryButton()!.click()); await settleAll();
+    expect(uploadSizes.at(-1)).toBe(44 + 2 * 1600 * 2);
+    expect(draft()).toBe("newer");
+  } else {
+    flushSync(() => composer.dictation.dismissStored()); await settleAll();
+    expect(draft()).toBe("");
+  }
+  expect(notice()?.textContent).toContain("HTTP 500");
+  expect((await store.pending(scope)).map(row => row.id)).toEqual([rows[0].id]);
+  expect(submitted).toEqual([]);
+});
+
+test("a saved failure and its retry survive an unavailable recording list", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-unavailable";
+  mount("chatgpt", true, true); await settleAll();
+  const store = dictationAudioStore()!;
+  const pending = store.pending;
+  store.pending = async () => { throw new Error("read aborted"); };
+  try {
+    batchAnswer = () => Response.json({ error: "transcription backend: HTTP 500" }, { status: 502 });
+    await composer.dictation.start(); await tick(); audio();
+    await composer.stopAndSend(); await settleAll();
+    expect(notice()?.textContent).toContain("HTTP 500");
+  } finally { store.pending = pending; }
+  expect(await store.pending(scope)).toHaveLength(1);
+  batchAnswer = () => Response.json({ text: "recovered" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(draft()).toBe("recovered");
+  expect(await store.pending(scope)).toEqual([]);
+});
+
+test.each(["en", "uk"] as const)("a silent Stop and retry keep the audio and explain why in %s", async locale => {
+  storage = installComposerStorageForTests(); scope = "draft-silence";
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    mount("chatgpt", true, true);
+    type("Typed words");
+    batchAnswer = () => Response.json({ text: " " });
+    await composer.dictation.start(); await tick(); audio();
+    await composer.stopAndSend(); await settleAll();
+    const reason = translate(locale, "dictation.batch.noSpeech");
+    expect(notice()?.textContent).toContain(reason);
+    const store = dictationAudioStore()!;
+    const [row] = await store.pending(scope);
+    flushSync(() => retryButton()!.click()); await settleAll();
+    expect(uploads).toHaveLength(2);
+    expect(notice()?.textContent).toContain(reason);
+    expect((await store.load(row.id))?.pcm.length).toBe(1600);
+    expect(field().value).toBe("Typed words");
+    expect(submitted).toEqual([]);
+    flushSync(() => composer.dictation.dismissStored()); await settleAll();
+    expect(await store.load(row.id)).toBeNull();
+  } finally { flushSync(() => setLocale(previous)); }
+});
+
+test("an older saved recording without an insertion position cannot replace matching draft words", async () => {
+  storage = installComposerStorageForTests(); scope = "draft-legacy";
+  const store = dictationAudioStore()!;
+  await store.begin({ id: "legacy", scope, sampleRate: 16_000, language: "en", startedAt: now });
+  store.append("legacy", new Int16Array(1600), 0);
+  await store.fail("legacy", "Alice");
+  mount("chatgpt", true, true);
+  type("Call Alice tomorrow."); await settleAll();
+  batchAnswer = () => Response.json({ text: "Robert" });
+  flushSync(() => retryButton()!.click()); await settleAll();
+  expect(draft()).toBe("Call Alice tomorrow. Robert");
+  expect(await store.pending(scope)).toEqual([]);
 });

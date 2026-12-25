@@ -4631,6 +4631,7 @@ export const en = {
   "dictation.batch.missingKey": "The transcription API key is missing.",
   "dictation.batch.network": "Could not reach the transcription service.",
   "dictation.batch.deadline": "Transcription timed out.",
+  "dictation.batch.noSpeech": "No speech was recognized.",
   "dictation.batch.invalid": "The transcription service returned an invalid response.",
   "dictation.notRecognized": "The last {seconds} s of the recording were not transcribed.",
   "dictation.shownKept": "Text already shown on screen stays in the field.",

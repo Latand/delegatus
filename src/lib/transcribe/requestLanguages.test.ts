@@ -24,7 +24,8 @@ test.each(choices)("ChatGPT sends an allowed explicit language for %j", async (i
     return { stdin: { end(value: string) { config = value; queueMicrotask(() => callback(null, '{"text":"speech"}\n200')); } } };
   }) as typeof childProcess.execFile);
   restores.push(() => run.mockRestore());
-  await callTranscribe({ accessToken: "fixture", accountId: "fixture" }, "audio.webm", "audio/webm", input!);
+  await callTranscribe({ accessToken: "fixture", accountId: "fixture" }, "./audio.wav", "audio/wav", input!);
+  expect(config).toContain('form = "file=@./audio.wav;type=audio/wav"');
   expect(config).toContain(`form = "language=${expected}"`);
 });
 
@@ -37,6 +38,11 @@ test.each(choices)("ElevenLabs batch sends an allowed explicit language for %j",
   const result = await elevenLabsTranscribe("fixture", new File(["audio"], "audio.webm"), input!);
   expect(form?.get("language_code")).toBe(expected);
   expect(result).toEqual({ text: "speech", language: expected });
+});
+
+test("ElevenLabs rejects an error alongside transcript text", async () => {
+  globalThis.fetch = (async () => Response.json({ error: "failure", text: "private diagnostic" })) as unknown as typeof fetch;
+  await expect(elevenLabsTranscribe("fixture", new File(["audio"], "audio.wav"), "uk")).rejects.toThrow("Invalid transcript");
 });
 
 test.each(choices)("local Whisper gets an allowed explicit language for %j", async (input, expected) => {

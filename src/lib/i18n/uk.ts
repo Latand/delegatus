@@ -4599,6 +4599,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "dictation.batch.missingKey": "Бракує ключа API для розпізнавання мовлення.",
   "dictation.batch.network": "Не вдалося з’єднатися зі службою розпізнавання мовлення.",
   "dictation.batch.deadline": "Час очікування на розпізнавання мовлення вичерпано.",
+  "dictation.batch.noSpeech": "Мовлення не розпізнано.",
   "dictation.batch.invalid": "Служба розпізнавання мовлення повернула некоректну відповідь.",
   "dictation.notRecognized": "Останні {seconds} с запису не розпізнано.",
   "dictation.shownKept": "Текст, що вже був на екрані, залишено в полі.",

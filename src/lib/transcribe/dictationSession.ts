@@ -28,7 +28,7 @@ import {
   quietestCut,
   reconnectDelay,
 } from "./dictationBuffer";
-import type { TranscriptionLanguage } from "./languages";
+import { hasTranscript, type TranscriptionLanguage } from "./languages";
 
 export { DICTATION_CONNECT_MS, DICTATION_PROBE_MS, DICTATION_STALL_MS, DICTATION_TOKEN_MS } from "./dictationBuffer";
 export const DICTATION_DRAIN_MS = 8_000;
@@ -67,15 +67,16 @@ const SEGMENT_WINDOW_SECONDS = 0.1;
  * transcription; "tail" and "recovery" lost the transcription of the retained audio. */
 export type DictationIssue = "tail" | "recovery" | "buffer" | "stored";
 
-export type BatchFailure = number | "signIn" | "missingKey" | "network" | "deadline" | "invalid";
+export type BatchFailure = number | "signIn" | "missingKey" | "network" | "deadline" | "invalid" | "noSpeech";
 
 /** Stop and stored retries accept only known reasons or an HTTP status.
  * Older servers and proxies may include private details in an error. */
 export async function batchResult(response: Response): Promise<{ text: string } | { failure: BatchFailure }> {
   const json = await response.json().catch(() => null) as { text?: unknown; error?: unknown } | null;
-  if (response.ok) return typeof json?.text === "string" ? { text: json.text.trim() } : { failure: "invalid" };
+  if (response.ok) return hasTranscript(json) ? { text: json.text.trim() } : { failure: "invalid" };
   const error = json?.error;
   if (error === "ChatGPT sign-in required" || error === "ChatGPT session expired") return { failure: "signIn" };
+  if (error === "invalid transcription response") return { failure: "invalid" };
   if (error === "missing transcription key") return { failure: "missingKey" };
   if (error === "transcription backend: HTTP 0 (network)") return { failure: "network" };
   const upstream = typeof error === "string" && /^transcription backend: HTTP ([45]\d{2})$/.exec(error);
@@ -84,6 +85,8 @@ export async function batchResult(response: Response): Promise<{ text: string } 
 
 export interface DictationSessionCallbacks {
   partial(text: string): void;
+  /** A reconnect can clear the provider overlay while the composer still shows words. */
+  hasPartial(): boolean;
   commit(text: string, language?: TranscriptionLanguage): void;
   /** `unrecognized` is the audio, in seconds, that no transcription accounted for when `text` is null. */
   done(text: string | null, issue?: DictationIssue, unrecognized?: number, failure?: BatchFailure): void;
@@ -706,18 +709,17 @@ export class DictationSession {
       const form = new FormData(); form.append("file", this.wav(through), "dictation.wav"); form.append("language", this.callbacks.language);
       const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: abort.signal });
       if (!owned()) return;
-      const json = await response.json() as { text?: unknown };
+      const result = await batchResult(response);
       if (!owned()) return;
-      if (!response.ok || typeof json.text !== "string" || abort.signal.aborted) throw new Error("Segment unavailable");
-      // An ambiguous final is evidence of speech. An empty answer cannot confirm it.
-      if (this.recovery && !json.text.trim()) throw new Error("Missing transcription");
+      if ("failure" in result || abort.signal.aborted) throw new Error("Segment unavailable");
+      const { text } = result;
+      if (!text && (this.recovery || this.callbacks.hasPartial())) throw new Error("Missing transcription");
       const pending = this.recovery;
       this.recovery = null;
       this.segment = null;
       this.confirmed();
       this.trim(through);
       // A silent segment transcribes to nothing and is simply confirmed.
-      const text = json.text.trim();
       if (text) { this.trace.finalSegments++; this.trace.commits++; this.callbacks.commit(text); }
       if (pending || this.batchThrough === through) {
         this.callbacks.recognizing?.(false);
@@ -791,10 +793,11 @@ export class DictationSession {
       }
       const { text } = result;
       // After the provider confirmed earlier audio, a silent tail is simply the end of the speech.
-      const complete = text !== "" || this.baseSample > 0;
+      const complete = text !== "" || (this.trace.commits > 0 && !this.callbacks.hasPartial());
       this.trace.batchOutcome = complete ? "ok" : "error";
       if (text) { this.trace.finalSegments++; this.trace.commits++; }
-      this.finish(complete ? text : null, complete ? undefined : "recovery");
+      if (complete) this.finish(text);
+      else this.finish(null, "recovery", "noSpeech");
     } catch {
       if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery", "network"); }
     } finally { window.clearTimeout(timer); this.batchAbort = null; }
@@ -814,6 +817,10 @@ export class DictationSession {
   }
   private finish(text: string | null, issue?: DictationIssue, failure?: BatchFailure): void {
     if (this.ended) return;
+    if (text === "" && this.callbacks.hasPartial()) {
+      text = null;
+      failure = "noSpeech";
+    }
     const unrecognized = (this.endSample - this.baseSample) / this.ctx.sampleRate;
     this.ended = true; this.stopInput(); this.clearConnect(); this.clearRetry();
     this.cancelSegment();

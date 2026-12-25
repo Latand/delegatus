@@ -1,4 +1,4 @@
-import { TRANSCRIPTION_LANGUAGES, transcriptionResult } from "./languages";
+import { TRANSCRIPTION_LANGUAGES, hasTranscript, transcriptionResult } from "./languages";
 import type { TranscribeResponse } from "./types";
 
 /* Soniox async STT for the record-then-transcribe fallback (the realtime model
@@ -85,9 +85,9 @@ async function fetchTranscript(apiKey: string, transcriptionId: string, language
   const json = (await res.json()) as { text?: unknown; tokens?: unknown; language?: unknown };
   const tokens = Array.isArray(json.tokens) ? json.tokens : [];
   const languages = [json.language, ...tokens.map(token => token && typeof token === "object" ? (token as { language?: unknown }).language : undefined)];
-  if (typeof json.text === "string") return transcriptionResult(json.text.trim(), languages, language);
+  if (hasTranscript(json)) return transcriptionResult(json.text.trim(), languages, language);
   /* Older responses carry only tokens; their texts already include spacing. */
-  if (Array.isArray(json.tokens)) {
+  if (!("error" in json) && !("text" in json) && Array.isArray(json.tokens)) {
     const text = json.tokens
       .map((token) => (token && typeof token === "object" ? (token as { text?: unknown }).text : null))
       .filter((text): text is string => typeof text === "string")
@@ -95,7 +95,7 @@ async function fetchTranscript(apiKey: string, transcriptionId: string, language
       .trim();
     return transcriptionResult(text, languages, language);
   }
-  return transcriptionResult("", languages, language);
+  throw new Error("Invalid transcript");
 }
 
 /* Best-effort teardown: a dictation that transcribed fine must not fail
