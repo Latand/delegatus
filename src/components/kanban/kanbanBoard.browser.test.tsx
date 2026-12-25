@@ -56869,6 +56869,8 @@ describe("activity page", () => {
     const scenes: Array<{ name: string; query: string; world?: World; /** The clock is the scene's to move. */ still?: true; act?(page: Page): Promise<void> }> = [
       { name: "week", query: "" },
       { name: "today", query: "?range=today" },
+      /* A day of 25 hours. */
+      { name: "clocks-change", query: "?from=2026-10-25&to=2026-10-25" },
       { name: "month", query: "?range=30d" },
       { name: "quarter", query: "?range=90d" },
       { name: "year", query: "?range=365d" },

@@ -19,9 +19,9 @@ export function compact(value: number, locale: Locale): string {
 }
 
 /** The same without a fraction nobody reads: `446 млн`, `8,3 млн`. It stands
-    beside hours, where the British `79m` would read as minutes: `79M`. */
-export function brief(value: number, locale: Locale): string {
-  return new Intl.NumberFormat(locale === "en" ? "en-US" : intlLocale(locale), { notation: "compact", maximumSignificantDigits: value < 1e3 ? 3 : 2, minimumSignificantDigits: 1, roundingPriority: "morePrecision", maximumFractionDigits: 0 }).format(Math.round(value));
+    beside hours, where the British `79m` would read as minutes: `79M`. A lower bound is rounded down. */
+export function brief(value: number, locale: Locale, lower = false): string {
+  return new Intl.NumberFormat(locale === "en" ? "en-US" : intlLocale(locale), { notation: "compact", maximumSignificantDigits: value < 1e3 ? 3 : 2, minimumSignificantDigits: 1, roundingPriority: "morePrecision", maximumFractionDigits: 0, roundingMode: lower ? "floor" : "halfExpand" }).format(Math.round(value));
 }
 
 export function exact(value: number, locale: Locale): string {

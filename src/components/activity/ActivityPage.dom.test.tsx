@@ -51,6 +51,7 @@ Object.assign(globalThis, {
   KeyboardEvent: dom.KeyboardEvent,
   PopStateEvent: dom.PopStateEvent,
   ResizeObserver: NoResizeObserver,
+  getComputedStyle: dom.getComputedStyle.bind(dom),
 });
 installActEnv();
 
@@ -144,11 +145,13 @@ seedTokens("mystery", HARBOR, "builder", "claude", "fixture-model", "standard", 
 seedTokens("early", HARBOR, "builder", "claude", "claude-opus-5-5", "standard", counts({ input: 10 }), NOW - 20 * 86_400_000);
 markTokensRead();
 const TOKEN_TOTAL = 43.5e6 + 23e6 + 1e5;
+/** The store the token report reads: a case may bring its own. */
+let tokensAt = tokenFile;
 const tokenRequests: URLSearchParams[] = [];
 const SOLO: ActivityRequestViewer = { mode: "solo", memberId: null, canChoose: true };
 const tokenDeps = {
   now: () => NOW,
-  file: () => tokenFile,
+  file: () => tokensAt,
   tz: () => "UTC",
   aliases: () => ({}),
   canonical: (project: string) => project,
@@ -217,6 +220,7 @@ beforeEach(() => {
   viewer = undefined;
   hoursFail = false;
   tokensFail = false;
+  tokensAt = tokenFile;
   codexOutside = undefined;
   requests.length = 0;
   tokenRequests.length = 0;
@@ -296,7 +300,7 @@ describe("the answer", () => {
 
   test("a year still tells today's tokens, which its weeks cannot", async () => {
     await open("/activity?range=365d");
-    expect(figures("tokens")).toEqual(["0", orMore(brief(TOKEN_TOTAL + 10, "en"), true)]);
+    expect(figures("tokens")).toEqual(["0", orMore(brief(TOKEN_TOTAL + 10, "en", true), true)]);
   });
 
   test("today alone is one column and a clock", async () => {
@@ -352,7 +356,7 @@ describe("the answer", () => {
   test("a period that starts before counting is a lower bound, and one wholly before it is not a zero", async () => {
     /* Counting starts 20 days before NOW; this range starts 27 days before it. */
     await open("/activity?from=2026-08-28&to=2026-09-24");
-    expect(figure("tokens")).toBe(orMore(brief(TOKEN_TOTAL + 10, "en"), true));
+    expect(figure("tokens")).toBe(orMore(brief(TOKEN_TOTAL + 10, "en", true), true));
     expect(gaps()).toContain(t("activityPage.tokensFrom", { date: "4 September" }));
     await unmount();
     current = deps(source("pull", "read", [ALWAYS]), [input("2026-08-05", "09:02", HARBOR)], []);
@@ -459,6 +463,33 @@ describe("the projects", () => {
     }
   });
 
+  test("with more projects than the server lists, one it leaves out is not told as zero", async () => {
+    tokensAt = path.join(tokenRoot, "crowd.sqlite");
+    const store = ActivityStore.open(tokensAt);
+    try {
+      const spend = (project: string, input: number) => commitUsage(store.db, {
+        owner: { conversation: project, project, engine: "claude", role: "builder", pipelineId: null, stageId: null },
+        /* Counted since before the week, so the week is known in full. */
+        records: [NOW - 20 * 86_400_000, NOW - 86_400_000].map((at, index) => ({ engine: "claude", id: `${project}-${index}`, at, model: "claude-opus-5-5", tier: "standard", counts: counts({ input }) })),
+        attribution: () => ({ member: TOKEN_OWNER, account: "account-a", model: null, tier: null }),
+        malformed: 0,
+        now: NOW,
+      });
+      store.transaction(() => {
+        for (let index = 0; index < 500; index += 1) spend(`crowd-${String(index).padStart(3, "0")}`, 2_000);
+        spend("last-one", 1_000);
+      });
+      store.db.exec("UPDATE usage_meta SET complete=1, pending_bytes=0, version=version+1");
+    } finally { store.close(); }
+    current = deps(source("pull", "read", [ALWAYS]), [], [run("l", "last-one", "2026-09-22", "08:00", "09:00"), run("c", "crowd-000", "2026-09-22", "08:00", "09:00")]);
+    await open("/activity?range=7d");
+    const tokens = t("activity.tokens.figure");
+    expect(rowSpoken("last-one")).toEndWith(`${tokens} ${t("activityPage.notRead")}`);
+    expect(rowSpoken("crowd-000")).toEndWith(`${tokens} 2,000`);
+    await click(row("last-one")!.querySelector("button"));
+    expect(figure("tokens")).toBe("1K");
+  });
+
   test("the chip returns to every project", async () => {
     await open(`/activity?range=7d&project=${CLIENT}`);
     expect(chips()).toEqual(["client-portal"]);
@@ -516,6 +547,46 @@ describe("the projects", () => {
     await click(row(CLIENT)!.querySelector("button"));
     expect(figure("you")).toBe("?");
     expect(figure("agents")).toBe("2+ h");
+  });
+});
+
+describe("agents' time where a computer was not read", () => {
+  test("75 minutes are at least 75 minutes in the table, the list and the chart", async () => {
+    /* The stage host never answered, so everything of the client's is a lower bound. */
+    current = deps(source("pull", "pending", []), [], [run("c", CLIENT, "2026-09-23", "12:00", "13:15")]);
+    const room = Object.getOwnPropertyDescriptor(dom.HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(dom.HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 1200 });
+    try {
+      await open("/activity?range=7d");
+      expect(rowSpoken(CLIENT)).toContain(`${t("activityPage.agents")} ${t("activityPage.atLeast", { value: "1\u00a0h 15\u00a0m" })}`);
+      expect(figure("agents")).toBe("1\u00a0h 15+\u00a0m");
+      expect([...dom.document.querySelectorAll("[data-activity-chart] [data-activity-figure]")].map((cell) => cell.textContent)).toContain("1+");
+      expect(dom.document.body.textContent).not.toContain("1.5");
+    } finally {
+      if (room) Object.defineProperty(dom.HTMLElement.prototype, "clientWidth", room);
+      else delete (dom.HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
+    }
+  });
+});
+
+describe("the clock of a day on which the clocks change", () => {
+  test("noon on the scale stands where noon was, on the 23-hour day and on the 25-hour one", async () => {
+    for (const [date, noon, night] of [["2026-03-29", "10:00", "2026-03-29T04:00:00Z"], ["2026-10-25", "11:00", "2026-10-25T05:00:00Z"]] as const) {
+      const agent = run("n", HARBOR, date, noon, `${noon.slice(0, 3)}30`);
+      agent.activity.push({ start: Date.parse(night), end: Date.parse(night) + 1_800_000 });
+      current = { ...deps(source("pull", "read", [ALWAYS]), [], [agent]), now: () => Date.parse("2026-12-01T12:00:00Z"), settings: () => ({ tz: "Europe/Berlin", billable: [], workdays: [1, 2, 3, 4, 5] }) };
+      await open(`/activity?from=${date}&to=${date}`);
+      const left = (selector: string) => [...dom.document.querySelectorAll(selector)].map((mark) => Number.parseFloat((mark as unknown as HTMLElement).style.left));
+      const hours = left("[data-activity-hour]");
+      expect(hours).toHaveLength(5);
+      expect([hours[0], hours[4]]).toEqual([0, 100]);
+      /* Six in the morning and noon, by the clock on the wall. */
+      const marks = left('[data-activity-lane="supervised"] > span');
+      expect(marks).toHaveLength(2);
+      expect(hours[1]).toBeCloseTo(marks[0]!, 6);
+      expect(hours[2]).toBeCloseTo(marks[1]!, 6);
+      await unmount();
+    }
   });
 });
 

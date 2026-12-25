@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 import type { ActivityResponse } from "@/lib/activity/report";
 import { translate, type TFunction } from "@/lib/i18n";
 
-import { agentHours, browserZone, clockText, dateTimeText, hoursText, nothingRead, orMore } from "./format";
+import { agentHours, browserZone, clockText, columnHours, dateTimeText, hoursText, nothingRead, orMore } from "./format";
+import { brief } from "./tokenParts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -11,16 +12,31 @@ const t: TFunction = (key, params) => translate("en", key, params);
 const tUk: TFunction = (key, params) => translate("uk", key, params);
 
 describe("agent time is an estimate and is printed as one", () => {
-  test("beside a person's hours it is printed in the same halves", () => {
-    expect(agentHours(2 * MIN, "en", t)).toBeNull();
-    expect(agentHours(33 * MIN, "en", t)).toBe("35 m");
-    expect(agentHours(58 * MIN, "en", t)).toBe("1 h");
-    expect(agentHours(3 * HOUR + 35 * MIN, "uk", tUk)).toBe("3,5 год");
-    expect(agentHours(54 * HOUR + 40 * MIN, "en", t)).toBe("55 h");
+  test("to five minutes below ten hours and to an hour above", () => {
+    expect(agentHours(2 * MIN, false, "en", t)).toBeNull();
+    expect(agentHours(33 * MIN, false, "en", t)).toBe("35 m");
+    expect(agentHours(58 * MIN, false, "en", t)).toBe("1 h");
+    expect(agentHours(75 * MIN, false, "en", t)).toBe("1\u00a0h 15\u00a0m");
+    expect(agentHours(3 * HOUR + 33 * MIN, false, "uk", tUk)).toBe("3\u00a0год 35\u00a0хв");
+    expect(agentHours(9 * HOUR + 59 * MIN, false, "en", t)).toBe("10 h");
+    expect(agentHours(54 * HOUR + 40 * MIN, false, "en", t)).toBe("55 h");
+  });
+
+  test("a lower bound never claims more than was read", () => {
+    for (const [minutes, row, column] of [[4, null, ""], [29, "25 m", ""], [58, "55 m", "0.5+"], [75, "1\u00a0h 15\u00a0m", "1+"], [599, "9\u00a0h 55\u00a0m", "9.5+"], [54 * 60 + 40, "54 h", "54+"]] as const) {
+      expect(agentHours(minutes * MIN, true, "en", t)).toBe(row);
+      expect(columnHours(minutes * MIN, true, "en")).toBe(column);
+    }
+    expect(columnHours(75 * MIN, false, "en")).toBe("1.5");
+    expect(columnHours(14 * MIN, false, "en")).toBe("");
+    /* Tokens are cut to two digits the same way. */
+    expect(brief(66_600_010, "en", true)).toBe("66M");
+    expect(brief(66_600_010, "en")).toBe("67M");
   });
 
   test("a lower bound carries its plus straight after the last digit, whatever the unit", () => {
     expect(orMore("33 h", true)).toBe("33+ h");
+    expect(orMore("1\u00a0h 15\u00a0m", true)).toBe("1\u00a0h 15+\u00a0m");
     expect(orMore("27,5 год", true)).toBe("27,5+ год");
     expect(orMore("2.1bn", true)).toBe("2.1+bn");
     expect(orMore("2,1 млрд", true)).toBe("2,1+ млрд");

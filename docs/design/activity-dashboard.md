@@ -839,11 +839,14 @@ draw the same parts:
 - **Answer** (`Answer.tsx`): a small table: your hours, the agents', the tokens
   and their price at API rates, today beside the chosen period. Its columns keep
   their places when the period changes. `33+ h` is a lower bound, the plus
-  straight after the last digit, and `?` is not known. A project's line and the
+  straight after the last digit, and `?` is not known. Agents' time is an
+  estimate to five minutes below ten hours and to an hour above; a lower bound of
+  time or tokens is rounded down, so it never claims more than was read. A project's line and the
   page it opens print the same three figures by the same rule (`view.ts`,
   `tokenFigures.ts`): with every token counted a project without any reads `0`,
   and while older transcripts are still being counted, or where the period starts
-  before counting does, it reads `?`. A model with no published price makes the
+  before counting does, it reads `?`. So does a project that the server's list of
+  500 left out while the rest of the list holds tokens. A model with no published price makes the
   price a lower bound.
 - **What was not read** stands under the table, a short sentence each: the days
   no computer was read for, said once; a computer with the days it alone missed;
@@ -868,7 +871,8 @@ draw the same parts:
   highest column. The date of today is the strong one. A band with nothing to
   draw is left out. A stretch that was
   not read is hatched with its name in it, or a `?` where the name does not fit.
-  One day is a 24-hour clock with a lane per measure. The chart holds nothing to
+  One day is a clock with a lane per measure, whose hours stand where they
+  were, on a day of 23 or 25 hours too. The chart holds nothing to
   press or hover; a screen reader gets it as a table.
 - **Projects** (`ProjectsList.tsx`): a line per project with the three measures.
   A heading sorts the list, and the bar draws what it is sorted by.

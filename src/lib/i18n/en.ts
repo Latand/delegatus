@@ -8100,6 +8100,7 @@ export const en = {
   "activity.range.today": "Today",
   "activity.range.7d": "7 days",
   "activity.range.30d": "30 days",
+  "activity.dur.hm": "{h}\u00a0h {m}\u00a0m",
   "activity.dur.m": "{m} m",
   "activity.reportHours": "{hours} h reported",
   "activity.reportHoursShort": "{hours} h",

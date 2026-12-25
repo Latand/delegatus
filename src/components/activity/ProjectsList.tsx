@@ -10,7 +10,7 @@ import { QUIET, RING } from "./controls";
 import { projectName } from "./format";
 import { MARK_FILL } from "./marks";
 import { tokensFigure } from "./tokenFigures";
-import { projectFigures, type Figure, type TimeView } from "./view";
+import { notRead, projectFigures, type Figure, type TimeView } from "./view";
 
 /*
  * On what: a line per project with the person's hours, the agents' and the
@@ -24,11 +24,16 @@ const FILLS: Record<Measure, string> = { you: MARK_FILL.you, agents: MARK_FILL.s
 
 interface Line { key: string; name: string; values: Record<Measure, number>; figures: Record<Measure, Figure> }
 
+const REST = "other";
+
 /** The projects of both answers, by key: some spend tokens in a period without counted time. */
 function projectLines(view: TimeView, tokens: ActivityTokensResponse | null, missing: Figure): Line[] {
   const { data, names, listUnread, locale, t } = view;
   const spent = new Map(tokens?.list.map((row) => [row.key, tokenTotal(row.counts)]));
-  const tokensOf = (key: string) => tokens ? tokensFigure(spent.get(key) ?? 0, tokens, locale, t) : missing;
+  /* `other` is what is left past the server's five hundred projects: while it
+     holds any tokens, a project that is not listed may be one of them. */
+  const folded = (spent.get(REST) ?? 0) > 0;
+  const tokensOf = (key: string) => !tokens ? missing : folded && !spent.has(key) ? notRead(t) : tokensFigure(spent.get(key) ?? 0, tokens, locale, t);
   const lines = data.projects
     .filter((row) => row.humanMs > 0 || row.wallMs > 0 || row.requests > 0 || !row.coverage.complete || spent.get(row.project ?? ""))
     .map((row): Line => ({
@@ -39,8 +44,7 @@ function projectLines(view: TimeView, tokens: ActivityTokensResponse | null, mis
     }));
   const known = new Set(lines.map((line) => line.key));
   for (const row of tokens?.list ?? []) {
-    /* `other` is what is left past the server's five hundred projects. */
-    if (known.has(row.key) || row.key === "other") continue;
+    if (known.has(row.key) || row.key === REST) continue;
     lines.push({ key: row.key, name: projectName(row.key || null, row.name, t), values: { you: 0, agents: 0, tokens: spent.get(row.key)! }, figures: { ...projectFigures(null, row.key || null, view), tokens: tokensOf(row.key) } });
   }
   return lines;
@@ -56,8 +60,9 @@ export function matchesProject(label: string, project: string, query: string): b
   return query.trim().toLowerCase().split(/\s+/).filter(Boolean).every((word) => haystack.includes(word));
 }
 
-/* Every line takes its columns from the list, so a figure is as wide as it needs. */
-const GRID = "grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)_repeat(3,minmax(84px,auto))_16px] gap-x-4 max-sm:grid-cols-[minmax(0,1fr)_repeat(3,auto)_12px] max-sm:gap-x-2.5";
+/* Every line takes its columns from the list, so a figure is as wide as it needs.
+   On the narrowest phones the name keeps its room and the agents' hours stand over their minutes. */
+const GRID = "grid grid-cols-[minmax(0,5fr)_minmax(0,4fr)_repeat(3,minmax(84px,auto))_16px] gap-x-4 max-sm:grid-cols-[minmax(68px,1fr)_repeat(3,auto)_12px] max-sm:gap-x-2.5";
 const LINE = "col-span-full grid grid-cols-subgrid items-center";
 
 export function ProjectsList({ view, tokens, missing, onSelect }: {
@@ -111,7 +116,7 @@ export function ProjectsList({ view, tokens, missing, onSelect }: {
                 <span className="max-sm:hidden" aria-hidden><span className="block h-1.5 rounded-[2px]" style={{ width: `${line.values[sort] > 0 ? Math.max(0.6, line.values[sort] / most * 100) : 0}%`, background: FILLS[sort] }} /></span>
                 {MEASURES.map((measure) => {
                   const { text } = line.figures[measure];
-                  return <span key={measure} className={`justify-self-end whitespace-nowrap text-[14px] leading-5 tabular-nums ${text === "0" ? "text-secondary" : sort === measure ? "font-semibold text-primary" : "text-primary"}`}>{text}</span>;
+                  return <span key={measure} className={`justify-self-end text-right text-[14px] leading-5 tabular-nums ${measure === "agents" ? "sm:whitespace-nowrap" : "whitespace-nowrap"} ${text === "0" ? "text-secondary" : sort === measure ? "font-semibold text-primary" : "text-primary"}`}>{text}</span>;
                 })}
                 {line.key ? <ChevronRight className="h-4 w-4 justify-self-end text-muted max-sm:-mr-1" aria-hidden /> : <span />}
               </Press>

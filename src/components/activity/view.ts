@@ -45,7 +45,7 @@ export function hoursFigure(hours: number, { unread, lower }: { unread: boolean;
 
 export function agentsFigure(ms: number, lower: boolean, { indexed, locale, t }: Pick<TimeView, "indexed" | "locale" | "t">): Figure {
   if (!indexed) return { text: "…", spoken: t("activity.fig.indexing") };
-  const text = agentHours(ms, locale, t);
+  const text = agentHours(ms, lower, locale, t);
   if (text === null) return lower ? notRead(t) : ZERO;
   return figure(text, lower, t);
 }

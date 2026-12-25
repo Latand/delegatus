@@ -2,14 +2,14 @@
 
 import type { ReactNode } from "react";
 
-import type { DayActivity, Interval } from "@/lib/activity/method";
+import { zonedHour, type DayActivity, type Interval } from "@/lib/activity/method";
 import { weekOfDay } from "@/lib/activity/range";
 import type { ActivityTokensResponse } from "@/lib/activity/tokenReport";
 import { tokenTotal } from "@/lib/activity/tokenUsage";
 import type { Locale } from "@/lib/i18n";
 
 import { Columns, type ChartColumn, type TokenBar } from "./Columns";
-import { dayLong, dayMonth, dayShort, hoursNumber, hoursText, monthShort, orMore, scopeHosts } from "./format";
+import { columnHours, dayLong, dayMonth, dayShort, hoursNumber, hoursText, monthShort, orMore, scopeHosts } from "./format";
 import { MARK_FILL, markStyle } from "./marks";
 import { brief, exact } from "./tokenParts";
 import { dayMissing, daysAgents, daysHours, runningDay, type TimeView } from "./view";
@@ -56,7 +56,7 @@ export function tokenBars(series: ActivityTokensResponse["series"], { grain, gro
     const own = placed.filter((row) => row.column === column).map((row) => row.entry);
     const value = own.reduce((sum, entry) => sum + sumOf(entry), 0);
     const missed = own.some((entry) => !entry.counted);
-    return { from: column, to: column + 1, value, text: value ? orMore(brief(value, locale), missed) : missed ? "?" : "", unread: missed && value === 0 };
+    return { from: column, to: column + 1, value, text: value ? orMore(brief(value, locale, missed), missed) : missed ? "?" : "", unread: missed && value === 0 };
   });
 }
 
@@ -71,7 +71,7 @@ export function TimeChart({ view, tokens }: { view: TimeView; tokens: ActivityTo
   const columns: ChartColumn[] = groups.map((days) => {
     const first = days[0]!;
     const hours = days.reduce((sum, day) => sum + day.humanHours, 0);
-    const wall = days.reduce((sum, day) => sum + day.wallMs, 0) / HOUR;
+    const wall = days.reduce((sum, day) => sum + day.wallMs, 0);
     const missed = days.some((day) => !day.coverage.complete || dayMissing(day));
     const nothingRead = unread || (missed && hours === 0);
     return {
@@ -81,7 +81,7 @@ export function TimeChart({ view, tokens }: { view: TimeView; tokens: ActivityTo
       now: running !== null && days.includes(running),
       bars: [
         { value: unread ? 0 : hours, text: nothingRead ? "?" : hours ? orMore(hoursNumber(hours, locale), missed) : "" },
-        { value: wall, text: wall >= 0.25 ? orMore(hoursNumber(wall >= 10 ? Math.round(wall) : Math.round(wall * 2) / 2, locale), days.some((day) => !day.agentCoverage.complete)) : "" },
+        { value: wall / HOUR, text: columnHours(wall, days.some((day) => !day.agentCoverage.complete), locale) },
       ],
       unread: nothingRead,
     };
@@ -140,7 +140,7 @@ function DayClock({ day, view, tokens }: { day: DayActivity; view: TimeView; tok
       {lane("supervised", cut(hosts.flatMap((host) => host.agentsUnread ?? [])), stretches("supervised", day.agent))}
       {most > 0 ? lane("tokens", hours.filter((entry) => !entry.counted), hours.map((entry) => <span key={entry.start} className="absolute bottom-0 border-r-2 border-transparent bg-clip-padding" style={{ ...place(entry), height: `${(sumOf(entry) / most) * 100}%`, backgroundColor: MARK_FILL.tokens }} />)) : null}
       <div className="relative h-4 text-ui tabular-nums text-secondary">
-        {[0, 6, 12, 18, 24].map((tick) => <span key={tick} className="absolute top-0" style={{ left: `${(tick / 24) * 100}%`, transform: tick === 0 ? "none" : tick === 24 ? "translateX(-100%)" : "translateX(-50%)" }}>{String(tick).padStart(2, "0")}</span>)}
+        {[0, 6, 12, 18, 24].map((tick) => <span key={tick} className="absolute top-0" data-activity-hour={tick} style={{ left: `${((zonedHour(day.date, tick, data.params.tz) - day.start) / span) * 100}%`, transform: tick === 0 ? "none" : tick === 24 ? "translateX(-100%)" : "translateX(-50%)" }}>{String(tick).padStart(2, "0")}</span>)}
       </div>
       {now > day.start && now < day.end ? <span className="absolute -top-1 bottom-5 w-0.5 rounded-full bg-primary" style={{ left: `${((now - day.start) / span) * 100}%` }} /> : null}
     </div>

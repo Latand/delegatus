@@ -26,7 +26,7 @@ function uncounted(answer: ActivityTokensResponse): { from: number | null } | nu
 export function tokensFigure(total: number, answer: ActivityTokensResponse, locale: Locale, t: TFunction): Figure {
   const lower = uncounted(answer) !== null;
   if (total === 0) return lower ? notRead(t) : { text: "0", spoken: "0" };
-  return figure(brief(total, locale), lower, t, exact(total, locale));
+  return figure(brief(total, locale, lower), lower, t, exact(total, locale));
 }
 
 /** The period's tokens and their price. A model with no published price makes
@@ -59,7 +59,8 @@ export function codexElsewhere(answer: ActivityTokensResponse & { codexOutside?:
   const accounts = answer.codexOutside?.accounts ?? [];
   const tokens = accounts.reduce((sum, { days }) => sum + (days ?? []).reduce((all, day) => all + day.tokens, 0), 0);
   if (!tokens) return null;
-  return t("activityPage.codexElsewhere", { tokens: figure(brief(tokens, locale), accounts.some(({ days }) => !days), t).text });
+  const lower = accounts.some(({ days }) => !days);
+  return t("activityPage.codexElsewhere", { tokens: figure(brief(tokens, locale, lower), lower, t).text });
 }
 
 /** The one sentence in place of a page with no hours and no tokens on it.

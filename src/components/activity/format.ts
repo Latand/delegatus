@@ -6,9 +6,9 @@ import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
 import type { Locale, TFunction } from "@/lib/i18n";
 
 /*
- * Number and date formats of the Activity page: hours in halves for people and
- * agents alike, dates in the product's language, and the names of projects and
- * computers.
+ * Number and date formats of the Activity page: a person's hours in halves,
+ * agents' time as an estimate, dates in the product's language, and the names of
+ * projects and computers.
  */
 
 const MINUTE = 60_000;
@@ -27,19 +27,30 @@ export function hoursText(hours: number, locale: Locale, t: TFunction): string {
   return t("activity.reportHoursShort", { hours: hoursNumber(hours, locale) });
 }
 
-/** Agent time in a figure or a row, in the same halves a person's hours are
-    printed in: `55 h`, `3.5 h`, `35 m` under an hour, null for none. It is an
-    estimate and is never printed to the minute. */
-export function agentHours(ms: number, locale: Locale, t: TFunction): string | null {
-  const minutes = ms / MINUTE;
-  if (minutes < 2.5) return null;
-  if (minutes < 57.5) return t("activity.dur.m", { m: Math.round(minutes / 5) * 5 });
-  const hours = minutes / 60;
-  return hoursText(hours >= 10 ? Math.round(hours) : Math.round(hours * 2) / 2, locale, t);
+/** Agent time in a figure or a row: whole hours from ten, five-minute steps
+    below, null for none: `55 h`, `3 h 35 m`, `35 m`. It is an estimate and is
+    never printed to the minute. A lower bound is rounded down, so it never
+    claims more than was read. */
+export function agentHours(ms: number, lower: boolean, locale: Locale, t: TFunction): string | null {
+  const step = ms < 600 * MINUTE ? 5 : 60;
+  const minutes = (lower ? Math.floor : Math.round)(ms / MINUTE / step) * step;
+  if (minutes === 0) return null;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) return t("activity.dur.m", { m });
+  return m ? t("activity.dur.hm", { h, m }) : hoursText(h, locale, t);
+}
+
+/** The same over a column, which has room for one number: halves below ten
+    hours, empty for none. */
+export function columnHours(ms: number, lower: boolean, locale: Locale): string {
+  const step = ms < 600 * MINUTE ? 0.5 : 1;
+  const hours = (lower ? Math.floor : Math.round)(ms / MINUTE / 60 / step) * step;
+  return hours ? orMore(hoursNumber(hours, locale), lower) : "";
 }
 
 /** A figure that misses a source is at least itself, and the plus follows the
-    last digit whatever the unit: `33+ h`, `2.1+bn`. Only for a text with one number. */
+    last digit whatever the unit: `33+ h`, `1 h 15+ m`, `2.1+bn`. */
 export function orMore(text: string, lower: boolean): string {
   return lower ? text.replace(/\d(?=\D*$)/, "$&+") : text;
 }

@@ -962,7 +962,8 @@ export async function openFixture(
   const page = await context.newPage();
   if (now) await page.clock.setFixedTime(now);
   if (frozenAt) {
-    await page.clock.install({ time: frozenAt });
+    /* The clock runs between the two calls: started at the very instant, a slow machine is past it by the second. */
+    await page.clock.install({ time: new Date(frozenAt.getTime() - 60_000) });
     await page.clock.pauseAt(frozenAt);
   }
   const pageErrors: string[] = [];

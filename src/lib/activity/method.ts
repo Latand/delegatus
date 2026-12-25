@@ -318,11 +318,17 @@ function offsetMs(t: number, tz: string): number {
   return Date.UTC(w.y, w.m - 1, w.d, w.h, w.mi, w.s) - whole;
 }
 
-/** The instant a wall-clock date begins in the zone. */
-function zonedMidnight(y: number, m: number, d: number, tz: string): number {
-  const guess = Date.UTC(y, m - 1, d);
+/** The instant the zone's clock shows an hour of a date: 0 is its midnight, 24 the next one. */
+function zonedInstant(y: number, m: number, d: number, hour: number, tz: string): number {
+  const guess = Date.UTC(y, m - 1, d, hour);
   const first = guess - offsetMs(guess, tz);
   return guess - offsetMs(first, tz);
+}
+
+/** The same of a `YYYY-MM-DD` date. On the day the clocks change, noon is not twelve hours after midnight. */
+export function zonedHour(date: string, hour: number, tz: string): number {
+  const [y, m, d] = date.split("-").map(Number);
+  return zonedInstant(y!, m!, d!, hour, tz);
 }
 
 export interface ZonedDay extends Interval {
@@ -345,7 +351,7 @@ function shiftedUTC(date: Date, part: "y" | "m" | "d"): number {
 
 function zonedDayAt(y: number, m: number, d: number, tz: string): ZonedDay {
   const next = shiftDate(y, m, d, 1);
-  return { date: dateKey(y, m, d), start: zonedMidnight(y, m, d, tz), end: zonedMidnight(next.y, next.m, next.d, tz) };
+  return { date: dateKey(y, m, d), start: zonedInstant(y, m, d, 0, tz), end: zonedInstant(next.y, next.m, next.d, 0, tz) };
 }
 
 /** The wall-clock day a `YYYY-MM-DD` date names in the zone, or null. */

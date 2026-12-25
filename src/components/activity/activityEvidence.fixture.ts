@@ -98,6 +98,8 @@ function generated(weekday: number, seed: number): Plan {
 }
 
 const INPUT_DAYS = 160;
+/** The Sunday of 25 hours, a working one. */
+const CLOCKS_CHANGE = "2026-10-25";
 
 function history(now: number) {
   const days = zonedDays(now, 366, EVIDENCE_TZ);
@@ -113,7 +115,7 @@ function history(now: number) {
         : index === today - 1 ? WEEK.lower
           : index >= today - 6 && weekday(index) === 6 ? WEEK.saturday
             : index >= today - 6 && weekday(index) === 0 ? WEEK.sunday
-              : index === heavy ? WEEK.heavy
+              : index === heavy || day.date === CLOCKS_CHANGE ? WEEK.heavy
                 : index >= today - 6 ? WEEK.normal
                   : generated(weekday(index), index * 7919);
     const say = (at: number, project: string, host: string, author: string, surface: Surface) => {

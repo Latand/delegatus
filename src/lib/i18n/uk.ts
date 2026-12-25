@@ -8020,6 +8020,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "activity.range.today": "Сьогодні",
   "activity.range.7d": "7 днів",
   "activity.range.30d": "30 днів",
+  "activity.dur.hm": "{h}\u00a0год {m}\u00a0хв",
   "activity.dur.m": "{m} хв",
   "activity.reportHours": "{hours} год у звіті",
   "activity.reportHoursShort": "{hours} год",
