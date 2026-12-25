@@ -13,6 +13,11 @@ import { translate } from "@/lib/i18n";
 
 const dom = installOnboardingDom();
 installActEnv();
+/* Closing the accounts flyout returns focus to its line on the next frame. */
+let nextFrame: FrameRequestCallback[] = [];
+Object.assign(globalThis, {
+  requestAnimationFrame: (run: FrameRequestCallback) => nextFrame.push(run),
+});
 dom.setRoute((url) => {
   if (url === "/api/accounts") return jsonResponse({ codex: { active: "primary", accounts: [] } });
   if (url.startsWith("/api/telegram/bot")) return jsonResponse({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });
@@ -42,6 +47,7 @@ let root: Root | null = null;
 let cardPresses: string[] = [];
 
 async function mount(node: ReactNode) {
+  nextFrame = [];
   asks = [];
   cardPresses = [];
   current = parts.createPart(() => new Promise((resolve, reject) => { asks.push({ arrive: () => resolve(() => <div data-real-window="" />), fail: reject }); }));
@@ -113,6 +119,9 @@ for (const { name, label, page, open, close } of WINDOWS) {
     await open();
     await press(`[role=dialog] button[aria-label="${close}"]`);
     expect(frame()).toBeNull();
+    await settle(() => nextFrame.splice(0).forEach((run) => run(0)));
+    const account = document.querySelector("[data-account-open]");
+    if (account) expect(document.activeElement).toBe(account);
     await settle(() => asks[0]!.arrive());
     expect(document.querySelector("[data-real-window]")).toBeNull();
   });
