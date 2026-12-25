@@ -340,10 +340,11 @@ async function press(key: string): Promise<void> {
 }
 /** The funnel beside the island's chip: the Overview's, since a project's bar holds it in its filter menu. */
 const filterControl = (host: HTMLElement) => host.querySelector("[data-attention-filter]");
-/** The rail's needs-you count for a project, 0 when its row shows none. */
-const railNeeds = (host: HTMLElement, project: string) => Number(
-  host.querySelector(`[data-rail-project="${project}"] [data-rail-needs]`)?.textContent ?? "0",
-);
+/** The forms a project's sidebar row says wait for the operator, 0 when it says none. */
+const railNeeds = (host: HTMLElement, project: string) => {
+  const said = host.querySelector(`[data-rail-project="${project}"]`)!.getAttribute("aria-label")!;
+  return [1, 2, 3, 4, 5, 6, 7, 8, 9].find((count) => said.split(", ").some((part) => part.startsWith(en("nav.formsWait", { count })))) ?? 0;
+};
 /** Press «Needs you» in the header: the Legatus screen, its column on «Needs you». */
 async function openNeedsYou(host: HTMLElement): Promise<void> {
   await click(host.querySelector("[data-attention-count]"));
@@ -352,7 +353,7 @@ async function openNeedsYou(host: HTMLElement): Promise<void> {
 /** The Legatus column's tab count, 0 when the tab shows none. */
 const tabCount = (root: Pick<ParentNode, "querySelector">) => Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.textContent ?? "0");
 /** The rail's Legatus row count. */
-const railLegatus = (host: HTMLElement) => Number(host.querySelector("[data-rail-legatus] [data-rail-needs]")?.textContent ?? "0");
+const railLegatus = (host: HTMLElement) => Number(host.querySelector("[data-rail-legatus] [data-rail-count]")?.textContent ?? "0");
 const waitRow = (root: ParentNode, kind: string) => root.querySelector(`[data-legatus-wait="${kind}"]`) as HTMLElement | null;
 const card = (host: HTMLElement, id: string) => host.querySelector(`.card[data-id="${id}"]`) as HTMLElement | null;
 /** Whether keyboard focus sits on the card: where «Next ›» and N land. */

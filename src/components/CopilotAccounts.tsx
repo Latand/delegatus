@@ -1,22 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { hiddenAccountsOf, removalRefusalOf, type AccountRemovalRefusal as Refusal, type HiddenAccount } from "@/hooks/useEngineAccounts";
-import { consumePendingAccountPanel, onAccountPanelRequest } from "@/lib/accounts/openPanel";
 import { useLocale } from "@/lib/i18n";
-import type { EngineLimits } from "@/lib/types";
 
 import { AccountRemovalRefusal } from "./AccountRemovalRefusal";
-import { Z } from "./layers";
 import { TransferAccountsChecklist, useImportedAccounts } from "./TransferAccountsChecklist";
 import { HiddenAccountOffer } from "./AccountRemovalSummary";
-import { engineTintOf } from "./utils";
-import { barColor, LimitWindowLine, quotaAsOfHint } from "./LimitRow";
-import { LINE_EDGE, ReserveBar, type SidebarFooterDensity } from "./railFooterDensity";
-import { windowLabel } from "./rateLimit";
 
-/** GitHub Copilot account switcher and monthly allowance in the footer. */
+/** The GitHub Copilot account list: the sidebar opens it from an account's line, and the setup guide's Engines step shares its sign-in. */
 
 export interface CopilotAccountRow {
   id: string;
@@ -48,7 +41,7 @@ function isBody(value: unknown): value is CopilotAccountsBody {
 
 const LIVE_LOGIN_PHASES = ["starting", "awaiting_browser", "awaiting_storage_choice", "verifying", "canceling"];
 
-/** The Copilot account list and its actions, shared by the footer's switcher
+/** The Copilot account list and its actions, shared by the sidebar's switcher
     and the setup guide's Engines step (#2166): one sign-in implementation. */
 export function useCopilotAccounts({ polling, onChanged }: { polling: boolean; onChanged?: () => void }) {
   const { t } = useLocale();
@@ -71,7 +64,7 @@ export function useCopilotAccounts({ polling, onChanged }: { polling: boolean; o
     } catch { /* the row stays as it was */ }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void (async () => { await load(); })(); }, [load]);
 
   useEffect(() => {
     if (!polling || !body?.accounts.some((account) => account.login && LIVE_LOGIN_PHASES.includes(account.login.phase))) return;
@@ -311,108 +304,5 @@ export function CopilotAccountList({ accounts }: { accounts: CopilotAccounts }) 
       ))}
       {error ? <p role="alert" className="text-danger">{error}</p> : null}
     </>
-  );
-}
-
-export function CopilotFooterRow({ limits, limitsAccountId, now, onChanged, density }: {
-  density: SidebarFooterDensity;
-  limits: EngineLimits | null;
-  limitsAccountId: string | null;
-  now: number;
-  onChanged: () => void;
-}) {
-  const { t, locale } = useLocale();
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const tint = engineTintOf("copilot");
-  const accounts = useCopilotAccounts({ polling: open, onChanged });
-  const { body, load } = accounts;
-  const shown = open && !!body;
-
-  /* Bounded as the Claude and Codex account flyouts are: anchored by its
-     bottom beside this row, so its height is the room above it, and anything
-     past that scrolls inside the list. */
-  const [maxHeight, setMaxHeight] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    if (!shown) return;
-    const fit = () => {
-      const node = panelRef.current;
-      if (!node) return;
-      setMaxHeight(Math.max(160, Math.floor(node.getBoundingClientRect().bottom - 8)));
-    };
-    fit();
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [shown]);
-
-  /* A launch preflight on a signed-out Copilot account (#2170) opens this
-     row's switcher, where the account's Sign in is. */
-  useEffect(() => {
-    if (consumePendingAccountPanel("copilot")) setOpen(true);
-    return onAccountPanelRequest((request) => {
-      if (request.engine !== "copilot") return;
-      setOpen(true);
-      void load();
-    });
-  }, [load]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (event: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    window.addEventListener("pointerdown", onDown);
-    return () => window.removeEventListener("pointerdown", onDown);
-  }, [open]);
-
-  if (!body || (!body.cli.present && body.accounts.length === 0)) return null;
-  const active = body.accounts.find((account) => account.active) ?? null;
-
-  const weekly = active?.id === limitsAccountId ? limits?.weekly ?? null : null;
-  const left = weekly ? Math.max(0, Math.min(100, 100 - weekly.usedPercent)) : null;
-  const color = left === null ? tint.color : barColor(left, tint.color);
-  const summary = ["Copilot", active ? active.label : t("copilot.accounts.none"), left === null ? null : `${windowLabel(t, "weekly", weekly?.windowMinutes)} ${t("limits.left")} ${Math.round(left)}%`].filter(Boolean).join(" · ");
-  return (
-    <div ref={containerRef} className="relative" data-engine-limits="copilot">
-      <button type="button" data-meter-line="" aria-expanded={open} aria-label={t("copilot.accounts.rowAria")} title={summary} onClick={() => setOpen((value) => !value)} className={`flex h-[26px] w-full items-center gap-1.5 ${LINE_EDGE} text-left hover:bg-canvas focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40`}>
-        {/* Built as the Claude and Codex lines are: the account in words, a mark in a 12 px box after it,
-            what is left, its bar. Copilot has no mark of its own, so its tint dot stands in the box. */}
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span data-meter-name="" className="min-w-0 truncate text-[11.5px] font-semibold text-primary">{active ? active.label : "Copilot"}</span>
-          <span role="img" aria-label="Copilot" title="Copilot" className="grid h-3 w-3 shrink-0 place-items-center"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: tint.color }} /></span>
-        </span>
-        {active ? null : <span className="shrink-0 text-[10px] text-muted">{t("copilot.accounts.none")}</span>}
-        {left === null ? null : <span data-meter-value="" className="shrink-0 text-[11px] tabular-nums text-muted">{t("limits.left")} <span className="font-bold text-primary">{Math.round(left)}%</span></span>}
-        {left === null ? null : <ReserveBar percent={left} color={color} />}
-      </button>
-      {density === "detail" && weekly ? (
-        <div data-limits-windows="" className={`${LINE_EDGE} pb-1`}>
-          <LimitWindowLine
-            label={windowLabel(t, "weekly", weekly.windowMinutes)}
-            window={weekly}
-            engineColor={tint.color}
-            now={now}
-            staleHint={weekly.observedAt != null && now - weekly.observedAt > 300 ? quotaAsOfHint(weekly.observedAt, locale) : null}
-          />
-        </div>
-      ) : null}
-      {open ? (
-        /* A flyout beside the rail, as the Claude and Codex account lists open:
-           inline under this row it grew down past the lower edge of a short
-           window, where nothing scrolls. */
-        <div
-          ref={panelRef}
-          role="dialog"
-          aria-label={t("copilot.accounts.title")}
-          data-copilot-panel=""
-          style={maxHeight === null ? undefined : { maxHeight }}
-          onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}
-          className={`absolute bottom-1 left-full ml-2 ${Z.modal} flex w-[min(360px,calc(100vw-264px))] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[14px] border border-border bg-card px-3.5 py-2.5 text-[11.5px] shadow-2 [&>*]:shrink-0`}
-        >
-          <CopilotAccountList accounts={accounts} />
-        </div>
-      ) : null}
-    </div>
   );
 }
