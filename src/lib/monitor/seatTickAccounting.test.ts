@@ -735,10 +735,14 @@ test("a pass writes many polls in one commit and leaves the rows separate commit
     const observer = new SeatTickAccounting(passed.filename, "project");
     passed.accounting.openPass();
     for (const f of [passed, single]) {
-      for (const id of f.keys) pollOnce(f.accounting, id, "turn-one");
+      const targets = (limit: number) => f.accounting.page("poll", limit).map(row => row.kind === "poll" && row.target);
+      for (const id of f.keys.slice(0, 3)) pollOnce(f.accounting, id, "turn-one");
+      // The three moved tickets leave room for the ones stored behind them.
+      expect(targets(4)).toEqual(f.keys.slice(3, 7));
+      for (const id of f.keys.slice(3)) pollOnce(f.accounting, id, "turn-one");
       // The next reads of the same check follow its own held moves.
       expect(f.accounting.ready(100)).toHaveLength(12);
-      expect(f.accounting.page("poll", 4).map(row => row.kind === "poll" && row.target)).toEqual(f.keys.slice(0, 4));
+      expect(targets(4)).toEqual(f.keys.slice(0, 4));
       f.accounting.promote(f.accounting.get(f.keys[7]!) as Child);
       expect(f.accounting.pollPage(1)).toHaveLength(1);
       expect((f.accounting.page("poll", 1)[0] as { target: string }).target).toBe(f.keys[7]!);

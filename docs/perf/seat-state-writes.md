@@ -65,8 +65,9 @@ channel passes. Both sides recorded the same 76 outcomes.
 
 The machine was shared, so the times are noisy: the first pair shows no gain.
 The commit counts do not vary. A second job with a smaller database (1.7 GB)
-split the time by call: recording one poll fell from 4.83 ms to 0.21 ms, and
-the one commit that replaces them took 21 ms. What remains is mostly the wake
+split the time by call, twice on each side. The time per check went from 96 and
+92 ms to 73 and 78 ms. Recording one poll fell from 4.8 ms to 0.2 ms, and the
+one commit that replaces them took 21 ms. What remains is mostly the wake
 writes and reads of the large project row, which this change does not touch.
 
 At the production rates above these figures give the following. This is
