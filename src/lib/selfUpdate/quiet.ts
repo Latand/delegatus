@@ -7,6 +7,7 @@ import type { OwnerReference, OwnerRole } from "@/lib/lifecycle/owners";
 import type { RuntimeSession } from "@/lib/runtime/contracts";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
+import { registryReceiptAdmissions, registryRowKeys } from "@/lib/agent/sqliteRegistryStore";
 import { admittedRecords } from "../../../bin/self-update-supervisor.mjs";
 import { pipelineRegistryHealth } from "@/lib/pipelines/store";
 import type { RegistryRecordIssue } from "@/lib/state/registryRecords";
@@ -577,16 +578,12 @@ export async function probeQuiet(snapshot: Snapshot, ports: QuietPorts, now: num
  * and only reads it: nothing here writes into the view it is given.
  */
 export function registryAdmissionEvidence(registry: RegistryFile): [records: NonNullable<ReturnType<typeof admittedRecords>>, receiptOwners: unknown[][]] {
-  const records = admittedRecords(registry);
+  // Object.keys on a merged collection installs a descriptor per receipt.
+  // Use the view's own key list for the supervisor's sorted launch set.
+  const records = admittedRecords({ entries: registry.entries });
   if (!records) throw new Error("Runtime admission evidence is unavailable");
-  const receiptOwners = Object.keys(registry.receipts).map(key => {
-    const receipt = registry.receipts[key]!;
-    return [
-      receipt.launchId, receipt.conversationId, receipt.state, receipt.artifactPath,
-      receipt.admissionOwner, receipt.verifiedHost?.agent, receipt.pane?.panePid,
-      receipt.hostSetup,
-    ];
-  }).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+  records[1] = [...registryRowKeys(registry.receipts)].sort();
+  const receiptOwners = registryReceiptAdmissions(registry).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
   return [records, receiptOwners];
 }
 

@@ -1084,7 +1084,7 @@ test("startup terminal selection reads current uncertain and failed deliveries w
         sqliteMode: "sqlite", onSqliteRowPayloadRead: (_collection, count) => { payloads += count; },
       });
       const peer = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry });
-      const select = () => typeof registry.terminalDeliveryCandidates === "function" ? registry.terminalDeliveryCandidates()
+      const select = () => typeof registry.terminalDeliveryCandidates === "function" ? [...registry.terminalDeliveryCandidates()].flat()
         : Object.values(registry.readOnlySnapshot().heldDeliveries).filter(row => row.state === "failed" || row.state === "delivery-uncertain");
       try {
         payloads = 0;

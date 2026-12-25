@@ -582,8 +582,14 @@ async function reconcileTerminalDeliveries(
   assertActive();
   const fallback = typeof registry.terminalDeliveryCandidates === "function" ? undefined
     : await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000));
-  const unsettledDeliveries = fallback ? registryRowsMatching(fallback, "heldDeliveries", "state", ["delivery-uncertain", "failed"])
-    : registry.terminalDeliveryCandidates();
+  function* fallbackPages(file: RegistryFile) {
+    const rows = registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"]);
+    for (let i = 0; i < rows.length; i += TERMINAL_RECONCILIATION_PAGE_SIZE) {
+      yield rows.slice(i, i + TERMINAL_RECONCILIATION_PAGE_SIZE);
+    }
+  }
+  const pages = fallback ? fallbackPages(fallback)
+    : registry.terminalDeliveryCandidates({ pageSize: TERMINAL_RECONCILIATION_PAGE_SIZE });
   assertActive();
   if (!isCurrent()) return;
   const pendingOutcomes: Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number][] = [];
@@ -602,8 +608,9 @@ async function reconcileTerminalDeliveries(
        stands in for it until then (#1612). */
     await acknowledgeTerminalProjection(client, acknowledgements);
   };
-  for (let offset = 0; offset < unsettledDeliveries.length && isCurrent(); offset += TERMINAL_RECONCILIATION_PAGE_SIZE) {
-    const page = unsettledDeliveries.slice(offset, offset + TERMINAL_RECONCILIATION_PAGE_SIZE);
+  for (const page of pages) {
+    assertActive();
+    if (!isCurrent()) return;
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       try {
         const snapshot = typeof registry.deliverySnapshotForOperation === "function"

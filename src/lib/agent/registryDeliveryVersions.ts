@@ -28,7 +28,7 @@ export function installDeliveryVersions(db: Database): void {
         INSERT INTO registry_delivery_before(collection,row_key,seq,value_json)
           SELECT collection,row_key,1+COALESCE((SELECT seq FROM sqlite_sequence WHERE name='registry_changes'),0),value_json
           FROM registry_rows WHERE collection=${row}.collection AND row_key=${row}.row_key
-            AND CASE collection WHEN 'deliveryOperationOwners' THEN json_extract(value_json,'$.terminalState') IN ('delivered','failed')
+            AND CASE collection WHEN 'deliveryOperationOwners' THEN 1
               WHEN 'heldDeliveries' THEN json_extract(value_json,'$.state') IN ('delivered','failed','cancelled','superseded')
               ELSE json_extract(value_json,'$.state') IN ('completed','failed','conflicted') END
           ON CONFLICT DO NOTHING;
@@ -49,11 +49,43 @@ export const deliveryVersionSql = `SELECT COALESCE(
   WHERE COALESCE((SELECT MIN(seq) FROM registry_changes),0)<=?3+1
     AND COALESCE((SELECT MAX(seq) FROM registry_changes),0)>=?3`;
 
+// Read flags with -> so that booleans inside and outside objects survive
+// SQLite's JSON projection. Never include the request, error or launch plan.
+function receiptFields(fields: string[]): string {
+  return fields.map(field => `'${field}',value_json->'$.${field}'`).join(",");
+}
+
+export const receiptAdmissionSql = `json_object(${receiptFields([
+  "launchId", "conversationId", "state", "artifactPath", "admissionOwner", "verifiedHost", "pane", "hostSetup", "purpose",
+])})`;
+
+export const receiptGrantSql = `json_object(${receiptFields([
+  "launchId", "conversationId", "agentRole", "delegationDepth", "parentConversationId", "telegramSeatGrant",
+  "key", "artifactPath", "cwd",
+])},'launchProfile',json_object('mcpServers',value_json->'$.launchProfile.mcpServers'))`;
+
+// A matching reservation takes precedence even if it reopened. Older owners
+// sometimes carried only the settled reservation inside their own record.
+const settledOwner = `coalesce((
+    SELECT coalesce(json_extract(d.value_json,'$.state') IN ('delivered','failed'),0)
+    FROM registry_rows d WHERE d.collection='heldDeliveries' AND d.row_key=json_extract(r.value_json,'$.deliveryId')
+      AND CASE WHEN coalesce(json_extract(d.value_json,'$.command.operationId'),'') IN ('',0)
+        THEN json_extract(d.value_json,'$.id') ELSE json_extract(d.value_json,'$.command.operationId') END=r.row_key
+      AND json_extract(d.value_json,'$.requestDigest')=json_extract(r.value_json,'$.requestDigest')
+  ),(
+    json_extract(r.value_json,'$.terminalState') IN ('delivered','failed')
+    OR (json_extract(r.value_json,'$.settledDelivery.id')=json_extract(r.value_json,'$.deliveryId')
+      AND CASE WHEN coalesce(json_extract(r.value_json,'$.settledDelivery.command.operationId'),'') IN ('',0)
+        THEN json_extract(r.value_json,'$.settledDelivery.id') ELSE json_extract(r.value_json,'$.settledDelivery.command.operationId') END=r.row_key
+      AND json_extract(r.value_json,'$.settledDelivery.requestDigest')=json_extract(r.value_json,'$.requestDigest')
+      AND json_extract(r.value_json,'$.settledDelivery.state') IN ('delivered','failed'))
+  ))`;
+
 /** Read the narrow dependencies of a settled row, leaving the payload in
  * SQLite. Repair and liveness have their own indexed selections. */
 export function deliveryHeaderSql(collection: DeliveryCollection, keyed: boolean): string {
   const predicate = collection === "deliveryOperationOwners"
-    ? "json_extract(value_json,'$.terminalState') IN ('delivered','failed')"
+    ? settledOwner
     : collection === "heldDeliveries"
       ? "json_extract(value_json,'$.state') IN ('delivered','failed','cancelled','superseded')"
       : "json_extract(value_json,'$.state') IN ('completed','failed','conflicted')";
@@ -70,7 +102,8 @@ export function deliveryHeaderSql(collection: DeliveryCollection, keyed: boolean
   return `SELECT r.row_key,r.row_order,c.archive_id,
     CASE WHEN c.archive_id IS NULL AND NOT coalesce((${predicate}),0) THEN value_json END AS value_json,
     CASE WHEN c.archive_id IS NULL THEN ${operation} END AS operation_id,
-    CASE WHEN c.archive_id IS NULL THEN ${claims} END AS servers
+    CASE WHEN c.archive_id IS NULL THEN ${claims} END AS servers,
+    CASE WHEN c.archive_id IS NULL THEN ${collection === "receipts" ? receiptAdmissionSql : "NULL"} END AS admission
     FROM registry_rows r LEFT JOIN registry_cold c ON c.collection=r.collection AND c.row_key=r.row_key
     WHERE r.collection='${collection}' ${keyed ? "AND r.row_key=?" : "ORDER BY r.row_order"}`;
 }

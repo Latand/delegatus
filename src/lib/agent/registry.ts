@@ -4053,6 +4053,13 @@ function normalizeHeldDelivery(value: HeldDelivery): HeldDelivery {
   };
 }
 
+function deliveriesForOperation(file: RegistryFile, operationId: string): HeldDelivery[] {
+  const named = registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId);
+  const legacy = file.heldDeliveries[operationId];
+  if (legacy?.command.operationId === operationId && !named.some(row => row.id === legacy.id)) named.push(legacy);
+  return named;
+}
+
 function terminalDeliveryState(
   delivery: HeldDelivery | null | undefined,
 ): Extract<HeldDelivery["state"], "delivered" | "failed"> | null {
@@ -4378,9 +4385,9 @@ function inspectDeliveryReservation(
   commandInput: HeldDeliveryCommandInput,
 ): DeliveryReservationInspection {
   const canonicalId = resolveConversationAlias(file, conversationId);
-  let existing = clientMessageId ? conversationRows(file, "heldDeliveries", canonicalId).find((item) =>
-    resolveConversationAlias(file, item.conversationId) === canonicalId
-    && item.clientMessageId === clientMessageId) : undefined;
+  let existing = clientMessageId ? deliveryRegistryEntriesForKey(file, "heldDeliveries", clientMessageId, [canonicalId])
+    .find(([, item]) => resolveConversationAlias(file, item.conversationId) === canonicalId
+      && item.clientMessageId === clientMessageId)?.[1] : undefined;
   const requestedCommand = canonicalHeldDeliveryCommand(commandInput, existing?.id ?? "pending-delivery");
   // An identified relay owns its receipt as that authenticated sender. Ordinary
   // historical sends retain their stamp-upgrade compatibility, but neither an
@@ -4395,8 +4402,10 @@ function inspectDeliveryReservation(
   // Reservation retention must not release an authenticated author's key.
   // Check the longer-lived owner even when a new caller has no operation ID,
   // before the runtime journal can replay another author's receipt under it.
-  if (clientMessageId && conversationRows(file, "deliveryOperationOwners", canonicalId)
-    .some(owner => owner.clientMessageId === clientMessageId && !sameRelayOwner(owner.command))) {
+  const owners = clientMessageId ? deliveryRegistryEntriesForKey(file, "deliveryOperationOwners", clientMessageId, [canonicalId])
+    .filter(([, owner]) => owner.clientMessageId === clientMessageId
+      && resolveConversationAlias(file, owner.conversationId) === canonicalId) : [];
+  if (owners.some(([, owner]) => !sameRelayOwner(owner.command))) {
     throw new DeliveryReservationConflictError();
   }
   const requestDigest = heldDeliveryRequestDigest(canonicalId, text, requestedCommand);
@@ -4420,6 +4429,23 @@ function inspectDeliveryReservation(
     existing = undefined;
   }
   let terminalOperationRetry: DeliveryOperationOwner | null = null;
+  // Reservation and journal retention can both have elapsed. A surviving
+  // original still answers an exact replay. A different payload after
+  // expiry remains a fresh admission. A retry is never the original.
+  if (!existing && !supersededFailed) {
+    for (const [operationId, owner] of owners) {
+      if (owner.retryOfOperationId || operationId === commandInput.operationId) continue;
+      const matches = requestedDigests.has(owner.requestDigest)
+        && (!owner.contentDigest || !contentDigest || owner.contentDigest === contentDigest);
+      if (owner.terminalState === "failed" && owner.terminalDisposition !== "unverified"
+        && owner.terminalReason !== CORRUPT_HELD_DELIVERY_IMAGES_ERROR) continue;
+      if (!matches && owner.terminalState === "delivered") continue;
+      if (!matches || !owner.terminalState || terminalOperationRetry || commandInput.operationId) {
+        throw new DeliveryReservationConflictError();
+      }
+      terminalOperationRetry = clone(owner);
+    }
+  }
   if (!existing && commandInput.operationId) {
     const ownedDelivery = registryRowsMatching(file, "heldDeliveries", "command.operationId", requestedCommand.operationId)[0];
     const operationOwner = file.deliveryOperationOwners[requestedCommand.operationId]
@@ -4479,8 +4505,8 @@ function terminalDeliveryReplay(
     generationId: null,
     attempts: 0,
     assignedAt: null,
-    deliveredAt: retry.terminalState === "delivered" ? retry.createdAt : null,
-    error: retry.terminalState === "failed" ? "delivery failed" : null,
+    deliveredAt: retry.terminalState === "delivered" ? retry.settledAt ?? retry.createdAt : null,
+    error: retry.terminalState === "failed" ? retry.terminalReason ?? "delivery failed" : null,
   };
 }
 
@@ -8300,7 +8326,7 @@ export class AgentRegistry {
           if (originalOwner) result.deliveryOperationOwners[owner.retryOfOperationId] = clone(originalOwner);
         }
       }
-      for (const delivery of registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
+      for (const delivery of deliveriesForOperation(file, operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
       /* Receipt-only readers need a held conversation's switch phase.
          Settlement also needs the recipient generations and host turn state,
          including a compacted attempt's old generation after succession. */
@@ -14968,11 +14994,55 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
-  /** Startup selects only unsettled outcomes; each operation is re-read
-      before its existing settlement guard runs. */
-  terminalDeliveryCandidates(): HeldDelivery[] {
-    return this.readKeyed(file => clone(registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"])),
-      { skipColdKeyInitialization: true });
+  /** A page is detached before yielding. Empty pages give the caller a
+   * chance to yield while crossing a long stretch outside the time window.
+   * Omitting the cutoff covers both windows in one pass. */
+  *terminalDeliveryCandidates(options: {
+    cutoff?: number; history?: boolean; retryOnly?: ReadonlySet<string>; pageSize?: number;
+  } = {}): Generator<HeldDelivery[]> {
+    const limit = Math.min(256, Math.max(1, options.pageSize ?? 16));
+    const selected = (at: string | null) => options.cutoff === undefined
+      || (Date.parse(at ?? "") < options.cutoff) === Boolean(options.history);
+    const include = (file: RegistryFile, delivery: HeldDelivery) => {
+      if (delivery.state === "delivery-uncertain") return !options.history;
+      if (delivery.state !== "failed") return false;
+      const owner = file.deliveryOperationOwners[delivery.command.operationId];
+      return selected(owner?.deliveryId === delivery.id && owner.terminalState === "failed" ? owner.settledAt : null);
+    };
+    const keyed = { skipColdKeyInitialization: true };
+    if (options.retryOnly) {
+      for (const id of options.retryOnly) {
+        yield this.readKeyed(file => clone(deliveriesForOperation(file, id).filter(row => include(file, row))), keyed);
+      }
+      return;
+    }
+    const store = this.sqliteStore;
+    if (!store || (this.sqliteMode !== "sqlite" && this.sqliteMode !== "read")) {
+      const file = this.readOnlySnapshot();
+      const keys = Object.keys(file.heldDeliveries);
+      for (let offset = 0; offset < keys.length; offset += limit) {
+        yield clone(keys.slice(offset, offset + limit).map(key => file.heldDeliveries[key]!).filter(row => include(file, row)));
+      }
+      return;
+    }
+    for (const state of ["delivery-uncertain", "failed"] as const) {
+      if (state === "delivery-uncertain" && options.history) continue;
+      let after = "";
+      for (;;) {
+        const { headers, page } = this.readKeyed(file => {
+          const headers = store.terminalDeliveryHeaders(state, after, limit);
+          const page = headers.flatMap(header => {
+            if (state === "failed" && !selected(header.settled_at)) return [];
+            const row = file.heldDeliveries[header.row_key];
+            return row?.state === state ? [clone(row)] : [];
+          });
+          return { headers, page };
+        }, keyed);
+        if (headers.length) yield page;
+        if (headers.length < limit) break;
+        after = headers.at(-1)!.row_key;
+      }
+    }
   }
 
   terminalizeHeldDelivery(id: string, reason: string): HeldDelivery {
@@ -15631,19 +15701,15 @@ export class AgentRegistry {
       const keyFor = (candidateConversationId: ViewerConversationId, candidateOperationId: string) =>
         `${resolveConversationAlias(file, candidateConversationId)}\u0000${candidateOperationId}`;
       const deliveries = new Map<string, HeldDelivery>();
-      // Select each recipient once in collection order. Legacy commands can
-      // derive their operation ID during normalization, so selecting raw stored
-      // operation IDs would miss acknowledgements for those deliveries.
-      const canonicalIds = [...new Set(outcomes.map(outcome => resolveConversationAlias(file, outcome.conversationId)))];
+      const operations = [...new Set(outcomes.map(outcome => outcome.operationId))];
       const candidates = registryHasLookupIndex(file)
-        ? canonicalIds.flatMap(id => conversationRows(file, "heldDeliveries", id))
+        ? operations.flatMap(id => deliveriesForOperation(file, id))
         : outcomes.length ? Object.values(file.heldDeliveries) : [];
       for (const delivery of candidates) {
         const key = keyFor(delivery.conversationId, delivery.command.operationId);
         if (!deliveries.has(key)) deliveries.set(key, delivery);
       }
       if (current && !current()) return outcomes.map(() => null);
-      const compactConversations = new Set<ViewerConversationId>();
       const settled = outcomes.map((outcome) => {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
         const delivery = deliveries.get(keyFor(canonicalId, outcome.operationId));
@@ -15721,12 +15787,10 @@ export class AgentRegistry {
           if (owner) owner.evidenceText = "";
         }
         if (outcome.state === "delivered") recordDeliveryRoute(deliveryOwner(file, delivery), outcome.route);
-        compactConversations.add(delivery.conversationId);
         return clone(delivery);
       });
-      for (const compactConversationId of compactConversations) {
-        compactDeliveryReservations(file, compactConversationId, this.now());
-      }
+      // The regular compactor follows both journal changes. Running the
+      // recipient-wide sweep here rereads the same history for every page.
       return settled;
     }, { deliveryOnly: !!accepts });
   }

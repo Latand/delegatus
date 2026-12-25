@@ -18,10 +18,13 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(extraOpen = 0) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-generations-"));
   directories.push(directory);
-  const dataset = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.05));
+  const shape = scaledRegistryPerformanceShape(0.05);
+  shape.pendingDeliveries += extraOpen;
+  shape.heldDeliveries += extraOpen;
+  const dataset = buildRegistryPerformanceDataset(directory, shape);
   let completeLoads = 0;
   const counts = { reads: 0, parses: 0 };
   const open = (counted: boolean) => {
@@ -342,7 +345,9 @@ test("closing the store during a sliced replay refuses the preparation and leave
    preparation, and that preparation parses only what changed: the writer
    and every reader share one parse per stored row. */
 test("a trimmed journal takes the whole preparation, which reuses the shared parse of every unchanged row", async () => {
-  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
+  // Settled grant checks now parse only authority fields. Keep the
+  // original minimum workload of 500 full payload parses.
+  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture(100);
   const first = await reader.prepareReadOnlySnapshot();
   const hotRows = counts.reads;
   const firstParses = counts.parses;
