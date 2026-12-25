@@ -251,7 +251,7 @@ test("recovery authorization waits outside admission and a racing revocation res
 });
 
 const resumeOutcomes = ["settled", "unsettled", "retained host", "authority refusal", "startup", "restart-check", "same text"] as const;
-test.each(resumeOutcomes)("an immediate resume error with %s evidence retains its recovery meaning", async evidence => {
+test.each([...resumeOutcomes])("an immediate resume error with %s evidence retains its recovery meaning", async evidence => {
   const sessionId = ["54530000", "0000", "4000", "8000", String(resumeOutcomes.indexOf(evidence) + 1).padStart(12, "0")].join("-");
   const cwd = path.join(sandbox, `terminal-resume-${sessionId}`);
   const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
