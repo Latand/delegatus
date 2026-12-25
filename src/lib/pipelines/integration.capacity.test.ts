@@ -52,3 +52,60 @@ test.each([
   console.info("reviewer capacity resume",JSON.stringify({spawned:h.spawnInputs.map(p=>({item:p.membership.containerId,slot:p.membership.slot})),rows:loadPipelines().map(p=>({id:p.id,state:p.state,cursor:p.cursor,attempt:p.runs.find(r=>r.stageId===p.cursor?.stageId)?.attempts.at(-1)?.state,detail:p.stateDetail}))}));
   expect(h.spawnInputs.filter(p=>p.membership.containerId===a.id)).toHaveLength(1);
 });
+
+const parallelFixes = "two pending integration fixes after restart take turns in one repository";
+test(parallelFixes, async () => {
+  const h = harness(), now = h.ports.now();
+  const lookup = h.ports.roleLookup!;
+  h.ports.roleLookup = id => lookup(id === "merger" ? "builder" : id);
+  const resumed = process.env.FIX_CAPACITY_RESTART;
+  if (!resumed) {
+    setMergeOnReview("viewer", true, "operator", now);
+    const lanes = ["item-a", "item-b"].map(id => resolverFixture(id, now));
+    savePipelines(lanes);
+    for (const lane of lanes) {
+      expect((await startPipelineIntegration(lane, h.ports)).error).toBeUndefined();
+      const rows = loadPipelines(), active = rows.find(row => row.id === lane.id)!;
+      active.state = "running";
+      active.cursor!.stageId = "integration-review";
+      active.merge!.integration!.state = "reviewing";
+      savePipelines(rows);
+    }
+    const rows = loadPipelines();
+    for (const row of rows) {
+      const review = row.stages.find(s => s.id === "integration-review")!;
+      row.runs.find(r => r.stageId === review.id)!.attempts.push({
+        n: 1, state: "failed", effectiveRole: review.effectiveRole, launchId: null, conversationId: null,
+        sessionId: null, agentPath: null, paneId: null, flowId: null, startedAt: now, completedAt: now,
+        output: null, verdict: { status: "fail" }, error: null,
+      } as PipelineStageAttempt);
+      row.cursor = { stageId: "integration-fix", state: "pending", input: null,
+        activatedBy: { stageId: review.id, attempt: 1, edge: "fail" } };
+    }
+    savePipelines(rows);
+    const child = Bun.spawn([process.execPath, "test", "--timeout=60000", import.meta.path, "-t", parallelFixes], {
+      env: { ...process.env, FIX_CAPACITY_RESTART: process.env.LLV_STATE_DIR }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit, out + err).toBe(0);
+    expect(loadPipelines().map(p => p.runs.find(r => r.stageId === "integration-fix")!.attempts.length)).toEqual([1, 1]);
+    return;
+  }
+  const ownState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = resumed;
+  try {
+    h.setHostsResident(true);
+    h.setConversationActive(true);
+    for (let n = 0; n < 3; n++) await tickPipelines([], h.ports);
+    expect(h.spawnInputs).toHaveLength(1);
+    const rows = loadPipelines(), first = rows.find(p => p.id === h.spawnInputs[0]!.membership.containerId)!;
+    const attempts = rows.flatMap(p => p.runs.find(r => r.stageId === "integration-fix")!.attempts);
+    expect(attempts).toHaveLength(1);
+    first.state = "needs_decision";
+    Object.assign(attempts[0]!, { state: "needs_decision", completedAt: now, verdict: { status: "needs_decision" } });
+    integrationAttempt(first);
+    savePipelines(rows);
+    for (let n = 0; n < 3; n++) await tickPipelines([], h.ports);
+    expect(h.spawnInputs.map(input => input.membership.containerId).sort()).toEqual(["item-a", "item-b"]);
+  } finally { process.env.LLV_STATE_DIR = ownState; }
+}, 60_000);

@@ -20629,6 +20629,10 @@ function graphEditBriefer(actor: PauseResumeActor | null, pipeline: Pipeline, po
  * No creation request, user pipeline, alternate host or report channel is made. */
 export async function startPipelineIntegration(expected: Pipeline, ports: PipelinePorts = defaultPipelinePorts()): Promise<{ pipeline?: Pipeline; error?: string }> {
   if (expected.workspace && !workspacePrincipalAllows(expected.workspace, expected.project)) return { error: "integration workspace access denied" };
+  const reservation = expected.merge?.refresh;
+  const source = reservation?.baseBranch;
+  if (!source || source.trim() !== source || pipelineBaseBranchError(source)
+    || source === expected.delivery?.target.branch.replace(/^refs\/heads\//, "")) return { error: "integration base branch is unconfirmed" };
   const normalized = normalizeStages(integrationStages(expected), ports.roleLookup, undefined, 1, expected.project);
   if (!normalized.stages) return { error: normalized.error ?? "integration stages could not be normalized" };
   const remote = expected.delivery?.target;
@@ -20650,8 +20654,10 @@ export async function startPipelineIntegration(expected: Pipeline, ports: Pipeli
       || current.merge.repository !== expected.merge?.repository || current.merge.prNumber !== expected.merge.prNumber
       || (current.merge.integration?.expectedRemoteHead ?? current.merge.refresh.head) !== remoteHead)
       return { error: "integration delivery target changed during remote confirmation" };
-    if (integrationScope(current) !== integrationScope(expected) || current.merge.refresh.key !== expected.merge?.refresh?.key
-      || current.merge.refresh.digest !== expected.merge?.refresh?.digest) return { error: "integration reservation or scope changed before admission" };
+    if (integrationScope(current) !== integrationScope(expected) || current.merge.refresh.key !== reservation.key
+      || current.merge.refresh.baseBranch !== source || current.merge.refresh.base !== reservation.base
+      || current.merge.refresh.head !== reservation.head
+      || current.merge.refresh.digest !== reservation.digest) return { error: "integration reservation or scope changed before admission" };
     const setting = mergeOnReviewSetting(current.project);
     if (!setting.enabled || setting.changedAt !== current.merge.policyChangedAt) return { error: "integration merge policy changed or was revoked" };
     const receipt = tx.pipelineLookup({ requestKey: current.merge.refresh.key });
@@ -23181,7 +23187,16 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
   } else if (merge.state === "refreshing") {
     return { error: "refresh creation is still pending; retry after it settles", status: 409 };
   }
-  merge.state = "queued";
+  // An unstarted reservation has no integration review yet. Return it to
+  // admission, where the forge and delivery transaction recheck ownership.
+  const item = merge.integration;
+  if (item && merge.refresh && !merge.refresh.pipelineId && !item.reviewedHead && !item.binding
+    && !item.publicationId && !merge.effectUncertain) {
+    merge.state = "refreshing";
+    item.state = "queued";
+  } else {
+    merge.state = "queued";
+  }
   merge.attempts += 1;
   merge.reason = null;
   merge.blockedAt = null;

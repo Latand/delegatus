@@ -14,10 +14,16 @@ requirements, policy revision, workspace scope, delivery epoch, attempt
 binding and batch cursor. Before reopening delivery the controller reads the
 remote branch and checks the reservation and ownership in the delivery
 transaction. An existing legacy refresh retains its owner. An unstarted
-reservation keeps its original replay key when adopted.
+reservation keeps its original replay key and digest when adopted. If its
+branch is missing, the runner confirms the open PR, head and base tip with
+the forge and saves the branch before admission. A retry of an unstarted
+integration returns to that admission path. Landing still requires review
+of the integrated head.
 
 Each repository admits one resolver at a time. Review and provider waits can
-release that slot. Batches retain up to eight compatible items. The runner
+release that slot. At dispatch, a queued fix without an attempt consumes
+no capacity. The pipeline mutation lease serializes the first attempts.
+Batches retain up to eight compatible items. The runner
 checks for unresolved writes to the same target branch before landing.
 An unreadable remote after a push leaves publication fenced. An exact match
 confirms the accepted revision. A different tip after a failed push preserves
@@ -45,21 +51,34 @@ safely resume them.
 
 Before schema repair or the joint upgrade of an existing format-five pair,
 the startup owner saves a consistent SQLite snapshot including committed WAL
-pages in `state.sqlite.pre-format-six` beside the database. It checks integrity
-and both collection markers, compares the active and archived rows in key
-order, and flushes the file and directory. The SQLite writer lock protects
-the unpublished partial file. A retry can discard that partial file and
-must verify the published snapshot again. If retained rows differ, preserve
-both files and reconcile them offline before attempting another migration.
+pages in `state.sqlite.pre-format-six` beside the database. The writer lock
+covers creation with `VACUUM INTO`, integrity and marker checks, file and
+directory sync, and publication. A snapshot sharing the source inode or
+requiring a separate journal is refused. When the pipeline initializer
+needs schema repair, it commits the repair and promotion together.
+
+A retry discards unpublished partial files. Before reusing a published
+snapshot, it compares table definitions and streams all stored fields of
+every data table, including other collections, imports and change history.
+If the data differs, preserve both files and reconcile them offline before
+attempting another migration.
 
 A strict format-five reader must stop at the format-six markers. The
 database also refuses cascading deletion of those markers and aborts
 the older schema installer when it tries to seed the evidence clock
 after replacing archive-aware references with active-only references.
-Verify that the designated rollback build supports both the markers and
-archive references before rollout. Run the older build against isolated
-state and check the refusal and an unchanged SQLite data version from
-a second connection.
+A lease trigger also stops a strict client that opened five before the
+upgrade. New pipeline writers mark their leases explicitly. For unmarked
+leases the trigger accepts only the `synchronous=NORMAL` lease protocol
+introduced in #3960 after the compatibility reader. Strict five acquires
+leases with `FULL`. This distinguishes the shipped releases and assumes
+the standard lease implementations.
+
+Verify the designated rollback build supports the markers, archive
+references and the lease protocol before rollout. Test an ordinary write
+alongside an opaque adopted request. Hold a strict client across promotion,
+try both replacement and deletion, then verify the refusal, rows, receipts
+and unchanged SQLite data version from a second connection.
 
 For an offline restore, fence all writers, stop the services and preserve
 the current database with its WAL and SHM files. Reconcile any work accepted

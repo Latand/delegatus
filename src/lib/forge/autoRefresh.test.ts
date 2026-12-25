@@ -4068,3 +4068,113 @@ test("retained web flow update requires review after restart", async () => {
     expect(h.merge("finished")!.integration).toMatchObject({ integratedHead: HEAD_B, reviewedHead: null });
   });
 });
+
+async function storedIntegration(h: ReturnType<typeof harness>, failFirst = false) {
+  const { buildPipeline, savePipelines, loadPipelines, pipelineDeliveryLookup } = await import("@/lib/pipelines/store");
+  const { defaultPipelinePorts, startPipelineIntegration, patchPipeline } = await import("@/lib/pipelines/engine");
+  const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+  const { setMergeOnReview } = await import("@/lib/projects/settings");
+  registerPipelineTick(async () => {});
+  const source = h.pipeline("finished");
+  const value = buildPipeline({ id: source.id, task: source.task, project: source.project, repoDir: source.repoDir,
+    stages: [{ id: "feature", kind: "run", prompt: "Feature", next: null, effectiveRole: { ...BUILDER, engine: "codex", access: "read-write" } }],
+    srcPath: null, srcConversationId: null, now: iso(T0), state: "draft", publication: "remote-branch" });
+  Object.assign(value, { state: "completed", cursor: null, closedAt: iso(T0), baseBranch: "main", baseRef: HEAD_A,
+    lastPassedCommit: HEAD_A, delivery: source.delivery, merge: source.merge });
+  setMergeOnReview(value.project, true, "operator", h.ports.setting().changedAt!);
+  savePipelines([value]);
+  const driver = defaultPipelinePorts();
+  driver.now = () => iso(h.now());
+  driver.roleLookup = id => ({ engine: "codex", model: null, effort: null, access: id === "reviewer" ? "read-only" : "read-write", promptScaffold: "Fixture role" });
+  let probes = 0;
+  driver.exec = async () => ++probes === 1 && failFirst
+    ? { code: 1, stdout: "", stderr: "temporary outage" }
+    : { code: 0, stdout: HEAD_A + "\trefs/heads/topic\n", stderr: "" };
+  h.ports.loadPipelines = loadPipelines;
+  h.ports.loadRefreshByKey = key => pipelineDeliveryLookup({ requestKey: key }) ?? null;
+  h.ports.mutate = async (id, change) => {
+    const rows = loadPipelines(), row = rows.find(p => p.id === id);
+    if (!row || !change(row)) return false;
+    savePipelines(rows);
+    return true;
+  };
+  Object.assign(h.ports, { startIntegration: (p: Pipeline) => startPipelineIntegration(p, driver) });
+  return { current: () => loadPipelines()[0]!, probes: () => probes, savePipelines,
+    retry: () => patchPipeline(value.id, { action: "retry-merge" }, driver) };
+}
+
+test("retry after failed integration readback reuses the reservation through review and landing", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  const stopped = store.current();
+  expect(stopped.merge).toMatchObject({ state: "blocked", integration: { reviewedHead: null } });
+  const { key, digest } = stopped.merge!.refresh!;
+  h.advance(2 * MERGE_POLL_MS);
+  expect((await store.retry()).error).toBeUndefined();
+  await h.sweep();
+  const active = store.current();
+  expect(store.probes()).toBe(2);
+  expect(active).toMatchObject({ state: "provisioning", adoptedCreationRequests: [{ key, digest }],
+    merge: { integration: { reservationKey: key, cycles: 1, reviewedHead: null } } });
+  expect(h.merges()).toHaveLength(0);
+  h.add(active);
+  completeIntegration(h, active.id, HEAD_B);
+  active.merge!.reviewedHead = HEAD_B;
+  const review = active.stages.find(stage => stage.id === "integration-review")!;
+  Object.assign(active.runs.find(run => run.stageId === review.id)!.attempts[0]!, {
+    effectiveRole: review.effectiveRole, startedAt: iso(h.now()), completedAt: iso(h.now()), output: null,
+    error: null, verdict: { status: "pass" }, launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+  });
+  store.savePipelines([active]);
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B }));
+  await h.run(8 * MERGE_POLL_MS, () => store.current().merge?.state === "merged");
+  expect(store.current().merge).toMatchObject({ state: "merged", mergedHead: HEAD_B, integration: { state: "landed", reservationKey: key } });
+  expect(h.merges().map(args => args.at(-1))).toEqual([HEAD_B]);
+  expect(h.creates).toHaveLength(0);
+});
+
+test.each(["confirmed", "missing", "changed", "conflict"])("legacy integration recovers its forge branch across restart %s", async mode => {
+  await mergeOwnerRestart("legacy integration recovers its forge branch across restart " + mode, async () => {
+    const h = harness({ lanes: [finished()], prs: [{ ...conflicting(), base: "release/stable" }] });
+    h.setCreateMode("throw");
+    await h.sweep();
+    delete h.merge("finished")!.refresh!.baseBranch;
+    return h;
+  }, async h => {
+    const { key, digest } = h.merge("finished")!.refresh!;
+    if (mode === "missing") h.prs.get(11)!.base = "";
+    if (mode === "changed") h.setBase(MAIN_2);
+    if (mode === "conflict") h.merge("finished")!.targetBranch = "another-base";
+    const store = await storedIntegration(h);
+    await h.sweep();
+    if (mode !== "confirmed") {
+      expect(store.probes()).toBe(0);
+      expect(store.current().delivery!.active).toBe(false);
+      return;
+    }
+    expect(store.current()).toMatchObject({ state: "provisioning", adoptedCreationRequests: [{ key, digest }],
+      merge: { refresh: { key, digest, baseBranch: "release/stable" }, integration: { reservationKey: key } } });
+    expect(h.creates).toHaveLength(0);
+  });
+});
+
+test.each(["owner", "policy", "head"])("retry after failed integration readback refuses a changed %s", async change => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  expect(store.current().merge?.state).toBe("blocked");
+  h.advance(2 * MERGE_POLL_MS);
+  expect((await store.retry()).error).toBeUndefined();
+  if (change === "head") h.prs.get(11)!.head = HEAD_B;
+  if (change === "policy") h.setSetting({ enabled: false });
+  if (change === "owner") {
+    const current = store.current();
+    current.delivery!.epoch++;
+    store.savePipelines([current]);
+  }
+  await h.sweep();
+  expect(store.current().delivery!.active).toBe(false);
+  expect(store.current().merge!.integration!.cycles).toBe(0);
+  expect(h.merges()).toHaveLength(0);
+});

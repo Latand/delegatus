@@ -162,11 +162,15 @@ test("a live or unidentified collection writer holds the format transition until
   oldState(root);
   const filename = path.join(root, "state.sqlite"), owner = captureProcessIdentity(process.pid);
   const db = new Database(filename);
-  try { db.query("INSERT INTO state_leases(collection,owner_token,owner_pid,owner_start_identity,acquired_at) VALUES ('pipelines','live-fixture',?,?,?)")
-    .run(owner.pid, owner.startIdentity, Date.now()); } finally { db.close(); }
+  try {
+    db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+    db.query("INSERT INTO state_leases(collection,owner_token,owner_pid,owner_start_identity,acquired_at) VALUES ('pipelines','live-fixture',?,?,?)")
+      .run(owner.pid, owner.startIdentity, Date.now());
+  } finally { db.close(); }
   const before = snapshot(root);
   expect(loadPipelines).toThrow(/collection writer|state migration is busy/);
   expect(snapshot(root)).toEqual(before);
+  expect(fs.existsSync(filename + ".pre-format-six")).toBe(false);
   const unknown = new Database(filename);
   try { unknown.exec("UPDATE state_leases SET owner_start_identity=NULL WHERE owner_token='live-fixture'"); } finally { unknown.close(); }
   const uncertain = snapshot(root);
@@ -395,4 +399,72 @@ test("six rejects legacy schema replacement and cascading collection deletion in
     db.exec("INSERT OR IGNORE INTO pipeline_evidence_clock VALUES (1,0)");
   } finally { db.close(); }
   expect(snapshot(root)).toEqual(before);
+}));
+
+test("an idle pre-bridge client cannot acquire a pipeline lease after promotion", async () => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  const held = new Database(filename);
+  try {
+    held.exec("PRAGMA synchronous=FULL");
+    const lease = held.query("INSERT INTO state_leases VALUES (?, 'old-writer', 1, NULL, 0)");
+    initializeStateCollections(filename, pipelineStateCollectionSeeds());
+    const before = snapshot(root), version = held.query("PRAGMA data_version").get();
+    for (const collection of ["pipelines", "pipelines_archive"]) {
+      expect(() => lease.run(collection)).toThrow("unsupported pipelines SQLite schema: 6");
+      expect(held.query("PRAGMA data_version").get()).toEqual(version);
+      expect(snapshot(root)).toEqual(before);
+    }
+    held.exec("PRAGMA synchronous=NORMAL");
+    expect(lease.run("pipelines").changes).toBe(1);
+  } finally { held.close(); }
+}));
+
+test("a hard-linked backup fails closed on every attempt and an independent restore survives checkpoint", async () => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite"), backup = filename + ".pre-format-six";
+  const db = new Database(filename);
+  try {
+    const before = snapshot(root);
+    fs.linkSync(filename, backup);
+    for (let i = 0; i < 2; i++) {
+      expect(() => initializeStateCollections(filename, pipelineStateCollectionSeeds())).toThrow("independent snapshot");
+      expect(snapshot(root)).toEqual(before);
+    }
+    fs.unlinkSync(backup);
+    initializeStateCollections(filename, pipelineStateCollectionSeeds());
+    expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+    expect(snapshot(root).markers.map(m => m.schema_version)).toEqual([6, 6]);
+    const restore = path.join(root, "restored");
+    fs.mkdirSync(restore);
+    fs.copyFileSync(backup, path.join(restore, "state.sqlite"));
+    expect(snapshot(restore)).toEqual(before);
+  } finally { db.close(); }
+}));
+
+test.each([
+  ["flow", "UPDATE state_rows SET value_json='{}', row_revision=2 WHERE collection='flows'"],
+  ["missing flow", "DELETE FROM state_rows WHERE collection='flows'"],
+  ["row field", "UPDATE state_rows SET task_due_ms=7000 WHERE row_key='active'"],
+  ["change floor", "UPDATE state_collections SET change_floor=4 WHERE collection='pipelines'"],
+  ["revision", "UPDATE state_collections SET revision=18 WHERE collection='pipelines'"],
+  ["delete history", "INSERT INTO state_changes VALUES ('pipelines',17,'removed','delete')"],
+  ["import", "UPDATE state_imports SET mirror_revision=16"],
+  ["unknown table", "UPDATE other_history SET stamp=9007199254740993"],
+])("a divergent %s refuses restore before schema repair", async (_kind, change) => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  initializeStateCollections(filename, [{ collection: "flows", schemaVersion: 3, migrationId: "flows-json-v1",
+    loadRecords: () => [{ id: "flow" }], key: () => "flow" }]);
+  const db = new Database(filename);
+  try {
+    db.exec("CREATE TABLE other_history(stamp INTEGER); INSERT INTO other_history VALUES(9007199254740992)");
+    db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+    db.query("VACUUM INTO ?").run(filename + ".pre-format-six");
+    db.exec(change!);
+    const before = snapshot(root);
+    expect(() => initializeStateCollections(filename, pipelineStateCollectionSeeds())).toThrow(/pipeline format five backup/);
+    expect(snapshot(root)).toEqual(before);
+    expect(db.query("SELECT 1 FROM sqlite_master WHERE name='pipeline_repository_resolver_capacity'").get()).toBeNull();
+  } finally { db.close(); }
 }));

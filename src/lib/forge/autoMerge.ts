@@ -2272,10 +2272,19 @@ async function startRefresh(read: Pipeline, ports: AutoMergePorts): Promise<void
     // Old reservations did not save the branch name. Read the forge base,
     // never a successor's checkout base, before replaying their creation.
     let legacyBase: string | undefined;
-    if (!reservation.baseBranch) {
+    const retry = ports.startIntegration && (!read.merge.integration || reservation.attempt !== read.merge.attempts);
+    if (!reservation.baseBranch || retry) {
       const view = parsePullRequestView(await ports.run(["pr", "view", String(read.merge.prNumber), "--repo", read.merge.repository, "--json", PR_FIELDS]));
-      if (!view) throw new Error("gh returned no PR base branch");
+      if (!view || ports.startIntegration && !view.baseRefName) throw new Error("gh returned no PR base branch");
       legacyBase = await refreshBaseBranch(read, view.baseRefName, ports);
+      if (ports.startIntegration) {
+        const base = (await ports.run(["api", `repos/${read.merge.repository}/branches/${encodeURIComponent(legacyBase)}`, "--jq", ".commit.sha"])).trim();
+        if (view.state !== "OPEN" || view.isDraft || view.headRefOid !== (read.merge.integration?.expectedRemoteHead ?? reservation.head)
+          || base !== reservation.base || (reservation.baseBranch ?? read.merge.targetBranch ?? legacyBase) !== legacyBase) {
+          await commit(ports, read, live => block(live, "Integration reservation no longer matches the PR head or base", ports.now()));
+          return;
+        }
+      }
     }
     const current = ports.loadPipelines().find((lane) => lane.id === read.id);
     if (!current || deliveryProof(current) !== deliveryProof(read)
@@ -2338,12 +2347,26 @@ async function startRefresh(read: Pipeline, ports: AutoMergePorts): Promise<void
           return;
         }
       }
-      const latest = ports.loadPipelines().find(p => p.id === read.id)!;
+      if (!reservation.baseBranch && legacyBase) {
+        // Record the forge proof without deriving a new key or digest.
+        const branch = legacyBase;
+        await commit(ports, read, (merge, live) => {
+          if (deliveryProof(live) === deliveryProof(read) && merge.refresh?.key === reservation.key
+            && merge.refresh.digest === reservation.digest && merge.refresh.base === reservation.base
+            && !merge.refresh.baseBranch && !merge.refresh.pipelineId) merge.refresh.baseBranch = branch;
+        });
+      }
+      const latest = ports.loadPipelines().find(p => p.id === read.id);
+      if (!latest || deliveryProof(latest) !== deliveryProof(read) || latest.merge?.state !== "refreshing"
+        || latest.merge.refresh?.key !== reservation.key || latest.merge.refresh.digest !== reservation.digest
+        || latest.merge.refresh.baseBranch !== (reservation.baseBranch ?? legacyBase)
+        || latest.merge.refresh.base !== reservation.base || latest.merge.refresh.head !== reservation.head
+        || latest.merge.refresh.pipelineId || !ports.setting(latest.project).enabled) return;
       // Pending legacy reservations are adopted by the engine's delivery CAS
       // under their original key. No creation API is called.
       const result = await ports.startIntegration(latest);
       if (result.pipeline?.id === read.id) return;
-      await commit(ports, read, live => {
+      await commit(ports, latest, live => {
         if (result.pipeline) {
           live.refresh!.pipelineId = result.pipeline.id;
           if (live.integration) live.integration.state = "legacy-draining";

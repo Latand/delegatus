@@ -71,7 +71,8 @@ export function admitIntegration(pipeline: Pipeline, expected: Pipeline, stages:
     || integrationScope(pipeline) !== integrationScope(expected)) return "integration reservation or delivery owner changed";
   if (delivery.operation?.state === "running" || merge.effectUncertain) return "integration waits for publication or forge reconciliation";
   const record = merge.integration ?? integrationRecord(pipeline, now);
-  if (record.scope !== integrationScope(pipeline) || record.requirementRevision !== integrationRequirementRevision(pipeline)
+  if (record.ownerEpoch !== delivery.epoch || record.desiredBase !== reservation.base
+    || record.scope !== integrationScope(pipeline) || record.requirementRevision !== integrationRequirementRevision(pipeline)
     || record.decisionRevision !== merge.policyChangedAt) return "integration requirements or authority changed";
   if (record.cycles >= 64) return "integration cycle budget exhausted";
   if (record.repairs >= INTEGRATION_REPAIR_LIMIT) return "integration repair budget exhausted";

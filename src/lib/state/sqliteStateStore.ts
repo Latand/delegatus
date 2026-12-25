@@ -614,10 +614,10 @@ function connectRawReadonlyDatabase(filename: string): Database {
   return db;
 }
 
-function openDatabase(filename: string): Database {
+function openDatabase(filename: string, seeds?: readonly StateCollectionSeed<unknown>[]): Database {
   try {
     if (assertCheckpointFence(filename)) return connectReadonlyDatabase(filename);
-    return openCurrentDatabase(filename, () => openRawDatabase(filename));
+    return openCurrentDatabase(filename, () => openRawDatabase(filename, seeds));
   }
   catch (error) { throw classifyStateError(error, "state database initialization"); }
 }
@@ -881,6 +881,16 @@ const stateSchema = [
     owner_start_identity TEXT,
     acquired_at INTEGER NOT NULL
   )`,
+  // An idle client can outlive promotion and request a brand new lease.
+  // Strict five always acquires with FULL. The archive-aware rollback
+  // writer uses NORMAL for lease transactions (#3960). New writers also
+  // declare their capability explicitly, independent of sync policy.
+  `CREATE TRIGGER IF NOT EXISTS pipeline_require_six_writer BEFORE INSERT ON state_leases
+    WHEN NEW.collection IN ('pipelines','pipelines_archive')
+      AND NEW.owner_token NOT GLOB 'pipeline-six:*'
+      AND EXISTS (SELECT 1 FROM state_collections WHERE collection=NEW.collection AND schema_version=6)
+      AND NOT EXISTS (SELECT 1 FROM pragma_synchronous WHERE synchronous=1)
+    BEGIN SELECT RAISE(ABORT, 'unsupported pipelines SQLite schema: 6 requires a compatible writer'); END`,
   `CREATE TABLE IF NOT EXISTS state_imports (
     collection TEXT PRIMARY KEY REFERENCES state_collections(collection) ON DELETE CASCADE,
     source_name TEXT NOT NULL,
@@ -1061,56 +1071,94 @@ function backupFormatFive(filename: string, db: Database): void {
   if (acquire) db.exec("BEGIN IMMEDIATE");
   try {
     if (pipelineFormat(db) !== 5) throw new Error("pipeline format changed before backup");
+    const leases = db.query<LeaseRow, []>(
+      "SELECT * FROM state_leases WHERE collection IN ('pipelines','pipelines_archive')",
+    ).all();
+    if (leases.some(lease => stateLeaseOwnerAlive({ pid: lease.owner_pid, startIdentity: lease.owner_start_identity }))) {
+      throw new FileTransactionBusyError("pipeline format upgrade is waiting for a collection writer");
+    }
     verifyFormatFiveBackup(filename, db);
   } finally {
     if (acquire) db.exec("ROLLBACK");
   }
 }
 
+/** A published copy may predate any write to this database. Compare every
+ * table, including unknown collections and retained journals. VACUUM preserves
+ * table scan order (rowid or the WITHOUT ROWID primary key), but can renumber
+ * implicit rowids. Keep text as bytes and full-width integers as decimal. */
+function verifyRestoreData(db: Database, backup: Database): void {
+  const tables = (connection: Database) => connection.query<{ name: string; sql: string }, []>(
+    "SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_stat*' ORDER BY name",
+  ).all();
+  const inventory = tables(db);
+  if (!isDeepStrictEqual(inventory, tables(backup))) throw new Error("pipeline format five backup differs from retained tables");
+  const identifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+  const columns = db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid");
+  for (const { name } of inventory) {
+    const fields = columns.all(name).map((field, index) => {
+      const col = identifier(field.name);
+      return `typeof(${col}) AS t${index}, CASE typeof(${col}) WHEN 'text' THEN CAST(${col} AS BLOB)
+        WHEN 'integer' THEN CAST(${col} AS TEXT) ELSE ${col} END AS v${index}`;
+    });
+    const sql = `SELECT ${fields.join(",")} FROM ${identifier(name)} NOT INDEXED`;
+    const original = db.prepare(sql), saved = backup.prepare(sql);
+    try {
+      const rows = saved.iterate();
+      for (const row of original.iterate()) {
+        if (!isDeepStrictEqual(row, rows.next().value)) throw new Error(`pipeline format five backup differs from retained ${name} rows`);
+      }
+      if (!rows.next().done) throw new Error(`pipeline format five backup has extra ${name} rows`);
+    } finally { original.finalize(); saved.finalize(); }
+  }
+}
+
 function verifyFormatFiveBackup(filename: string, db: Database): void {
   const target = filename + ".pre-format-six";
   const temporary = target + ".partial";
-  const existing = fs.existsSync(target);
-  if (existing && !fs.lstatSync(target).isFile()) throw new Error("invalid pipeline format five backup");
+  const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+  const sourceIdentity = databaseFileIdentity(filename);
+  const independent = (file: string) => {
+    const identity = databaseFileIdentity(file);
+    if (!sourceIdentity || !identity || !fs.lstatSync(file).isFile() || identity === sourceIdentity
+      || ["-wal", "-journal"].some(suffix => fs.statSync(file + suffix, { throwIfNoEntry: false })?.size)) {
+      throw new Error("invalid pipeline format five backup: independent snapshot required");
+    }
+    return identity;
+  };
   const copy = existing ? target : temporary;
   const directory = path.dirname(filename);
   assertSqliteInitializationAuthority(filename);
   assertStateStartupMutation(directory, "pipeline format six backup");
   try {
-    fs.rmSync(temporary, { force: true });
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) fs.rmSync(temporary + suffix, { force: true });
+    if (!existing) fs.closeSync(fs.openSync(temporary, "wx", 0o600));
+    const identity = independent(copy);
     if (!existing) {
-      fs.closeSync(fs.openSync(temporary, "wx", 0o600));
       const source = connectRawReadonlyDatabase(filename);
       try { source.query("VACUUM INTO ?").run(temporary); } finally { source.close(); }
     }
+    if (independent(copy) !== identity) throw new Error("pipeline format five backup replaced before verification");
     const backup = connectRawReadonlyDatabase(copy);
     try {
       if (backup.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok"
         || pipelineFormat(backup) !== 5) throw new Error("invalid pipeline format five backup");
-      // A structurally healthy file may be from another database or from
-      // before a later five-format write. Compare ordered raw rows in lockstep.
-      const sql = `SELECT collection,row_key,CAST(value_json AS BLOB) AS payload,row_order,row_revision,controller_active
-        FROM state_rows WHERE collection IN ('pipelines','pipelines_archive') ORDER BY collection,row_key`;
-      const original = db.prepare(sql), saved = backup.prepare(sql);
-      try {
-        const rows = saved.iterate();
-        for (const row of original.iterate()) {
-          if (!isDeepStrictEqual(row, rows.next().value)) throw new Error("pipeline format five backup differs from retained rows");
-        }
-        if (!rows.next().done) throw new Error("pipeline format five backup has extra rows");
-      } finally { original.finalize(); saved.finalize(); }
+      // A new VACUUM INTO just copied this exact committed snapshot under
+      // our writer lock. A retry has no such provenance.
+      if (existing) verifyRestoreData(db, backup);
     } finally { backup.close(); }
     fsyncPath(copy);
     assertSqliteInitializationAuthority(filename);
     if (!existing) fs.linkSync(temporary, target);
     fsyncPath(directory);
+    if (independent(target) !== identity) throw new Error("pipeline format five backup changed during verification");
     assertSqliteInitializationAuthority(filename);
   } finally {
     if (!existing) fs.rmSync(temporary, { force: true });
   }
 }
 
-function openRawDatabase(filename: string): Database {
+function openRawDatabase(filename: string, seeds?: readonly StateCollectionSeed<unknown>[]): Database {
   const db = connectRawDatabase(filename);
   try {
     stateLockAttempt("state.schema", () => {
@@ -1168,11 +1216,17 @@ function openRawDatabase(filename: string): Database {
         // repaired by the release that currently owns SQLite writes.
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema");
-        if (format === 5) backupFormatFive(filename, db);
+        if (format === 5 && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal") {
+          backupFormatFive(filename, db);
+        }
         db.exec("PRAGMA journal_mode = WAL");
-        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        if (format !== 5) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         db.exec("BEGIN IMMEDIATE");
         if (names.has("state_collections") && pipelineFormat(db, true) !== format) throw new Error("pipeline format changed during schema installation");
+        if (format === 5) {
+          backupFormatFive(filename, db);
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        }
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
         db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
@@ -1208,6 +1262,9 @@ function openRawDatabase(filename: string): Database {
         installPipelineTaskMembership(db, names);
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
+        // Keep repair and promotion in one writer transaction. A restart
+        // never has to accept a backup with different derived tables.
+        if (format === 5 && seeds) upgradePipelineCollectionsToSix(db, filename, seeds, true);
         db.exec("COMMIT");
         secureDatabaseFiles(filename);
         installRoleViews(true);
@@ -1354,7 +1411,7 @@ function insertSeed<T>(db: Database, seed: StateCollectionSeed<T>): void {
 /** The format-six writer changes only this recognized, complete pair. SQLite
  * remains authoritative; legacy mirrors and retained row bytes are never read
  * as replacement input. The caller already owns the SQLite writer transaction. */
-function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: readonly StateCollectionSeed<unknown>[]): void {
+function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: readonly StateCollectionSeed<unknown>[], backedUp = false): void {
   const declarations = seeds.filter(seed => pipelineMigrations.has(seed.collection));
   if (declarations.length !== 2 || [...pipelineMigrations].some(([collection, migration]) =>
     !declarations.some(seed => seed.collection === collection && seed.schemaVersion === 6 && seed.migrationId === migration))) return;
@@ -1369,16 +1426,10 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     const directory = path.dirname(filename);
     assertSqliteInitializationAuthority(filename);
     assertStateStartupMutation(directory, "pipeline format six migration");
-    const leases = prepare<LeaseRow, []>(
-      "SELECT * FROM state_leases WHERE collection IN ('pipelines','pipelines_archive')",
-    ).all();
-    if (leases.some(lease => stateLeaseOwnerAlive({ pid: lease.owner_pid, startIdentity: lease.owner_start_identity }))) {
-      throw new FileTransactionBusyError("pipeline format upgrade is waiting for a collection writer");
-    }
-    backupFormatFive(filename, db);
+    if (!backedUp) backupFormatFive(filename, db);
     const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
       "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
-      "pipeline_integration_format", "pipeline_repository_resolver_capacity", "pipeline_keep_format_six", "pipeline_require_archive_references"];
+      "pipeline_integration_format", "pipeline_repository_resolver_capacity", "pipeline_keep_format_six", "pipeline_require_six_writer", "pipeline_require_archive_references"];
     const installed = new Map(prepare<{ name: string; sql: string | null }, SQLQueryBindings[]>(
       `SELECT name,sql FROM sqlite_master WHERE name IN (${names.map(() => "?").join(",")})`,
     ).all(...names).map(row => [row.name, row.sql]));
@@ -1429,7 +1480,7 @@ export function initializeStateCollections(
     assertSqliteInitializationAuthority(filename, true);
     return;
   }
-  const db = openDatabase(filename);
+  const db = openDatabase(filename, seeds);
   try {
     if (!options.reimportExisting && collectionMarkersMatch(db, seeds)) {
       assertSqliteInitializationAuthority(filename, allowFencedExisting);
@@ -4996,7 +5047,8 @@ export class SqliteStateCollection<T> {
   private acquireLeaseSync(_waitMs?: number): string {
     assertCheckpointFence(this.filename);
     return stateLockAttempt("state.lease", () => withStateWriter(this.filename, (db) => {
-      const ownerToken = crypto.randomUUID();
+      const ownerToken = pipelineMigrations.has(this.options.collection) && acceptsCollectionSchema(6, this.options)
+        ? `pipeline-six:${crypto.randomUUID()}` : crypto.randomUUID();
       const acquired = withLeaseDurability(db, () => this.tryAcquireLease(db, ownerToken));
       if (acquired === true) return ownerToken;
       this.assertDiskHasSpace();

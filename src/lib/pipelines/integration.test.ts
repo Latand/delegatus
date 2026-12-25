@@ -77,7 +77,15 @@ test("integration refuses a first admission that would appropriate a feature sta
   expect(after.state).toBe("completed");
 });
 
-test.each(["epoch", "reservation", "scope", "unknown publication", "foreign head", "target", "remote", "expected head", "policy", "comparison"] as const)("integration admission refuses racing %s", async change => {
+test("admission needs a confirmed branch even when the checkout has a default", async () => {
+  const p = finished();
+  delete p.merge!.refresh!.baseBranch;
+  savePipelines([p]);
+  expect((await startPipelineIntegration(p, ports())).error).toContain("base branch is unconfirmed");
+  expect(loadPipelines()[0]!.delivery!.active).toBe(false);
+});
+
+test.each(["epoch", "reservation", "branch", "scope", "unknown publication", "foreign head", "target", "remote", "expected head", "policy", "comparison"] as const)("integration admission refuses racing %s", async change => {
   const p = finished(); savePipelines([p]);
   const h = ports();
   h.exec = async () => {
@@ -87,6 +95,7 @@ test.each(["epoch", "reservation", "scope", "unknown publication", "foreign head
     if (change === "expected head") current.merge!.integration!.expectedRemoteHead = BASE;
     if (change === "epoch") current.delivery!.epoch++;
     if (change === "comparison") current.delivery!.disposition = "comparison";
+    if (change === "branch") current.merge!.refresh!.baseBranch = "other";
     if (change === "reservation") current.merge!.refresh!.key = "new-reservation";
     if (change === "scope") current.project = "other-fixture";
     if (change === "unknown publication") current.merge!.effectUncertain = true;
