@@ -52,6 +52,8 @@ const senderFaults = (page: import("playwright-core").Page) => page.evaluate(() 
     const lines: DOMRect[] = [];
     for (const words = document.createTreeWalker(body, NodeFilter.SHOW_TEXT); words.nextNode();) {
       const text = words.currentNode;
+      /* An attachment's caption comes after the time and is not its words. */
+      if (text.compareDocumentPosition(end) & Node.DOCUMENT_POSITION_PRECEDING) break;
       if (!text.textContent!.trim() || text.parentElement!.closest("[data-message-sender], .tl-own-time, .tl-own-status, .sr-only, button")) continue;
       const range = document.createRange();
       range.selectNodeContents(text);
