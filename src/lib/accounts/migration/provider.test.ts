@@ -161,6 +161,8 @@ function titledProviderSource(source: NativeGeneration): NativeGeneration {
     ...source,
     launchProfile: emptyLaunchProfile({
       ...source.launchProfile,
+      cwd: path.dirname(source.path),
+      sandbox: "restricted",
       title: source.launchProfile.title ?? "Migrate provider fixture",
     }),
   };
@@ -1569,6 +1571,9 @@ test.each([false, true])(`Codex successor validates ${expected} access on authen
     source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: profile, historyHash: null, host: null, createdAt: "now", archivedAt: null },
     recordContinuityPath(pathname: string) { recorded.push(pathname); },
   } as Parameters<SuccessorProviderPort["create"]>[0] & { recordContinuityPath(pathname: string): void };
+  await expect(provider.create({ ...input, source: { ...input.source, launchProfile: emptyLaunchProfile() } }))
+    .rejects.toThrow("original access settings are missing or invalid");
+  expect(recorded).toEqual([]);
   await expect(provider.create(input)).rejects.toThrow("target Codex account is not authenticated");
   const stagedSourcePath = path.join(target.transcriptRoot, "2026", "07", "10", `rollout-${sourceId}.jsonl`);
   const failedTargetCopy = path.join(target.transcriptRoot, "2026", "07", "10", `rollout-${forkId}.jsonl`);
