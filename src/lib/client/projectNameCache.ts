@@ -90,3 +90,6 @@ export function resetProjectNameCacheForTest(): void {
   parsedRaw = undefined;
   parsed = {};
 }
+
+export const RAIL_HIDDEN_STORAGE_KEY = "llv:rail-hidden:v1";
+export const OVERVIEW = "__overview__";

@@ -3,6 +3,7 @@ import type { FilesWorkLinks } from "./forge/workLinks";
 import type { Pipeline, PipelineStageAttempt, PipelineStageReport, StageVerdict } from "./pipelines/types";
 import type { PrototypeReviewNotice } from "./prototypeReview/types";
 import { setFingerprint } from "./fingerprint";
+import { stageConfigurable } from "./pipelines/stageChip";
 import { laneStopKind } from "./pipelines/laneStop";
 import { DONE_TASK_BOARD_RETENTION_MS } from "./tasks/boardVisibility";
 import { withTaskCompletion } from "./tasks/completion";
@@ -238,7 +239,7 @@ function attemptSkeleton(attempt: PipelineStageAttempt, latest: boolean, stop = 
 }
 
 /** A lane as the board reads it: the attempt skeletons and the latest report
-    per stage. Stage prompts, the pinned specification and report prose load
+    per stage. Frozen prompts, the pinned specification and report prose load
     with the lane when a stage, its editor or a report is opened; an empty
     prompt on an `omitted` row means «not read yet», never «no prompt». */
 export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?: Record<string, string[]>): Pipeline {
@@ -270,7 +271,9 @@ export function laneSummary(pipeline: Pipeline, boardRevision?: string, linked?:
     cursor: pipeline.cursor ? { ...pipeline.cursor, input: null } : null,
     stages: pipeline.stages.map(stage => ({
       ...stage,
-      "prompt": "",
+      // Tabs from before deferred prompts edit unstarted stages straight
+      // from this row, including while a detail read is outstanding.
+      "prompt": stageConfigurable(pipeline, stage.id) ? stage.prompt : "",
       ...(stage.effectiveRole ? { effectiveRole: { ...stage.effectiveRole, promptScaffold: null } } : {}),
     })),
     runs: pipeline.runs.map(run => {

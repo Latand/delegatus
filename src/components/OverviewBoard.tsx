@@ -14,6 +14,7 @@ import type { Pipeline } from "@/lib/pipelines/types";
 import type { Workflow } from "@/lib/workflows/types";
 
 import { CatalogFailureNotice } from "./CatalogFailureNotice";
+import { OVERVIEW } from "@/lib/client/projectNameCache";
 import { KanbanSkeleton, PhoneKanbanSkeleton } from "./skeletons";
 import { FolderPlus, Search } from "./icons";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
@@ -232,7 +233,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
       ) : degraded || allSummaries.length ? null : !loaded ? (
         /* Not answered yet (#2071): the shape of the board, never the first
            run, which is a claim that nothing exists. */
-        isMobile ? <PhoneKanbanSkeleton seat={false} /> : <KanbanSkeleton overview />
+        isMobile ? <PhoneKanbanSkeleton project={OVERVIEW} seat={false} /> : <KanbanSkeleton overview />
       ) : (
         /* First run (issue #1162). A board with nothing on it used to state
            the fact and stop there; it now says where sessions come from and

@@ -1856,7 +1856,7 @@ test("operator-held steps retain attention across paused and running references"
     expect(phone.columns.blocked.needsYou).toBe(1);
     expect(phone.columns.blocked.pinned).toHaveLength(1);
     expect(phone.columns.blocked.pinned[0]!.card.id).toBe(card.id);
-    expect(phone.columns.blocked.pinned[0]!.edge).toBe("warning");
+    expect(phone.columns.blocked.pinned[0]!.resolve().edge).toBe("warning");
   }
 });
 

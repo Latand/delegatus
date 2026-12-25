@@ -726,7 +726,7 @@ export function RailHeaderMenu({ project }: { project: string | null }) {
  * mount the rail at all while it is hidden; the key lives here beside the
  * footer's so the two rail choices are read from one place.
  */
-export const RAIL_HIDDEN_STORAGE_KEY = "llv:rail-hidden:v1";
+export { RAIL_HIDDEN_STORAGE_KEY } from "@/lib/client/projectNameCache";
 
 /** Where this browser remembers whether the rail's footer is folded away. */
 export const RAIL_FOOTER_STORAGE_KEY = "llv:rail-footer:v1";

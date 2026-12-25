@@ -39,6 +39,7 @@ import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/dismissalOverlay";
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
+import { openConversationView } from "./onDemand/conversation";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { needsYouCounts } from "./attention/needsYouPanel";
@@ -641,6 +642,7 @@ function ViewerApp() {
       setStaleFocusNotice(false);
       const next = readHash();
       if (next.filePath || next.conversationId) {
+        openConversationView();
         dispatchCatalogPin({ kind: "release" });
         setFocusRequest(null);
         setPendingHash(next);
@@ -1003,6 +1005,7 @@ function ViewerApp() {
      carries the project, so no separate project entry is written. */
   const openFile = useCallback(
     (file: FileEntry) => {
+      openConversationView();
       const key = projectKey(file);
       queueColumnOpen(key, file.path, isChildConversation(file));
       applyProject(key);

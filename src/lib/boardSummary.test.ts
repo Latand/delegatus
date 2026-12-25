@@ -261,10 +261,13 @@ test("an expired task's admissions are filtered to its kept rows, so resurfacing
 test("lanes keep attempt skeletons, the latest report per stage and their stored revision", () => {
   const summary = boardSummary(input());
   const running = summary.pipelines.find(row => row.id === "running")!;
-  // Prompts, the specification and report prose are read with the lane.
+  // Frozen prompts, the specification and report prose are read with the lane.
   for (const row of summary.pipelines) {
     expect(row).not.toHaveProperty("spec");
-    expect(row.stages.map(stage => stage.prompt)).toEqual(["", ""]);
+    for (const stage of row.stages) {
+      const frozen = row.state === "completed" || row.state === "closed" || row.runs.some(run => run.stageId === stage.id && run.attempts.length);
+      expect(stage.prompt).toBe(frozen ? "" : pipelines.find(lane => lane.id === row.id)!.stages.find(full => full.id === stage.id)!.prompt);
+    }
   }
   expect(running.boardRevision).toBe("revision-running");
   expect(running.omitted).toEqual({ texts: true });

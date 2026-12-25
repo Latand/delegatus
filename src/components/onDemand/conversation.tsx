@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, type ComponentType } from "react";
+import { useLayoutEffect, useRef, type ComponentType } from "react";
 
+import type { LogFeedProps } from "../LogFeed";
+import { useLogReader } from "../feed/useLogReader";
 import { FeedSkeleton, SKELETON_BAR } from "@/components/skeletons";
 import { useAgentCapabilities } from "@/components/useAgentCapabilities";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -9,7 +11,7 @@ import { part, pick } from "@/lib/client/part";
 import { useLocale } from "@/lib/i18n";
 
 import { LoadFailure } from "./LoadFailure";
-import { FailureToast, onDemand, type Frame } from "./onDemand";
+import { FailureToast, onDemand, usePart, type Frame } from "./onDemand";
 
 /*
  * The conversation view, downloaded when a conversation is first opened. Its
@@ -17,27 +19,22 @@ import { FailureToast, onDemand, type Frame } from "./onDemand";
  * has its place at once and the transcript and the composer come into it.
  */
 const view = part(() => import("@/components/conversation/view"));
+/** Begin the download on the open gesture, alongside resolving the link. */
+export function openConversationView() {
+  void view.load().catch(() => {});
+}
+
 type View = Awaited<ReturnType<typeof view.load>>;
 const ofView = <P extends object>(choose: (loaded: View) => ComponentType<P>, frame: NoInfer<Frame<P>>) => onDemand(pick(view, choose), frame);
 
-/** Brings the view in once the browser is idle, so that a board already drawn opens its first conversation without a wait. */
-export function useConversationAtIdle(wanted: boolean): void {
-  useEffect(() => {
-    if (!wanted) return;
-    const load = () => { void view.load().catch(() => {}); };
-    if (typeof requestIdleCallback !== "function") {
-      const timer = setTimeout(load, 1_000);
-      return () => clearTimeout(timer);
-    }
-    const idle = requestIdleCallback(load, { timeout: 5_000 });
-    return () => cancelIdleCallback(idle);
-  }, [wanted]);
+/** Start reading on open, alongside the download. A failure pauses the
+    subscription until the reader retries or leaves. */
+export function LogFeed(props: LogFeedProps) {
+  const state = usePart(view);
+  const reader = useLogReader({ ...props, paused: props.paused || Boolean(state.failure) });
+  if (state.ready) return <state.value.LogFeed {...props} reader={reader} />;
+  return state.failure ? <div className="flex min-h-0 flex-1 flex-col justify-center px-4"><LoadFailure failure={state.failure} /></div> : <FeedSkeleton />;
 }
-
-/** The transcript's own loading shape, which it goes on showing while it reads. */
-export const LogFeed = ofView((loaded) => loaded.LogFeed, function LateFeed({ failure }) {
-  return failure ? <div className="flex min-h-0 flex-1 flex-col justify-center px-4"><LoadFailure failure={failure} /></div> : <FeedSkeleton />;
-});
 
 /**
  * The composer's box while it downloads. The field takes the keyboard, since

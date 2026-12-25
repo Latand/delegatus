@@ -60,7 +60,7 @@ const LATE: Record<string, readonly string[]> = {
 };
 
 const root = path.resolve(import.meta.dir, "../..");
-const ENTRIES = ["src/app/page.tsx", "src/app/layout.tsx"];
+const ENTRIES = ["src/app/page.tsx", "src/app/layout.tsx", "src/components/Viewer.tsx"];
 
 /* The browser build's own replacements (`next.config.ts`). */
 const alias = (() => {
@@ -81,8 +81,8 @@ function resolveImport(specifier: string, from: string): string | null {
 const transpilers = { ".ts": new Bun.Transpiler({ loader: "ts" }), ".tsx": new Bun.Transpiler({ loader: "tsx" }) };
 
 /** Every module of the first load, with the module that first reached it. Type-only imports are erased. */
-function firstLoad(): Map<string, string | null> {
-  const reachedFrom = new Map<string, string | null>(ENTRIES.map((entry) => [path.join(root, entry), null]));
+function firstLoad(entries = ENTRIES): Map<string, string | null> {
+  const reachedFrom = new Map<string, string | null>(entries.map((entry) => [path.join(root, entry), null]));
   for (const file of reachedFrom.keys()) {
     const transpiler = transpilers[path.extname(file) as keyof typeof transpilers];
     if (!transpiler) continue;
@@ -100,6 +100,14 @@ function chain(file: string): string {
   for (let at: string | null | undefined = file; at; at = loaded.get(at)) steps.unshift(path.relative(root, at));
   return steps.join(" -> ");
 }
+
+test("the first phone links need neither the dashboard nor the full catalog client", () => {
+  const boot = firstLoad(ENTRIES.slice(0, 2));
+  expect(boot.has(path.join(root, "src/components/ViewerStart.tsx"))).toBe(true);
+  for (const file of ["src/components/Viewer.tsx", "src/hooks/useFiles.ts", "src/components/mobile/MobileKanban.tsx"]) {
+    expect(boot.has(path.join(root, file)), file).toBe(false);
+  }
+});
 
 test("the walk sees the board", () => {
   expect(loaded.has(path.join(root, "src/components/Viewer.tsx"))).toBe(true);

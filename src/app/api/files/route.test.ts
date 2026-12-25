@@ -4112,7 +4112,8 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
-    stages: [{ id: "build", kind: "run", prompt: "Editable prompt", next: null, effectiveRole: role }] });
+    stages: [{ id: "build", kind: "run", prompt: "Started prompt", next: "check", effectiveRole: role },
+      { id: "check", kind: "run", prompt: "{{task}}\n\nReview the invoice", next: null, effectiveRole: role }] });
   lane.runs = [{ stageId: "build", attempts: [{
     n: 1, state: "failed", effectiveRole: { ...role, model: "historical-model", promptScaffold: "Frozen attempt instructions" },
     input: "Full input", output: "Full output", error: "Full failure", verdict: { status: "fail", findings: ["Full finding"] },
@@ -4131,7 +4132,7 @@ test("summary clears scaffolds and attempt bodies while full reads retain frozen
     const data = await summary.json();
     /* The board summary (docs/design/board-cold-load-summary.md): stage
        scaffolds have no browser reader, and an editable lane keeps its prompt. */
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { id: string; prompt: string; effectiveRole: object }) => ({ ...stage, prompt: stage.id === "check" ? stage.prompt : "", effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
     const { pipelineRevision } = await import("@/lib/pipelines/store");
     expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
     expect(data.pipelines[0].omitted).toEqual({ texts: true });

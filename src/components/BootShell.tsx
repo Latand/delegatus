@@ -1,16 +1,15 @@
+import { useContext } from "react";
 import { ChevronDown, Ellipsis, Search } from "lucide-react";
 
 import { MOBILE_LAYOUT_QUERY } from "@/lib/attention/eligibility";
 import { PRODUCT_NAME } from "@/lib/brand";
 import { translate, type Locale, type MessageKey } from "@/lib/i18n";
-import { PROJECT_NAMES_STORAGE_KEY } from "@/lib/client/projectNameCache";
+import { OVERVIEW, PROJECT_NAMES_STORAGE_KEY, RAIL_HIDDEN_STORAGE_KEY } from "@/lib/client/projectNameCache";
 
 import { DelegatusMark } from "./brand/BrandMark";
 import { kanbanColumnTracks, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { SEAT_HEIGHT_VERSION, SEAT_SHORT_WINDOW, SEAT_STORAGE_KEY } from "./kanban/kanbanSeatStore";
-import { OVERVIEW } from "./projectModel";
-import { RAIL_HIDDEN_STORAGE_KEY } from "./ProjectRail";
-import { SKELETON_BAR, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
+import { FirstCardsContext, PhoneKanbanSkeleton, SKELETON_BAR, SkeletonRow, TITLE_SKELETON_BAR } from "./skeletons";
 
 /*
  * The first frame of the app (#2071, docs/design/skeletons-and-transitions.md
@@ -118,6 +117,7 @@ ${MODES.map((mode) => `[data-boot-shell][data-boot-mode="${mode}"] .kb [data-boo
 `;
 
 function PhoneShell() {
+  const first = useContext(FirstCardsContext);
   return (
     <div data-boot-phone="" className="h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
       <header className="flex h-[52px] shrink-0 items-center gap-0.5 border-b border-border bg-canvas px-1">
@@ -133,22 +133,24 @@ function PhoneShell() {
         <span className="flex h-11 w-11 shrink-0 items-center justify-center text-secondary"><Search className="h-5 w-5" aria-hidden /></span>
         <span className="flex h-11 w-11 shrink-0 items-center justify-center text-secondary"><Ellipsis className="h-5 w-5" aria-hidden /></span>
       </header>
-      <div role="status" aria-busy="true" className="flex min-h-0 flex-1 flex-col overflow-hidden pb-3">
-        <span className="sr-only"><Label k="dash.loadingBoard" /></span>
-        <div data-boot-project-only="">
-          <div className="flex min-h-[34px] items-center gap-1.5 px-3 pt-1.5 text-label font-semibold text-secondary"><Label k="mobile2.board.orchestrator" /></div>
-          <div className="px-3" aria-hidden>
-            <div className="flex min-h-14 items-center gap-3 rounded-[12px] bg-card px-3 py-2 shadow-1">
-              <span className="h-8 w-8 shrink-0 rounded-full bg-sunken" />
-              <span className="flex min-w-0 flex-1 flex-col gap-1.5"><Bar width="42%" height={12} /><Bar width="58%" height={10} /></span>
+      {first ? <PhoneKanbanSkeleton project={first.project} seat={first.project !== OVERVIEW} /> : (
+        <div role="status" aria-busy="true" className="flex min-h-0 flex-1 flex-col overflow-hidden pb-3">
+          <span className="sr-only"><Label k="dash.loadingBoard" /></span>
+          <div data-boot-project-only="">
+            <div className="flex min-h-[34px] items-center gap-1.5 px-3 pt-1.5 text-label font-semibold text-secondary"><Label k="mobile2.board.orchestrator" /></div>
+            <div className="px-3" aria-hidden>
+              <div className="flex min-h-14 items-center gap-3 rounded-[12px] bg-card px-3 py-2 shadow-1">
+                <span className="h-8 w-8 shrink-0 rounded-full bg-sunken" />
+                <span className="flex min-w-0 flex-1 flex-col gap-1.5"><Bar width="42%" height={12} /><Bar width="58%" height={10} /></span>
+              </div>
             </div>
           </div>
+          <div className="flex min-h-[34px] items-center gap-1.5 px-3 pt-1.5 text-label font-semibold text-secondary"><Label k="mobile2.board.working" /></div>
+          <div className="flex flex-col gap-1.5 px-3">
+            {Array.from({ length: 10 }, (_, index) => <SkeletonRow key={index} index={index} />)}
+          </div>
         </div>
-        <div className="flex min-h-[34px] items-center gap-1.5 px-3 pt-1.5 text-label font-semibold text-secondary"><Label k="mobile2.board.working" /></div>
-        <div className="flex flex-col gap-1.5 px-3">
-          {Array.from({ length: 10 }, (_, index) => <SkeletonRow key={index} index={index} />)}
-        </div>
-      </div>
+      )}
       <footer data-boot-project-only="" className="shrink-0 border-t border-border bg-card px-3 pb-[calc(6px+env(safe-area-inset-bottom))] pt-1.5">
         <div className="flex min-h-11 w-full items-center gap-2 rounded-full border border-border bg-sunken pl-2 pr-1.5 text-body text-muted">
           <span aria-hidden className="h-7 w-7 shrink-0 rounded-full bg-accent-soft" />

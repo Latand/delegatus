@@ -1,3 +1,4 @@
+import { runSeatSourceInWorker } from "@/lib/scanner/filesResponseWorker";
 import { performanceSpans } from "@/lib/performanceSpans";
 import { DeadlineExceededError } from "@/lib/deadline";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
@@ -1040,4 +1041,17 @@ export async function operatorSeatAgenda(project: string, seatConversationId?: s
   const { body, etag } = await operatorBoardBody();
   return seatAgendaInWorker(body, project, Date.now() / 1000, undefined, seatConversationId, pauses,
     { scope: createHash("sha1").update(projectionScopeKey(undefined, true, false)).digest("hex"), etag });
+}
+
+/** Only a prepared global operator board can answer this optional read.
+    No scan, new catalog build or per-project cache on the request path. */
+export async function operatorPhoneCards(project: string, status: string): Promise<string | null> {
+  if (!project || project.length > 1024 || (status !== "inbox" && status !== "assigned" && status !== "blocked" && status !== "done")) return null;
+  const scope = projectionScopeKey(undefined, true, false);
+  if (!projectionCache().has(scope)) return null;
+  const boardScope = createHash("sha1").update(scope).digest("hex");
+  try {
+    const response = await performanceSpans.wait("files.phone-cards", () => runSeatSourceInWorker({ type: "phone-cards", boardScope, project, status }));
+    return response.body === "null" ? null : response.body;
+  } catch { return null; }
 }

@@ -35,7 +35,7 @@ Other facts from the same copy that shape the design:
 | Phone board | `MobileKanban`, `overviewPhone`, `MobileFocusView` over the same `FilesData` | Same card fields | Same as desktop |
 | Card open | Desktop expanded card (`KanbanCard.tsx:748-842`), `TaskSheet`, phone `MobileTaskScreen` (`:638`, `:1286`, `:1361`) | `details`, full note and summary, every attempt's findings and report, stage prompts | Lazy full reads, merged by revision |
 | Details editor | `KanbanBoard.tsx:1154` `startEdit` seeds the draft from `task.details`. `saveText` (`:1181`) compares against it | `details` | Editing waits for the full record. Without that, the draft would start empty, see [Must not break](#what-the-build-must-not-break) |
-| Stage prompt editor | `StagePlaceholderPane.tsx:122-220`, `stageDrafts.ts:170-206` build the new prompt from `stage.prompt` | `stage.prompt` | Absent from every row. The editor, its preview and the menu's Edit wait for the full lane, see [Compact lane rows](#compact-lane-rows) |
+| Stage prompt editor | `StagePlaceholderPane.tsx:122-220`, `stageDrafts.ts:170-206` build the new prompt from `stage.prompt` | `stage.prompt` | Editable stages retain their words for older tabs. The current editor, its preview and the menu's Edit wait for the full lane. See [Compact lane rows](#compact-lane-rows) |
 | Hidden tray and phone hidden sheet | `model.offBoard`, `hiddenCount` (`KanbanBoard.tsx:2823`) | Title, status, revision of expired tasks | Carried rows plus server pages of older tasks, see [Paging](#paging-older-finished-tasks) |
 | Board search | `cardMatches` over `searchText` (title, description, hold, steps, member titles, lane task) | Drawn cards only | No change. Every input field stays in the projection |
 | Needs-you and attention (browser) | `Viewer.tsx:1139` `buildNeedsYouQueue` | Lanes' latest attempts, needs_decision report summary, findings, task prototype reviews and assignments | Unchanged inputs; clip cap matches the queue's own caps |
@@ -102,7 +102,7 @@ The newest row keeps `needsYouProjection.ts:119`'s "newer work" test identical. 
 | Part | Rule |
 |---|---|
 | Top level | Kept except `spec`, `decisionAnswers`, `publicationRecovery`, `graphEdits`, `terminalReap`, `creationRequest`. Adds `boardRevision = pipelineRevision(stored lane)` (`src/lib/pipelines/store.ts:42`), the same value `GET /api/pipelines/:id` returns as `revision` |
-| stages | Kept with `effectiveRole.promptScaffold: null` (no browser reader). `prompt` is `""` on every row: on an `omitted` row that means «not read yet» |
+| stages | Kept with `effectiveRole.promptScaffold: null` (no browser reader). `stageConfigurable` identifies stages an older tab can edit. They keep `prompt` including the wiring. Other stages use `""` until the full read |
 | runs → attempts, every attempt | Skeleton: n, state, startedAt, completedAt, conversationId, agentPath, launchId, sessionId, effectiveRole (scaffold null), historical, legacyReview, suspension, error (clipped, except on the attempt the lane stands stopped on), activatedBy, launchedBy, accountId, executionRuntime, providerWait, backgroundWait, restartRecovery, `definition.{runtime, role}` |
 | attempts, the latest per stage | Also `report` with status, at, result and verdict, plus `summary`. `summary` is complete when the attempt is `needs_decision`, clipped when only its verdict asks, and `null` otherwise. `provenance` is absent: only the server reads it, on the stored lane. The question line (`pipelineModel.ts:584`, `operatorAsk.ts:87`, `seatAgenda.ts:70`) therefore reads the author's whole text. Findings and `blockedReason` are clipped |
 | the attempt a lane stands stopped on | `error` complete. It is the stage `laneStopKind` names, on a `needs_decision` or `needs_review` lane, at its latest operational attempt. The chronology's Details row opens that text in place with no further read (`taskChronologyModel.ts`, `TaskChronology.tsx`), the cause is usually its last line, and the stop's class is read from the producer's phrase wherever it stands in the text (`laneStop.ts`). `stateDetail`, the lane's own copy of the same words, was already carried whole |
@@ -160,11 +160,11 @@ A projected row with a newer revision displaces the hydrated one. The hook that 
 
 ## Compact lane rows
 
-A second slice cuts what the first left on lane rows for the editors: every stage prompt, the pinned specification, report prose that asks nothing, and report provenance. On the synthetic state of the live size they were 43 % of the compressed body. Task rows keep their text, assignments and note, because search, the bands and the card face read them.
+The compact row leaves out prompts of stages that cannot be configured, the pinned specification, report prose that asks nothing and report provenance. Tabs from before this change edit directly from the summary while a full read is pending or unavailable. Keeping editable prompts protects a tab across a release. Task rows keep their text, assignments and note, because search, the bands and the card face read them.
 
 What each reader of a dropped field does now:
 
-- **First-message editor and preview** (`StageDraft.tsx`, `StagePlaceholderPane.tsx`). They draw the lane's loading line or its error with Retry until the full lane is read, and never an empty message. Words already read stay in place while a newer row waits for its own read.
+- **First-message editor and preview** (`StageDraft.tsx`, `StagePlaceholderPane.tsx`). They draw the lane's loading line or its error with Retry until the full lane is read, and never an empty message. An unsent draft stays visible and disabled while a newer row waits for its own read. The placeholder editor keeps the lane revision and original prompt with the draft. It rereads before saving, checks both, and submits the stage digest so that a concurrent change after that read also stops the write.
 - **Edit the first message in a stage's menu** (`KanbanBoard.tsx`). It reads the lane and opens the editor on the stored words. A read that fails says so in a receipt with Retry.
 - **What became of an edit the stage's start overtook** (`draftOutcome` in `stagesModel.ts`). A row without prompts answers `unread`, so the draft stays as it is while the board reads that lane, and only the full record says «delivered» or «not delivered».
 - **Report line** (`StageReportLine`). It already read the lane for an entry with text or findings; the empty string keeps that signal.
@@ -174,9 +174,13 @@ The projection's version (`PERSISTED_PROJECTION_VERSION`) rises with the shape, 
 
 ## What the phone draws first
 
-The board model is complete before the first card, so order, counts and tabs are final from the first frame. Drawing is not: `phoneColumnFill.tsx` draws the cards that cover the open column's screen, then the rest of that column, then each other column, one transition apiece. A touch between two steps is answered first, and every step only adds below what is drawn. A column still to come shows card placeholders. A board whose cards all fit one screen has nothing to spread and is whole in its first frame. A column opened at a kept offset is drawn whole at once, and a board this document has already drawn returns whole.
+On a fresh owner phone board, `ViewerStart.tsx` requests up to twelve card links from `GET /api/files?view=phone-cards` as the dashboard downloads. The files worker uses the global summary it already holds, selecting the requested project and column with the board's grouping, order and visibility functions. Each link carries the title, colour and available progress, and opens the task, pipeline or conversation by its existing hash. These rows live only in the loading frame. The regular summary still supplies search, counts, saved preferences and detail reads.
 
-Leaving a column takes nothing off it: what it has drawn stays drawn while another column is open. A closed column's placeholders are too short to hold a kept offset, so the browser cuts its scroll position down. No scroll of a column is recorded until that column is whole, and it then stands at the offset it was left at (`cold board` cases of the phone driver, at 390×664 with the orchestrator card).
+The route checks workspace ownership before and after the worker read and excludes delegated calls. Scoped readers, unavailable snapshots and restored scroll offsets use the regular loading path. Deep links go directly to their destination. Navigation, hiding the page and sign-out discard the short read.
+
+On the dashboard, ordering and counts use the shared model. Each phone row computes its display details when drawn or opened. `phoneColumnFill.tsx` draws the cards covering the open column, gives the browser a frame, then requests the rest of that column and each other column in transitions. A touch between two steps is answered first, and every step only adds below what is drawn. A column still to come shows card placeholders. A board whose cards all fit one screen has nothing to spread and is whole in its first frame. A column opened at a kept offset is drawn whole at once, and a board this document has already drawn returns whole.
+
+Leaving a column takes nothing off it: what it has drawn stays drawn while another column is open. A closed column's placeholders are too short to hold a kept offset, so the browser cuts its scroll position down. No scroll of a column is recorded until that column is whole, and it then stands at the offset it was left at (`cold board` cases of the phone driver, at 390×664 and 390×844 with the orchestrator card).
 
 ## Paging older finished tasks
 
@@ -223,6 +227,36 @@ All runs use one frozen copy of the work install's state. Nothing is measured ag
 
 ### Result of the page, lane-row and first-screen work
 
+On 25 December 2026, 09:33–09:49 UTC, two production builds made with Bun 1.4.0 and the same options ran on one prepared synthetic snapshot. The [aggregate readings](../../evidence/board-cold-load/phone-links.json) compare integration base `0001db4080` with the phone links and editor guards. Both catalogs held 1,803 tasks, 222 lanes and 690 conversations. The snapshot had 7,000 tasks, 250 lanes and 1,000 conversations. The registry indexes and server were warm. The release owner still needs to time a cold browser on the real board after deployment.
+
+Chromium and each server shared the same two cores. After a warm-up pair, the job alternated the starting side and ran only the measured server. One-minute load ranged from 7.88 to 14.61. Each open started with an empty browser cache. The phone used Ukrainian, 390×844, touch and fourfold CPU slowdown. Each cell gives the median of five opens per side and profile. Parentheses give the range.
+
+| Phone, milliseconds | Base, 5 MB/s, 20 ms | Branch, 5 MB/s, 20 ms | Base, 200 kB/s, 150 ms | Branch, 200 kB/s, 150 ms |
+|---|---:|---:|---:|---:|
+| Page download | 627 | 437 | 9,905 | 1,564 |
+| Page start until first catalog request | 1,221 | 102 | 1,154 | 261 |
+| Server and network until first byte | 24 | 313 | 263 | 397 |
+| First catalog download | 527 | 2 | 11,819 | 46 |
+| JSON parse | 83 | <1 | 58 | <1 |
+| Drawing and other work until paint | 1,308 | 905 | 1,308 | 44 |
+| **First titled card, estimated paint** | **3,843** (3,519–4,574) | **1,663** (1,558–2,027) | **24,665** (24,349–24,711) | **2,448** (1,957–2,599) |
+| Dashboard column in the document | 3,794 | 3,274 | 24,606 | 16,884 |
+| Last change in card count | 3,794 | 3,879 | 24,606 | 17,852 |
+
+Page download ends at the last static response before the request. Drawing covers the time between the end of the first data transfer and a frame plus a task after a titled card appeared, less the timed parse. Medians are independent. The first nine linked cards matched the dashboard order on all ten branch opens. Both sides finished with 65 cards and a 390 px document. The first response went from 2,339,983 compressed bytes (9,458,250 decoded) to 873 (2,178 decoded). The subsequent summary still exceeded 1 MB at 1,456,379 compressed bytes on the slow profile (7,426,348 decoded).
+
+| Production page | JS and CSS, gzip level 6, bytes | Unpacked JS, bytes |
+|---|---:|---:|
+| Base, both languages | 1,927,404 | 6,545,141 |
+| Branch, English | 420,226 | 1,191,294 |
+| Branch, Ukrainian | 458,909 | 1,465,486 |
+
+The build totals count distinct scripts and styles named by the page plus the selected dictionary. The dashboard starts downloading in parallel. Including those requests, Chromium counted 1,887,740 → 1,324,647 compressed static bytes requested before the first phone card. Only the Ukrainian dictionary appeared on the branch throughout the Ukrainian runs.
+
+**Desktop timing note.** On an unthrottled 1440×900 desktop the conversation view downloads on open alongside the transcript read. Neither of its two scripts was requested on the board in any of 28 pairs. Both arrived on opening. A link followed immediately after first paint (15 pairs) gave median first card 1,935 → 1,864 ms and first transcript row 754 → 819 ms (+8.6%). After the board settled (13 pairs), first card was 1,921 → 1,965 ms (+2.3%) and first row 261 → 359 ms (+98 ms, +37.5%). The settled first row exceeded the 10% goal. In a separate four-pair trace the loading frame appeared at 134 → 141 ms median.
+
+### Earlier measurement before the phone links and editor guards
+
 On 25 December 2026, 03:00–03:32 UTC, one job compared production builds of main `0001db4080` and the branch `cd22d6cf2f`. Both include the timeline conversation (#5430). The job pinned both sides and Chromium to the same two cores. Each server used a separate copy of one synthetic snapshot at the same path. It contained 7,000 tasks, 250 lanes and 1,000 conversations. Both catalogs carried 1,805 tasks and 222 lanes.
 
 Each pair alternated which side went first and paused the other server. After one warm-up pair, each open used a fresh browser context with an empty cache. The one-minute load at the start of each measured open ranged from 6.32 to 9.99. The phone used Ukrainian, a 390×844 touch viewport and fourfold CPU slowdown. Each cell gives the median of five opens per side and network. Parentheses give the range.
@@ -248,7 +282,7 @@ Chromium reported 1.89 → 1.32 MB of compressed static resources requested befo
 
 **What still stands before 5 s.** All five branch opens at 5 MB/s showed a card within 5 s. At 200 kB/s the page and catalog downloads alone took about 13.7 s combined. The catalog still exceeds 1 MB compressed. The next cuts are task rows and the shared board code. The release owner still needs to measure the deployed version on the real board.
 
-### First download after the dialog changes
+### Earlier first download after the dialog changes
 
 On 25 December 2026, two production builds compared main `0001db4080` with `cd22d6cf2f` on the same two cores. Both used Bun 1.4.0, `NEXT_PUBLIC_RUNTIME_UI=1 LLV_NEXT_BUILD_TYPES=off bun run build` and an isolated state directory. The compressed column sums the distinct scripts and styles named in the built `index.html`, each compressed separately at gzip level 6, plus the selected language when it loads separately. The script column excludes styles. Neither column includes HTML, response headers or the catalog.
 
@@ -281,7 +315,7 @@ All run by path through `scripts/gate-slot.sh` in isolated state (`HOME`, XDG, `
 ## What the build must not break
 
 - **A details save that erases text.** If `startEdit` seeded from the projected row, the draft would start empty and saving would overwrite the stored details. The editor seeds only from the hydrated record. A DOM test saves an edit on a card whose details were omitted and checks the request body.
-- **A stage prompt edit on a lane whose prompt was cut.** No row carries a prompt, so nothing may read an empty one as the stage's words. Every editor opens on the full lane, and a save reads the stored stage and sends its digest (`stageDrafts.ts`).
+- **A stage prompt edit on a lane whose prompt was cut.** Editors treat an omitted lane as incomplete even if an editable prompt is present for older clients. Every editor opens on the full lane, and a save reads the stored stage and sends its digest (`stageDrafts.ts`).
 - **The PATCH fence.** `revision` stays the stored value. Recomputing it would refuse every edit.
 - **Resurfacing.** `doneAdmissions` is filtered to kept rows, and every unadmitted row is kept. Dropping either would hide a finished task that gained new work.
 - **Attention parity.** The browser queue and the server needs-you answer read the same body. Clipping below 600 characters would make the server's answers differ from the board.
@@ -322,7 +356,7 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 
 - One to two minutes on the phone: transfer falls about tenfold (15.8 → about 1.6 MB gzip). Derivation covers about 1,550 instead of 6,922 tasks. The saved catalog fits under its cap, so a phone's second cold open paints before the network. The phone measurement verifies the 5 s figure on the operator's own data.
 - Card fields only, the rest lazily: done for every field no closed card reads. Assignments stay where the board needs them to place conversations and judge resurfacing.
-- Lanes compact, the rest lazily: attempt bodies, prompts, scaffolds, accounting and delivery journals leave the summary. Attempt skeletons stay because chronology, the timeline and chips read them.
+- Lanes compact, the rest lazily: attempt bodies, prompts of locked stages, scaffolds, accounting and delivery journals leave the summary. Attempt skeletons stay because chronology, the timeline and chips read them.
 - Remaining finished tasks page in: on scroll in the two surfaces that list them.
 - Under 1 MB: not met by this stage (about 1.56 MB gzip, 8.1 MB decoded predicted). The compact-row slice and its numbers are below.
 

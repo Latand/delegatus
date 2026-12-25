@@ -62,7 +62,7 @@ import { MobileSheet, MobileSheetCell, MobileSheetCells } from "./MobileSheet";
 import { ROW_ACTION_TONE, type MobileRowAction } from "./MobileSwipeRow";
 import { useMobileNav, useMobileNavStore, useSheetSelection } from "./mobileNav";
 import { mobileRowState } from "./mobileBoardModel";
-import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type PhoneColumn } from "./phoneKanbanModel";
+import { buildPhoneKanban, columnEmpty, nearestWithWork, type PhoneCard, type PhoneRow, type PhoneColumn } from "./phoneKanbanModel";
 import { firstScreenCards, PhoneColumnCards, usePhoneColumnFill } from "./phoneColumnFill";
 import { readPlace, usePhoneKanbanColumn, usePhoneKanbanDoneShown, writePlace } from "./phoneKanbanPlace";
 import { PhoneCardSkeleton } from "../skeletons";
@@ -1309,16 +1309,18 @@ export function MobileKanban(props: MobileKanbanProps) {
         const column = phone.columns[card.status];
         const index = model.columns[card.status].shown.findIndex((entry) => entry.id === card.id);
         if ([...column.pinned, ...column.cards].some((item) => item.key === card.id)) {
-          awaitedOlder.current.delete(id);
-          choose(card.status);
+          if (active !== card.status || timelineShown) {
+            choose(card.status);
+            continue;
+          }
           /* Down its own column to the card: the oldest finished stands last. */
           const page = pages.current.get(card.status);
           const element = page ? [...page.querySelectorAll<HTMLElement>("[data-phone-card]")].find((entry) => entry.getAttribute("data-phone-card") === card.id) : undefined;
-          if (page && element) {
-            const [outer, inner] = [page.getBoundingClientRect(), element.getBoundingClientRect()];
-            if (inner.bottom > outer.bottom) page.scrollTop += inner.bottom - outer.bottom;
-            else if (inner.top < outer.top) page.scrollTop -= outer.top - inner.top;
-          }
+          if (!page || !element) continue;
+          awaitedOlder.current.delete(id);
+          const [outer, inner] = [page.getBoundingClientRect(), element.getBoundingClientRect()];
+          if (inner.bottom > outer.bottom) page.scrollTop += inner.bottom - outer.bottom;
+          else if (inner.top < outer.top) page.scrollTop -= outer.top - inner.top;
           showReceipt(t("kanban.shownReceipt", { title: awaited.title }));
         } else if (card.status === "done" && index >= doneShown) {
           // Past the Done window: the window grows to it, and the next model draws it.
@@ -1339,7 +1341,10 @@ export function MobileKanban(props: MobileKanbanProps) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `choose` steers the pager when called; it is no input of what stands
-  }, [model, phone, storedTasks, olderTick, doneShown, project, t]);
+  }, [model, phone, storedTasks, olderTick, doneShown, project, t, active, timelineShown]);
+  const columnFilled = useCallback(() => {
+    if (awaitedOlder.current.size) setOlderTick(tick => tick + 1);
+  }, []);
 
   /* Show on a row of the sheet's own list. The stored `board` preference
      draws a task only until its retention ends, so a finished task past it
@@ -1362,14 +1367,14 @@ export function MobileKanban(props: MobileKanbanProps) {
   }, [controller, modelNow, nav, openOlder, t]);
 
   const [sheetFor, setSheetFor] = useState<string | null>(null);
-  const itemsByKey = useMemo(() => {
-    const map = new Map<string, PhoneCard>();
-    for (const status of KANBAN_STATUSES) {
-      const column = phone.columns[status];
-      for (const item of [...column.pinned, ...column.cards, ...column.unlinked]) map.set(item.key, item);
+  const sheetItem = useMemo(() => {
+    if (navState.sheet !== "card" || !sheetFor) return null;
+    for (const column of Object.values(phone.columns)) {
+      const row = [...column.pinned, ...column.cards, ...column.unlinked].find(item => item.key === sheetFor);
+      if (row) return row.resolve();
     }
-    return map;
-  }, [phone]);
+    return null;
+  }, [phone, navState.sheet, sheetFor]);
   /* The card's own Dismiss: everything it counts, whatever kind of card it is. */
   const dismissRow = (item: PhoneCard): SheetRow[] => item.reasons.length ? [{
     key: "dismiss",
@@ -1430,7 +1435,6 @@ export function MobileKanban(props: MobileKanbanProps) {
     }
     return rows;
   };
-  const sheetItem = navState.sheet === "card" && sheetFor ? itemsByKey.get(sheetFor) ?? null : null;
   /* The sheet goes with its card: a card that left the board (moved away by
      another device, hidden) takes the sheet down rather than acting on it, and
      so does an entry that came back without its card (a reload, #2105). */
@@ -1476,7 +1480,8 @@ export function MobileKanban(props: MobileKanbanProps) {
     }
   };
   const projectLabel = props.projectLabel;
-  const cardOf = (item: PhoneCard) => (
+  const cardOf = (row: PhoneRow) => drawCard(row.resolve());
+  const drawCard = (item: PhoneCard) => (
     <CardView
       key={item.key}
       item={item}
@@ -1567,7 +1572,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               className="h-full w-full min-w-full shrink-0 snap-start snap-always overflow-y-auto overflow-x-hidden overscroll-y-contain"
               onScroll={(event) => columnFill.scrolled(status, event.currentTarget.scrollTop)}
             >
-              <PhoneColumnCards key={project} status={status} fill={columnFill}>{(fill) => {
+              <PhoneColumnCards key={project} status={status} fill={columnFill} onFilled={columnFilled}>{(fill) => {
                 const whole = fill === "whole";
                 return columnEmpty(column) && !(status === "inbox" && remoteAgents.some((row) => !row.task)) ? (
                   <EmptyColumn project={project} column={column} columns={phone.columns} copy={props.emptyCopy} onJump={choose} onNewTask={props.onNewTask} onTellOrchestrator={props.onTellOrchestrator} />

@@ -73,12 +73,15 @@ export function usePhoneColumnFill(project: string, active: TaskStatus, pages: R
     if (!waiting.current.has(status)) writePlace(project, { offsets: { [status]: offset } });
   }, [project]);
   /* The first step follows the first frame; each column's own effect asks for the one after it. */
-  useEffect(advance, [advance]);
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(advance); });
+    return () => cancelAnimationFrame(frame);
+  }, [advance]);
   return { project, active, pages, small, join, advance, scrolled };
 }
 
 /** One column's cards, drawn as far as the board has got. Keyed by project. */
-export function PhoneColumnCards({ status, fill: { project, active, pages, small, join, advance }, children }: { status: TaskStatus; fill: PhoneColumnFill; children: (fill: ColumnFill) => ReactNode }) {
+export function PhoneColumnCards({ status, fill: { project, active, pages, small, join, advance }, children, onFilled }: { onFilled: () => void; status: TaskStatus; fill: PhoneColumnFill; children: (fill: ColumnFill) => ReactNode }) {
   const [drawnTo, setDrawnTo] = useState<ColumnFill>(() => small || drawn.has(project) ? "whole" : "waiting");
   /* The open column draws its first screen, and keeps it when another opens.
      A kept offset needs the cards above it, so that column opens whole. */
@@ -101,6 +104,11 @@ export function PhoneColumnCards({ status, fill: { project, active, pages, small
     if (offset > 0) page.scrollTop = offset;
     else if (page.scrollTop > 0) writePlace(project, { offsets: { [status]: page.scrollTop } });
   }, [whole, status, join, pages, project]);
-  useEffect(() => { if (whole && filled.current) advance(); }, [whole, advance]);
+  useEffect(() => {
+    if (whole && filled.current) {
+      onFilled();
+      advance();
+    }
+  }, [whole, advance, onFilled]);
   return children(opened);
 }

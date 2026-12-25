@@ -91,3 +91,37 @@ test("a failed download is told once, and Retry brings the conversation", async 
   await settle(() => asks[1]!.arrive());
   expect(document.querySelector("[data-real-feed]")).not.toBeNull();
 });
+
+test("one transcript subscription starts with the open, pauses on failure and survives the retry's arrival", async () => {
+  const { setLogFeedDependenciesForTests } = await import("../logFeedDependencies");
+  const events: string[] = [];
+  const { useEffect } = await import("react");
+  setLogFeedDependenciesForTests({
+    useLogTail(entry, paused) {
+      const path = entry?.path;
+      useEffect(() => {
+        if (paused || !path) return;
+        events.push("start " + path);
+        return () => { events.push("stop " + path); };
+      }, [paused, path]);
+      return { lines: [], linesStart: 0, size: 0, loading: true, error: null, tickTime: null,
+        paused: Boolean(paused), setPaused() {}, clear() {}, hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0 };
+    },
+  });
+  const start = "start " + file.path, stop = "stop " + file.path;
+  try {
+    await open();
+    expect(waitingFeed()).not.toBeNull();
+    expect(events).toEqual([start]);
+    await settle(() => asks[0]!.fail(new Error("offline")));
+    expect(events).toEqual([start, stop]);
+    await settle(() => failures()[0]!.querySelector<HTMLElement>("button")!.click());
+    expect(events).toEqual([start, stop, start]);
+    await settle(() => asks[1]!.arrive());
+    expect(document.querySelector("[data-real-feed]")).not.toBeNull();
+    expect(events).toEqual([start, stop, start]);
+    await settle(() => root!.unmount());
+    root = null;
+    expect(events).toEqual([start, stop, start, stop]);
+  } finally { setLogFeedDependenciesForTests(null); }
+});

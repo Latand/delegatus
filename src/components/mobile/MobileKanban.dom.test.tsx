@@ -313,6 +313,7 @@ test("a column left before the board is whole keeps the cards it has drawn", asy
   expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
   // The column just opened draws its first screen at once.
   expect(drawn("blocked").length).toBeGreaterThanOrEqual(firstScreenCards(844));
+  for (let turn = 0; turn < 200 && drawn("assigned").length < 40; turn++) await sleep(20);
   await wholeBoard(host);
   expect(drawn("assigned")).toHaveLength(40);
   expect(drawn("assigned").slice(0, left.length).every((card, index) => card === left[index])).toBe(true);
@@ -1150,6 +1151,21 @@ test("Show on an older finished task reads its record and stands its card in Don
   /* The summary carries no task of the project and leaves two older ones out;
      twenty-one tasks finished just now fill the Done window of twenty. */
   const board = scriptOlderTasks("fixture", 2);
+  resetPhoneColumnFillForTests();
+  const frame = globalThis.requestAnimationFrame;
+  const held: FrameRequestCallback[] = [];
+  globalThis.requestAnimationFrame = callback => held.push(callback);
+  const bounds = dom.HTMLElement.prototype.getBoundingClientRect;
+  let measured = 0;
+  dom.HTMLElement.prototype.getBoundingClientRect = function () {
+    const rect = bounds.call(this);
+    if (this.getAttribute("data-phone-card") === "task:kept") {
+      measured++;
+      rect.y = 1200;
+      rect.height = 100;
+    }
+    return rect;
+  };
   const recent = Array.from({ length: 21 }, (_, index) => task(`recent-${String(index).padStart(2, "0")}`, "done"));
   const patches: string[] = [];
   const ports: TaskMutationPorts = {
@@ -1190,7 +1206,7 @@ test("Show on an older finished task reads its record and stands its card in Don
     flushSync(() => root.render(<Page shown />));
     await until(() => counts.at(-1) === 2, "the count of older tasks");
     expect(doneCount()).toBe("21");
-    expect(q(view, "[data-phone-kanban-more]")?.getAttribute("data-phone-kanban-more")).toBe("1");
+    expect(q(view, '[data-phone-kanban-waiting="done"]')).not.toBeNull();
     await openSheet();
     await board.answer(tasksAnswer(olderTask("kept", "fixture"), olderTask("gone", "fixture")));
     expect(olderRows()).toEqual(["kept", "gone"]);
@@ -1213,7 +1229,14 @@ test("Show on an older finished task reads its record and stands its card in Don
     await until(() => board.waiting() > 0, "the retried read");
     expect(receipt()).toBeNull();
     await board.answer(Response.json({ tasks: [full("kept")] }));
+    await until(() => readPlace("fixture").doneShown === 22, "the larger window");
+    expect(receipt()).toBeNull();
+    expect(card("kept")).toBeNull();
+    globalThis.requestAnimationFrame = frame;
+    for (const callback of held) callback(0);
     await until(() => receipt() !== null, "the receipt");
+    expect(measured).toBe(1);
+    expect(q(view, '[data-phone-kanban-column="done"]')!.scrollTop).toBe(1300);
     expect(receiptText()).toBe("«Invoice kept» is back on the board");
     expect(q(view, "[data-test-undo]")).toBeNull();
     expect(card("kept")).not.toBeNull();
@@ -1226,6 +1249,7 @@ test("Show on an older finished task reads its record and stands its card in Don
     // The card stands for the document: the board leaves the screen for a task and comes back with it.
     flushSync(() => root.render(<Page shown={false} />));
     flushSync(() => root.render(<Page shown />));
+    await until(() => card("kept") !== null, "card on return");
     expect(card("kept")).not.toBeNull();
     expect(doneCount()).toBe("22");
 
@@ -1244,6 +1268,8 @@ test("Show on an older finished task reads its record and stands its card in Don
     expect(patches).toEqual([]);
     expect(board.waiting()).toBe(0);
   } finally {
+    globalThis.requestAnimationFrame = frame;
+    dom.HTMLElement.prototype.getBoundingClientRect = bounds;
     flushSync(() => root.unmount());
     roots.splice(roots.indexOf(root), 1);
     resetOpenedOlderTasksForTests();

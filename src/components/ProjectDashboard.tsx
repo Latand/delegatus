@@ -65,7 +65,6 @@ import { clearWorkflowDraftStorage, dropLegacyWorkflowDrafts, isWorkflowDraftId 
 import { pushTaskToast, scrollClearOfToasts, TaskToastHost } from "./tasks/taskToast";
 import { cleanTitle } from "@/lib/title";
 import { MobileBoardDock, mobileBoardOf } from "./mobile/MobileBoard";
-import { useConversationAtIdle } from "./onDemand/conversation";
 import { MobileKanban } from "./mobile/MobileKanban";
 import { useMobileBoardRowActions } from "./mobile/MobileRowActions";
 import { attentionKey } from "./mobile/phoneKanbanModel";
@@ -505,7 +504,6 @@ function ProjectDashboardView({
      first painted board already reflects closes, worker-stack collapse and caps
      instead of flashing the raw scan snapshot and culling it. */
   const boardReady = boardFirstPaintReady(loaded || cached, board.loaded || board.cached);
-  useConversationAtIdle(boardReady && !isMobile);
   const prefs = useMemo<ColumnPrefs>(
     () => ({ manual: board.prefs.manual, hidden: board.prefs.hidden, expanded: board.prefs.expanded }),
     [board.prefs],
@@ -2492,7 +2490,7 @@ function ProjectDashboardView({
               {!boardReady ? (
                 /* The shape of what is coming: the board's tabs and cards, or
                    a conversation's feed when one is on top. */
-                catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton /> : <FeedSkeleton />
+                catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} /> : <FeedSkeleton />
               ) : mobileBoardLeaf ? (
                 /* The phone's board is the desktop's status columns (#2072
                    slice 4): the same bands, the same model and counts, one

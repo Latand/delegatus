@@ -21,12 +21,14 @@ import { writeProfile } from "@/components/runtimeProfile";
 import { ReceiptChip } from "@/components/runtime/ReceiptChip";
 import type { RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { Viewer } from "@/components/Viewer";
+import { ViewerStart } from "@/components/ViewerStart";
+import { firstPhoneCards } from "./firstPhoneCards";
 import { refreshTeamView, setTeamViewForTests } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
 import { WORKSPACE_STORAGE_KEY } from "@/components/team/workspacesClient";
-import { setVoiceCompanionAdapterForTests } from "@/components/voiceCompanion/VoiceCompanionHost";
+import { holdCompanionDownloadForTests, setVoiceCompanionAdapterForTests } from "@/components/voiceCompanion/VoiceCompanionHost";
 import type { VoiceCompanionAdapter } from "@/lib/voiceCompanion/contract";
 import { sampleCallHistory } from "@/components/voiceCompanion/transcriptSample.fixture";
 import { scenarioScript } from "@/lib/voiceCompanion/scenarios";
@@ -189,6 +191,15 @@ const MENU_STATE = new URLSearchParams(location.search).get("menu-state");
    what the head and its words cover is measured over real rows. `history` opens as after a reload, with no call of
    its own and `sampleCallHistory`'s three retained calls, which the conversation panel's picker opens (GitHub #2975). */
 const VOICE_SCENE = new URLSearchParams(location.search).get("voice");
+if (VOICE_SCENE === "download") {
+  holdCompanionDownloadForTests(() => new Promise<void>((resolve, reject) => {
+    Object.assign(window, { finishVoice: (ok: boolean) => {
+      Reflect.deleteProperty(window, "finishVoice");
+      if (ok) resolve();
+      else reject(new Error("offline"));
+    } });
+  }));
+}
 const timerToastsWaiting = Array.from({ length: VOICE_SCENE === "timer-burst" ? 5 : 1 }, (_, index) => `vt_012345678${index}abcdef`);
 Object.assign(window, { timerToastsWaiting });
 const VOICE_LONG = new URLSearchParams(location.search).has("voice-long");
@@ -1539,6 +1550,8 @@ if (WORKSPACES) {
 
 /* The one request that leaves the page: the evidence server draws task icons from lucide (#2102). */
 const serverFetch = window.fetch.bind(window);
+const firstLinks = new URLSearchParams(location.search).get("first-links");
+const dashboardRead = firstLinks && new Promise<void>(resolve => Object.assign(window, { releaseDashboard: resolve }));
 let agentEvidence: Promise<{ feed: string; provenance: unknown }> | null = null;
 const deliveredAgentEvidence = () => agentEvidence ??= serverFetch("/evidence/agent-message-label")
   .then((response) => response.json() as Promise<{ feed: string; provenance: unknown }>);
@@ -1824,6 +1837,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     });
   }
   if (url.pathname === "/api/files" && KANBAN) {
+    if (dashboardRead && url.searchParams.get("view") === "phone-cards") {
+      if (firstLinks === "unavailable") return new Response(null, { status: 204 });
+      return Response.json(firstPhoneCards({ files: kanbanFiles, tasks: kanbanTasks as import("@/lib/tasks/types").BoardTask[], pipelines: kanbanPipelines, flows: [] }, PROJECT, "assigned", null, now));
+    }
+    if (dashboardRead) await dashboardRead;
     return json({
       files: ROTATION && evidence.rotationGap ? kanbanFiles.filter((file) => file !== fmTarget) : kanbanFiles, projectCatalog: [{ project: PROJECT, conversations: kanbanFiles.length, smt: now - 20 }], flows: [], pipelines: kanbanPipelines,
       workflows: [], tasks: kanbanTasks, workLinks: kanbanLinks, systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) },
@@ -2271,4 +2289,4 @@ createRoot(document.getElementById("root")!).render(WORKSPACE_PARAMS.get("scenar
   : WORKSPACE_PARAMS.get("scenario") === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   : new URLSearchParams(location.search).has("switch-receipts")
   ? <SwitchReceiptFixture /> : new URLSearchParams(location.search).has("scroll-history")
-  ? <ScrollHistoryFixture /> : VOICE_SCENE ? <><Viewer /><VoiceFullSheet /></> : <Viewer />);
+  ? <ScrollHistoryFixture /> : firstLinks ? <ViewerStart /> : VOICE_SCENE ? <><Viewer /><VoiceFullSheet /></> : <Viewer />);
