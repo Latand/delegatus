@@ -740,7 +740,7 @@ test("after restart a new turn and agent records count while resume metadata and
   expect(f.status(id).protectedWork).toMatchObject({ recovered: 4, owed: 2, settledAt: iso(start + PROTECTED_WORK_BUDGET_MS) });
 });
 
-test("a Claude write without consumption stays owed until the continuation fails", async () => {
+test.each(["early", "late"] as const)("a failed Claude continuation stays named until independent recovery (%s)", async timing => {
   const agent = { ...host(1), hostKey: "claude:worker" };
   const f = fixture([agent]);
   const id = "checkout-no-echo";
@@ -765,11 +765,28 @@ test("a Claude write without consumption stays owed until the continuation fails
   observer.start();
   await observer.sample();
   expect(f.status(id).protectedWork).toMatchObject({ owed: 1, recovered: 0 });
-  f.clock.now += 10_000;
+  if (timing === "late") {
+    f.clock.now = start + PROTECTED_WORK_BUDGET_MS;
+    await observer.sample();
+    expect(f.status(id).protectedWork?.owed).toBe(1);
+    f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  } else f.clock.now += 10_000;
   store.update(cut.id, { state: "failed", resolvedAt: iso(f.clock.now), resolution: "timeout" });
   await observer.sample();
   expect(f.status(id).protectedWork).toMatchObject({ state: "needs_decision", recovered: 0, givenUp: 1,
     items: [{ conversationId: agent.conversationId, owner: agent.owner, reason: "The interruption continuation failed" }] });
+  observer.stop();
+  const settled = f.status(id).protectedWork!;
+  f.clock.now = start + 17 * 60_000;
+  const reader = f.reader({ ...f.evidence, progress: (row, from, until) => nativeWorkProgress(row, from, until, path, f.root) });
+  reader.start();
+  await reader.sample();
+  expect(f.status(id).protectedWork).toEqual(settled);
+  writeFileSync(path, JSON.stringify({ type: "assistant", sessionId: "worker", timestamp: iso(f.clock.now),
+    message: { content: "Finished" } }) + "\n");
+  await reader.sample();
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", protectedWork: { recovered: 1, givenUp: 0,
+    settledAt: settled.settledAt, deadlineAt: settled.deadlineAt, items: [{ reason: "The agent wrote new work after restart" }] } });
 });
 
 test("delivery proof follows a dated destination receipt for the exact generation, key and launch", () => {
@@ -946,7 +963,7 @@ test.each(["pending", "settled"] as const)("a refused switch preserves the prece
   expect(f.status(id).protectedWork).toMatchObject({ state: "recovered", owed: 0, recovered: 1 });
 });
 
-test.each(["work", "result only", "torn", "late work"] as const)("bounded transcript reads revisit work behind large results (%s)", async shape => {
+test.each(["work", "result only", "torn", "late work", "long work", "long result", "long torn"] as const)("bounded transcript reads revisit work behind large results (%s)", async shape => {
   const f = fixture([{ ...host(1), hostKey: "claude:worker" }]);
   const id = "checkout-large";
   f.deploy(id);
@@ -956,9 +973,13 @@ test.each(["work", "result only", "torn", "late work"] as const)("bounded transc
   f.clock.now += shape === "late work" ? 11 * 60_000 : 1000;
   const file = join(f.root, "worker-transcript.jsonl");
   const work = { type: "assistant", timestamp: iso(f.clock.now), message: { content: [{ type: "tool_use", name: "Read" }] } };
-  const result = { type: "user", timestamp: iso(f.clock.now), message: { content: [{ type: "tool_result", content: "x".repeat(140000) }] } };
-  writeFileSync(file, (shape === "result only" ? "" : JSON.stringify(work) + "\n") + (JSON.stringify(result) + "\n").repeat(4)
-    + (shape === "torn" ? "{" : ""));
+  const result = (length: number) => JSON.stringify({ type: "user", timestamp: iso(f.clock.now),
+    message: { content: [{ type: "tool_result", content: "x".repeat(length) }] } }) + "\n";
+  const large = JSON.stringify({ ...work, message: { content: [{ type: "tool_use", name: "Write",
+    input: { content: "y".repeat(180000) } }] } }) + "\n";
+  writeFileSync(file, shape.startsWith("long")
+    ? result(75000) + (shape === "long result" ? result(180000) : large) + result(110000) + (shape === "long torn" ? "{" : "")
+    : (shape === "result only" ? "" : JSON.stringify(work) + "\n") + result(140000).repeat(4) + (shape === "torn" ? "{" : ""));
   const evidence = { ...f.evidence, progress: (row, from, until) => nativeWorkProgress(row, from, until, file, f.root) } satisfies WorkEvidence;
   for (let i = 0; i < 7; i++) {
     const reader = f.reader(evidence);
@@ -985,4 +1006,149 @@ test("shared deployment records stay bounded while named and compact replies inc
     expect(compactDeployment(named).protectedWork).toEqual(named.protectedWork);
     expect(viewerDeploymentSummary(named).protectedWork).toEqual(named.protectedWork);
   }
+});
+
+test("Codex compaction and a bare start stay owed until a dated user turn arrives", async () => {
+  const f = fixture([host(1)]);
+  const id = "checkout-compaction";
+  f.deploy(id);
+  f.record(1);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  writeFileSync(join(f.dir, "protected-work", "handoffs", `deployment-${id}`, "successor"),
+    JSON.stringify({ generation: "next", startedAt: start }));
+  const ledger = new FileRuntimeEventStore(f.root);
+  const project = createEngineHostLedgerProjection();
+  const observer = f.reader({ ...f.evidence, progress: (row, from, until) =>
+    nativeWorkProgress(row, from, until, join(f.root, "transcript.jsonl"), f.root) });
+  observer.start();
+  const accountingAt = iso(++f.clock.now);
+  ledger.append("host-1", project({ kind: "turn-started", turnId: "compact", seq: 1, accountingAt }));
+  await observer.sample();
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+  ledger.append("host-1", project({ kind: "item", turnId: "compact", seq: 2, accountingAt, phase: "started",
+    item: { type: "contextCompaction", id: "control" } }));
+  ledger.append("host-1", project({ kind: "turn-ended", turnId: "compact", seq: 3, accountingAt, status: "error" }));
+  const item = { type: "userMessage", id: "input", content: [] };
+  ledger.append("host-1", project({ kind: "item", turnId: "other", seq: 4, accountingAt, phase: "completed", item }));
+  await observer.sample();
+  expect(f.status(id).protectedWork?.owed).toBe(1);
+  f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ state: "needs_decision", owed: 1 });
+  ledger.append("host-1", project({ kind: "turn-started", turnId: "task", seq: 5, accountingAt: iso(f.clock.now) }));
+  ledger.append("host-1", project({ kind: "item", turnId: "task", seq: 6, accountingAt: iso(f.clock.now), phase: "completed", item }));
+  await observer.sample();
+  expect(f.status(id).protectedWork).toMatchObject({ recovered: 1, items: [{ reason: "A new turn started after restart" }] });
+});
+
+test("a broken switch pointer loses neither census and only the newest receives late evidence", async () => {
+  const f = fixture([host(1), host(2)]);
+  mkdirSync(join(f.dir, "protected-work"));
+  writeFileSync(join(f.dir, "protected-work", "latest-switch.json"), "{");
+  for (const id of ["first", "second"]) {
+    f.deploy(id);
+    expect(f.status(id).protectedWork).toMatchObject({ state: "observing", owed: 2,
+      items: f.hosts.map(row => ({ hostKey: row.hostKey })) });
+    f.clock.now += PROTECTED_WORK_BUDGET_MS + 1;
+    expect(f.status(id).protectedWork?.settledAt).toBe(iso(f.clock.now - 1));
+  }
+  const cut = f.record(1);
+  f.deliver(cut.conversationId, cut.id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.writer.start();
+  await f.writer.sample();
+  expect(f.status("first").protectedWork).toMatchObject({ recovered: 0, owed: 2 });
+  expect(f.status("second").protectedWork).toMatchObject({ recovered: 1, owed: 1 });
+});
+
+test.each(["warm", "cold"] as const)("a missing preview array cannot hold serving admission (%s)", mode => {
+  const f = fixture([host(1)]);
+  const id = "checkout-preview";
+  const { apply, launcher } = f.dispatch(id);
+  const path = join(f.dir, "deployments.json");
+  const rows = JSON.parse(readFileSync(path, "utf8"));
+  delete rows[0].protectedWork.items;
+  writeFileSync(path, JSON.stringify(rows));
+  const controller = mode === "warm" ? apply : new ApplyController(f.dir);
+  expect(controller.observe({ ...launcher, launcher: { ...launcher.launcher, requestId: apply.current!.requestId } },
+    true, start + 500)).toBe("done");
+  expect(existsSync(launcher.requestFile)).toBe(false);
+  expect(new ApplyController(f.dir).current?.state).toBe("done");
+  expect(f.status(id)).toMatchObject({ phase: "succeeded", terminal: true,
+    protectedWork: { owed: 1, items: [{ hostKey: host(1).hostKey }] } });
+});
+
+test.each(["before settlement", "detail", "receipt", "both"] as const)("replies survive losing inventory sources (%s)", missing => {
+  const f = fixture(Array.from({ length: 6 }, (_, index) => host(index)));
+  const id = "checkout-lost";
+  f.deploy(id);
+  if (missing !== "before settlement") f.clock.now += PROTECTED_WORK_BUDGET_MS;
+  setSystemTime(new Date(f.clock.now));
+  const original = f.status(id).protectedWork!;
+  expect(original.items).toHaveLength(6);
+  if (missing !== "receipt") rmSync(join(f.root, original.inventory));
+  if (missing === "both" || missing === "receipt") rmSync(compactFile(f.dir, id));
+  const status = checkoutDeploymentByIdempotencyKey(f.dir, id)!;
+  for (const work of [status.protectedWork, compactDeployment(status).protectedWork, viewerDeploymentSummary(status).protectedWork]) {
+    if (missing === "both") expect(work).toMatchObject({ state: "needs_decision", owed: 6, inventoryError: expect.any(String) });
+    else expect(work).toEqual(original);
+  }
+});
+
+test.each(["report", "delivery", "historical", "other activation", "next switch"] as const)
+("a retry after a failed restart replacement stays bound to its activation (%s)", async shape => {
+  const f = fixture([]);
+  const id = "checkout-chain";
+  const activatedBy = { stageId: "plan", attempt: 1, edge: "pass" as const };
+  const attempt = { n: 1, state: "running", conversationId: host(1).conversationId, activatedBy } as PipelineStageAttempt;
+  const attempts = [attempt];
+  const lane = { id: "lane", state: "running", cursor: { stageId: "build", state: "running" },
+    runs: [{ stageId: "build", attempts }] } as Pipeline;
+  f.stages.push(lane);
+  f.deploy(id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  const recovery = { bootId: "boot", requestedAt: iso(++f.clock.now), lastRecordAt: null };
+  Object.assign(attempt, { state: "failed", restartRecovery: { ...recovery, replacementAttempt: 2 } });
+  attempts.push({ n: 2, state: "failed", activatedBy, restartRecovery: { ...recovery, replacedAttempt: 1 } } as PipelineStageAttempt);
+  f.writer.start();
+  await f.writer.sample();
+  expect(f.status(id).protectedWork?.givenUp).toBe(1);
+  f.clock.now = start + 17 * 60_000;
+  if (shape === "next switch") f.deploy("checkout-new");
+  attempts.push({ n: 3, state: "passed", historical: shape === "historical", launchId: "retry",
+    conversationId: "conversation_retry", activatedBy: { ...activatedBy, attempt: shape === "other activation" ? 2 : 1 },
+    report: shape === "delivery" ? null : { at: iso(f.clock.now), verdict: { status: "pass" } } } as PipelineStageAttempt);
+  if (shape === "delivery") f.deliver("conversation_retry", "spawn_retry");
+  lane.state = "completed";
+  await f.writer.sample();
+  expect(f.status(id).protectedWork).toMatchObject(shape === "delivery" || shape === "report"
+    ? { recovered: 1, givenUp: 0, items: [{ reason: expect.stringContaining("attempt 3") }] }
+    : { recovered: 0, givenUp: 1 });
+});
+
+test("refusing a switch after losing its predecessor pointer cannot reopen an older receipt", async () => {
+  const f = fixture([host(1)]);
+  f.deploy("older");
+  f.clock.now += PROTECTED_WORK_BUDGET_MS + 1;
+  expect(f.status("older").protectedWork?.owed).toBe(1);
+  const marker = join(f.dir, "protected-work", "latest-switch.json");
+  writeFileSync(marker, JSON.stringify({ id: "older", cutAt: null }));
+  const request = join(f.dir, "request-install.json");
+  expect(() => f.dispatch("refused", f.writer, () => writeFileSync(request, "{}"))).toThrow();
+  expect(f.status("refused").protectedWork?.noRestart).toBe(true);
+  expect(existsSync(marker)).toBe(false);
+  const cut = f.record(1);
+  f.deliver(cut.conversationId, cut.id);
+  await initializeRecipientInterruptionIndex(f.cuts);
+  f.writer.start();
+  await f.writer.sample();
+  expect(f.status("older").protectedWork?.owed).toBe(1);
+});
+
+test("replacing or refusing a prepared census removes both private copies", () => {
+  const f = fixture(Array.from({ length: 6 }, (_, index) => host(index)));
+  f.writer.prepare("unused");
+  f.writer.prepare("refused");
+  f.writer.capture("refused", "no-restart");
+  expect(readdirSync(join(f.dir, "protected-work")).filter(name => name.startsWith(".prepare-"))).toEqual([]);
 });

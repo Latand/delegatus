@@ -64,10 +64,17 @@ export function compactWorkVerdict(verdict: DeploymentWorkVerdict): DeploymentWo
   }) };
 }
 
+export function validWorkItems(work: DeploymentWorkVerdict): boolean {
+  return Array.isArray(work.items) && work.items.every(item => item && typeof item.reason === "string"
+    && ["owed", "recovered", "given_up"].includes(item.state)
+    && ["pipeline controller", "structured startup", "review flow", "operator"].includes(item.owner));
+}
+
 // Shared history and apply intents carry a fixed preview. Only the selected
 // deployment expands its inventory for a caller.
 const PREVIEW_SIZE = 4;
 export function workPreview(work: DeploymentWorkVerdict): DeploymentWorkVerdict {
+  if (!validWorkItems(work)) return { ...work, items: [], inventoryError: "The deployment work preview is unreadable" };
   return work.items.length <= PREVIEW_SIZE ? work : { ...work, items: work.items.slice(0, PREVIEW_SIZE) };
 }
 
@@ -97,7 +104,12 @@ export function prepareWorkInventory(file: string, id: string, generation: strin
       reason: identity.watching ? "Awaiting restart cut recognition" : "No recovery evidence for the captured turn",
     })) };
   writeJsonDurably(file, report, { space: 0 });
-  return summarizeInventory(report);
+  // Prepare the second copy off the serving thread. Only the preview
+  // crosses the worker pipe or enters the shared deployment history.
+  const full = summarizeInventory(report, "all");
+  const preview = workPreview(full);
+  if (preview !== full) writeJsonDurably(file + ".receipt", full, { space: 0 });
+  return preview;
 }
 
 export function readInventory(dir: string, id: string): WorkInventory {

@@ -10,7 +10,7 @@ import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
 import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
 import { recoverableRuntimeSwitch } from "@/lib/pipelines/runtimeSwitch";
-import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
+import { latestOperationalStageAttempt, sameActivation } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { restartCutEvidenceUnresolved, restartCutRecognized } from "@/lib/runtime/restartCutHold";
@@ -68,11 +68,19 @@ export async function nativeWorkProgress(row: Readonly<WorkRow>, from: number, u
     if (!Number.isSafeInteger(event.seq) || typeof event.turnId !== "string" || !event.turnId
       || event.turnId === row.turnRef || !inside(event.accountingAt)) continue;
     if (event.kind === "turn-started") {
-      if (codex) return recovered("A new turn started after restart");
-      // Claude announces a write to stdin before the child reads it. Only
-      // the broker's matching consumption echo confirms that turn.
       starts.add(event.turnId);
-    } else if (event.kind === "item" && event.phase === "completed" && starts.has(event.turnId)) {
+    } else if (event.kind === "turn-ended") {
+      starts.delete(event.turnId);
+    } else if (event.kind === "item" && starts.has(event.turnId)) {
+      // Manual compaction also starts a native Codex turn. Wait for the
+      // user input item even when a sample falls just after the start.
+      if (codex) {
+        if ((event.item as { type?: unknown } | null)?.type === "userMessage"
+          && (event.phase === "started" || event.phase === "completed")) return recovered("A new turn started after restart");
+        continue;
+      }
+      // Claude announces stdin writes before the child consumes them.
+      if (event.phase !== "completed") continue;
       const echo = event.deliveryEcho as { operationId?: unknown; at?: unknown } | undefined;
       if (echo?.operationId === event.turnId && inside(echo.at)) return recovered("A new turn started after restart");
     }
@@ -242,7 +250,7 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
   const lane = ports.pipeline(stage.pipelineId);
   const attempts = lane?.runs.find(run => run.stageId === stage.stageId)?.attempts;
   const attempt = attempts?.find(candidate => candidate.n === stage.attempt);
-  if (!attempt || row.conversationId && attempt.conversationId !== row.conversationId) return null;
+  if (!attempts || !attempt || attempt.historical || row.conversationId && attempt.conversationId !== row.conversationId) return null;
   const inWindow = (at?: string | null) => !!at && Date.parse(at) >= cutAt && Date.parse(at) < next;
   const delivered = (candidate: PipelineStageAttempt, key?: string) =>
     !!key && !!candidate.conversationId && ports.delivered(candidate.conversationId, key, {
@@ -251,32 +259,38 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     });
   if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
   const link = attempt.restartRecovery;
-  if (link?.replacementAttempt != null && inWindow(link.requestedAt)) {
-    const successor = attempts?.find(candidate => candidate.n === link.replacementAttempt
-      && candidate.restartRecovery?.replacedAttempt === attempt.n && candidate.restartRecovery.bootId === link.bootId);
-    if (successor && inWindow(successor.report?.at)) return recovered(`Replacement attempt ${successor.n} reported its outcome`);
-    if (successor?.launchId && delivered(successor, `spawn_${successor.launchId}`)) {
-      return recovered(`Replacement attempt ${successor.n} received its turn`);
+  const replacement = link && inWindow(link.requestedAt) ? link.replacementAttempt : undefined;
+  let successor: PipelineStageAttempt | undefined;
+  let later: PipelineStageAttempt | undefined;
+  // Retry and restart both preserve the incoming edge. A new review round
+  // can revisit this stage with different work. Stop at that boundary.
+  for (const candidate of attempts) {
+    if (candidate.historical || candidate.n <= attempt.n) continue;
+    if (!sameActivation(candidate.activatedBy ?? null, attempt.activatedBy ?? null)) break;
+    if (replacement != null && !successor) {
+      if (candidate.n !== replacement || candidate.restartRecovery?.replacedAttempt !== attempt.n
+        || candidate.restartRecovery.bootId !== link?.bootId) break;
+      successor = candidate;
+    } else later = candidate;
+    const label = candidate === successor ? "Replacement" : "Fresh";
+    if (inWindow(candidate.report?.at)) return recovered(`${label} attempt ${candidate.n} reported its outcome`);
+    if (candidate.launchId && delivered(candidate, `spawn_${candidate.launchId}`)) {
+      return recovered(`${label} attempt ${candidate.n} received its turn`);
     }
+  }
+  if (replacement != null) {
     if (successor && ["failed", "skipped", "needs_decision"].includes(successor.state)) {
       return givenUp(`Replacement attempt ${successor.n} ended ${successor.state} without confirmed delivery`);
     }
     if (lane?.state === "closed") return givenUp("The pipeline closed before the replacement received its turn");
-    return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
+    return { watching: false, reason: `Replacement attempt ${replacement} has no confirmed delivery` };
   }
   // A mechanical decision can still receive a lateStageReport.
   const placeholder = attempt.verdict?.status === "needs_decision" && !attempt.verdict.findings?.length
     && (attempt.pausedHostExit || recoverableRuntimeSwitch(attempt));
   if (attempt.verdict && !placeholder && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
-  const later = attempts?.findLast(candidate => !candidate.historical && candidate.n > attempt.n);
-  if (later) {
-    if (inWindow(later.report?.at)) return recovered(`Fresh attempt ${later.n} reported its outcome`);
-    if (later.launchId && delivered(later, `spawn_${later.launchId}`)) {
-      return recovered(`Fresh attempt ${later.n} received its turn`);
-    }
-    if (lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
-      return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
-    }
+  if (later && lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
+    return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
   }
   for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
     const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);

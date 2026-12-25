@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import type { InterruptionObligation } from "@/lib/runtime/interruptionObligations";
@@ -11,7 +11,7 @@ import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
 import { compactFile, handoffDirectory, mergeHandoff, pendingFile, pendingIds, readCompact,
   readPending, saveObservation, workAtDeadline } from "./protectedWorkStore";
 import { PROTECTED_WORK_BUDGET_MS, inventoryName, prepareWorkInventory, readInventory, summarizeInventory,
-  type CutIdentity, type WorkCutMode, type WorkInventory, type WorkRow } from "./protectedWorkInventory";
+  workPreview, type CutIdentity, type WorkCutMode, type WorkInventory, type WorkRow } from "./protectedWorkInventory";
 
 const SAMPLE_MS = 10_000;
 const LATE_SAMPLE_MS = 60_000;
@@ -20,7 +20,17 @@ const latestSwitch = (dir: string) => join(dir, "protected-work", "latest-switch
 type Switch = { id: string; cutAt: string };
 function readSwitch(dir: string): (Switch & { previous?: Switch }) | undefined {
   const file = latestSwitch(dir);
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
+  if (!existsSync(file)) return;
+  const valid = (value: Switch | undefined): value is Switch => typeof value?.id === "string" && !!value.id
+    && typeof value.cutAt === "string" && Number.isFinite(Date.parse(value.cutAt));
+  try {
+    const marker: Switch & { previous?: Switch } = JSON.parse(readFileSync(file, "utf8"));
+    if (valid(marker)) {
+      const previous = marker.previous;
+      return { id: marker.id, cutAt: marker.cutAt, ...(valid(previous) && { previous }) };
+    }
+  } catch { /* An unreadable pointer cannot authorize reopening its predecessor. */ }
+  console.error("[protected work] invalid deployment switch pointer");
 }
 
 // A prepared switch fences its predecessor immediately. Only a proven
@@ -164,7 +174,7 @@ export class CheckoutWorkObserver {
 
   constructor(private readonly dir: string, private readonly evidence: WorkEvidence, private readonly now: () => number) {}
 
-  /** Preparation owns a private file. A late worker can never overwrite the
+  /** Preparation owns private files. A late worker can never overwrite the
       admitted inventory. Only its bounded summary enters the Viewer. */
   prepare(id: string): void | Promise<void> {
     this.discardPrepared();
@@ -176,18 +186,22 @@ export class CheckoutWorkObserver {
       if (this.evidence.prepare) return this.evidence.prepare(file, id, generation, now)
         .then(verdict => {
           if (this.prepared === prepared) prepared.verdict = verdict;
-          else rmSync(file, { force: true });
+          else this.removePreparation(file);
         })
         .catch(error => console.error("[protected work] deployment census unavailable", error));
       prepared.verdict = prepareWorkInventory(file, id, generation, now, this.evidence.capture());
     } catch (error) { console.error("[protected work] deployment census unavailable", error); }
   }
 
-  private discardPrepared() {
-    if (this.prepared) {
-      try { rmSync(this.prepared.file, { force: true }); }
+  private removePreparation(file: string) {
+    for (const path of [file, file + ".receipt"]) {
+      try { rmSync(path, { force: true }); }
       catch (error) { console.error("[protected work] prepared census cleanup failed", error); }
     }
+  }
+
+  private discardPrepared() {
+    if (this.prepared) this.removePreparation(this.prepared.file);
     this.prepared = undefined;
   }
 
@@ -206,11 +220,13 @@ export class CheckoutWorkObserver {
       }
       if (existsSync(pendingFile(this.dir, id))) return readPending(this.dir, id).verdict;
       const existing = readCompact(this.dir, id);
-      if (existing) return existing;
+      if (existing) return workPreview(existing);
       let verdict: DeploymentWorkVerdict;
+      let preparedReceipt: string | undefined;
       if (mode === "switch" && this.prepared?.id === id && this.prepared.verdict) {
         renameSync(this.prepared.file, file);
         verdict = this.prepared.verdict;
+        preparedReceipt = this.prepared.file + ".receipt";
         this.prepared = undefined;
       } else if (existsSync(file)) {
         verdict = summarizeInventory(readInventory(this.dir, id));
@@ -233,7 +249,11 @@ export class CheckoutWorkObserver {
         }
         writeJsonDurably(pendingFile(this.dir, id), { generation, verdict }, { space: 0 });
       }
-      writeJsonDurably(compactFile(this.dir, id), verdict, { space: 0 });
+      const receipt = compactFile(this.dir, id);
+      if (preparedReceipt && existsSync(preparedReceipt)) {
+        mkdirSync(dirname(receipt), { recursive: true });
+        renameSync(preparedReceipt, receipt);
+      } else writeJsonDurably(receipt, verdict, { space: 0 });
       clearTimeout(this.timer);
       this.timer = undefined;
       this.schedule(0);
@@ -298,8 +318,8 @@ export class CheckoutWorkObserver {
     try {
       observation = this.evidence.read(row, Date.parse(report.cutAt), next, report.generation !== generation);
     } catch { observation = { reason: "Recovery evidence is unavailable" }; }
-    const parked = row.stage && observation.state === "given_up";
-    if (observation.state && !parked || row.watching && !observation.obligationId
+    // A failed automatic send does not rule out a manual continuation.
+    if (observation.state && observation.state !== "given_up" || row.watching && !observation.obligationId
       || from === null || !this.evidence.progress) return observation;
     const until = Math.min(next, this.now() + 1);
     const remaining = Math.min(SAMPLE_MS, budgetEnd - this.now());
@@ -325,8 +345,9 @@ export class CheckoutWorkObserver {
     const marker = latestSwitch(this.dir);
     const binding = fileToken(marker);
     if (!binding) return false;
-    const { id, cutAt } = JSON.parse(readFileSync(marker, "utf8"));
-    if (typeof id !== "string" || existsSync(pendingFile(this.dir, id))) return false;
+    const latest = readSwitch(this.dir);
+    if (!latest || existsSync(pendingFile(this.dir, latest.id))) return false;
+    const { id, cutAt } = latest;
     const current = readCompact(this.dir, id);
     if (!current?.settledAt || current.cutAt !== cutAt || !(current.owed || current.givenUp)) return false;
     if (this.now() <= Date.parse(current.settledAt)) return true;
@@ -337,23 +358,22 @@ export class CheckoutWorkObserver {
     const from = successorStart(this.dir, report);
     const budgetEnd = this.now() + SAMPLE_MS;
     // A crash between the detail and receipt writes leaves the count behind.
-    const eligible = (row: WorkRow) => row.state === "owed" || row.state === "given_up" && !!row.stage;
-    let changed = current.recovered !== report.rows.filter(row => row.state === "recovered").length;
+    const eligible = (row: WorkRow) => row.state === "owed" || row.state === "given_up";
+    const before = JSON.stringify(report.rows);
     for (const [index, row] of report.rows.entries()) {
       if (!eligible(row)) continue;
       if (index && index % 8 === 0) await yieldTurn();
       if (!this.active || binding !== fileToken(marker)) return true;
       const evidence = await this.recovery(row, report, this.now() + 1, from, budgetEnd);
       if (!this.active || binding !== fileToken(marker)) return true;
-      if (evidence.state === "recovered") {
-        Object.assign(row, evidence);
-        changed = true;
-      } else if (evidence.backfill) {
-        row.backfill = evidence.backfill;
-        changed = true;
-      }
+      // Preserve a definitive failure when its journal entry expires or a
+      // read is unavailable. A bound cut can still acquire an owner or fail.
+      if (evidence.state === "recovered" || evidence.state === "given_up"
+        || row.state === "owed" && evidence.obligationId) Object.assign(row, evidence);
+      else if (evidence.backfill) row.backfill = evidence.backfill;
     }
-    if (changed && this.active) {
+    if (this.active && (before !== JSON.stringify(report.rows)
+      || JSON.stringify(current) !== JSON.stringify(summarizeInventory(report, "all")))) {
       withFileTransactionAttempt(compactFile(this.dir, id), "deployment work receipt is busy", () => {
         if (binding === fileToken(marker) && version === fileToken(file)) saveObservation(this.dir, id, report);
       });
@@ -393,7 +413,7 @@ export class CheckoutWorkObserver {
     }
     if (this.now() >= deadline) return expire();
     if (before !== JSON.stringify(report) || report.settledAt
-      || JSON.stringify(summarizeInventory(report)) !== JSON.stringify(readCompact(this.dir, id))) {
+      || JSON.stringify(summarizeInventory(report, "all")) !== JSON.stringify(readCompact(this.dir, id))) {
       withFileTransactionAttempt(compactFile(this.dir, id), "deployment work receipt is busy", () => {
         if (fileToken(marker) !== markerVersion || fileToken(file) !== version || this.now() >= deadline) return;
         saveObservation(this.dir, id, report);

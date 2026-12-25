@@ -326,9 +326,11 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
     if (!Number.isSafeInteger(size)) return { integrity: "uncertain", records: [] };
     const file = handle;
     // Keep checking the live tail while walking one older page per sample.
-    // Overlap by half a page so a record that straddles the seek survives.
-    const page = async (end: number) => {
-      const seek = Math.max(0, end - nbytes);
+    // An older page includes one page of lookahead. Every row starting
+    // in the older page and fitting in nbytes then has its end in view.
+    const page = async (boundary: number) => {
+      const end = Math.min(size, boundary + nbytes);
+      const seek = Math.max(0, boundary - nbytes);
       const readSeek = Math.max(0, seek - 1);
       const buffer = Buffer.alloc(end - readSeek);
       let offset = 0;
@@ -359,11 +361,11 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
       if (before && before < size) {
         const earlier = await page(before);
         if (!earlier) return { integrity: "uncertain", records: [] };
-        jsonBuffer = Buffer.concat([earlier, tail]);
+        jsonBuffer = Buffer.concat([earlier, Buffer.from("\n"), tail]);
       }
       // If the file grew during the walk, start another pass from its new
       // end after reaching the beginning of this snapshot.
-      backfill = { size: resume ? cursor.size : size, before: before > nbytes ? before - Math.ceil(nbytes / 2) : 0 };
+      backfill = { size: resume ? cursor.size : size, before: before > nbytes ? before - nbytes : 0 };
     }
     const after = await handle.stat({ bigint: true });
     const pathAfter = await fs.promises.stat(pathname, { bigint: true });

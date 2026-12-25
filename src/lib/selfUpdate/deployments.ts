@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import type { ApplyIntent } from "./apply";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { compactWorkVerdict, readInventory, summarizeInventory, workPreview } from "./protectedWorkInventory";
+import { compactWorkVerdict, readInventory, summarizeInventory, validWorkItems, workPreview } from "./protectedWorkInventory";
 import { readCompact, workAtDeadline } from "./protectedWorkStore";
 
 function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] {
@@ -14,6 +14,7 @@ function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] 
   return rows;
 }
 function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdict, now: number | null) {
+  if (!validWorkItems(cut)) cut = workPreview(cut);
   if (cut.noRestart) return compactWorkVerdict(cut);
   const latest = readCompact(directory, id);
   let work = latest?.cutAt === cut.cutAt ? latest : cut;
@@ -21,11 +22,15 @@ function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdic
     work = workAtDeadline(directory, id, work);
   }
   // Expand after settlement, which can add handoff rows at the deadline.
-  if (!latest || work.items.length < work.owed + work.givenUp + work.recovered) {
+  if (latest?.cutAt !== cut.cutAt || work.items.length !== work.owed + work.givenUp + work.recovered) {
     try {
       const report = readInventory(directory, id);
       if (report.cutAt === cut.cutAt && (!work.settledAt || report.settledAt === work.settledAt)) work = summarizeInventory(report, "all");
     } catch { /* The last durable receipt still owns the deadline. */ }
+  }
+  if (work.items.length !== work.owed + work.givenUp + work.recovered) {
+    work = { ...work, state: work.settledAt ? "needs_decision" : "observing",
+      inventoryError: work.inventoryError ?? "The deployment work list is incomplete" };
   }
   return compactWorkVerdict(work);
 }
@@ -55,7 +60,7 @@ export function saveCheckoutDeployment(directory: string, status: ViewerDeployme
   const rows = storedCheckoutDeployments(directory);
   const index = rows.findIndex(row => row.deploymentId === status.deploymentId);
   const previous = rows[index]?.protectedWork;
-  const work = previous && !status.protectedWork?.noRestart ? previous : status.protectedWork;
+  const work = previous && validWorkItems(previous) && !status.protectedWork?.noRestart ? previous : status.protectedWork;
   rows[index < 0 ? rows.length : index] = { ...status, ...(work && { protectedWork: workPreview(work) }) };
   writeJsonDurably(join(directory, "deployments.json"), rows, { space: 0 });
 }
@@ -66,7 +71,8 @@ export function settleCheckoutDeployment(directory: string, intent: ApplyIntent)
   const phase = intent.state === "done" ? "succeeded" : intent.state === "failed" ? intent.rolledBack ? "rolled-back" : "failed"
     : intent.state === "switching" ? "host-handoff" : "building";
   const terminal = ["done", "failed"].includes(intent.state);
-  const cut = (!status.protectedWork || !status.protectedWork.noRestart && intent.protectedWork?.noRestart) && intent.protectedWork;
+  const cut = (!status.protectedWork || !validWorkItems(status.protectedWork)
+    || !status.protectedWork.noRestart && intent.protectedWork?.noRestart) && intent.protectedWork;
   if (!cut && status.phase === phase && status.terminal === terminal && status.error === (intent.detail ?? null)) return;
   saveCheckoutDeployment(directory, { ...status, ...(cut ? { protectedWork: cut } : {}), phase, terminal, error: intent.detail ?? null,
     updatedAt: new Date().toISOString(), revisionNumber: status.revisionNumber + 1 });
