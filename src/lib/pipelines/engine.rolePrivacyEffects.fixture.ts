@@ -14,7 +14,7 @@ import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { StructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryQueue";
 import { setStructuredDeliveryKick } from "@/lib/runtime/structuredDeliverySignal";
 import type { QueueEntry } from "@/lib/runtime/engineHost";
-import { StructuredInitialMessageTimeoutError, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
+import { INITIAL_MESSAGE_TIMEOUT_MS, StructuredInitialMessageTimeoutError, type SpawnedStructuredHost } from "@/lib/runtime/structuredSpawn";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { runtimeHostKindForEngine, type RuntimeSendCommand } from "@/lib/runtime/contracts";
 import { resolveSendReceipt } from "@/lib/runtime/sendSettlement";
@@ -203,6 +203,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
     }, id => hosts.get(id) ?? null);
     await queue.drain();
   };
+  let uncertainReads = 0;
   const client = {
     readSession: async identity => journal.readSession(identity),
     snapshot: async () => journal.snapshot(),
@@ -218,7 +219,14 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
         throw new Error("fixture journal read refused");
       }
       if (mode === "unreadable" && observing) throw new Error("fixture journal read refused");
-      return journal.operationResult(id);
+      const observed = journal.operationResult(id);
+      // The clock is frozen. Let the original send reach its confirmation
+      // deadline on a second uncertain read, without waiting in real time.
+      if (timing === "after-handoff" && id === `spawn_message_${launches[0]}` && observed?.receipt.status === "uncertain") {
+        uncertainReads++;
+        setSystemTime(new Date(Date.now() + INITIAL_MESSAGE_TIMEOUT_MS / 2));
+      }
+      return observed;
     },
     events: async after => journal.replay(after),
     transitionOperation: async (id, status, details, options) => {
@@ -729,6 +737,7 @@ export function registerRolePrivacyEffects(part: 0 | 1 | 2, testFile: string): v
       return;
     }
     if (timing === "after-handoff") {
+      expect(uncertainReads).toBeGreaterThanOrEqual(2);
       expect(journal.operationResult(originalId)?.receipt.status).toBe("uncertain");
       expect(defaults.spawnReceipt(launches[0]!)?.roleMemoryRetrySafe).not.toBe(true);
       journal.close();

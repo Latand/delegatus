@@ -236,7 +236,11 @@ test("Claude spawn policy seeds a fresh account from the shared user settings sn
 
   expect(settings.model).toBe("shared-model");
   expect(settings.env).toEqual({ SHARED: "kept", MCP_PROTOCOL_NEGOTIATION: "legacy", ...agentPublicationIdentityEnv(process.env) });
-  expect(settings.hooks.PreToolUse).toHaveLength(2);
+  expect(settings.hooks.PreToolUse).toMatchObject([
+    { matcher: "Bash" },
+    { matcher: "Edit|Write|MultiEdit|NotebookEdit" },
+    { matcher: NATIVE_MULTI_AGENT_HOOK_MATCHER },
+  ]);
 });
 
 test("Claude native MCP config keeps only granted servers out of the operator's registrations", () => {
