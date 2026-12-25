@@ -176,3 +176,27 @@ test.each([{ cmd: "pkill fixture-server" }, { command: ["bash", "-lc", "killall 
   expect(await child.exited).toBe(2);
   expect(await new Response(child.stderr).text()).toContain("PID-only");
 });
+
+test.each(["Edit", "Write", "apply_patch"])("retirement fences native %s in an open session", async tool => {
+  const { codexProcessCleanupConfig, retiredSeatDirectory } = await import("./processCleanupPolicy");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "seat-edit-"));
+  roots.push(home);
+  const groups = tool === "apply_patch" ? codexProcessCleanupConfig(home).hooks.PreToolUse
+    : JSON.parse(fs.readFileSync(applyClaudeSpawnPolicy(home, { allowSubagents: true }).settingsPath, "utf8")).hooks.PreToolUse;
+  const command = groups.find((group: { matcher: string }) => new RegExp(group.matcher).test(tool)).hooks[0].command;
+  const run = async (session: string) => {
+    const child = Bun.spawn(["sh", "-c", command], { stdin: "pipe", stdout: "ignore", stderr: "ignore" });
+    child.stdin.write(JSON.stringify({ session_id: session, tool_name: tool, tool_input: { content: "change" } }));
+    child.stdin.end();
+    return child.exited;
+  };
+  const old = "a".repeat(36);
+  expect(await run(old)).toBe(0);
+  fs.mkdirSync(retiredSeatDirectory(), { recursive: true });
+  const marker = path.join(retiredSeatDirectory(), old);
+  fs.writeFileSync(marker, JSON.stringify({ message: "Seat retired", conversationIds: [] }));
+  try {
+    expect(await run(old)).toBe(2);
+    expect(await run("b".repeat(36))).toBe(0);
+  } finally { fs.unlinkSync(marker); }
+});

@@ -501,7 +501,9 @@ export function applyClaudeSpawnPolicy(
   if (!hooks) throw new Error("Claude settings hooks must contain a JSON object");
 
   const preToolUse = withoutManagedHandlers(hooks.PreToolUse);
-  preToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: installProcessCleanupHook(home) }] });
+  const cleanup = { type: "command", command: installProcessCleanupHook(home) };
+  preToolUse.push({ matcher: "Bash", hooks: [cleanup] },
+    { matcher: "Edit|Write|MultiEdit|NotebookEdit", hooks: [cleanup] });
   let memoryHook: ReturnType<typeof installMemoryHook> = null;
   try { if (!options.cleanMemory) memoryHook = installMemoryHook(home, options.publicationEnv ?? process.env, options.memoryQueuePath ?? null); } catch { /* optional memory must never stop a launch */ }
   const promptHooks = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];
