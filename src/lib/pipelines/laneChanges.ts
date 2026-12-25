@@ -10,9 +10,8 @@ import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineWorktreeChanges } from "./git";
 import type { Pipeline } from "./types";
 
 /* A lane's committed changes for the review sheet
-   (docs/design/lane-diff-comments.md §1). The comparison follows the
-   merge-base rule `publicationChangedPaths` uses in git.ts, which stays
-   private and unchanged. Every git call runs in the repository checkout,
+   (docs/design/lane-diff-comments.md §1). The review and task files share one interval.
+   Every git call runs in the repository checkout,
    since worktrees share its refs and the lane's worktree may be gone. */
 
 export const LANE_CHANGE_LIMITS = { files: 200, uncommitted: 1_000 } as const;
@@ -57,9 +56,18 @@ async function commitOf(pipeline: LanePipeline, revision: string, exec: ExecPort
   return result.code === 0 && SHA_RE.test(sha) ? sha : null;
 }
 
-/** Head is the branch tip, else the last passed commit once the branch is
-    gone; base is the merge base with the fetched base branch, else baseRef. */
-export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPort): Promise<LaneRevisions | LaneChangeError> {
+export async function isAncestor(lane: LanePipeline, head: string, of: string, exec: ExecPort): Promise<boolean | "failed"> {
+  const result = await exec("git", ["merge-base", "--is-ancestor", head, of], lane.repoDir, undefined, GIT_OPTIONS);
+  if (result.code === 0) return true;
+  /* 1: not an ancestor; 128: git does not know the object. */
+  if (result.code === 1 || result.code === 128) return false;
+  return "failed";
+}
+
+/** Use the latest base merged into the lane, bounded by the lane's own
+    start. After landing the merge base is the head itself. Keep the start
+    separately so task files can also validate requests for earlier heads. */
+export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPort): Promise<(LaneRevisions & { taskBase: string | null }) | LaneChangeError> {
   let head = pipeline.branch ? await commitOf(pipeline, `refs/heads/${pipeline.branch}`, exec) : null;
   let headSource: LaneRevisions["headSource"] = "branch";
   if (!head && SHA_RE.test(pipeline.lastPassedCommit ?? "")) {
@@ -69,11 +77,23 @@ export async function resolveLaneRevisions(pipeline: LanePipeline, exec: ExecPor
   if (!head) return { error: "the lane has no branch and no passed commit to compare", code: "head_unavailable" };
   const baseBranch = pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH;
   const merged = await exec("git", ["merge-base", head, `refs/remotes/origin/${baseBranch}`], pipeline.repoDir, undefined, GIT_OPTIONS);
-  const mergeBase = merged.stdout.trim();
-  if (merged.code === 0 && SHA_RE.test(mergeBase)) return { base: mergeBase, head, baseSource: "merge-base", headSource };
-  const base = pipeline.baseRef ? await commitOf(pipeline, pipeline.baseRef, exec) : null;
-  if (!base) return { error: "the lane's base commit cannot be resolved", code: "base_unavailable" };
-  return { base, head, baseSource: "base-ref", headSource };
+  const mergeBase = merged.code === 0 && SHA_RE.test(merged.stdout.trim()) ? merged.stdout.trim() : null;
+  const created = pipeline.baseRef === mergeBase ? mergeBase : pipeline.baseRef ? await commitOf(pipeline, pipeline.baseRef, exec) : null;
+  const busy: LaneChangeError = { error: "git did not answer in time", code: "git_failed" };
+  let taskBase: string | null = null;
+  if (created) {
+    const within = created === head || created === mergeBase || await isAncestor(pipeline, created, head, exec);
+    if (within === "failed") return busy;
+    if (within) taskBase = created;
+    else if (!mergeBase || mergeBase === head) return { error: "the lane's base is not part of its history", code: "base_unavailable" };
+  }
+  if (taskBase && taskBase !== mergeBase) {
+    const useStart = !mergeBase || mergeBase === head || await isAncestor(pipeline, mergeBase, taskBase, exec);
+    if (useStart === "failed") return busy;
+    if (useStart) return { base: taskBase, head, baseSource: "base-ref", headSource, taskBase };
+  }
+  if (!mergeBase) return { error: "the lane's base commit cannot be resolved", code: "base_unavailable" };
+  return { base: mergeBase, head, baseSource: "merge-base", headSource, taskBase };
 }
 
 const nulFields = (stdout: string): string[] | null => (!stdout || stdout.endsWith("\0") ? stdout.split("\0").slice(0, -1) : null);
@@ -158,7 +178,10 @@ function totals(files: LaneChangeFile[]) {
 }
 
 async function readPatch(pipeline: LanePipeline, base: string, head: string, file: LaneChangeFile, exec: ExecPort): Promise<FileDiff | LaneChangeError> {
-  const patch = await exec("git", ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", base, head, "--", file.path], pipeline.repoDir, undefined, GIT_OPTIONS);
+  // A literal path still includes descendants. When a file replaces a directory
+  // (or vice versa), every descendant has the opposite status to the file.
+  const filter = file.op === "add" ? "A" : file.op === "delete" ? "D" : "MT";
+  const patch = await exec("git", ["--literal-pathspecs", "diff", `--diff-filter=${filter}`, "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", base, head, "--", file.path], pipeline.repoDir, undefined, GIT_OPTIONS);
   if (patch.code !== 0) return { error: "git could not read the file's diff", code: "git_failed" };
   // Each changed line can have three context lines on either side. Both blobs fit the byte check.
   const diff = diffFromGitFilePatch(file.path, file.op, patch.stdout, {
@@ -193,7 +216,7 @@ export async function laneChangeSummary(pipeline: Pipeline, run: ExecPort): Prom
       if (changes.ok) uncommitted = changes.paths.length;
     }
     return {
-      ...revisions,
+      base: revisions.base, head: revisions.head, baseSource: revisions.baseSource, headSource: revisions.headSource,
       branch: pipeline.branch,
       baseBranch: pipeline.baseBranch || DEFAULT_PIPELINE_BASE_BRANCH,
       files: pullRequest ? [] : files,

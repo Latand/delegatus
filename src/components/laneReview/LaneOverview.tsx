@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowUpRight } from "lucide-react";
-import { Fragment, useRef } from "react";
+import { Fragment, useLayoutEffect, useRef } from "react";
 
 import { useDocumentHand } from "@/components/preview/useDocumentHand";
 import type { TFunction } from "@/lib/i18n";
@@ -23,13 +23,37 @@ export function LaneOverview({ t, story, pages, summary, phone, onOpen, onStep }
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useDocumentHand(scrollRef, { min: 1, max: 1, onStep });
+  // Leave whole lines between the pinned filename and the end of the last diff.
+  // Measure the actual footer gap, including any safe area on a phone.
+  useLayoutEffect(() => {
+    const area = scrollRef.current;
+    const content = area?.firstElementChild;
+    const rows = area?.querySelectorAll<HTMLElement>("[data-lane-review-rows]");
+    const last = rows?.[rows.length - 1];
+    const title = last?.previousElementSibling;
+    const end = last?.lastElementChild;
+    if (!area || !content || !last || !title || !end || typeof ResizeObserver === "undefined") return;
+    const align = () => {
+      const gap = content.getBoundingClientRect().bottom - end.getBoundingClientRect().bottom;
+      const room = area.clientHeight - title.clientHeight - gap;
+      const line = parseFloat(getComputedStyle(last).lineHeight);
+      area.style.paddingBottom = room > 0 && last.clientHeight > room && line ? `${room % line}px` : "";
+    };
+    const observer = new ResizeObserver(align);
+    observer.observe(area, { box: "border-box" });
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      area.style.paddingBottom = "";
+    };
+  }, [summary]);
   const { pictures } = story;
   const { total, uncommitted } = summary;
   const nothing = t(uncommitted ? "laneReview.emptyYet" : "laneReview.empty", { count: uncommitted });
   return (
     <div ref={scrollRef} data-preview-scroll="" data-lane-review-overview="" className="min-h-0 flex-1 touch-pan-y overflow-y-auto overflow-x-hidden">
       {!total && !pictures.length ? <Notice phone={phone} say={nothing} mark="empty" /> : (
-        <div className={`flex w-full flex-col gap-5 ${phone ? "px-4 pb-[calc(2rem+var(--sheet-foot,0px))] pt-2" : "px-7 py-5"}`}>
+        <div className={`flex w-full flex-col gap-5 ${phone ? "px-4 pb-[calc(1.5rem+var(--sheet-foot,0px))] pt-2" : "px-7 pb-3 pt-5"}`}>
           {pictures.length ? <LanePictures t={t} pictures={pictures} phone={phone} onOpen={(picture) => onOpen(picture.key, true)} /> : null}
           {total ? (
             <section className={`flex flex-col ${phone ? "gap-2" : "gap-3"}`}>

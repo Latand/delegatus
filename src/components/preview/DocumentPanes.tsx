@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 import { MarkdownDocument } from "@/components/feed/markdownDocument";
 import { directoryOf } from "@/lib/artifact/linkTarget";
@@ -152,19 +152,8 @@ function useSheetKeepsKeyboard(frameRef: RefObject<HTMLIFrameElement | null>, fr
   }, [frameRef, free]);
 }
 
-/** Px of the strip on each side of a page on a phone. */
-const STRIP = 104;
-/** A scroll this long at rest has settled. */
-const SETTLED_MS = 90;
-
-/**
- * An HTML report as a browser shows it: white, because reports are written for
- * a light page. It stays in its sandbox, which hears every finger and key put
- * on it, so nothing here listens to the page itself. On a phone the page stands
- * between two empty strips in a row that scrolls sideways: a finger drawn
- * sideways over a page that cannot follow it moves the row, and a strip that
- * comes into view is a step to the next file. Up and down stay the page's own.
- */
+/** The frame keeps its own vertical scroll. A sideways touch delivered
+    to the sheet turns the page as it does over other documents. */
 export function HtmlPane({ meta, anchor, mobile, onStep, contentUrl }: {
   meta: ArtifactMeta & { frame: string };
   anchor: string | null;
@@ -187,30 +176,7 @@ export function HtmlPane({ meta, anchor, mobile, onStep, contentUrl }: {
   }, [mobile, meta.frameOnly, meta.size, meta.etag, contentUrl]);
   useSheetKeepsKeyboard(frameRef, free && !mobile);
 
-  const step = useRef(onStep);
-  useEffect(() => { step.current = onStep; });
-  useLayoutEffect(() => {
-    const row = rowRef.current;
-    if (!row) return;
-    let settling: ReturnType<typeof setTimeout> | null = null;
-    row.scrollLeft = STRIP;
-    const onScroll = () => {
-      if (settling) clearTimeout(settling);
-      settling = setTimeout(() => {
-        const drawn = row.scrollLeft - STRIP;
-        if (Math.abs(drawn) < STRIP / 2) return;
-        /* Past the last file nothing opens, and the page comes back. */
-        row.scrollTo({ left: STRIP, behavior: "smooth" });
-        step.current(drawn > 0 ? 1 : -1);
-      }, SETTLED_MS);
-    };
-    row.addEventListener("scroll", onScroll);
-    return () => {
-      if (settling) clearTimeout(settling);
-      row.removeEventListener("scroll", onScroll);
-    };
-  }, []);
-
+  useDocumentHand(rowRef, { min: 1, max: 1, onStep });
   const page = (
     <iframe
       ref={frameRef}
@@ -220,15 +186,13 @@ export function HtmlPane({ meta, anchor, mobile, onStep, contentUrl }: {
       referrerPolicy="no-referrer"
       title={t("preview.frameTitle", { name: meta.name })}
       data-preview-frame
-      className={mobile ? "h-full w-full shrink-0 snap-center border-0 bg-white" : "min-h-0 w-full flex-1 border-0 bg-white"}
+      className={mobile ? "h-full w-full border-0 bg-white" : "min-h-0 w-full flex-1 border-0 bg-white"}
     />
   );
   if (!mobile) return page;
   return (
-    <div ref={rowRef} data-preview-row="" className="flex min-h-0 flex-1 snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain bg-canvas pb-[var(--sheet-foot,0px)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-      <span aria-hidden className="shrink-0 snap-start" style={{ width: STRIP }} />
+    <div ref={rowRef} data-preview-row="" className="min-h-0 flex-1 touch-pan-y pb-[var(--sheet-foot,0px)]">
       {page}
-      <span aria-hidden className="shrink-0 snap-end" style={{ width: STRIP }} />
     </div>
   );
 }

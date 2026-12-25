@@ -57,14 +57,49 @@ describe("laneChangeSummary", () => {
   test("the base follows the merge base after main is merged into the lane", async () => {
     const lane = repo();
     lane.git("checkout", "-q", "main");
-    lane.write("README.md", "main moved\n");
+    lane.write("README.md", "main moved\n".repeat(401));
     const mainHead = lane.commit("main moves");
     lane.git("update-ref", "refs/remotes/origin/main", mainHead);
     lane.git("checkout", "-q", LANE_BRANCH);
     lane.git("merge", "-q", "--no-edit", "main");
+    lane.git("restore", "--source=main", "assets/logo.bin");
+    lane.commit("text only");
     const summary = await summaryOf(lane.pipeline());
-    expect(summary.base).toBe(mainHead);
+    expect(summary).toMatchObject({ base: mainHead, total: 3, added: 3, removed: 2 });
+    expect(summary.diffs).toHaveLength(3);
     expect(summary.files.map((file) => file.path)).not.toContain("README.md");
+  });
+
+  test("a swept lane keeps its own inline interval when the fetched base lags or includes its work", async () => {
+    const lane = repo();
+    lane.git("checkout", "-q", LANE_BRANCH);
+    lane.write("earlier.txt", "earlier work\n".repeat(401));
+    const baseRef = lane.commit("before this lane");
+    lane.write("only.txt", "one\ntwo\n");
+    const lastPassedCommit = lane.commit("this lane");
+    lane.git("checkout", "-q", "--detach");
+    lane.git("branch", "-D", LANE_BRANCH);
+    lane.write("later.txt", "later work\n");
+    const landed = lane.commit("after landing");
+    const pipeline = lane.pipeline({ baseRef, lastPassedCommit });
+    for (const fetched of ["main", baseRef, lastPassedCommit, landed]) {
+      lane.git("update-ref", "refs/remotes/origin/main", fetched);
+      const summary = await summaryOf(pipeline);
+      expect(summary).toMatchObject({ base: baseRef, head: lastPassedCommit, headSource: "last-passed", total: 1, added: 2, removed: 0 });
+      expect(summary.files.map(file => file.path)).toEqual(["only.txt"]);
+      expect(summary.diffs?.map(file => file.path)).toEqual(["only.txt"]);
+    }
+  });
+
+  test("an unrelated start or a failed ancestry check cannot authorize a comparison after landing", async () => {
+    const lane = repo();
+    lane.git("update-ref", "refs/remotes/origin/main", LANE_BRANCH);
+    lane.write("other.txt", "outside\n");
+    const unrelated = lane.commit("outside the lane");
+    expect(await laneChangeSummary(lane.pipeline({ baseRef: unrelated }), realExec)).toMatchObject({ code: "base_unavailable" });
+    const exec: typeof realExec = (...args) => args[1].includes("--is-ancestor")
+      ? { code: 124, stderr: "", stdout: "" } : realExec(...args);
+    expect(await laneChangeSummary(lane.pipeline(), exec)).toMatchObject({ code: "git_failed" });
   });
 
   test("a deleted branch falls back to the last passed commit", async () => {
@@ -97,6 +132,34 @@ describe("laneChangeSummary", () => {
 });
 
 describe("laneFileDiff", () => {
+  for (const change of ["file to directory", "directory to file", "file to symlink"] as const) {
+    test(`${change}: the summary and single-file read contain exactly their own rows`, async () => {
+      const lane = repo();
+      lane.git("checkout", "-q", LANE_BRANCH);
+      const reverse = change === "directory to file";
+      const link = change === "file to symlink";
+      const before = reverse ? "item/child" : "item";
+      const after = reverse || link ? "item" : "item/child";
+      lane.write(before, "original\n");
+      const baseRef = lane.commit("before replacement");
+      lane.git("rm", "-q", before);
+      if (link) fs.symlinkSync("target", path.join(lane.dir, after));
+      else lane.write(after, "replacement\n");
+      lane.commit("replace item");
+      const pipeline = lane.pipeline({ baseRef });
+      const { base, head, total, added, removed, diffs } = await summaryOf(pipeline);
+      expect({ total, added, removed }).toEqual({ total: link ? 1 : 2, added: 1, removed: 1 });
+      const expected = link ? { item: ["-original", "+target"] } : { [before]: ["-original"], [after]: ["+replacement"] };
+      expect(diffs?.map(diff => diff.path).sort()).toEqual(Object.keys(expected).sort());
+      for (const [file, lines] of Object.entries(expected)) {
+        const direct = await laneFileDiff(pipeline, base, head, file, realExec);
+        if ("error" in direct) throw new Error(direct.error);
+        expect(direct).toEqual(diffs!.find(diff => diff.path === file)!);
+        expect(numberRows(direct.hunks).map(({ line }) => line.t + line.text)).toEqual(lines);
+      }
+    });
+  }
+
   test("reads one file over exactly the pair, numbered from git's hunk headers", async () => {
     const lane = repo();
     lane.git("checkout", "-q", LANE_BRANCH);

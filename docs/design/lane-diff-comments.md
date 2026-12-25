@@ -11,12 +11,16 @@ the conversation. The old line comments, drafts and review POST are gone.
 worktrees share refs and the lane's own checkout may be gone:
 
 - **Head** is `refs/heads/<branch>`, or `lastPassedCommit` once the branch is
-  gone. **Base** is `merge-base(head, refs/remotes/origin/<baseBranch>)`, or
-  `baseRef` when no merge base exists. Both are full commit ids.
+  gone. **Base** follows the task file interval. It uses the merge base with
+  the fetched base branch unless that commit predates the lane, equals its
+  head after landing, or is missing. In those cases the lane starts at
+  `baseRef` when it belongs to the head's history.
 - Both reads use the same pinned commits, literal paths, no renames and no
   external diff or text conversion. A rename counts as a deletion and an
-  addition. The server matches every NUL-delimited numstat record with its
-  name and status. Missing or inconsistent counts fail the read.
+  addition. A status filter separates a file from its replacement directory.
+  A type change can have two patch headers for the same path. The server
+  matches every NUL-delimited numstat record with its name and status.
+  Missing or inconsistent counts fail the read.
 - `INLINE_LIMITS` in `src/lib/pipelines/laneChanges.ts` admits up to ten
   files and 400 additions plus deletions. A binary marker anywhere makes
   the comparison counts-only. For otherwise eligible comparisons,
@@ -30,9 +34,10 @@ worktrees share refs and the lane's own checkout may be gone:
 - `?base&head&path` checks membership and the same comparison-wide limits
   before reading one patch. A counts-only comparison returns HTTP 409.
 
-Only a person is answered
-(`src/lib/laneReview/http.ts`): the operator or an active member. An agent, a
-service, another site and a signed-out caller get 403 before anything is read.
+The operator can read changes. In team mode the workspace gate limits the
+route to the signed-in owner (`src/lib/team/workspaceRoutes.ts`). The handler
+in `src/lib/laneReview/http.ts` rejects agents, services, cross-site requests
+and signed-out callers before reading the lane.
 Pictures and documents are read through the task's own route, which decides who
 may open them (`task-file-preview.md` §6).
 

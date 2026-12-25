@@ -66,7 +66,7 @@ const pairOf = async () => {
 };
 
 describe("only a person reads a lane's changes", () => {
-  test("the operator and an active member are answered", async () => {
+  test("the operator and the signed-in owner are answered", async () => {
     await pairOf();
     const owner = claimInstall(teamStore(), "Owner", { surface: "desktop", browser: "chrome" });
     expect((await read(undefined, { cookie: `${MEMBER_COOKIE}=${owner.cookie}` })).status).toBe(200);

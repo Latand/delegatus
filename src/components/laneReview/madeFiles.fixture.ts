@@ -255,7 +255,10 @@ export async function captureMadeFiles(browser: Browser, out: string, surface: "
       scene.set({ lang });
       const query = surface === "preview" ? "?runtime=structured&made-files=1#c=conversation_search-ver-2" : "?scenario=review-stops&made-files=1";
       const { context, page, pageErrors } = await openFixture(browser, `${scene.base}${query}`, { width, height }, theme, lang, "reduce", phone, phone ? 2 : 1);
-      const shot = async (name: string) => { await page.waitForTimeout(250); await page.screenshot({ path: path.join(out, `${surface}-${label}-${name}.png`) }); };
+      const shot = async (name: string) => {
+        await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))));
+        await page.screenshot({ path: path.join(out, `${surface}-${label}-${name}.png`) });
+      };
       try {
         await visit(page, shot, scene, phone);
       } catch (error) {
@@ -278,8 +281,8 @@ export async function captureMadeFiles(browser: Browser, out: string, surface: "
 type Visit = (page: Page, shot: (name: string) => Promise<void>, scene: Scene, phone: boolean) => Promise<void>;
 
 const ready = async (page: Page) => {
-  await page.waitForFunction(() => document.querySelector("[data-artifact-preview]")?.getAttribute("data-artifact-state") !== "loading", undefined, { timeout: 20_000 });
-  await page.waitForTimeout(700);
+  await page.locator('[data-artifact-state]:not([data-artifact-state="loading"])').waitFor({ timeout: 20_000 });
+  await page.locator("[data-preview-body] :is([data-preview-failure], [data-preview-line], [data-md-document], [data-preview-picture] img, [data-pdf-page] canvas, [data-preview-frame])").first().waitFor();
 };
 /** One finger drawn from `from` to `to`, and two spread apart, as a phone reports them. */
 const drawFinger = async (page: Page, from: { x: number; y: number }, to: { x: number; y: number }) => {
@@ -287,6 +290,7 @@ const drawFinger = async (page: Page, from: { x: number; y: number }, to: { x: n
   await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [from] });
   for (let at = 1; at <= 8; at++) await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: from.x + ((to.x - from.x) * at) / 8, y: from.y + ((to.y - from.y) * at) / 8 }] });
   await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await session.detach();
 };
 const spreadFingers = async (page: Page, centre: { x: number; y: number }, wide: number) => {
   const session = await page.context().newCDPSession(page);
@@ -294,12 +298,16 @@ const spreadFingers = async (page: Page, centre: { x: number; y: number }, wide:
   await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40) });
   for (let at = 1; at <= 8; at++) await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(40 + ((wide - 40) * at) / 8) });
   await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await session.detach();
 };
 const placeOf = (page: Page) => page.locator("[data-preview-place]").textContent();
 const expectPlace = async (page: Page, place: string, how: string) => {
+  await page.waitForFunction(expected => document.querySelector("[data-preview-place]")?.textContent === expected, place, { timeout: 5000 }).catch(async () => {
+    throw new Error(`${how} left the preview at ${await placeOf(page)}, expected ${place}`);
+  });
   await ready(page);
   const at = await placeOf(page);
-  if (at !== place) throw new Error(`${how} left the preview at ${at}, not ${place}`);
+  if (at !== place) throw new Error(`${how} left the preview at ${at}, expected ${place}`);
 };
 
 /** Nothing floats over a file its reader has stopped moving. */
@@ -337,6 +345,8 @@ const preview: Visit = async (page, shot, _scene, phone) => {
     await expectPlace(page, place(name), name);
     /* Without a choice of the person's, a picture has the window and a document stands beside the conversation. */
     if (!phone && (await isWide(page)) !== name.startsWith("picture")) throw new Error(`${name} opened ${(await isWide(page)) ? "over the window" : "in the panel"}`);
+    if (name === "html") await page.frameLocator("[data-preview-frame]").locator("table").waitFor();
+    if (phone && name === "missing") await page.locator('[data-preview-failure="missing"]').waitFor();
     await shot(name);
     if (name === "markdown") {
       await page.locator("[data-preview-about]").click();
@@ -362,8 +372,7 @@ const preview: Visit = async (page, shot, _scene, phone) => {
       if (opened.top !== 0 || opened.width < Math.min(1170, opened.room - 32)) throw new Error(`the whole page opened ${opened.width} px wide in ${opened.room} px, ${opened.top} px down`);
       if (phone) await drawFinger(page, { x: 195, y: 600 }, { x: 195, y: 420 });
       else { await page.mouse.move(middle.x, middle.y); await page.mouse.wheel(0, 600); }
-      await page.waitForTimeout(500);
-      if ((await at()).top < 100) throw new Error("the whole page did not scroll");
+      await page.waitForFunction(() => (document.querySelector('[data-preview-picture="page"] [data-preview-scroll]')?.scrollTop ?? 0) >= 100);
       await shot("picture-tall-further");
       if (phone) await spreadFingers(page, middle, 90); else await page.mouse.dblclick(middle.x, middle.y);
       await page.waitForTimeout(300);
@@ -405,12 +414,16 @@ const preview: Visit = async (page, shot, _scene, phone) => {
     }
     if (name === "html") {
       if (phone) {
-        /* The page's own scroll stays its own. */
+        const report = page.frameLocator("[data-preview-frame]").locator("table");
+        await report.evaluate(() => {
+          document.addEventListener("scrollend", () => { document.body.dataset.scrolled = "yes"; }, { once: true });
+        });
         await drawFinger(page, { x: 195, y: 600 }, { x: 195, y: 300 });
-        await page.waitForTimeout(400);
-        const down = await page.frames().find((frame) => frame.url().includes("/api/artifact/frame/"))!.evaluate(() => document.scrollingElement!.scrollTop);
+        await page.frameLocator("[data-preview-frame]").locator("body[data-scrolled]").waitFor({ timeout: 5000 });
+        const down = await report.evaluate(() => document.scrollingElement!.scrollTop);
         if (down < 100) throw new Error(`the page scrolled ${down} px under the finger`);
         await expectPlace(page, place("html"), "a finger up the page");
+        await shot("html-scrolled");
       } else {
         await pressInPage();
         await page.keyboard.press("ArrowRight");
@@ -522,7 +535,25 @@ const review: Visit = async (page, shot, scene, phone) => {
     area.scrollTop += middle.querySelectorAll("[data-lane-review-row]")[6]!.getBoundingClientRect().top - top - middle.previousElementSibling!.clientHeight;
   });
   await frame("full-mid");
-  await inline.evaluate(area => { area.scrollTop = area.scrollHeight; });
+  await inline.evaluate(area => {
+    area.scrollTop = area.scrollHeight;
+    const block = [...area.querySelectorAll("[data-lane-review-rows]")].at(-1)!;
+    const edge = block.previousElementSibling!.getBoundingClientRect().bottom;
+    const bottom = area.getBoundingClientRect().bottom;
+    const range = document.createRange();
+    const rows = [...block.querySelectorAll("[data-lane-review-row]")];
+    const lines = rows.flatMap(row => {
+      range.selectNodeContents(row.lastElementChild!);
+      return [...range.getClientRects()];
+    });
+    const first = lines.find(line => line.bottom > edge);
+    const firstRow = rows.find(row => row.getBoundingClientRect().bottom > edge);
+    if (!firstRow || firstRow.getBoundingClientRect().top < edge - 1) throw new Error("partial first row under the filename");
+    const last = lines.at(-1)!;
+    if (!first || first.top < edge || last.bottom > bottom || last.top < edge) {
+      throw new Error(`diff text ${first?.top}–${last.bottom} outside ${edge}–${bottom}`);
+    }
+  });
   await frame("full-end");
 
   scene.set({ branch: "large", pr: true });
