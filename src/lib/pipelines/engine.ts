@@ -14135,13 +14135,19 @@ async function tickRunStage(
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
   if (restored === "terminal" && durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return;
-  const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
-  if (durable && durableTerminal) {
-    const fenced = parsePipelineStageVerdict(durable.message!.text);
-    const parsed = reportedStageVerdict(attempt, fenced, durable.message!.text, durable.backgroundReportedAt, durable.reportProse, durable)
+  const lastSwitch = attempt.runtimeSwitches?.at(-1);
+  const boundaryEnd = durable?.turn === "terminal" && !durable.terminalProviderMessage
+    && lastSwitch?.inPlace && lastSwitch.phase === "committed" && lastSwitch.tierCut === "turn-ended"
+    && durable.completedAt !== undefined && durable.completedAt >= unixMs(lastSwitch.requestedAt)
+    ? durable.completedAt : undefined;
+  const verdictTime = durable?.message?.ts ?? boundaryEnd;
+  if (durable?.turn === "terminal" && verdictTime !== undefined && verdictTime > unixMs(attemptEvidenceFloor(attempt))) {
+    const prose = durable.message?.text ?? "";
+    const fenced = parsePipelineStageVerdict(prose);
+    const parsed = reportedStageVerdict(attempt, fenced, prose, durable.backgroundReportedAt, durable.reportProse, durable)
       ?? fenced;
     if (parsed && (!hostUnavailablePastGrace || "verdict" in parsed)) {
-      markVerdictRecoverySucceeded(attempt, ports.now(), durable.message!.ts);
+      markVerdictRecoverySucceeded(attempt, ports.now(), verdictTime);
       (await settleStageVerdict(pipeline, stage, attempt, parsed, ports, persist));
       return;
     }
@@ -14150,14 +14156,14 @@ async function tickRunStage(
       /* The turn ended and its verdict cannot be read. Before the recovery
          checks start spending, ask the agent that is still holding the context
          for the one thing only it can produce (#1756). */
-      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, durable.message!.ts, structuredActive, persist) === "asked") return;
+      if (await requestStageVerdictOnce(pipeline, stage, attempt, ports, verdictTime, structuredActive, persist) === "asked") return;
       if (!canSpendRecoveryCheck()) return;
       await recordVerdictRecoveryMiss(
         pipeline,
         attempt,
         ports,
-        stageVerdictMissReason(attempt, durable.message!.text),
-        durable.message!.ts,
+        stageVerdictMissReason(attempt, prose),
+        verdictTime,
       );
       return;
     }

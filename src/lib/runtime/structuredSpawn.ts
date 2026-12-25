@@ -1,3 +1,4 @@
+import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "./unverifiedDeliveryReasons";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
@@ -656,6 +657,13 @@ async function markInitialMessageTimeout(registry: AgentRegistry, launchId: stri
   }
 }
 
+// A failed journal write can carry the same uncertainty as a lost reply.
+function checkInitialDelivery(reason: string, transportUncertain = false) {
+  if (transportUncertain || reason.startsWith(DELIVERY_UNVERIFIED_AFTER_ACTUATION)) {
+    throw new StructuredInitialMessageTimeoutError(reason);
+  }
+}
+
 export async function waitForStructuredInitialMessage(
   client: RuntimeHostClient,
   operationId: string,
@@ -685,7 +693,9 @@ export async function waitForStructuredInitialMessage(
     const status = operation?.receipt.status ?? lastStatus;
     if (status && INITIAL_MESSAGE_DELIVERED.has(status)) return;
     if (status && INITIAL_MESSAGE_FAILED.has(status)) {
-      throw new Error(operation?.receipt.reason ?? `structured initial message ended as ${status}`);
+      const reason = operation?.receipt.reason ?? `structured initial message ended as ${status}`;
+      checkInitialDelivery(reason);
+      throw new Error(reason);
     }
     if (now() >= deadline) {
       if (lastReadError) {
@@ -2945,7 +2955,7 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     const message = delivered?.error ?? "structured spawn first-message delivery was unavailable";
     if (message === ROLE_MEMORY_CHANGED_MESSAGE) throw new RoleMemoryChanged();
     if (delivered?.status === 408) throw stagedLaunchDeadlineError();
-    if (delivered?.transportUncertain) throw new StructuredInitialMessageTimeoutError(message);
+    checkInitialDelivery(message, delivered?.transportUncertain);
     throw new Error(message);
   }
   if (delivered.outcome === "held") return "held";
@@ -3543,7 +3553,7 @@ export async function recoverStagedStructuredLaunch(
           const reason = result?.error ?? "original first-message admission failed";
           if (reason === "Role-memory privacy changed; retrying before dispatch") throw new RoleMemoryChanged();
           if (result?.status === 408) throw stagedLaunchDeadlineError();
-          if (result?.transportUncertain) throw new StructuredInitialMessageTimeoutError(reason);
+          checkInitialDelivery(reason, result?.transportUncertain);
           if (result?.status === 503) throw Object.assign(new Error(reason), { status: 503 });
           throw new Error(reason);
         }
