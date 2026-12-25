@@ -1357,3 +1357,27 @@ test("Show on an older finished task whose group was hidden stands its card in D
     board.restore();
   }
 });
+
+test("the board's first card is reported once per page, and an empty board reports nothing", async () => {
+  const { noteBoardRows, PHONE_OPEN_PATH, watchPhoneOpen } = await import("@/lib/client/phoneOpen");
+  const originalFetch = globalThis.fetch;
+  const bodies: unknown[] = [];
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (input === PHONE_OPEN_PATH) bodies.push(JSON.parse(String(init?.body)));
+    return new Response("{}");
+  }) as unknown as typeof fetch;
+  try {
+    watchPhoneOpen();
+    noteBoardRows(true);
+    const { render } = mount({ files: [], tasks: [] });
+    await sleep(20);
+    expect(bodies).toEqual([]);
+    render([task("one", "assigned")]);
+    await sleep(20);
+    render([task("one", "assigned"), task("two", "assigned")]);
+    await sleep(20);
+    expect(bodies).toEqual([{ schemaVersion: 1, saved: true, ms: expect.any(Number), hidden: false }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

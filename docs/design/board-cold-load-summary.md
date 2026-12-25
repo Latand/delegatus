@@ -280,6 +280,12 @@ The page head now does all three at once on every visible open of `/`, while the
 
 The two requests alone gave nothing on a calm server (8 pairs): the answers take a few milliseconds there, and the disk read and the drawing decide. On a busy server they remove two waits in a row.
 
+## What a phone open really was
+
+The first card of a phone's board reports one row to `POST /api/view/phone-open`, once per page: `saved` (its rows came from the browser's saved board), `ms` (from the start of the navigation to the card's frame) and `hidden` (the page was in the background for a part of it). The server adds the time and `owner` (yes or no) and keeps the newest 500 rows in `phone-opens.jsonl` in the state directory, about 40 KB. No project, address, title, device or member is written, and nothing sends the file anywhere. An open that starts on a conversation or a task is not counted, and one abandoned before its first card leaves no row.
+
+To read it: `jq -s 'map(select(.owner and (.hidden | not))) | group_by(.saved) | map({saved: .[0].saved, opens: length, medianMs: (map(.ms) | sort | .[length / 2 | floor])})' phone-opens.jsonl`
+
 ## Deferred — not currently justified
 
 - **Compact card rows for tasks and lanes** (predicted 3.52 MB decoded, 0.55 MB gzip). This needs the board model, chronology, timeline, needs-you and seat agenda to accept compact rows and to hydrate. It starts if the phone measurement misses 5 s with this stage.

@@ -129,6 +129,9 @@ export interface FilesData {
       the network in this one. `loaded` stays false meanwhile, so everything
       that ACTS on data keeps waiting; only rendering reads `loaded || cached`. */
   cached?: boolean;
+  /** These rows are the browser's saved board. A `304` confirms them and keeps
+      this; an answer with a body replaces both (`src/lib/client/phoneOpen.ts`). */
+  restored?: true;
   /** While `catalogFailures` is above zero: when the first failure of this
       streak happened, and when the last good answer landed (epoch ms, null
       if none in this document). They date the reconnecting state (#2071);
@@ -1978,7 +1981,7 @@ export function createFilesClientCache(
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     if ("boardProtocol" in parsed && parsed.boardProtocol !== 2) return false;
-    const data: FilesData = { ...parsedFilesData(parsed as FilesResponse, url), loaded: false, cached: true, scopeCertified: false };
+    const data: FilesData = { ...parsedFilesData(parsed as FilesResponse, url), loaded: false, cached: true, restored: true, scopeCertified: false };
     snapshot = data;
     serverPipelines = data.pipelines;
     serverTasks = data.tasks;

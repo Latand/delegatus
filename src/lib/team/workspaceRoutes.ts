@@ -283,6 +283,8 @@ export const WORKSPACE_ROUTES = {
   "/api/tts": "owner",
   "/api/tts/backend": "owner",
   "/api/tts/voices": "owner",
+  // The handler admits a signed-in member or the solo operator only.
+  "/api/view/phone-open": "team",
   "/api/view/presence": "owner",
   "/api/view/typing-latency": "owner",
   "/api/voice-companion/calls": "owner",

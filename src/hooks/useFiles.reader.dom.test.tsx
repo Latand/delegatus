@@ -95,7 +95,7 @@ async function open(first: Server | null, then: Server, { reader = A, age = 0 } 
   }
   const document_ = { ...early.__llvEarlyReader };
   globalThis.fetch = answer(then) as unknown as typeof fetch;
-  const page = { asked, store, document: document_, shown: [] as string[], reads: 0, signIn: false, text: () => page.shown.at(-1),
+  const page = { asked, store, document: document_, shown: [] as string[], reads: 0, restored: undefined as true | undefined, signIn: false, text: () => page.shown.at(-1),
     list: (make: () => Response) => { for (const resolve of lists.splice(0)) resolve(make()); },
     fresh: () => new Response(board("fresh"), { headers: { ETag: '"fresh"', [FILES_AUTHORITY_HEADER]: filesAuthorityStamp(authority.owner, authority.signature), "x-llv-files-built": "e.4.2" } }),
     close: () => {} };
@@ -106,6 +106,7 @@ async function open(first: Server | null, then: Server, { reader = A, age = 0 } 
     useWorkspaces({ enabled: team?.mode === "team" });
     useEffect(() => { void refreshTeamView(); }, []);
     const data = useFiles(null);
+    page.restored = data.restored;
     page.shown.push(data.files.map((file) => file.title).join(",") || "empty");
     return null;
   }
@@ -120,10 +121,12 @@ async function open(first: Server | null, then: Server, { reader = A, age = 0 } 
 test("the saved board stands on the document's two answers, before the list and without another reader request", async () => {
   const page = await open(server(A), server(A));
   expect(page.text()).toBe("saved");
+  expect(page.restored).toBe(true);
   expect(page.asked).toEqual([]);
   page.list(page.fresh);
   await turns();
   expect(page.text()).toBe("fresh");
+  expect(page.restored).toBeUndefined();
   page.close();
 });
 
@@ -157,6 +160,7 @@ test("rows the server only confirms are still the saved board's", async () => {
   page.list(() => new Response(null, { status: 304, headers: { "x-llv-files-built": "e.4.2" } }));
   await turns();
   expect(page.text()).toBe("saved");
+  expect(page.restored).toBe(true);
   page.close();
 });
 
