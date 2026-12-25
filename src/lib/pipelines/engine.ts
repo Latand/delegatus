@@ -47,6 +47,7 @@ import { controllerSnapshotPorts } from "./controllerSnapshot";
 import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawalRefusal, idleStopReceiptMatches, markIdleStopDispatchSkipped, readIdleStop, readWithdrawal, recordWithdrawalRefusal, settleDeadWithdrawal, terminalIdleStopKey, terminalIdleStopOwner, withdrawalSettledDead, type IdleStopBinding, type WithdrawalBinding } from "./stageControlCustody";
 import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermination, type HostTerminationInput, type HostTerminationProbe } from "./hostTermination";
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
+import { settleAttemptAccounting } from "./attemptAccounting";
 import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
@@ -4035,14 +4036,14 @@ async function clearEngineTaskNote(pipeline: Pipeline): Promise<void> {
 
 async function park(pipeline: Pipeline, detail: string, attempt?: PipelineStageAttempt | null, reason?: ParkedTaskReason): Promise<void> {
   const parkedAttempt = attempt ?? (pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId));
-  // A transport/observation park can still be followed by proof that the
-  // original native turn ran. Terminal reports and terminal attempts retire;
-  // provisional holds keep the binding until that handoff is reconciled.
-  // An attempt that never answered keeps its binding too: a message or a
-  // decision may still restart its host. A newer attempt takes the worktree
-  // from it, and a closed lane refuses the restart.
+  // A park the controller made itself can still be followed by the attempt's
+  // own report (lateStageReport), and a read-write agent has to commit that
+  // work first; a message or a decision may restart its host too. Terminal
+  // attempts and an agent's answer retire the binding here, unless the attempt
+  // still awaits an answer. A retry, skip or close retires a provisional
+  // park's.
   if (parkedAttempt && (["passed", "failed", "skipped"].includes(parkedAttempt.state)
-    || parkedAttempt.report || parkedAttempt.verdict || Boolean(parkedAttempt.completedAt))
+    || parkedAttempt.report || parkedAttempt.verdict)
     && !(pipeline.cursor && attemptAwaitsAnswer({ ...pipeline, state: "needs_decision" }, pipeline.cursor.stageId,
       { ...parkedAttempt, state: "needs_decision" })))
     await retireAttemptGitBinding(pipeline, parkedAttempt.launchId);
@@ -8923,8 +8924,12 @@ const RESTORE_CONTINUATION_TEXT = "A Delegatus restart interrupted this stage. B
   + " Re-check their status and outputs, continue the stage from its current work, and report with stage_report when complete.";
 
 const RESTORE_DELIVERY_TIMEOUT = "continuation delivery did not complete before its deadline";
-const RESTORE_REPORT_HINT = "Ask the live stage conversation to finish its work and call stage_report. If its host has exited, use retry-stage";
-const RESTORE_RETRY_HINT = "inspect background command outputs and retry-stage to continue";
+/** What works on a parked attempt whose agent never answered:
+    {@link lateStageReport} takes its report while the host is up, and
+    retry-stage is refused until that host is gone. */
+const LATE_REPORT_HINT = "Ask the live stage conversation to finish its work and call stage_report. If its host has exited, use retry-stage";
+/** What older controllers wrote on a restore park. Read only. */
+const LEGACY_RESTORE_RETRY_HINT = "inspect background command outputs and retry-stage to continue";
 const PARKED_STAGE_HINT = "send the stage conversation a message or answer with resolve-decision to continue it, or use retry-stage for a fresh attempt";
 
 function restoreParkDetail(stageId: string, count: number, reason: string): string {
@@ -8935,7 +8940,7 @@ function restoreDeliveryTimeoutError(stageId: string, attempt: PipelineStageAtte
   const restore = attempt.restoreContinuation;
   if (!restore || attempt.state !== "needs_decision") return null;
   const detail = restoreParkDetail(stageId, restore.count, RESTORE_DELIVERY_TIMEOUT);
-  return [PARKED_STAGE_HINT, RESTORE_REPORT_HINT, RESTORE_RETRY_HINT].some(hint => attempt.error === `${detail}; ${hint}`) ? attempt.error : null;
+  return [PARKED_STAGE_HINT, LATE_REPORT_HINT, LEGACY_RESTORE_RETRY_HINT].some(hint => attempt.error === `${detail}; ${hint}`) ? attempt.error : null;
 }
 
 function isRestoreDeliveryTimeoutPark(pipeline: Pipeline, stageId: string, attempt: PipelineStageAttempt): boolean {
@@ -8978,15 +8983,15 @@ async function restoreRetryHostRefusal(target: StageCompletionTarget, ports: Pip
   const { conversationId } = target.attempt;
   const host = conversationId ? await ports.conversationHostProcess?.(conversationId, { requireProcessEvidence: true }) : null;
   if (host?.state === "gone") return null;
-  if (conversationId && host?.state === "alive") {
-    const canReport = reportablePark(target, ports) === "restore";
-    const detail = "the failed attempt still has a live stage host; retry was cancelled";
-    return await liveStageHostRetryRefusal(conversationId, ports,
-      { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 });
-  }
-  const detail = "the stage host's exit is unconfirmed; retry was cancelled";
-  const canReport = reportablePark(target, ports) === "restore";
-  return { error: canReport ? `${detail}. ${RESTORE_REPORT_HINT}` : detail, status: 409 };
+  if (conversationId && host?.state === "alive") return await liveStageHostRetryRefusal(conversationId, ports, liveHostRetryRefusal(target, ports));
+  return liveHostRetryRefusal(target, ports, "the stage host's exit is unconfirmed; retry was cancelled");
+}
+
+/** A retry refused because the parked attempt's host may still be up names the
+    report that would settle the attempt instead, whenever one is accepted. */
+function liveHostRetryRefusal(target: StageCompletionTarget, ports: PipelinePorts,
+  detail = "the failed attempt still has a live stage host; retry was cancelled"): PipelinePatchResult {
+  return { error: "accepted" in lateStageReport(target, ports) ? `${detail}. ${LATE_REPORT_HINT}` : detail, status: 409 };
 }
 
 /** What the resumed conversation is told: the answer it was parked for, or
@@ -9471,8 +9476,7 @@ async function recoverInterruptedStageTurn(
 }
 /** Silence after a legacy continuation before the attempt parks for the operator. */
 const SEVERED_TURN_PARK_SILENCE_MS = 10 * 60_000;
-const SEVERED_TURN_PARK_DETAIL =
-  "the legacy restart continuation did not resume the stage; retry-stage to start a fresh attempt";
+const SEVERED_TURN_PARK_DETAIL = `the legacy restart continuation did not resume the stage. ${LATE_REPORT_HINT}`;
 const SEVERED_TURN_RESUMED_DETAIL = "stage turn cut by a deploy; the controller sent one continuation";
 async function reconcileSeveredStageTurn(
   pipeline: Pipeline,
@@ -9683,7 +9687,7 @@ async function holdForBackgroundTasks(
     "waiting for its completion notification; the stage settles on the turn after it reports");
   attempt.backgroundWait = step.wait;
   if (step.expired) {
-    await park(pipeline, step.reason + BACKGROUND_REPORT_AFTER_PARK, attempt);
+    await park(pipeline, `${step.reason}. ${LATE_REPORT_HINT}`, attempt);
     await persist();
     return "parked";
   }
@@ -20870,7 +20874,7 @@ async function applyPipelinePatch(
         const hostExited = !!attempt.conversationId
           && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId) === true;
         if (hostExited && !await stageHostExited(attempt, ports)) {
-          return { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 };
+          return liveHostRetryRefusal({ pipeline, stageId: stage.id, attempt }, ports);
         }
         if (deployCutHoldsAttempt(await deployCutOf(attempt, ports, true), ports)
           || (attempt.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId))) {
@@ -21299,7 +21303,7 @@ async function applyPipelinePatch(
       } else if (!restoreRetry && !completedRetry && (attempt?.state === "failed" || attempt?.state === "needs_decision")
         && attempt.conversationId && (await ports.conversationHostProcess?.(attempt.conversationId))?.state === "alive") {
         const refusal = await liveStageHostRetryRefusal(attempt.conversationId, ports,
-          { error: "the failed attempt still has a live stage host; retry was cancelled", status: 409 });
+          liveHostRetryRefusal({ pipeline, stageId: stage!.id, attempt }, ports));
         if (refusal) return refusal;
       }
       if (attempt?.conversationId && ports.conversationDeliveryOutstanding?.(attempt.conversationId)) {
@@ -22045,40 +22049,94 @@ export async function setPipelineDismissal(
     that state, so an attempt found committing has already answered, and a call
     taken there would record a second answer over the verdict the graph routed
     on. `reviewing` is a review-loop state, and a review-loop stage is refused
-    by kind in {@link resolveStageCompletionTarget}. */
+    by kind in {@link resolveStageCompletionTarget}. The one settled state that
+    can still take a report, a park no agent asked for, is decided by
+    {@link lateStageReport}. */
 const REPORTABLE_ATTEMPT_STATES: ReadonlySet<PipelineStageAttempt["state"]> = new Set(["spawning", "running"]);
 
-const BACKGROUND_REPORT_AFTER_PARK = "; waiting for the agent's stage_report after the background work ends; the same live generation can still report and resume this attempt";
+/** What a stage_report from a parked attempt's own conversation may do: settle
+    the attempt from the generation it now runs as, or nothing, with the reason
+    when the attempt's state alone does not say it. */
+type LateStageReport =
+  | { accepted: Pick<PipelineStageAttempt, "accountId" | "sessionId"> & { agentPath: string } }
+  | { refused: string | null; startUnconfirmed?: true };
 
-type ReportablePark = "background" | "restore" | "parked";
-
-/** Which park the attempt's own conversation may still end with its report.
- * While the attempt is current and nobody started a newer one, that is every
- * park without an answer. The kind is reconstructed from the controller's
- * persisted reason, including older parks that predate the report hint. */
-function reportablePark({ pipeline, stageId, attempt }: StageCompletionTarget, ports: PipelinePorts): ReportablePark | null {
-  const wait = attempt.backgroundWait;
-  const restore = attempt.restoreContinuation;
-  if (!answerableParkedAttempt(pipeline, stageId, attempt) || currentAttempt(pipeline, stageId) !== attempt
-    || !attempt.conversationId || !attempt.agentPath || !attempt.error) return null;
-  let kind: ReportablePark = "parked";
-  if (wait && pipeline.stateDetail === attempt.error) {
-    const step = stepBackgroundWait(wait, wait.tasks.map(task => ({ ...task, startedAt: 0, expiresAt: null })),
-      wait.silentSince, wait.until, "");
-    if (step.expired && [step.reason, step.reason + BACKGROUND_REPORT_AFTER_PARK].includes(attempt.error)) kind = "background";
+/**
+ * The one rule for a report that arrives after its attempt was parked.
+ *
+ * A park the controller made itself (a provider cut, a restart whose
+ * continuation missed its deadline, a background wait over its bound, a verdict
+ * nobody wrote) is a statement about the controller's evidence. The agent never
+ * answered, so its own later report is still the stage's answer, and finished
+ * work is not repeated. The test is that absence of an answer, read from the
+ * record; the wording of the park takes no part.
+ *
+ * A conversation keeps its attempt across hosts: a restart continuation or an
+ * account move gives it a new host operation and possibly a new session, so the
+ * registry's current generation is what the attempt settles from. A launch
+ * parked because its start could not be confirmed owes proof of that start
+ * first ({@link lateReportStartPath}). A launch parked for any other reason
+ * waits for its owner: a native turn is no answer to that.
+ */
+function lateStageReport({ pipeline, stageId, attempt }: StageCompletionTarget, ports: PipelinePorts): LateStageReport {
+  const refused = (reason: string | null): LateStageReport => ({ refused: reason });
+  if (pipeline.state === "closed" || pipeline.closedAt || pipeline.hiddenAt) return refused("the lane is closed");
+  if (attempt.state === "skipped") return refused("the stage was skipped");
+  if (attempt.historical || currentAttempt(pipeline, stageId) !== attempt) return refused("a later attempt of this stage replaced it");
+  if (pipeline.decisionAnswers?.some((answer) => answer.stageId === stageId && answer.attempt === attempt.n && !answer.sameConversation)) {
+    return refused("resolve-decision already answered it");
   }
-  if (restore && attempt.effectiveRole.engine === "claude"
-    && restore.conversationId === attempt.conversationId && restore.transcriptPath === attempt.agentPath
-    && unixMs(restore.cutAt) >= unixMs(attemptEvidenceFloor(attempt))) {
-    if (isRestoreDeliveryTimeoutPark(pipeline, stageId, attempt)) kind = "restore";
+  /* A failed runtime switch settles with a placeholder verdict nobody wrote. */
+  const placeholder = !!attempt.verdict && !attempt.verdict.findings?.length && !!recoverableRuntimeSwitch(attempt);
+  if (attempt.report || attempt.decisionRequested || attempt.verdict && !placeholder) {
+    return refused(`its agent already answered ${(attempt.report?.verdict ?? attempt.verdict)?.status ?? "needs_decision"}`);
   }
-  const generation = ports.conversationGeneration?.(attempt.conversationId);
-  if (!generation || generation.engine !== attempt.effectiveRole.engine
-    || generation.sessionId !== attempt.sessionId || generation.agentPath !== attempt.agentPath) return null;
+  /* A stage whose host was lost fails without a verdict and is still owed one. */
+  if (attempt.state !== "needs_decision" && !(attempt.state === "failed" && answerableParkedAttempt(pipeline, stageId, attempt))) return refused(null);
+  if ((pipeline.state === "paused" ? pipeline.pausedState : pipeline.state) !== "needs_decision" || pipeline.cursor?.stageId !== stageId) {
+    return refused("the lane has moved on");
+  }
+  if (openRuntimeSwitch(attempt) || attempt.activation || pipeline.remoteAction?.state === "pending") {
+    return refused("another action on this attempt is still settling");
+  }
+  if (pipelineSurvivorRefusal(pipeline)) return refused("the stop of a stage host on this lane is still unconfirmed");
+  /* A settled attempt ran even though its cursor went back to pending, as an
+     unreadable final verdict leaves it, unless its launch is what parked. */
+  const reason = "its launch was never confirmed to have started";
+  if (deliveryUnverifiedAttempt(pipeline, attempt)) return { refused: reason, startUnconfirmed: true };
+  if (pipeline.cursor.state !== "running" && (!attempt.completedAt || isStructuredSpawnPark(pipeline, attempt))) return refused(reason);
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
-  if (receipt && (receipt.currentGeneration === false || receipt.conversationId !== attempt.conversationId
-    || receipt.sessionId !== attempt.sessionId)) return null;
-  return kind;
+  if (receipt && (receipt.conversationId !== attempt.conversationId
+    || receipt.retryClaimId && receipt.retryClaimId !== attempt.roleMemoryDelivery?.retryClaimId)) {
+    return refused("its launch was released to a replacement");
+  }
+  const generation = attempt.conversationId ? ports.conversationGeneration?.(attempt.conversationId) : null;
+  if (!generation?.agentPath || generation.engine !== attempt.effectiveRole.engine) {
+    return refused("its conversation has no current session to settle from");
+  }
+  return { accepted: { accountId: generation.accountId, sessionId: generation.sessionId, agentPath: generation.agentPath } };
+}
+
+const startUnconfirmed = (late: LateStageReport | undefined): boolean => !!late && "startUnconfirmed" in late;
+
+/** The transcript of a parked launch nobody saw start, once it holds a native
+    turn of this attempt or the journal confirms its first send. */
+async function lateReportStartPath(target: StageCompletionTarget, late: LateStageReport | undefined, ports: PipelinePorts): Promise<string | null> {
+  if (!startUnconfirmed(late)) return null;
+  return (await attemptTurnTranscript(target.pipeline, target.stageId, target.attempt, ports))?.pathname ?? null;
+}
+
+/** Puts a parked attempt back to work for the report its agent just gave. The
+    wait that parked it is over, and a paused lane stays paused. */
+function reopenForLateReport(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  { agentPath, ...identity }: Extract<LateStageReport, { accepted: unknown }>["accepted"]): void {
+  const paused = pipeline.state === "paused" ? pipeline.stateDetail : undefined;
+  attempt.agentPath = agentPath;
+  reopenParkedAttempt(pipeline, attempt);
+  if (paused !== undefined) Object.assign(pipeline, { state: "paused", pausedState: "running", stateDetail: paused });
+  Object.assign(attempt, identity, { verdict: null });
+  delete attempt.severedTurn;
+  settleAttemptAccounting(attempt, pipeline.id);
 }
 
 export type StageCompletionRequest = StageCompletionInput & { stageId?: unknown };
@@ -22165,7 +22223,7 @@ async function resolveStageCompletionTarget(
   requestedStageId: string | null,
   ports: PipelinePorts,
   recoveryEvidence?: StageCompletionRecoveryEvidence | null,
-): Promise<{ target: StageCompletionTarget; recoveryPath?: string; parkRecovery?: ReportablePark } | { refusal: StageCompletionResult }> {
+): Promise<{ target: StageCompletionTarget; recoveryPath?: string; late?: LateStageReport } | { refusal: StageCompletionResult }> {
   const held = pipelines.flatMap((pipeline) => pipeline.runs.flatMap((run) => run.attempts
     .filter((attempt) => !attempt.historical && attempt.conversationId === conversationId)
     .map((attempt) => ({ pipeline, stageId: run.stageId, attempt }))));
@@ -22240,6 +22298,8 @@ async function resolveStageCompletionTarget(
       slots: slots(named),
     } };
   }
+  const late = new Map<StageCompletionTarget, LateStageReport>();
+  for (const target of runStages) if (!REPORTABLE_ATTEMPT_STATES.has(target.attempt.state)) late.set(target, lateStageReport(target, ports));
   const recoverable = new Map<StageCompletionTarget, string>();
   if (recoveryEvidence !== undefined) {
     if (recoveryEvidence) {
@@ -22249,7 +22309,7 @@ async function resolveStageCompletionTarget(
       if (target?.attempt.launchId === recoveryEvidence.launchId
         && target.pipeline.state === recoveryEvidence.pipelineState
         && (target.pipeline.controlGeneration ?? null) === recoveryEvidence.controlGeneration
-        && deliveryUnverifiedAttempt(target.pipeline, target.attempt)
+        && startUnconfirmed(late.get(target))
         && sameSpawnReceiptFence(ports.spawnReceipt(target.attempt.launchId), recoveryEvidence.receipt)
         && (ports.sourcePathAllowed(recoveryEvidence.path) || stagedDeliveryPathPending(recoveryEvidence.receipt, recoveryEvidence.path))) {
         recoverable.set(target, recoveryEvidence.path);
@@ -22257,27 +22317,20 @@ async function resolveStageCompletionTarget(
     }
   } else {
     for (const target of runStages) {
-      const pathname = await deliveredAttemptPath(target.pipeline, target.attempt, ports);
+      const pathname = await lateReportStartPath(target, late.get(target), ports);
       if (pathname) recoverable.set(target, pathname);
     }
   }
-  const parks = new Map<StageCompletionTarget, ReportablePark>();
-  for (const target of runStages) {
-    const kind = reportablePark(target, ports);
-    if (kind) parks.set(target, kind);
-  }
+  const accepts = (target: StageCompletionTarget) => { const decision = late.get(target); return !!decision && "accepted" in decision; };
   const live = runStages.filter((target) => !unverifiedHandoffSuccessors.has(target)
     && (REPORTABLE_ATTEMPT_STATES.has(target.attempt.state) || pendingSummaryRewrite(target.pipeline, target.attempt) || recoverable.has(target)
-      || forkSuccessors.has(target) || handoffSuccessors.has(target) || parks.has(target)));
+      || forkSuccessors.has(target) || handoffSuccessors.has(target) || accepts(target)));
   if (live.length === 0) {
     const settled = runStages.at(-1)!;
-    const providerError = settled.pipeline.cursor?.stageId === settled.stageId
-      && currentAttempt(settled.pipeline, settled.stageId) === settled.attempt
-      && parkedProviderError(settled.pipeline, settled.attempt);
+    const decision = late.get(settled);
+    const reason = decision && "refused" in decision ? decision.refused : null;
     return { refusal: {
-      error: providerError
-        ? `stage ${settled.stageId} attempt ${settled.attempt.n} settled after a provider error. Ask the pipeline owner to use retry-stage or resolve-decision once its host is idle`
-        : `stage ${settled.stageId} attempt ${settled.attempt.n} already settled as ${settled.attempt.state}; its completion can no longer be reported${settledReportHint(settled)}`,
+      error: `stage ${settled.stageId} attempt ${settled.attempt.n} already settled as ${settled.attempt.state}; its completion can no longer be reported${reason ? `: ${reason}` : ""}${settledReportHint(settled)}`,
       status: 409,
       code: "STAGE_REPORT_SETTLED",
       slots: slots(runStages),
@@ -22291,13 +22344,13 @@ async function resolveStageCompletionTarget(
       slots: slots(live),
     } };
   }
-  return { target: live[0]!, recoveryPath: recoverable.get(live[0]!), parkRecovery: parks.get(live[0]!) };
+  return { target: live[0]!, recoveryPath: recoverable.get(live[0]!), late: accepts(live[0]!) ? late.get(live[0]!) : undefined };
 }
 
 /** Where the caller's work goes once its own attempt can no longer report. */
 function settledReportHint({ pipeline, stageId, attempt }: StageCompletionTarget): string {
   const latest = currentAttempt(pipeline, stageId);
-  if (latest && latest !== attempt) return `. Attempt ${latest.n} of the stage has replaced it`;
+  if (latest && latest !== attempt) return `. Attempt ${latest.n} has the stage now`;
   if (pipeline.state === "needs_decision" && pipeline.cursor?.stageId === stageId) return ". The lane waits for its owner: retry-stage starts a fresh attempt";
   return "";
 }
@@ -22481,12 +22534,13 @@ export async function reportStageCompletion(
       pipelineState: preview.pipeline.state, controlGeneration: preview.pipeline.controlGeneration ?? null,
       path: previewed.recoveryPath, receipt: recoveryReceipt }
     : null;
-  const heldWork = await backgroundWorkRefusal(previewed.recoveryPath
+  const settlesFrom = previewed.recoveryPath ?? (previewed.late && "accepted" in previewed.late ? previewed.late.accepted.agentPath : null);
+  const heldWork = await backgroundWorkRefusal(settlesFrom
     ? { ...preview, attempt: { ...preview.attempt,
-      agentPath: ports.sourcePathAllowed(previewed.recoveryPath) ? previewed.recoveryPath : null } }
+      agentPath: previewed.recoveryPath && !ports.sourcePathAllowed(previewed.recoveryPath) ? null : settlesFrom } }
     : preview, ports);
   const heldWorktree = heldWork ? await pipelineWorktreeStamp(preview.pipeline, ports.exec).catch(() => null) : null;
-  const heldTurnStartedAt = heldWork ? await reportTurnStart(preview.attempt, previewed.recoveryPath ?? preview.attempt.agentPath, ports) : null;
+  const heldTurnStartedAt = heldWork ? await reportTurnStart(preview.attempt, settlesFrom ?? preview.attempt.agentPath, ports) : null;
   return withPipelineMutation(async (pipelines, persist) => {
     const resolved = await resolveStageCompletionTarget(pipelines, conversationId, requestedStageId, ports, recoveryEvidence);
     if ("refusal" in resolved) return heldWork ?? resolved.refusal;
@@ -22506,10 +22560,12 @@ export async function reportStageCompletion(
       && reportReceipts.some(row => !row.exclusion && (row.pending || !row.complete))) return {
       error: "recorded check custody changed while reporting; checkpoint needs_decision", status: 409, code: "STAGE_REPORT_BACKGROUND_WORK",
     };
+    /* Decided once more with nothing awaited in between: a retry, an answer or
+       a moved generation since the preview takes the park away. */
+    const late = resolved.late && lateStageReport(resolved.target, ports);
     if (pipeline.id !== preview.pipeline.id || stageId !== preview.stageId || attempt.n !== preview.attempt.n
       || stageCompletionRuntimeFence(attempt) !== previewRuntimeFence
-      || resolved.parkRecovery !== previewed.parkRecovery
-      || resolved.parkRecovery && reportablePark(resolved.target, ports) !== resolved.parkRecovery) {
+      || JSON.stringify(late) !== JSON.stringify(previewed.late)) {
       return {
         error: `the attempt changed while its provenance was read; it is now ${pipeline.id} stage ${stageId} attempt ${attempt.n}. Report it again`,
         status: 409,
@@ -22518,7 +22574,7 @@ export async function reportStageCompletion(
       };
     }
     if (resolved.recoveryPath) reopenDeliveredAttempt(pipeline, attempt, resolved.recoveryPath);
-    if (resolved.parkRecovery) reopenParkedAttempt(pipeline, attempt);
+    if (late && "accepted" in late) reopenForLateReport(pipeline, attempt, late.accepted);
     const rewriteOwner = pendingSummaryRewrite(pipeline, attempt);
     if (rewriteOwner && (normalized.verdict.status !== "pass" || normalized.verdict.findings?.length || !normalized.summary))
       return { error: "a summary rewrite requires pass, no findings and a non-empty summary; the accepted verdict is unchanged", status: 409, code: "STAGE_REPORT_SUMMARY_ONLY" };
