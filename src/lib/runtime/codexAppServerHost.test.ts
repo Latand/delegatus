@@ -962,17 +962,19 @@ async function nextEvent(iterable: AsyncIterable<unknown>): Promise<unknown> {
 }
 
 describe("CodexAppServerHost", () => {
-  for (const resumed of [false, true]) test(`memory hook stays in ${resumed ? "resumed" : "fresh"} launch configuration`, async () => {
+  for (const launchedWorker of [undefined, { launcherConversationId: "conversation_launcher", agentRole: null }])
+  for (const resumed of [false, true]) test(`memory hook stays in ${resumed ? "resumed" : "fresh"} ${launchedWorker ? "worker" : "seat"} launch configuration`, async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-launch-host-"));
     const server = new FakeAppServer("memory-launch-thread");
     const captured: { args?: string[] } = {};
-    const options = { cwd: home, codexHome: home, operatorDecisionForms: true,
+    const options = { cwd: home, codexHome: home, ...(launchedWorker ? { launchedWorker } : { operatorDecisionForms: true }),
       env: { ...process.env, LLV_SPAWN_CAPABILITY: "synthetic-capability" },
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server, captured) };
     const host = resumed ? await CodexAppServerHost.adopt("memory-launch-thread", options) : await CodexAppServerHost.start(options);
     try {
       expect(captured.args?.some(arg => arg.startsWith("hooks.UserPromptSubmit=["))).toBe(true);
-      const config = (server.requests.find(r => r.method === (resumed ? "thread/resume" : "thread/start"))!.params as { config: { hooks: { UserPromptSubmit: unknown[]; state: Record<string, unknown> } } }).config;
+      const config = (server.requests.find(r => r.method === (resumed ? "thread/resume" : "thread/start"))!.params as { config: { hooks: { PreToolUse: Array<{ matcher: string }>; UserPromptSubmit: unknown[]; state: Record<string, unknown> } } }).config;
+      expect(config.hooks.PreToolUse.map(group => group.matcher.includes("send_message_to_user_async"))).toEqual([false, Boolean(launchedWorker)]);
       expect(JSON.stringify(config.hooks.UserPromptSubmit)).toContain("memory-launch-");
       expect(Object.keys(config.hooks.state)).toEqual(expect.arrayContaining([
         "/<session-flags>/config.toml:user_prompt_submit:0:0", "/<session-flags>/config.toml:pre_tool_use:0:0", "/<session-flags>/config.toml:pre_tool_use:1:0",
