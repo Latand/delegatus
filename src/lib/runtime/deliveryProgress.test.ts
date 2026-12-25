@@ -133,6 +133,27 @@ function addRecentCompletions(filename: string, now: number): void {
   }
 }
 
+test("a restart wait is renewed only by an observation, even after reopening", () => {
+  const filename = path.join(root, "restart-observation.sqlite");
+  let now = Date.parse("2026-10-11T00:00:00Z");
+  const observed = new Date(now).toISOString();
+  const first = new DeliveryProgressStore(filename, () => now, noTimer);
+  first.note("waiting", "conversation", { waitReason: "restart-check" });
+  now += 30_000;
+  first.deadline("waiting", new Date(now + 600_000).toISOString(), "turn-boundary");
+  first.stalled("waiting");
+  first.close();
+  const next = new DeliveryProgressStore(filename, () => now, noTimer);
+  try {
+    expect(next.get("waiting")).toMatchObject({
+      waitReason: "restart-check", waitObservedAt: observed, updatedAt: new Date(now).toISOString(),
+    });
+    now += 30_000;
+    next.note("waiting", "conversation", { waitReason: "restart-check" });
+    expect(next.get("waiting")?.waitObservedAt).toBe(new Date(now).toISOString());
+  } finally { next.close(); }
+});
+
 test("recent completions cannot hide an open send after prune and restart or replace its history", () => {
   let now = Date.parse("2026-10-11T00:00:00Z");
   const filename = path.join(root, "busy-restart.sqlite");
@@ -162,7 +183,7 @@ test("recent completions cannot hide an open send after prune and restart or rep
     const at = new Date(now).toISOString();
     reopened.note("open-send", "conversation", { waitReason: "dispatching", attempted: true });
     const expected: DeliveryProgressRecord = { ...before, waitReason: "dispatching", detail: null, attempt: before.attempt + 1,
-      phaseSince: at, lastProgressAt: at, stalledSince: null, updatedAt: at,
+      phaseSince: at, lastProgressAt: at, stalledSince: null, updatedAt: at, waitObservedAt: at,
       phaseHistory: [...before.phaseHistory!, { phase: "dispatching", reason: null, at }] };
     expect(reopened.get("open-send")).toEqual(expected);
     expect(reopened.get("open-send")!.phaseHistory!.length).toBeLessThanOrEqual(DELIVERY_PHASE_HISTORY_LIMIT);
