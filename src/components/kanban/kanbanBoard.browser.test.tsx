@@ -48,12 +48,14 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
-import { rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
-import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
+import { askedOf, pressedView, rolePanelAnswer, type SampleRule, type SampleView } from "@/components/roleMemory/rolePanel.fixture";
+import type { PanelChange, PanelChangeEntry } from "@/lib/memory/ruleChanges";
+import type { PanelNumbers } from "@/lib/memory/rulePanelLists";
+import { sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
 import { PROFILE_PROMPT_VERSION, profileView } from "@/lib/memory/profile";
-import type { RoleMemoryProjectView, RoleMemoryRule, RuleRevisionView, RuleView, ScopeView } from "@/lib/memory/roleTypes";
+import type { RoleMemoryProjectView, RoleMemoryRule, RuleView, ScopeView } from "@/lib/memory/roleTypes";
 import { prepareProfileCaller, MEMORY_PROFILE_MODEL } from "@/lib/memory/profileModel";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
@@ -4995,23 +4997,22 @@ describe("swarm release rules", () => {
           await page.evaluate(() => window.dispatchEvent(new Event("delegatus:open-settings")));
           await toggle.waitFor(); expect(await toggle.isChecked()).toBe(true);
           await page.goto(`${server.base}?scenario=memory-profile&rolememory=1`);
-          /* The swarm level is a row of its own, after the role's other rows; its pane is read only. */
-          await page.locator('[data-profile-level="swarm:builder"]').waitFor();
-          const order = await page.locator("[data-profile-level]").evaluateAll(rows => { const scopes = rows.map(row => row.getAttribute("data-profile-level")); const at = scopes.indexOf("swarm:builder"); return at > scopes.indexOf("role:*:builder") && at > scopes.indexOf("role:garden:builder"); });
+          /* The public level stands after the role's other levels, and its rules are read only. */
+          const swarm = page.locator('[data-rules-level="swarm:builder"]');
+          await swarm.waitFor();
+          const order = await page.locator("[data-rules-level]").evaluateAll(rows => { const scopes = rows.map(row => row.getAttribute("data-rules-level")); const at = scopes.indexOf("swarm:builder"); return at > scopes.indexOf("role:*:builder") && at > scopes.indexOf("role:garden:builder"); });
           expect(order).toBe(true);
-          await page.locator('[data-profile-level="swarm:builder"]').click();
-          const swarm = page.locator('[data-rules-section="swarm"]');
-          await swarm.waitFor(); await rulesRead(page); await swarm.scrollIntoViewIfNeeded();
+          await swarm.scrollIntoViewIfNeeded(); await swarm.locator(`[data-learned-rule="${publicRule.id}"] > button`).click();
           expect(await swarm.innerText()).toContain(publicRule.rule);
           expect(await swarm.innerText()).toContain(translate(lang, "roleMemory.swarmPublic"));
           expect(await swarm.locator("[data-learned-rule-delete]").count()).toBe(0);
           await page.screenshot({ path: path.join(out, `rules-${tag}.png`) });
           expect(pageErrors).toEqual([]);
-          readings.push({ lang, theme, width, ...geometry, refusedVisible, order, readOnly: true, openingScroll: "dialog starts at top; swarm setting scrolled into view", rulesScroll: "swarm level selected; its pane at the top" });
+          readings.push({ lang, theme, width, ...geometry, refusedVisible, order, readOnly: true, openingScroll: "dialog starts at top; swarm setting scrolled into view", rulesScroll: "swarm level scrolled into view, its rule open" });
         } finally { await context.close(); }
       }
       fs.mkdirSync("evidence/swarm-rules", { recursive: true });
-      const sources = ["src/components/telemetry/TelemetrySettings.tsx", "src/components/roleMemory/LearnedRules.tsx", "src/components/roleMemory/MemoryProfile.tsx", "src/lib/i18n/en.ts", "src/lib/i18n/uk.ts", "src/components/kanban/kanbanBoard.browser.test.tsx"];
+      const sources = ["src/components/telemetry/TelemetrySettings.tsx", "src/components/roleMemory/RulesWindow.tsx", "src/components/roleMemory/RuleList.tsx", "src/lib/i18n/en.ts", "src/lib/i18n/uk.ts", "src/components/kanban/kanbanBoard.browser.test.tsx"];
       fs.writeFileSync("evidence/swarm-rules/rendered.json", JSON.stringify({
         command: "LLV_KANBAN_BROWSER_TEST=1 bun test --timeout=60000 src/components/kanban/kanbanBoard.browser.test.tsx -t 'swarm release rules' (gate-remote, isolated roots)",
         recordedAt: new Date().toISOString(), sources: Object.fromEntries(sources.map(source => [source, createHash("sha256").update(fs.readFileSync(source)).digest("hex")])), readings,
@@ -5020,7 +5021,7 @@ describe("swarm release rules", () => {
   }, 180_000);
 });
 
-describe("memory profile", () => {
+describe("memory profile timings", () => {
   browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1" && !!process.env.MEMORY_PROFILE_BENCHMARK)("CLI timings reach the visible page", async () => {
     // Explicit private input is supplied only for an opt-in local timing run. No source text is captured.
     const input = JSON.parse(fs.readFileSync(process.env.MEMORY_PROFILE_BENCHMARK!, "utf8")) as { rules: RoleMemoryProjectView };
@@ -5044,21 +5045,17 @@ describe("memory profile", () => {
       for (const lang of ["uk", "en"] as const) {
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width: 1440, height: 900 }, "light", lang, "reduce");
         try {
+          await page.locator('[data-rules-link="about"]').click();
           await page.locator("[data-profile-summarize]").waitFor();
           for (const mode of ["cold", "cached"] as const) {
             const started = performance.now();
             await page.locator("[data-profile-summarize]").click();
             await page.waitForFunction(() => {
-              const scroller = document.querySelector<HTMLElement>("[data-memory-profile]");
-              if (!scroller) return false;
-              const band = scroller.getBoundingClientRect();
-              return [...scroller.querySelectorAll<HTMLElement>("[data-profile-ready] h3, [data-profile-ready] h4")].some(title => {
-                const rect = title.getBoundingClientRect();
-                return rect.bottom > Math.max(0, band.top) && rect.top < Math.min(innerHeight, band.bottom) && rect.right > band.left && rect.left < band.right;
-              });
+              const band = document.querySelector<HTMLElement>('[data-rules-scroller="about"]')?.getBoundingClientRect();
+              return !!band && [...document.querySelectorAll<HTMLElement>("[data-rules-description] b")].some(title => { const rect = title.getBoundingClientRect(); return rect.bottom > band.top && rect.top < band.bottom; });
             });
             const firstMs = Math.round(performance.now() - started);
-            await page.locator('[data-memory-profile][aria-busy="false"]').waitFor();
+            await page.locator('[data-rules-description][aria-busy="false"]').waitFor();
             const totalMs = Math.round(performance.now() - started);
             expect(service.read(input.rules.project, lang).run?.errors).toEqual([]);
             timings.push({ lang, mode, model: MEMORY_PROFILE_MODEL, ruleCount: input.rules.scopes.reduce((n, scope) => n + scope.active.length, 0), firstMs, totalMs });
@@ -5069,798 +5066,446 @@ describe("memory profile", () => {
       fs.writeFileSync(path.join(out, "timings.json"), JSON.stringify(timings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   });
-  browserTest("summary, slices and states render at desktop and phone widths in both locales and schemes", async () => {
-    const out = memoryOut("memory-profile"); fs.mkdirSync(out, { recursive: true });
-    const rules = sampleMemory();
-    const rows = new Map<string, ProfileRow>();
-    let calls = 0;
-    const service = createProfileService({ rules: () => structuredClone(rules), read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: "haiku", prepare: async () => async (_, locale) => {
-      calls++;
-      const answer = sampleAnswer(locale === "uk");
-      const character = locale === "uk" ? "Ж" : "W";
-      const unbroken = (length: number) => character.repeat(length);
-      answer.headline = unbroken(80);
-      answer.text = unbroken(80);
-      for (const topic of answer.topics) {
-        topic.title = unbroken(35);
-        if (topic.text) topic.text = unbroken(100);
-      }
-      return { answer, model: "haiku" };
-    } });
-    let state: "none" | "ready" | "running" | "error" | "stale" | "empty" = "none";
-    const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": (request: Request) => rolePanelAnswer(state === "empty" ? { ...rules, scopes: [] } : rules, request),
-      "/api/role-memory/profile": async (request: Request) => {
-        const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
-        if (request.method === "POST") {
-          const body = await request.json(); const run = service.start("garden", body.locale); await run.done;
-          state = "ready";
-          return new Response(JSON.stringify(run.latest) + "\n", { headers: { "Content-Type": "application/x-ndjson" } });
-        }
-        const view: MemoryProfileView = service.read("garden", locale);
-        if (state === "none") { view.overall = null; view.slices.forEach(slice => { slice.summary = null; }); view.run = null; }
-        if (state === "running" || state === "error") view.run = { state: state === "running" ? "running" : "failed", startedAt: "2026-01-01", errors: state === "error" ? [{ scope: "overall", code: "account" }] : [] };
-        if (state === "stale") { view.stale = true; view.changes = { added: 2, rewritten: 1, removed: 1 }; }
-        return Response.json(view);
-      },
-    });
-    const browser = await chromium.launch(LAUNCH); const readings: unknown[] = [];
-    try {
-      for (const lang of ["uk", "en"] as const) for (const scheme of ["light", "dark"] as const) for (const width of [1440, 390]) {
-        state = "none";
-        const before = calls;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
-        try {
-          await page.locator("[data-memory-profile]").waitFor();
-          expect(calls).toBe(before);
-          await page.locator("[data-profile-summarize]").click();
-          const headline = lang === "uk" ? "Ж".repeat(80) : "W".repeat(80);
-          await page.getByText(headline, { exact: true }).first().waitFor();
-          await page.screenshot({ path: path.join(out, `ready-${width}-${scheme}-${lang}.png`) });
-          const geometry = await page.evaluate(() => {
-            const profile = document.querySelector<HTMLElement>("[data-memory-profile]")!;
-            const window = document.querySelector<HTMLElement>("[data-rules-window]")!;
-            const headline = profile.querySelector<HTMLElement>("[data-profile-ready] h3")!;
-            const summarize = profile.querySelector<HTMLElement>("[data-profile-summarize]")!;
-            const headlineRect = headline.getBoundingClientRect(), column = profile.getBoundingClientRect();
-            const summarizeRect = summarize.getBoundingClientRect();
-            return { overflow: profile.scrollWidth - profile.clientWidth, headlineWithinColumn: headlineRect.left >= column.left && headlineRect.right <= column.right, left: window.getBoundingClientRect().left, right: window.getBoundingClientRect().right,
-              headlineButtonOverlap: headlineRect.left < summarizeRect.right && headlineRect.right > summarizeRect.left && headlineRect.top < summarizeRect.bottom && headlineRect.bottom > summarizeRect.top };
-          });
-          expect(geometry.overflow).toBeLessThanOrEqual(1); expect(geometry.left).toBeGreaterThanOrEqual(0); expect(geometry.right).toBeLessThanOrEqual(width);
-          expect(geometry.headlineButtonOverlap).toBe(false);
-          expect(geometry.headlineWithinColumn).toBe(true);
-          /* A level's pills live under its subtitle in the pane; the first level opens beside the list, or behind a row on a phone. */
-          if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-profile-pill]").first().waitFor();
-          const pills = await page.evaluate(() => {
-            const spans = [...document.querySelectorAll<HTMLElement>("[data-level-pane] [data-profile-pill] > span")];
-            return { maxChipHeight: Math.max(...[...document.querySelectorAll<HTMLElement>("[data-level-pane] [data-profile-pill]")].map(chip => Math.round(chip.getBoundingClientRect().height))), truncated: spans.filter(span => span.scrollWidth > span.clientWidth).length };
-          });
-          expect(pills.maxChipHeight).toBeLessThanOrEqual(30);
-          expect(pills.truncated).toBeGreaterThan(0);
-          readings.push({ width, scheme, lang, geometry, pills });
-          if (width === 390) await page.locator("[data-level-back]").click();
-          await page.locator("[data-profile-level]").last().scrollIntoViewIfNeeded();
-          await page.locator("[data-profile-level]").last().click();
-          await page.locator("[data-rules-section]").waitFor(); await rulesRead(page);
-          await page.screenshot({ path: path.join(out, `rules-${width}-${scheme}-${lang}.png`) });
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
-      }
-      for (const next of ["none", "running", "error", "stale", "empty"] as const) {
-        state = next;
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width: 390, height: 844 }, "light", "uk", "reduce", true);
-        try {
-          await page.locator("[data-memory-profile]").waitFor();
-          if (next === "running") await page.getByRole("status").waitFor();
-          if (next === "error") await page.getByRole("alert").waitFor();
-          if (next === "stale") await page.locator("[data-profile-stale]").waitFor();
-          if (next === "empty") {
-            expect(await page.locator("[data-profile-summarize]").count()).toBe(0);
-            await page.getByText(translate("uk", "memoryProfile.emptyTitle"), { exact: true }).waitFor();
-          }
-          await page.screenshot({ path: path.join(out, `${next}-390-light-uk.png`) });
-          expect(pageErrors).toEqual([]);
-        } finally { await context.close(); }
-      }
-      fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
-    } finally { await browser.close(); server.stop(); }
-  });
 });
 
-describe("memory profile window: one top, whole rows, level order, named topic", () => {
-  browserTest("the window top, header and height hold across levels, no rule row is cut and nothing inside a pane scrolls, levels keep their order, a topic names itself once", async () => {
-    const out = memoryOut("memory-profile-window"); fs.mkdirSync(out, { recursive: true });
-    const rules = sampleMemory();
-    /* The store lists every-project first; the page must put this project's level ahead of it. */
-    rules.scopes = [rules.scopes[1]!, rules.scopes[0]!, ...rules.scopes.slice(2)];
-    const texts = ["Inspect stored scope guidance before changing its readers, then record which readers the change reaches.", "Run each touched test file by path under isolated state; a broad sweep reaches the operator's live registry.", "Read the current scope revision before proposing a stored rewrite, since a stale write changes the record underneath the reader.", "Keep the pushed branch free of absolute home paths, account handles and tokens in docs, fixtures and messages."];
-    for (const scope of rules.scopes) scope.active.forEach((rule, index) => {
-      rule.rule = texts[(index + scope.scope.length) % texts.length]!;
-      rule.versions = [{ id: `${rule.id}-v1`, rule: texts[(index + 1) % texts.length]!, why: rule.why, hints: [], createdAt: "2026-01-01" }];
-    });
-    const rows = new Map<string, ProfileRow>();
-    const service = createProfileService({ rules: () => structuredClone(rules), read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: "haiku", prepare: async () => async (_, locale) => {
-      const answer = sampleAnswer(locale === "uk");
-      answer.topics[0]!.title = locale === "uk" ? "Ізольовані тести" : "Isolated tests";
-      return { answer, model: "haiku" };
-    } });
-    type State = "none" | "ready" | "stale" | "error";
-    let state: State = "none";
-    const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
-      "/api/role-memory/profile": async (request: Request) => {
-        const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
-        if (request.method === "POST") {
-          const body = await request.json(); const run = service.start("garden", body.locale); await run.done; state = "ready";
-          return new Response(JSON.stringify(run.latest) + "\n", { headers: { "Content-Type": "application/x-ndjson" } });
-        }
-        const view: MemoryProfileView = service.read("garden", locale);
-        if (state === "none") { view.overall = null; view.slices.forEach(slice => { slice.summary = null; }); view.run = null; }
-        if (state === "error") view.run = { state: "failed", startedAt: "2026-01-01", errors: [{ scope: "overall", code: "account" }] };
-        if (state === "stale") { view.stale = true; view.changes = { added: 2, rewritten: 1, removed: 1 }; }
-        return Response.json(view);
-      },
-    });
-    const browser = await chromium.launch(LAUNCH); const readings: unknown[] = [];
-    const measureWindow = (page: Page) => page.evaluate(() => {
-      const box = document.querySelector<HTMLElement>("[data-rules-window]")!;
-      const header = box.querySelector<HTMLElement>("header")!;
-      return { top: Math.round(box.getBoundingClientRect().top), header: Math.round(header.getBoundingClientRect().height), bottom: Math.round(box.getBoundingClientRect().bottom), viewport: innerHeight };
-    });
-    try {
-      for (const lang of ["uk", "en"] as const) for (const scheme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [390, 844]] as const) {
-        const phone = width === 390;
-        const seen: { state: string; top: number; header: number }[] = [];
-        for (const next of ["none", "ready", "stale", "error"] as const) {
-          state = next;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height }, scheme, lang, "reduce", phone);
-          try {
-            await page.locator("[data-memory-profile]").waitFor();
-            if (next === "ready") { await page.locator("[data-profile-summarize]").click(); await page.locator('[data-memory-profile][aria-busy="false"]').waitFor(); }
-            if (next === "stale") await page.locator("[data-profile-stale]").waitFor();
-            if (next === "error") await page.getByRole("alert").waitFor();
-            const profile = await measureWindow(page);
-            seen.push({ state: next, top: profile.top, header: profile.header });
-            await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-${next}.png`) });
-            if (next === "ready") {
-              /* The levels keep the order the rules page used, whatever order the store lists them in. */
-              const order = await page.locator("[data-profile-level]").evaluateAll(rows => rows.map(row => row.getAttribute("data-profile-level")));
-              expect(order).toEqual(["role:garden:builder", "role:*:builder", "project:garden", "machine"]);
-              const names = await page.locator("[data-profile-level]").evaluateAll(rows => rows.map(row => row.querySelector("span span")!.textContent ?? ""));
-              expect(names[0]).toContain(translate(lang, "memoryProfile.thisProject")); expect(names[1]).toContain(translate(lang, "memoryProfile.everyProject"));
-              /* A topic names itself once, over one section per level. */
-              await page.locator('[data-profile-topic="0"]').scrollIntoViewIfNeeded();
-              await page.locator('[data-profile-topic="0"]').click(); await rulesRead(page);
-              const heading = await page.locator('[data-level-pane="topic"] h3').first().innerText();
-              expect(heading).toBe(lang === "uk" ? "Ізольовані тести" : "Isolated tests");
-              expect(await page.locator('[data-level-pane="topic"]').innerText()).toContain(heading);
-              expect((await page.locator('[data-level-pane="topic"]').innerText()).split(heading).length - 1).toBe(1);
-              await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-topic.png`) });
-              if (phone) await page.locator("[data-level-back]").click();
-            }
-            /* A level's rules: one pane beside the list, or one screen behind a row. */
-            await page.locator("[data-profile-level]").first().click();
-            await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
-            const rulesPage = await measureWindow(page);
-            seen.push({ state: `${next}:level`, top: rulesPage.top, header: rulesPage.header });
-            if (!phone) {
-              /* Choosing a level moves none of the window's edges. */
-              expect(rulesPage.top).toBe(profile.top); expect(rulesPage.header).toBe(profile.header); expect(rulesPage.bottom).toBe(profile.bottom);
-            }
-            await page.locator("[data-learned-rule]").first().locator("button").first().click();
-            await page.locator("[data-rule-versions] summary").first().click();
-            await page.locator("[data-rule-revert]").first().waitFor();
-            /* With a rule and its earlier text open, the pane shows its rows whole from the top, and nothing inside it scrolls on its own. */
-            const sliced = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-level-pane]")].flatMap(scroller => {
-              scroller.scrollTop = 0;
-              const band = scroller.getBoundingClientRect();
-              const nested = [...scroller.querySelectorAll<HTMLElement>("*")].filter(node => /auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1).map(node => `nested:${node.tagName}`);
-              return [...nested, ...[...scroller.querySelectorAll<HTMLElement>("[data-learned-rule]")].filter(row => { const r = row.getBoundingClientRect(); return r.top < band.top - 1 || (r.top < band.bottom && r.bottom > band.bottom + 1 && scroller.scrollHeight <= scroller.clientHeight + 1); }).map(row => row.getAttribute("data-learned-rule")!)];
-            }));
-            expect(sliced).toEqual([]);
-            await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level-${next}.png`) });
-            expect(pageErrors).toEqual([]);
-          } finally { await context.close(); }
-        }
-        if (!phone) { expect(new Set(seen.map(item => item.top)).size).toBe(1); expect(new Set(seen.map(item => item.header)).size).toBe(1); }
-        readings.push({ width, scheme, lang, seen });
-      }
-      fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
-    } finally { await browser.close(); server.stop(); }
-  });
-});
-
-/** The open pane holds every rule it asked for. */
-const rulesRead = (page: Page) => page.waitForFunction(() => document.querySelector("[data-level-pane]") && !document.querySelector("[data-level-pane] [data-rules-more]"));
-
-/* The opening case's memory: builder keeps the sample's scopes and gains a swarm level, revisions by an agent role and by the curator with an earlier text each, and curator passes; merger and orchestrator hold this-project and every-project scopes. */
-function richMemory(): RoleMemoryProjectView {
-  const rules = sampleMemory();
-  const at = "2026-10-11T00:01:00.000Z";
-  const [one, two] = rules.scopes[0]!.active;
-  const earlier = (rule: RuleView, revisedBy: RuleRevisionView) => [{ id: `${rule.id}-v1`, rule: "Check the owner before a replay.", why: rule.why, hints: [], createdAt: "2026-01-01", revisedBy }];
-  one!.revisedBy = { by: "agent", at, roleId: "architect" }; one!.versions = earlier(one!, { by: "curator", at });
-  two!.revisedBy = { by: "curator", at }; two!.versions = earlier(two!, { by: "agent", at, roleId: "merger" });
-  for (const roleId of ["merger", "orchestrator"]) for (const scope of [`role:garden:${roleId}`, `role:*:${roleId}`]) rules.scopes.push({ ...sampleScope(scope, [{ ...sampleRule(`${roleId}-${scope.includes("*") ? "all" : "here"}`, `A ${roleId} rule for ${scope.includes("*") ? "every" : "this"} project.`), roleId }]) });
-  rules.scopes.push({ ...sampleScope("swarm:builder", [{ ...sampleRule("swarm-one", "Name the file a change reaches before changing it."), roleId: "builder" }]), kind: "swarm", roleId: "builder" });
-  const counts = { calls: 1, changed: 2, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 };
-  rules.curation = { lastAt: at, nextAt: null, newLessons: 0, passes: [{ id: "pass-1", state: "succeeded", claimedAt: at, endedAt: at, failure: null, counts }, { id: "pass-2", state: "failed", claimedAt: at, endedAt: at, failure: null, counts }] };
-  return rules;
-}
-
-describe("memory profile window: opening under slow data", () => {
-  browserTest("a cached profile is readable while the first full rules response is still held", async () => {
-    const out = memoryOut("memory-profile-cold-open"); fs.mkdirSync(out, { recursive: true });
-    const rules = richMemory();
-    let releaseRules!: () => void;
-    let gate = Promise.resolve();
-    let rulesAnswered = 0, profileReads = 0, posts = 0;
-    const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
-    const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async (request: Request) => { await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
-      "/api/role-memory/profile": (request: Request) => {
-        if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
-        profileReads++;
-        const lang = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
-        const view = service.read("garden", lang);
-        view.overall = { scope: "overall", createdAt: "2026-01-01T10:00:00Z", durationMs: 1, model: "haiku", promptVersion: 1, stale: false,
-          answer: { headline: lang === "uk" ? "Збережений профіль проєкту" : "Saved project overview", text: lang === "uk" ? "Готовий опис доступний, поки завантажуються правила." : "The saved overview is available while the rules load.",
-            topics: [{ title: "Saved rule topic", text: "A known rule.", ruleIds: [rules.scopes.flatMap(scope => scope.active)[0]!.id] }] } };
-        return Response.json(view);
-      },
-    });
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        rulesAnswered = profileReads = posts = 0; gate = new Promise<void>(resolve => { releaseRules = resolve; });
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
-        try {
-          await page.locator("[data-profile-ready]").waitFor({ timeout: 5000 });
-          expect(rulesAnswered).toBe(0); expect(profileReads).toBe(1);
-          expect(await page.locator("[data-profile-summarize]").count()).toBe(0);
-          const topic = page.getByRole("button", { name: /Saved rule topic/ });
-          expect(await topic.isDisabled()).toBe(true);
-          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-before-rules.png`) });
-          /* The levels and the topic are held with the rules; the window says why. */
-          await page.locator("[data-rules-window-loading]").waitFor();
-          expect(await page.locator("[data-profile-level]").evaluateAll(rows => rows.length > 0 && rows.every(row => (row as HTMLButtonElement).disabled))).toBe(true);
-          expect(await page.locator("[data-level-pane]").count()).toBe(0);
-          releaseRules();
-          await page.waitForFunction(() => document.querySelector("[data-profile-level]") && !document.querySelector("[data-profile-level]:disabled"));
-          expect(await topic.isDisabled()).toBe(false);
-          expect(await page.locator("[data-profile-summarize]").count()).toBe(1);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-after-rules.png`) });
-          if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
-          expect(posts).toBe(0); expect(pageErrors).toEqual([]);
-        } finally { releaseRules(); await context.close(); }
-      }
-    } finally { releaseRules?.(); await browser.close(); await server.stop(); }
-  }, 60_000);
-
-  browserTest("the first slow rules answer draws the list and the selected level after a poll tick", async () => {
-    const out = memoryOut("memory-profile-slow-first"); fs.mkdirSync(out, { recursive: true });
-    const rules = richMemory();
-    let answeredFirst!: () => void;
-    let began!: () => void;
-    let started = Promise.resolve();
-    let reads = 0, overviews = 0, posts = 0;
-    const pending: Array<() => void> = [];
-    const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
-    const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async (request: Request) => {
-        /* The first read is the slow one; the chosen level's rules follow it at once. */
-        if (++reads === 1) { const wait = new Promise<void>(resolve => { pending.push(resolve); answeredFirst = resolve; }); began(); await wait; }
-        if (new URL(request.url).searchParams.get("panel") === "overview") overviews++;
-        return rolePanelAnswer(rules, request);
-      },
-      "/api/role-memory/profile": (request: Request) => {
-        if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
-        return Response.json(service.read("garden", new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en"));
-      },
-    });
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        reads = 0; overviews = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
-        const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
-        try {
-          await page.clock.install({ time: new Date("2026-01-02T12:00:00.000Z") });
-          await page.goto(`${server.base}?scenario=memory-profile&rolememory=1`);
-          await started;
-          await page.locator("[data-rules-window-loading]").waitFor();
-          await page.clock.fastForward(16_000);
-          answeredFirst();
-          await page.locator("[data-memory-profile]").waitFor({ timeout: 5000 });
-          await page.locator('[data-memory-profile][aria-busy="false"]').waitFor({ timeout: 5000 });
-          expect(overviews).toBe(1);
-          expect(await page.locator("[data-rules-window-loading]").count()).toBe(0);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile.png`) });
-          if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-rules.png`) });
-          expect(posts).toBe(0); expect(pageErrors).toEqual([]);
-          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        } finally { for (const release of pending.splice(0)) release(); await context.close(); }
-      }
-    } finally { for (const release of pending.splice(0)) release(); await browser.close(); await server.stop(); }
-  }, 60_000);
-
-  browserTest("opened from the menu row with the rules already read, the body draws before the held rules and profile answers, one profile request goes out and Summarize waits for its answer, with each role's costume beside its name in every state", async () => {
-    const out = memoryOut("memory-profile-opening"); fs.mkdirSync(out, { recursive: true });
-    const rules = richMemory();
-    let rulesReads = 0, rulesAnswered = 0, profileAnswered = 0;
-    const profileReads: string[] = [];
-    let release!: () => void; let gate = Promise.resolve();
-    const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
-    const server = await serveEvidenceFixture(out, undefined, {
-      /* The first read answers at once (the menu row's count); the window's refresh and the profile wait for the test to release them. */
-      "/api/role-memory": async (request: Request) => { if (++rulesReads > 1) await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
-      "/api/role-memory/profile": async (request: Request) => {
-        profileReads.push(request.method);
-        await gate; profileAnswered++;
-        const view: MemoryProfileView = service.read("garden", new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en");
-        view.overall = null; view.slices.forEach(slice => { slice.summary = null; }); view.run = null;
-        return Response.json(view);
-      },
-    });
-    const browser = await chromium.launch(LAUNCH);
-    const costumes = (page: Page, selector: string) => page.locator(selector).evaluateAll(nodes => nodes.map(node => node.querySelector("img[data-role-avatar]")?.getAttribute("data-role-avatar") ?? null));
-    try {
-      for (const lang of ["uk", "en"] as const) for (const scheme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [390, 844]] as const) {
-        rulesReads = 0; rulesAnswered = 0; profileAnswered = 0; profileReads.length = 0;
-        gate = new Promise<void>(resolve => { release = resolve; });
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1&via=row`, { width, height }, scheme, lang, "reduce", width === 390);
-        try {
-          await page.locator("[data-learned-rules-open]").waitFor();
-          await page.waitForFunction(() => /\d/.test(document.querySelector("[data-learned-rules-count]")?.textContent ?? ""));
-          const answeredBefore = rulesAnswered;
-          const started = Date.now();
-          await page.locator("[data-learned-rules-open]").click();
-          await page.locator("[data-memory-profile]").waitFor();
-          /* Ordering, not elapsed time: the body is drawn while the window's rules read and the profile read are both still held. */
-          expect({ rulesAnswered, profileAnswered }).toEqual({ rulesAnswered: answeredBefore, profileAnswered: 0 });
-          fs.appendFileSync(path.join(out, "opening-ms.log"), `${width} ${scheme} ${lang} ${Date.now() - started}\n`);
-          expect(await page.locator("[data-profile-summarize]").count()).toBe(0);
-          expect(await page.locator("[data-memory-profile] h3").first().innerText()).toBe(translate(lang, "memoryProfile.reading"));
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-reading.png`) });
-          release();
-          await page.locator("[data-profile-summarize]").waitFor();
-          expect(profileReads).toEqual(["GET"]);
-          const slices = await page.locator("[data-profile-level]").evaluateAll(nodes => nodes.map(node => ({ kind: node.getAttribute("data-profile-level")!.split(":")[0]!, label: node.querySelector("span span")!.textContent ?? "", costume: node.querySelector("img[data-role-avatar]")?.getAttribute("data-role-avatar") ?? null })));
-          for (const slice of slices) expect(slice.costume !== null).toBe(slice.kind === "role" || slice.kind === "swarm");
-          /* Repeated roles across scopes each wear their own costume. */
-          const byRole = slices.filter(slice => slice.kind === "role" || slice.kind === "swarm").map(slice => slice.costume);
-          expect(byRole.filter(id => id === "builder").length).toBeGreaterThanOrEqual(3);
-          for (const id of ["merger", "orchestrator"]) expect(byRole.filter(costume => costume === id).length).toBe(2);
-          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-loaded.png`) });
-          /* A level opens beside the list, or on its own screen on a phone. */
-          const openLevel = async (scope: string) => {
-            if (await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
-            await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
-          };
-          await openLevel("role:garden:builder");
-          /* The curator's history summary and each pass wear the curator. */
-          await page.locator("[data-curation-history] summary").click();
-          expect(await costumes(page, "[data-curation-history] summary")).toEqual(["curator"]);
-          expect(await costumes(page, "[data-curation-pass]")).toEqual(["curator", "curator"]);
-          for (const row of await page.locator("[data-learned-rule] button[aria-expanded]").all()) await row.click();
-          for (const summary of await page.locator("[data-rule-versions] summary").all()) await summary.click();
-          await page.waitForFunction(() => [...document.querySelectorAll("[data-rule-versions]")].every(list => list.querySelector("li")));
-          const provenance = await page.locator("[data-rule-provenance]").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
-          const earlierLines = await page.locator("[data-rule-versions] li").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
-          /* Rules by another role than their scope's own also wear their author, so the revisions are checked by inclusion. */
-          expect(provenance).toEqual(expect.arrayContaining(["architect", "curator"]));
-          expect(earlierLines.sort()).toEqual(["curator", "merger"]);
-          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
-          /* The swarm heading wears its role. */
-          await openLevel("swarm:builder");
-          expect(await costumes(page, '[data-rules-section="swarm"] h3')).toEqual(["builder"]);
-          await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-swarm.png`) });
-          expect(pageErrors).toEqual([]);
-        } finally { release(); await context.close(); }
-      }
-    } finally { await browser.close(); server.stop(); }
-  });
-});
-
-/* S7: the memory profile window as variant 5 draws it, the levels on the left and the chosen level's rules on the right, on the real window and
-   the real components. Each state is rendered at desktop and phone widths in both languages and themes; every frame is read by `measureS7` and
-   written to manifest.json beside the frames. */
-type S7Data = "rich" | "many" | "empty" | "paused-source" | "paused-override";
-type S7Profile = "ready" | "none" | "running" | "error" | "stale" | "reading";
-type S7State = {
-  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; reads?: (panel: string, target: string) => "hold" | "fail" | undefined; endScroll?: boolean; edge?: boolean; wide?: boolean;
-  /* Elements that name the state: each is whole inside the window and inside its scroller on the first screen. `last:` takes the last match. */
-  define: (phone: boolean) => string[];
-  act?: (page: Page, helpers: { phone: boolean; openLevel: (scope: string) => Promise<void> }) => Promise<void>;
-  topicIds?: string[];
-};
-const S7_BUILDER = "role:garden:builder", S7_EVERY = "role:*:builder", S7_REVIEWER = "role:garden:reviewer", S7_ARCHITECT = "role:garden:architect", S7_SWARM = "swarm:builder", S7_PROJECT = "project:garden";
-const S7_TOPIC_IDS = ["b-a", "p-1"];
-const HEADLINES: Record<string, [string, string]> = {
-  [S7_BUILDER]: ["Builders prove each change with a named check", "Білдери доводять кожну зміну названою перевіркою"], [S7_EVERY]: ["Habits that hold in every repository: name the check, keep the evidence beside the finding, and say which readers no check reached", "Звички, що працюють у кожному репозиторії: назвати перевірку, тримати докази поруч із зауваженням і сказати, яких читачів жодна перевірка не охопила"],
-  [S7_REVIEWER]: ["Reviewers hold the evidence to one bar", "Рев’юери тримають докази на одній планці"], [S7_SWARM]: ["Public guidance shipped with the product", "Публічні поради, що йдуть разом із продуктом"],
-  [S7_PROJECT]: ["How this project is tested", "Як тестують цей проєкт"], machine: ["How this machine runs checks", "Як ця машина запускає перевірки"],
-};
-const scrollPaneToRow = (page: Page, row: "middle" | "end") => page.evaluate((target) => {
-  const pane = document.querySelector<HTMLElement>("[data-level-pane]")!;
-  if (target === "end") { pane.scrollTop = pane.scrollHeight; return; }
-  const rows = [...pane.querySelectorAll<HTMLElement>("[data-learned-rule]")];
-  pane.scrollTop += rows[Math.floor(rows.length / 2)]!.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-}, row);
-const S7_STATES: S7State[] = [
-  { id: "default", edge: true, wide: true, define: phone => phone ? ["[data-memory-profile] [data-profile-ready] h3", `[data-profile-level="${S7_BUILDER}"]`] : ["[data-memory-profile] [data-profile-ready] h3", "[data-level-pane] h3", "[data-level-pane] [data-rules-count]"] },
-  { id: "level", define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]"], act: async (page, { openLevel }) => { await openLevel(S7_BUILDER); } },
-  { id: "earlier", wide: true, define: () => ['[data-rule-versions="b-export-format"][open] summary', "[data-rule-revert]"], act: async (page, { openLevel }) => {
-    await openLevel(S7_BUILDER);
-    await page.locator('[data-learned-rule="b-export-format"] > div > button').first().click();
-    await page.locator('[data-rule-versions="b-export-format"] summary').click();
-  } },
-  { id: "archived", wide: true, define: () => ["[data-rules-history]", '[data-left-rule="r-merged"] [data-rule-counterpart]', '[data-left-rule-restore="r-budget"]'], act: async (page, { openLevel }) => {
-    await openLevel(S7_REVIEWER);
-    await page.locator("[data-rules-history]").click();
-    await page.locator("[data-left-rule]").nth(3).waitFor();
-    await page.evaluate(() => { const pane = document.querySelector<HTMLElement>("[data-level-pane]")!; pane.scrollTop += document.querySelector("[data-rules-history]")!.getBoundingClientRect().top - pane.getBoundingClientRect().top; });
-  } },
-  { id: "archived-only", define: () => ["[data-level-pane] h3", "[data-rules-history]"], act: async (page, { openLevel }) => { await openLevel(S7_ARCHITECT); } },
-  { id: "empty-level", endScroll: true, define: () => ["[data-level-pane] h3", "[data-level-pane] p"], act: async (page, { openLevel }) => { await openLevel("machine"); } },
-  { id: "long", edge: true, define: () => ['[data-learned-rule="b-long"]', '[data-learned-rule="b-path"]'], act: async (page, { openLevel }) => { await openLevel(S7_BUILDER); } },
-  { id: "long-open", edge: true, define: () => ['[data-learned-rule="b-long"][data-open]', '[data-learned-rule="b-path"][data-open]'], act: async (page, { openLevel }) => {
-    await openLevel(S7_BUILDER);
-    for (const id of ["b-long", "b-path"]) await page.locator(`[data-learned-rule="${id}"] > div > button`).first().click();
-  } },
-  { id: "many-rest", data: "many", wide: true, define: phone => phone ? ["[data-profile-ready] h3", `[data-profile-level="${S7_BUILDER}"]`] : ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]"] },
-  { id: "many-middle", data: "many", define: () => ["[data-level-pane] ol > li:nth-child(21)"], act: async (page, { openLevel }) => { await openLevel(S7_BUILDER); await scrollPaneToRow(page, "middle"); } },
-  { id: "many-end", data: "many", endScroll: true, define: () => ["last:[data-level-pane] ol > li"], act: async (page, { openLevel }) => { await openLevel(S7_BUILDER); await scrollPaneToRow(page, "end"); } },
-  { id: "many-list-end", data: "many", endScroll: true, define: () => ["last:[data-memory-profile] [data-profile-level]"], act: async (page) => {
-    await page.evaluate(() => { const list = document.querySelector<HTMLElement>("[data-memory-profile]")!; list.scrollTop = list.scrollHeight; });
-  } },
-  { id: "topic", topicIds: S7_TOPIC_IDS, define: () => ['[data-level-pane="topic"] h3', '[data-level-pane="topic"] [data-rules-section]'], act: async (page) => { await page.locator('[data-profile-topic="0"]').click(); await page.locator('[data-level-pane="topic"]').waitFor(); await page.evaluate(() => { for (const scroller of document.querySelectorAll<HTMLElement>("[data-memory-profile], [data-level-pane]")) scroller.scrollTop = 0; }); } },
-  { id: "focus", focus: "b-export-format", define: () => ['[data-learned-rule="b-export-format"][data-open][data-focused]'] },
-  { id: "focus-departed", focus: "r-merged", define: () => ['[data-left-rule="r-merged"][data-focused]', '[data-rules-history][aria-expanded="true"]'] },
-  { id: "swarm", define: () => ["[data-level-pane] h3", '[data-learned-rule="sw-1"]'], act: async (page, { openLevel }) => { await openLevel(S7_SWARM); } },
-  { id: "undo", define: () => ["[data-rules-undo]", "[data-rules-undo-button]"], act: async (page, { openLevel }) => {
-    await openLevel(S7_BUILDER);
-    await page.locator('[data-learned-rule-delete="b-a"]').click();
-    await page.locator("[data-rules-undo]").waitFor();
-  } },
-  { id: "profile-reading", profile: "reading", define: () => ["[data-memory-profile] h3[role=status]"] },
-  { id: "profile-none", profile: "none", define: () => ["[data-memory-profile] h3", "[data-profile-summarize]"] },
-  { id: "profile-running", profile: "running", define: () => ["[data-memory-profile] h3", "p[role=status]"] },
-  { id: "profile-error", profile: "error", define: () => ["[data-memory-profile] [role=alert]", "[data-profile-summarize]"] },
-  { id: "profile-stale", profile: "stale", define: () => ["[data-profile-stale]", "[data-profile-summarize]"] },
-  { id: "profile-empty", data: "empty", define: () => ["[data-memory-profile] h3", `[data-profile-level="${S7_PROJECT}"]`] },
-  { id: "profile-paused-source", data: "paused-source", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
-  { id: "profile-paused-override", data: "paused-override", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
-  { id: "profile-cold", coldRules: true, define: () => ["[data-rules-window-loading]", "[data-profile-ready] h3", "[data-profile-level]"] },
-  /* One level at a time: a level still read, a level that could not be read beside the levels that were, and the list of levels itself refused. */
-  { id: "level-loading", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "hold" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-more]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); } },
-  { id: "level-failed", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "fail" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-read-failed] span", "[data-level-pane] [data-rules-retry]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); await page.locator("[data-level-pane] [data-rules-retry]").waitFor(); } },
-  { id: "levels-failed", edge: true, reads: panel => panel === "overview" ? "fail" : undefined, define: () => ["[data-rules-read-failed] span", "[data-rules-retry]", "[data-profile-ready] h3"] },
-];
-
-/** Reads one frame: every violation the variant's gates name, as short strings. */
-const measureS7 = (page: Page, args: { phone: boolean; scopes: Record<string, { active: string[]; left: string[] }>; total: number; topicIds?: string[]; endScroll: boolean; cold: boolean; expectCurrent: boolean }) => page.evaluate((args) => {
-  const out: string[] = [];
-  const checked = { texts: 0, scrollers: 0, rules: 0, removes: 0, rows: 0, levelGaps: 0, departedTone: 0, emptySaid: 0, insets: 0 };
-  const win = document.querySelector<HTMLElement>("[data-rules-window]")!;
-  const box = win.getBoundingClientRect();
-  const clips = (element: Element) => { const found: HTMLElement[] = []; for (let node = element.parentElement; node; node = node.parentElement) if (getComputedStyle(node).overflowX !== "visible") found.push(node); return found; };
-  /* Text cut sideways by a clipping ancestor or the viewport, except where the text is drawn with an ellipsis. */
-  const walker = document.createTreeWalker(win, NodeFilter.SHOW_TEXT);
+/* Runs in the page, over what a person can reach. `define` names what the state exists to show. */
+const measureMemoryWindow = ({ touch, define, ruleView, scope: whole }: { touch: boolean; define: string[]; /** Reads the text, the presses and the colours only. */ ruleView: boolean; /** What to read, where it is not the page of the memory profile. */ scope?: string }) => {
+  const reachable = (element: Element) => !element.closest("[inert]") && element.checkVisibility() && element.getClientRects().length > 0;
+  const name = (element: Element) => `${element.tagName.toLowerCase()} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
+  const rectsOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
+  const clipsOf = (element: Element) => { const clips: { box: DOMRect; x: boolean; y: boolean; pane: boolean; fade: number }[] = []; for (let node: Element | null = element; node; node = node.parentElement) {
+    const style = getComputedStyle(node), x = /hidden|auto|scroll|clip/.test(style.overflowX), y = /hidden|auto|scroll|clip/.test(style.overflowY);
+    if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, pane: /auto|scroll/.test(style.overflowY), fade: style.maskImage !== "none" && node.scrollHeight > node.clientHeight + 1 ? 28 : 0 });
+  } return clips; };
+  const scope = (whole ? document.querySelector(whole) : null) ?? document.querySelector("[data-profile-question]") ?? document.querySelector("[data-profile-pages]") ?? [...document.querySelectorAll("[data-profile-entry]")].find(reachable)!.parentElement!;
+  const root = document.querySelector("[data-profile-question]") ?? document.querySelector("[data-rules-window]")!;
+  const texts: { element: Element; rects: DOMRect[] }[] = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const parent = node.parentElement, text = (node.textContent ?? "").trim();
-    if (!parent || !text || parent.closest("svg") || getComputedStyle(parent).textOverflow === "ellipsis" || parent.closest("[class*=truncate]")) continue;
-    const range = document.createRange(); range.selectNodeContents(node);
-    checked.texts++;
-    const limits = [...clips(parent).map(ancestor => ancestor.getBoundingClientRect()), { left: 0, right: innerWidth }];
-    for (const rect of range.getClientRects()) if (rect.width > 1 && limits.some(limit => rect.left < limit.left - 1 || rect.right > limit.right + 1)) { out.push(`cut:${text.slice(0, 30)}`); break; }
+    const element = node.parentElement!;
+    if ((node.textContent ?? "").trim() && !element.closest("script, style, noscript, .sr-only") && reachable(element) && (root.contains(element) || element.closest("[data-settings-dot-popover]"))) texts.push({ element, rects: rectsOf(node) });
   }
-  const scrollers = [...win.querySelectorAll<HTMLElement>("[data-memory-profile], [data-level-pane]")];
-  checked.scrollers = scrollers.length;
-  /* A word cut through by the top of its scroller. */
-  if (!args.endScroll) for (const scroller of scrollers) {
-    const band = scroller.getBoundingClientRect(), texts = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
-    for (let node = texts.nextNode(); node; node = texts.nextNode()) {
-      if (!(node.textContent ?? "").trim() || node.parentElement?.closest("svg")) continue;
-      const range = document.createRange(); range.selectNodeContents(node);
-      for (const rect of range.getClientRects()) if (rect.height > 1 && rect.width > 1 && rect.top < band.top - 1 && rect.bottom > band.top + 1) { out.push(`cut-top:${(node.textContent ?? "").trim().slice(0, 24)}`); break; }
+  const out: Record<string, string[]> = {};
+  const say = (key: string, what: string) => { const list = out[key] ??= []; if (!list.includes(what)) list.push(what); };
+  for (const selector of define) {
+    const element = document.querySelector(selector);
+    const box = element?.getBoundingClientRect();
+    if (!element || !box || box.height < 1 || box.top < -0.5 || box.left < -0.5 || box.bottom > innerHeight + 0.5 || box.right > innerWidth + 0.5
+      || !clipsOf(element).every((clip) => (!clip.x || (box.left >= clip.box.left - 0.5 && box.right <= clip.box.right + 0.5)) && (!clip.y || (box.top >= clip.box.top - 0.5 && box.bottom <= clip.box.bottom - clip.fade + 0.5)))) say("hidden", selector);
+  }
+  /* A line may run under a pane's lower fade and scroll into view; it may never be cut sideways. A name the person wrote may be shortened with its whole text in the title. */
+  const shown: { element: Element; left: number; right: number; top: number; bottom: number }[] = [];
+  for (const { element, rects } of texts) for (const rect of rects) {
+    const clips = clipsOf(element);
+    const named = element.matches(".truncate") && !!element.closest("[title]");
+    if (!named && (rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5)))) say("cut", name(element));
+    let { left, top, right, bottom } = rect;
+    for (const clip of clips) { if (clip.x) { left = Math.max(left, clip.box.left); right = Math.min(right, clip.box.right); } if (clip.y) { top = Math.max(top, clip.box.top); bottom = Math.min(bottom, clip.box.bottom); } }
+    if (right - left > 0.5 && bottom - top > 0.5) shown.push({ element, left, top, right, bottom });
+  }
+  /* An open menu may cover the list under it, never the press that opened it. */
+  const menu = document.querySelector("[data-rules-whose-menu]"), over = menu?.getBoundingClientRect(), under = (rect: (typeof shown)[number]) => !!over && !menu!.contains(rect.element) && rect.left < over.right && rect.right > over.left && rect.top < over.bottom && rect.bottom > over.top;
+  if (over) {
+    if (shown.some((rect) => under(rect) && rect.element.closest("[data-rules-whose]"))) say("popover", "covers its own press");
+    const shell = root.getBoundingClientRect(); if (over.left < shell.left - 0.5 || over.right > shell.right + 0.5 || over.top < shell.top - 0.5 || over.bottom > shell.bottom + 0.5) say("popover", "leaves the window");
+  }
+  const flat = shown.filter((rect) => !rect.element.closest("[data-settings-dot-popover]") && !under(rect));
+  for (let a = 0; a < flat.length; a++) for (let b = a + 1; b < flat.length; b++) {
+    const one = flat[a]!, two = flat[b]!;
+    if (one.element !== two.element && one.left < two.right - 3 && one.right > two.left + 3 && one.top < two.bottom - 3 && one.bottom > two.top + 3) say("overlaps", `${name(one.element)} × ${name(two.element)}`);
+  }
+  const bubble = document.querySelector("[data-settings-dot-popover]")?.getBoundingClientRect();
+  if (bubble) {
+    if (bubble.left < 0 || bubble.right > innerWidth || bubble.top < 0 || bubble.bottom > innerHeight) say("popover", "leaves the viewport");
+    /* VISUAL.md §5, check 13: inside the window, over no words at all, and clear of every dot and chevron, its own row's included. */
+    const shell = document.querySelector("[data-rules-window]")!.getBoundingClientRect();
+    if (bubble.left < shell.left - 0.5 || bubble.right > shell.right + 0.5 || bubble.top < shell.top - 0.5 || bubble.bottom > shell.bottom + 0.5) say("popover", "leaves the window");
+    const center = document.elementFromPoint((bubble.left + bubble.right) / 2, (bubble.top + bubble.bottom) / 2);
+    if (!center?.closest("[data-settings-dot-popover]")) say("popover", "is under the window");
+    for (const rect of flat) if (bubble.left < rect.right - 1 && bubble.right > rect.left + 1 && bubble.top < rect.bottom - 1 && bubble.bottom > rect.top + 1) say("popover", `covers ${name(rect.element)}`);
+    for (const mark of document.querySelectorAll("[data-settings-dot] > span, [data-settings-chevron]")) {
+      const box = mark.getBoundingClientRect();
+      if (box.width > 0 && bubble.left < box.right && bubble.right > box.left && bubble.top < box.bottom && bubble.bottom > box.top) say("popover", `covers ${mark.matches("[data-settings-chevron]") ? "a chevron" : "a dot"}`);
     }
   }
-  if (!args.endScroll) for (const scroller of scrollers) {
-    const band = scroller.getBoundingClientRect();
-    for (const row of scroller.querySelectorAll<HTMLElement>("[data-learned-rule], [data-left-rule], [data-profile-level], [data-profile-topic], [data-rules-undo]")) {
-      const rect = row.getBoundingClientRect();
-      if (rect.height && rect.top < band.top - 1 && rect.bottom > band.top + 1) out.push(`slice:${row.getAttribute("data-learned-rule") ?? row.getAttribute("data-left-rule") ?? row.getAttribute("data-profile-level") ?? "row"}`);
+  const floor = touch ? 44 : 24;
+  for (const control of scope.querySelectorAll("button, a, select, input:not([type=radio]):not([type=checkbox]), label")) {
+    if (!reachable(control) || (control.matches("label") && !control.querySelector("input"))) continue;
+    const box = control.getBoundingClientRect();
+    if (box.width < floor - 0.5 || box.height < floor - 0.5) say("targets", `${name(control)} ${control.getAttribute("aria-label") ?? ""} ${Math.round(box.width)}×${Math.round(box.height)}`);
+  }
+  /* A tap anywhere on a control's painted words reaches that control, never a dot or a row laid over them. */
+  for (const { element, left, right, top, bottom } of flat) {
+    const control = element.closest("button, a, label");
+    if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
+    /* Less than two pixels of a line, left at the edge it scrolls under: no words to tap yet. */
+    if (bottom - top < 2) continue;
+    for (const x of [left + 1, (left + right) / 2, right - 1]) {
+      const hit = document.elementFromPoint(x, (top + bottom) / 2);
+      /* A row that has scrolled under the phone's pinned search is out of sight there. */
+      if (hit?.closest(".rw-pinned") && !control.closest(".rw-pinned")) continue;
+      if (!hit || !control.contains(hit)) say("taps", `${name(control)} at ${Math.round(x)} reaches ${hit ? name(hit) : "nothing"}`);
     }
   }
-  const seen = new Set<string>();
-  for (const row of win.querySelectorAll<HTMLElement>("[data-learned-rule]")) {
-    const id = row.getAttribute("data-learned-rule")!;
-    checked.rules++;
-    const text = row.querySelector("button > span")?.textContent ?? "";
-    if (seen.has(text)) out.push(`repeat:${id}`); seen.add(text);
-    const remove = row.querySelector("[data-learned-rule-delete]"), label = row.querySelector("button > span");
-    if (!remove || !label) continue;
-    const range = document.createRange(); range.selectNodeContents(label);
-    const line = range.getClientRects()[0], at = remove.getBoundingClientRect();
-    checked.removes++;
-    if (line && Math.abs(at.top + at.height / 2 - (line.top + line.height / 2)) > 2) out.push(`x:${id}`);
+  /* Colours through a canvas: tokens may be written in any notation. */
+  const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+  const parse = (value: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
+  const light = (color: number[]) => color.slice(0, 3).map((part) => part / 255).map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4).reduce((sum, part, index) => sum + part * [0.2126, 0.7152, 0.0722][index]!, 0);
+  const ratio = (one: number[], two: number[]) => { const [high, low] = [light(one), light(two)].sort((a, b) => b - a); return (high! + 0.05) / (low! + 0.05); };
+  const paperOf = (element: Element | null) => { for (let node = element; node; node = node.parentElement) { const fill = parse(getComputedStyle(node).backgroundColor); if (fill[3] > 250) return fill; } return [255, 255, 255, 255]; };
+  for (const { element } of texts) {
+    if (element.closest("button:disabled") || !(scope.contains(element) || element.closest("[data-settings-dot-popover]"))) continue;
+    const seen = ratio(parse(getComputedStyle(element).color), paperOf(element));
+    if (seen < 4.5) say("contrast", `${name(element)} ${seen.toFixed(2)}:1`);
   }
-  /* A closed rule keeps to two lines, and an archived one too: the clamp is the closed row's defining element in the `long` state. */
-  for (const [selector, label, lineHeight] of [["[data-learned-rule]:not([data-open])", "button > span", 17], ["[data-left-rule]", ":scope > span > span", 16]] as const) {
-    for (const row of win.querySelectorAll<HTMLElement>(selector)) {
-      const text = row.querySelector<HTMLElement>(label);
-      if (!text) continue;
-      const lines = Math.round(text.getBoundingClientRect().height / lineHeight);
-      if (text.getBoundingClientRect().height > lineHeight * 2 + 1) out.push(`clamp:${row.getAttribute("data-learned-rule") ?? row.getAttribute("data-left-rule")}:${lines}`);
+  for (const control of scope.querySelectorAll("input[type=radio]:not(:disabled), input[type=checkbox]")) { const seen = ratio(parse(getComputedStyle(control).borderTopColor), paperOf(control.parentElement)); if (seen < 3) say("contrast", `control edge ${seen.toFixed(2)}:1`); }
+  const bar = scope.querySelector("[data-profile-progress] > *");
+  if (bar) {
+    const seen = ratio(parse(getComputedStyle(bar).backgroundColor), paperOf(bar.parentElement!.parentElement)), box = bar.getBoundingClientRect();
+    if (seen < 3 || box.height < 4 || box.width < 60) say("contrast", `progress ${seen.toFixed(2)}:1, ${Math.round(box.width)}×${Math.round(box.height)}`);
+  }
+  if (document.documentElement.scrollWidth > innerWidth) say("overflow", "document");
+  for (const box of root.querySelectorAll("[data-profile-scroller], [data-profile-foot], header")) if (reachable(box) && box.scrollWidth > box.clientWidth + 1) say("overflow", name(box));
+  if (ruleView) return out;
+  /* VISUAL.md §5: one primary, at most one bordered secondary, no boxes, no accent text, the five sizes, one heading, a short explanation, no zero outside Details, one column. */
+  const brand = [...root.querySelectorAll("button")].filter((button) => reachable(button) && button.matches(".bg-brand"));
+  if (brand.length > 1) say("primaries", `${brand.length}`);
+  const bordered = [...root.querySelectorAll("button")].filter((button) => reachable(button) && parseFloat(getComputedStyle(button).borderTopWidth) > 0);
+  if (bordered.length > 1) say("secondaries", `${bordered.length}`);
+  const pageRoot = document.querySelector("[data-profile-page]");
+  const probe = document.createElement("span"); probe.style.color = "var(--color-accent)"; document.body.append(probe); const accent = getComputedStyle(probe).color; probe.remove();
+  for (const { element } of texts) {
+    if (!scope.contains(element)) continue;
+    const style = getComputedStyle(element);
+    if (style.color === accent) say("accent", name(element));
+    if (!["15px", "13px", "12px", "11px", "10px"].includes(style.fontSize)) say("sizes", `${style.fontSize} ${name(element)}`);
+  }
+  if (pageRoot && !document.querySelector("[data-profile-question]")) {
+    for (const element of pageRoot.querySelectorAll("*")) {
+      if (element.matches("button, button *, label:hover, input, [data-profile-foot], [data-profile-progress], [data-profile-progress] *, [data-settings-dot] *") || !reachable(element)) continue;
+      const style = getComputedStyle(element), box = element.getBoundingClientRect();
+      if (box.width < 24 || box.height < 24) continue;
+      const sides = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].filter((side) => parseFloat(side) > 0).length;
+      if (sides >= 3 || parse(style.backgroundColor)[3] > 5 || style.boxShadow !== "none") say("boxes", name(element));
     }
-  }
-  /* The header's sentence shows whole: no ellipsis, and its text range stays inside the line and clear of the × beside it. */
-  const starts = win.querySelector<HTMLElement>("[data-rules-starts]"), closeBox = win.querySelector<HTMLElement>("[data-rules-window-close]")?.getBoundingClientRect();
-  if (starts) {
-    const range = document.createRange(); range.selectNodeContents(starts);
-    if (getComputedStyle(starts).textOverflow === "ellipsis" || starts.scrollWidth > starts.clientWidth + 1) out.push("starts-cut");
-    for (const line of range.getClientRects()) if (closeBox && line.right > closeBox.left + 0.5 && line.bottom > closeBox.top && line.top < closeBox.bottom) out.push("starts-under-close");
-  }
-  /* A heading that wraps keeps its count on the line of its last word. */
-  for (const heading of win.querySelectorAll<HTMLElement>("[data-rules-section] h3")) {
-    const count = heading.parentElement?.querySelector<HTMLElement>("[data-rules-count]");
-    if (!count) continue;
-    const range = document.createRange(); range.selectNodeContents(heading);
-    const lines = [...range.getClientRects()], last = lines[lines.length - 1]!, at = count.getBoundingClientRect();
-    if (Math.abs(at.left - last.right) > 12 || at.top < last.top - 2 || at.bottom > last.bottom + 2) out.push("count-detached");
-  }
-  /* On the phone, the room between one level row's last line and the next row's label is one, whether the row carries a summary line or not. */
-  if (args.phone) {
-    const rows = [...win.querySelectorAll<HTMLElement>("[data-profile-level]")];
-    const gaps: number[] = [];
-    for (const [index, row] of rows.entries()) {
-      const next = rows[index + 1];
-      if (!next) continue;
-      const lines = [...row.querySelectorAll<HTMLElement>("span.min-w-0 > span")].filter(line => line.textContent?.trim());
-      const label = next.querySelector<HTMLElement>("span.min-w-0 > span");
-      if (!lines.length || !label) continue;
-      const a = document.createRange(), b = document.createRange(); a.selectNodeContents(lines[lines.length - 1]!); b.selectNodeContents(label);
-      const rects = [...a.getClientRects()]; gaps.push(b.getClientRects()[0]!.top - rects[rects.length - 1]!.bottom);
+    const headings = new Set(texts.filter(({ element }) => pageRoot.contains(element) && getComputedStyle(element).fontSize === "15px").map(({ element }) => element));
+    if (headings.size !== 1) say("headings", `${headings.size}`);
+    const tops = texts.filter(({ element }) => element.closest("[data-profile-explain]")).flatMap(({ rects }) => rects.map((rect) => rect.top)).sort((a, b) => a - b);
+    const lines = tops.reduce((count, top, index) => index === 0 || top - tops[index - 1]! > 6 ? count + 1 : count, 0);
+    if (lines > (innerWidth < 640 ? 3 : 2)) say("explanation", `${lines} lines`);
+    for (const { element } of texts) if (pageRoot.contains(element) && !element.closest("[data-settings-details]") && /(^|[\s:· ])0$/.test((element.textContent ?? "").trim())) say("zeros", name(element));
+    const column = document.querySelector("[data-profile-column]")!.getBoundingClientRect(), primary = document.querySelector("[data-profile-primary]")?.getBoundingClientRect();
+    if (column.width > 640.5) say("column", `${Math.round(column.width)}`);
+    /* One left edge: the heading, the explanation, every row and the opened details start on it, a dot before its words included (a row's dot is its button's sibling); no dot stands on a letter. */
+    const edge = column.left + (touch ? 16 : 20), dots = [...pageRoot.querySelectorAll("[data-settings-dot] > span")].filter(reachable).map((dot) => dot.getBoundingClientRect()).filter((box) => box.width > 0);
+    for (const part of pageRoot.querySelectorAll("h3, [data-profile-explain], [data-profile-go], [data-profile-later], [data-settings-details-toggle], [data-settings-details]")) {
+      const starts = [...texts.filter(({ element }) => part.contains(element)).flatMap(({ rects }) => rects), ...[...(part.closest("[data-settings-unit]") ?? part).querySelectorAll("[data-settings-dot] > span")].map((dot) => dot.getBoundingClientRect()).filter((box) => box.width > 0)].map((rect) => rect.left);
+      if (starts.length && Math.abs(Math.min(...starts) - edge) > 1) say("edge", `${name(part)} starts at ${Math.round(Math.min(...starts))}, the page at ${Math.round(edge)}`);
     }
-    checked.levelGaps = gaps.length;
-    if (gaps.length > 1 && Math.max(...gaps) - Math.min(...gaps) > 2) out.push(`level-gaps:${gaps.map(gap => Math.round(gap)).join(",")}`);
+    for (const dot of dots) for (const rect of flat) if (pageRoot.contains(rect.element) && dot.left < rect.right && dot.right + 2 > rect.left && dot.top < rect.bottom && dot.bottom > rect.top) say("edge", `a dot stands on ${name(rect.element)}`);
+    if (!touch && primary && Math.abs(primary.right - (column.right - 20)) > 1) say("column", `primary ends at ${Math.round(primary.right)}, the column at ${Math.round(column.right - 20)}`);
   }
-  /* A rule that has left and is the one asked about stands out from its neighbours in the history. */
-  const departed = [...win.querySelectorAll<HTMLElement>("[data-left-rule]")], chosen = departed.find(row => row.hasAttribute("data-focused"));
-  if (chosen) {
-    const others = departed.filter(row => row !== chosen).map(row => getComputedStyle(row).backgroundColor);
-    checked.departedTone = others.length;
-    /* The hover tint is what a pointer passing over any row leaves; the chosen row has to read as more than that. */
-    const hover = document.createElement("span"); hover.className = "bg-sunken"; document.body.append(hover);
-    const hoverTone = getComputedStyle(hover).backgroundColor; hover.remove();
-    const tone = getComputedStyle(chosen).backgroundColor;
-    if (others.includes(tone) || tone === hoverTone) out.push("departed-focus-unmarked");
-  }
-  /* A profile with no rules says so once: the pane beside the list stays quiet where the list already says it. */
-  if (!args.phone && args.total === 0) {
-    const said = win.querySelector("[data-memory-profile] h3")?.textContent?.trim().toLowerCase() ?? "";
-    const pane = win.querySelector<HTMLElement>("[data-level-pane]")?.textContent?.toLowerCase().replace(/[.\s]+/g, " ") ?? "";
-    checked.emptySaid = 1;
-    if (said && pane.includes(said.replace(/[.\s]+/g, " ").trim())) out.push("empty-said-twice");
-  }
-  /* A selected level or focused rule lands above its scroller's bottom fade: the fade is the last 28 px of the scroller. */
-  for (const scroller of scrollers) {
-    const band = scroller.getBoundingClientRect();
-    for (const row of scroller.querySelectorAll<HTMLElement>("[aria-current=true], [data-focused]")) {
-      const rect = row.getBoundingClientRect();
-      if (rect.height && rect.bottom > band.bottom - 28 + 1 && rect.top < band.bottom) out.push(`under-fade:${row.getAttribute("data-profile-level") ?? row.getAttribute("data-profile-topic") ?? row.getAttribute("data-learned-rule") ?? row.getAttribute("data-left-rule") ?? "row"}:${Math.round(rect.bottom - (band.bottom - 28))}`);
-    }
-  }
-  /* On the phone the back link, the heading and the first rule's dot start where the curator line does. */
-  if (args.phone) {
-    const edge = (element: Element | null | undefined) => { if (!element) return null; const range = document.createRange(); range.selectNodeContents(element); return range.getClientRects()[0]?.left ?? null; };
-    const reference = win.querySelector("[data-curation-history] summary")?.getBoundingClientRect().left ?? null, rulesPane = win.querySelector<HTMLElement>("[data-level-pane]");
-    if (reference !== null && rulesPane) {
-      const readings: [string, number | null][] = [["back", edge(rulesPane.querySelector("[data-level-back]"))], ["heading", edge(rulesPane.querySelector("h3"))], ["dot", rulesPane.querySelector("[data-learned-rule] > span[aria-hidden]")?.getBoundingClientRect().left ?? null]];
-      checked.insets = readings.length;
-      for (const [name, left] of readings) if (left !== null && Math.abs(left - reference) > 1) out.push(`inset:${name}:${left.toFixed(1)}/${reference.toFixed(1)}`);
-    }
-  }
-  if (document.documentElement.scrollWidth > innerWidth) out.push("page-overflow");
-  const title = document.getElementById("rules-window-title")!, titleBox = title.getBoundingClientRect();
-  if (title.scrollWidth > title.clientWidth + 1 || titleBox.left < 0 || titleBox.right > innerWidth || titleBox.top < 0 || titleBox.bottom > innerHeight) out.push("title");
-  for (const scroller of scrollers) for (const node of scroller.querySelectorAll<HTMLElement>("*")) if (/auto|scroll/.test(getComputedStyle(node).overflowY) && node.scrollHeight > node.clientHeight + 1) out.push(`nested:${node.tagName.toLowerCase()}`);
-  const pane = win.querySelector<HTMLElement>("[data-level-pane]"), key = pane?.getAttribute("data-level-pane");
-  if (pane && key && !args.cold) {
-    const held = args.scopes[key];
-    for (const row of pane.querySelectorAll("[data-learned-rule]")) if (!(key === "topic" ? args.topicIds ?? [] : held?.active ?? []).includes(row.getAttribute("data-learned-rule")!)) out.push(`foreign:${row.getAttribute("data-learned-rule")}`);
-    for (const row of pane.querySelectorAll("[data-left-rule]")) if (!(held?.left ?? []).includes(row.getAttribute("data-left-rule")!)) out.push(`foreign-left:${row.getAttribute("data-left-rule")}`);
-  }
-  const rows = [...win.querySelectorAll<HTMLElement>("[data-profile-level]")];
-  checked.rows = rows.length;
-  if (!args.cold && rows.length) {
-    let sum = 0;
-    for (const row of rows) {
-      const scope = row.getAttribute("data-profile-level")!, count = Number(row.querySelector("span.tabular-nums")?.textContent);
-      sum += count;
-      if (count !== args.scopes[scope]?.active.length) out.push(`count:${scope}`);
-      if (key === scope) { const heading = pane?.querySelector("[data-rules-count]"); if (Number(heading?.textContent ?? 0) !== count) out.push(`heading-count:${scope}`); }
-    }
-    if (sum !== args.total) out.push(`total:${sum}/${args.total}`);
-  }
-  if (!args.phone && args.expectCurrent && win.querySelectorAll("[data-memory-profile] [aria-current=true]").length !== 1) out.push("current");
-  if (args.phone) {
-    for (const row of win.querySelectorAll<HTMLElement>("[data-profile-level], [data-profile-topic]")) {
-      if (!row.querySelector("svg")) out.push(`chevron:${row.getAttribute("data-profile-level") ?? row.getAttribute("data-profile-topic")}`);
-      if (row.getBoundingClientRect().height < 44 - 0.5) out.push(`target:${row.getAttribute("data-profile-level") ?? row.getAttribute("data-profile-topic")}`);
-    }
-    const back = win.querySelector<HTMLElement>("[data-level-back]"), heading = pane?.querySelector("h3");
-    if (back && heading) {
-      const a = document.createRange(), b = document.createRange(); a.selectNodeContents(back); b.selectNodeContents(heading);
-      if (Math.abs(a.getClientRects()[0]!.left - b.getClientRects()[0]!.left) > 1) out.push("back-align");
-    }
-  }
-  return { violations: out, checked, top: Math.round(box.top), height: Math.round(box.height), header: Math.round(win.querySelector("header")!.getBoundingClientRect().height) };
-}, args);
+  return out;
+};
 
-describe("memory profile window: levels on the left, rules on the right", () => {
-  browserTest("every state at desktop and phone widths in both languages and themes keeps whole rows, one scroller per pane and the window's edges", async () => {
-    const out = memoryOut("s7-levels"); fs.mkdirSync(out, { recursive: true });
-    const at = "2026-10-11T00:01:00.000Z";
-    const rule = (id: string, text: string, roleId: string | null = "builder", extra: Partial<RuleView> = {}): RuleView => ({ ...sampleRule(id, text), roleId, ...extra });
-    const gone = (id: string, text: string, reason: NonNullable<RuleView["reason"]>, roleId = "reviewer", extra: Partial<RuleView> = {}): RuleView => ({ ...rule(id, text, roleId), state: "archived", reason, ...extra });
-    const scopeOf = (scope: string, active: RuleView[], left: RuleView[] = []): ScopeView => ({ ...sampleScope(scope, active), left });
-    const longText = "Before a change reaches review, name the check that proves it and run that check on the base and on the branch with the same isolation, so that a red result on one side and a green one on the other is a finding and never a guess. Keep both results next to the finding they belong to, record which reader of the stored scope each result covers, and say plainly which readers no check reached. When the change touches a write path, list every producer, consumer, copy and default that reaches it, and name what each of them passes, because a check on the submitted values alone misses the defaults, the copies and the parent paths that carry the same data to the same record by another route.";
-    const pathText = `src/lib/memory/${"a-very-long-directory-name-without-spaces/".repeat(3)}final-file.test.ts`;
-    const earlier = (id: string, text: string, revisedBy: RuleRevisionView) => ({ id, rule: text, why: "An earlier write placed guidance with the wrong readers.", hints: [], createdAt: "2026-01-01", revisedBy });
-    const curation = { lastAt: at, nextAt: null, newLessons: 0, passes: [{ id: "pass-1", state: "succeeded" as const, claimedAt: at, endedAt: at, failure: null, counts: { calls: 1, changed: 2, rewritten: 1, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 } }] };
-    const rich = (): RoleMemoryProjectView => ({ project: "garden", enabled: true, curation, scopes: [
-      /* The store lists a level's rules oldest first and the pane shows them newest first, so the rule the frames open is last here. */
-      scopeOf(S7_BUILDER, [
-        rule("b-a", "Run each touched test file by path under isolated state."), rule("b-b", "Read the current scope revision before proposing a stored rewrite."),
-        rule("b-long", longText), rule("b-path", pathText),
-        rule("b-export-format", "Name the export format in the first line of the report.", "builder", { revisedBy: { by: "curator", at }, versions: [earlier("b-export-format-v1", "State the export format in the report.", { by: "curator", at }), earlier("b-export-format-v2", "Mention the export format.", { by: "agent", at, roleId: "reviewer" })] }),
-      ]),
-      scopeOf(S7_EVERY, [rule("be-1", "Keep a fix round to the handed findings."), rule("be-2", "Give a browser started from a stage a short temporary directory.")]),
-      scopeOf(S7_REVIEWER, [rule("r-1", "Judge the 390 px Ukrainian frame first.", "reviewer"), rule("r-2", "Check that a test turns red with the bug put back.", "reviewer")], [
-        gone("r-del", "A rule the operator removed.", "deleted"), gone("r-merged", "A rule that merged into another one.", "deleted", "reviewer", { state: "merged", reason: undefined, mergedInto: "r-1" }),
-        gone("r-task", "A rule that recorded one completed task.", "task-specific", "reviewer", { where: "this project" }), gone("r-budget", "A rule that left when the scope reached its bound.", "budget"),
-      ]),
-      scopeOf(S7_ARCHITECT, [], [gone("a-gone", "A design rule the curator archived.", "stale", "architect")]),
-      { ...scopeOf(S7_SWARM, [rule("sw-1", "Name the file a change reaches before changing it.")]), kind: "swarm", roleId: "builder" },
-      scopeOf(S7_PROJECT, [rule("p-1", "Run the test files you touched by path.", null)], [gone("p-0", "A project rule the curator archived.", "task-specific", "builder")]),
-      scopeOf("machine", []),
-    ] });
-    const ROLES = ["builder", "reviewer", "architect", "merger", "orchestrator", "maintainer", "verifier", "visual-critic", "curator", "deployer"];
-    const many = (): RoleMemoryProjectView => ({ project: "garden", enabled: true, curation, scopes: [
-      ...ROLES.flatMap(roleId => [
-        scopeOf(`role:garden:${roleId}`, roleId === "builder" ? Array.from({ length: 40 }, (_, index) => rule(`m-${index}`, `Rule ${index + 1} of 40: name the check that proves a change before writing the change itself.`)) : [rule(`${roleId}-here`, `A ${roleId} rule for this project.`, roleId)]),
-        scopeOf(`role:*:${roleId}`, [rule(`${roleId}-all`, `A ${roleId} rule for every project.`, roleId)]),
-      ]).map(entry => ({ ...entry, kind: "role" as const, roleId: entry.scope.split(":")[2]! })),
-      scopeOf(S7_PROJECT, [rule("p-1", "Run the test files you touched by path.", null)]), scopeOf("machine", [rule("mc-1", "Give a browser a short temporary directory.", null)]),
-    ] });
-    const empty = (): RoleMemoryProjectView => ({ project: "garden", enabled: true, curation, scopes: [scopeOf(S7_PROJECT, []), scopeOf("machine", [])] });
-    const dataOf = (kind: S7Data): RoleMemoryProjectView => kind === "many" ? many() : kind === "empty" ? empty() : kind === "rich" ? rich() : { ...rich(), enabled: false, ...(kind === "paused-source" ? { pausedBy: "memorySource" as const } : {}) };
-    /* The profile as the service stores it: one overall summary and one per level that holds rules, topics pointing at rules by their place in the basis. */
-    const profileOf = (view: RoleMemoryProjectView, lang: "en" | "uk", kind: S7Profile): MemoryProfileView => {
-      const T = (english: string, ukrainian: string) => lang === "uk" ? ukrainian : english;
-      const active = view.scopes.filter(entry => entry.active.length);
-      const ids = active.flatMap(entry => entry.active.map(item => item.id));
-      const basisOf = (rules: RuleView[]) => rules.map(({ id, changedAt }) => ({ id, changedAt }));
-      const part = (scope: string, basis: RuleView[], headline: string, text: string, topics: { title: string; text?: string; rules: number[] }[]) => ({ scope, model: "sample", promptVersion: PROFILE_PROMPT_VERSION, hash: scope, basis: basisOf(basis), createdAt: at, durationMs: 1, answer: { headline, text, topics } });
-      const place = (...names: string[]) => names.map(name => ids.indexOf(name) + 1).filter(Boolean);
-      const row: ProfileRow = { project: "garden", locale: lang, model: "sample", promptVersion: PROFILE_PROMPT_VERSION, parts: active.length ? [
-        part("overall", active.flatMap(entry => entry.active), T("Agents check before they change", "Агенти перевіряють, перш ніж змінювати"), T("Builders prove each change with a named check, reviewers hold the evidence to the same bar, and every level keeps its rules short and checkable.", "Білдери доводять кожну зміну названою перевіркою, рев’юери тримають докази на тій самій планці, а кожен рівень зберігає короткі й перевірні правила."), [
-          { title: T("Isolated tests", "Ізольовані тести"), text: T("Tests run apart from live state.", "Тести йдуть окремо від живого стану."), rules: place("b-a", "p-1") },
-          { title: T("Review evidence", "Докази для рев’ю"), text: T("A finding keeps the proof beside it.", "Зауваження зберігає доказ поруч."), rules: place("r-1", "r-2", "b-b") },
-          { title: T("Shared wording", "Спільні формулювання"), rules: place("be-1") },
-        ]),
-        ...active.map(entry => { const [headline, headlineUk] = HEADLINES[entry.scope] ?? [`Rules of ${entry.scope}`, `Правила рівня ${entry.scope}`]; return part(entry.scope, entry.active, T(headline, headlineUk), T("What this level keeps, in one short paragraph for the pane's subtitle.", "Що зберігає цей рівень, одним коротким абзацом для підзаголовка панелі."), [{ title: T("A pill topic", "Тема-пігулка"), rules: [1] }]); }),
-      ] : [] };
-      const view2 = profileView({ project: "garden", enabled: view.enabled, scopes: view.scopes }, lang, "sample", row);
-      if (kind === "none") { view2.overall = null; view2.slices.forEach(slice => { slice.summary = null; }); view2.run = null; }
-      if (kind === "running") { view2.overall = null; view2.slices.forEach(slice => { slice.summary = null; }); view2.run = { state: "running", startedAt: at, errors: [] }; }
-      if (kind === "error") view2.run = { state: "failed", startedAt: at, errors: [{ scope: "overall", code: "account" }] };
-      if (kind === "stale") { view2.stale = true; view2.changes = { added: 2, rewritten: 1, removed: 1 }; }
-      return view2;
+/*
+ * docs/design/memory-window/README.md: the learned rules window on the real
+ * components, over synthetic rules. Every state at 1440 and at 375 (touch) in
+ * en and uk, light and dark; the widths between them in one pair each. Each
+ * frame is read by `measureMemoryWindow` and by the window's own edges. Frames
+ * go to $LLV_EVIDENCE_DIR/memory-window/ as <state>-<width>-<lang>-<theme>.png.
+ * Every page has a project of its own, so four are drawn at a time.
+ * MEMORY_WINDOW_FRAMES="feed,marked@375" renders only those states.
+ */
+describe("learned rules window", () => {
+  const NOW = new Date("2026-12-24T14:32:00.000Z"), DAY = 86_400_000;
+  const ago = (days: number) => new Date(NOW.getTime() - days * DAY).toISOString();
+  const ONE = ["Run each touched test file by its path under an isolated state directory.", "Name the check that proves a change before opening it for review.", "Read a stored record back before reporting that it was saved.",
+    "Keep a fixture's clock fixed when a frame shows a time.", "Close a browser by the process id written down when it was started.", "Quote the failing assertion in the report, not only the name of the file.",
+    "Compare a slow page with the main branch on the same machine before calling it slower.", "When a list is paged, test the page that comes back empty.", "Give a long render the home disk; the temporary one is small."];
+  const LONG = "Before a change reaches review, name the check that proves it and run that check on the base and on the branch with the same isolation, so that a red result on one side and a green one on the other is a finding and never a guess; keep both results next to the finding they belong to, and say plainly which readers no check reached.";
+  const PATH = `Generated files stay out of src/lib/memory/${"a-very-long-directory-name-without-spaces/".repeat(3)}final-file.test.ts and are rebuilt by the script beside them.`;
+  const made = (id: string, rule: string, extra: Partial<SampleRule> = {}): SampleRule => ({ ...sampleRule(id, rule), why: "A review found the gap after the work was called finished.", roleId: "builder", stageId: "build", createdAt: ago(60), changedAt: ago(60), curatedAt: ago(2), ...extra });
+  const level = (scope: string, active: SampleRule[], left: SampleRule[] = [], more: Partial<ScopeView> = {}): ScopeView => ({ ...sampleScope(scope, active), left, ...(scope.startsWith("swarm:") ? { kind: "swarm" as const, roleId: scope.split(":")[1]! } : {}), ...more });
+  const BEFORE = "Delete the build cache first. Ordinary tests may keep it.", AFTER = "Delete the build cache and start from an empty folder; ordinary tests skip this step.";
+  /* One coherent week. The curator reads the rules every six hours or so; what it changed, it changed in a run, and a rule leaves once. */
+  const BIG = 1.1, QUIET = 0.15, FRESH = 0.05, OLDER = 9;
+  /** What the big run reworded, by rule: the wording before it. The first change is longer than two lines. */
+  const REWORDED: Record<string, string> = { "b-6": "Compare a slow page with the main branch before calling it slower, and write into the issue which build each of the two numbers came from and when it was taken.",
+    "b-3": "Keep a fixture's clock fixed.", "b-4": "Close a browser by its name once the frames are drawn.", "b-5": "Quote the name of the failing file in the report." };
+  /** Why it did, by rule. */
+  const REASONS: Record<string, string> = { "b-6": "Two reports compared numbers from different builds, and neither said so; the rule now names the machine and the branch, which is what the readers of both reports had asked for.",
+    "b-3": "The rule did not say when a fixed clock is needed.", "b-4": "A name can belong to a browser that another agent started.", "b-5": "The file name alone sent a reader back to the log." };
+  /** What the big run moved: a rule of one role to that role in every project, and one that came from another project. */
+  const MOVED: Record<string, { rule: string; from: string | null; to: string; note?: string }> = { "be-1": { rule: "Keep a fix round to the handed findings and what they reveal.", from: "role:garden:builder", to: "role:*:builder", note: "Nothing in it is about this project." },
+    "m-1": { rule: "Leave thirty gigabytes free before a render that runs overnight.", from: null, to: "machine" } };
+  const counts = { calls: 1, changed: 0, rewritten: 0, merged: 0, moved: 0, split: 0, archived: 0, restored: 0 };
+  const change = (id: string, did: PanelChange["did"], rule: string, extra: Partial<PanelChange> = {}): PanelChange => ({ did, at: ago(BIG), by: "curator", scope: "role:garden:builder", id, state: "active", rule, why: "A review found the gap after the work was called finished.", ...extra });
+  type Kind = "full" | "decided" | "kept" | "empty" | "paused" | "off" | "many";
+  const viewOf = (kind: Kind): SampleView => {
+    const builder = "role:garden:builder";
+    const marked = made("p-mark", "Send the weekly bed plan to the list the greenhouse desk keeps, and name the desk in the subject.", { roleId: "orchestrator", createdAt: ago(24), changedAt: ago(24), applied: { count: 6, at: ago(3) }, misled: { count: 2, at: ago(0.1) },
+      ...(kind === "decided" ? { check: { at: ago(FRESH), decision: "reword", why: "It named a real list; the kind of the list is enough." }, revisedBy: { by: "curator", at: ago(FRESH) }, versions: [{ id: "p-mark-1", rule: "Send the weekly bed plan to the north desk list, and name the desk in the subject.", why: "A plan went to the old desk.", hints: [], createdAt: ago(24) }] }
+        : { hints: ["email_address"] as RuleView["hints"], mark: { reasons: ["private", "misled"], at: ago(0.1), misled: 2 } }) });
+    const worded = made("b-worded", AFTER, { createdAt: ago(40), changedAt: ago(2), tasks: 3, applied: { count: 14, at: ago(0.2) }, why: "A folder left from another branch hid a missing file until the release build.", revisedBy: { by: "agent", at: ago(2), roleId: "reviewer" },
+      versions: [{ id: "w1", rule: "Delete the build cache.", why: "A stale cache hid a missing file.", hints: [], createdAt: ago(40) }, { id: "w2", rule: BEFORE, why: "A stale cache hid a missing file.", hints: [], createdAt: ago(12), revisedBy: { by: "agent", at: ago(12), roleId: "architect" } }] });
+    const gone = [made("x-code", "Bind the preview server to the loopback address.", { state: "archived", reason: "in-code", note: "The server refuses any other address now.", removed: { at: ago(BIG), by: "curator" }, where: "src/server/listen.ts", createdAt: ago(80) }), made("x-mine", "Sort plant tables by the date they were sown.", { state: "archived", reason: "deleted", removed: { at: ago(1), by: "operator" }, createdAt: ago(30) }),
+      made("x-merged", "Test the page of a list that has nothing on it.", { state: "merged", removed: { at: ago(BIG), by: "curator" }, mergedInto: "b-7", createdAt: ago(50) }), ...["Water the seedling tables first.", "Ask for the harvest sheet by its week.", "Keep one lamp plan per greenhouse."].map((text, index) => made(`x-old${index}`, text, { state: "archived", reason: (["stale", "no-reader", "problem"] as const)[index]!, removed: { at: ago(index ? OLDER : BIG), by: "curator" }, createdAt: ago(100) }))];
+    const left = (id: string, did: PanelChange["did"], at = BIG) => { const held = gone.find(rule => rule.id === id)!; return change(id, did, held.rule, { at: ago(at), state: held.state, ...(held.reason ? { reason: held.reason } : {}), ...(held.note ? { note: held.note } : {}), ...(held.mergedInto ? { into: { id: held.mergedInto, rule: ONE[7]! } } : {}) }); };
+    const runs = { big: [left("x-merged", "joined"), ...Object.entries(REWORDED).map(([id, before]) => change(id, "reworded", ONE[Number(id.slice(2))]!, { before: { rule: before, why: "" }, note: REASONS[id]! })), ...Object.entries(MOVED).map(([id, { rule, from, to, note }]) => change(id, "moved", rule, { scope: to, from, to, ...(note ? { note } : {}) })), left("x-code", "removed"), left("x-old0", "removed")], older: [left("x-old1", "removed", OLDER), left("x-old2", "removed", OLDER)] };
+    const latest = kind === "decided" ? FRESH : QUIET;
+    const curation: SampleView["curation"] = { lastAt: ago(latest), nextAt: ago(latest - 0.25), newLessons: 0, passes: [
+      ...(kind === "decided" ? [{ id: "fresh", state: "succeeded" as const, claimedAt: ago(FRESH), endedAt: ago(FRESH), failure: null, counts: { ...counts, changed: 1, rewritten: 1 } }] : []),
+      ...(kind === "kept" ? [{ id: "order", state: "succeeded" as const, claimedAt: ago(0.4), endedAt: ago(0.4), failure: null, counts }, { id: "kept", state: "succeeded" as const, claimedAt: ago(0.65), endedAt: ago(0.65), failure: null, counts }] : []),
+      { id: "quiet", state: "succeeded", claimedAt: ago(QUIET), endedAt: ago(QUIET), failure: null, counts }, { id: "big", state: "succeeded", claimedAt: ago(BIG), endedAt: ago(BIG), failure: null, counts: { ...counts, changed: 9, rewritten: 4, merged: 1, moved: 2, archived: 2 } },
+      { id: "broken", state: "failed", claimedAt: ago(2.2), endedAt: ago(2.2), failure: "timed-out", counts }, { id: "older", state: "succeeded", claimedAt: ago(OLDER), endedAt: ago(OLDER), failure: null, counts: { ...counts, changed: 2, archived: 2 } }] };
+    if (kind === "empty") return { project: "garden", enabled: true, scopes: [level("project:garden", []), level("machine", [])], curation: { lastAt: null, nextAt: null, newLessons: 0, passes: [] } };
+    if (kind === "many") return { project: "garden", enabled: true, curation: { ...curation, passes: curation.passes.filter(pass => !pass.counts.changed) }, scopes: [
+      level("project:garden", Array.from({ length: 40 }, (_, index) => made(`m-${index}`, ONE[index % ONE.length]!, { roleId: null, createdAt: ago(8 + index * 5) })), [], { chars: 13_100 }),
+      ...["builder", "reviewer", "architect", "orchestrator", "merger", "maintainer", "verifier", "visual-critic", "deployer", "researcher"].flatMap(roleId => [level(`role:garden:${roleId}`, [made(`${roleId}-here`, ONE[1]!, { roleId })]), level(`role:*:${roleId}`, [made(`${roleId}-all`, ONE[2]!, { roleId })])])] };
+    return { project: "garden", enabled: kind !== "paused" && kind !== "off", ...(kind === "paused" ? { pausedBy: "memorySource" as const } : {}), curation, runs: kind === "decided" ? { ...runs, fresh: [change("p-mark", "reworded", marked.rule, { at: ago(FRESH), scope: "project:garden", before: { rule: marked.versions![0]!.rule, why: "" }, note: marked.check!.why })] } : kind === "kept" ? { ...runs, kept: [change("b-7", "kept", ONE[7]!, { at: ago(0.65), note: "Both reports were about a list that is not paged." })] } : runs,
+      ...(kind === "kept" ? { reordered: ["order"] } : {}), scopes: [
+      level(builder, [made("b-long", LONG, { createdAt: ago(75) }), made("b-path", PATH, { createdAt: ago(70) }), ...ONE.slice(2).map((rule, index) => { const id = `b-${index + 2}`, before = REWORDED[id]; return made(id, rule, { createdAt: ago(10 + index * 6), ...(before ? { changedAt: ago(BIG), revisedBy: { by: "curator" as const, at: ago(BIG) }, versions: [{ id: `${id}-1`, rule: before, why: "A review found the gap after the work was called finished.", hints: [], createdAt: ago(10 + index * 6) }] } : {}) }); }), worded, made("b-new", ONE[0]!, { roleId: "reviewer", stageId: "review", createdAt: ago(0.08), changedAt: ago(0.08), curatedAt: undefined, awaitingCuration: true })], gone, { chars: 6_000 }),
+      level("role:*:builder", [made("be-1", MOVED["be-1"]!.rule, { createdAt: ago(33), changedAt: ago(BIG), movedFrom: "role:garden:builder" })]), level("role:garden:reviewer", [made("r-1", "Judge the narrow Ukrainian frame first: its labels run longer.", { roleId: "reviewer", createdAt: ago(20) }), made("r-2", "Check that a test turns red with the bug put back.", { roleId: "reviewer", createdAt: ago(26) })]),
+      level("swarm:builder", [made("sw-1", "Name the file a change reaches before changing it.", { stageId: "release" })]),
+      level("project:garden", [marked, made("p-1", "Write plant names in Latin in keys and in the interface language on labels.", { roleId: null, stageId: "decision", createdAt: ago(15) })]), level("machine", [made("m-1", MOVED["m-1"]!.rule, { roleId: null, createdAt: ago(45), changedAt: ago(BIG) })]),
+    ] };
+  };
+  type Told = "written" | "none" | "stale" | "failed" | "running" | "unbroken";
+  const toldOf = (told: Told, project: string, uk: boolean): MemoryProfileView => {
+    const T = (english: string, ukrainian: string) => uk ? ukrainian : english, wide = (length: number) => (uk ? "Ж" : "W").repeat(length);
+    const topics = [{ title: T("Proof before review", "Доказ перед рев’ю"), text: T("How a change is shown to work before anyone else reads it.", "Як показати, що зміна працює, перш ніж її прочитає хтось інший."), ruleIds: ["b-new", "b-2", "b-5", "r-2"] }, { title: T("Labels in two languages", "Підписи двома мовами"), ruleIds: ["r-1", "p-1"] }, { title: T("Room on the disk", "Місце на диску"), ruleIds: ["m-1"] }];
+    const part = (scope: string, headline: string, text: string, own = topics) => ({ scope, createdAt: ago(told === "stale" ? 21 : 2), durationMs: 1, model: "claude-opus-5-6", promptVersion: PROFILE_PROMPT_VERSION, stale: told === "stale",
+      answer: told === "unbroken" ? { headline: wide(80), text: wide(80), topics: own.map(topic => ({ ...topic, title: wide(35), text: wide(100) })) } : { headline, text, topics: own } });
+    const held = told === "written" || told === "stale" || told === "unbroken";
+    return { project, locale: uk ? "uk" : "en", enabled: true, model: "claude-opus-5-6", ruleCount: 16, stale: told === "stale", changes: { added: told === "stale" ? 7 : 0, rewritten: 0, removed: 0 },
+      overall: held ? part("overall", T("Agents prove a change before they hand it on", "Агенти доводять зміну, перш ніж передати її далі"), T("Most rules here are about checks: which one to name, where to run it and what to keep of it. A few keep plant names and labels the same everywhere.", "Більшість правил тут про перевірки: яку назвати, де її запустити й що від неї лишити. Кілька стежать, щоб назви рослин і підписи були всюди однакові.")) : null,
+      slices: held ? [{ scope: "role:garden:builder", kind: "role", roleId: "builder", acrossProjects: false, count: 11, summary: part("role:garden:builder", T("Builders name the check first", "Білдери спершу називають перевірку"), T("They write down which run proves a change.", "Вони записують, який прогін доводить зміну."), topics.slice(0, 1)) }] : [],
+      run: told === "running" ? { state: "running", startedAt: ago(0), errors: [] } : told === "failed" ? { state: "failed", startedAt: ago(0.1), errors: [{ scope: "overall", code: "account" }] } : null };
+  };
+
+  type Press = (selector: string) => Promise<void>;
+  interface State { id: string; kind?: Kind; told?: Told; focus?: string; act?: (page: Page, tools: { press: Press; phone: boolean }) => Promise<void>; define: string[]; /** What the server does with a read. */ reads?: (panel: string, target: string, first: boolean) => "hold" | "fail" | undefined; quick?: true; /** The project's name, where it is not the short one. */ named?: string; /** The only widths it is drawn at. */ at?: number[] }
+  const row = (id: string) => `[data-learned-rule="${id}"]`, link = (id: string) => `[data-rules-layer]:not([hidden]) [data-rules-link="${id}"]`, HERE = "[data-rules-layer]:not([hidden])";
+  const presses = (...selectors: string[]): State["act"] => async (_page, { press }) => { for (const selector of selectors) await press(selector); };
+  /** Brings an element to the top of the pane it lies in. */
+  const toTop = (page: Page, selector: string) => page.locator(selector).first().evaluate(node => { const pane = node.closest("[data-rules-scroller]")!; pane.scrollTop += node.getBoundingClientRect().top - pane.getBoundingClientRect().top - 8; });
+  /** The phones where a long project name stands beside the count. */
+  const NARROW = [320, 348, 375, 382, 390];
+  const STATES: State[] = [
+    { id: "first", define: ["[data-rules-total]", '[data-rules-state="marked"]', "[data-rules-week-removed]", row("p-mark")], quick: true },
+    { id: "reading", reads: panel => panel === "overview" ? undefined : "hold", define: ["[data-rules-total]", '[data-rules-state="new"]', '[data-rules-reader="everyone"] h3', "[data-rules-wait]"] },
+    { id: "overview-held", reads: () => "hold", define: ["[data-rules-window-loading]"] },
+    { id: "marked", act: presses(row("p-mark") + " > button"), define: [`${row("p-mark")} [data-rule-doubt]`, '[data-learned-rule-delete="p-mark"]'], quick: true },
+    { id: "marked-page", focus: "p-mark", define: ['[data-rule-page="p-mark"] [data-rule-doubt]', "[data-rules-back]"] },
+    { id: "decided", kind: "decided", act: presses(row("p-mark") + " > button"), define: [`${row("p-mark")} [data-rule-check="reword"]`], quick: true },
+    { id: "decided-page", kind: "decided", focus: "p-mark", define: ['[data-rule-page="p-mark"] [data-rule-check="reword"]', "[data-rules-back]"] },
+    { id: "wordings", act: async (page, { press }) => { await press('[data-rules-whole="role:garden:builder"]'); await press(row("b-worded") + " > button"); await press('[data-rule-wording="w1"]'); await page.locator('[data-rule-revert="w1"]').scrollIntoViewIfNeeded(); }, define: ['[data-rule-revert="w1"]'] },
+    { id: "level-whole", act: async (page, { press }) => { await press('[data-rules-whole="role:garden:builder"]'); await page.locator(row("b-path")).waitFor(); await toTop(page, '[data-rules-reader="builder"]'); }, define: ['[data-rules-reader="builder"] h3', row("b-new")] },
+    { id: "public", act: async (page, { press }) => { await press(row("sw-1") + " > button"); await toTop(page, '[data-rules-level="swarm:builder"]'); }, define: [`${row("sw-1")} [data-rule-provenance]`] },
+    { id: "removed-undo", act: presses(row("b-new") + " > button", '[data-learned-rule-delete="b-new"]'), define: ['[data-rules-undo="b-new"]', "[data-rules-undo-button]"], quick: true },
+    { id: "whose-menu", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]", '[data-rules-reader-choice="builder"]'], quick: true },
+    { id: "one-role", act: presses("[data-rules-whose]", '[data-rules-reader-choice="reviewer"]'), define: ['[data-rules-reader="reviewer"] h3', row("r-1"), link("also-everyone")] },
+    { id: "one-role-builder", act: presses("[data-rules-whose]", '[data-rules-reader-choice="builder"]'), define: ['[data-rules-reader="builder"] h3', row("b-new"), '[data-rules-state="new"]', '[data-rules-state="reworded"]'] },
+    { id: "only-reworded", act: presses('[data-rules-state="reworded"]'), define: [row("b-worded")] },
+    { id: "oldest", act: async page => { await page.locator("[data-rules-order]").selectOption("oldest"); await page.locator(row("b-long")).waitFor(); }, define: [row("b-long")] },
+    { id: "search", act: async page => { await page.locator("[data-rules-search]").fill("page"); await page.locator('[data-left-rule="x-merged"]').waitFor(); }, define: ["[data-rules-found]", row("b-7")], quick: true },
+    { id: "search-none", act: async page => { await page.locator("[data-rules-search]").fill("tomato ledger"); await page.waitForFunction(() => /tomato/.test(document.querySelector("[data-rules-found]")?.textContent ?? "")); }, define: ["[data-rules-found]"] },
+    { id: "feed", act: presses(link("feed")), define: ["[data-rules-back]", "[data-rules-kind]", `${HERE} [data-rule-change="added"]`], quick: true },
+    { id: "feed-run", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await toTop(page, '[data-curation-pass="big"]'); }, define: ['[data-curation-undo="big"]', '[data-run-group="reworded"]', '[data-run-rest="reworded"]'], quick: true },
+    { id: "feed-run-moved", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await toTop(page, '[data-run-group="moved"]'); }, define: ['[data-run-rule="be-1"] [data-rule-moved]', '[data-run-rule="m-1"] [data-rule-moved]'], quick: true },
+    { id: "feed-run-rest", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-run-rest="reworded"]'); await page.locator('[data-run-rule="b-5"]').waitFor(); await toTop(page, '[data-run-group="reworded"]'); }, define: ['[data-run-rule="b-6"] small', '[data-run-rule="b-3"] small'], quick: true },
+    { id: "feed-kept", kind: "kept", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="order"] > button'); await press('[data-curation-pass="kept"] > button'); await toTop(page, '[data-curation-pass="order"]'); }, define: ['[data-curation-undo="order"]', '[data-curation-undo="kept"]', '[data-run-group="kept"]'], quick: true },
+    { id: "feed-run-undone", act: async (page, { press }) => { await press(link("feed")); await press('[data-curation-pass="big"] > button'); await press('[data-curation-undo="big"]'); await page.locator("[data-curation-skipped]").waitFor(); await toTop(page, '[data-curation-pass="big"]'); }, define: ["[data-curation-skipped]"] },
+    { id: "removed", act: presses("[data-rules-week-removed]"), define: [`${HERE} [data-rules-kind]`, '[data-rule-id="x-mine"] .rw-said', '[data-left-rule-restore="x-mine"]'], quick: true },
+    { id: "removed-all", act: presses(link("feed"), link("removed")), define: [`${HERE} h3`, `${HERE} [data-left-rule="x-mine"]`], quick: true },
+    { id: "removed-page", focus: "x-code", define: ["[data-rule-gone]", '[data-left-rule-restore="x-code"]'] },
+    { id: "merged-page", focus: "x-merged", define: ["[data-rule-gone]", '[data-rule-counterpart="b-7"]'] },
+    { id: "about", act: presses(link("about")), define: ["[data-rules-description] h3", link("topic-0")], quick: true },
+    { id: "about-none", told: "none", act: presses(link("about")), define: ["[data-rules-description]", "[data-profile-summarize]"] },
+    { id: "about-stale", told: "stale", act: presses(link("about")), define: ["[data-rules-description]", "[data-profile-summarize]"] },
+    { id: "about-running", told: "running", act: presses(link("about")), define: ["[data-rules-description] [role=status]"] },
+    { id: "about-failed", told: "failed", act: presses(link("about")), define: ["[data-rules-description] [role=alert]", "[data-profile-summarize]"] },
+    { id: "about-unbroken", told: "unbroken", act: async (page, { press }) => { await press(link("about")); await press('[data-rules-part-of="role:garden:builder"]'); }, define: ['[data-rules-part-of="role:garden:builder"]'] },
+    { id: "topic", act: presses(link("about"), link("topic-0")), define: [`${HERE} h3`, `${HERE} ${row("b-new")}`] },
+    { id: "many", kind: "many", define: ["[data-rules-size]", '[data-rules-level="project:garden"]'], quick: true },
+    { id: "many-menu", kind: "many", act: presses("[data-rules-whose]"), define: ["[data-rules-whose-menu]", '[data-rules-reader-choice=""]'], quick: true },
+    { id: "long-name", named: "north-greenhouse-seedling-automation", at: NARROW, define: ["[data-rules-total] > .rw-total"] },
+    { id: "long-name-paused", kind: "paused", named: "north-greenhouse-seedling-automation", at: NARROW, define: ["[data-rules-total] > .rw-total", "[data-rules-window-off]"] },
+    { id: "empty", kind: "empty", define: ["[data-rules-empty]", link("feed")] },
+    { id: "failed", reads: () => "fail", define: ["[data-rules-read-failed]", "[data-rules-retry]"] },
+    { id: "level-failed", reads: (panel, target) => target === "project:garden" || panel === "rules" && !target ? "fail" : undefined, define: ['[data-rules-level="project:garden"] [data-rules-read-failed]'] },
+    { id: "refused", act: presses(row("b-new") + " > button", '[data-learned-rule-delete="b-new"]', "[data-rules-save-failed]"), define: ["[data-rules-save-failed]"] },
+    { id: "paused", kind: "paused", act: async (page, { press }) => { await press(row("p-mark") + " > button"); await page.locator("[data-rules-window-off]").scrollIntoViewIfNeeded(); }, define: ["[data-rules-window-off]", "[data-rules-settings]"], quick: true },
+    { id: "off", kind: "off", define: ["[data-rules-window-off]"] },
+  ];
+  const byId = new Map(STATES.map(state => [state.id, state]));
+
+  /** The server behind every page: what a page is told follows the state, width, language and theme its project is named after. */
+  const serve = async (out: string) => {
+    const pages = new Map<string, { state: State; uk: boolean; view: SampleView; reads: number; profile: string[]; release: () => void; held: Promise<void> }>();
+    const pageOf = (project: string | null) => {
+      const held = pages.get(project!); if (held) return held;
+      const [id, , lang] = project!.split("."), state = byId.get(id!)!; let release = () => {};
+      const made = { state, uk: lang === "uk", view: { ...viewOf(state.kind ?? "full"), project: project! }, reads: 0, profile: [], held: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
+      pages.set(project!, made); return made;
     };
-    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve(), reads: undefined as S7State["reads"], held: Promise.resolve() };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
-        await mode.rulesGate;
-        if (request.method === "POST") {
-          const body = await request.json() as { action: string; ruleId: string };
-          if (body.action === "delete") mode.rules = { ...mode.rules, scopes: mode.rules.scopes.map(entry => { const found = entry.active.find(item => item.id === body.ruleId); return found ? { ...entry, active: entry.active.filter(item => item !== found), left: [{ ...found, state: "archived" as const, reason: "deleted" as const }, ...entry.left] } : entry; }) };
+        const sent: unknown = request.method === "POST" ? await request.json() : null, query = askedOf(request.url, sent);
+        if (!query) {
+          const body = sent as { project: string; action: string; ruleId: string }, at = pageOf(body.project);
+          if (at.state.id === "refused") return Response.json({ error: "refused" }, { status: 500 });
+          at.view = pressedView(at.view, body.action, body.ruleId, NOW.toISOString());
+          if (body.action === "revert-pass") at.view.curation!.passes = at.view.curation!.passes.map(pass => pass.id === body.ruleId ? { ...pass, skipped: ["b-3", "x-code"] } : pass);
           return Response.json({ rule: { id: body.ruleId } });
         }
-        const query = new URL(request.url).searchParams, fate = mode.reads?.(query.get("panel") ?? "", query.get("target") ?? "");
-        if (fate === "hold") await mode.held;
-        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(mode.rules, request);
+        const at = pageOf(query.get("project")), fate = at.state.reads?.(query.get("panel") ?? "", query.get("scope") ?? query.get("target") ?? "", at.reads++ === 0);
+        if (fate === "hold") await at.held;
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(at.view, sent ? query : request);
       },
-      "/api/role-memory/profile": async (request: Request) => {
-        await mode.profileGate;
-        if (request.method !== "GET") return Response.json({}, { status: 405 });
-        const lang = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
-        return Response.json(profileOf(mode.rules, lang, mode.profile));
+      "/api/role-memory/profile": (request: Request) => {
+        const query = new URL(request.url).searchParams, at = pageOf(query.get("project")); at.profile.push(request.method);
+        return Response.json(toldOf(at.state.told ?? "written", query.get("project")!, query.get("locale") === "uk"));
       },
+      "/api/memory-profile": () => Response.json({ state: "local", pausedBy: null, profile: { profileId: "sample-profile", name: "Garden notes", language: "en", visibility: "private", storage: { kind: "local" }, base: "0".repeat(40), commitCount: 2, ruleCount: 16, heldBackCount: 0, excluded: ["p-1"], heldBack: [], lastSync: { at: ago(1), outcome: "synced" }, dirty: false } }),
     });
-    const browser = await chromium.launch(LAUNCH);
-    const frames: unknown[] = [], failures: string[] = [], edges = new Map<string, Set<string>>();
-    const pairs = [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const;
+    return { server, pageOf };
+  };
+  const open = (browser: Browser, base: string, project: string, state: State, width: number, height: number, lang: "en" | "uk", theme: "light" | "dark", more = "") =>
+    openFixture(browser, `${base}?scenario=memory-profile&rolememory=1&project=${project}&named=${state.named ?? "garden"}${state.focus ? `&focus=${state.focus}` : ""}${more}`, { width, height }, theme, lang, "reduce", width < 640, 1, NOW);
+
+  test("the sample tells one week: its numbers are its entries, a rule leaves once, and the curator changes rules in its runs alone", async () => {
+    for (const kind of ["full", "decided", "many", "empty"] as const) {
+      const view = { ...viewOf(kind), now: NOW.toISOString() }, read = async (query: string) => await rolePanelAnswer(view, `/api/role-memory?${query}`, 500).json();
+      const { numbers } = await read("panel=overview") as { numbers: PanelNumbers }, { items } = await read("panel=changes") as { items: PanelChangeEntry[] };
+      const told = await Promise.all(items.map(async entry => entry.kind === "change" ? [entry.change] : entry.kind === "broken" ? [] : (await read(`panel=run&target=${entry.run.id}`)).items as PanelChange[])).then(lists => lists.flat());
+      const week = told.filter(change => change.at >= numbers.since), ids = (...did: PanelChange["did"][]) => week.filter(change => did.includes(change.did)).map(change => change.id);
+      const left = told.filter(change => change.did === "removed" || change.did === "joined").map(change => change.id);
+      expect({ kind, added: ids("added").length, reworded: ids("reworded").length, removed: ids("removed", "joined").length, removedInAll: left.length })
+        .toEqual({ kind, added: numbers.added, reworded: numbers.reworded, removed: numbers.removed, removedInAll: numbers.removedInAll });
+      expect(new Set(left).size).toBe(left.length);
+      expect(items.flatMap(entry => entry.kind === "change" && entry.change.by === "curator" ? [entry.change.id] : [])).toEqual([]);
+      const stored = new Map(view.scopes.flatMap(scope => [...scope.active, ...scope.left]).map(rule => [rule.id, rule as SampleRule]));
+      for (const change of told) expect([change.id, change.at]).toEqual([change.id, change.did === "added" ? stored.get(change.id)!.createdAt : change.did === "moved" ? stored.get(change.id)!.changedAt : change.did === "reworded" ? [...stored.get(change.id)!.versions ?? [], stored.get(change.id)!].find(held => held.rule === change.rule)!.revisedBy!.at : stored.get(change.id)!.removed!.at]);
+    }
+  });
+
+  browserTest("every state is whole and legible in both languages and themes, on a desktop and a phone", async () => {
+    const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-window"); fs.mkdirSync(out, { recursive: true });
+    const { server, pageOf } = await serve(path.join(out, "..", "memory-window-served")), browser = await chromium.launch(LAUNCH);
+    const asked = process.env.MEMORY_WINDOW_FRAMES?.split(",").filter(Boolean), wanted = asked?.length ? asked : undefined, frames: unknown[] = [], failures: string[] = [], edges = new Map<number, Set<string>>();
+    const draw = async (state: State, width: number, height: number, lang: "en" | "uk", theme: "light" | "dark", after: (page: Page, read: () => Promise<Record<string, string[]>>) => Promise<void>, tag = "") => {
+      const phone = width < 640, project = `${state.id}.${width}${tag}.${lang}.${theme}`, held = pageOf(project), { context, page, pageErrors } = await open(browser, server.base, project, state, width, height, lang, theme);
+      page.setDefaultTimeout(10_000);
+      try {
+        await page.locator(state.define[0]!.startsWith("[data-rules-window-loading]") ? "[data-rules-window-loading]" : "[data-rules-layer]:not([hidden]), [data-rules-read-failed]").first().waitFor();
+        const read = async () => { if (!state.reads) await page.waitForFunction(() => ![...document.querySelectorAll("[data-rules-wait], [data-rules-more]")].some(node => { const box = node.getBoundingClientRect(); return node.checkVisibility() && box.height > 0 && box.top < innerHeight; })); };
+        await read();
+        await state.act?.(page, { phone, press: async selector => { const target = page.locator(selector).first(); await target.waitFor(); await (phone ? target.tap() : target.click()); } });
+        await read();
+        await page.locator(state.define[0]!).first().waitFor();
+        await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
+        await page.waitForTimeout(120);
+        await after(page, () => page.evaluate(measureMemoryWindow, { touch: phone, define: state.define, ruleView: true, scope: "[data-rules-window]" }));
+        if (pageErrors.length) failures.push(`${project}: ${pageErrors.join(" | ")}`);
+      } finally { held.release(); await context.close(); }
+    };
     try {
-      /* Desktop, 1000 px and phone widths take every state in every pair; the widths between them take the states that carry their own layout, in two pairs. */
-      const plan: { width: number; height: number; pairs: readonly (readonly ["en" | "uk", "light" | "dark"])[]; only?: (state: S7State) => boolean }[] = [
-        { width: 1440, height: 900, pairs }, { width: 390, height: 844, pairs },
-        { width: 1000, height: 700, pairs },
-        { width: 768, height: 800, pairs: [["uk", "light"], ["en", "dark"]], only: state => !!state.edge },
-        { width: 640, height: 800, pairs: [["uk", "light"], ["en", "dark"]], only: state => !!state.edge },
-      ];
-      /* S7_SMOKE=1 renders a handful of states in one pair, to read the gates before the full matrix runs. */
-      const smoke = process.env.S7_SMOKE === "1";
-      /* S7_FRAMES=state@width,… renders only those states at those widths, in every pair the plan gives that width. */
-      const wanted = process.env.S7_FRAMES ? new Set(process.env.S7_FRAMES.split(",")) : null;
-      const smokeStates = ["default", "earlier", "archived", "many-end", "topic", "undo", "profile-reading", "profile-cold"];
-      for (const { width, height, pairs: sets, only } of smoke ? plan.slice(0, 2).map(entry => ({ ...entry, pairs: [["en", "light"]] as const })) : plan) for (const [lang, scheme] of sets) for (const state of S7_STATES.filter(item => (!only || only(item)) && (!wanted || wanted.has(`${item.id}@${width}`)) && (!smoke || smokeStates.includes(item.id)))) {
-        const phone = width === 390;
-        mode.data = state.data ?? "rich"; mode.profile = state.profile ?? "ready"; mode.lang = lang; mode.rules = dataOf(mode.data);
-        let release = () => {};
-        mode.profileGate = Promise.resolve(); mode.rulesGate = Promise.resolve();
-        if (state.profile === "reading") mode.profileGate = new Promise<void>(resolve => { release = resolve; });
-        if (state.coldRules) mode.rulesGate = new Promise<void>(resolve => { release = resolve; });
-        mode.reads = state.reads; mode.held = state.reads ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1${state.focus ? `&focus=${state.focus}` : ""}`, { width, height }, scheme, lang, "reduce", phone);
+      /* The readings can fail: planted defects report every kind of them. */
+      if (!wanted) await draw(byId.get("first")!, 375, 812, "uk", "light", async (page, read) => {
+        expect(await read()).toEqual({});
+        await page.addStyleTag({ content: ".rw-press{min-height:0!important;height:16px;overflow:hidden}.rw-list h3{color:var(--color-border)!important;white-space:nowrap;letter-spacing:40px}[data-rules-week-removed]{margin-left:-90px}[data-rules-total]{position:relative;left:300px}" });
+        const planted = await read();
+        for (const key of ["hidden", "cut", "overlaps", "targets", "contrast"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+      }, "planted");
+      const jobs = ([[1440, 900], [375, 812], [1000, 700], [640, 800], [320, 640], [348, 760], [382, 830], [390, 844]] as const).flatMap(([width, height]) => (width === 1440 || NARROW.includes(width) ? [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const : [["uk", "dark"]] as const)
+        .flatMap(([lang, theme]) => STATES.filter(state => (state.at ? state.at.includes(width) : width === 1440 || width === 375 || ![348, 382, 390].includes(width) && state.quick && (width !== 320 || lang === "uk" && theme === "dark")) && (!wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`))).map(state => ({ state, width, height, lang, theme }))));
+      const next = async (): Promise<void> => {
+        const job = jobs.shift(); if (!job) return;
+        const { state, width, height, lang, theme } = job, frame = `${state.id}-${width}-${lang}-${theme}`;
         try {
-          await page.locator("[data-rules-window]").waitFor();
-          if (state.coldRules) await page.locator("[data-rules-window-loading]").waitFor();
-          else if (state.id === "levels-failed") await page.locator("[data-rules-retry]").waitFor();
-          else if (state.profile === "reading") await page.locator("[data-memory-profile] h3[role=status]").waitFor();
-          /* A phone opened on a rule lands on that level's screen, with no list mounted. */
-          else if (phone && state.focus) await page.locator("[data-level-pane] [data-rules-section]").waitFor();
-          else await page.locator("[data-profile-level]:not(:disabled)").first().waitFor();
-          const openLevel = async (scope: string) => {
-            if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
-            await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor(); if (!state.reads) await rulesRead(page);
-          };
-          if (!state.coldRules && !state.reads && (!phone || state.focus)) await rulesRead(page);
-          await state.act?.(page, { phone, openLevel });
-          await page.waitForTimeout(250);
-          const unread = !!state.coldRules || state.id === "levels-failed";
-          const scopes = Object.fromEntries(mode.rules.scopes.map(entry => [entry.scope, { active: entry.active.map(item => item.id), left: entry.left.map(item => item.id) }]));
-          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: unread, expectCurrent: !unread });
-          const defining = await page.evaluate((selectors) => selectors.map(selector => {
-            const last = selector.startsWith("last:"), query = last ? selector.slice(5) : selector;
-            const found = [...document.querySelectorAll<HTMLElement>(query)], element = last ? found.at(-1) : found[0];
-            if (!element) return { selector, whole: false };
-            const rect = element.getBoundingClientRect(), win = document.querySelector("[data-rules-window]")!.getBoundingClientRect();
-            const scroller = element.closest("[data-level-pane], [data-memory-profile]")?.getBoundingClientRect();
-            const within = (outer: { top: number; bottom: number; left: number; right: number }) => rect.top >= outer.top - 1 && rect.bottom <= outer.bottom + 1 && rect.left >= outer.left - 1 && rect.right <= outer.right + 1;
-            return { selector, whole: rect.height > 0 && within(win) && within({ top: 0, bottom: innerHeight, left: 0, right: innerWidth }) && (!scroller || within(scroller)) };
-          }), state.define(phone));
-          const frame = `${state.id}-${width}-${lang}-${scheme}.png`;
-          await page.screenshot({ path: path.join(out, frame) });
-          const issues = [...read.violations, ...defining.filter(item => !item.whole).map(item => `defining:${item.selector}`), ...pageErrors.map(error => `pageerror:${error}`)];
-          /* The modal keeps keyboard focus inside the window. */
-          for (let press = 0; press < 30; press++) await page.keyboard.press("Tab");
-          if (!await page.evaluate(() => !!document.activeElement && !!document.activeElement.closest("[data-rules-window]"))) issues.push("modal");
-          const edge = `${width}`; if (!phone) { (edges.get(edge) ?? edges.set(edge, new Set()).get(edge)!).add(`${read.top}/${read.height}/${read.header}`); }
-          frames.push({ file: frame, state: state.id, width, height, lang, theme: scheme, window: { top: read.top, height: read.height, header: read.header }, checked: read.checked, defining: state.define(phone), violations: issues });
-          if (issues.length) failures.push(`${frame}: ${issues.join(", ")}`);
-        } finally { release(); await context.close(); }
-      }
-      /* One top, one height and one header height at a width, whatever state or level is shown. */
-      for (const [width, readings] of edges) if (readings.size !== 1) failures.push(`window edges differ at ${width}: ${[...readings].join(" | ")}`);
+          await draw(state, width, height, lang, theme, async (page, read) => {
+            const reading = await read(), file = path.join(out, `${frame}.png`), say = (key: string, what: string) => { (reading[key] ??= []).push(what); };
+            await page.screenshot({ path: file });
+            const window = await page.locator("[data-rules-window]").evaluate(node => { const box = node.getBoundingClientRect(), head = node.querySelector("header")!.getBoundingClientRect(); return { top: Math.round(box.top), height: Math.round(box.height), header: Math.round(head.height), left: box.left, right: box.right,
+              nested: [...node.querySelectorAll<HTMLElement>("[data-rules-layer]:not([hidden]) [data-rules-scroller] *")].filter(inner => !inner.closest("[role=menu]") && /auto|scroll/.test(getComputedStyle(inner).overflowY) && inner.scrollHeight > inner.clientHeight + 1).map(inner => inner.className) }; });
+            if (window.left < 0 || window.right > width) say("window", "leaves the screen");
+            const cut = await page.locator("[data-rules-window] :is(ins, del)").evaluateAll(marks => marks.filter(mark => { const box = mark.getBoundingClientRect(), holder = mark.closest("[data-run-rule], .rw-said")?.getBoundingClientRect(), clip = mark.parentElement!; return !!holder && box.height > 0 && clip.scrollHeight > clip.clientHeight + 1 && getComputedStyle(clip).overflowY === "hidden"; }).map(mark => mark.textContent));
+            if (cut.length) say("rewording", `cut at ${cut.join(" / ")}`);
+            /* Every role is there to choose, or the list says that it goes on; the last choice is always in sight. */
+            const menu = await page.locator(".rw-menu-list").evaluateAll(([list]) => list ? { goes: list.scrollHeight > list.clientHeight + 1, says: list.hasAttribute("data-more"), last: list.nextElementSibling!.getBoundingClientRect().bottom } : null);
+            if (menu && (menu.goes !== menu.says || menu.last > height)) say("menu", JSON.stringify(menu));
+            if (menu?.goes && width === 375 && height === 812) say("menu", "the roles do not fit");
+            /* The line that joins a day's entries never runs through an opened run. */
+            const crossed = await page.locator(".rw-run[data-open]").evaluateAll(runs => runs.filter(run => { const line = getComputedStyle(run, "::before"), body = run.querySelector(".rw-run-more")!; return line.content !== "none" && line.display !== "none" && run.getBoundingClientRect().left + parseFloat(line.left) > body.getBoundingClientRect().left + parseFloat(getComputedStyle(body).paddingLeft) - 1; }).length);
+            if (crossed) say("line", `${crossed} opened runs`);
+            /* How many rules there are, and that they are paused, is said whole on one line whatever the project is called. */
+            if (state.at) {
+              const { view } = pageOf(`${state.id}.${width}.${lang}.${theme}`), count = view.scopes.reduce((sum, scope) => sum + scope.active.length, 0);
+              const said = await page.locator("[data-rules-total] > .rw-total").evaluate(node => { const range = document.createRange(); range.selectNodeContents(node); const text = range.getBoundingClientRect(), own = node.closest("[data-rules-window]")!, name = node.previousElementSibling!.getBoundingClientRect();
+                return { text: node.textContent, lines: range.getClientRects().length, name: Math.round(name.width), left: text.left - name.right, right: node.closest(".rw-heading")!.getBoundingClientRect().right - text.right, close: own.querySelector(".rw-close")!.getBoundingClientRect().left - text.right }; });
+              if (said.text !== ` · ${translate(lang, view.enabled ? "rulesWindow.inUse" : "rulesWindow.idle", { count })}` || said.lines !== 1 || said.name < 24 || Math.min(said.left, said.right, said.close) < -0.5) say("total", JSON.stringify(said));
+            }
+            if (window.nested.length) say("nested", window.nested.join(" "));
+            if (width >= 1000 && Math.abs(window.height - Math.min(820, 0.9 * height)) > 1) say("window", `is ${window.height} px high`);
+            (edges.get(width) ?? edges.set(width, new Set()).get(width)!).add(`${window.top}/${window.height}/${window.header}`);
+            /* A modal keeps the keyboard inside. */
+            for (let press = 0; press < 12; press++) await page.keyboard.press("Tab");
+            if (!await page.evaluate(() => !!document.activeElement?.closest("[data-rules-window]"))) say("modal", "the keyboard left it");
+            frames.push({ file: `${frame}.png`, sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex"), state: state.id, width, lang, theme, defining: state.define, violations: reading });
+            for (const [key, found] of Object.entries(reading)) failures.push(`${frame}: ${key}: ${found.slice(0, 4).join(" | ")}`);
+          });
+        } catch (error) { failures.push(`${frame}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : String(error)}`); }
+        return next();
+      };
+      await Promise.all(Array.from({ length: 4 }, next));
+      /* The window keeps its edges whatever page or state it shows. */
+      for (const [width, seen] of edges) if (seen.size !== 1) failures.push(`the window's edges differ at ${width}: ${[...seen].join(" | ")}`);
     } finally {
-      fs.writeFileSync(path.join(out, "manifest.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "memory profile window: levels on the left, rules on the right", states: S7_STATES.map(state => state.id), frames, failures }, null, 2) + "\n");
-      await browser.close(); server.stop();
+      frames.sort((a, b) => (a as { file: string }).file.localeCompare((b as { file: string }).file)); failures.sort();
+      fs.writeFileSync(path.join(out, "manifest.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "learned rules window", frames, failures }, null, 2)}\n`);
+      await browser.close(); server.stop(); fs.rmSync(path.join(out, "..", "memory-window-served"), { recursive: true, force: true });
     }
     expect(failures).toEqual([]);
-  }, 3_600_000);
+  }, 900_000);
+
+  browserTest("opened from the menu, the numbers and roles stand before any list is answered, the description costs nothing, and going back keeps the place", async () => {
+    const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-window-walk"); fs.mkdirSync(out, { recursive: true });
+    const { server, pageOf } = await serve(path.join(out, "served")), browser = await chromium.launch(LAUNCH);
+    try {
+      for (const [width, height, lang, theme] of [[1440, 900, "uk", "dark"], [375, 812, "en", "light"]] as const) {
+        const project = `reading.${width}walk.${lang}.${theme}`, at = pageOf(project), { context, page, pageErrors } = await open(browser, server.base, project, at.state, width, height, lang, theme, "&via=row");
+        try {
+          const press = async (selector: string) => { const target = page.locator(selector).first(); await (width < 640 ? target.tap() : target.click()); };
+          await page.waitForFunction(() => /\d/.test(document.querySelector("[data-learned-rules-count]")?.textContent ?? ""));
+          const total = at.view.scopes.reduce((sum, scope) => sum + scope.active.length, 0);
+          expect(await page.locator("[data-learned-rules-count]").innerText()).toBe(translate(lang, "roleMemory.total", { count: total }));
+          await press("[data-learned-rules-open]");
+          expect(await page.locator("[data-rules-total]").innerText()).toContain(translate(lang, "rulesWindow.inUse", { count: total }));
+          expect(await page.locator("[data-rules-reader]").evaluateAll(rows => rows.map(node => node.getAttribute("data-rules-reader")))).toEqual(["everyone", "builder", "reviewer"]);
+          expect(await page.locator("[data-learned-rule]").count()).toBe(0);
+          at.state = byId.get("first")!; at.release();
+          await page.locator(row("p-mark")).waitFor();
+          /* Every role shows its own face, here and in the opened page of a rule. */
+          expect(await page.locator("[data-rules-reader] > h3").evaluateAll(heads => heads.slice(1).every(head => !!head.querySelector("img[data-role-avatar]")))).toBe(true);
+          expect(at.profile).toEqual([]);
+          const list = page.locator('[data-rules-scroller="rules"]');
+          await press('[data-rules-whole="role:garden:builder"]'); await page.locator(row("b-path")).waitFor();
+          await list.evaluate(node => { node.scrollTop = 240; });
+          const kept = await list.evaluate(node => new Promise<number>(done => requestAnimationFrame(() => requestAnimationFrame(() => done(node.scrollTop)))));
+          /* Pressed without the browser's own scrolling to it. */
+          await page.locator("[data-rules-week-removed]").evaluate(node => (node as HTMLElement).click()); await page.locator('[data-rule-id="x-mine"]').waitFor();
+          await press(`${HERE} [data-rules-back]`);
+          expect(await list.evaluate(node => node.scrollTop)).toBe(kept);
+          await press(link("about")); await page.locator(link("topic-0")).waitFor();
+          expect(at.profile).toEqual(["GET"]);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+          expect(pageErrors).toEqual([]);
+        } finally { at.release(); await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(out, { recursive: true, force: true }); }
+  }, 120_000);
 });
 
 /*
@@ -6309,9 +5954,9 @@ describe("memory profile kept on this machine", () => {
     ["r_h1", "role:garden:builder", "Send the bed plan to the list that the greenhouse desk keeps.", "Надсилайте план грядок на адресу, яку веде стійка теплиці.", "A plan went to the old desk.", "План пішов на стару стійку."],
     ["r_h2", "machine", "Ask for the sensor password in the desk's own vault.", "Пароль датчика беріть у сховищі стійки.", "A copied password outlived the sensor.", "Скопійований пароль пережив датчик."],
   ];
-  const rulesView = (uk: boolean, paused: "memorySource" | null): RoleMemoryProjectView => {
+  const rulesView = (uk: boolean, paused: Mode["paused"]): RoleMemoryProjectView => {
     const scopeOf = (scope: string) => sampleScope(scope, RULE_TEXT.filter(([, at]) => at === scope).map(([id, , en, ua, why, whyUk]) => ({ ...sampleRule(id, uk ? ua : en), why: uk ? whyUk : why, roleId: null, createdAt: "2026-11-20T10:00:00.000Z", changedAt: "2026-11-20T10:00:00.000Z" })));
-    return { project: "garden", enabled: !paused, ...(paused ? { pausedBy: paused } : {}), scopes: ["role:garden:builder", "role:*:builder", "project:garden", "machine"].map(scopeOf) } as RoleMemoryProjectView;
+    return { project: "garden", enabled: !paused, ...(paused === "memorySource" ? { pausedBy: paused } : {}), scopes: ["role:garden:builder", "role:*:builder", "project:garden", "machine"].map(scopeOf) } as RoleMemoryProjectView;
   };
   const kept = (uk: boolean, change: Partial<LocalProfile> = {}): LocalProfile => ({
     profileId: "sample-profile", name: uk ? "Моя пам’ять" : "My memory", language: uk ? "uk" : "en", visibility: "private", storage: { kind: "local" }, base: commitId(6),
@@ -6328,7 +5973,7 @@ describe("memory profile kept on this machine", () => {
   ];
 
   /* `fail` answers 503 from one of the list or file routes, as a store or Git that cannot be read does. */
-  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
+  interface Mode { uk: boolean; panel: (uk: boolean) => unknown; status: number; paused: "memorySource" | "killSwitch" | null; refuse: string | null; holdPost: Promise<void>; bound: boolean; fail: "history" | "rules" | "export" | null }
   const none = () => ({ state: "none", profile: null, pausedBy: null });
   const local = (change: Partial<LocalProfile> = {}, pausedBy: "memorySource" | "killSwitch" | null = null) => (uk: boolean) => ({ state: "local", pausedBy, profile: kept(uk, change) });
   const failure = (detail: string) => ({ at: "2026-12-01T14:31:00.000Z", outcome: "failed" as const, detail });
@@ -6336,20 +5981,17 @@ describe("memory profile kept on this machine", () => {
   type Act = (page: Page, tools: { press: (selector: string) => Promise<void>; phone: boolean }) => Promise<void>;
   const OPEN = '[data-profile-go="panel"]', TITLE = "[data-profile-page] h3", EXPLAIN = "[data-profile-explain]", PRIMARY = "[data-profile-primary]";
   const go = (...pages: string[]): Act => async (_page, { press }) => { for (const page of [OPEN, ...pages.map((page) => page.startsWith("[") ? page : `[data-profile-go="${page}"]`)]) await press(page); };
-  const ruleOpen: Act = async (page, { press, phone }) => {
-    if (phone) await press('[data-profile-level="role:garden:builder"]');
+  const toEntry: Act = async (page) => page.locator("[data-profile-entry]").scrollIntoViewIfNeeded();
+  const ruleOpen: Act = async (page, { press }) => {
+    await press(`[data-rules-whole="role:garden:builder"]`);
     await press('[data-learned-rule="r_a1"] button[aria-expanded]');
     await page.locator('[data-rule-sync-toggle="r_a1"]').waitFor();
   };
   const STATES: { id: string; panel?: Mode["panel"]; mode?: Partial<Mode>; act?: Act; define: string[]; ruleView?: true }[] = [
-    { id: "entry-none", panel: none, define: ["[data-profile-entry] button"], ruleView: true },
-    { id: "entry-local", define: ["[data-profile-entry] button"], ruleView: true },
-    { id: "entry-popover", panel: local({ dirty: true }), act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
-    { id: "entry-popover-recorded", act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
-    { id: "entry-popover-none", panel: none, act: async (_page, { press }) => press("[data-profile-entry] [data-settings-dot]"), define: ["[data-profile-entry] button", "[data-settings-dot-popover]"], ruleView: true },
-    { id: "entry-unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), define: ["[data-profile-entry] button"], ruleView: true },
-    { id: "entry-long-name", panel: local({ name: "Greenhouse notes of the whole spring season and the autumn after it" }), define: ["[data-profile-entry] button"], ruleView: true },
-    { id: "rule-open", act: ruleOpen, define: ['[data-rule-sync-toggle="r_a1"]', '[data-rule-sync="off"]'], ruleView: true },
+    { id: "entry-none", panel: none, act: toEntry, define: ["[data-profile-entry]"], ruleView: true },
+    { id: "entry-local", act: toEntry, define: ["[data-profile-entry]"], ruleView: true },
+    { id: "entry-unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), act: toEntry, define: ["[data-profile-entry]"], ruleView: true },
+    { id: "rule-open", act: ruleOpen, define: ['[data-rule-sync-toggle="r_a1"]'], ruleView: true },
     { id: "stop-syncing", act: async (page, tools) => { await ruleOpen(page, tools); await tools.press('[data-rule-sync-toggle="r_a1"]'); }, define: ["[data-profile-question] h3", "[data-profile-question] p", "[data-profile-keep]", "[data-profile-confirm]"] },
     { id: "reading", mode: { status: -1 }, act: go(), define: [TITLE, "[data-profile-progress]"] },
     { id: "failed", mode: { status: 503 }, act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
@@ -6365,7 +6007,7 @@ describe("memory profile kept on this machine", () => {
     { id: "refused", panel: local({ dirty: true }), mode: { refuse: "profile_changed" }, act: go(PRIMARY), define: [TITLE, EXPLAIN, "[data-profile-foot] [role=alert]", PRIMARY] },
     { id: "unrecorded", panel: local({ dirty: true, lastSync: failure("git_write_failed") }), act: go(), define: [TITLE, EXPLAIN, PRIMARY] },
     { id: "paused-engines", panel: local({ dirty: true }, "memorySource"), mode: { paused: "memorySource" }, act: go(), define: [TITLE, EXPLAIN, "[data-profile-secondary]", PRIMARY] },
-    { id: "paused-switch", panel: local({}, "killSwitch"), act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
+    { id: "paused-switch", panel: local({}, "killSwitch"), mode: { paused: "killSwitch" }, act: go("[data-settings-details-toggle]"), define: [TITLE, EXPLAIN] },
     { id: "storage", act: go("storage"), define: [TITLE, EXPLAIN, '[data-profile-later="repository"]'] },
     { id: "history", act: go("history"), define: [TITLE, EXPLAIN, `[data-profile-go="commit:${commitId(6)}"]`, `[data-profile-go="commit:${commitId(1)}"]`] },
     { id: "history-failed", mode: { fail: "history" }, act: go("history"), define: [TITLE, EXPLAIN, "[data-profile-page] [role=alert]", "[data-profile-reload]"] },
@@ -6383,146 +6025,26 @@ describe("memory profile kept on this machine", () => {
     { id: "saved", act: go("transfer", "save", PRIMARY), define: [TITLE, EXPLAIN, PRIMARY] },
   ];
 
-  /* Runs in the page, over what a person can reach. `define` names what the state exists to show. */
-  const measure = ({ touch, define, ruleView }: { touch: boolean; define: string[]; ruleView: boolean }) => {
-    const reachable = (element: Element) => !element.closest("[inert]") && element.checkVisibility() && element.getClientRects().length > 0;
-    const name = (element: Element) => `${element.tagName.toLowerCase()} «${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60)}»`;
-    const rectsOf = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0.5 && rect.height > 0.5); };
-    const clipsOf = (element: Element) => { const clips: { box: DOMRect; x: boolean; y: boolean; pane: boolean; fade: number }[] = []; for (let node: Element | null = element; node; node = node.parentElement) {
-      const style = getComputedStyle(node), x = /hidden|auto|scroll|clip/.test(style.overflowX), y = /hidden|auto|scroll|clip/.test(style.overflowY);
-      if (x || y) clips.push({ box: node.getBoundingClientRect(), x, y, pane: /auto|scroll/.test(style.overflowY), fade: style.maskImage !== "none" && node.scrollHeight > node.clientHeight + 1 ? 28 : 0 });
-    } return clips; };
-    const scope = document.querySelector("[data-profile-question]") ?? document.querySelector("[data-profile-pages]") ?? [...document.querySelectorAll("[data-profile-entry]")].find(reachable) ?? document.querySelector("[data-rule-sync]")!;
-    const root = document.querySelector("[data-profile-question]") ?? document.querySelector("[data-rules-window]")!;
-    const texts: { element: Element; rects: DOMRect[] }[] = [];
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const element = node.parentElement!;
-      if ((node.textContent ?? "").trim() && !element.closest("script, style, noscript, .sr-only") && reachable(element) && (root.contains(element) || element.closest("[data-settings-dot-popover]"))) texts.push({ element, rects: rectsOf(node) });
-    }
-    const out: Record<string, string[]> = {};
-    const say = (key: string, what: string) => { const list = out[key] ??= []; if (!list.includes(what)) list.push(what); };
-    for (const selector of define) {
-      const element = document.querySelector(selector);
-      const box = element?.getBoundingClientRect();
-      if (!element || !box || box.height < 1 || box.top < -0.5 || box.left < -0.5 || box.bottom > innerHeight + 0.5 || box.right > innerWidth + 0.5
-        || !clipsOf(element).every((clip) => (!clip.x || (box.left >= clip.box.left - 0.5 && box.right <= clip.box.right + 0.5)) && (!clip.y || (box.top >= clip.box.top - 0.5 && box.bottom <= clip.box.bottom - clip.fade + 0.5)))) say("hidden", selector);
-    }
-    /* A line may run under a pane's lower fade and scroll into view; it may never be cut sideways. A name the person wrote may be shortened with its whole text in the title. */
-    const shown: { element: Element; left: number; right: number; top: number; bottom: number }[] = [];
-    for (const { element, rects } of texts) for (const rect of rects) {
-      const clips = clipsOf(element);
-      const named = element.matches(".truncate") && !!element.closest("[title]");
-      if (!named && (rect.left < -0.5 || rect.right > innerWidth + 0.5 || clips.some((clip) => clip.x && (rect.left < clip.box.left - 0.5 || rect.right > clip.box.right + 0.5)))) say("cut", name(element));
-      let { left, top, right, bottom } = rect;
-      for (const clip of clips) { if (clip.x) { left = Math.max(left, clip.box.left); right = Math.min(right, clip.box.right); } if (clip.y) { top = Math.max(top, clip.box.top); bottom = Math.min(bottom, clip.box.bottom); } }
-      if (right - left > 0.5 && bottom - top > 0.5) shown.push({ element, left, top, right, bottom });
-    }
-    const flat = shown.filter((rect) => !rect.element.closest("[data-settings-dot-popover]"));
-    for (let a = 0; a < flat.length; a++) for (let b = a + 1; b < flat.length; b++) {
-      const one = flat[a]!, two = flat[b]!;
-      if (one.element !== two.element && one.left < two.right - 3 && one.right > two.left + 3 && one.top < two.bottom - 3 && one.bottom > two.top + 3) say("overlaps", `${name(one.element)} × ${name(two.element)}`);
-    }
-    const bubble = document.querySelector("[data-settings-dot-popover]")?.getBoundingClientRect();
-    if (bubble) {
-      if (bubble.left < 0 || bubble.right > innerWidth || bubble.top < 0 || bubble.bottom > innerHeight) say("popover", "leaves the viewport");
-      /* VISUAL.md §5, check 13: inside the window, over no words at all, and clear of every dot and chevron, its own row's included. */
-      const shell = document.querySelector("[data-rules-window]")!.getBoundingClientRect();
-      if (bubble.left < shell.left - 0.5 || bubble.right > shell.right + 0.5 || bubble.top < shell.top - 0.5 || bubble.bottom > shell.bottom + 0.5) say("popover", "leaves the window");
-      const center = document.elementFromPoint((bubble.left + bubble.right) / 2, (bubble.top + bubble.bottom) / 2);
-      if (!center?.closest("[data-settings-dot-popover]")) say("popover", "is under the window");
-      for (const rect of flat) if (bubble.left < rect.right - 1 && bubble.right > rect.left + 1 && bubble.top < rect.bottom - 1 && bubble.bottom > rect.top + 1) say("popover", `covers ${name(rect.element)}`);
-      for (const mark of document.querySelectorAll("[data-settings-dot] > span, [data-settings-chevron]")) {
-        const box = mark.getBoundingClientRect();
-        if (box.width > 0 && bubble.left < box.right && bubble.right > box.left && bubble.top < box.bottom && bubble.bottom > box.top) say("popover", `covers ${mark.matches("[data-settings-chevron]") ? "a chevron" : "a dot"}`);
-      }
-    }
-    const floor = touch ? 44 : 24;
-    for (const control of scope.querySelectorAll("button, a, select, input:not([type=radio]):not([type=checkbox]), label")) {
-      if (!reachable(control) || (control.matches("label") && !control.querySelector("input"))) continue;
-      const box = control.getBoundingClientRect();
-      if (box.width < floor - 0.5 || box.height < floor - 0.5) say("targets", `${name(control)} ${control.getAttribute("aria-label") ?? ""} ${Math.round(box.width)}×${Math.round(box.height)}`);
-    }
-    /* A tap anywhere on a control's painted words reaches that control, never a dot or a row laid over them. */
-    for (const { element, left, right, top, bottom } of shown) {
-      const control = element.closest("button, a, label");
-      if (!control || !scope.contains(control) || control.matches("[data-settings-dot]")) continue;
-      for (const x of [left + 1, (left + right) / 2, right - 1]) {
-        const hit = document.elementFromPoint(x, (top + bottom) / 2);
-        if (!hit || !control.contains(hit)) say("taps", `${name(control)} at ${Math.round(x)} reaches ${hit ? name(hit) : "nothing"}`);
-      }
-    }
-    /* Colours through a canvas: tokens may be written in any notation. */
-    const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-    const parse = (value: string) => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = value; canvas.fillRect(0, 0, 1, 1); return [...canvas.getImageData(0, 0, 1, 1).data] as [number, number, number, number]; };
-    const light = (color: number[]) => color.slice(0, 3).map((part) => part / 255).map((part) => part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4).reduce((sum, part, index) => sum + part * [0.2126, 0.7152, 0.0722][index]!, 0);
-    const ratio = (one: number[], two: number[]) => { const [high, low] = [light(one), light(two)].sort((a, b) => b - a); return (high! + 0.05) / (low! + 0.05); };
-    const paperOf = (element: Element | null) => { for (let node = element; node; node = node.parentElement) { const fill = parse(getComputedStyle(node).backgroundColor); if (fill[3] > 250) return fill; } return [255, 255, 255, 255]; };
-    for (const { element } of texts) {
-      if (element.closest("button:disabled") || !(scope.contains(element) || element.closest("[data-settings-dot-popover]"))) continue;
-      const seen = ratio(parse(getComputedStyle(element).color), paperOf(element));
-      if (seen < 4.5) say("contrast", `${name(element)} ${seen.toFixed(2)}:1`);
-    }
-    for (const control of scope.querySelectorAll("input[type=radio]:not(:disabled), input[type=checkbox]")) { const seen = ratio(parse(getComputedStyle(control).borderTopColor), paperOf(control.parentElement)); if (seen < 3) say("contrast", `control edge ${seen.toFixed(2)}:1`); }
-    const bar = scope.querySelector("[data-profile-progress] > *");
-    if (bar) {
-      const seen = ratio(parse(getComputedStyle(bar).backgroundColor), paperOf(bar.parentElement!.parentElement)), box = bar.getBoundingClientRect();
-      if (seen < 3 || box.height < 4 || box.width < 60) say("contrast", `progress ${seen.toFixed(2)}:1, ${Math.round(box.width)}×${Math.round(box.height)}`);
-    }
-    if (document.documentElement.scrollWidth > innerWidth) say("overflow", "document");
-    for (const box of root.querySelectorAll("[data-profile-scroller], [data-profile-foot], header")) if (reachable(box) && box.scrollWidth > box.clientWidth + 1) say("overflow", name(box));
-    if (ruleView) return out;
-    /* VISUAL.md §5: one primary, at most one bordered secondary, no boxes, no accent text, the five sizes, one heading, a short explanation, no zero outside Details, one column. */
-    const brand = [...root.querySelectorAll("button")].filter((button) => reachable(button) && button.matches(".bg-brand"));
-    if (brand.length > 1) say("primaries", `${brand.length}`);
-    const bordered = [...root.querySelectorAll("button")].filter((button) => reachable(button) && parseFloat(getComputedStyle(button).borderTopWidth) > 0);
-    if (bordered.length > 1) say("secondaries", `${bordered.length}`);
-    const pageRoot = document.querySelector("[data-profile-page]");
-    const probe = document.createElement("span"); probe.style.color = "var(--color-accent)"; document.body.append(probe); const accent = getComputedStyle(probe).color; probe.remove();
-    for (const { element } of texts) {
-      if (!scope.contains(element)) continue;
-      const style = getComputedStyle(element);
-      if (style.color === accent) say("accent", name(element));
-      if (!["15px", "13px", "12px", "11px", "10px"].includes(style.fontSize)) say("sizes", `${style.fontSize} ${name(element)}`);
-    }
-    if (pageRoot && !document.querySelector("[data-profile-question]")) {
-      for (const element of pageRoot.querySelectorAll("*")) {
-        if (element.matches("button, button *, label:hover, input, [data-profile-foot], [data-profile-progress], [data-profile-progress] *, [data-settings-dot] *") || !reachable(element)) continue;
-        const style = getComputedStyle(element), box = element.getBoundingClientRect();
-        if (box.width < 24 || box.height < 24) continue;
-        const sides = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].filter((side) => parseFloat(side) > 0).length;
-        if (sides >= 3 || parse(style.backgroundColor)[3] > 5 || style.boxShadow !== "none") say("boxes", name(element));
-      }
-      const headings = new Set(texts.filter(({ element }) => pageRoot.contains(element) && getComputedStyle(element).fontSize === "15px").map(({ element }) => element));
-      if (headings.size !== 1) say("headings", `${headings.size}`);
-      const tops = texts.filter(({ element }) => element.closest("[data-profile-explain]")).flatMap(({ rects }) => rects.map((rect) => rect.top)).sort((a, b) => a - b);
-      const lines = tops.reduce((count, top, index) => index === 0 || top - tops[index - 1]! > 6 ? count + 1 : count, 0);
-      if (lines > (innerWidth < 640 ? 3 : 2)) say("explanation", `${lines} lines`);
-      for (const { element } of texts) if (pageRoot.contains(element) && !element.closest("[data-settings-details]") && /(^|[\s:· ])0$/.test((element.textContent ?? "").trim())) say("zeros", name(element));
-      const column = document.querySelector("[data-profile-column]")!.getBoundingClientRect(), primary = document.querySelector("[data-profile-primary]")?.getBoundingClientRect();
-      if (column.width > 640.5) say("column", `${Math.round(column.width)}`);
-      if (!touch && primary && Math.abs(primary.right - (column.right - 20)) > 1) say("column", `primary ends at ${Math.round(primary.right)}, the column at ${Math.round(column.right - 20)}`);
-    }
-    return out;
-  };
-
   browserTest("every state S1 reaches is whole, legible and calm at each width, language and theme", async () => {
     const out = path.join(path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts"), "memory-profile-s1-ui");
     fs.mkdirSync(out, { recursive: true });
     const base: Mode = { uk: false, panel: local(), status: 200, paused: null, refuse: null, holdPost: Promise.resolve(), bound: false, fail: null };
-    let mode = base;
+    /* Four pages are drawn at a time, so each is answered by the mode its own address names. */
+    const modes = new Map<string, Mode>(), modeOf = (request: Request) => modes.get(new URL(request.headers.get("referer")!).searchParams.get("case")!)!;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
-      "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
+      "/api/role-memory": (request: Request) => { const mode = modeOf(request); return rolePanelAnswer(rulesView(mode.uk, mode.paused), request); },
+      "/api/role-memory/profile": (request: Request) => { const mode = modeOf(request); return Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)); },
       "/api/memory-profile": async (request: Request) => {
+        const mode = modeOf(request);
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
         if (mode.status === -1) return new Promise<Response>(() => {});
         return mode.status === 200 ? Response.json(mode.panel(mode.uk)) : Response.json({ code: mode.status === 403 ? "owner_required" : "profile_unavailable" }, { status: mode.status });
       },
-      "/api/memory-profile/history": () => mode.fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
-      "/api/memory-profile/export": () => mode.fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
+      "/api/memory-profile/history": (request: Request) => modeOf(request).fail === "history" ? Response.json({ code: "git_deadline" }, { status: 503 }) : Response.json({ commits: HISTORY, nextCursor: null }),
+      "/api/memory-profile/export": (request: Request) => modeOf(request).fail === "export" ? Response.json({ code: "git_deadline" }, { status: 503 }) : new Response(new Uint8Array(217_088), { headers: { "content-type": "application/octet-stream" } }),
       "/api/memory-profile/rules": (request: Request) => {
+        const mode = modeOf(request);
         if (mode.fail === "rules") return Response.json({ code: "profile_unavailable" }, { status: 503 });
         const held = new URL(request.url).searchParams.get("kind") === "heldBack";
         const item = (id: string, reason: string) => { const [, scope, en, uk, why, whyUk] = textOf(id); return { id, reason, rule: mode.uk ? uk : en, why: mode.uk ? whyUk : why, scope, ...(reason === "privacy_hint" ? { review: "a".repeat(64), acknowledged: false } : {}) }; };
@@ -6533,17 +6055,17 @@ describe("memory profile kept on this machine", () => {
     const frames: unknown[] = [], failures: string[] = [];
     const wanted = process.env.MEMORY_S1_FRAMES?.split(",").filter(Boolean);
     const draw = async (state: (typeof STATES)[number], width: number, lang: "en" | "uk", theme: "light" | "dark", after: (page: Page, read: () => Promise<Record<string, string[]>>) => Promise<void>) => {
-      const phone = width === 390;
-      mode = { ...base, uk: lang === "uk", panel: state.panel ?? base.panel, ...state.mode };
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
+      const phone = width === 390, own = `${state.id}.${width}.${lang}.${theme}`, mode: Mode = { ...base, uk: lang === "uk", panel: state.panel ?? base.panel, ...state.mode };
+      modes.set(own, mode);
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1&case=${own}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 1, NOW);
       try {
-        await page.locator("[data-profile-level]:not(:disabled)").first().waitFor();
+        await page.locator("[data-rules-reader]").first().waitFor();
         if (mode.status === 200) await page.locator('[data-profile-entry]:not([data-profile-entry="reading"])').waitFor();
         const press = async (selector: string) => { const target = page.locator(selector).first(); await target.waitFor(); await (phone ? target.tap() : target.click()); };
         await state.act?.(page, { press, phone });
         await page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))));
         await page.waitForTimeout(150);
-        await after(page, () => page.evaluate(measure, { touch: phone, define: state.define, ruleView: !!state.ruleView }));
+        await after(page, () => page.evaluate(measureMemoryWindow, { touch: phone, define: state.define, ruleView: !!state.ruleView }));
         if (pageErrors.length) failures.push(`${state.id}-${width}-${lang}-${theme}: ${pageErrors.join(" | ")}`);
       } finally { await context.close(); }
     };
@@ -6551,29 +6073,24 @@ describe("memory profile kept on this machine", () => {
       /* The readings must be able to fail: planted defects report every kind of them. */
       if (!wanted) await draw(STATES.find((state) => state.id === "local")!, 390, "uk", "light", async (page, read) => {
         expect(await read()).toEqual({});
-        await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}" });
+        await page.addStyleTag({ content: "[data-profile-primary]{min-height:0!important;height:20px}[data-profile-page] h3{color:var(--color-border)!important;white-space:nowrap;font-size:40px!important}[data-profile-state]{color:var(--color-accent)!important}[data-profile-column]>div+div>*{margin-top:-30px}[data-profile-column]{min-width:900px;box-shadow:0 0 2px red}[data-profile-go=history]{position:relative;left:600px}[data-profile-explain] p{padding:0!important}" });
         const planted = await read();
-        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
+        for (const key of ["hidden", "cut", "overlaps", "targets", "taps", "contrast", "overflow", "sizes", "accent", "boxes", "headings", "column", "edge"]) expect({ key, reported: !!planted[key]?.length }).toEqual({ key, reported: true });
       });
-      /* The entry's label pulled back under its dot's 44 px target, as it stood before, is reported: the dot takes the label's first letters. */
-      if (!wanted) await draw(STATES.find((state) => state.id === "entry-local")!, 390, "en", "light", async (page, read) => {
-        expect(await read()).toEqual({});
-        await page.evaluate(() => { document.querySelector<HTMLElement>("[data-profile-entry] button > span[aria-hidden]")!.style.width = "7px"; });
-        expect((await read()).taps?.join(" | ") ?? "").toContain("reaches button");
-      });
-      /* A popover moved over its own row's label, and one moved out of the window, are both reported. */
-      if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "entry-popover")!, 820, "uk", "light", async (page, read) => {
+      /* A popover moved over the page's title, and one moved out of the window, are both reported. */
+      if (!wanted) for (const plant of ["label", "outside"] as const) await draw(STATES.find((state) => state.id === "local-popover")!, 820, "uk", "light", async (page, read) => {
         expect(await read()).toEqual({});
         await page.evaluate((plant) => {
           const bubble = document.querySelector<HTMLElement>("[data-settings-dot-popover]")!;
-          const label = document.querySelector("[data-profile-entry] [data-settings-row-label]")!.getBoundingClientRect();
+          const label = document.querySelector("[data-profile-page] h3")!.getBoundingClientRect();
           Object.assign(bubble.style, plant === "label" ? { left: `${label.left}px`, top: `${label.top}px` } : { top: "4px" });
         }, plant);
         expect((await read()).popover?.join(" | ") ?? "").toContain(plant === "label" ? "covers" : "leaves the window");
       });
-      for (const width of [390, 820, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const state of STATES) {
-        if (wanted && !wanted.includes(state.id) && !wanted.includes(`${state.id}@${width}`)) continue;
-        const frame = `${state.id}-${width}-${lang}-${theme}`;
+      const jobs = [390, 820, 1440].flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => STATES.filter((state) => !wanted || wanted.includes(state.id) || wanted.includes(`${state.id}@${width}`)).map((state) => ({ state, width, lang, theme })))));
+      const next = async (): Promise<void> => {
+        const job = jobs.shift(); if (!job) return;
+        const { state, width, lang, theme } = job, frame = `${state.id}-${width}-${lang}-${theme}`;
         try {
           await draw(state, width, lang, theme, async (page, read) => {
             const reading = await read();
@@ -6582,8 +6099,11 @@ describe("memory profile kept on this machine", () => {
             for (const [key, found] of Object.entries(reading)) failures.push(`${frame}: ${key}: ${found.slice(0, 4).join(" | ")}`);
           });
         } catch (error) { failures.push(`${frame}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
-      }
+        return next();
+      };
+      await Promise.all(Array.from({ length: 4 }, next));
     } finally {
+      frames.sort((a, b) => (a as { file: string }).file.localeCompare((b as { file: string }).file)); failures.sort();
       fs.writeFileSync(path.join(out, "manifest.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "memory profile kept on this machine", frames, failures }, null, 2)}\n`);
       await browser.close(); server.stop();
     }
@@ -6639,7 +6159,6 @@ describe("memory profile kept on this machine", () => {
           const left = rows[2]!.id;
           await press("[data-profile-back]");
           expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.dataset.profileGo)).toBe("panel");
-          await press(`[data-profile-level="project:${project}"]`);
           await press(`[data-learned-rule="${left}"] button[aria-expanded]`); await press(`[data-rule-sync-toggle="${left}"]`);
           await page.locator("[data-profile-question]").waitFor();
           for (let step = 0; step < 4; step++) { await page.keyboard.press("Tab"); expect(await page.evaluate(() => !!document.activeElement?.closest("[data-profile-question]"))).toBe(true); }
@@ -6649,7 +6168,6 @@ describe("memory profile kept on this machine", () => {
           await press(`[data-rule-sync-toggle="${left}"]`); await press("[data-profile-confirm]");
           await page.locator(`[data-learned-rule="${left}"] [data-rule-sync="off"]`).waitFor();
           await page.screenshot({ path: path.join(out, `left-out-${width}-${lang}.png`) });
-          if (phone) await press("[data-level-back]");
           await press(OPEN); await at("local"); await press('[data-profile-primary="record"]');
           await page.waitForFunction(() => document.querySelector('[data-profile-go="history"]')?.textContent?.trim().endsWith("2"));
           expect(await value('[data-profile-go="excluded"]')).toEndWith("1");

@@ -240,7 +240,7 @@ Each claim and the code behind it:
 |---|---|
 | The way in: «Learned rules · N rules» on the board's ⋯ menu; a row in the phone's project rules sheet | `src/components/roleMemory/LearnedRules.tsx` (`LearnedRulesRow`), mounted at `src/components/ProjectDashboard.tsx:2062` and `:2134-2136` |
 | The window (since 2026-11-20): the curator history at the top, the profile and its levels on the left, the chosen level's rules on the right, rule rows (why, provenance, earlier texts), «Left the rules» with «Return», × with Undo | `LearnedRules.tsx` (`RulesWindow` :341, `RuleSection` :295, `RuleRow` :200, `LeftRow`, `UndoRow`), host `LearnedRulesWindowHost` in `src/components/Viewer.tsx:1991` |
-| Profile page | `src/components/roleMemory/MemoryProfile.tsx`, `useMemoryProfile.ts` |
+| Profile page | `src/components/roleMemory/RulesAbout.tsx`, `useMemoryProfile.ts` |
 | The line under a stage report («Left 1 rule → Reviewer») | `StageLessonLine` in `LearnedRules.tsx`, mounted in `src/components/kanban/PipelineSection.tsx` |
 | Data shape | `src/lib/memory/roleTypes.ts` (`RoleMemoryProjectView`, `ScopeView`, `RuleView`, `CuratorPassView`, `StageLessonView`), scope ids in `src/lib/memory/roleScopes.ts` (`role:<project>:<role>`, `role:*:<role>`, `project:<project>`, `machine`), `src/lib/memory/profileTypes.ts` |
 

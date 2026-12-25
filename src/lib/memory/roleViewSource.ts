@@ -531,6 +531,15 @@ export function ruleUsageCounts(ids: readonly string[]): Record<string, { applie
   return result;
 }
 
+/** When agents last reported that one of these rules misled them. */
+export function latestMisledAt(ids: readonly string[]): string | null {
+  return !ids.length ? null : ruleFactsDatabase().query<{ at: string | null }, [string]>(`SELECT max(given.at) AS at FROM json_each(?) wanted
+    CROSS JOIN role_memory_rule_usage given WHERE given.rule_id=wanted.value AND given.misled=1`).get(JSON.stringify(ids))?.at ?? null;
+}
+
+/** The narrow rule facts (ruleFactsSchema.ts), on the connection that never holds a history cursor. */
+export const ruleFactsDatabase = () => reader("__llvCurationVersionReader");
+
 /** Status retains membership, a counted lesson total and compact pass receipts.
  * Retained source history and Undo never enter the cache.
  * A claim changes the counting boundary; a rule edit leaves these inputs intact. */

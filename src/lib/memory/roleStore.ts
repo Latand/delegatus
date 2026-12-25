@@ -27,7 +27,7 @@ import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
 import { closestReadableRuleIds } from "./ruleIds";
 import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMatcher";
-import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
+import { latestMisledAt, roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
   MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
@@ -35,6 +35,7 @@ import {
   type RoleMemoryRule, type RoleMemoryScopeRow, type RuleSource, type StageRuleSource, type SeatRuleSource, type OperatorRuleSource, type RuleView, type ScopeView, type StageLessonView,
   type RewriteInput, type RuleRevision, type RuleRevisionView, type RulePrivacyHint, type ProblemInput,
 } from "./roleTypes";
+import { waitsForCheck, wordingId } from "./roleTypes";
 
 /* One collection in state.sqlite, so role memory inherits the state store's
    transactions, integrity checks and backups and adds no file. Rows: a rule
@@ -326,8 +327,9 @@ function readRuleForWrite(tx: RuleTransaction, id: string) {
 
 /** Older curator actions stamped revisedBy on edits and metadata changes alike.
  * A wording edit saved the displaced text and appended its ID to versions.
- * Archived snapshots omit the chain, so restore supplies its original prefix. */
-export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, versions = row.versions ?? [], end = versions.length): RoleMemoryRule {
+ * Archived snapshots omit the chain, so restore supplies its original prefix.
+ * Texts that an import put before `base` displaced nothing in this chain. */
+export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: RoleMemoryRule, versions = row.versions ?? [], end = versions.length, base = row.importedVersions ?? 0): RoleMemoryRule {
   if (row.source.origin !== "decision" || row.wordingRevision) return row;
   let id = row.versionOf ?? row.id;
   let saved = row;
@@ -335,7 +337,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
   while (true) {
     // An unchanged split part inherited the parent's text and revision, but
     // started a new version list. Continue with the parent's pre-split edits.
-    if (end === 0) {
+    if (end <= base) {
       if (!saved.splitFrom || !saved.splitAt || ancestors.has(saved.splitFrom)) break;
       const parent = tx.get(`r:${saved.splitFrom}`);
       if (parent?.kind !== "rule" || parent.versionOf) break;
@@ -344,9 +346,10 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
       ancestors.add(parent.id);
       id = parent.id;
       versions = parent.versions ?? [];
+      base = parent.importedVersions ?? 0;
       end = versions.length;
       saved = { ...saved, splitFrom: parent.splitFrom, splitAt: parent.splitAt };
-      while (end > 0) {
+      while (end > base) {
         const prior = readVersion(end - 1);
         if (!prior) return row;
         if (prior.changedAt < splitAt) break;
@@ -394,7 +397,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
     const receipts = new Map<string, Map<string, string>>();
     let displaced = 1;
     let pass: string | undefined;
-    for (let index = last - 1; index >= 0; index--) {
+    for (let index = last - 1; index >= base; index--) {
       const target = readVersion(index);
       if (!target) return;
       const scope = canonicalScope(target.scope);
@@ -422,13 +425,21 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   const prior: RoleMemoryRule = { ...recoverCuratorWording(tx, current), id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
   prior.snapshotHash = ruleWordingHash(prior.rule);
   delete prior.versions;
+  delete prior.importedVersions;
   delete prior.mergedInto;
   tx.put(prior);
+  /* A mark on the displaced wording waits for the curator, whoever words the rule anew. */
+  const wordedAt = () => {
+    const wording = wordingId(current), displaced = wording ? tx.get(`r:${wording}`) : null;
+    return displaced?.kind === "rule" ? displaced.changedAt : current.createdAt;
+  };
+  const privateSince = current.privateSince ?? (waitsForCheck(current) ? wordedAt() : undefined);
   const wordingRevision = revisedBy.revertedTo
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
   const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
+    ...(privateSince ? { privateSince } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
   tx.put(updated);
   return { updated, version };
@@ -500,6 +511,10 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       if ([...applied, ...misled].some(id => !delivered.has(id))) throw new RoleMemoryRefusal("RULE_NOT_DELIVERED", "applied and misled must name rules this attempt actually received");
       if (input.applied !== undefined) request.applied = [...applied];
       if (input.misled !== undefined) request.misled = [...misled];
+      /* A decision covers the reports its curator saw, up to a time; one that
+         is saved after them is later, whenever its agent began to answer. */
+      const latest = latestMisledAt(misled);
+      request.usageAt = latest && latest >= now ? new Date(Date.parse(latest) + 1).toISOString() : now;
     }
     const policyFor = (scope: string) => ({
       get canCurate() { return basePolicy.forScope(scope).canCurate; },
@@ -676,7 +691,8 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
     const held = tx.get(`s:${scope}`);
     if (held?.kind !== "scope") throw new RoleMemoryRefusal("RULE_NOT_FOUND", "the rule's scope is missing");
     const index = current.versions.indexOf(version.id);
-    const saved = recoverCuratorWording(tx, version, current.versions, index);
+    const imported = current.importedVersions ?? 0;
+    const saved = index < imported ? version : recoverCuratorWording(tx, version, current.versions, index, imported);
     const { updated, version: replaced } = versionedRule(tx, current, saved, { by: "operator", at: now, revertedTo: versionId });
     const active = held.active.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
     const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy);
@@ -798,9 +814,9 @@ function view(row: RoleMemoryRule, now: number, byId: ReadonlyMap<string, RoleMe
     : row.state === "active" && pendingCorrection(row) || (agentChange?.revision && curatorRevision
       ? agentChange.revision > curatorRevision : agentRevisedAt > row.curatedAt));
   /* A text equal to the one in force is not an earlier text: returning to it would change nothing. */
-  const earlier = (row.versions ?? []).flatMap(id => {
+  const earlier = (row.versions ?? []).flatMap((id, index) => {
     const prior = byId.get(id);
-    return prior && !(prior.rule === row.rule && prior.why === row.why) ? [ruleVersionView(prior)] : [];
+    return prior && !(prior.rule === row.rule && prior.why === row.why) ? [{ ...ruleVersionView(prior), ...(index < (row.importedVersions ?? 0) ? { imported: { at: prior.changedAt } } : {}) }] : [];
   });
   return {
     ...ruleViewDetails(row, now), tasks,
@@ -833,6 +849,7 @@ export function ruleViewDetails(row: RoleMemoryRule, now: number): RuleView {
     ...(row.keptByOperatorAt ? { keptByOperatorAt: row.keptByOperatorAt } : {}),
     ...(row.note ? { note: row.note } : {}), ...(row.where ? { where: row.where } : {}), ...(row.against ? { against: row.against } : {}),
     ...(row.movedFrom ? { movedFrom: row.movedFrom } : {}), ...(row.splitFrom ? { splitFrom: row.splitFrom } : {}),
+    ...(row.check ? { check: { at: row.check.at, decision: row.check.decision, why: row.check.why } } : {}),
   };
 }
 

@@ -11,7 +11,10 @@ import { isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeR
 import { pendingCorrection, scopeChars } from "./roleConsolidate";
 import { ruleVersionView, ruleViewDetails } from "./roleStore";
 import { ruleWordingHash } from "./roleViewSource";
-import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView } from "./roleTypes";
+import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type CuratorPassView, type RoleMemoryRule, type RuleView, type StoredChangeKind } from "./roleTypes";
+import { projectFamilies, storedLevels } from "./ruleMarks";
+import { changesPage, runPage, type ChangeFilter } from "./ruleChanges";
+import { levelNumbersReader, panelNextRun, panelNumbers, ruleFactsReader, ruleListPage, wordingAuthor, type LevelNumbers, type PanelContext, type PanelNextRun, type PanelNumbers, type PanelRuleFacts, type RuleListQuery } from "./rulePanelLists";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { SWARM_ROLE_BOUND, SWARM_ROLE_IDS, swarmRulesForRole, swarmScope } from "./swarmPack";
 
@@ -26,9 +29,12 @@ const PAGE_BYTES = ROLE_PANEL_BYTES - 4096;
 const LINEAGE_ROWS = 1536;
 /** How many rules one `rule` read answers. */
 export const ROLE_PANEL_RULE_IDS = 24;
-type PanelKind = "overview" | "active" | "left" | "versions" | "passes" | "rule";
+type PanelKind = "overview" | "active" | "left" | "versions" | "passes" | "rule" | "rules" | "changes" | "run";
+/** For `rules` the target is the encoded RuleListQuery, for `changes` its filter, for `run` the run's id. */
 export type PanelQuery = { kind: PanelKind; target: string; cursor: string };
-export type PanelRule = Omit<RuleView, "importSource" | "versions" | "mergedFrom" | "operatorAccepted"> & {
+export type PanelRule = Omit<RuleView, "importSource" | "versions" | "mergedFrom" | "operatorAccepted" | "movedFrom"> & PanelRuleFacts & {
+  /** The level it was moved from; null when that one belongs to another project. */
+  movedFrom?: string | null;
   /** Earlier texts that differ from the one in force. */
   versionCount: number; mergedCount: number;
   /** For a rule that left: the active rule it yielded to. */
@@ -39,16 +45,26 @@ export type PanelPage<T> = { items: T[]; next: string | null };
 /** One level's active rules. The first page carries the level's size. */
 export type PanelActivePage = PanelPage<PanelRule> & { count: number; revision: number; chars?: number };
 export type PanelLocatedRule = { scope: string; rule: PanelRule };
-export type PanelVersion = NonNullable<RuleView["versions"]>[number];
+/** `worded` is left out for a rule's first wording and for an imported text. */
+export type PanelVersion = NonNullable<RuleView["versions"]>[number] & Pick<PanelRuleFacts, "worded">;
 export type PanelScope = {
   scope: string; kind: ReturnType<typeof scopeKind>; roleId: string | null; revision: number; bound: number;
   activeCount: number; leftCount: number;
+  /** Rules added and reworded in the last seven days, and those that wait for a check. */
+  week: LevelNumbers;
+  /** Goes up whenever agents report on a rule of this level, which moves no revision. */
+  used: number;
 };
-export type PanelPass = Omit<CuratorPassView, "skipped"> & { skippedCount: number };
+export type PanelPass = Omit<CuratorPassView, "skipped"> & { skippedCount: number;
+  /** It left something here that the feed tells and an undo takes back. */
+  told?: true };
 export type RoleMemoryPanelView = {
   project: string; enabled: boolean; pausedBy?: "memorySource"; revision?: number;
   scopes: PanelScope[]; scopeNext: string | null;
-  curation: { lastAt: string | null; passes: PanelPass[]; next: string | null };
+  /** `nextAt` is the latest time of the next run; `running` says that one is at work. */
+  curation: { lastAt: string | null; passes: PanelPass[]; next: string | null } & Partial<PanelNextRun>;
+  /** The project's rules in numbers, on the first page. */
+  numbers?: PanelNumbers;
 };
 
 type ScopeHeader = { row_key: string; row_revision: number; revision: number; active_count: number };
@@ -59,7 +75,8 @@ type RuleDetails = {
 };
 type HistoryKey = { row_key: string; sort_key: string };
 type Position = string | number | [string, string];
-type Cursor = ReturnType<typeof panelCursor>;
+export type PanelCursor = ReturnType<typeof panelCursor>;
+type Cursor = PanelCursor;
 const shared = globalThis as typeof globalThis & {
   __llvRolePanelReader?: { file: string; db: Database };
   __llvRolePanelReads?: Map<string, Promise<string>>;
@@ -101,21 +118,23 @@ function panelCursor(identity: unknown, input = "") {
   }
   return {
     position,
+    offset: () => offset({ position }),
+    pair: () => historyBoundary({ position }),
     next: (position: Position) => Buffer.from(JSON.stringify([stamp, position])).toString("base64url"),
   };
 }
 
-function offset(cursor: Cursor) {
+function offset(cursor: { position: unknown }) {
   const value = cursor.position;
   if (value === null) return 0;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new RolePanelInputError("Invalid member position");
   return value;
 }
 
-function historyBoundary(cursor: Cursor): [string, string] | null {
+function historyBoundary(cursor: { position: unknown }): [string, string] | null {
   const value = cursor.position;
   if (value === null) return null;
-  if (!Array.isArray(value) || value.length !== 2 || value.some(key => typeof key !== "string" || key.length > 256)) {
+  if (!Array.isArray(value) || value.length !== 2 || value.some(key => typeof key !== "string" || key.length > 1024)) {
     throw new RolePanelInputError("Invalid history boundary");
   }
   return [value[0], value[1]];
@@ -145,11 +164,8 @@ function scopeFor(project: string, family: string[], raw: string): string | null
   return null;
 }
 
-function scopeFamily(scope: string, family: string[]) {
-  if (!scopeProject(scope)) return [scope];
-  const role = scopeRole(scope);
-  return role === null ? family.map(key => `project:${key}`) : family.filter(key => key !== "*").map(key => `role:${key}:${role}`);
-}
+/** The level a rule was moved from, as this project names it. */
+const cameFrom = (family: string[], { movedFrom }: RoleMemoryRule) => movedFrom ? { movedFrom: scopeFor(family[0]!, family, movedFrom) } : {};
 
 function storedRule(db: Database, key: string): RuleDetails | null {
   // Histories and lineage arrays can outgrow the display fields by orders of
@@ -249,22 +265,22 @@ function swarmRules(role: string, now: number): PanelRule[] {
 }
 
 /** An active rule as the window draws it. `reviewedAt` is its scope's last curator pass. */
-function activeRule(details: RuleDetails, now: number, lineage: ReturnType<typeof lineageReader>, reviewedAt: string): PanelRule {
+function activeRule(db: Database, details: RuleDetails, now: number, lineage: ReturnType<typeof lineageReader>, reviewedAt: string): PanelRule {
   const { row } = details;
   const { tasks, repeatedAt } = lineage(row);
   const revisedAt = row.revisedBy?.by === "agent" ? row.revisedBy.at : "";
   const reviewed = [row.curatedAt ?? "", reviewedAt].sort().at(-1)!;
-  return { ...panelRule(details, now), ...(tasks === undefined ? {} : { tasks }),
+  return { ...panelRule(details, now), ...ruleFactsReader(db)(row), ...(tasks === undefined ? {} : { tasks }),
     awaitingCuration: !row.curatedAt || pendingCorrection(row) || revisedAt > reviewed || repeatedAt > reviewed };
 }
 
 function reviewedAt(db: Database, rowKeys: string[]) {
-  const get = db.query<{ at: string | null }, [string]>("SELECT json_extract(value_json, '$.curatedAt') AS at FROM state_rows WHERE collection='role_memory' AND row_key=?");
-  return rowKeys.map(key => get.get(key)?.at ?? "").sort().at(-1) ?? "";
+  const get = db.query<{ at: string }, [string]>("SELECT curated_at AS at FROM role_memory_rule_levels WHERE scope=?");
+  return rowKeys.map(key => get.get(key.slice(2))?.at ?? "").sort().at(-1) ?? "";
 }
 
 function panelRule({ row, version_count, merged_count, occurrence_count, same_count = 0 }: RuleDetails, now: number): PanelRule {
-  const { importSource, versions: _versions, mergedFrom: _merged, operatorAccepted: _accepted, ...details } = ruleViewDetails(row, now);
+  const { importSource, versions: _versions, mergedFrom: _merged, operatorAccepted: _accepted, movedFrom: _movedFrom, ...details } = ruleViewDetails(row, now);
   return {
     ...details, versionCount: Math.max(0, version_count - same_count), mergedCount: merged_count,
     ...(importSource ? { importSource: {
@@ -285,7 +301,7 @@ function headers(db: Database, scopes: string[]) {
 }
 
 function membershipPage<T>(db: Database, owners: { key: string; count: number }[], cursor: Cursor,
-  read: (key: string) => T | null): PanelPage<T> {
+  read: (key: string, position: number) => T | null): PanelPage<T> {
   const limit = RULE_LIMIT;
   const count = owners.reduce((total, owner) => total + owner.count, 0);
   const after = offset(cursor);
@@ -308,7 +324,7 @@ function membershipPage<T>(db: Database, owners: { key: string; count: number }[
       // Holes (e.g. a legacy missing reference) still advance the cursor.
       const index = start + first - position;
       if (index - after >= limit) return { items, next: cursor.next(after + limit) };
-      const value = read(`r:${member_id}`);
+      const value = read(`r:${member_id}`, position);
       if (value !== null) {
         bytes += Buffer.byteLength(JSON.stringify(value)) + 1;
         if (bytes > PAGE_BYTES) {
@@ -349,20 +365,22 @@ function historyKeys(db: Database, source: typeof LEFT, family: string[], cursor
   return result;
 }
 
-function passes(db: Database, family: string[], cursor: Cursor) {
-  const keys = historyKeys(db, PASSES, family, cursor, PASS_LIMIT + 1);
+function passReader(db: Database, families: string[]) {
+  const told = db.query<{ pass: string }, [string, string]>("SELECT run.pass FROM json_each(?) range CROSS JOIN role_memory_rule_runs run WHERE run.pass=? AND run.family=range.value LIMIT 1");
   const get = db.query<{ fields: string }, [string]>(`
     SELECT json_array(json_extract(value_json, '$.id'), json_extract(value_json, '$.state'),
       json_extract(value_json, '$.claimedAt'), json_extract(value_json, '$.endedAt'),
       substr(json_extract(value_json, '$.failure'), 1, 1024), json_extract(value_json, '$.counts'),
       json_extract(value_json, '$.revertedAt'), coalesce(json_array_length(value_json, '$.skipped'), 0)) AS fields
     FROM state_rows WHERE collection='role_memory_curation' AND row_key=?`);
-  return historyPage(keys, key => {
+  return (key: string): PanelPass => {
     const [id, state, claimedAt, endedAt, failure, counts, revertedAt, skippedCount] =
       parseSqliteJson(get.get(key)!.fields, db) as [string, PanelPass["state"], string, string | null, string | null, PanelPass["counts"], string | null, number];
-    return { id, state, claimedAt, endedAt, failure, counts, ...(revertedAt ? { revertedAt } : {}), skippedCount };
-  }, cursor, PASS_LIMIT, 128 * 1024);
+    return { id, state, claimedAt, endedAt, failure, counts, ...(revertedAt ? { revertedAt } : {}), skippedCount, ...(told.get(JSON.stringify(families), id) ? { told: true as const } : {}) };
+  };
 }
+const passes = (db: Database, family: string[], cursor: Cursor) =>
+  historyPage(historyKeys(db, PASSES, family, cursor, PASS_LIMIT + 1), passReader(db, projectFamilies(family)), cursor, PASS_LIMIT, 128 * 1024);
 
 function lastPassAt(db: Database, family: string[]) {
   const get = db.query<{ last_at: string | null }, [string]>(`
@@ -402,7 +420,7 @@ function overviewScopes(db: Database, family: string[], after: string) {
 
 function activePage(db: Database, family: string[], scope: string, basis: unknown, input: string,
   now: number): PanelActivePage {
-  const raw = scopeFamily(scope, family);
+  const raw = storedLevels(scope, family);
   const held = headers(db, raw);
   const cursor = panelCursor([basis, "active", scope, held], input);
   const lineage = lineageReader(db), reviewed = reviewedAt(db, held.map(row => row.row_key));
@@ -410,7 +428,7 @@ function activePage(db: Database, family: string[], scope: string, basis: unknow
     key => {
       const rule = storedRule(db, key);
       return rule?.row.state === "active" && !rule.row.versionOf && scopeFor(family[0]!, family, rule.row.scope) === scope
-        ? activeRule(rule, now, lineage, reviewed) : null;
+        ? { ...activeRule(db, rule, now, lineage, reviewed), ...cameFrom(family, rule.row) } : null;
     });
   return { ...active, ...(input ? {} : { chars: levelChars(db, held.map(row => row.row_key)) }), count: held.reduce((sum, row) => sum + row.active_count, 0), revision: Math.max(0, ...held.map(row => row.revision)) };
 }
@@ -423,36 +441,33 @@ function levelChars(db: Database, rowKeys: string[]) {
   return scopeChars(rowKeys.flatMap(key => texts.all(key)).map(row => ({ ...row, why: "" })));
 }
 
-function leftCounter(db: Database) {
-  const count = db.query<{ count: number }, [string]>(`SELECT count(*) AS count FROM state_rows INDEXED BY role_memory_panel_left
-    WHERE ${leftRules} AND ${leftScope}=?`);
-  return (scopes: string[]) => scopes.reduce((sum, scope) => sum + count.get(scope)!.count, 0);
-}
-
-function overview(db: Database | null, family: string[], basis: unknown, input: string): RoleMemoryPanelView {
+function overview(db: Database | null, family: string[], basis: unknown, input: string, context: PanelContext | null): RoleMemoryPanelView {
   const cursor = panelCursor([basis, "overview"], input);
   const after = cursor.position;
   if (after !== null && (typeof after !== "string" || !after || after.length > 256)) throw new RolePanelInputError("Invalid role boundary");
   const project = family[0]!;
   const { scopes: wanted, next } = db ? overviewScopes(db, family, after ?? "") : { scopes: [], next: null };
   if (!after) wanted.push(`project:${project}`, MACHINE_SCOPE);
-  const byKey = db && headers(db, wanted.flatMap(scope => scopeFamily(scope, family)));
-  const leftCount = db && leftCounter(db);
+  const byKey = db && headers(db, wanted.flatMap(scope => storedLevels(scope, family)));
+  const numbersOf = context && levelNumbersReader(context), none = { leftCount: 0, used: 0, week: { added: 0, reworded: 0, marked: 0 } };
   const scopes: PanelScope[] = wanted.map(scope => {
-    const stored = scopeFamily(scope, family), held = byKey?.filter(row => stored.includes(row.row_key.slice(2))) ?? [];
+    const stored = storedLevels(scope, family), held = byKey?.filter(row => stored.includes(row.row_key.slice(2))) ?? [];
     return { scope, kind: scopeKind(scope), roleId: scopeRole(scope), bound: ROLE_MEMORY_BOUND,
       revision: Math.max(0, ...held.map(row => row.revision)),
-      activeCount: held.reduce((sum, row) => sum + row.active_count, 0), leftCount: leftCount?.(stored) ?? 0 };
+      activeCount: held.reduce((sum, row) => sum + row.active_count, 0), ...(numbersOf?.(stored) ?? none) };
   });
   if (!after && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, bound: SWARM_ROLE_BOUND,
-      activeCount: swarmRulesForRole(role).length, leftCount: 0 });
+      activeCount: swarmRulesForRole(role).length, ...none });
   }
   const saved = db && !after ? passes(db, family, panelCursor([basis, "passes", ""])) : { items: [], next: null };
   const enabled = roleMemoryEnabled();
+  const counted = context && !after ? panelNumbers(context) : null;
   return { project, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}),
     scopes, scopeNext: next ? cursor.next(next) : null,
-    curation: { lastAt: db && !after ? lastPassAt(db, family) : null, passes: saved.items, next: saved.next } };
+    curation: { lastAt: db && !after ? lastPassAt(db, family) : null, passes: saved.items, next: saved.next,
+      ...(counted ? panelNextRun(context!, counted.active) : {}) },
+    ...(counted ? { numbers: counted.numbers } : {}) };
 }
 
 /** A rule that left, with the active rule of this project that stands in its place. */
@@ -460,8 +475,26 @@ function leftRule(db: Database, family: string[], details: RuleDetails, now: num
   const { row } = details;
   const other = row.against ?? row.mergedInto;
   const found = other ? storedRule(db, `r:${other}`)?.row : undefined;
-  return { ...panelRule(details, now), ...(found?.state === "active" && !found.versionOf && scopeFor(family[0]!, family, found.scope) !== null
+  return { ...panelRule(details, now), ...cameFrom(family, row), ...ruleFactsReader(db)(row), ...(found?.state === "active" && !found.versionOf && scopeFor(family[0]!, family, found.scope) !== null
     ? { counterpart: { id: found.id, rule: found.rule } } : {}) };
+}
+
+/** An earlier text of a rule with the day it came and who wrote it. A saved
+ * text carries the rule's last signature, which can be of a move, so its place
+ * says when it began: with the end of the one before it. */
+function versionReader(db: Database, owner: string, imported: number) {
+  const before = db.query<{ id: string; at: string }, [string, number]>(`SELECT m.member_id AS id, json_extract(r.value_json, '$.changedAt') AS at
+    FROM role_memory_panel_members m CROSS JOIN state_rows r WHERE m.owner_key=? AND m.position=? AND r.collection='role_memory' AND r.row_key='r:' || m.member_id`);
+  const author = wordingAuthor(db);
+  return (row: RoleMemoryRule, position: number): PanelVersion => {
+    const { revisedBy, decisionAuthor, ...view } = ruleVersionView(row);
+    if (position < imported) return { ...view, imported: { at: row.changedAt } };
+    const prior = position > imported ? before.get(owner, position - 1) : null;
+    const began = prior?.at ?? row.createdAt, signed = revisedBy?.at === began;
+    if (!prior && !signed) return { ...view, ...(decisionAuthor ? { decisionAuthor } : {}) };
+    const worded = author(row, began, prior?.id ?? "");
+    return { ...view, worded, ...(signed ? { revisedBy } : {}), ...(decisionAuthor && worded.by !== "agent" && worded.by !== "curator" ? { decisionAuthor } : {}) };
+  };
 }
 
 function readPanel(file: string, family: string[], query: PanelQuery) {
@@ -472,7 +505,19 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
     const collection = db?.query<{ revision: number; imported_at: string }, []>(
       "SELECT revision, imported_at FROM state_collections WHERE collection='role_memory'").get();
     const basis = [databaseFileIdentity(file), collection?.imported_at, family];
-    if (kind === "overview") return { ...overview(db, family, basis, input), revision: collection?.revision };
+    const scope = (raw: string) => scopeFor(family[0]!, family, raw);
+    const lineage = db && lineageReader(db), reviewed = new Map<string, string>();
+    const reviewedScope = (scope: string) => {
+      if (!reviewed.has(scope)) reviewed.set(scope, reviewedAt(db!, storedLevels(scope, family).map(key => `s:${key}`)));
+      return reviewed.get(scope)!;
+    };
+    const rule = (id: string): PanelLocatedRule | null => {
+      const found = db && storedRule(db, `r:${id}`), shown = found && !found.row.versionOf ? scope(found.row.scope) : null;
+      if (!db || !found || shown === null) return null;
+      return { scope: shown, rule: found.row.state === "active" ? { ...activeRule(db, found, now, lineage!, reviewedScope(shown)), ...cameFrom(family, found.row) } : leftRule(db, family, found, now) };
+    };
+    const context: PanelContext | null = db && { db, family, families: projectFamilies(family), now, pageBytes: PAGE_BYTES, scope, rule, pass: passReader(db, projectFamilies(family)) };
+    if (kind === "overview") return { ...overview(db, family, basis, input, context), revision: collection?.revision };
     const cursor = panelCursor([basis, kind, target], kind === "active" || kind === "versions" ? "" : input);
     if (kind === "passes") return db ? passes(db, family, cursor) : { items: [], next: null };
     if (kind === "active" && scopeKind(target) === "swarm") {
@@ -481,19 +526,26 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
     }
     if (kind === "active") return db ? activePage(db, family, target, basis, input, now) : { items: [], next: null, count: 0, revision: 0, chars: 0 };
     if (kind === "rule") {
-      const lineage = db && lineageReader(db);
       const swarm = swarmRulesEnabled() ? SWARM_ROLE_IDS.flatMap(role => swarmRules(role, now).map(rule => ({ scope: swarmScope(role), rule }))) : [];
       return { items: target.split(",").flatMap((id): PanelLocatedRule[] => {
-        const found = db && storedRule(db, `r:${id}`);
-        const scope = found && !found.row.versionOf ? scopeFor(family[0]!, family, found.row.scope) : null;
-        if (!db || !found || scope === null) return swarm.filter(entry => entry.rule.id === id);
-        return [{ scope, rule: found.row.state === "active"
-          ? activeRule(found, now, lineage!, reviewedAt(db, scopeFamily(scope, family).map(key => `s:${key}`))) : leftRule(db, family, found, now) }];
+        const found = rule(id);
+        return found ? [found] : swarm.filter(entry => entry.rule.id === id);
       }), next: null };
     }
+    if (kind === "rules") {
+      const wanted = JSON.parse(target) as RuleListQuery;
+      const level = wanted.scope === undefined ? undefined : scope(wanted.scope);
+      if (level === null) throw new RolePanelInputError("Scope is outside the project");
+      return context ? ruleListPage(context, { ...wanted, scope: level }, cursor) : { items: [], next: null };
+    }
+    if (kind === "run") {
+      const [pass, only] = target.split(" ") as [string, StoredChangeKind?];
+      return context ? runPage(context, pass, only, cursor) : { items: [], next: null, count: 0 };
+    }
     if (!db) return { items: [], next: null };
+    if (kind === "changes") return changesPage(context!, target ? target as ChangeFilter : undefined, cursor);
     if (kind === "left") {
-      const keys = historyKeys(db, LEFT, scopeFamily(target, family), cursor, RULE_LIMIT + 1);
+      const keys = historyKeys(db, LEFT, storedLevels(target, family), cursor, RULE_LIMIT + 1);
       return historyPage(keys, key => leftRule(db, family, storedRule(db, key)!, now), cursor, RULE_LIMIT, PAGE_BYTES);
     }
     const key = `r:${target}`;
@@ -501,9 +553,10 @@ function readPanel(file: string, family: string[], query: PanelQuery) {
     if (!found || found.row.versionOf) return { items: [], next: null };
     if (scopeFor(family[0]!, family, found.row.scope) === null) return { items: [], next: null };
     const versionCursor = panelCursor([basis, "versions", target, found.row_revision, found.version_count], input);
-    return membershipPage(db, [{ key, count: found.version_count }], versionCursor, key => {
+    const versionView = versionReader(db, key, found.row.importedVersions ?? 0);
+    return membershipPage(db, [{ key, count: found.version_count }], versionCursor, (key, position) => {
       const prior = storedRule(db, key)?.row;
-      return prior?.versionOf === target && (prior.rule !== found.row.rule || prior.why !== found.row.why) ? ruleVersionView(prior) : null;
+      return prior?.versionOf === target && (prior.rule !== found.row.rule || prior.why !== found.row.why) ? versionView(prior, position) : null;
     });
   };
   if (!db) return read();

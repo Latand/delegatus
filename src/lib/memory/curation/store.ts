@@ -12,7 +12,7 @@ import { canonicalScope, projectScope, roleMemoryCollection, RoleMemoryRefusal, 
 import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeProject } from "../roleScopes";
 import { scopeMembershipRows, persistedMergeEndpoint, budgetArchiveCandidates, curationReadVersion, curationScopeInputs, curationScopeInputSteps, curationRuleInputs, roleRowWithHistory, roleScopeRowKeys, curationRowRevisionSteps } from "../roleViewSource";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
-import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CuratorPassView } from "../roleTypes";
+import { ROLE_MEMORY_BOUND, ROLE_READ_WAIT_MS, type RoleMemoryScopeRow, type RoleMemoryRule, CURATION_NEW_LESSONS, type CheckSeen, type CuratorPassView } from "../roleTypes";
 
 import { selectImportBatch, importBatchScopes, type ImportBatch } from "../importCuration";
 import { roleMemoryEnabled } from "../settings";
@@ -44,6 +44,8 @@ export interface CuratorPass extends CuratorPassView {
   decisionEvidence?: DecisionEvidenceRef[];
   decisionEvidenceHasMore?: boolean;
   decisionReadIds?: string[];
+  /** Marked rules whose page this pass read, with what it was shown of the mark (checks.ts). */
+  checksRead?: Record<string, CheckSeen>;
   decisionArchiveSweep?: true;
   decisionRecoveryCopies?: string[];
   budgetSweepCandidates?: Record<string, string[]>;

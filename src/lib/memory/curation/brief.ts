@@ -2,6 +2,7 @@ import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { swarmRulesEnabled } from "../settings";
 import { roleMemoryCollection } from "../roleStore";
 import { ROLE_MEMORY_BOUND } from "../roleTypes";
+import { CHECK_STEP } from "./checks";
 
 export const IMPORT_CHECK = `0. Import. Read scope imports when the pass offers a candidate batch. Judge every occurrence of every part at the narrowest level whose readers act on it. Seat notes about running the board belong under orchestrator. Adopt with candidate, occurrences, parts [{to, rule, why}], note; drop with candidate, occurrences, an existing curator reason and note; use problem [{id: candidate, statement, evidence, note}] for a concrete defect. Defer explicitly by candidate and occurrence ids when another call or pass must finish it. Every batch occurrence needs adopt, drop, problem or defer. Read every part before dispositioning it. Order new rules using adopt:<candidate>:<index>. Equal active text at the target scope is merged into that rule. Equal text in another project's candidate keeps its own readers; never widen merely to compensate for a duplicate elsewhere. A folder without a repository is judged from its text alone. If a seat candidate passes every earlier check and only room prevents keeping it, drop as no-reader with forRoom:true; this records the budget trigger for that project.`;
 
@@ -31,5 +32,5 @@ Rules marked operatorAccepted stay active with their conditions intact. Only a m
 When the scope inventory offers budgetSweep, this is the machine's one-time recovery of earlier budget archives and archives without a reason, including other projects. Read each listed sweep scope through reviewComplete. The entries marked sweepCandidate are the recovery batch for this pass. Restore each candidate you retain or integrate. For each candidate staying archived use reviewArchive with id, reason, note and any required evidence. Never pair restore and archive for one id. Archive only active rules. Account for every candidate before ending the pass. The sweep also restores operator-accepted and operator-kept rules archived as task-specific. Use decisionRecoveryPairs to merge each listed copy with its corresponding original, preserving every condition. Report candidate, restored, integrated and remaining archive counts per scope. A failed or incomplete pass leaves the sweep pending for a later pass.
 
 Put every active rule and budget archive in this batch through all applicable checks, in order:
-${IMPORT_CHECK}\n${DECISION_CHECK}\n${checklist}\n${budget}`;
+${CHECK_STEP}\n${IMPORT_CHECK}\n${DECISION_CHECK}\n${checklist}\n${budget}`;
 }

@@ -13,10 +13,13 @@ import { rolePanelAnswer } from "./rolePanel.fixture";
 const dom = new Window({ url: "http://localhost/" });
 Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.navigator, HTMLElement: dom.HTMLElement, SVGElement: dom.SVGElement, Node: dom.Node, NodeFilter: dom.NodeFilter, CustomEvent: dom.CustomEvent });
 dom.HTMLElement.prototype.scrollIntoView = () => {};
+/* Every level is in view here. */
+class InView { constructor(private seen: (entries: { isIntersecting: boolean }[]) => void) {} observe() { queueMicrotask(() => this.seen([{ isIntersecting: true }])); } disconnect() {} }
+Object.assign(globalThis, { IntersectionObserver: InView });
 installActEnv();
 /* React decides how a field reports its changes when it loads, so it loads into the DOM above. */
 const { createRoot } = await import("react-dom/client");
-const { RulesWindow } = await import("./LearnedRules");
+const { RulesWindow } = await import("./RulesWindow");
 afterAll(() => dom.happyDOM.close());
 beforeEach(() => setLocale("en"));
 
@@ -96,7 +99,7 @@ const OPEN = '[data-profile-go="panel"]';
 test("a profile is created on this machine under the name that was typed, and its page says where it is kept", () => withWindow({
   panel: NONE, act: (action) => action.action === "create" ? local({ name: action.name, commitCount: 1, base: FIRST }) : NONE,
 }, async ({ $, press, type, posts, page, text }) => {
-  expect($("[data-profile-entry]")!.textContent).toContain(en("profilePage.entry.none"));
+  expect($("[data-profile-entry]")!.dataset.profileEntry).toBe("none");
   await press(OPEN);
   expect(page()).toBe("none");
   /* Joining and importing are named here and cannot be pressed yet. */
@@ -178,7 +181,7 @@ test("a press's answer is never overwritten by a read that was already out", () 
 });
 
 test("a reader who does not own the installation is told who does, with nothing to press", () => withWindow({ panel: { status: 403, body: { code: "owner_required" } } }, async ({ $, press, page, text }) => {
-  expect($("[data-profile-entry]")!.textContent).toContain(en("profilePage.entry.owner"));
+  expect($("[data-profile-entry]")!.dataset.profileEntry).toBe("owner");
   await press(OPEN);
   expect(page()).toBe("owner");
   expect(text()).toContain(en("profilePage.owner"));
@@ -186,6 +189,8 @@ test("a reader who does not own the installation is told who does, with nothing 
 }));
 
 test("a profile that cannot be read says so and reads again on request; a later failed poll keeps what was read", () => withWindow({ panel: { status: 503, body: { code: "profile_unavailable" } } }, async ({ $, press, poll, server, page }) => {
+  /* A profile that needs a look says so before its pages are opened. */
+  expect($("[data-profile-entry]")!.textContent).toContain(en("profilePage.entry.failed"));
   await press(OPEN);
   expect(page()).toBe("failed");
   server.panel = local();
@@ -195,7 +200,7 @@ test("a profile that cannot be read says so and reads again on request; a later 
   await poll();
   expect(page()).toBe("local");
   await press("[data-profile-back]");
-  expect($("[data-profile-entry]")!.textContent).toContain("My memory");
+  expect($("[data-profile-entry]")!.dataset.profileEntry).toBe("local");
 }));
 
 test("rules paused by the memory setting lead to that setting, and new changes can still be recorded", () => withWindow({
@@ -306,7 +311,8 @@ test("a rule is left out of the profile after one question, and comes back from 
   expect($('[data-learned-rule="r_one"]')!.textContent).toContain(en("profilePage.excluded.mark"));
   await press(toggle);
   expect(posts.at(-1)).toEqual({ action: "exclude", id: "r_one", excluded: false });
-  expect($('[data-learned-rule="r_one"] [data-rule-sync="on"]')).not.toBeNull();
+  expect($('[data-learned-rule="r_one"] [data-rule-sync="off"]')).toBeNull();
+  expect($(toggle)!.textContent).toBe(en("profilePage.stop"));
 
   await press(toggle); await press("[data-profile-confirm]");
   await press(OPEN);

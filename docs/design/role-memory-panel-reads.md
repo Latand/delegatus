@@ -1,24 +1,77 @@
 # Bounded project memory reads
 
-Every `GET /api/role-memory?project=<key>` names one bounded page with `panel`. A request without it answers HTTP 400: the answer that carried a whole project (every active and removed rule with every earlier text) is gone. All variants pass through the Viewer request perimeter and send `Cache-Control: no-store`. The curator and the MCP tools read through their own store functions and never used this route.
+Every `GET /api/role-memory?project=<key>` names one bounded page with `panel`. A search is the one read that comes as a `POST`, see "Rules by date and search". A request without it answers HTTP 400: the answer that carried a whole project (every active and removed rule with every earlier text) is gone. All variants pass through the Viewer request perimeter and send `Cache-Control: no-store`. The curator and the MCP tools read through their own store functions and never used this route.
 
 | `panel` | `target` | Response |
 | --- | --- | --- |
-| `overview` | Omit | Canonical project, one header per level (`scope`, `kind`, `roleId`, `revision`, `bound`, `activeCount`, `leftCount`) and the first page of curator receipts. `scopeNext` continues role scopes. |
+| `overview` | Omit | Canonical project, one header per level (`scope`, `kind`, `roleId`, `revision`, `bound`, `activeCount`, `leftCount`, `week`, `used`) and the first page of curator receipts. `scopeNext` continues role scopes. |
 | `active` | Scope key | `items`, `next`, membership `count` and scope `revision`, newest first. The first page also has `chars`, the size of the whole level. |
 | `left` | Scope key | Archived and merged rules by descending change time and row key. |
 | `versions` | Rule ID | Retained earlier wording that differs from the text in force, newest saved position first. |
 | `rule` | 1 to 24 rule IDs, comma-separated | Each rule found, active or removed, as `{ scope, rule }`. Unknown and foreign ids are left out. |
 | `passes` | Omit | Saved curator receipts by descending claim time and row key. Start with `curation.next` to continue the overview. |
+| `rules` | Scope key, or omit for all levels | Rules by date as `{ scope, rule }`, with search. See "Rules by date and search". |
+| `changes` | Omit | What happened to the rules, newest first. See "The feed of changes". |
+| `run` | Curator pass id | Every rule that one curator run touched, or with `only` those of one kind of change: `items`, `next`, and on the first page `count`. |
 | `schedule` | Omit | `nextAt`, the time of the next curator pass. This one follows the curator's cooperative status reader, which yields between slices. It passes over the rows once: a level is read from one snapshot, and rules written meanwhile do not restart it. |
 
 Pass a returned cursor as `cursor` with the same project, panel query and target. It can be reused on a canonical alias of that project. A null continuation ends the page sequence. A page can be empty with a continuation when a legacy membership slot lacks a readable row. The first overview also includes the project and machine scopes and, if enabled, public swarm rules, whose pages come from the release. Active counts represent stored membership slots. Earlier text and archive pages retain the existing distinction between versions and rules that left their scopes.
 
-Panel rule records contain display fields and counts of versions, merges and import occurrences. An active rule also carries `tasks`, the number of distinct tasks behind it over its merges and splits, and `awaitingCuration`. Both follow indexed lineage rows and `role_memory_panel_requests`, a projection of which lesson request left which rule. One read visits at most 1,536 lineage rows; past that the count is omitted, and the window then draws the rule without its repeat mark. A removed rule carries `counterpart`, the active rule it yielded to. Curator receipts contain saved counters, the number of skipped rules and a failure excerpt.
+Panel rule records contain display fields and counts of versions, merges and import occurrences. An active rule also carries `tasks`, the number of distinct tasks behind it over its merges and splits, and `awaitingCuration`. Both follow indexed lineage rows and `role_memory_panel_requests`, a projection of which lesson request left which rule. One read visits at most 1,536 lineage rows; past that the count is omitted, and the window then draws the rule without its repeat mark. A removed rule carries `counterpart`, the active rule it yielded to. Curator receipts contain saved counters, the number of skipped rules, a failure excerpt, and `told` for a run that the feed tells.
+
+Every rule the reads return, except those of the release's own pack, also has these fields when they say something:
+
+- `applied` and `misled`, each `{ count, at }`: how often a stage said that it used the rule or that the rule misled it, and when last. They count the same reports as `ruleUsageCounts`.
+- `mark`, `{ reasons, at, misled }`: the rule is worth a check, because it may hold private data (`private`) or because agents reported that it misled them (`misled`, with their number since the last decision). Only the curator settles a mark ([curation](role-memory-curation.md), "Rules worth a check").
+- `check`, `{ at, decision, why }`: the curator's last decision on a mark, `keep`, `reword` or `remove`, with its reason in one line.
+- `worded`, `{ at, by, roleId }`: when the present wording replaced another, and who wrote it where that is known. A move, a new order or an undo that brings no words back leaves it as it was. The row, the counts, the filter and the rule's life all use this date.
+- `removed`, `{ at, by }`, for a rule that left: `operator`, `curator`, or `server` when its level ran out of room.
+
+The first `overview` page also has `numbers`: `since` (seven days before the read), `added`, `reworded` and `removed` in that time, `removedInAll` and `marked`. Each level's header has its own `added`, `reworded` and `marked` as `week`, and `used`, a counter that goes up with every report on a rule of the level: a report changes a rule's numbers and not the level's revision. `added` follows the day a rule was created and `reworded` the day of its last wording, without the rules added that week. A number counts at most 10,000 rules; the totals are kept, not counted. Its `curation` has `running` and `nextAt`, one interval after the last run. That is the latest time: a level over its size limit, an import or a sweep can bring the run forward. `schedule` answers for those too, more slowly.
+
+## Rules by date and search
+
+`panel=rules` takes `list` (`active`, the default, or `removed`), `order` (`oldest`, `newest`, both by creation, or `left` for removed rules, latest removal first), `only` (`new`, `reworded` or `marked`, for rules in use) and `q`. A read with `q` is a `POST` with the same fields as a JSON body of strings, at most 8 KB: a URL is written into server logs, and what a person looks for stays out of them. A `GET` with `q` answers 400. The `POST` reads what a `GET` reads and needs no more rights than one. Without `order`, rules in use come oldest first and removed ones by removal. The search takes up to 200 characters. It ignores case and finds the rules that contain every word in their text, their reason or their id.
+
+A page holds at most 32 rules. One read takes no more than 1,536 narrow rows from the store, those it reads ahead in each range included, and reads texts only for a search. A search also returns `matches`, the number of rules found from the cursor on, and `complete`, which says that the read reached the last rule, so the number is whole. A narrowed list or a search over more rules than one read looks at returns a cursor, sometimes with an empty page, so read on until `next` is null. The release's own rules are not in this list.
+
+## The feed of changes
+
+`panel=changes` returns `{ items, next }`, at most 30 entries. `only` narrows it to `added`, `reworded` or `removed`; the last keeps restored rules and curator runs. An entry is one of three kinds:
+
+- `{ kind: "change", at, change }`. A change has `did` (`added`, `reworded`, `removed`, `restored`, and inside a run also `joined`, `moved`, `split`, `kept`), `by`, `scope`, `id`, the words the rule had once the change was over (`rule`, `why`) and `state`, the rule's state now. A later rewording changes neither the words nor the reason of an earlier line. Where they apply it has `roleId` and `stageId`, `before` (the earlier words), `returned` (an earlier wording came back), `reason`, `note`, `into` (`{ id, rule }`), `from` and `to`, and `parts`. A call that reworded a rule and moved it has a `note` for each of the two.
+- `{ kind: "run", at, run }`. A curator run stands once, at its latest call. It has the fields of a receipt from `passes`, `own`, and `groups`: for each `did`, a `count` and the first two changes. `kept` are marked rules whose mark the run settled without a change, and `reordered` says that it changed the order of a level; both can be undone, so a run that did only that is an entry too. `revertedAt` says that the run was undone. A run that ended well and changed nothing is only in `passes`. When another project's curator changed a shared level, `own` is false, and its counters and failure are left out.
+- `{ kind: "broken", at, pass }`. A run of this project that broke off before it changed anything, with its receipt. The feed reads these along with the changes, so a history of a thousand failed runs costs a page like any other.
+
+A lesson that repeated a rule in use is not a change. One read takes no more than 512 change rows, so a narrowed feed can return a short or empty page with a cursor. A rule or level of another project is named nowhere: a change to it is left out, and a move to it has a null `from` or `to`.
+
+## The narrow rows
+
+`src/lib/memory/ruleFactsSchema.ts` keeps eleven tables beside the canonical rows, written by triggers in the writer's own transaction and backfilled once at the fenced upgrade. No read of the window parses a scope's history.
+
+A **family** is what one project key owns at one kind of level: all its roles together, or one level of its own. A project reads two families for each of its keys and the two that every project shares. The numbers, the lists over the whole project and the feed follow those few index ranges, so their cost does not grow with the other projects in the store or with the roles of this one.
+
+| Table | One row for | Used by |
+| --- | --- | --- |
+| `role_memory_rule_facts` | A rule: level, family, whether it is in use, created, last worded and by what that wording is named, left, the last check, and the mark it carries now | Numbers, order, marks |
+| `role_memory_rule_counts` | A level and state, and the same for its family: how many rules | `leftCount`, the totals |
+| `role_memory_rule_usage` | A rule named in a stage's report | When a rule was last applied or misled, the reports of a mark |
+| `role_memory_rule_uses` | A reported rule: how often it was applied and misled, and how many reports the last check did not cover | `applied`, `misled`, marks |
+| `role_memory_rule_signals` | A level: how many reports its rules had | `used` |
+| `role_memory_rule_levels` | A level: when a curator last read it | `awaitingCuration` |
+| `role_memory_rule_entries` | A history entry that changed a rule | Fills the next four |
+| `role_memory_rule_changes` | A rule in such an entry: what happened to it, with the curator's reason | The feed, a run's rules |
+| `role_memory_rule_runs` | A curator run in a family: its latest call | The feed |
+| `role_memory_rule_run_rules` | A rule in a run, once for each kind of change: its family now, and the families whose levels told of it | A run's rules, in order |
+| `role_memory_rule_run_counts` | A run, a kind of change and those same families: how many rules | A run's counts |
+
+A report adds one to a number and a run's counts move with each change, so neither the window nor a writer goes over all reports of a shared rule or all changes of a run. The open reports are counted anew only when the check that covers the older ones is another one.
 
 The cursor for active membership or versions becomes invalid when the underlying membership revision changes. On HTTP 400 for a previously issued cursor, refresh the page sequence. Archive and curator pages use keyset ordering. Refresh from the first page to see newly written entries above a cursor.
 
-`POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading.
+`POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading. The route reads at most 8 KiB of a body, whether the length is declared or not, and answers a longer one with an empty HTTP 400.
+
+`versions` gives the earlier texts of a rule. `worded` says when a text came and who wrote it; the rule's first wording has none. The date is the end of the text before it, so a move or an undone order between two wordings changes neither date nor author. `imported` marks a text that an import brought from another install: it was never in force here and stands after the rule's own ones.
 
 SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503 with `reason`, the error's code or text.
 
@@ -29,10 +82,13 @@ A busy event loop delays a read without failing it. A read waits for its turns f
 `src/components/roleMemory/projectRules.ts` holds one reading per project for the board's menu row, the phone's project rules row and the window.
 
 - One read is in flight per project. The row and the window it opens share it.
-- The row reads the overview. The window adds the chosen level's active rules through every page, and reads removed rules, earlier texts and further curator passes when their list is opened or scrolled to its end. The next-pass time is read last and gives way to any other read.
-- A list is read again when its level's `revision` or count moved. The new pages replace the drawn ones together, so a refresh never shows half a level. A refused cursor restarts the list and says nothing.
+- The row reads the overview, and so does the window's first screen: the total, the roles, the levels with their counts, the week's numbers and the next run all come from it.
+- A level's rules (`rules` for one scope) are read when the level comes into view: one page, and every page once the level is opened whole. For most levels that page is the whole level. A longer level is drawn once what stands out in it (`only=marked` and `only=reworded` for that level, where its header counts any) is known too, so no row moves later. Narrowed to a state, only the levels whose header counts such rules are drawn, and each is read a page at a time as it is scrolled. The size of a level (`active`, first page) is asked for only when its count could fill 80 % of the limit.
+- A page over the list asks for its own reads when it opens and for nothing while it is covered: `changes` in the feed, `run` for one kind of change a page at a time, `rule` for a linked rule or a topic, `versions` for an opened rule that was reworded, `rules` over the removed ones in a search and on the page of all removed rules.
+- A list is read again when its level's `revision`, count or `used` moved, and a list of the week also when its number moved, since a rule falls out of the week without a write. The new pages replace the drawn ones together, so a refresh never shows half a level. A refused cursor restarts the list and says nothing.
+- A removal, a restored rule and a returned wording are drawn at once in every list and number that holds them. A refused press takes itself back.
 - The last reading of eight projects stays in memory. Reopening the window draws it at once and refreshes behind it.
-- A read that failed names what it was (the levels, this level, removed rules, earlier texts, the linked rule, the topic, earlier passes, the next pass) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
+- A read that failed names what it was (the rules, this level, removed rules, earlier texts, the linked rule, the topic, the feed, a run) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
 
 ## Measured on a retained history
 
@@ -50,6 +106,39 @@ One installation's role memory (32,482 rule, scope and request rows, 69,282 hist
 | `schedule` after the overview | cold 711 to 1,787 ms, warm 15 to 18 ms | cold 30.5 ms, warm 8.9 ms | under 1 KB | |
 
 The whole answer was larger than the reader's memo, so a warm read cost as much as a cold one. The bounded pages gave the same active rules, order, texts, sizes, task counts, curation marks and version counts for all 595 active rules, and the same texts, version counts and counterparts for the 1,738 removed rules compared. The saved counters of a curator pass differ from the counters summed over history in 27 of 1,113 passes; the window shows the saved ones, which are the higher.
+
+## Measured with the numbers, the list and the feed
+
+A synthetic store on the test machine: 30 levels with 1,000 rules each, 20 of them of the measured project, 600 rules in use in all, 15,000 history entries that hold their undo payloads in the level rows, 5,000 stage reports. Each figure is the median of 25 warm reads in one process, with other test work beside it. The two columns are one run of each revision.
+
+| Read | Before | With this change |
+| --- | --- | --- |
+| `overview` | 4.6 ms | 4.6 ms, with `numbers` and `nextAt` |
+| `active`, one level | 3.1 ms | 1.5 ms |
+| `left`, one level | 0.8 ms | 1.2 ms |
+| `rules`, first page over all levels | | 4.2 ms |
+| `rules`, removed ones | | 1.7 ms |
+| `rules`, a search over 1,536 removed rules | | 17.4 ms |
+| `changes` | | 2.9 ms |
+| `changes`, a narrowed read of 512 entries | | 4.9 ms |
+| `run` | | 1.3 ms |
+| One lesson written | 701 ms | 572 ms |
+
+The write is slow in both because this store keeps whole histories in the level rows; the difference is within the run's spread. The one-time backfill took 1.1 s.
+
+The overview has since changed: its numbers follow the families of the project, and each level carries its own week. Measured again beside the parent, on 90 levels with 1,000 rules each, 20 of the measured project and 2,700 rules in use in all, a fresh process per run, three runs of each in turn, 40 warm reads per run:
+
+| Read | Before | With this change |
+| --- | --- | --- |
+| `overview`, first in its process | 22.9 to 23.9 ms | 32.8 to 32.9 ms, and 110.3 ms once, right after the backfill |
+| `overview`, warm p50 | 1.40 to 1.50 ms | 0.70 to 0.77 ms |
+| `active`, one level, warm p50 | 1.17 to 1.19 ms | 0.89 to 0.91 ms |
+| `rules` over all levels, warm p50 | | 1.15 ms |
+| `rules`, removed ones, warm p50 | | 0.72 ms |
+| `rules`, marked ones, warm p50 | | 1.07 ms |
+| `changes`, warm p50 | | 0.72 ms |
+
+The one-time backfill of these 90,000 rules took 4.5 s.
 
 ## Paired synthetic measurement
 

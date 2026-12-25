@@ -13,7 +13,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -22,60 +26,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 903.921875,
-            "right": 914.15625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 356,
+            "bottom": 375
           },
           {
-            "left": 914.15625,
-            "right": 995.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 415,
+            "top": 358,
+            "bottom": 372
           },
           {
-            "left": 914.15625,
-            "right": 995.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 897.1875,
+            "top": 358,
+            "bottom": 373
           },
           {
-            "left": 995.34375,
-            "right": 1005.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 379,
+            "bottom": 398
           },
           {
-            "left": 1005.578125,
-            "right": 1068.21875,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 453.6875,
+            "top": 381,
+            "bottom": 395
           },
           {
-            "left": 995.34375,
-            "right": 1005.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 676.015625,
+            "top": 381,
+            "bottom": 396
           },
           {
-            "left": 1005.578125,
-            "right": 1068.21875,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 402,
+            "bottom": 421
+          },
+          {
+            "left": 391,
+            "right": 431.03125,
+            "top": 404,
+            "bottom": 418
+          },
+          {
+            "left": 551,
+            "right": 592.1875,
+            "top": 404,
+            "bottom": 419
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 425,
+            "bottom": 444
+          },
+          {
+            "left": 391,
+            "right": 462.375,
+            "top": 427,
+            "bottom": 441
+          },
+          {
+            "left": 551,
+            "right": 592.1875,
+            "top": 427,
+            "bottom": 442
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 448,
+            "bottom": 467
+          },
+          {
+            "left": 391,
+            "right": 431.015625,
+            "top": 450,
+            "bottom": 464
+          },
+          {
+            "left": 551,
+            "right": 656.5,
+            "top": 450,
+            "bottom": 465
           }
         ],
         "body": {
-          "left": 567,
-          "right": 1068.21875,
-          "top": 224,
-          "bottom": 259
+          "left": 381,
+          "right": 1251,
+          "top": 299,
+          "bottom": 529
         },
-        "removeLeft": 1239
+        "remove": {
+          "left": 391,
+          "right": 510.375,
+          "top": 479,
+          "bottom": 515
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 741.796875,
-        "restoreLeft": 1219.546875
+        "textRight": 1251,
+        "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 588,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -95,7 +158,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -104,60 +171,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 903.921875,
-            "right": 914.15625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 356,
+            "bottom": 375
           },
           {
-            "left": 914.15625,
-            "right": 995.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 415,
+            "top": 358,
+            "bottom": 372
           },
           {
-            "left": 914.15625,
-            "right": 995.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 897.1875,
+            "top": 358,
+            "bottom": 373
           },
           {
-            "left": 995.34375,
-            "right": 1005.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 379,
+            "bottom": 398
           },
           {
-            "left": 1005.578125,
-            "right": 1068.21875,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 453.6875,
+            "top": 381,
+            "bottom": 395
           },
           {
-            "left": 995.34375,
-            "right": 1005.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 676.015625,
+            "top": 381,
+            "bottom": 396
           },
           {
-            "left": 1005.578125,
-            "right": 1068.21875,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 402,
+            "bottom": 421
+          },
+          {
+            "left": 391,
+            "right": 431.03125,
+            "top": 404,
+            "bottom": 418
+          },
+          {
+            "left": 551,
+            "right": 592.1875,
+            "top": 404,
+            "bottom": 419
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 425,
+            "bottom": 444
+          },
+          {
+            "left": 391,
+            "right": 462.375,
+            "top": 427,
+            "bottom": 441
+          },
+          {
+            "left": 551,
+            "right": 592.1875,
+            "top": 427,
+            "bottom": 442
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 448,
+            "bottom": 467
+          },
+          {
+            "left": 391,
+            "right": 431.015625,
+            "top": 450,
+            "bottom": 464
+          },
+          {
+            "left": 551,
+            "right": 656.5,
+            "top": 450,
+            "bottom": 465
           }
         ],
         "body": {
-          "left": 567,
-          "right": 1068.21875,
-          "top": 224,
-          "bottom": 259
+          "left": 381,
+          "right": 1251,
+          "top": 299,
+          "bottom": 529
         },
-        "removeLeft": 1239
+        "remove": {
+          "left": 391,
+          "right": 510.375,
+          "top": 479,
+          "bottom": 515
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 741.796875,
-        "restoreLeft": 1219.546875
+        "textRight": 1251,
+        "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 588,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -177,7 +303,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -186,72 +316,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 767.921875,
-            "right": 778.15625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 405,
+            "bottom": 424
           },
           {
-            "left": 778.15625,
-            "right": 859.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 279,
+            "top": 407,
+            "bottom": 421
           },
           {
-            "left": 778.15625,
-            "right": 859.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 761.1875,
+            "top": 407,
+            "bottom": 422
           },
           {
-            "left": 859.34375,
-            "right": 869.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 428,
+            "bottom": 447
           },
           {
-            "left": 869.578125,
-            "right": 902.171875,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 317.6875,
+            "top": 430,
+            "bottom": 444
           },
           {
-            "left": 431,
-            "right": 457.84375,
-            "top": 261,
-            "bottom": 273
+            "left": 415,
+            "right": 540.015625,
+            "top": 430,
+            "bottom": 445
           },
           {
-            "left": 859.34375,
-            "right": 869.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 451,
+            "bottom": 470
           },
           {
-            "left": 869.578125,
-            "right": 902.171875,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 295.03125,
+            "top": 453,
+            "bottom": 467
           },
           {
-            "left": 431,
-            "right": 457.84375,
-            "top": 261,
-            "bottom": 273
+            "left": 415,
+            "right": 456.1875,
+            "top": 453,
+            "bottom": 468
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 474,
+            "bottom": 493
+          },
+          {
+            "left": 255,
+            "right": 326.375,
+            "top": 476,
+            "bottom": 490
+          },
+          {
+            "left": 415,
+            "right": 456.1875,
+            "top": 476,
+            "bottom": 491
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 497,
+            "bottom": 516
+          },
+          {
+            "left": 255,
+            "right": 295.015625,
+            "top": 499,
+            "bottom": 513
+          },
+          {
+            "left": 415,
+            "right": 520.5,
+            "top": 499,
+            "bottom": 514
           }
         ],
         "body": {
-          "left": 431,
-          "right": 927,
-          "top": 224,
-          "bottom": 275
+          "left": 245,
+          "right": 947,
+          "top": 339,
+          "bottom": 578
         },
-        "removeLeft": 935
+        "remove": {
+          "left": 255,
+          "right": 374.375,
+          "top": 528,
+          "bottom": 564
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 605.796875,
-        "restoreLeft": 915.546875
+        "textRight": 947,
+        "right": 975
+      },
+      "notice": {
+        "lines": 1,
+        "width": 420,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -271,7 +448,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -280,72 +461,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 767.921875,
-            "right": 778.15625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 405,
+            "bottom": 424
           },
           {
-            "left": 778.15625,
-            "right": 859.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 279,
+            "top": 407,
+            "bottom": 421
           },
           {
-            "left": 778.15625,
-            "right": 859.34375,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 761.1875,
+            "top": 407,
+            "bottom": 422
           },
           {
-            "left": 859.34375,
-            "right": 869.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 428,
+            "bottom": 447
           },
           {
-            "left": 869.578125,
-            "right": 902.171875,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 317.6875,
+            "top": 430,
+            "bottom": 444
           },
           {
-            "left": 431,
-            "right": 457.84375,
-            "top": 261,
-            "bottom": 273
+            "left": 415,
+            "right": 540.015625,
+            "top": 430,
+            "bottom": 445
           },
           {
-            "left": 859.34375,
-            "right": 869.578125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 451,
+            "bottom": 470
           },
           {
-            "left": 869.578125,
-            "right": 902.171875,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 295.03125,
+            "top": 453,
+            "bottom": 467
           },
           {
-            "left": 431,
-            "right": 457.84375,
-            "top": 261,
-            "bottom": 273
+            "left": 415,
+            "right": 456.1875,
+            "top": 453,
+            "bottom": 468
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 474,
+            "bottom": 493
+          },
+          {
+            "left": 255,
+            "right": 326.375,
+            "top": 476,
+            "bottom": 490
+          },
+          {
+            "left": 415,
+            "right": 456.1875,
+            "top": 476,
+            "bottom": 491
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 497,
+            "bottom": 516
+          },
+          {
+            "left": 255,
+            "right": 295.015625,
+            "top": 499,
+            "bottom": 513
+          },
+          {
+            "left": 415,
+            "right": 520.5,
+            "top": 499,
+            "bottom": 514
           }
         ],
         "body": {
-          "left": 431,
-          "right": 927,
-          "top": 224,
-          "bottom": 275
+          "left": 245,
+          "right": 947,
+          "top": 339,
+          "bottom": 578
         },
-        "removeLeft": 935
+        "remove": {
+          "left": 255,
+          "right": 374.375,
+          "top": 528,
+          "bottom": 564
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 605.796875,
-        "restoreLeft": 915.546875
+        "textRight": 947,
+        "right": 975
+      },
+      "notice": {
+        "lines": 1,
+        "width": 420,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -365,7 +593,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -374,60 +602,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 366.921875,
-            "right": 373.953125,
-            "top": 282.5,
-            "bottom": 294.5
+            "left": 16,
+            "right": 424,
+            "top": 357,
+            "bottom": 395
           },
           {
-            "left": 30,
-            "right": 111.1875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 40,
+            "top": 359,
+            "bottom": 373
           },
           {
-            "left": 30,
-            "right": 111.1875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 420.421875,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 111.1875,
-            "right": 121.421875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 202.15625,
+            "top": 378,
+            "bottom": 393
           },
           {
-            "left": 121.421875,
-            "right": 184.0625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 424,
+            "top": 399,
+            "bottom": 418
           },
           {
-            "left": 111.1875,
-            "right": 121.421875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 78.6875,
+            "top": 401,
+            "bottom": 415
           },
           {
-            "left": 121.421875,
-            "right": 184.0625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 265.015625,
+            "top": 401,
+            "bottom": 416
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 422,
+            "bottom": 441
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 424,
+            "bottom": 438
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 424,
+            "bottom": 439
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 445,
+            "bottom": 464
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 447,
+            "bottom": 461
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 447,
+            "bottom": 462
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 468,
+            "bottom": 487
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 470,
+            "bottom": 484
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 470,
+            "bottom": 485
           }
         ],
         "body": {
-          "left": 30,
-          "right": 380,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 432,
+          "top": 275,
+          "bottom": 555
         },
-        "removeLeft": 388
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 499,
+          "bottom": 543
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 376.546875
+        "textRight": 424,
+        "right": 440
+      },
+      "notice": {
+        "lines": 2,
+        "width": 255,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -447,7 +740,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -456,60 +749,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 366.921875,
-            "right": 373.953125,
-            "top": 282.5,
-            "bottom": 294.5
+            "left": 16,
+            "right": 424,
+            "top": 357,
+            "bottom": 395
           },
           {
-            "left": 30,
-            "right": 111.1875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 40,
+            "top": 359,
+            "bottom": 373
           },
           {
-            "left": 30,
-            "right": 111.1875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 420.421875,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 111.1875,
-            "right": 121.421875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 202.15625,
+            "top": 378,
+            "bottom": 393
           },
           {
-            "left": 121.421875,
-            "right": 184.0625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 424,
+            "top": 399,
+            "bottom": 418
           },
           {
-            "left": 111.1875,
-            "right": 121.421875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 78.6875,
+            "top": 401,
+            "bottom": 415
           },
           {
-            "left": 121.421875,
-            "right": 184.0625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 265.015625,
+            "top": 401,
+            "bottom": 416
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 422,
+            "bottom": 441
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 424,
+            "bottom": 438
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 424,
+            "bottom": 439
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 445,
+            "bottom": 464
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 447,
+            "bottom": 461
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 447,
+            "bottom": 462
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 468,
+            "bottom": 487
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 470,
+            "bottom": 484
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 470,
+            "bottom": 485
           }
         ],
         "body": {
-          "left": 30,
-          "right": 380,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 432,
+          "top": 275,
+          "bottom": 555
         },
-        "removeLeft": 388
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 499,
+          "bottom": 543
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 376.546875
+        "textRight": 424,
+        "right": 440
+      },
+      "notice": {
+        "lines": 2,
+        "width": 255,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -529,7 +887,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -538,60 +896,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 65.8125,
-            "right": 76.046875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 338,
+            "bottom": 376
           },
           {
-            "left": 76.046875,
-            "right": 157.234375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 40,
+            "top": 340,
+            "bottom": 354
           },
           {
-            "left": 76.046875,
-            "right": 157.234375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 351.03125,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 157.234375,
-            "right": 167.46875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 271.5625,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 167.46875,
-            "right": 230.109375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 380,
+            "bottom": 399
           },
           {
-            "left": 157.234375,
-            "right": 167.46875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 78.6875,
+            "top": 382,
+            "bottom": 396
           },
           {
-            "left": 167.46875,
-            "right": 230.109375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 265.015625,
+            "top": 382,
+            "bottom": 397
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 403,
+            "bottom": 422
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 405,
+            "bottom": 419
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 405,
+            "bottom": 420
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 426,
+            "bottom": 445
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 428,
+            "bottom": 442
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 428,
+            "bottom": 443
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 449,
+            "bottom": 468
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 451,
+            "bottom": 465
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 451,
+            "bottom": 466
           }
         ],
         "body": {
-          "left": 30,
-          "right": 330,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 382,
+          "top": 256,
+          "bottom": 536
         },
-        "removeLeft": 338
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 480,
+          "bottom": 524
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 326.546875
+        "textRight": 374,
+        "right": 390
+      },
+      "notice": {
+        "lines": 2,
+        "width": 205,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -611,7 +1034,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -620,60 +1043,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 65.8125,
-            "right": 76.046875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 338,
+            "bottom": 376
           },
           {
-            "left": 76.046875,
-            "right": 157.234375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 40,
+            "top": 340,
+            "bottom": 354
           },
           {
-            "left": 76.046875,
-            "right": 157.234375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 351.03125,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 157.234375,
-            "right": 167.46875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 271.5625,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 167.46875,
-            "right": 230.109375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 380,
+            "bottom": 399
           },
           {
-            "left": 157.234375,
-            "right": 167.46875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 78.6875,
+            "top": 382,
+            "bottom": 396
           },
           {
-            "left": 167.46875,
-            "right": 230.109375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 265.015625,
+            "top": 382,
+            "bottom": 397
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 403,
+            "bottom": 422
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 405,
+            "bottom": 419
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 405,
+            "bottom": 420
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 426,
+            "bottom": 445
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 428,
+            "bottom": 442
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 428,
+            "bottom": 443
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 449,
+            "bottom": 468
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 451,
+            "bottom": 465
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 451,
+            "bottom": 466
           }
         ],
         "body": {
-          "left": 30,
-          "right": 330,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 382,
+          "top": 256,
+          "bottom": 536
         },
-        "removeLeft": 338
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 480,
+          "bottom": 524
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 326.546875
+        "textRight": 374,
+        "right": 390
+      },
+      "notice": {
+        "lines": 2,
+        "width": 205,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -693,7 +1181,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -702,60 +1190,131 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 146.375,
-            "right": 156.609375,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 304,
+            "top": 300,
+            "bottom": 357
           },
           {
-            "left": 156.609375,
-            "right": 237.796875,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 40,
+            "top": 302,
+            "bottom": 316
           },
           {
-            "left": 156.609375,
-            "right": 237.796875,
-            "top": 313,
-            "bottom": 325
+            "left": 140,
+            "right": 288.890625,
+            "top": 302,
+            "bottom": 317
           },
           {
-            "left": 237.796875,
-            "right": 244.828125,
-            "top": 313,
-            "bottom": 325
+            "left": 140,
+            "right": 289.609375,
+            "top": 321,
+            "bottom": 336
           },
           {
-            "left": 30,
-            "right": 92.640625,
-            "top": 329,
-            "bottom": 341
+            "left": 140,
+            "right": 180.484375,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 237.796875,
-            "right": 244.828125,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 304,
+            "top": 361,
+            "bottom": 380
           },
           {
-            "left": 30,
-            "right": 92.640625,
-            "top": 329,
-            "bottom": 341
+            "left": 16,
+            "right": 78.6875,
+            "top": 363,
+            "bottom": 377
+          },
+          {
+            "left": 140,
+            "right": 265.015625,
+            "top": 363,
+            "bottom": 378
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 384,
+            "bottom": 403
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 386,
+            "bottom": 400
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 386,
+            "bottom": 401
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 407,
+            "bottom": 426
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 409,
+            "bottom": 423
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 409,
+            "bottom": 424
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 430,
+            "bottom": 449
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 432,
+            "bottom": 446
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 432,
+            "bottom": 447
           }
         ],
         "body": {
-          "left": 30,
-          "right": 260,
-          "top": 259,
-          "bottom": 343
+          "left": 8,
+          "right": 312,
+          "top": 218,
+          "bottom": 517
         },
-        "removeLeft": 268
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 461,
+          "bottom": 505
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 256.546875
+        "textRight": 304,
+        "right": 320
+      },
+      "notice": {
+        "lines": 3,
+        "width": 135,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -775,7 +1334,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -784,60 +1343,131 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 146.375,
-            "right": 156.609375,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 304,
+            "top": 300,
+            "bottom": 357
           },
           {
-            "left": 156.609375,
-            "right": 237.796875,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 40,
+            "top": 302,
+            "bottom": 316
           },
           {
-            "left": 156.609375,
-            "right": 237.796875,
-            "top": 313,
-            "bottom": 325
+            "left": 140,
+            "right": 288.890625,
+            "top": 302,
+            "bottom": 317
           },
           {
-            "left": 237.796875,
-            "right": 244.828125,
-            "top": 313,
-            "bottom": 325
+            "left": 140,
+            "right": 289.609375,
+            "top": 321,
+            "bottom": 336
           },
           {
-            "left": 30,
-            "right": 92.640625,
-            "top": 329,
-            "bottom": 341
+            "left": 140,
+            "right": 180.484375,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 237.796875,
-            "right": 244.828125,
-            "top": 313,
-            "bottom": 325
+            "left": 16,
+            "right": 304,
+            "top": 361,
+            "bottom": 380
           },
           {
-            "left": 30,
-            "right": 92.640625,
-            "top": 329,
-            "bottom": 341
+            "left": 16,
+            "right": 78.6875,
+            "top": 363,
+            "bottom": 377
+          },
+          {
+            "left": 140,
+            "right": 265.015625,
+            "top": 363,
+            "bottom": 378
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 384,
+            "bottom": 403
+          },
+          {
+            "left": 16,
+            "right": 56.03125,
+            "top": 386,
+            "bottom": 400
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 386,
+            "bottom": 401
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 407,
+            "bottom": 426
+          },
+          {
+            "left": 16,
+            "right": 87.375,
+            "top": 409,
+            "bottom": 423
+          },
+          {
+            "left": 140,
+            "right": 181.1875,
+            "top": 409,
+            "bottom": 424
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 430,
+            "bottom": 449
+          },
+          {
+            "left": 16,
+            "right": 56.015625,
+            "top": 432,
+            "bottom": 446
+          },
+          {
+            "left": 140,
+            "right": 245.5,
+            "top": 432,
+            "bottom": 447
           }
         ],
         "body": {
-          "left": 30,
-          "right": 260,
-          "top": 259,
-          "bottom": 343
+          "left": 8,
+          "right": 312,
+          "top": 218,
+          "bottom": 517
         },
-        "removeLeft": 268
+        "remove": {
+          "left": 16,
+          "right": 143.15625,
+          "top": 461,
+          "bottom": 505
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 204.796875,
-        "restoreLeft": 256.546875
+        "textRight": 304,
+        "right": 320
+      },
+      "notice": {
+        "lines": 3,
+        "width": 135,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -857,7 +1487,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -866,60 +1500,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 909.84375,
-            "right": 920.078125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 356,
+            "bottom": 375
           },
           {
-            "left": 920.078125,
-            "right": 1002.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 420.0625,
+            "top": 358,
+            "bottom": 372
           },
           {
-            "left": 920.078125,
-            "right": 1002.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 897.1875,
+            "top": 358,
+            "bottom": 373
           },
           {
-            "left": 1002.390625,
-            "right": 1012.625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 379,
+            "bottom": 398
           },
           {
-            "left": 1012.625,
-            "right": 1061.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 426.25,
+            "top": 381,
+            "bottom": 395
           },
           {
-            "left": 1002.390625,
-            "right": 1012.625,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 657.046875,
+            "top": 381,
+            "bottom": 396
           },
           {
-            "left": 1012.625,
-            "right": 1061.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 402,
+            "bottom": 421
+          },
+          {
+            "left": 391,
+            "right": 461.984375,
+            "top": 404,
+            "bottom": 418
+          },
+          {
+            "left": 551,
+            "right": 584.109375,
+            "top": 404,
+            "bottom": 419
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 425,
+            "bottom": 444
+          },
+          {
+            "left": 391,
+            "right": 425.296875,
+            "top": 427,
+            "bottom": 441
+          },
+          {
+            "left": 551,
+            "right": 599.234375,
+            "top": 427,
+            "bottom": 442
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 448,
+            "bottom": 467
+          },
+          {
+            "left": 391,
+            "right": 435.65625,
+            "top": 450,
+            "bottom": 464
+          },
+          {
+            "left": 551,
+            "right": 626.03125,
+            "top": 450,
+            "bottom": 465
           }
         ],
         "body": {
-          "left": 567,
-          "right": 1061.203125,
-          "top": 224,
-          "bottom": 259
+          "left": 381,
+          "right": 1251,
+          "top": 299,
+          "bottom": 529
         },
-        "removeLeft": 1239
+        "remove": {
+          "left": 391,
+          "right": 529.140625,
+          "top": 479,
+          "bottom": 515
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 738.53125,
-        "restoreLeft": 1195.875
+        "textRight": 1251,
+        "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 540,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -939,7 +1632,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -948,60 +1645,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 909.84375,
-            "right": 920.078125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 356,
+            "bottom": 375
           },
           {
-            "left": 920.078125,
-            "right": 1002.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 420.0625,
+            "top": 358,
+            "bottom": 372
           },
           {
-            "left": 920.078125,
-            "right": 1002.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 897.1875,
+            "top": 358,
+            "bottom": 373
           },
           {
-            "left": 1002.390625,
-            "right": 1012.625,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 379,
+            "bottom": 398
           },
           {
-            "left": 1012.625,
-            "right": 1061.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 426.25,
+            "top": 381,
+            "bottom": 395
           },
           {
-            "left": 1002.390625,
-            "right": 1012.625,
-            "top": 245,
-            "bottom": 257
+            "left": 551,
+            "right": 657.046875,
+            "top": 381,
+            "bottom": 396
           },
           {
-            "left": 1012.625,
-            "right": 1061.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 391,
+            "right": 1051,
+            "top": 402,
+            "bottom": 421
+          },
+          {
+            "left": 391,
+            "right": 461.984375,
+            "top": 404,
+            "bottom": 418
+          },
+          {
+            "left": 551,
+            "right": 584.109375,
+            "top": 404,
+            "bottom": 419
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 425,
+            "bottom": 444
+          },
+          {
+            "left": 391,
+            "right": 425.296875,
+            "top": 427,
+            "bottom": 441
+          },
+          {
+            "left": 551,
+            "right": 599.234375,
+            "top": 427,
+            "bottom": 442
+          },
+          {
+            "left": 391,
+            "right": 1051,
+            "top": 448,
+            "bottom": 467
+          },
+          {
+            "left": 391,
+            "right": 435.65625,
+            "top": 450,
+            "bottom": 464
+          },
+          {
+            "left": 551,
+            "right": 626.03125,
+            "top": 450,
+            "bottom": 465
           }
         ],
         "body": {
-          "left": 567,
-          "right": 1061.203125,
-          "top": 224,
-          "bottom": 259
+          "left": 381,
+          "right": 1251,
+          "top": 299,
+          "bottom": 529
         },
-        "removeLeft": 1239
+        "remove": {
+          "left": 391,
+          "right": 529.140625,
+          "top": 479,
+          "bottom": 515
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 738.53125,
-        "restoreLeft": 1195.875
+        "textRight": 1251,
+        "right": 1279
+      },
+      "notice": {
+        "lines": 1,
+        "width": 540,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1021,7 +1777,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -1030,60 +1790,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 773.84375,
-            "right": 784.078125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 405,
+            "bottom": 424
           },
           {
-            "left": 784.078125,
-            "right": 866.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 284.0625,
+            "top": 407,
+            "bottom": 421
           },
           {
-            "left": 784.078125,
-            "right": 866.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 761.1875,
+            "top": 407,
+            "bottom": 422
           },
           {
-            "left": 866.390625,
-            "right": 876.625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 428,
+            "bottom": 447
           },
           {
-            "left": 876.625,
-            "right": 925.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 290.25,
+            "top": 430,
+            "bottom": 444
           },
           {
-            "left": 866.390625,
-            "right": 876.625,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 521.046875,
+            "top": 430,
+            "bottom": 445
           },
           {
-            "left": 876.625,
-            "right": 925.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 451,
+            "bottom": 470
+          },
+          {
+            "left": 255,
+            "right": 325.984375,
+            "top": 453,
+            "bottom": 467
+          },
+          {
+            "left": 415,
+            "right": 448.109375,
+            "top": 453,
+            "bottom": 468
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 474,
+            "bottom": 493
+          },
+          {
+            "left": 255,
+            "right": 289.296875,
+            "top": 476,
+            "bottom": 490
+          },
+          {
+            "left": 415,
+            "right": 463.234375,
+            "top": 476,
+            "bottom": 491
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 497,
+            "bottom": 516
+          },
+          {
+            "left": 255,
+            "right": 299.65625,
+            "top": 499,
+            "bottom": 513
+          },
+          {
+            "left": 415,
+            "right": 490.03125,
+            "top": 499,
+            "bottom": 514
           }
         ],
         "body": {
-          "left": 431,
-          "right": 925.203125,
-          "top": 224,
-          "bottom": 259
+          "left": 245,
+          "right": 947,
+          "top": 339,
+          "bottom": 578
         },
-        "removeLeft": 935
+        "remove": {
+          "left": 255,
+          "right": 393.140625,
+          "top": 528,
+          "bottom": 564
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 602.53125,
-        "restoreLeft": 891.875
+        "textRight": 947,
+        "right": 975
+      },
+      "notice": {
+        "lines": 2,
+        "width": 372,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1103,7 +1922,11 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
+            "overflow": 0
+          },
+          {
+            "kind": "curator",
             "overflow": 0
           }
         ]
@@ -1112,60 +1935,119 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 773.84375,
-            "right": 784.078125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 405,
+            "bottom": 424
           },
           {
-            "left": 784.078125,
-            "right": 866.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 284.0625,
+            "top": 407,
+            "bottom": 421
           },
           {
-            "left": 784.078125,
-            "right": 866.390625,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 761.1875,
+            "top": 407,
+            "bottom": 422
           },
           {
-            "left": 866.390625,
-            "right": 876.625,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 428,
+            "bottom": 447
           },
           {
-            "left": 876.625,
-            "right": 925.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 290.25,
+            "top": 430,
+            "bottom": 444
           },
           {
-            "left": 866.390625,
-            "right": 876.625,
-            "top": 245,
-            "bottom": 257
+            "left": 415,
+            "right": 521.046875,
+            "top": 430,
+            "bottom": 445
           },
           {
-            "left": 876.625,
-            "right": 925.203125,
-            "top": 245,
-            "bottom": 257
+            "left": 255,
+            "right": 915,
+            "top": 451,
+            "bottom": 470
+          },
+          {
+            "left": 255,
+            "right": 325.984375,
+            "top": 453,
+            "bottom": 467
+          },
+          {
+            "left": 415,
+            "right": 448.109375,
+            "top": 453,
+            "bottom": 468
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 474,
+            "bottom": 493
+          },
+          {
+            "left": 255,
+            "right": 289.296875,
+            "top": 476,
+            "bottom": 490
+          },
+          {
+            "left": 415,
+            "right": 463.234375,
+            "top": 476,
+            "bottom": 491
+          },
+          {
+            "left": 255,
+            "right": 915,
+            "top": 497,
+            "bottom": 516
+          },
+          {
+            "left": 255,
+            "right": 299.65625,
+            "top": 499,
+            "bottom": 513
+          },
+          {
+            "left": 415,
+            "right": 490.03125,
+            "top": 499,
+            "bottom": 514
           }
         ],
         "body": {
-          "left": 431,
-          "right": 925.203125,
-          "top": 224,
-          "bottom": 259
+          "left": 245,
+          "right": 947,
+          "top": 339,
+          "bottom": 578
         },
-        "removeLeft": 935
+        "remove": {
+          "left": 255,
+          "right": 393.140625,
+          "top": 528,
+          "bottom": 564
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 602.53125,
-        "restoreLeft": 891.875
+        "textRight": 947,
+        "right": 975
+      },
+      "notice": {
+        "lines": 2,
+        "width": 372,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1185,7 +2067,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1194,60 +2076,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 372.84375,
-            "right": 379.875,
-            "top": 282.5,
-            "bottom": 294.5
+            "left": 16,
+            "right": 424,
+            "top": 357,
+            "bottom": 395
           },
           {
-            "left": 30,
-            "right": 112.3125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 359,
+            "bottom": 373
           },
           {
-            "left": 30,
-            "right": 112.3125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 420.421875,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 112.3125,
-            "right": 122.546875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 202.15625,
+            "top": 378,
+            "bottom": 393
           },
           {
-            "left": 122.546875,
-            "right": 171.125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 424,
+            "top": 399,
+            "bottom": 418
           },
           {
-            "left": 112.3125,
-            "right": 122.546875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 51.25,
+            "top": 401,
+            "bottom": 415
           },
           {
-            "left": 122.546875,
-            "right": 171.125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 401,
+            "bottom": 416
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 422,
+            "bottom": 441
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 424,
+            "bottom": 438
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 424,
+            "bottom": 439
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 445,
+            "bottom": 464
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 447,
+            "bottom": 461
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 447,
+            "bottom": 462
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 468,
+            "bottom": 487
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 470,
+            "bottom": 484
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 470,
+            "bottom": 485
           }
         ],
         "body": {
-          "left": 30,
-          "right": 380,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 432,
+          "top": 275,
+          "bottom": 555
         },
-        "removeLeft": 388
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 499,
+          "bottom": 543
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 352.875
+        "textRight": 424,
+        "right": 440
+      },
+      "notice": {
+        "lines": 3,
+        "width": 202,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1267,7 +2214,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1276,60 +2223,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 372.84375,
-            "right": 379.875,
-            "top": 282.5,
-            "bottom": 294.5
+            "left": 16,
+            "right": 424,
+            "top": 357,
+            "bottom": 395
           },
           {
-            "left": 30,
-            "right": 112.3125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 359,
+            "bottom": 373
           },
           {
-            "left": 30,
-            "right": 112.3125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 420.421875,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 112.3125,
-            "right": 122.546875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 202.15625,
+            "top": 378,
+            "bottom": 393
           },
           {
-            "left": 122.546875,
-            "right": 171.125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 424,
+            "top": 399,
+            "bottom": 418
           },
           {
-            "left": 112.3125,
-            "right": 122.546875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 51.25,
+            "top": 401,
+            "bottom": 415
           },
           {
-            "left": 122.546875,
-            "right": 171.125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 401,
+            "bottom": 416
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 422,
+            "bottom": 441
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 424,
+            "bottom": 438
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 424,
+            "bottom": 439
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 445,
+            "bottom": 464
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 447,
+            "bottom": 461
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 447,
+            "bottom": 462
+          },
+          {
+            "left": 16,
+            "right": 424,
+            "top": 468,
+            "bottom": 487
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 470,
+            "bottom": 484
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 470,
+            "bottom": 485
           }
         ],
         "body": {
-          "left": 30,
-          "right": 380,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 432,
+          "top": 275,
+          "bottom": 555
         },
-        "removeLeft": 388
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 499,
+          "bottom": 543
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 352.875
+        "textRight": 424,
+        "right": 440
+      },
+      "notice": {
+        "lines": 3,
+        "width": 202,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1349,7 +2361,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1358,60 +2370,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 84.984375,
-            "right": 95.21875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 338,
+            "bottom": 376
           },
           {
-            "left": 95.21875,
-            "right": 177.53125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 340,
+            "bottom": 354
           },
           {
-            "left": 95.21875,
-            "right": 177.53125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 351.03125,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 177.53125,
-            "right": 187.765625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 271.5625,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 187.765625,
-            "right": 236.34375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 380,
+            "bottom": 399
           },
           {
-            "left": 177.53125,
-            "right": 187.765625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 51.25,
+            "top": 382,
+            "bottom": 396
           },
           {
-            "left": 187.765625,
-            "right": 236.34375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 382,
+            "bottom": 397
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 403,
+            "bottom": 422
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 405,
+            "bottom": 419
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 405,
+            "bottom": 420
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 426,
+            "bottom": 445
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 428,
+            "bottom": 442
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 428,
+            "bottom": 443
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 449,
+            "bottom": 468
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 451,
+            "bottom": 465
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 451,
+            "bottom": 466
           }
         ],
         "body": {
-          "left": 30,
-          "right": 330,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 382,
+          "top": 256,
+          "bottom": 536
         },
-        "removeLeft": 338
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 480,
+          "bottom": 524
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 302.875
+        "textRight": 374,
+        "right": 390
+      },
+      "notice": {
+        "lines": 4,
+        "width": 152,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1431,7 +2508,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1440,60 +2517,125 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 84.984375,
-            "right": 95.21875,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 338,
+            "bottom": 376
           },
           {
-            "left": 95.21875,
-            "right": 177.53125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 340,
+            "bottom": 354
           },
           {
-            "left": 95.21875,
-            "right": 177.53125,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 351.03125,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 177.53125,
-            "right": 187.765625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 271.5625,
+            "top": 359,
+            "bottom": 374
           },
           {
-            "left": 187.765625,
-            "right": 236.34375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 374,
+            "top": 380,
+            "bottom": 399
           },
           {
-            "left": 177.53125,
-            "right": 187.765625,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 16,
+            "right": 51.25,
+            "top": 382,
+            "bottom": 396
           },
           {
-            "left": 187.765625,
-            "right": 236.34375,
-            "top": 298.5,
-            "bottom": 310.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 382,
+            "bottom": 397
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 403,
+            "bottom": 422
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 405,
+            "bottom": 419
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 405,
+            "bottom": 420
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 426,
+            "bottom": 445
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 428,
+            "bottom": 442
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 428,
+            "bottom": 443
+          },
+          {
+            "left": 16,
+            "right": 374,
+            "top": 449,
+            "bottom": 468
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 451,
+            "bottom": 465
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 451,
+            "bottom": 466
           }
         ],
         "body": {
-          "left": 30,
-          "right": 330,
-          "top": 244.5,
-          "bottom": 312.5
+          "left": 8,
+          "right": 382,
+          "top": 256,
+          "bottom": 536
         },
-        "removeLeft": 338
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 480,
+          "bottom": 524
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 302.875
+        "textRight": 374,
+        "right": 390
+      },
+      "notice": {
+        "lines": 4,
+        "width": 152,
+        "under": false,
+        "whole": false
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1513,7 +2655,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1522,72 +2664,131 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 146.375,
-            "right": 156.609375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 304,
+            "top": 300,
+            "bottom": 357
           },
           {
-            "left": 156.609375,
-            "right": 238.921875,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 302,
+            "bottom": 316
           },
           {
-            "left": 156.609375,
-            "right": 238.921875,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 288.890625,
+            "top": 302,
+            "bottom": 317
           },
           {
-            "left": 238.921875,
-            "right": 249.15625,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 289.609375,
+            "top": 321,
+            "bottom": 336
           },
           {
-            "left": 249.15625,
-            "right": 254.4375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 180.484375,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 30,
-            "right": 70.109375,
-            "top": 339.5,
-            "bottom": 351.5
+            "left": 16,
+            "right": 304,
+            "top": 361,
+            "bottom": 380
           },
           {
-            "left": 238.921875,
-            "right": 249.15625,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 51.25,
+            "top": 363,
+            "bottom": 377
           },
           {
-            "left": 249.15625,
-            "right": 254.4375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 363,
+            "bottom": 378
           },
           {
-            "left": 30,
-            "right": 70.109375,
-            "top": 339.5,
-            "bottom": 351.5
+            "left": 16,
+            "right": 304,
+            "top": 384,
+            "bottom": 403
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 386,
+            "bottom": 400
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 386,
+            "bottom": 401
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 407,
+            "bottom": 426
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 409,
+            "bottom": 423
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 409,
+            "bottom": 424
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 430,
+            "bottom": 449
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 432,
+            "bottom": 446
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 432,
+            "bottom": 447
           }
         ],
         "body": {
-          "left": 30,
-          "right": 260,
-          "top": 269.5,
-          "bottom": 353.5
+          "left": 8,
+          "right": 312,
+          "top": 218,
+          "bottom": 517
         },
-        "removeLeft": 268
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 461,
+          "bottom": 505
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 232.875
+        "textRight": 304,
+        "right": 320
+      },
+      "notice": {
+        "lines": 2,
+        "width": 268,
+        "under": true,
+        "whole": true
       },
       "cards": [],
       "recurringTasks": 3,
@@ -1607,7 +2808,7 @@
         "overflow": 0,
         "sections": [
           {
-            "kind": "role",
+            "kind": "feed",
             "overflow": 0
           }
         ]
@@ -1616,72 +2817,131 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 146.375,
-            "right": 156.609375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 304,
+            "top": 300,
+            "bottom": 357
           },
           {
-            "left": 156.609375,
-            "right": 238.921875,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 45.0625,
+            "top": 302,
+            "bottom": 316
           },
           {
-            "left": 156.609375,
-            "right": 238.921875,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 288.890625,
+            "top": 302,
+            "bottom": 317
           },
           {
-            "left": 238.921875,
-            "right": 249.15625,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 289.609375,
+            "top": 321,
+            "bottom": 336
           },
           {
-            "left": 249.15625,
-            "right": 254.4375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 180.484375,
+            "top": 340,
+            "bottom": 355
           },
           {
-            "left": 30,
-            "right": 70.109375,
-            "top": 339.5,
-            "bottom": 351.5
+            "left": 16,
+            "right": 304,
+            "top": 361,
+            "bottom": 380
           },
           {
-            "left": 238.921875,
-            "right": 249.15625,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 16,
+            "right": 51.25,
+            "top": 363,
+            "bottom": 377
           },
           {
-            "left": 249.15625,
-            "right": 254.4375,
-            "top": 323.5,
-            "bottom": 335.5
+            "left": 140,
+            "right": 246.046875,
+            "top": 363,
+            "bottom": 378
           },
           {
-            "left": 30,
-            "right": 70.109375,
-            "top": 339.5,
-            "bottom": 351.5
+            "left": 16,
+            "right": 304,
+            "top": 384,
+            "bottom": 403
+          },
+          {
+            "left": 16,
+            "right": 86.984375,
+            "top": 386,
+            "bottom": 400
+          },
+          {
+            "left": 140,
+            "right": 173.109375,
+            "top": 386,
+            "bottom": 401
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 407,
+            "bottom": 426
+          },
+          {
+            "left": 16,
+            "right": 50.296875,
+            "top": 409,
+            "bottom": 423
+          },
+          {
+            "left": 140,
+            "right": 188.234375,
+            "top": 409,
+            "bottom": 424
+          },
+          {
+            "left": 16,
+            "right": 304,
+            "top": 430,
+            "bottom": 449
+          },
+          {
+            "left": 16,
+            "right": 60.65625,
+            "top": 432,
+            "bottom": 446
+          },
+          {
+            "left": 140,
+            "right": 215.03125,
+            "top": 432,
+            "bottom": 447
           }
         ],
         "body": {
-          "left": 30,
-          "right": 260,
-          "top": 269.5,
-          "bottom": 353.5
+          "left": 8,
+          "right": 312,
+          "top": 218,
+          "bottom": 517
         },
-        "removeLeft": 268
+        "remove": {
+          "left": 16,
+          "right": 163.484375,
+          "top": 461,
+          "bottom": 505
+        }
       },
       "archiveGeometry": {
         "overflow": 0,
-        "textRight": 201.53125,
-        "restoreLeft": 232.875
+        "textRight": 304,
+        "right": 320
+      },
+      "notice": {
+        "lines": 2,
+        "width": 268,
+        "under": true,
+        "whole": true
       },
       "cards": [],
       "recurringTasks": 3,

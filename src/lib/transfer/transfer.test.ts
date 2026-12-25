@@ -5,8 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
+import { Database } from "bun:sqlite";
 
+import * as roleStore from "@/lib/memory/roleStore";
 import { leaveSeatLessons, roleMemoryCollection } from "@/lib/memory/roleStore";
+import { readRoleMemoryPanel, type PanelVersion } from "@/lib/memory/rolePanel";
+import type { RoleMemoryRule } from "@/lib/memory/roleTypes";
+import { ruleFactsDatabase } from "@/lib/memory/roleViewSource";
+import type { PanelChangeEntry } from "@/lib/memory/ruleChanges";
+import { closeStateWriterConnections, initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import { readOperatorSettings, updateOperatorSettings } from "@/lib/operator/settings";
 import { importCollection } from "@/lib/memory/importStore";
 import { loadRoleDefinitions, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
@@ -281,6 +288,19 @@ describe("into a populated install", () => {
         lessons: [{ scope: "project", rule: "A second source lesson.", why: "Source side." }] });
     });
     void rewriteId;
+    const OUR_TEXT = "Read the newest operator answer before any action.";
+    // Here the shared rule was worded anew and settled by a curator before the import.
+    const ours = seeded.ruleIds[2]!, own = await within(target, () => {
+      const collection = roleMemoryCollection()!;
+      leaveSeatLessons({ source: { origin: "seat", project: REPOSITORY, roleId: "orchestrator", fixRound: false, conversationId: "c-target" }, now: "2026-10-23T12:00:00.000Z",
+        lessons: [], rewrite: { id: ours, rule: OUR_TEXT, why: "An owner@example.com answer was missed." } });
+      collection.boundedPatch(2, tx => { const row = tx.get(`r:${ours}`) as RoleMemoryRule; tx.put({ ...row, check: { at: "2026-10-23T13:00:00.000Z", through: "", pass: "curate_fixture", wording: row.versions!.at(-1)!, decision: "keep", why: "The address is an example." } }); });
+      return collection.get(`r:${ours}`) as RoleMemoryRule;
+    });
+    expect(own.versions).toHaveLength(1);
+    const facts = () => within(target, () => ruleFactsDatabase().query("SELECT worded_at, wording, marked FROM role_memory_rule_facts WHERE rule_id=?").get(ours));
+    const factsBefore = await facts();
+    expect(factsBefore).toEqual({ worded_at: "2026-10-23T12:00:00.000Z", wording: own.versions![0]!, marked: 0 });
     const second = (await exportFrom(sourceAgain, { exportId: "export-2" })).bytes;
     const plan = await within(target, () => previewTransferImport(second, {}));
     const settings = plan.sections.find(section => section.name === "settings.projects")!;
@@ -294,10 +314,10 @@ describe("into a populated install", () => {
     expect(ruleConflict).toEqual({
       key: `rows:role_memory|r:${seeded.ruleIds[2]}`, action: "stored-as-version",
       source: { kind: "rule", origin: "seat", state: "active", at: "2026-10-24T00:00:00.000Z", text: "Read the newest answer before every action." },
-      target: { kind: "rule", origin: "seat", state: "active", at: expect.any(String), text: "Read the newest operator answer before acting." },
+      target: { kind: "rule", origin: "seat", state: "active", at: expect.any(String), text: OUR_TEXT },
     });
     // The dry run wrote nothing: the target still holds its own text.
-    expect(await within(target, async () => (await import("@/lib/memory/roleStore")).roleMemoryCollection()!.get(`r:${seeded.ruleIds[2]}`))).toMatchObject({ rule: "Read the newest operator answer before acting." });
+    expect(await within(target, async () => (await import("@/lib/memory/roleStore")).roleMemoryCollection()!.get(`r:${seeded.ruleIds[2]}`))).toMatchObject({ rule: OUR_TEXT });
     const { report, ledger } = await within(target, () => applyTransferImport({ bundleSha256: plan.bundleSha256, revisions: plan.revisions }));
     // The import record keeps each conflict's decision, not the versions' content.
     expect(report.sections.find(section => section.name === "memory.role")!.conflicts).toEqual(expect.arrayContaining([{ key: `rows:role_memory|r:${seeded.ruleIds[2]}`, action: "stored-as-version" }]));
@@ -315,10 +335,31 @@ describe("into a populated install", () => {
     expect(view.merge).toBe(false);
     expect(view.active).toEqual(expect.arrayContaining(["A rule only the target learned.", "A second source lesson."]));
     expect(view.scope?.kind === "scope" && view.scope.history.at(-1)?.by).toBe("transfer");
-    expect(view.rule?.kind === "rule" && view.rule.rule).toBe("Read the newest operator answer before acting.");
+    expect(view.rule?.kind === "rule" && view.rule.rule).toBe(OUR_TEXT);
     const version = Object.keys(ledger.versions)[0]!;
     expect(ledger.versions[version]).toBe(seeded.ruleIds[2]);
     expect(view.rule?.kind === "rule" && view.rule.versions).toContain(version);
+    // The words in force keep their day and the curator's decision, and the feed still says what each change left.
+    expect(view.rule).toEqual({ ...own, versions: [version, ...own.versions!], importedVersions: 1 });
+    expect(await facts()).toEqual(factsBefore);
+    const read = <T>(kind: "changes" | "versions", rule: string) => within(target, async () => JSON.parse(await readRoleMemoryPanel(REPOSITORY, { kind, target: rule, cursor: "" })) as T);
+    const reworded = async () => (await read<{ items: PanelChangeEntry[] }>("changes", "reworded")).items.flatMap(item => item.kind === "change" && item.change.id === ours ? [[item.change.before!.why, item.change.why]] : []);
+    const told = [[expect.any(String), "An owner@example.com answer was missed."]];
+    expect(await reworded()).toEqual(told);
+    const versions = (await read<{ items: PanelVersion[] }>("versions", ours)).items;
+    expect(versions.map(item => [item.id, !!item.imported])).toEqual([[own.versions![0]!, false], [version, true]]);
+    // Built anew from the stored rules, the rows say the same; and the other text can still be taken.
+    await within(target, async () => {
+      closeStateWriterConnections();
+      const file = path.join(target.state, "state.sqlite");
+      { using peer = new Database(file); peer.exec("DROP TRIGGER role_memory_rule_entries_told"); }
+      initializeStateCollections(file, []);
+    });
+    expect(await facts()).toEqual(factsBefore);
+    expect(await reworded()).toEqual(told);
+    const taken = await within(target, () => roleStore.revertRule(version, "2026-10-25T00:00:00.000Z"));
+    expect([taken.rule, taken.versions!.length, taken.importedVersions]).toEqual(["Read the newest answer before every action.", 3, 1]);
+    expect(await facts()).toMatchObject({ worded_at: "2026-10-25T00:00:00.000Z", wording: taken.versions!.at(-1)! });
   }, 120_000);
 });
 

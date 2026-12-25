@@ -109,9 +109,12 @@ export function planRoleMemory(
     const id = freshRuleId(taken, random);
     const version: RoleMemoryRule = { ...rule, id, state: "archived", reason: "rewritten", versionOf: held.id, changedAt: context.now };
     delete version.versions;
+    delete version.importedVersions;
     delete version.mergedInto;
     writes.set(`r:${id}`, version);
-    writes.set(row.key, { ...held, versions: [...(held.versions ?? []), id] });
+    /* It displaced nothing here, so it goes before the rule's own earlier texts:
+       the words in force keep their date, their author and the curator's decision. */
+    writes.set(row.key, { ...held, versions: [id, ...(held.versions ?? [])], importedVersions: (held.importedVersions ?? 0) + 1 });
     versions[id] = rule.id;
     outcomes.push({ key: row.key, outcome: "conflict", action: "stored-as-version", versions: { source: rule, target: held } });
     if (held.state === "active") activeAfter.add(held.id);

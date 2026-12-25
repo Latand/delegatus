@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 
 const memoryRows = (prefix: string) => `${prefix}collection='role_memory'`;
-const scopeRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 's:' AND ${prefix}row_key < 's;'`;
-const ruleRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 'r;'`;
-const requestRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'q:' AND ${prefix}row_key < 'q;'`;
+export const scopeRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 's:' AND ${prefix}row_key < 's;'`;
+export const ruleRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'r:' AND ${prefix}row_key < 'r;'`;
+export const requestRows = (prefix = "") => `${memoryRows(prefix)} AND ${prefix}row_key >= 'q:' AND ${prefix}row_key < 'q;'`;
 export const leftScope = "json_extract(value_json, '$.scope')";
 export const ruleChangedAt = "coalesce(json_extract(value_json, '$.changedAt'), '')";
 export const leftRules = `${ruleRows()} AND json_valid(value_json) AND json_extract(value_json, '$.kind')='rule'
@@ -12,8 +12,11 @@ export const passProject = "json_extract(value_json, '$.project')";
 export const passClaimedAt = "coalesce(json_extract(value_json, '$.claimedAt'), '')";
 export const passRows = `collection='role_memory_curation' AND row_key >= 'r:' AND row_key < 'r;' AND json_valid(value_json)
   AND json_extract(value_json, '$.kind')='pass'`;
+/** Runs that broke off, by when they ended. */
+export const passEndedAt = "coalesce(json_extract(value_json, '$.endedAt'), json_extract(value_json, '$.claimedAt'), '')";
+export const unfinishedPassRows = `${passRows} AND json_extract(value_json, '$.state') IN ('failed', 'partial')`;
 
-const validJson = (prefix: string) => `CASE WHEN json_valid(${prefix}value_json) THEN ${prefix}value_json END`;
+export const validJson = (prefix: string) => `CASE WHEN json_valid(${prefix}value_json) THEN ${prefix}value_json END`;
 const scopes = (prefix: string, from = "") => `INSERT INTO role_memory_panel_scopes
   SELECT ${prefix}row_key, ${prefix}row_revision,
     json_extract(${validJson(prefix)}, '$.revision'), json_array_length(${validJson(prefix)}, '$.active'),
@@ -93,8 +96,13 @@ export const rolePanelSchema = [
   ...Object.values(projectionSchema),
   `CREATE INDEX IF NOT EXISTS role_memory_panel_left
     ON state_rows(${leftScope}, ${ruleChangedAt} DESC, row_key DESC) WHERE ${leftRules}`,
+  /* Where an earlier text of a rule stands among the others. The feed asks it for each rewording. */
+  `CREATE INDEX IF NOT EXISTS role_memory_panel_wording
+    ON role_memory_panel_members(owner_key, member_id) WHERE owner_key >= 'r:' AND owner_key < 'r;'`,
   `CREATE INDEX IF NOT EXISTS role_memory_panel_pass
     ON state_rows(${passProject}, ${passClaimedAt} DESC, row_key DESC) WHERE ${passRows}`,
+  `CREATE INDEX IF NOT EXISTS role_memory_panel_unfinished
+    ON state_rows(${passProject}, ${passEndedAt} DESC, row_key DESC) WHERE ${unfinishedPassRows}`,
 ];
 
 export function backfillRolePanel(db: Database, prior: ReadonlySet<string>) {

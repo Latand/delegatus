@@ -835,6 +835,52 @@ known-values file. The pass row counts the call in its own collection
 afterwards; the history entries in `role_memory` are the record a revert
 reads.
 
+**Rules worth a check, 2026-12-24.** A rule in use is marked for two reasons:
+its wording may hold private data (its `hints`), or an agent reported that the
+rule misled it. `src/lib/memory/ruleMarks.ts` decides this for the rules window
+and the curator alike. No person has to settle a mark; the curator does
+(`curation/checks.ts`).
+
+- The inventory gives `worthACheck`, the number of marked rules, on a scope and
+  puts marked scopes first in `reviewScopes`. A scope's page puts marked rules
+  first, each with `worthACheck` (`reasons`, `at`, `misled`). The page size, the
+  number of scopes and the pass's time stay as they were. Marks never take every
+  place in a pass: a scope with a correction to handle and the scope that has
+  waited longest keep theirs.
+- `apply` takes `keep: [{ id, note }]` for a rule that is right as it stands.
+  Any other edit of the rule is a decision too: `reword` when its text changed,
+  `remove` when it left. A merge into a marked rule is a decision on that rule
+  as well: when its words stay, the decision is `keep` with the merge's note,
+  unless `keep` gives another. The note becomes the reason. The rule stores
+  `check` (`at`, `through`, `wording`, `pass`, `decision`, `why`) in the same
+  transaction.
+- A call can do two things to one rule, a rewrite and a move. The history entry
+  keeps a reason for each (`notes: [{ id, note, did }]`), and the rule's own
+  `note` stays the one for its words.
+- A decision settles only the mark that this pass read, which the pass keeps in
+  `checksRead`. A report that comes later is a new mark, and it reopens a scope
+  that the pass had committed, even one of the same millisecond: a decision
+  names the reports it read, not only their time.
+- The same holds for the words. `check.wording` names the wording that was read
+  by the id of the text it displaced (`wordingId`), so an edit that came after
+  the read keeps its private data mark, even when the call decided on the
+  reports, and even within one millisecond.
+- A private data mark outlives an ordinary rewording, by an agent or a person,
+  also one that takes the hint out of the words. Only a curator's decision or the
+  rule's removal ends it, so a rewording never hides that a rule held such data.
+- A marked rule that the pass leaves without a decision keeps its mark and leads
+  the next pass.
+- Rules the operator accepted or returned keep their protection. `keep` settles
+  their mark, and the refusals of a rewrite or an archive stay. In a role that
+  reads no rules such a rule may stay in the order of the level it is already in,
+  so its mark can be settled and the level committed; nothing else may.
+- Undoing the pass takes its decisions back, so the marks return. A rule that the
+  operator accepted after the pass keeps its wording and the operator's answer.
+  A pass that only kept marked rules or only changed the order can be undone too.
+- A later pass that left a rule exactly as it was marks it `same` in its history
+  entry. It stands in the way of no undo. A new order, an edit, a decision or the
+  operator's answer still does.
+
 **Revert a pass**, `revertCuratorPass(passId)`, for the operator (slice C's
 control): every rule the pass changed and nothing has changed since (its
 `changedAt` still equals the call's time) gets its `prior` fields back and,
